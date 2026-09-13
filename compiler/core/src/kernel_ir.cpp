@@ -83,6 +83,15 @@ OperationContract operation_contract(Opcode opcode) {
   case AddRnF32:
   case SubRnF32:
   case DivRnF32:
+    return {true, F32, {F32, F32, U32}, 2};
+  case AddRnF64:
+  case SubRnF64:
+  case DivRnF64:
+    return {true, F64, {F64, F64, U32}, 2};
+  case ConvertRnF64U32:
+    return {true, F64, {U32, U32, U32}, 1};
+  case ExpF64:
+    return {true, F64, {F64, U32, U32}, 1};
   case MultiplyRnF32:
     return {true, F32, {F32, F32, U32}, 2};
   case MadRnF32:
@@ -114,8 +123,12 @@ OperationContract operation_contract(Opcode opcode) {
     return {false, U32, {GlobalAddress, U32, U32}, 2};
   case LoadGlobalF32:
     return {true, F32, {GlobalAddress, U32, U32}, 1};
+  case LoadGlobalF64:
+    return {true, F64, {GlobalAddress, U32, U32}, 1};
   case StoreGlobalF32:
     return {false, U32, {GlobalAddress, F32, U32}, 2};
+  case StoreGlobalF64:
+    return {false, U32, {GlobalAddress, F64, U32}, 2};
   case StoreGlobalU8:
     return {false, U32, {GlobalAddress, U32, U32}, 2};
   case StoreGlobalU64:
@@ -138,7 +151,7 @@ bool valid_parameter_kind(ParameterKind kind) {
 
 bool valid_value_kind(ValueKind kind) {
   return kind == ValueKind::Predicate || kind == ValueKind::U32 || kind == ValueKind::U64 ||
-         kind == ValueKind::F32 || kind == ValueKind::GlobalAddress ||
+         kind == ValueKind::F32 || kind == ValueKind::F64 || kind == ValueKind::GlobalAddress ||
          kind == ValueKind::SharedAddress;
 }
 
@@ -150,7 +163,7 @@ bool may_be_predicated(Opcode opcode) {
 } // namespace
 
 bool is_valid_opcode(Opcode opcode) noexcept {
-  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ExpF32);
+  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ExpF64);
 }
 
 std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
@@ -220,6 +233,8 @@ std::string_view value_kind_name(ValueKind kind) noexcept {
     return "u64";
   case ValueKind::F32:
     return "f32";
+  case ValueKind::F64:
+    return "f64";
   case ValueKind::GlobalAddress:
     return "global_address";
   case ValueKind::SharedAddress:
@@ -271,6 +286,16 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "sub_rn_f32";
   case DivRnF32:
     return "div_rn_f32";
+  case AddRnF64:
+    return "add_rn_f64";
+  case SubRnF64:
+    return "sub_rn_f64";
+  case DivRnF64:
+    return "div_rn_f64";
+  case ConvertRnF64U32:
+    return "convert_rn_f64_u32";
+  case ExpF64:
+    return "exp_f64";
   case MultiplyRnF32:
     return "multiply_rn_f32";
   case MadRnF32:
@@ -307,6 +332,10 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "load_global_f32";
   case StoreGlobalF32:
     return "store_global_f32";
+  case LoadGlobalF64:
+    return "load_global_f64";
+  case StoreGlobalF64:
+    return "store_global_f64";
   case StoreGlobalU8:
     return "store_global_u8";
   case StoreGlobalU64:

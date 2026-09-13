@@ -62,6 +62,7 @@ enum class ValueKind : std::uint32_t {
   U32,
   U64,
   F32,
+  F64,
   GlobalAddress,
   SharedAddress,
 };
@@ -98,6 +99,10 @@ enum class Opcode : std::uint32_t {
   AddRnF32,
   SubRnF32,
   DivRnF32,
+  AddRnF64,
+  SubRnF64,
+  DivRnF64,
+  ConvertRnF64U32,
   MultiplyRnF32,
   MadRnF32,
   FmaRnF32,
@@ -114,6 +119,8 @@ enum class Opcode : std::uint32_t {
   StoreGlobalU32,
   LoadGlobalF32,
   StoreGlobalF32,
+  LoadGlobalF64,
+  StoreGlobalF64,
   StoreGlobalU8,
   StoreGlobalU64,
   LoadSharedU32,
@@ -128,6 +135,10 @@ enum class Opcode : std::uint32_t {
   // this does not promise correctly rounded finite results. CPU modes sharing
   // one math-helper identity additionally agree bit-for-bit on the corpus.
   ExpF32,
+  // Unary natural exponential over binary64: identical contract applied to
+  // IEEE-754 binary64 RNE (2 ULP finite-result bound, classified specials,
+  // bit-exact CPU mode agreement under one math-helper identity).
+  ExpF64,
 };
 
 // Encoded consumers use the same operation vocabulary as the core verifier.

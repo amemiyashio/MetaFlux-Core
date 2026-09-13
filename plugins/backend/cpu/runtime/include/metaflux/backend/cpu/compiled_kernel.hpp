@@ -14,14 +14,16 @@
 
 namespace metaflux::backend::cpu {
 
-inline constexpr std::uint32_t kCompiledKernelHelperAbiVersion = 3;
-inline constexpr const char* kCompiledKernelEntrySymbol = "metaflux_cpu_cta_v3";
+inline constexpr std::uint32_t kCompiledKernelHelperAbiVersion = 4;
+inline constexpr const char* kCompiledKernelEntrySymbol = "metaflux_cpu_cta_v4";
 inline constexpr const char* kCompiledMathIdentitySymbol = "metaflux_cpu_math_identity_v1";
 
 using ExpF32Helper = float (*)(float);
+using ExpF64Helper = double (*)(double);
 
 struct HostMathHelper {
   ExpF32Helper exp_f32 = nullptr;
+  ExpF64Helper exp_f64 = nullptr;
   std::string identity;
   std::string digest;
   std::string diagnostic;

@@ -160,7 +160,7 @@ bool test_manifest() {
       return false;
     }
   }
-  return expect(forms.size() == 43U && ids.size() == forms.size(),
+  return expect(forms.size() == 50U && ids.size() == forms.size(),
                 "the supported PTX form manifest must be complete and unique");
 }
 
@@ -201,7 +201,7 @@ bool test_positive_and_canonical() {
 }
 
 bool test_corpus_form_coverage() {
-  constexpr std::array<std::string_view, 14> positive_fixtures{
+  constexpr std::array<std::string_view, 16> positive_fixtures{
       "positive-add-copy.ptx", "positive-integer-forms.ptx",
       "positive-fp-forms.ptx", "positive-convert-predicate.ptx",
       "edge-convert-s32.ptx",  "edge-2d-specials.ptx",
@@ -209,6 +209,7 @@ bool test_corpus_form_coverage() {
       "edge-fp-rn.ptx",        "edge-ordered-nan.ptx",
       "exp-f32.ptx", "edge-expf-rounding.ptx",
       "positive-float-select.ptx", "positive-multiply-hi.ptx",
+      "exp-f64.ptx", "sigmoid-f64.ptx",
   };
   std::string canonical_corpus;
   for (const auto fixture : positive_fixtures) {
@@ -291,9 +292,15 @@ bool test_exp_declaration_and_call() {
   }
   const auto named = replace_once(source, declaration,
       ".extern .func (.param .f32 result) expf (.param .f32 input);");
+  const auto mixed = replace_once(
+      source, declaration,
+      std::string(declaration) +
+          "\n.extern .func (.param .f64) exp (.param .f64);");
   const auto original = metaflux::compiler::ptx::parse(source);
   const auto renamed = metaflux::compiler::ptx::parse(named);
-  return expect(original.ok() && renamed.ok(), "named expf declaration must parse") &&
+  const auto mixed_result = metaflux::compiler::ptx::parse(mixed);
+  return expect(original.ok() && renamed.ok() && mixed_result.ok(),
+                "named and mixed exp declarations must parse") &&
          expect(metaflux::compiler::serialize_kernel(*original.kernel).text ==
                     metaflux::compiler::serialize_kernel(*renamed.kernel).text,
                 "PTX declaration names must not enter canonical Kernel IR identity");

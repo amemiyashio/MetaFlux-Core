@@ -61,7 +61,9 @@
    "arange-step-i64",
    "arange-negstep-i64",
    "exp-f32",
-   "clamp-min-i32"
+   "clamp-min-i32",
+   "exp-f64",
+   "sigmoid-f64"
   ]
  },
  "cases": [
@@ -932,18 +934,46 @@
    "compiled": {
     "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-i32.ptx"
    }
-  }
- ],
- "gaps": [
-  {
-   "id": "sigmoid-f64",
-   "status": "frontier-gap",
-   "expected_error": "operation not supported"
   },
   {
    "id": "exp-f64",
-   "status": "frontier-gap",
-   "expected_error": "operation not supported"
+   "oracle": {
+    "kind": "f64-bits",
+    "expected": [
+     "0x3ffa61298e1e069c",
+     "0x401d8e64b8d4ddae",
+     "0x3fd78b56362cef38",
+     "0x404b4c902e273a58"
+    ]
+   },
+   "expected_requests": [
+    "baseline:elementwise-exp-f64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/exp-f64.ptx"
+   }
+  },
+  {
+   "id": "sigmoid-f64",
+   "oracle": {
+    "kind": "f64-bits",
+    "expected": [
+     "0x3f926afa1e43c2c3",
+     "0x3fbe84152bac31ae",
+     "0x3fd136561454ba86",
+     "0x3fe0000000000000",
+     "0x3fe764d4f5d5a2bd",
+     "0x3fec2f7d5a8a79c9",
+     "0x3fef6ca82f0de1ea"
+    ]
+   },
+   "expected_requests": [
+    "baseline:elementwise-sigmoid-f64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f64.ptx"
+   }
   }
- ]
+ ],
+ "gaps": []
 }

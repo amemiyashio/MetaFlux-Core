@@ -97,11 +97,11 @@ guarded quotient with the pinned profile's bit-exact arithmetic order.
 
 | Corpus metric | Count |
 | --- | --- |
-| Supported cases | 44 |
-| Compiled cases | 44 |
-| Unique compiled PTX sources | 41 |
+| Supported cases | 46 |
+| Compiled cases | 46 |
+| Unique compiled PTX sources | 43 |
 | Cases outside compiled subset | 0 |
-| Classified gaps | 2 |
+| Classified gaps | 0 |
 
 Every supported interpreter-mode case records its neutral request, daemon
 module intake and CPU completion, and rejects provider-local execution.
@@ -300,11 +300,11 @@ and decision-0053 remains the closed library boundary.
 ## Remaining Work
 
 The fixed matrix/linear rows are now all represented by canonical Kernel IR
-artifacts; there are no supported rows outside the compiled subset. The two
-remaining classified gaps are the explicit float64 sigmoid and exponential
-probes, which still return stable unsupported errors. Broader shapes,
-transposes, beta values and bias configurations remain outside this finite
-profile and require their own positive and negative evidence.
+artifacts; there are no supported rows outside the compiled subset. The
+float64 sigmoid and exponential probes joined the compiled subset and the
+finite corpus now classifies no remaining gaps. Broader shapes, transposes,
+beta values and bias configurations remain outside this finite profile and
+require their own positive and negative evidence.
 
 For each bounded slice, select an explicit remaining operation family, define
 its dtype/shape/layout and error boundary, review neutral request lifetime and
@@ -313,10 +313,15 @@ Keep the library boundary in decision-0053; close each broader configuration
 with positive and negative evidence before including it. Freeze only when all
 accepted rows satisfy the same semantic and cache-identity contracts.
 
-`sigmoid-f64` and `exp-f64` are the classified gaps inside this finite corpus.
-The exponential adapter recognizes only the pinned float32 unary signature;
-float64 is rejected before a daemon module or request is materialized. This is
-not an inventory of every unsupported PyTorch operation. FP16/BF16, broader
+The float64 exponential and sigmoid slices carry the stock unary closures
+through binary64 canonical Kernel IR: the dialect gains the F64 value kind,
+binary64 load/store, exact u32 widening, RNE add/sub/div, and a bound
+exp(double) math helper with the compiled-entry helper ABI at version 4. The
+sigmoid artifact composes the stock functor exactly as 1/(1+exp(-x)) with
+per-operation IEEE-RNE semantics, and both rows carry checked-in
+correctly-rounded references validated against the real stock client in every
+CPU mode. This is not an inventory of every unsupported PyTorch operation.
+FP16/BF16, broader
 shapes/layouts, autograd/backward, optimizers, complete models and
 `torch.compile`/Triton have no qualification claim here. Application selection
 and its closure timing belong to decision-0055 in the milestone plan.

@@ -20,6 +20,10 @@ Every application invocation uses the clean Nix entry in
 Load the card's current modules before its action. Before parent review, use
 `load-rules --for review` while the state is implementation. Integration uses
 the Batch wrapper's combined review/verify module and exact delivery base.
+Loading review rules prepares the parent review surface but does not select the
+review action or start evaluation. The implementation action remains active
+until the parent records an explicit `step review` conclusion for a coherent
+slice; focused checks during that interval address named uncertainties only.
 The action selector does not advance state, permit an illegal event or confer
 authorization. The controller validates the actual event separately.
 

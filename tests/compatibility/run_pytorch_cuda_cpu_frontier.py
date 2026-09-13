@@ -288,6 +288,9 @@ def observed_value(torch: Any, value: Any, oracle_kind: str) -> Any:
     if oracle_kind == "f32-bits":
         bits = cpu.view(torch.int32).reshape(-1).tolist()
         return [f"0x{int(item) & 0xFFFFFFFF:08x}" for item in bits]
+    if oracle_kind == "f64-bits":
+        bits = cpu.view(torch.int64).reshape(-1).tolist()
+        return [f"0x{int(item) & 0xFFFFFFFFFFFFFFFF:016x}" for item in bits]
     observed = cpu.tolist()
     if isinstance(observed, list) and observed and isinstance(observed[0], list):
         return cpu.reshape(-1).tolist()

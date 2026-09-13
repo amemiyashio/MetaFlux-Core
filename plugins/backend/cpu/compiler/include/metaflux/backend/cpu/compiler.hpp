@@ -27,8 +27,8 @@ inline constexpr std::string_view kCpuPipelineIdentity =
 inline constexpr std::string_view kCpuToolchainFingerprint = METAFLUX_CPU_TOOLCHAIN_FINGERPRINT;
 inline constexpr std::string_view kCpuPgoIdentity = METAFLUX_CPU_PGO_ID;
 inline constexpr std::uint32_t kCpuBackendAbiVersion = 1;
-inline constexpr std::uint32_t kCpuHelperAbiVersion = 3;
-inline constexpr std::string_view kCpuCompiledEntrySymbol = "metaflux_cpu_cta_v3";
+inline constexpr std::uint32_t kCpuHelperAbiVersion = 4;
+inline constexpr std::string_view kCpuCompiledEntrySymbol = "metaflux_cpu_cta_v4";
 
 enum class OptimizationLevel : std::uint32_t {
   O0,

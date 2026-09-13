@@ -51,12 +51,6 @@ def operation_condition(root: Path, state: dict | None, attempt: dict | None) ->
             return "metadata"
         if current and attempt.get("kind") == "integration" and attempt.get("status") == "passed":
             return "integrated" if attempt["input"] == ws.snapshot(root) else "changed-integration"
-    if stage == "implementation":
-        try:
-            if require_rules(root, state, action="review")["action"] == "review":
-                return "review-selected"
-        except (ws.WorkflowError, OSError, ValueError, KeyError):
-            pass
     return "ordinary"
 
 
@@ -75,8 +69,6 @@ def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> 
         return ("repair " + task["objective"] + ": inspect " + attempt.get("check", "verification") +
                 " at " + attempt.get("log", "the current attempt") + "; " + attempt.get("error", "attempt interrupted") +
                 "; change the cause before renewed review and evaluation")
-    if condition == "review-selected":
-        return "review the actual diff for " + task["objective"] + "; accept its behavior and covering plan before evaluation"
     if condition == "metadata":
         return "check the pending acceptance metadata, reload rules, review and evaluate the fixed metadata plan"
     if condition == "integrated":

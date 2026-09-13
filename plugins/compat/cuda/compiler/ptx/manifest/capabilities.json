@@ -48,7 +48,7 @@
   "sha256": "207acfec55e860c94809b3a5c2d892f6fe70622105cd421a3c76d93617f6e76a"
  },
  "forms_path": "forms.jsonl",
- "forms_sha256": "cf68d340f49e95261783721a2583890daaf78f8cc5e3913ec1593cce94323f67",
+ "forms_sha256": "ea20a8c08342df5fb662368d4fc4703a136e39a0b0494baffd7a9346e2ee02a9",
  "corpus_index_path": "../corpus/index.json",
- "corpus_index_sha256": "7cd5ecf840c5858e6452bcbb9532dd9f9112a0827e95ecd2fd7e23b4e6bf5d42"
+  "corpus_index_sha256": "4b7bd7d0dde188db284e5906734bafc69f26a9b42833de73be598cfc22449e2d"
 }

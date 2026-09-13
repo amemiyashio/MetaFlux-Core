@@ -257,13 +257,13 @@ bool test_helper_boundary(const metaflux::backend::cpu::compiler::CompiledArtifa
   }
 
   auto old_abi = artifact.elf;
-  constexpr std::string_view entry_name = "metaflux_cpu_cta_v3";
+  constexpr std::string_view entry_name = "metaflux_cpu_cta_v4";
   const auto entry_bytes = std::as_bytes(std::span(entry_name.data(), entry_name.size()));
   const auto entry = std::search(old_abi.begin(), old_abi.end(), entry_bytes.begin(), entry_bytes.end());
-  if (!expect(entry != old_abi.end(), "ELF must export its ABI 3 entry")) {
+  if (!expect(entry != old_abi.end(), "ELF must export its ABI 4 entry")) {
     return false;
   }
-  entry[static_cast<std::ptrdiff_t>(entry_name.size() - 1U)] = std::byte{'2'};
+  entry[static_cast<std::ptrdiff_t>(entry_name.size() - 1U)] = std::byte{'3'};
   const auto old_path = temporary.path() / "old-abi.so";
   if (!expect(write_elf(old_path, old_abi), "old ABI fixture must be written") ||
       !expect(!cpu::load_compiled_kernel(old_path, cpu::sha256_file(old_path), signature).ok(),
@@ -360,9 +360,9 @@ int main(int argc, char** argv) {
                   metaflux::backend::cpu::compiler::kCpuCompiledEntrySymbol ==
                       metaflux::backend::cpu::kCompiledKernelEntrySymbol,
               "compiler and runtime must agree on the helper ABI and symbol") ||
-      !expect(artifact.mlir_text.find("llvm.func @metaflux_cpu_cta_v3") != std::string_view::npos,
+      !expect(artifact.mlir_text.find("llvm.func @metaflux_cpu_cta_v4") != std::string_view::npos,
               "MLIR must contain the CPU entry") ||
-      !expect(artifact.llvm_ir_text.find("@metaflux_cpu_cta_v3") != std::string_view::npos,
+      !expect(artifact.llvm_ir_text.find("@metaflux_cpu_cta_v4") != std::string_view::npos,
               "LLVM IR must contain the translated CPU entry") ||
       !expect(artifact.llvm_ir_text.find("vector.body") != std::string_view::npos &&
                   artifact.llvm_ir_text.find("<4 x i32>") != std::string_view::npos,

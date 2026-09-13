@@ -192,7 +192,7 @@ bool fp_environment_supported() {
 using KernelEntry = std::uint32_t (*)(const std::uint64_t*, const std::uint64_t*,
                                       const std::uint32_t*, const std::uint32_t*, std::uint32_t,
                                       std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
-                                      std::uint32_t, ExpF32Helper);
+                                      std::uint32_t, ExpF32Helper, ExpF64Helper);
 
 } // namespace
 
@@ -201,6 +201,7 @@ struct LoadedCompiledKernel::State {
   KernelEntry entry = nullptr;
   CompiledKernelSignature signature;
   ExpF32Helper exp_f32 = nullptr;
+  ExpF64Helper exp_f64 = nullptr;
 };
 
 ElfValidationResult validate_x86_64_pic_elf(std::span<const std::byte> bytes) {
@@ -467,11 +468,26 @@ const HostMathHelper& host_math_helper() {
       }
       const auto offset = reinterpret_cast<std::uintptr_t>(symbol) -
                           reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+      void* double_symbol = dlsym(library, "exp");
+      const char* double_error = dlerror();
+      Dl_info double_info{};
+      if (double_symbol == nullptr || double_error != nullptr || dladdr(double_symbol, &double_info) == 0 ||
+          double_info.dli_fname == nullptr || double_info.dli_fbase == nullptr ||
+          double_info.dli_fbase != info.dli_fbase) {
+        helper.diagnostic = "host exp symbol has no verifiable DSO identity";
+        return;
+      }
+      const auto double_offset = reinterpret_cast<std::uintptr_t>(double_symbol) -
+                                 reinterpret_cast<std::uintptr_t>(double_info.dli_fbase);
       helper.identity = "exp-f32-natural-rne-no-ftz-2ulp-v1;libm-sha256=" + library_digest +
-                        ";symbol=expf;resolved-offset=" + std::to_string(offset);
+                        ";symbol=expf;resolved-offset=" + std::to_string(offset) +
+                        ";exp-f64-natural-rne-2ulp-v1;symbol=exp;resolved-offset=" +
+                        std::to_string(double_offset);
       helper.digest = sha256(std::as_bytes(std::span(helper.identity.data(), helper.identity.size())));
       static_assert(sizeof(helper.exp_f32) == sizeof(symbol));
       std::memcpy(&helper.exp_f32, &symbol, sizeof(symbol));
+      static_assert(sizeof(helper.exp_f64) == sizeof(double_symbol));
+      std::memcpy(&helper.exp_f64, &double_symbol, sizeof(double_symbol));
     }
 
     ~Binding() {
@@ -586,7 +602,8 @@ ExecutionResult LoadedCompiledKernel::launch(CpuExecutor& executor,
         const auto status = static_cast<CompiledStatus>(state_->entry(
             addresses.data(), sizes.data(), writable.data(), scalars.data(),
             static_cast<std::uint32_t>(arguments_size), static_cast<std::uint32_t>(cta_index),
-            launch.grid_x, launch.block_x, launch.grid_y, launch.block_y, state_->exp_f32));
+            launch.grid_x, launch.block_x, launch.grid_y, launch.block_y, state_->exp_f32,
+            state_->exp_f64));
         switch (status) {
         case CompiledStatus::Success:
           return ExecutionResult{};
@@ -624,7 +641,7 @@ LoadCompiledKernelResult load_compiled_kernel(const std::filesystem::path& path,
   }
 
   const auto& math = host_math_helper();
-  if (math.exp_f32 == nullptr) {
+  if (math.exp_f32 == nullptr || math.exp_f64 == nullptr) {
     return {.kernel = {}, .diagnostic = math.diagnostic};
   }
 
@@ -659,6 +676,7 @@ LoadCompiledKernelResult load_compiled_kernel(const std::filesystem::path& path,
   state->entry = entry;
   state->signature = std::move(signature);
   state->exp_f32 = math.exp_f32;
+  state->exp_f64 = math.exp_f64;
   return {.kernel = LoadedCompiledKernel(std::move(state)), .diagnostic = {}};
 }
 

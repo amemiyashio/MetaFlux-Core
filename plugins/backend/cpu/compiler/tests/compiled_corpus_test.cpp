@@ -636,6 +636,36 @@ bool test_multiply_hi_compiled(Harness& harness) {
                 "compiled mul.hi.u32 must treat its operands as unsigned 32-bit values");
 }
 
+bool test_f64_forms_compiled(Harness& harness) {
+  std::vector<std::uint32_t> exponential(8U, 0U), source{
+                                                     0x00000000U, 0x3fe00000U,  // 0.5
+                                                     0x00000000U, 0x3ff00000U,  // 1.0
+                                                     0x00000000U, 0x40100000U,  // 4.0
+                                                     0x00000000U, 0x00000000U,  // 0.0
+                                                 };
+  std::vector<std::uint32_t> unused(1U);
+  const std::array<Argument, 4> exp_arguments{buffer(exponential, true), buffer(source, false),
+                                              buffer(unused, true), 4U};
+  if (!harness.execute_fixture("exp-f64.ptx", exp_arguments, {.grid_x = 1, .block_x = 4}) ||
+      !expect(exponential[0] == 0x8e1e069cU && exponential[1] == 0x3ffa6129U,
+              "compiled exp must match the correctly-rounded binary64 bits for 0.5") ||
+      !expect(exponential[2] == 0x8b145769U && exponential[3] == 0x4005bf0aU,
+              "compiled exp must match the correctly-rounded binary64 bits for 1.0") ||
+      !expect(exponential[4] == 0x2e273a58U && exponential[5] == 0x404b4c90U,
+              "compiled exp must match the correctly-rounded binary64 bits for 4.0") ||
+      !expect(exponential[6] == 0x00000000U && exponential[7] == 0x3ff00000U,
+              "compiled exp must map zero to exactly one")) {
+    return false;
+  }
+  std::vector<std::uint32_t> sigmoid(2U, 0U);
+  std::vector<std::uint32_t> negative{0x00000000U, 0xc0100000U, 0x00000000U, 0xc0100000U};
+  const std::array<Argument, 4> sigmoid_arguments{buffer(sigmoid, true), buffer(negative, false),
+                                                  buffer(unused, true), 1U};
+  return harness.execute_fixture("sigmoid-f64.ptx", sigmoid_arguments) &&
+         expect(sigmoid[0] == 0x1e43c2c3U && sigmoid[1] == 0x3f926afaU,
+                "compiled sigmoid composition must match the independent 1/(1+exp(-x)) bits");
+}
+
 bool test_compiled_form_coverage() {
   for (const auto& form : metaflux::compiler::ptx::supported_forms()) {
     if (!expect(
@@ -658,7 +688,7 @@ int main() {
                  test_shared_barrier(harness) && test_edge_oracles(harness) &&
                  test_random_add_copy(harness) && test_exp_compiled(harness) &&
                  test_float_select_compiled(harness) && test_multiply_hi_compiled(harness) &&
-                 test_compiled_form_coverage()
+                 test_f64_forms_compiled(harness) && test_compiled_form_coverage()
              ? 0
              : 1;
 }

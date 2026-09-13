@@ -42,6 +42,9 @@ confirmed host gaps compose [$manage-host-privilege](../manage-host-privilege/SK
 The action card gives role, required readings, next action and completion
 condition. Load its complete modules with `load-rules`; before parent review use
 `load-rules --for review`. Loading does not execute the action or grant authority.
+An implementation card stays in implementation while the slice is being made;
+the review card is preparatory guidance, and only an explicit parent
+`step review` records readiness for evaluation.
 An implementation card calls the owning workflow/domain skills. A status
 question preserves active work. The script creates no agent or execution context.
 

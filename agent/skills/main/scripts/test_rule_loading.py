@@ -59,9 +59,9 @@ class RuleLoadingTests(unittest.TestCase):
             controller.step(self.root, "review", {"summary": "Must load review first"})
         with contextlib.redirect_stdout(io.StringIO()):
             selected = controller.load_rules(self.root, action="review")
-        self.assertEqual(selected["action_card"]["action"], "review")
-        self.assertTrue(selected["action_card"]["rules_current"])
-        self.assertEqual(controller.inspect(self.root)["action_card"]["action"], "review")
+        self.assertEqual(selected["action_card"]["action"], "implement")
+        self.assertFalse(selected["action_card"]["rules_current"])
+        self.assertEqual(controller.inspect(self.root)["action_card"]["action"], "implement")
         controller.step(self.root, "review", {"summary": "Review implemented behavior and check plan"})
         # Explicit verification reload keeps the immutable parent's review.
         fixture.load_operation_rules(self.root, action="verify")

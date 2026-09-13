@@ -17,6 +17,9 @@ self-tests; preserve distinct modes/devices and required fixtures. Declared
 environment skips never qualify the skipped product requirement.
 
 During implementation, a focused check should resolve a named uncertainty.
+Do not invoke the formal plan for an intermediate implementation repair; remain
+in implementation and use focused checks until the parent explicitly closes the
+slice for review.
 Formal candidate and integration checks execute independently. Epoch activation
 requires the complete dev build/full CTest. Batch final checks use only its fixed
 acceptance metadata/state/routing plan; product checks belong to integration.

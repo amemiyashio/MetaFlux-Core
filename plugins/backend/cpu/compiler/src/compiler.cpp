@@ -158,6 +158,8 @@ std::string mlir_type(ValueKind kind) {
     return "i64";
   case ValueKind::F32:
     return "f32";
+  case ValueKind::F64:
+    return "f64";
   }
   return "i32";
 }
@@ -169,6 +171,8 @@ std::uint64_t storage_size(ValueKind kind) {
   case ValueKind::U32:
   case ValueKind::F32:
     return 4U;
+  case ValueKind::F64:
+    return 8U;
   case ValueKind::U64:
   case ValueKind::GlobalAddress:
   case ValueKind::SharedAddress:
@@ -196,6 +200,13 @@ bool uses_floating_point(const Kernel& kernel) {
     case Opcode::SetPredicateLtF32:
     case Opcode::LoadGlobalF32:
     case Opcode::StoreGlobalF32:
+    case Opcode::AddRnF64:
+    case Opcode::SubRnF64:
+    case Opcode::DivRnF64:
+    case Opcode::ConvertRnF64U32:
+    case Opcode::ExpF64:
+    case Opcode::LoadGlobalF64:
+    case Opcode::StoreGlobalF64:
       return true;
     default:
       return false;
@@ -329,8 +340,7 @@ std::optional<ElementwisePlan> elementwise_plan(const Kernel& kernel) {
 class MlirEmitter {
 public:
   explicit MlirEmitter(const Kernel& kernel, std::uint32_t region_lane_count)
-      : kernel_(kernel), elementwise_(elementwise_plan(kernel)),
-        lane_count_(region_lane_count) {
+      : kernel_(kernel), elementwise_(elementwise_plan(kernel)), lane_count_(region_lane_count) {
     origins_.resize(kernel.registers.size());
     compute_address_origins();
     compute_shared_offsets();
@@ -345,7 +355,8 @@ public:
     output_ << "  llvm.func @" << kCpuCompiledEntrySymbol
             << "(%buffers: !llvm.ptr, %sizes: !llvm.ptr, %writable: !llvm.ptr, "
                "%scalars: !llvm.ptr, %argc: i32, %cta_linear: i32, %grid_x: i32, %block_x: i32, "
-               "%grid_y: i32, %block_y: i32, %exp_f32_helper: !llvm.ptr) -> i32 {\n";
+               "%grid_y: i32, %block_y: i32, %exp_f32_helper: !llvm.ptr, "
+               "%exp_f64_helper: !llvm.ptr) -> i32 {\n";
 
     const auto entry = emit_entry_and_allocations();
     emit_cta_pipeline(entry);
@@ -478,10 +489,20 @@ private:
     return result;
   }
 
-  [[nodiscard]] std::string call_expf(std::string_view operand, const Operation* operation = nullptr) {
+  [[nodiscard]] std::string call_expf(std::string_view operand,
+                                      const Operation* operation = nullptr) {
     const auto result = value();
     line(result + " = llvm.call %exp_f32_helper(" + std::string(operand) +
          ") : !llvm.ptr, (f32) -> f32" +
+         (operation == nullptr ? std::string{} : source_location(*operation)));
+    return result;
+  }
+
+  [[nodiscard]] std::string call_exp(std::string_view operand,
+                                     const Operation* operation = nullptr) {
+    const auto result = value();
+    line(result + " = llvm.call %exp_f64_helper(" + std::string(operand) +
+         ") : !llvm.ptr, (f64) -> f64" +
          (operation == nullptr ? std::string{} : source_location(*operation)));
     return result;
   }
@@ -493,8 +514,7 @@ private:
     const auto result = value();
     line(result + " = llvm.select " + std::string(condition) + ", " + std::string(true_value) +
          ", " + std::string(false_value) + " : " + std::string(condition_type) + ", " +
-         std::string(type) +
-         (operation == nullptr ? std::string{} : source_location(*operation)));
+         std::string(type) + (operation == nullptr ? std::string{} : source_location(*operation)));
     return result;
   }
 
@@ -532,8 +552,8 @@ private:
 
   [[nodiscard]] std::string constant_splat_i32(std::uint32_t number) {
     const auto result = value();
-    line(result + " = llvm.mlir.constant(dense<" + std::to_string(number) + "> : " +
-         vtype("i32") + ") : " + vtype("i32"));
+    line(result + " = llvm.mlir.constant(dense<" + std::to_string(number) + "> : " + vtype("i32") +
+         ") : " + vtype("i32"));
     return result;
   }
 
@@ -1544,6 +1564,10 @@ private:
     case Opcode::ConvertRnF32U32:
     case Opcode::ConvertRnF32S32:
     case Opcode::ConvertRziU32F32:
+    case Opcode::AddRnF64:
+    case Opcode::SubRnF64:
+    case Opcode::DivRnF64:
+    case Opcode::ConvertRnF64U32:
     case Opcode::SetPredicateGeU32:
     case Opcode::SetPredicateEqU32:
     case Opcode::SetPredicateLtF32:
@@ -1846,6 +1870,10 @@ private:
       result = call_expf(input(0U), &operation);
       break;
     }
+    case Opcode::ExpF64: {
+      result = call_exp(input(0U), &operation);
+      break;
+    }
     case Opcode::AddGlobalAddress: {
       const auto base = input(0U);
       result = binary("add", base, input(1U), "i64", &operation);
@@ -1868,6 +1896,15 @@ private:
       break;
     case Opcode::DivRnF32:
       result = binary("fdiv", input(0U), input(1U), "f32", &operation);
+      break;
+    case Opcode::AddRnF64:
+      result = binary("fadd", input(0U), input(1U), "f64", &operation);
+      break;
+    case Opcode::SubRnF64:
+      result = binary("fsub", input(0U), input(1U), "f64", &operation);
+      break;
+    case Opcode::DivRnF64:
+      result = binary("fdiv", input(0U), input(1U), "f64", &operation);
       break;
     case Opcode::MultiplyRnF32:
       result = binary("fmul", input(0U), input(1U), "f32", &operation);
@@ -1921,6 +1958,9 @@ private:
     case Opcode::ConvertRnF32U32:
       result = cast("uitofp", input(0U), "i32", "f32", &operation);
       break;
+    case Opcode::ConvertRnF64U32:
+      result = cast("uitofp", input(0U), "i32", "f64", &operation);
+      break;
     case Opcode::ConvertRnF32S32:
       result = cast("sitofp", input(0U), "i32", "f32", &operation);
       break;
@@ -1968,9 +2008,16 @@ private:
     case Opcode::LoadGlobalF32:
       result = emit_global_load(state, operation, lane64);
       break;
+    case Opcode::LoadGlobalF64:
+      result = emit_global_load_f64(state, operation, lane64);
+      break;
     case Opcode::StoreGlobalU32:
     case Opcode::StoreGlobalF32:
       emit_global_store(state, operation, lane64, input(1U));
+      line("llvm.br " + std::string(continuation));
+      return;
+    case Opcode::StoreGlobalF64:
+      emit_global_store_f64(state, operation, lane64, input(1U));
       line("llvm.br " + std::string(continuation));
       return;
     case Opcode::StoreGlobalU64:
@@ -2036,6 +2083,69 @@ private:
       stored_value = cast("bitcast", stored_value, "f32", "i32", &operation);
     }
     store(stored_value, pointer, "i32", &operation);
+  }
+
+  // Binary64 access covers two consecutive words, so the bounds proof proves
+  // the second word explicitly before either half is touched.
+  [[nodiscard]] std::string emit_global_load_f64(const EntryState& state, const Operation& operation,
+                                                 std::string_view lane64) {
+    const auto address_register = operation.inputs[0];
+    const auto origin = origins_[address_register];
+    const auto byte_offset = load_register(state, address_register, lane64, &operation);
+    const auto word_index =
+        emit_aligned_word_offset(state, operation, byte_offset, address_register);
+    const auto size_pointer = gep_constant("%sizes", origin.index, "i64");
+    const auto size = load(size_pointer, "i64", &operation);
+    const auto second_word = binary("add", word_index, constant_i64(1U), "i64", &operation);
+    const auto in_bounds = compare("ult", second_word, size, "i64", &operation);
+    const auto bounds_ok = block();
+    line("llvm.cond_br " + in_bounds + ", " + bounds_ok + ", " + state.bounds_error);
+    declare_block(bounds_ok);
+    const auto address_pointer = gep_constant("%buffers", origin.index, "i64");
+    const auto address = load(address_pointer, "i64", &operation);
+    const auto base = cast("inttoptr", address, "i64", "!llvm.ptr", &operation);
+    const auto low_pointer = gep(base, word_index, "i32");
+    const auto low = load(low_pointer, "i32", &operation);
+    const auto high_pointer = gep(base, second_word, "i32");
+    const auto high = load(high_pointer, "i32", &operation);
+    const auto low_wide = cast("zext", low, "i32", "i64", &operation);
+    const auto high_wide = cast("zext", high, "i32", "i64", &operation);
+    const auto high_shifted = binary("shl", high_wide, constant_i64(32U), "i64", &operation);
+    const auto bits = binary("or", low_wide, high_shifted, "i64", &operation);
+    return cast("bitcast", bits, "i64", "f64", &operation);
+  }
+
+  void emit_global_store_f64(const EntryState& state, const Operation& operation,
+                             std::string_view lane64, std::string stored_value) {
+    const auto address_register = operation.inputs[0];
+    const auto origin = origins_[address_register];
+    const auto byte_offset = load_register(state, address_register, lane64, &operation);
+    const auto word_index =
+        emit_aligned_word_offset(state, operation, byte_offset, address_register);
+    const auto writable_pointer = gep_constant("%writable", origin.index, "i32");
+    const auto writable_value = load(writable_pointer, "i32", &operation);
+    const auto writable = compare("ne", writable_value, state.zero_i32, "i32", &operation);
+    const auto writable_ok = block();
+    line("llvm.cond_br " + writable + ", " + writable_ok + ", " + state.readonly_error);
+    declare_block(writable_ok);
+    const auto size_pointer = gep_constant("%sizes", origin.index, "i64");
+    const auto size = load(size_pointer, "i64", &operation);
+    const auto second_word = binary("add", word_index, constant_i64(1U), "i64", &operation);
+    const auto in_bounds = compare("ult", second_word, size, "i64", &operation);
+    const auto bounds_ok = block();
+    line("llvm.cond_br " + in_bounds + ", " + bounds_ok + ", " + state.bounds_error);
+    declare_block(bounds_ok);
+    const auto address_pointer = gep_constant("%buffers", origin.index, "i64");
+    const auto address = load(address_pointer, "i64", &operation);
+    const auto base = cast("inttoptr", address, "i64", "!llvm.ptr", &operation);
+    const auto low_pointer = gep(base, word_index, "i32");
+    const auto high_pointer = gep(base, second_word, "i32");
+    const auto bits = cast("bitcast", stored_value, "f64", "i64", &operation);
+    const auto low = cast("trunc", bits, "i64", "i32", &operation);
+    const auto shifted = binary("lshr", bits, constant_i64(32U), "i64", &operation);
+    const auto high = cast("trunc", shifted, "i64", "i32", &operation);
+    store(low, low_pointer, "i32", &operation);
+    store(high, high_pointer, "i32", &operation);
   }
 
   // Byte-granularity global store: no alignment proof required, one-byte
@@ -2409,7 +2519,7 @@ CompileResult compile_kernel(const Kernel& kernel, const CompileOptions& options
                    "compiler epoch 1 CPU artifacts require x86_64 Linux");
   }
   const auto& math = backend::cpu::host_math_helper();
-  if (math.exp_f32 == nullptr) {
+  if (math.exp_f32 == nullptr || math.exp_f64 == nullptr) {
     return failure(CompileError::UnsupportedTarget, math.diagnostic);
   }
   if (register_storage_bound(kernel) > options.limits.maximum_register_storage_bytes) {

@@ -4,8 +4,8 @@
  "target": "sm_70",
  "digest_algorithm": "sha256",
  "aggregate_definition": "sha256 of UTF-8 id, NUL, fixture sha256, LF in lexical id order",
- "corpus_sha256": "96b1faf23b2a7e0f3eb5dd250ab0892002e191f83a096eb803d9ed77078f7c59",
- "forms_sha256": "cf68d340f49e95261783721a2583890daaf78f8cc5e3913ec1593cce94323f67",
+ "corpus_sha256": "74f8499535acc30b537c641e021194a8deebf6fa9dc44b502170e8459c0be46e",
+ "forms_sha256": "ea20a8c08342df5fb662368d4fc4703a136e39a0b0494baffd7a9346e2ee02a9",
  "fixtures": [
   {
    "id": "edge-2d-specials",
@@ -428,6 +428,59 @@
     "ret"
    ],
    "oracle": "independent high-32 product bits including 0xffffffff*2, 0xffffffff*0xffffffff, and 0x80000000*2"
+  },
+  {
+   "id": "exp-f64",
+   "path": "fixtures/exp-f64.ptx",
+   "sha256": "c672a133fb53ac123bef4d7b68dfbb0c74c975f51ab1d19a6b2994c2ffcbc469",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-u32",
+    "mov-special-u32",
+    "mad-lo-u32",
+    "setp-ge-u32",
+    "bra-predicate",
+    "mul-wide-u32",
+    "add-u64-global-address",
+    "ld-global-f64",
+    "extern-call-exp-f64",
+    "st-global-f64",
+    "ret"
+   ],
+   "oracle": "independent correctly-rounded binary64 natural exponential references; finite 2 ULP accuracy and explicit zero/infinity/NaN classification; bit-exact CPU mode agreement"
+  },
+  {
+   "id": "sigmoid-f64",
+   "path": "fixtures/sigmoid-f64.ptx",
+   "sha256": "ae150ed63fa19a123da980ec149d77636bb8ed64531c929f03ea42c668d35321",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-u32",
+    "mov-special-u32",
+    "mad-lo-u32",
+    "setp-ge-u32",
+    "bra-predicate",
+    "mul-wide-u32",
+    "add-u64-global-address",
+    "ld-global-f64",
+    "mov-immediate-u32",
+    "cvt-rn-f64-u32",
+    "sub-rn-f64",
+    "extern-call-exp-f64",
+    "add-rn-f64",
+    "div-rn-f64",
+    "st-global-f64",
+    "ret"
+   ],
+   "oracle": "exact per-operation binary64 composition 1/(1+exp(-x)) with correctly-rounded exponent and IEEE-RNE add and divide"
   }
  ]
 }

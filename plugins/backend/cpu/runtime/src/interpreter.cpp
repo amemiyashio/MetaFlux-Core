@@ -56,6 +56,7 @@ enum class ValueKind : std::uint32_t {
   U32,
   U64,
   F32,
+  F64,
   GlobalAddress,
   SharedAddress,
 };
@@ -71,6 +72,7 @@ enum class Opcode : std::uint32_t {
   AbsF32,
   SqrtRnF32,
   ExpF32,
+  ExpF64,
   AddU32,
   SubU32,
   MultiplyLoU32,
@@ -82,10 +84,14 @@ enum class Opcode : std::uint32_t {
   AddRnF32,
   SubRnF32,
   DivRnF32,
+  AddRnF64,
+  SubRnF64,
+  DivRnF64,
   MultiplyRnF32,
   MadRnF32,
   FmaRnF32,
   ConvertRnF32U32,
+  ConvertRnF64U32,
   ConvertRziU32F32,
   SetPredicateGeU32,
   SetPredicateEqU32,
@@ -98,6 +104,8 @@ enum class Opcode : std::uint32_t {
   StoreGlobalU32,
   LoadGlobalF32,
   StoreGlobalF32,
+  LoadGlobalF64,
+  StoreGlobalF64,
   StoreGlobalU8,
   StoreGlobalU64,
   LoadSharedU32,
@@ -124,6 +132,7 @@ struct Kernel {
   std::vector<ValueKind> registers;
   std::vector<Operation> operations;
   ExpF32Helper exp_f32 = nullptr;
+  ExpF64Helper exp_f64 = nullptr;
 };
 
 struct ParseResult {
@@ -196,6 +205,9 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
   if (text == "f32") {
     return ValueKind::F32;
   }
+  if (text == "f64") {
+    return ValueKind::F64;
+  }
   if (text == "global_address") {
     return ValueKind::GlobalAddress;
   }
@@ -207,7 +219,7 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
 
 std::optional<Opcode> parse_opcode(std::string_view text) {
   using Pair = std::pair<std::string_view, Opcode>;
-  constexpr std::array<Pair, 44> entries{{
+  constexpr std::array<Pair, 51> entries{{
       {"load_parameter_address", Opcode::LoadParameterAddress},
       {"load_parameter_u32", Opcode::LoadParameterU32},
       {"load_parameter_f32", Opcode::LoadParameterF32},
@@ -218,6 +230,13 @@ std::optional<Opcode> parse_opcode(std::string_view text) {
       {"abs_f32", Opcode::AbsF32},
       {"sqrt_rn_f32", Opcode::SqrtRnF32},
       {"exp_f32", Opcode::ExpF32},
+      {"exp_f64", Opcode::ExpF64},
+      {"add_rn_f64", Opcode::AddRnF64},
+      {"sub_rn_f64", Opcode::SubRnF64},
+      {"div_rn_f64", Opcode::DivRnF64},
+      {"convert_rn_f64_u32", Opcode::ConvertRnF64U32},
+      {"load_global_f64", Opcode::LoadGlobalF64},
+      {"store_global_f64", Opcode::StoreGlobalF64},
       {"add_u32", Opcode::AddU32},
       {"sub_u32", Opcode::SubU32},
       {"multiply_lo_u32", Opcode::MultiplyLoU32},
@@ -318,6 +337,14 @@ OperationContract operation_contract(Opcode opcode) {
   case DivRnF32:
   case MultiplyRnF32:
     return {true, F32, {F32, F32, U32}, 2};
+  case AddRnF64:
+  case SubRnF64:
+  case DivRnF64:
+    return {true, F64, {F64, F64, U32}, 2};
+  case ConvertRnF64U32:
+    return {true, F64, {U32, U32, U32}, 1};
+  case ExpF64:
+    return {true, F64, {F64, U32, U32}, 1};
   case MadRnF32:
   case FmaRnF32:
     return {true, F32, {F32, F32, F32}, 3};
@@ -345,8 +372,12 @@ OperationContract operation_contract(Opcode opcode) {
     return {false, U32, {GlobalAddress, U32, U32}, 2};
   case LoadGlobalF32:
     return {true, F32, {GlobalAddress, U32, U32}, 1};
+  case LoadGlobalF64:
+    return {true, F64, {GlobalAddress, U32, U32}, 1};
   case StoreGlobalF32:
     return {false, U32, {GlobalAddress, F32, U32}, 2};
+  case StoreGlobalF64:
+    return {false, U32, {GlobalAddress, F64, U32}, 2};
   case StoreGlobalU8:
     return {false, U32, {GlobalAddress, U32, U32}, 2};
   case StoreGlobalU64:
@@ -679,7 +710,7 @@ struct SharedAddress {
   std::uint64_t byte_offset;
 };
 
-using RuntimeValue = std::variant<std::monostate, bool, std::uint32_t, std::uint64_t, float,
+using RuntimeValue = std::variant<std::monostate, bool, std::uint32_t, std::uint64_t, float, double,
                                   GlobalAddress, SharedAddress>;
 
 struct ThreadState {
@@ -752,6 +783,13 @@ bool has_fp_operations(const Kernel& kernel) {
     case Opcode::SetPredicateLtF32:
     case Opcode::LoadGlobalF32:
     case Opcode::StoreGlobalF32:
+    case Opcode::AddRnF64:
+    case Opcode::SubRnF64:
+    case Opcode::DivRnF64:
+    case Opcode::ConvertRnF64U32:
+    case Opcode::ExpF64:
+    case Opcode::LoadGlobalF64:
+    case Opcode::StoreGlobalF64:
       return true;
     default:
       return false;
@@ -884,8 +922,7 @@ std::optional<ExecutionError> store_global_u64(const GlobalAddress& address,
     return ExecutionError::OutOfBounds;
   }
   buffer.words[static_cast<std::size_t>(index)] = static_cast<std::uint32_t>(value);
-  buffer.words[static_cast<std::size_t>(index) + 1U] =
-      static_cast<std::uint32_t>(value >> 32U);
+  buffer.words[static_cast<std::size_t>(index) + 1U] = static_cast<std::uint32_t>(value >> 32U);
   return std::nullopt;
 }
 
@@ -994,6 +1031,30 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     values[operation.result] = kernel.exp_f32(std::get<float>(values[operation.inputs[0]]));
     ++thread.pc;
     break;
+  case Opcode::ExpF64:
+    values[operation.result] = kernel.exp_f64(std::get<double>(values[operation.inputs[0]]));
+    ++thread.pc;
+    break;
+  case Opcode::AddRnF64:
+    values[operation.result] = std::get<double>(values[operation.inputs[0]]) +
+                               std::get<double>(values[operation.inputs[1]]);
+    ++thread.pc;
+    break;
+  case Opcode::SubRnF64:
+    values[operation.result] = std::get<double>(values[operation.inputs[0]]) -
+                               std::get<double>(values[operation.inputs[1]]);
+    ++thread.pc;
+    break;
+  case Opcode::DivRnF64:
+    values[operation.result] = std::get<double>(values[operation.inputs[0]]) /
+                               std::get<double>(values[operation.inputs[1]]);
+    ++thread.pc;
+    break;
+  case Opcode::ConvertRnF64U32:
+    values[operation.result] =
+        static_cast<double>(std::get<std::uint32_t>(values[operation.inputs[0]]));
+    ++thread.pc;
+    break;
   case Opcode::AddU32:
     values[operation.result] = std::get<std::uint32_t>(values[operation.inputs[0]]) +
                                std::get<std::uint32_t>(values[operation.inputs[1]]);
@@ -1098,8 +1159,9 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     ++thread.pc;
     break;
   case Opcode::SetPredicateGtS32:
-    values[operation.result] = static_cast<std::int32_t>(std::get<std::uint32_t>(values[operation.inputs[0]])) >
-                               static_cast<std::int32_t>(std::get<std::uint32_t>(values[operation.inputs[1]]));
+    values[operation.result] =
+        static_cast<std::int32_t>(std::get<std::uint32_t>(values[operation.inputs[0]])) >
+        static_cast<std::int32_t>(std::get<std::uint32_t>(values[operation.inputs[1]]));
     ++thread.pc;
     break;
   case Opcode::SelectU32:
@@ -1158,6 +1220,50 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     ++thread.pc;
     break;
   }
+  case Opcode::LoadGlobalF64: {
+    const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
+    if (address.parameter >= arguments.size() ||
+        !std::holds_alternative<BufferArgument>(arguments[address.parameter])) {
+      return execution_failure(ExecutionError::ArgumentType, thread.pc, coordinates);
+    }
+    if ((address.byte_offset % sizeof(double)) != 0U) {
+      return execution_failure(ExecutionError::MisalignedAddress, thread.pc, coordinates);
+    }
+    auto buffer = std::get<BufferArgument>(arguments[address.parameter]);
+    const auto index = address.byte_offset / sizeof(std::uint32_t);
+    if (index + 1U >= buffer.words.size()) {
+      return execution_failure(ExecutionError::OutOfBounds, thread.pc, coordinates);
+    }
+    const auto low = static_cast<std::uint64_t>(buffer.words[index]);
+    const auto high = static_cast<std::uint64_t>(buffer.words[index + 1U]);
+    values[operation.result] = bit_cast_compatible<double>(low | (high << 32U));
+    ++thread.pc;
+    break;
+  }
+  case Opcode::StoreGlobalF64: {
+    const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
+    if (address.parameter >= arguments.size() ||
+        !std::holds_alternative<BufferArgument>(arguments[address.parameter])) {
+      return execution_failure(ExecutionError::ArgumentType, thread.pc, coordinates);
+    }
+    if ((address.byte_offset % sizeof(double)) != 0U) {
+      return execution_failure(ExecutionError::MisalignedAddress, thread.pc, coordinates);
+    }
+    auto buffer = std::get<BufferArgument>(arguments[address.parameter]);
+    if (!buffer.writable) {
+      return execution_failure(ExecutionError::WriteToReadOnly, thread.pc, coordinates);
+    }
+    const auto index = address.byte_offset / sizeof(std::uint32_t);
+    if (index + 1U >= buffer.words.size()) {
+      return execution_failure(ExecutionError::OutOfBounds, thread.pc, coordinates);
+    }
+    const auto bits =
+        bit_cast_compatible<std::uint64_t>(std::get<double>(values[operation.inputs[1]]));
+    buffer.words[index] = static_cast<std::uint32_t>(bits);
+    buffer.words[index + 1U] = static_cast<std::uint32_t>(bits >> 32U);
+    ++thread.pc;
+    break;
+  }
   case Opcode::StoreGlobalU8: {
     const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
     std::uint8_t* byte = nullptr;
@@ -1170,8 +1276,8 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
   }
   case Opcode::StoreGlobalU64: {
     const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
-    if (const auto error =
-            store_global_u64(address, arguments, std::get<std::uint64_t>(values[operation.inputs[1]]));
+    if (const auto error = store_global_u64(address, arguments,
+                                            std::get<std::uint64_t>(values[operation.inputs[1]]));
         error.has_value()) {
       return execution_failure(*error, thread.pc, coordinates);
     }
@@ -1358,6 +1464,14 @@ ExecutionResult execute_kernel_ir(CpuExecutor& executor, std::string_view canoni
       return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedOperation)};
     }
     parsed.kernel->exp_f32 = math.exp_f32;
+  }
+  if (std::any_of(parsed.kernel->operations.begin(), parsed.kernel->operations.end(),
+                  [](const auto& operation) { return operation.opcode == Opcode::ExpF64; })) {
+    const auto& math = host_math_helper();
+    if (math.exp_f64 == nullptr) {
+      return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedOperation)};
+    }
+    parsed.kernel->exp_f64 = math.exp_f64;
   }
   const auto& kernel = *parsed.kernel;
   if (launch.grid_x == 0U || launch.grid_y == 0U || launch.block_x == 0U || launch.block_y == 0U) {

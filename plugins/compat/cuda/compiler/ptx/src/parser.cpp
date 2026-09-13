@@ -17,7 +17,7 @@
 namespace metaflux::compiler::ptx {
 namespace {
 
-constexpr std::array<SupportedForm, 43> kSupportedForms{{
+constexpr std::array<SupportedForm, 50> kSupportedForms{{
     {"ld-param-u64", "ld.param.u64", "b64,param.u64", "param,register", "", 70,
      "load_parameter_address", "bounded global buffer handle"},
     {"ld-param-u32", "ld.param.u32", "b32,param.u32", "param,register", "", 70,
@@ -26,8 +26,8 @@ constexpr std::array<SupportedForm, 43> kSupportedForms{{
      "load_parameter_f32", "exact binary32 parameter bits"},
     {"mov-special-u32", "mov.u32", "b32,special.u32", "special,register", "x|y", 70,
      "move_special_u32", "exact 2D coordinate or extent"},
-    {"mov-immediate-u32", "mov.u32", "b32,u32-immediate", "register", "", 70,
-     "move_immediate_u32", "exact zero-extended 32-bit immediate"},
+    {"mov-immediate-u32", "mov.u32", "b32,u32-immediate", "register", "", 70, "move_immediate_u32",
+     "exact zero-extended 32-bit immediate"},
     {"mov-shared-address", "mov.u32", "b32,shared-symbol", "shared,register", "", 70,
      "load_shared_address", "CTA-local allocation base"},
     {"add-u32", "add.u32", "u32,u32,u32", "register", "", 70, "add_u32", "modulo 2^32"},
@@ -50,6 +50,12 @@ constexpr std::array<SupportedForm, 43> kSupportedForms{{
      "binary32 round-nearest-even"},
     {"div-rn-f32", "div.rn.f32", "f32,f32,f32", "register", "rn", 70, "div_rn_f32",
      "binary32 round-nearest-even"},
+    {"add-rn-f64", "add.rn.f64", "f64,f64,f64", "register", "rn", 70, "add_rn_f64",
+     "binary64 round-nearest-even"},
+    {"sub-rn-f64", "sub.rn.f64", "f64,f64,f64", "register", "rn", 70, "sub_rn_f64",
+     "binary64 round-nearest-even"},
+    {"div-rn-f64", "div.rn.f64", "f64,f64,f64", "register", "rn", 70, "div_rn_f64",
+     "binary64 round-nearest-even"},
     {"setp-gt-s32", "setp.gt.s32", "pred,s32,s32", "register", "gt", 70, "set_predicate_gt_s32",
      "signed greater-than"},
     {"selp-b32", "selp.b32", "b32,b32,pred", "register", "", 70, "select_u32",
@@ -60,12 +66,14 @@ constexpr std::array<SupportedForm, 43> kSupportedForms{{
      70, "store_global_u8", "checked exact u8 byte store"},
     {"abs-s32", "abs.s32", "s32,s32", "register", "", 70, "abs_s32",
      "exact two's-complement absolute value"},
-    {"abs-f32", "abs.f32", "f32,f32", "register", "", 70, "abs_f32",
-     "exact sign-bit clear"},
+    {"abs-f32", "abs.f32", "f32,f32", "register", "", 70, "abs_f32", "exact sign-bit clear"},
     {"sqrt-rn-f32", "sqrt.rn.f32", "f32,f32", "register", "rn", 70, "sqrt_rn_f32",
      "binary32 correctly-rounded square root"},
     {"extern-call-expf-f32", "call", "(fD),expf,(fS)", "call", "", 70, "exp_f32",
-     "natural exponential; binary32 RNE/no-FTZ, 2 ULP finite-result bound; classified special values"},
+     "natural exponential; binary32 RNE/no-FTZ, 2 ULP finite-result bound; classified special "
+     "values"},
+    {"extern-call-exp-f64", "call", "(fD),exp,(fS)", "call", "", 70, "exp_f64",
+     "natural exponential; binary64 RNE, 2 ULP finite-result bound; classified special values"},
     {"mul-rn-f32", "mul.rn.f32", "f32,f32,f32", "register", "rn", 70, "multiply_rn_f32",
      "binary32 round-nearest-even"},
     {"mad-rn-f32", "mad.rn.f32", "f32,f32,f32,f32", "register", "rn,fused", 70, "mad_rn_f32",
@@ -74,8 +82,10 @@ constexpr std::array<SupportedForm, 43> kSupportedForms{{
      "single binary32 rounding"},
     {"cvt-rn-f32-u32", "cvt.rn.f32.u32", "f32,u32", "register", "rn", 70, "convert_rn_f32_u32",
      "u32 to binary32 round-nearest-even"},
-    {"cvt-rn-f32-s32", "cvt.rn.f32.s32", "f32,s32", "register", "rn", 70,
-     "convert_rn_f32_s32", "s32 to binary32 round-nearest-even"},
+    {"cvt-rn-f64-u32", "cvt.rn.f64.u32", "f64,u32", "register", "rn", 70, "convert_rn_f64_u32",
+     "exact u32 to binary64 widening"},
+    {"cvt-rn-f32-s32", "cvt.rn.f32.s32", "f32,s32", "register", "rn", 70, "convert_rn_f32_s32",
+     "s32 to binary32 round-nearest-even"},
     {"cvt-rzi-u32-f32", "cvt.rzi.u32.f32", "u32,f32", "register", "rzi", 70, "convert_rzi_u32_f32",
      "binary32 to u32 round-zero"},
     {"setp-ge-u32", "setp.ge.u32", "pred,u32,u32", "register", "ge", 70, "set_predicate_ge_u32",
@@ -94,6 +104,10 @@ constexpr std::array<SupportedForm, 43> kSupportedForms{{
      "load_global_f32", "checked exact binary32 bit load"},
     {"st-global-f32", "st.global.f32", "global-address,f32", "global,register", "", 70,
      "store_global_f32", "exact binary32 bit store"},
+    {"ld-global-f64", "ld.global.f64", "f64,global-address", "global,register", "", 70,
+     "load_global_f64", "aligned bounds-checked exact binary64 bit load"},
+    {"st-global-f64", "st.global.f64", "global-address,f64", "global,register", "", 70,
+     "store_global_f64", "aligned bounds-checked exact binary64 bit store"},
     {"ld-shared-u32", "ld.shared.u32", "u32,shared-address", "shared,register", "", 70,
      "load_shared_u32", "checked CTA-local u32 load"},
     {"st-shared-u32", "st.shared.u32", "shared-address,u32", "shared,register", "guard:none|@p|@!p",
@@ -308,7 +322,7 @@ private:
   std::size_t unterminated_comment_offset_ = 0;
 };
 
-enum class DeclaredRegisterKind : std::uint32_t { Predicate, B32, B64, F32 };
+enum class DeclaredRegisterKind : std::uint32_t { Predicate, B32, B64, F32, F64 };
 
 struct RegisterSymbol {
   std::uint32_t index;
@@ -571,9 +585,12 @@ private:
     } else if (type.text == ".f32") {
       declared_kind = DeclaredRegisterKind::F32;
       initial_kind = ValueKind::F32;
+    } else if (type.text == ".f64") {
+      declared_kind = DeclaredRegisterKind::F64;
+      initial_kind = ValueKind::F64;
     } else {
       fail(DiagnosticCode::PtxTypeMismatch, type,
-           "only .pred, .b32/.u32, .b64/.u64, and .f32 registers are advertised");
+           "only .pred, .b32/.u32, .b64/.u64, .f32, and .f64 registers are advertised");
       return;
     }
     const auto base = take(TokenKind::Register, "register name");
@@ -671,9 +688,9 @@ private:
     take(TokenKind::LeftParenthesis, "'('");
     take_word(".param");
     const auto param_type = take(TokenKind::Word, "parameter type");
-    if (param_type.text != ".f32") {
+    if (param_type.text != ".f32" && param_type.text != ".f64") {
       fail(DiagnosticCode::PtxUnsupportedInstruction, param_type,
-           "extern .func only advertises (param .f32) parameter declarations");
+           "extern .func only advertises (param .f32) and (param .f64) parameter declarations");
       return;
     }
     if (current().kind == TokenKind::Word) {
@@ -681,17 +698,22 @@ private:
     }
     take(TokenKind::RightParenthesis, "')'");
     const auto func_name = take(TokenKind::Word, "function name");
-    if (func_name.text != "expf") {
+    if (param_type.text == ".f32" && func_name.text != "expf") {
       fail(DiagnosticCode::PtxUnsupportedInstruction, func_name,
            "only expf is whitelisted as an extern .func target");
+      return;
+    }
+    if (param_type.text == ".f64" && func_name.text != "exp") {
+      fail(DiagnosticCode::PtxUnsupportedInstruction, param_type,
+           "only exp is whitelisted with (param .f64) declarations");
       return;
     }
     take(TokenKind::LeftParenthesis, "'('");
     take_word(".param");
     const auto argument_type = take(TokenKind::Word, "parameter type");
-    if (argument_type.text != ".f32") {
+    if (argument_type.text != param_type.text) {
       fail(DiagnosticCode::PtxUnsupportedInstruction, argument_type,
-           "extern .func expf must accept .f32");
+           "extern .func declaration must use one parameter type");
       return;
     }
     if (current().kind == TokenKind::Word) {
@@ -700,11 +722,19 @@ private:
     take(TokenKind::RightParenthesis, "')'");
     semicolon();
     if (!failed_) {
-      if (has_expf_declaration_) {
-        fail(DiagnosticCode::PtxDuplicateSymbol, func_name,
-             "extern expf is declared more than once");
+      if (func_name.text == "expf") {
+        if (has_expf_declaration_) {
+          fail(DiagnosticCode::PtxDuplicateSymbol, func_name,
+               "extern expf is declared more than once");
+        }
+        has_expf_declaration_ = true;
+      } else {
+        if (has_exp_declaration_) {
+          fail(DiagnosticCode::PtxDuplicateSymbol, func_name,
+               "extern exp is declared more than once");
+        }
+        has_exp_declaration_ = true;
       }
-      has_expf_declaration_ = true;
     }
   }
 
@@ -877,12 +907,18 @@ private:
       parse_binary_f32(opcode, Opcode::SubRnF32);
     } else if (opcode.text == "div.rn.f32") {
       parse_binary_f32(opcode, Opcode::DivRnF32);
+    } else if (opcode.text == "add.rn.f64") {
+      parse_binary_f64(opcode, Opcode::AddRnF64);
+    } else if (opcode.text == "sub.rn.f64") {
+      parse_binary_f64(opcode, Opcode::SubRnF64);
+    } else if (opcode.text == "div.rn.f64") {
+      parse_binary_f64(opcode, Opcode::DivRnF64);
     } else if (opcode.text == "abs.f32") {
       parse_unary_f32(opcode, Opcode::AbsF32);
     } else if (opcode.text == "sqrt.rn.f32") {
       parse_unary_f32(opcode, Opcode::SqrtRnF32);
     } else if (opcode.text == "call") {
-      parse_call_expf(opcode);
+      parse_call(opcode);
     } else if (opcode.text == "abs.s32") {
       parse_unary_u32(opcode, Opcode::AbsS32);
     } else if (opcode.text == "mul.rn.f32") {
@@ -893,6 +929,9 @@ private:
       parse_ternary(opcode, Opcode::FmaRnF32, DeclaredRegisterKind::F32, ValueKind::F32);
     } else if (opcode.text == "cvt.rn.f32.u32") {
       parse_conversion(opcode, Opcode::ConvertRnF32U32, DeclaredRegisterKind::F32, ValueKind::F32,
+                       DeclaredRegisterKind::B32, ValueKind::U32);
+    } else if (opcode.text == "cvt.rn.f64.u32") {
+      parse_conversion(opcode, Opcode::ConvertRnF64U32, DeclaredRegisterKind::F64, ValueKind::F64,
                        DeclaredRegisterKind::B32, ValueKind::U32);
     } else if (opcode.text == "cvt.rn.f32.s32") {
       parse_conversion(opcode, Opcode::ConvertRnF32S32, DeclaredRegisterKind::F32, ValueKind::F32,
@@ -930,9 +969,16 @@ private:
     } else if (opcode.text == "ld.global.f32") {
       parse_load_memory(opcode, Opcode::LoadGlobalF32, DeclaredRegisterKind::F32, ValueKind::F32,
                         DeclaredRegisterKind::B64, ValueKind::GlobalAddress);
+    } else if (opcode.text == "ld.global.f64") {
+      parse_load_memory(opcode, Opcode::LoadGlobalF64, DeclaredRegisterKind::F64, ValueKind::F64,
+                        DeclaredRegisterKind::B64, ValueKind::GlobalAddress);
     } else if (opcode.text == "st.global.f32") {
       parse_store_memory(opcode, Opcode::StoreGlobalF32, DeclaredRegisterKind::B64,
                          ValueKind::GlobalAddress, DeclaredRegisterKind::F32, ValueKind::F32,
+                         guard);
+    } else if (opcode.text == "st.global.f64") {
+      parse_store_memory(opcode, Opcode::StoreGlobalF64, DeclaredRegisterKind::B64,
+                         ValueKind::GlobalAddress, DeclaredRegisterKind::F64, ValueKind::F64,
                          guard);
     } else if (opcode.text == "ld.shared.u32") {
       parse_load_memory(opcode, Opcode::LoadSharedU32, DeclaredRegisterKind::B32, ValueKind::U32,
@@ -1190,11 +1236,6 @@ private:
   }
 
   void parse_call_expf(const Token& opcode) {
-    if (!has_expf_declaration_) {
-      fail(DiagnosticCode::PtxUnsupportedInstruction, opcode,
-           "call to expf requires an extern .func expf declaration");
-      return;
-    }
     take(TokenKind::LeftParenthesis, "'('");
     const auto result = take_result(DeclaredRegisterKind::F32, ValueKind::F32);
     take(TokenKind::RightParenthesis, "')'");
@@ -1207,6 +1248,11 @@ private:
         return;
       }
     }
+    if (!has_expf_declaration_) {
+      fail(DiagnosticCode::PtxUnsupportedInstruction, opcode,
+           "call to expf requires an extern .func expf declaration");
+      return;
+    }
     comma();
     take(TokenKind::LeftParenthesis, "'('");
     const auto input = take_source(DeclaredRegisterKind::F32, ValueKind::F32);
@@ -1214,6 +1260,45 @@ private:
     semicolon();
     if (!failed_ && result.has_value() && input.has_value()) {
       add_operation(Opcode::ExpF32, result->index, {input->index}, 0, false, opcode.location);
+    }
+  }
+
+  void parse_call(const Token& opcode) {
+    // Dispatch from the callee so a module that declares both expf and exp can
+    // contain either call form, regardless of register naming conventions.
+    if (current().kind == TokenKind::LeftParenthesis && peek(4).kind == TokenKind::Word &&
+        peek(4).text == "exp") {
+      parse_call_exp_f64(opcode);
+      return;
+    }
+    parse_call_expf(opcode);
+  }
+
+  void parse_call_exp_f64(const Token& opcode) {
+    if (!has_exp_declaration_) {
+      fail(DiagnosticCode::PtxUnsupportedInstruction, opcode,
+           "call to exp requires an extern .func exp declaration");
+      return;
+    }
+    take(TokenKind::LeftParenthesis, "'('");
+    const auto result = take_result(DeclaredRegisterKind::F64, ValueKind::F64);
+    take(TokenKind::RightParenthesis, "')'");
+    comma();
+    const auto callee = take(TokenKind::Word, "call target");
+    if (!failed_) {
+      if (callee.text != "exp") {
+        fail(DiagnosticCode::PtxUnsupportedInstruction, callee,
+             "only call to exp is whitelisted");
+        return;
+      }
+    }
+    comma();
+    take(TokenKind::LeftParenthesis, "'('");
+    const auto input = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
+    take(TokenKind::RightParenthesis, "')'");
+    semicolon();
+    if (!failed_ && result.has_value() && input.has_value()) {
+      add_operation(Opcode::ExpF64, result->index, {input->index}, 0, false, opcode.location);
     }
   }
 
@@ -1233,6 +1318,18 @@ private:
     const auto left = take_source(DeclaredRegisterKind::F32, ValueKind::F32);
     comma();
     const auto right = take_source(DeclaredRegisterKind::F32, ValueKind::F32);
+    semicolon();
+    if (!failed_ && result.has_value() && left.has_value() && right.has_value()) {
+      add_operation(kernel_opcode, result->index, {left->index, right->index}, 0, false,
+                    opcode.location);
+    }
+  }
+  void parse_binary_f64(const Token& opcode, Opcode kernel_opcode) {
+    const auto result = take_result(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto left = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto right = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
     semicolon();
     if (!failed_ && result.has_value() && left.has_value() && right.has_value()) {
       add_operation(kernel_opcode, result->index, {left->index, right->index}, 0, false,
@@ -1356,6 +1453,7 @@ private:
   std::unordered_map<std::string, std::size_t> labels_;
   std::vector<PendingBranch> pending_branches_;
   bool has_expf_declaration_ = false;
+  bool has_exp_declaration_ = false;
 };
 
 } // namespace
