@@ -172,10 +172,12 @@ pending launches that still reference the prior module slot, unloads the
 superseded daemon module, and releases its kernel-request artifact only after
 the replacement artifact and module have both succeeded. Registration or
 module-load failure leaves the prior materialization record untouched and
-cleans only the newly attempted objects. The focused provider fixture covers
-the initial materialization and a MATMUL-to-LINEAR switch, including final
-module and artifact teardown; this lifecycle repair does not add work to an
-unchanged warm hit.
+cleans only the newly attempted objects. The focused provider fixture injects
+one-shot failures at both boundaries, asserts the prior module/artifact
+identities remain live, retries each switch successfully, and checks that a
+repeated warm hit keeps the same identities. Final module and artifact teardown
+also remains covered; this lifecycle repair does not add work to an unchanged
+warm hit.
 
 The concat-u32 slice adds the pinned two-source contiguous `torch.cat` row.
 The provider decodes the source metadata and submits destination, two source

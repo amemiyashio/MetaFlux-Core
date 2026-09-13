@@ -70,6 +70,8 @@ typedef struct mf_cuda_fixture {
   atomic_uint injected_status;
   atomic_uint persistent_status;
   atomic_uint mismatch_next_request;
+  atomic_uint fail_next_kernel_request_register;
+  atomic_uint fail_next_module_load;
   atomic_uint argument_register_calls;
   atomic_uint argument_release_calls;
   atomic_uint live_contexts;
@@ -464,6 +466,20 @@ static uint32_t mf_test_active_kind_count(mf_cuda_fixture* fixture, uint32_t kin
   return active;
 }
 
+static uint64_t mf_test_active_kind_id(mf_cuda_fixture* fixture, uint32_t kind) {
+  uint32_t index = UINT32_C(0);
+  uint64_t id = UINT64_C(0);
+  (void)pthread_mutex_lock(&fixture->object_mutex);
+  for (index = UINT32_C(0); index < MF_TEST_OBJECT_CAPACITY; ++index) {
+    if (fixture->objects[index].active != UINT32_C(0) && fixture->objects[index].kind == kind) {
+      id = fixture->objects[index].id;
+      break;
+    }
+  }
+  (void)pthread_mutex_unlock(&fixture->object_mutex);
+  return id;
+}
+
 static mf_shared_status_v1 mf_test_resolve(mf_cuda_fixture* fixture, uint64_t id,
                                            uint64_t generation, uint32_t kind,
                                            mf_test_object** output) {
@@ -636,6 +652,9 @@ static mf_shared_status_v1 mf_test_control(void* context,
           argument == UINT64_C(0) || payload == (const uint8_t*)0 || payload_size != argument ||
           mf_client_kernel_request_validate_v1(payload, payload_size) != MF_CLIENT_CONTROL_OK) {
         status = MF_SHARED_INVALID_ARGUMENT;
+      } else if (atomic_exchange_explicit(&fixture->fail_next_kernel_request_register,
+                                          UINT32_C(0), memory_order_acq_rel) != UINT32_C(0)) {
+        status = MF_SHARED_SYSTEM_ERROR;
       } else {
         status = mf_test_add_object(fixture, MF_TEST_OBJECT_ARTIFACT, payload, payload_size,
                                     UINT64_C(0), UINT64_C(0), &response_id, &response_generation);
@@ -981,6 +1000,12 @@ static mf_shared_status_v1 mf_test_process_command(mf_cuda_fixture* fixture,
     if (status != MF_SHARED_SUCCESS) {
       return status;
     }
+    if (atomic_exchange_explicit(&fixture->fail_next_module_load, UINT32_C(0),
+                                 memory_order_acq_rel) != UINT32_C(0)) {
+      *result_id = UINT64_C(0);
+      *result_generation = UINT64_C(0);
+      return MF_SHARED_SYSTEM_ERROR;
+    }
     return mf_test_add_object(fixture, MF_TEST_OBJECT_MODULE, (const uint8_t*)0, UINT64_C(0),
                               object->id, object->generation, result_id, result_generation);
   case MF_RING_OPCODE_MODULE_UNLOAD:
@@ -1161,6 +1186,8 @@ static int mf_test_fixture_create(mf_cuda_fixture* fixture) {
   atomic_init(&fixture->injected_status, UINT32_MAX);
   atomic_init(&fixture->persistent_status, UINT32_MAX);
   atomic_init(&fixture->mismatch_next_request, UINT32_C(0));
+  atomic_init(&fixture->fail_next_kernel_request_register, UINT32_C(0));
+  atomic_init(&fixture->fail_next_module_load, UINT32_C(0));
   atomic_init(&fixture->argument_register_calls, UINT32_C(0));
   atomic_init(&fixture->argument_release_calls, UINT32_C(0));
   atomic_init(&fixture->live_contexts, UINT32_C(0));
@@ -1404,6 +1431,8 @@ int main(void) {
   uint8_t matmul_request_payload[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1U] = {0};
   uint32_t matmul_descriptor[11] = {0};
   void* matmul_parameters[14] = {0};
+  uint64_t materialized_module_id = UINT64_C(0);
+  uint64_t materialized_artifact_id = UINT64_C(0);
 
   MF_TEST_REQUIRE(setenv("METAFLUX_SOCKET", "/tmp/metaflux-provider-test-no-daemon.sock", 1) == 0 &&
                       unsetenv("CUDA_VISIBLE_DEVICES") == 0,
@@ -2269,6 +2298,10 @@ int main(void) {
                     121);
     MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1),
                     122);
+    materialized_module_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE);
+    materialized_artifact_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT);
+    MF_TEST_REQUIRE(materialized_module_id != UINT64_C(0) && materialized_artifact_id != UINT64_C(0),
+                    128);
     matmul_descriptor[0] = UINT32_C(4);
     matmul_descriptor[1] = UINT32_C(1);
     matmul_descriptor[2] = UINT32_C(0);
@@ -2280,6 +2313,19 @@ int main(void) {
     matmul_descriptor[8] = UINT32_C(2);
     matmul_descriptor[9] = UINT32_C(0x3f800000);
     matmul_descriptor[10] = UINT32_C(0);
+    atomic_store_explicit(&fixture.fail_next_kernel_request_register, UINT32_C(1),
+                          memory_order_release);
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_ERROR_UNKNOWN &&
+            atomic_load_explicit(&fixture.fail_next_kernel_request_register,
+                                 memory_order_acquire) == UINT32_C(0) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(1) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1) &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE) == materialized_module_id &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT) == materialized_artifact_id,
+        129);
     MF_TEST_REQUIRE(
         cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
                        UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
@@ -2290,6 +2336,55 @@ int main(void) {
                     125);
     MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1),
                     126);
+    MF_TEST_REQUIRE(
+        mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE) != materialized_module_id &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT) != materialized_artifact_id,
+        130);
+    materialized_module_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE);
+    materialized_artifact_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT);
+    matmul_descriptor[0] = UINT32_C(4);
+    matmul_descriptor[1] = UINT32_C(0);
+    matmul_descriptor[2] = UINT32_C(0);
+    matmul_descriptor[3] = UINT32_C(2);
+    matmul_descriptor[4] = UINT32_C(2);
+    matmul_descriptor[5] = UINT32_C(2);
+    matmul_descriptor[6] = UINT32_C(2);
+    matmul_descriptor[7] = UINT32_C(2);
+    matmul_descriptor[8] = UINT32_C(2);
+    matmul_descriptor[9] = UINT32_C(0x3f800000);
+    matmul_descriptor[10] = UINT32_C(0);
+    atomic_store_explicit(&fixture.fail_next_module_load, UINT32_C(1), memory_order_release);
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_ERROR_UNKNOWN &&
+            atomic_load_explicit(&fixture.fail_next_module_load, memory_order_acquire) ==
+                UINT32_C(0) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(1) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1) &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE) == materialized_module_id &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT) == materialized_artifact_id,
+        131);
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_SUCCESS &&
+            cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(1) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1) &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE) != materialized_module_id &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT) != materialized_artifact_id,
+        132);
+    materialized_module_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE);
+    materialized_artifact_id = mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT);
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_SUCCESS &&
+            cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_MODULE) == materialized_module_id &&
+            mf_test_active_kind_id(&fixture, MF_TEST_OBJECT_ARTIFACT) == materialized_artifact_id,
+        133);
     MF_TEST_REQUIRE(
         cuModuleUnload(module) == CUDA_SUCCESS && cuMemFree_v2(device_output) == CUDA_SUCCESS &&
             cuMemFree_v2(device_right) == CUDA_SUCCESS && cuMemFree_v2(device_left) == CUDA_SUCCESS &&
