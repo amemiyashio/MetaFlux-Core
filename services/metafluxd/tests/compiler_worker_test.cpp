@@ -177,6 +177,59 @@ configuration(std::string_view mode, const std::filesystem::path& cache_root,
                 "unknown opcode must be rejected at the worker IPC boundary");
 }
 
+[[nodiscard]] bool test_prepare_rejects_invalid_kernel_boundary(const TemporaryDirectory& temporary,
+                                                                const KernelFixture& fixture) {
+  auto invalid = fixture.kernel;
+  invalid.schema_version += 1U;
+
+  for (const std::string_view mode : {"interpreter", "cold-jit", "warm-jit", "aot"}) {
+    const auto cache_root = temporary.path() / (std::string(mode) + "-boundary-cache");
+    auto configured = configuration(mode, cache_root, temporary.path() / "missing-worker");
+    if (!expect(configured.ok(), "boundary configuration must parse")) {
+      return false;
+    }
+    metaflux::service::CpuExecutionEngine engine(std::move(*configured.configuration));
+    std::string diagnostic;
+    if (!expect(engine.initialize(diagnostic), "boundary engine must initialize")) {
+      std::cerr << diagnostic << '\n';
+      return false;
+    }
+    const auto rejected = engine.prepare(4401U, invalid, fixture.canonical);
+    const auto statistics = engine.statistics();
+    if (!expect(!rejected.ok() &&
+                    rejected.error == metaflux::service::ModulePreparationError::Malformed,
+                "an invalid Kernel IR schema must fail before module preparation") ||
+        !expect(rejected.diagnostic == "Kernel IR verification failed before module preparation",
+                "invalid Kernel IR must retain a stable boundary diagnostic") ||
+        !expect(statistics.loaded_modules == 0U && statistics.compiler_requests == 0U &&
+                    statistics.compiler_worker_launches == 0U && statistics.cache_hits == 0U &&
+                    statistics.cache_misses == 0U,
+                "invalid Kernel IR must not reach cache lookup, compiler worker, or execution")) {
+      return false;
+    }
+  }
+
+  auto configured = configuration("interpreter", temporary.path() / "mismatch-boundary-cache",
+                                  temporary.path() / "missing-worker");
+  if (!expect(configured.ok(), "mismatch boundary configuration must parse")) {
+    return false;
+  }
+  metaflux::service::CpuExecutionEngine engine(std::move(*configured.configuration));
+  std::string diagnostic;
+  if (!expect(engine.initialize(diagnostic), "mismatch boundary engine must initialize")) {
+    std::cerr << diagnostic << '\n';
+    return false;
+  }
+  const auto mismatch = engine.prepare(4401U, fixture.kernel, fixture.canonical + "\n");
+  return expect(!mismatch.ok() &&
+                    mismatch.error == metaflux::service::ModulePreparationError::Malformed,
+                "non-canonical Kernel IR text must fail before interpreter module admission") &&
+         expect(mismatch.diagnostic == "canonical Kernel IR does not match the verified kernel",
+                "canonical mismatch must retain a stable boundary diagnostic") &&
+         expect(engine.statistics().loaded_modules == 0U,
+                "canonical mismatch must not publish a prepared module");
+}
+
 [[nodiscard]] bool test_real_worker_and_warm_bypass(const TemporaryDirectory& temporary,
                                                     const KernelFixture& fixture) {
   constexpr std::uint32_t kUid = 4101U;
@@ -329,6 +382,7 @@ int main() {
     return 1;
   }
   const bool protocol = test_exp_request_protocol(*exp_fixture);
+  const bool boundary = test_prepare_rejects_invalid_kernel_boundary(temporary, *fixture);
   const bool real = test_real_worker_and_warm_bypass(temporary, *fixture) &&
                     test_real_worker_and_warm_bypass(temporary, *cast_fixture) &&
                     test_real_worker_and_warm_bypass(temporary, *exp_fixture);
@@ -339,5 +393,5 @@ int main() {
   const bool truncated = test_worker_fault(temporary, *fixture, "truncated", "printf x",
                                            "truncated or malformed", std::chrono::seconds(5));
   const bool cancelled = test_worker_cancellation(temporary, *fixture);
-  return protocol && real && crash && timeout && truncated && cancelled ? 0 : 1;
+  return protocol && boundary && real && crash && timeout && truncated && cancelled ? 0 : 1;
 }

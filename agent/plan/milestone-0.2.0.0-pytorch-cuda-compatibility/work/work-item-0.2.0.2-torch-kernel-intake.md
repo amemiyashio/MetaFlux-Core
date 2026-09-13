@@ -59,6 +59,15 @@ sum-i64 artifact sums the six 8-byte source elements from their low words:
 a wrapping u32 sum plus a wrap-carry count minus a negative-element count
 yields the exact high word for any sign mix.
 
+The daemon CPU execution engine now closes the canonical boundary for every
+execution mode. Before interpreter admission, cache lookup, compiler-worker
+spawn, or module publication, `prepare` verifies the supplied `Kernel` and
+requires its canonical serialization to match the immutable request text.
+Schema-invalid kernels and mismatched canonical text return the typed malformed
+preparation result without touching cache, worker, or executor state. This
+keeps direct daemon callers subject to the same request -> verified Kernel IR
+contract already enforced by the PTX intake path.
+
 sum-i64 is now a compiled-subset row. Its application issues two baseline
 requests — the int32-to-int64 cast-copy companion and the reduction — and the
 corpus compiled declaration therefore carries a source list: one source per
@@ -287,7 +296,7 @@ and decision-0053 remains the closed library boundary.
 - [x] Add focused handle tests for repeated live lookup, invalid module,
   malformed context index, destroyed module, stale generation, cross-module name
   collision, duplicate teardown, and capacity reuse.
-- [ ] Generalize the lane-1 request without adding CUDA, PyTorch, MLIR, LLVM, or
+- [x] Generalize the lane-1 request without adding CUDA, PyTorch, MLIR, LLVM, or
   target-specific types to the wire; validate each accepted request into
   versioned canonical Kernel IR in the daemon/compiler worker.
 - [x] Close the library-backed operator boundary in decision-0053: pinned

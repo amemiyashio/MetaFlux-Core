@@ -146,6 +146,21 @@ compile_error(backend::cpu::compiler::CompileError error) noexcept {
   return {.module = nullptr, .error = error, .diagnostic = std::move(diagnostic)};
 }
 
+[[nodiscard]] bool validate_canonical_kernel_ir(const compiler::Kernel& kernel,
+                                                std::string_view supplied,
+                                                std::string& diagnostic) {
+  const auto serialized = compiler::serialize_kernel(kernel);
+  if (!serialized.ok()) {
+    diagnostic = "Kernel IR verification failed before module preparation";
+    return false;
+  }
+  if (serialized.text != supplied) {
+    diagnostic = "canonical Kernel IR does not match the verified kernel";
+    return false;
+  }
+  return true;
+}
+
 [[nodiscard]] bool kernel_accesses_global_memory(const compiler::Kernel& kernel) noexcept {
   for (const auto& operation : kernel.operations) {
     switch (operation.opcode) {
@@ -341,6 +356,11 @@ PrepareModuleResult CpuExecutionEngine::prepare(std::uint32_t peer_uid,
                                                 std::string canonical_kernel_ir,
                                                 std::stop_token cancellation) {
   try {
+    std::string boundary_diagnostic;
+    if (!validate_canonical_kernel_ir(kernel, canonical_kernel_ir, boundary_diagnostic)) {
+      return preparation_failure(ModulePreparationError::Malformed,
+                                 std::move(boundary_diagnostic));
+    }
     const bool accesses_global_memory = kernel_accesses_global_memory(kernel);
     if (cancellation.stop_requested()) {
       return preparation_failure(ModulePreparationError::System, "module preparation cancelled");
