@@ -60,6 +60,10 @@
    "arange-start-i64",
    "arange-step-i64",
    "arange-negstep-i64",
+   "arange-large-start-i64",
+   "arange-large-negative-start-i64",
+   "arange-large-step-i64",
+   "arange-large-negstep-i64",
    "exp-f32",
    "clamp-min-i32",
    "exp-f64",
@@ -888,6 +892,74 @@
      6,
      4,
      2
+    ]
+   },
+   "expected_requests": [
+    "baseline:arange-i64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+   }
+  },
+  {
+   "id": "arange-large-start-i64",
+   "oracle": {
+    "kind": "i64-exact",
+    "expected": [
+     9223372036854775804,
+     9223372036854775805,
+     9223372036854775806
+    ]
+   },
+   "expected_requests": [
+    "baseline:arange-i64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+   }
+  },
+  {
+   "id": "arange-large-negative-start-i64",
+   "oracle": {
+    "kind": "i64-exact",
+    "expected": [
+     -9223372036854775807,
+     -9223372036854775806,
+     -9223372036854775805
+    ]
+   },
+   "expected_requests": [
+    "baseline:arange-i64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+   }
+  },
+  {
+   "id": "arange-large-step-i64",
+   "oracle": {
+    "kind": "i64-exact",
+    "expected": [
+     4294967295,
+     8589934592,
+     12884901889
+    ]
+   },
+   "expected_requests": [
+    "baseline:arange-i64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+   }
+  },
+  {
+   "id": "arange-large-negstep-i64",
+   "oracle": {
+    "kind": "i64-exact",
+    "expected": [
+     -1,
+     -4294967298,
+     -8589934595
     ]
    },
    "expected_requests": [

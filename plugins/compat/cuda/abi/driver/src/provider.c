@@ -7929,6 +7929,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         normalized_extra[3] = (uint32_t)(step >> 32U);
       }
       normalized_entry_total = UINT32_C(8);
+      normalized_output_element_size = UINT32_C(8);
+      normalized_buffer_element_counts[0] = normalized_element_count;
       if (normalized_element_count == UINT32_C(0) ||
           normalized_pointers[0] == (CUdeviceptr)0) {
         mf_cuda_queue_unlock();

@@ -80,10 +80,11 @@ two's-complement int64 as low and high words (the high word is
 start_hi + index*step_hi + hi(index*step_lo) modulo 2^32 through the dialect's
 `mul.hi.u32` unsigned high-product form), so every int64 start/step pair is
 admitted with stock-functor wrapping semantics. The provider admits the full
-functor domain with a positive element count and a non-null destination; the
+functor domain with a positive element count and a non-null destination, and
+checks the destination as an eight-byte int64 buffer before submission; the
 explicit range is therefore the complete int64 {start, step} space with a u32
-element count, exercised by the zero-start, positive-start, positive-step and
-negative-step corpus rows.
+element count, exercised by zero and signed boundary starts plus positive and
+negative steps that cross the 32-bit word boundary.
 
 The two softmax cases joined the compiled subset together with the dialect
 form they need: the Kernel IR had no float select, so `selp.f32` (f32, f32,
@@ -97,8 +98,8 @@ guarded quotient with the pinned profile's bit-exact arithmetic order.
 
 | Corpus metric | Count |
 | --- | --- |
-| Supported cases | 46 |
-| Compiled cases | 46 |
+| Supported cases | 50 |
+| Compiled cases | 50 |
 | Unique compiled PTX sources | 43 |
 | Cases outside compiled subset | 0 |
 | Classified gaps | 0 |
