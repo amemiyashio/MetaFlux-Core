@@ -881,7 +881,14 @@ static mf_shared_status_v1 mf_test_launch(mf_cuda_fixture* fixture,
     return status;
   }
   if (argument_block->byte_count != sizeof(arguments)) {
-    return MF_SHARED_MALFORMED;
+    const mf_argument_block_header_v1* header =
+        (const mf_argument_block_header_v1*)argument_block->bytes;
+    if (header->entry_count <= UINT32_C(4)) {
+      return MF_SHARED_MALFORMED;
+    }
+    /* Profile materialization tests use the larger normalized matmul block;
+       the fixture only needs to acknowledge its successful daemon launch. */
+    return MF_SHARED_SUCCESS;
   }
   (void)module;
   (void)memcpy(&arguments, argument_block->bytes, sizeof(arguments));
@@ -1394,6 +1401,9 @@ int main(void) {
   int concurrent_device_count = -1;
   CUresult concurrent_count_result = CUDA_ERROR_UNKNOWN;
   int synchronization_join_result = -1;
+  uint8_t matmul_request_payload[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1U] = {0};
+  uint32_t matmul_descriptor[11] = {0};
+  void* matmul_parameters[14] = {0};
 
   MF_TEST_REQUIRE(setenv("METAFLUX_SOCKET", "/tmp/metaflux-provider-test-no-daemon.sock", 1) == 0 &&
                       unsetenv("CUDA_VISIBLE_DEVICES") == 0,
@@ -2207,6 +2217,100 @@ int main(void) {
   context = (CUcontext)0;
   module = (CUmodule)0;
   function = (CUfunction)0;
+  device_left = (CUdeviceptr)0;
+  device_right = (CUdeviceptr)0;
+  device_output = (CUdeviceptr)0;
+  {
+    mf_client_kernel_request_v1* request =
+        (mf_client_kernel_request_v1*)matmul_request_payload;
+    uint32_t descriptor_index = UINT32_C(0);
+    mf_client_kernel_request_init_v1(
+        request, MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1,
+        MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+        sizeof(matmul_request_payload));
+    matmul_request_payload[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1] = UINT8_C(0x7f);
+    for (descriptor_index = UINT32_C(0); descriptor_index < 11U; ++descriptor_index) {
+      matmul_parameters[descriptor_index + 3U] = &matmul_descriptor[descriptor_index];
+    }
+    matmul_descriptor[0] = UINT32_C(4);
+    matmul_descriptor[1] = UINT32_C(0);
+    matmul_descriptor[2] = UINT32_C(0);
+    matmul_descriptor[3] = UINT32_C(2);
+    matmul_descriptor[4] = UINT32_C(2);
+    matmul_descriptor[5] = UINT32_C(2);
+    matmul_descriptor[6] = UINT32_C(2);
+    matmul_descriptor[7] = UINT32_C(2);
+    matmul_descriptor[8] = UINT32_C(2);
+    matmul_descriptor[9] = UINT32_C(0x3f800000);
+    matmul_descriptor[10] = UINT32_C(0);
+    MF_TEST_REQUIRE(
+        setenv("CUDA_VISIBLE_DEVICES", "0", 1) == 0 &&
+            mf_cuda_provider_test_install_transport_v1(&transport) == 0 &&
+            cuInit(UINT32_C(0)) == CUDA_SUCCESS &&
+            cuDeviceGet(&device, 0) == CUDA_SUCCESS &&
+            cuCtxCreate_v2(&context, UINT32_C(0), device) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&device_left, sizeof(left_values)) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&device_right, sizeof(right_values)) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&device_output, sizeof(output_values)) == CUDA_SUCCESS &&
+            cuModuleLoadData(&module, matmul_request_payload) == CUDA_SUCCESS &&
+            cuModuleGetFunction(&function, module, "metaflux_cublas_sgemm_f32") == CUDA_SUCCESS,
+        118);
+    matmul_parameters[0] = &device_output;
+    matmul_parameters[1] = &device_left;
+    matmul_parameters[2] = &device_right;
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_SUCCESS,
+        119);
+    MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 120);
+    MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(1),
+                    121);
+    MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1),
+                    122);
+    matmul_descriptor[0] = UINT32_C(4);
+    matmul_descriptor[1] = UINT32_C(1);
+    matmul_descriptor[2] = UINT32_C(0);
+    matmul_descriptor[3] = UINT32_C(2);
+    matmul_descriptor[4] = UINT32_C(2);
+    matmul_descriptor[5] = UINT32_C(3);
+    matmul_descriptor[6] = UINT32_C(3);
+    matmul_descriptor[7] = UINT32_C(3);
+    matmul_descriptor[8] = UINT32_C(2);
+    matmul_descriptor[9] = UINT32_C(0x3f800000);
+    matmul_descriptor[10] = UINT32_C(0);
+    MF_TEST_REQUIRE(
+        cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                       UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, matmul_parameters,
+                       (void**)0) == CUDA_SUCCESS,
+        123);
+    MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 124);
+    MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(1),
+                    125);
+    MF_TEST_REQUIRE(mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(1),
+                    126);
+    MF_TEST_REQUIRE(
+        cuModuleUnload(module) == CUDA_SUCCESS && cuMemFree_v2(device_output) == CUDA_SUCCESS &&
+            cuMemFree_v2(device_right) == CUDA_SUCCESS && cuMemFree_v2(device_left) == CUDA_SUCCESS &&
+            cuCtxDestroy_v2(context) == CUDA_SUCCESS &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_MODULE) == UINT32_C(0) &&
+            mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(0),
+        127);
+  }
+  context = (CUcontext)0;
+  module = (CUmodule)0;
+  function = (CUfunction)0;
+  device_left = (CUdeviceptr)0;
+  device_right = (CUdeviceptr)0;
+  device_output = (CUdeviceptr)0;
+  argument_register_calls =
+      atomic_load_explicit(&fixture.argument_register_calls, memory_order_relaxed);
+
+  mf_cuda_provider_test_reset_v1();
+  context = (CUcontext)0;
+  module = (CUmodule)0;
+  function = (CUfunction)0;
   stream = (CUstream)0;
   device_left = (CUdeviceptr)0;
   device_right = (CUdeviceptr)0;
@@ -2229,12 +2333,12 @@ int main(void) {
                          (void**)0) == CUDA_SUCCESS &&
           cuStreamSynchronize(stream) == CUDA_SUCCESS &&
           atomic_load_explicit(&fixture.argument_register_calls, memory_order_relaxed) ==
-              argument_register_calls + UINT32_C(2) &&
+              argument_register_calls + UINT32_C(1) &&
           mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARGUMENT_BLOCK) == UINT32_C(1),
       116);
   mf_cuda_provider_test_reset_v1();
   MF_TEST_REQUIRE(atomic_load_explicit(&fixture.argument_release_calls, memory_order_relaxed) ==
-                          argument_register_calls + UINT32_C(2) &&
+                          argument_register_calls + UINT32_C(1) &&
                       mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARGUMENT_BLOCK) ==
                           UINT32_C(0),
                   117);

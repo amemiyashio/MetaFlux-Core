@@ -4378,6 +4378,37 @@ static CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_obj
   return result;
 }
 
+/* Retire one superseded profile materialization without touching the live
+   provider module record or its argument cache. The module reference drain is
+   required because pending launches identify the provider module slot, even
+   after a newer daemon module has been loaded for the same slot. */
+static CUresult mf_cuda_retire_materialized_variant_locked(
+    uint32_t module_index, uint32_t module_generation, uint64_t remote_id,
+    uint64_t remote_generation, uint64_t artifact_id, uint64_t artifact_generation) {
+  mf_client_completion_v1 completion = {0};
+  mf_cuda_command command = {MF_CUDA_COMMAND_MODULE_UNLOAD, remote_id,
+                             {remote_generation, 0, 0, 0}, UINT32_C(0)};
+  CUresult result = CUDA_SUCCESS;
+
+  if (remote_id != UINT64_C(0) && remote_generation != UINT64_C(0)) {
+    result = mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MODULE, module_index,
+                                             module_generation);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    result = mf_cuda_submit_locked(&command, &completion);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
+  if (artifact_id != UINT64_C(0) && artifact_generation != UINT64_C(0)) {
+    result = mf_cuda_control_locked(MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, UINT16_C(0),
+                                    artifact_id, artifact_generation, (const void*)0,
+                                    UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+  }
+  return result;
+}
+
 static CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* record) {
   mf_client_completion_v1 completion;
   mf_cuda_command command = {MF_CUDA_COMMAND_FREE, 0, {0, 0, 0, 0}, 0};
@@ -6285,6 +6316,14 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
   uint64_t artifact_generation = UINT64_C(0);
   CUresult result = CUDA_SUCCESS;
   uint32_t materialized_variant = UINT32_C(0);
+  const uint64_t previous_remote_id =
+      module_record != (mf_cuda_object*)0 ? module_record->remote_id : UINT64_C(0);
+  const uint64_t previous_remote_generation =
+      module_record != (mf_cuda_object*)0 ? module_record->remote_generation : UINT64_C(0);
+  const uint64_t previous_artifact_id =
+      module_record != (mf_cuda_object*)0 ? module_record->materialized_id : UINT64_C(0);
+  const uint64_t previous_artifact_generation =
+      module_record != (mf_cuda_object*)0 ? module_record->materialized_generation : UINT64_C(0);
 
   if (module_record == (mf_cuda_object*)0) {
     return CUDA_ERROR_INVALID_HANDLE;
@@ -6317,8 +6356,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     }
     return CUDA_SUCCESS;
   }
-  /* An operation switch replaces the module/artifact ids in place; the
-     superseded daemon objects leak until the context tears down. */
+  /* An operation switch keeps the prior materialization live until the new
+     artifact and daemon module have both completed successfully. */
   if ((mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_KERNEL_REQUEST_V1) ==
       UINT64_C(0)) {
     return CUDA_ERROR_NOT_SUPPORTED;
@@ -6368,6 +6407,38 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
               (unsigned long long)artifact_id, (unsigned long long)artifact_generation,
               (unsigned long long)completion.result_id,
               (unsigned long long)completion.result_generation);
+    }
+    {
+      const uint64_t retired_remote_id =
+          previous_remote_id == completion.result_id &&
+                  previous_remote_generation == completion.result_generation
+              ? UINT64_C(0)
+              : previous_remote_id;
+      const uint64_t retired_remote_generation = retired_remote_id == UINT64_C(0)
+                                                      ? UINT64_C(0)
+                                                      : previous_remote_generation;
+      const uint64_t retired_artifact_id =
+          previous_artifact_id == artifact_id &&
+                  previous_artifact_generation == artifact_generation
+              ? UINT64_C(0)
+              : previous_artifact_id;
+      const uint64_t retired_artifact_generation = retired_artifact_id == UINT64_C(0)
+                                                       ? UINT64_C(0)
+                                                       : previous_artifact_generation;
+      const CUresult retire_result = mf_cuda_retire_materialized_variant_locked(
+          module_record->aux, module_record->generation, retired_remote_id,
+          retired_remote_generation, retired_artifact_id, retired_artifact_generation);
+      if (retire_result != CUDA_SUCCESS) {
+        if (mf_cuda_entry_trace_enabled() != 0) {
+          fprintf(stderr,
+                  "MF_PYTORCH_BASELINE_RETIRE module=%llu/%llu artifact=%llu/%llu rc=%d\n",
+                  (unsigned long long)retired_remote_id,
+                  (unsigned long long)retired_remote_generation,
+                  (unsigned long long)retired_artifact_id,
+                  (unsigned long long)retired_artifact_generation, (int)retire_result);
+        }
+        return retire_result;
+      }
     }
     return CUDA_SUCCESS;
   }

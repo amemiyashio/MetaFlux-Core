@@ -5,7 +5,7 @@ milestone: milestone-0.2.0.0
 status: Active
 area: compiler-cpu
 depends_on: [work-item-0.2.0.1]
-updated: 2026-09-11
+updated: 2026-09-13
 ---
 
 # PyTorch CUDA CPU Profile
@@ -166,6 +166,16 @@ variant identities match. The real-client frontier gate binds that count to
 cannot be hidden behind a successful result. Tracing is disabled by default;
 the identity check remains the existing early-return path and performs no
 daemon registration or tensor execution.
+
+When a profile operation or shape variant changes, the provider now drains
+pending launches that still reference the prior module slot, unloads the
+superseded daemon module, and releases its kernel-request artifact only after
+the replacement artifact and module have both succeeded. Registration or
+module-load failure leaves the prior materialization record untouched and
+cleans only the newly attempted objects. The focused provider fixture covers
+the initial materialization and a MATMUL-to-LINEAR switch, including final
+module and artifact teardown; this lifecycle repair does not add work to an
+unchanged warm hit.
 
 The concat-u32 slice adds the pinned two-source contiguous `torch.cat` row.
 The provider decodes the source metadata and submits destination, two source
