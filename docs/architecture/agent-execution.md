@@ -217,7 +217,9 @@ transaction. It supplies neither authorization nor product-completion evidence.
 Authority scanning skips this directory, and staged contents are rejected even
 when force-added.
 Build and product-test artifacts remain under root `tmp/`. Git preserves prior
-committed facts; no process archive or duplicate route database exists.
+committed facts; no process archive or duplicate route database exists. A
+committed operation remains current `waiting-for-context` state until an
+application-supplied context is consumed.
 
 ## Worker Contract
 
@@ -299,11 +301,42 @@ The common Git lock serializes transitions, and expected input checks detect
 concurrent changes. Pre-commit recovery restores only transaction-owned bytes
 and modes, preserving external edits. Lost pre-commit state requires renewed
 review and evaluation. Post-commit recovery validates Git records and restores
-only publication/handoff. Temporary flags never create authorization.
+only publication or the structured `waiting-for-context` handoff. Temporary
+flags never create authorization.
 
 [$main](../../agent/skills/main/SKILL.md) skill continues next work when the application already supplied a matching
 context. Otherwise it emits the precise tuple, lane, full base, objective, and
 checks required for allocation; scripts do not allocate that context.
+
+## Handoff Continuity (decision-0063)
+
+After a candidate, Batch acceptance, maintenance delivery, or Epoch publication
+reaches its commit boundary, the controller persists a structured
+`waiting-for-context` record instead of closing the operation as `complete`.
+The record binds the source workflow and committed tip to an application-owned
+next context. Product contexts carry the exact Epoch, Batch, Iteration, lane,
+base, objective and Exit Gate; non-product contexts carry an exact base and a
+reason for application selection.
+
+Inspection exposes the record and says that no checks, compilation, or
+repository edits are scheduled while waiting. `begin` accepts only a matching
+kind, base and assignment, so a stale candidate cannot silently retarget a new
+lane. The controller never allocates a context. Explicit Epoch governance may
+supersede a committed waiting record after preserving its delivery; ordinary
+recovery resumes publication or validates the same handoff without rerunning
+completed evidence.
+
+Rationale: the former handoff event changed the ignored operation state to a
+terminal `complete` value and retained only free-form text. The Goal therefore
+looked paused after a delivery, and a later Agent could infer or repeatedly
+recreate work instead of receiving a durable next assignment. A typed waiting
+record makes the queue observable while retaining the no-fabricated-context and
+application-ownership boundaries.
+
+Verification exercises automatic handoff creation at local delivery and
+publication, exact context matching and rejection, immutable reinspection,
+post-compact rule reload, and explicit Epoch supersession. It does not invoke a
+product or PyTorch suite while the operation is waiting.
 
 ## Scope Recovery (decision-0058)
 

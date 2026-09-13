@@ -18,7 +18,8 @@ A staging-only delivery rejection goes directly back to [$deliver](../deliver/SK
 Use `main.py resume` for interrupted work, not missing git add.
 Lost pre-commit state needs new review and actual checks. A committed operation
 recovers from its exact Git workflow record; `resume --revision FULL_COMMIT`
-restores publication/handoff without new implementation, acceptance or tests.
+restores publication or the structured `waiting-for-context` handoff without
+new implementation, acceptance or tests.
 
 Use `rescope` for necessary omitted companion paths within the existing task.
 An explicitly confirmed Epoch may `supersede` an uncommitted operation after

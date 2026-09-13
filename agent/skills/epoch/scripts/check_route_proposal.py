@@ -119,7 +119,10 @@ def validate_graph(route: Any) -> None:
     )
     if unresolved:
         raise ProposalError(f"unresolved route dependencies: {unresolved}")
-    cycle = find_cycle(graph)
+    try:
+        cycle = find_cycle(graph)
+    except RecursionError as error:
+        raise ProposalError("the route DAG exceeds the cycle-detection depth limit") from error
     if cycle is not None:
         raise ProposalError(f"route DAG contains a cycle: {' -> '.join(cycle)}")
 

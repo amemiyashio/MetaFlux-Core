@@ -4,7 +4,8 @@ Run commands through the clean Nix entry. Read the current request and inspect
 its recovery token before selecting an action.
 
 `resume [--revision FULL_COMMIT]` rechecks exact context. A validated committed
-workflow record restores publication/handoff of that same commit. Unrelated
+workflow record restores publication or the structured `waiting-for-context`
+handoff of that same commit. Unrelated
 HEAD changes require a new application base. Before commit, lost state or stale
 content requires fresh scope review and verification; do not infer acceptance.
 

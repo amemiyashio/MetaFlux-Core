@@ -170,16 +170,26 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertFalse(ws.local_path(self.root, "rules.json").exists())
         self.assertIn("additionalContext", self.denied(self.controller("step", "prepared")))
         self.assertEqual(self.invoke(self.controller("step", "prepared")), {})
-        for stage in ("review", "evaluation", "delivery", "complete"):
+        for stage in ("review", "evaluation", "delivery", "waiting-for-context", "complete"):
             self.activate(stage)
             self.denied(self.event())
 
-    def test_changed_rule_requires_another_full_load(self) -> None:
+    def test_in_scope_rule_edits_flow_while_out_of_scope_edits_reload(self) -> None:
         self.activate()
         self.prime()
-        path = self.root / "agent/skills/main/SKILL.md"
-        path.write_text(path.read_text() + "New rule body.\n")
-        self.assertIn("New rule body.", self.denied(self.event())["additionalContext"])
+        in_scope = self.root / "agent/skills/main/SKILL.md"
+        in_scope.write_text(in_scope.read_text() + "New rule body.\n")
+        # In-scope rule drift is the governed edit itself: no reload, the write flows.
+        self.assertEqual(self.invoke(self.event()), {})
+        # AGENTS.md is outside this operation's declared scope: its drift is
+        # denied at the state boundary with a rescope-directed reason and stays
+        # denied until the drift is reverted or the scope is amended.
+        agents = self.root / "AGENTS.md"
+        governed = agents.read_text()
+        agents.write_text(governed + "Unscoped rule drift.\n")
+        for _ in range(2):
+            self.assertIn("outside the declared file scope", self.denied(self.event())["permissionDecisionReason"])
+        agents.write_text(governed)
         self.assertEqual(self.invoke(self.event()), {})
 
     def test_context_cannot_borrow_parent_or_previous_turn_receipt(self) -> None:
@@ -208,13 +218,17 @@ class ToolGateScenarios(unittest.TestCase):
     def test_compaction_preserves_no_state_read_only_and_complete_records(self) -> None:
         self.invoke({"hook_event_name": "PostCompact"})
         self.assertFalse((self.root / "agent/tmp").exists())
-        for stage, kind in (("implementation", "read-only"), ("complete", "maintenance")):
+        for stage, kind in (("implementation", "read-only"), ("waiting-for-context", "maintenance"),
+                            ("complete", "maintenance")):
             state = self.activate(stage, kind=kind)
             binding_path = ws.local_path(self.root, "hook-context.json")
             ws.atomic_json(binding_path, {"fixture": "untouched"})
             saved = binding_path.read_bytes()
             self.invoke({"hook_event_name": "PostCompact"})
-            self.assertEqual(binding_path.read_bytes(), saved)
+            if stage == "waiting-for-context":
+                self.assertFalse(binding_path.exists())
+            else:
+                self.assertEqual(binding_path.read_bytes(), saved)
             self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json")), state)
 
     def test_targets_include_rename_destination_and_symlink_resolution(self) -> None:
@@ -379,6 +393,8 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertIn("additionalContext", self.denied(handoff))
         gate.controller.require_rules(self.root, state)
         self.assertEqual(self.invoke(handoff), {})
+        gate.controller.step(self.root, "handoff", {})
+        self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json"))["stage"], "waiting-for-context")
 
     def test_output_limit_issues_no_partial_receipt(self) -> None:
         self.activate()
@@ -401,6 +417,37 @@ class ToolGateScenarios(unittest.TestCase):
                                 env=ws.environment(self.root), cwd=self.root)
         self.assertEqual(output.returncode, 2)
         self.assertEqual(output.stdout, "")
+
+    def test_mid_edit_gate_modules_fail_closed_instead_of_crashing(self) -> None:
+        source_root = Path(gate.__file__).resolve().parents[4]
+        sandbox = Path(self.temp.name) / "checkout"
+        for relative in ("agent/lib/workflow_state.py", "agent/lib/rule_loading.py", "agent/lib/stage_rules.py",
+                         "tools/agent_diagnostics.py"):
+            target = sandbox / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text((source_root / relative).read_text(), encoding="utf-8")
+        scripts = sandbox / "agent/skills/main/scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "tool_gate.py").write_text(Path(gate.__file__).read_text(), encoding="utf-8")
+        for broken in ("raise ImportError('fixture: controller unavailable')\n", "def broken(:\n"):
+            with self.subTest(broken=broken.strip()):
+                (scripts / "main.py").write_text(broken, encoding="utf-8")
+                output = subprocess.run([sys.executable, "-B", str(scripts / "tool_gate.py"), "--root", str(self.root)],
+                                        input=json.dumps(self.event()), text=True, capture_output=True,
+                                        env=ws.environment(self.root), cwd=self.root)
+                self.assertEqual(output.returncode, 0)
+                response = json.loads(output.stdout)
+                self.assertEqual(response["hookSpecificOutput"]["permissionDecision"], "deny", output.stderr)
+                self.assertIn("mid-edit", response["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertIn("workflow.tool-precondition", output.stderr)
+                self.assertEqual((self.root / "product.txt").read_text(), "baseline\n")
+
+    def test_unexpected_gate_errors_deny_instead_of_crashing(self) -> None:
+        self.activate()
+        with patch.object(gate.controller, "validate_state", side_effect=RuntimeError("fixture unexpected fault")):
+            response = self.denied(self.event())
+        self.assertIn("fixture unexpected fault", response["permissionDecisionReason"])
+        self.assertEqual((self.root / "product.txt").read_text(), "baseline\n")
 
 
 if __name__ == "__main__":

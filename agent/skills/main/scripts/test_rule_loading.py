@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/skills/main/scripts"))
 import main as controller
 import rule_loading as rules
+import stage_rules
 import test_workflow_state as fixture
 import workflow_state as ws
 
@@ -88,6 +89,11 @@ class RuleLoadingTests(unittest.TestCase):
         self.assertEqual(repaired["action_card"]["action"], "implement")
         self.assertFalse(repaired["action_card"]["rules_current"])
 
+    def test_waiting_handoff_is_a_stage_action_without_an_implementation_command(self):
+        self.assertEqual(stage_rules.action_for("maintenance", {"stage": "waiting-for-context"}), "handoff")
+        self.assertEqual(stage_rules.DONE["handoff"].split(";")[0],
+                         "The exact next assignment is reused or requested from the application")
+
     def test_boolean_marker_is_not_rule_evidence(self):
         controller.begin(self.root, fixture.request(self.root))
         ws.atomic_json(ws.local_path(self.root, "rules.json"), {"loaded": True})
@@ -109,6 +115,30 @@ class RuleLoadingTests(unittest.TestCase):
             controller.step(self.root, "evaluate", {})
         controller.step(self.root, "review", {"summary": "Reviewed changed fixture rule"})
         self.assertEqual(controller.step(self.root, "evaluate", {})["stage"], "delivery")
+
+    def test_in_scope_rule_drift_tolerated_only_before_review(self):
+        task = fixture.request(self.root)
+        task["allowed_paths"].append("AGENTS.md")
+        controller.begin(self.root, task)
+        fixture.prepare(self.root)
+        fixture.load_operation_rules(self.root, action="implement")
+        agents = self.root / "AGENTS.md"
+        agents.write_text(agents.read_text() + "\nGoverned implementation drift.\n")
+        certificate = rules.current(self.root, kind="maintenance", action="implement")
+        self.assertIn("AGENTS.md", certificate["tolerated"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            controller.load_rules(self.root, action="review")
+        self.assertNotIn("AGENTS.md", rules.current(self.root, kind="maintenance", action="review")["tolerated"])
+        agents.write_text(agents.read_text() + "\nPost-review drift.\n")
+        with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
+            rules.current(self.root, kind="maintenance", action="review")
+
+    def test_out_of_scope_rule_drift_still_demands_reload(self):
+        self.load()
+        agents = self.root / "AGENTS.md"
+        agents.write_text(agents.read_text() + "\nUnscoped rule drift.\n")
+        with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
+            rules.current(self.root)
 
     def test_mode_change_invalidates_loaded_rule(self):
         self.load()
@@ -151,11 +181,19 @@ class RuleLoadingTests(unittest.TestCase):
             "transports/cdev/": "linux-device-driver-uapi",
             "runtime/core/src/lifecycle.cpp": "device-lifecycle-resilience",
             "flake.lock": "manage-toolchain",
+            "plugins/backend/gpu/src/gpu_passthrough.cpp": "cuda-driver-abi-compatibility",
+            "transports/memfd/worker/src/memfd_worker.cpp": "daemon-execution-runtime",
+            "tests/kernel/kunit/mf_cdev_generation_test.c": "linux-device-driver-uapi",
+            "tests/transport/test-vfio-user-profile.py": "gpu-virtualization-vfio-user",
+            "tests/performance/cpu_fma_throughput.c": "cpu-backend-performance",
+            "packaging/deb/control": "process-activation",
         }
         for path, skill in cases.items():
             with self.subTest(path=path):
                 self.assertIn(skill, rules.required(fixture.SOURCE_ROOT, "iteration", [path]))
         self.assertEqual(rules.required(fixture.SOURCE_ROOT, "maintenance", ["tools/check-agent-state.py"]), ["main"])
+        # Workflow-owned meta content deliberately selects no domain specialist.
+        self.assertEqual(rules.required(fixture.SOURCE_ROOT, "epoch", ["agent/lib/stage_rules.py"]), ["main", "epoch"])
 
     def test_exact_new_and_removed_skill_paths_keep_a_usable_workflow(self):
         old = self.root / "agent/skills/retired/SKILL.md"

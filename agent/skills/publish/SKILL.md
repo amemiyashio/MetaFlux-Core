@@ -22,4 +22,6 @@ from an unstaged tree. Keep the pinned destination and governed transport.
 Completion: report the full published and observed remote main revisions, with
 equality or actual ancestry proof. Failure preserves the same commit and uses
 [$recover](../recover/SKILL.md) skill; it does not repeat acceptance or commit.
-Follow the handoff action card after successful publication.
+Successful publication records a structured `waiting-for-context` handoff.
+Follow that action card only when the application supplies or reuses its exact
+next base and assignment; it does not start another check automatically.

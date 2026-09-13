@@ -19,14 +19,23 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/skills/main/scripts"))
-import main as controller
-import rule_loading
-import stage_rules
-import workflow_state as ws
+try:
+    import main as controller
+    import rule_loading
+    import stage_rules
+    import workflow_state as ws
+except Exception as error:  # Governed modules may be mid-edit inside a governance operation.
+    controller = rule_loading = stage_rules = ws = None
+    _IMPORT_ERROR = f"{type(error).__name__}: {error}"
+else:
+    _IMPORT_ERROR = None
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools"))
-from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
+try:
+    from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
+except Exception:  # The diagnostics helper obeys the same governed-tree rule.
+    emit_diagnostics = task_stop_error = None
 
 MAX_CONTEXT_BYTES = 128 * 1024
 MAIN_SCRIPT = "agent/skills/main/scripts/main.py"
@@ -60,7 +69,7 @@ EVENT_STAGES = {
     "evaluate": {"evaluation"},
     "deliver": {"delivery"},
     "publish": {"publication"},
-    "handoff": {"handoff"},
+    "handoff": {"handoff", "waiting-for-context"},
     "repair": {"implementation", "review", "evaluation", "delivery"},
 }
 
@@ -339,6 +348,10 @@ def result(reason: str | None = None, context: str | None = None) -> dict[str, A
 
 
 def diagnostic(reason: str) -> None:
+    if emit_diagnostics is None or task_stop_error is None:
+        print(json.dumps({"schema_version": 1, "level": "error", "code": "workflow.tool-precondition",
+                          "source": "main/tool-gate", "summary": reason}), stream=sys.stderr)
+        return
     emit_diagnostics((task_stop_error(
         code="workflow.tool-precondition", source="main/tool-gate",
         summary="The tool call needs current workflow and loaded-rule evidence.",
@@ -357,7 +370,11 @@ def ensure_rules(root: Path, event: dict[str, Any], state: dict[str, Any], actio
     paths = () if state.get("commit") else request.get("allowed_paths", ())
     if action == "integration":
         sys.path.insert(0, str(ROOT / "agent/skills/batch/scripts"))
-        import batch
+        try:
+            import batch
+        except Exception as error:
+            raise ws.WorkflowError("The batch integration module is unavailable, possibly mid-edit by the "
+                                   f"current operation: {type(error).__name__}: {error}") from error
         document = ws.read_json(Path(delivery))
         batch.integration_context(root, document)
         kind, expected_base = "integration", document["base_revision"]
@@ -397,7 +414,7 @@ def lifecycle(root: Path, event: dict[str, Any]) -> dict[str, Any]:
         if state_path.is_file():
             state = ws.read_json(state_path)
             if (state.get("request", {}).get("kind") in {"maintenance", "iteration", "batch", "epoch"}
-                    and state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery", "publication", "handoff"}):
+                    and state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery", "publication", "handoff", "waiting-for-context"}):
                 binding = ws.local_path(root, "hook-context.json")
                 if binding.exists():
                     binding.unlink()
@@ -450,13 +467,24 @@ def pre_tool(root: Path, event: dict[str, Any]) -> dict[str, Any]:
 
 def handle(root: Path, event: dict[str, Any]) -> dict[str, Any]:
     root = root.resolve()
+    if _IMPORT_ERROR is not None:
+        # Fail closed: with the governed modules unavailable no event can be
+        # classified or authorized, so every event receives a readable denial
+        # instead of a crashed hook process.
+        reason = ("The workflow gate modules are unavailable, possibly mid-edit by the "
+                  "current operation: " + _IMPORT_ERROR)
+        diagnostic(reason)
+        if isinstance(event, dict) and event.get("hook_event_name") != "PreToolUse":
+            return {"systemMessage": "MetaFlux workflow gate modules need repair; resolve the "
+                                     "editing state of agent/lib and agent/skills/main/scripts before the next write."}
+        return result(reason)
     try:
         ws.require(isinstance(event, dict), "Hook input must be one JSON object")
         if event.get("hook_event_name") != "PreToolUse":
             return lifecycle(root, event)
         return pre_tool(root, event)
-    except (ws.WorkflowError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        diagnostic(str(error))
+    except Exception as error:  # Any unexpected gate fault must deny, never crash the hook.
+        diagnostic(f"{type(error).__name__}: {error}")
         if isinstance(event, dict) and event.get("hook_event_name") != "PreToolUse":
             return {"systemMessage": "MetaFlux lifecycle inspection needs repair; use $main skill (main.py inspect) before the next write."}
         return result(str(error))

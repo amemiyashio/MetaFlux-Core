@@ -22,6 +22,7 @@ SCRIPT = Path(__file__).resolve()
 REPOSITORY_HINT = SCRIPT.parents[4]
 SKILL_ROOT = SCRIPT.parents[1]
 POLICY_PATH = SKILL_ROOT / "transport.json"
+COMMITTED_POLICY_PATH = "agent/skills/publish/transport.json"
 TOPOLOGY_CHECKER_PATH = (
     SCRIPT.parents[2] / "prepare" / "scripts" / "check_git_topology.py"
 )
@@ -88,14 +89,14 @@ class TransportPolicy:
     ssh_options: tuple[str, ...]
 
     @classmethod
-    def load(cls, path: Path = POLICY_PATH) -> "TransportPolicy":
+    def parse(cls, text: str, source: str) -> "TransportPolicy":
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            value = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise publish_error(
                 code="git-publish.policy-invalid",
                 summary="The canonical push transport policy cannot be loaded.",
-                evidence=(f"policy: {path}", f"failure: {type(error).__name__}"),
+                evidence=(f"policy source: {source}", f"failure: {type(error).__name__}"),
                 responsibility="current-agent",
                 disposition="fix-and-retry",
                 required_action="Repair the tracked transport policy and rerun the same command.",
@@ -105,7 +106,7 @@ class TransportPolicy:
             raise publish_error(
                 code="git-publish.policy-invalid",
                 summary="The canonical push transport policy has invalid fields.",
-                evidence=(f"policy: {path}",),
+                evidence=(f"policy source: {source}",),
                 responsibility="current-agent",
                 disposition="fix-and-retry",
                 required_action="Restore the exact transport policy schema.",
@@ -128,7 +129,7 @@ class TransportPolicy:
             raise publish_error(
                 code="git-publish.policy-invalid",
                 summary="The canonical push transport policy has invalid values.",
-                evidence=(f"policy: {path}",),
+                evidence=(f"policy source: {source}",),
                 responsibility="current-agent",
                 disposition="fix-and-retry",
                 required_action="Restore non-empty versioned transport policy values.",
@@ -153,6 +154,39 @@ class TransportPolicy:
             public_key_fingerprint=value["public_key_fingerprint"],
             ssh_options=tuple(value["ssh_options"]),
         )
+
+    @classmethod
+    def load(cls, path: Path = POLICY_PATH) -> "TransportPolicy":
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise publish_error(
+                code="git-publish.policy-invalid",
+                summary="The canonical push transport policy cannot be loaded.",
+                evidence=(f"policy: {path}", f"failure: {type(error).__name__}"),
+                responsibility="current-agent",
+                disposition="fix-and-retry",
+                required_action="Repair the tracked transport policy and rerun the same command.",
+                resume_when="The policy loads with its exact governed schema.",
+            ) from error
+        return cls.parse(text, str(path))
+
+    @classmethod
+    def load_committed(cls, repository: Path, revision: str, git: Path) -> "TransportPolicy":
+        """The pushed or configured delivery's own tree governs the transport."""
+        source = f"{revision}:{COMMITTED_POLICY_PATH}"
+        result = run([str(git), "show", source], cwd=repository)
+        if result.returncode != 0:
+            raise publish_error(
+                code="git-publish.policy-invalid",
+                summary="The governed transport policy is absent from the delivered commit tree.",
+                evidence=(f"policy source: {source}", f"return code: {result.returncode}"),
+                responsibility="current-agent",
+                disposition="fix-and-retry",
+                required_action="Deliver a commit whose tree carries the tracked transport policy before transporting it.",
+                resume_when="The exact commit tree provides the governed transport policy.",
+            )
+        return cls.parse(result.stdout, source)
 
     def private_key(self, repository_root: Path) -> Path:
         return (repository_root / self.private_key_relative).resolve()
@@ -271,6 +305,20 @@ def validate_key_pair(
 ) -> tuple[Path, Path]:
     private_key = policy.private_key(repository)
     public_key = policy.public_key(repository)
+    if private_key.is_relative_to(repository):
+        raise publish_error(
+            code="git-publish.key-invalid",
+            summary="The canonical private key path resolves inside the repository.",
+            evidence=(f"private key: {private_key}", f"repository: {repository.resolve()}"),
+            responsibility="host-operator",
+            disposition="stop-and-report",
+            required_action=(
+                "Keep the credential outside the repository and republish the "
+                "transport policy with an external relative path; never commit a "
+                "private key."
+            ),
+            resume_when="The private key resolves outside the repository tree.",
+        )
     try:
         private_metadata = private_key.stat()
         public_metadata = public_key.stat()
@@ -652,9 +700,24 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     arguments = parser().parse_args()
     try:
-        policy = TransportPolicy.load()
         tools = resolve_nix_tools()
         repository = repository_root(arguments.root)
+        if arguments.command == "push":
+            revision = validate_revision(arguments.revision, repository, tools)
+            policy = TransportPolicy.load_committed(repository, revision, tools.git)
+        else:
+            head = run([str(tools.git), "rev-parse", "HEAD"], cwd=repository)
+            if head.returncode != 0:
+                raise publish_error(
+                    code="git-publish.policy-invalid",
+                    summary="Transport configuration needs one committed delivery.",
+                    evidence=(f"return code: {head.returncode}",),
+                    responsibility="current-agent",
+                    disposition="fix-and-retry",
+                    required_action="Deliver at least one commit so the governed transport policy is available.",
+                    resume_when="HEAD resolves inside the repository history.",
+                )
+            policy = TransportPolicy.load_committed(repository, head.stdout.strip(), tools.git)
         validate_remote(policy, repository, tools)
         private_key, _ = validate_key_pair(policy, repository, tools)
         if arguments.command == "configure":
@@ -681,7 +744,6 @@ def main() -> int:
                 f"destination={destination_state}"
             )
             return 0
-        revision = validate_revision(arguments.revision, repository, tools)
         remote = push_revision(
             policy,
             repository,

@@ -6,11 +6,21 @@ Product candidates immediately enter [$batch](../../batch/SKILL.md) skill when
 the controlling parent has the matching integration context. The candidate's
 coding subagents do not integrate or publish.
 
-Reuse an already supplied matching next context. Otherwise emit an exact
-application assignment request with base, scope, objective, Exit Gate and checks.
-Do not manufacture a branch, worktree, clone, application task or agent context.
-A Batch close does not complete its milestone or advance Epoch.
+The controller records a structured `waiting-for-context` handoff at the
+delivery/publication boundary. It includes the committed source, the exact
+next base, and (for product work) the application-owned Epoch/Batch/Iteration/
+lane assignment. This is an observable waiting state, not a completed Goal or
+a scheduler. Reuse an already supplied matching context; otherwise the
+application must supply one. The controller never manufactures a branch,
+worktree, clone, application task or agent context. A Batch close does not
+complete its milestone or advance Epoch.
 
-`main.py step handoff --payload-json '{"assignment_request":"Exact next request"}'`
-records only current-operation handoff and completes it. It neither schedules
-external work nor changes Goal.
+`main.py step handoff --payload-json '{}'` validates or records the structured
+handoff. A waiting record is immutable and does not run checks, compile, edit
+the repository, change Goal, or schedule external work. A matching
+`main.py begin --request-json ...` consumes it: a batch or iteration context
+requires the exact kind, base and assignment; an application context accepts
+any well-formed request at its exact recorded base, because selecting the next
+bounded work remains the application's decision. A mismatched base or
+assignment is rejected. Explicit Epoch governance may supersede a stale
+waiting record after preserving its committed delivery.

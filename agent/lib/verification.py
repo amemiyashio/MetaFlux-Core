@@ -146,7 +146,7 @@ def inventory(root: Path, argv: list[str]) -> dict:
         process = subprocess.run([*argv, "--show-only=json-v1"], cwd=root,
                                  env=ws.environment(root), capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired as error:
-        raise ws.WorkflowError("CTest enumeration timed out before qualification") from error
+        raise ws.WorkflowError("CTest enumeration timed out after 30s; materialize the build tree through a declared prepare check before verification") from error
     ws.require(process.returncode == 0, "CTest enumeration failed:\n" + process.stdout + process.stderr)
     try:
         document = json.loads(process.stdout)

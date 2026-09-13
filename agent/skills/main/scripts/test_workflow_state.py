@@ -376,8 +376,99 @@ class WorkflowScenarios(unittest.TestCase):
             controller.step(self.root, "publish", {})
         self.assertEqual(len(calls), 1)
         self.assertIn(revision, calls[0])
-        controller.step(self.root, "handoff", {"assignment_request": "Application supplies the next exact context"})
+        state = ws.read_json(ws.local_path(self.root, "state.json"))
+        self.assertEqual(state["stage"], "waiting-for-context")
+        self.assertEqual(state["handoff"]["status"], "waiting-for-context")
+        self.assertEqual(state["handoff"]["required_context"]["kind"], "application")
+        controller.step(self.root, "handoff", {"assignment_request": None})
         self.assertEqual(ws.oid(self.root), revision)
+
+    def test_delivery_enters_waiting_context_and_matching_batch_resumes(self):
+        task = request(self.root, "iteration")
+        controller.begin(self.root, task)
+        prepare(self.root)
+        (self.root / "product.txt").write_text("candidate result\n")
+        revision = commit_operation(self.root, "iteration")
+        state_path = ws.local_path(self.root, "state.json")
+        waiting = ws.read_json(state_path)
+        self.assertEqual(waiting["stage"], "waiting-for-context")
+        handoff = waiting["handoff"]
+        self.assertEqual(handoff["source"]["tip_revision"], revision)
+        required = handoff["required_context"]
+        self.assertEqual(required["kind"], "batch")
+        self.assertEqual(required["base_revision"], revision)
+        self.assertEqual(required["candidate_revision"], revision)
+        self.assertEqual(required["assignment"], task["assignment"])
+        observed = controller.inspect(self.root)
+        self.assertIn("waiting-for-context", observed["next_operation"])
+        self.assertIn("no checks, compilation, or repository edits", observed["next_operation"])
+        before = state_path.read_bytes()
+        controller.step(self.root, "handoff", {})
+        self.assertEqual(json.loads(state_path.read_text()), json.loads(before.decode()))
+
+        next_request = request(self.root, "batch")
+        resumed = controller.begin(self.root, next_request)
+        self.assertEqual(resumed["stage"], "preparation")
+        self.assertFalse("handoff" in ws.read_json(state_path))
+
+    def test_waiting_context_rejects_stale_base_and_assignment_without_mutation(self):
+        task = request(self.root, "iteration")
+        controller.begin(self.root, task)
+        prepare(self.root)
+        (self.root / "product.txt").write_text("candidate result\n")
+        commit_operation(self.root, "iteration")
+        state_path = ws.local_path(self.root, "state.json")
+        before = state_path.read_bytes()
+
+        stale_base = request(self.root, "batch")
+        stale_base["base_revision"] = "0" * 40
+        with self.assertRaises(ws.WorkflowError):
+            controller.begin(self.root, stale_base)
+        self.assertEqual(state_path.read_bytes(), before)
+
+        stale_assignment = request(self.root, "batch")
+        stale_assignment["assignment"] = {**stale_assignment["assignment"], "iteration": "iteration-9999"}
+        with self.assertRaises(ws.WorkflowError):
+            controller.begin(self.root, stale_assignment)
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_application_handoff_admits_any_well_formed_request_at_recorded_base(self):
+        controller.begin(self.root, request(self.root))
+        prepare(self.root)
+        (self.root / "product.txt").write_text("maintained\n")
+        revision = commit_operation(self.root)
+        state_path = ws.local_path(self.root, "state.json")
+        ws.git(self.root, "commit", "--allow-empty", "-qm", "External advance past the delivery")
+        advanced = ws.oid(self.root)
+        state = ws.read_json(state_path)
+        state.update(commit=revision, stage="waiting-for-context")
+        state["handoff"] = {"schema_version": 1, "status": "waiting-for-context",
+                            "source": {"kind": "maintenance", "base_revision": self.base, "tip_revision": revision},
+                            "required_context": {"kind": "application", "base_revision": revision,
+                                                  "owner": "application", "reason": "Select the next bounded request"},
+                            "assignment_request": None}
+        ws.atomic_json(state_path, state)
+
+        before = state_path.read_bytes()
+        with self.assertRaisesRegex(ws.WorkflowError, "handoff base revision"):
+            controller.begin(self.root, request(self.root))
+        self.assertEqual(state_path.read_bytes(), before)
+
+        state = ws.read_json(state_path)
+        state["handoff"]["required_context"]["base_revision"] = advanced
+        ws.atomic_json(state_path, state)
+        resumed = controller.begin(self.root, request(self.root))
+        self.assertEqual(resumed["stage"], "preparation")
+        self.assertFalse("handoff" in ws.read_json(state_path))
+
+    def test_entries_reject_non_regular_filesystem_objects(self):
+        # Git itself filters non-regular objects out of ls-files and status, so
+        # content binding never observes them. Pin that filtering: if a future
+        # git surfaces such a path, entries() must fail closed instead.
+        os.mkfifo(self.root / "pipe.fifo")
+        others = ws.git(self.root, "ls-files", "--others", "--exclude-standard", "-z")
+        self.assertNotIn(b"pipe.fifo", others)
+        self.assertNotIn("pipe.fifo", ws.entries(self.root))
 
     def test_revised_checks_require_new_rules_review_and_execution(self):
         task = request(self.root)
@@ -418,7 +509,7 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         (self.root / "product.txt").write_text("local result\n")
         commit_operation(self.root)
-        self.assertEqual(controller.inspect(self.root)["stage"], "handoff")
+        self.assertEqual(controller.inspect(self.root)["stage"], "waiting-for-context")
         load_operation_rules(self.root)
         with self.assertRaises(ws.WorkflowError):
             controller.step(self.root, "repair", {"checks": checks()})
@@ -458,7 +549,7 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         doc.write_text(doc.read_text().replace("Coverage: baseline", "Coverage: expanded"))
         revision = commit_operation(self.root, "iteration")
-        self.assertEqual(controller.inspect(self.root)["stage"], "handoff")
+        self.assertEqual(controller.inspect(self.root)["stage"], "waiting-for-context")
         self.assertEqual((self.root / "agent/goal.json").read_bytes(), goal)
         self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json"))["request"]["assignment"], task["assignment"])
         self.assertIn(companion, ws.git(self.root, "diff-tree", "--no-commit-id", "--name-only", "-r", revision).decode())

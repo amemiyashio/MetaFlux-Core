@@ -48,6 +48,12 @@ the review card is preparatory guidance, and only an explicit parent
 An implementation card calls the owning workflow/domain skills. A status
 question preserves active work. The script creates no agent or execution context.
 
+After delivery/publication, inspect reports `waiting-for-context` with a
+structured application-owned next context. Reuse that exact kind, base and
+product assignment with `begin`; do not infer a lane, fabricate a context, or
+start checks while waiting. An explicit confirmed Epoch request may supersede a
+stale waiting record through the recovery path.
+
 ## Skill References
 
 Name a skill as a clickable `$name` link followed by `skill`. Tracked Markdown

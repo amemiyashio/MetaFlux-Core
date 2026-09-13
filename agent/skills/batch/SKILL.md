@@ -30,4 +30,6 @@ completes its milestone or creates an Epoch.
 
 Stage reviewed acceptance paths and use [$deliver](../deliver/SKILL.md) skill.
 A staging-only rejection preserves evidence. Then [$publish](../publish/SKILL.md) skill publishes the exact acceptance commit. Retry publication of that commit
-without accepting again; handoff names the next exact assignment/base.
+without accepting again; publication records `waiting-for-context` with the
+next dependency-ready assignment/base. Handoff does not close the Goal or run
+another product suite.

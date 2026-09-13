@@ -17,9 +17,13 @@ import stage_rules
 
 # Ownership requirements, not another skill roster. Available names come from
 # the skill packages themselves; the existing state gate validates that roster.
+# Deliberately unmapped: agent/ workflow content (owned by the main workflow and
+# stage skills that always load), tools/ governance checkers (their -selftest
+# twins are the specialists), docs/, and cmake modules beyond the component
+# graph. tools/check-governance-preflight.py reports this effective coverage.
 OWNERS = {
     "runtime-contracts-registry": ("runtime/core/", "contracts/protocol/", "contracts/shared/", "contracts/plugin/"),
-    "cuda-driver-abi-compatibility": ("plugins/compat/cuda/abi/",),
+    "cuda-driver-abi-compatibility": ("plugins/compat/cuda/abi/", "plugins/backend/gpu/"),
     "pytorch-cuda-profile": (
         "plugins/compat/cuda/abi/driver/src/provider.c",
         "plugins/compat/cuda/abi/driver/profiles/",
@@ -38,12 +42,12 @@ OWNERS = {
     "cublas-compatibility": ("plugins/compat/cuda/libraries/cublas/",),
     "process-activation": (
         "plugins/compat/cuda/passthrough/",
-        "packaging/common/metafluxd.service", "packaging/common/metafluxd.socket",
-        "packaging/common/vendor-libraries.conf.example",
+        "packaging/",
         "tests/release/metaflux_activation_launcher.c",
     ),
     "daemon-execution-runtime": (
         "runtime/client/fastpath/",
+        "transports/memfd/",
         "services/metafluxd/src/server.cpp", "services/metafluxd/src/server.hpp",
         "services/metafluxd/src/execution.cpp", "services/metafluxd/src/execution.hpp",
         "services/metafluxd/src/vulkan_execution.cpp", "services/metafluxd/src/vulkan_execution.hpp",
@@ -66,9 +70,9 @@ OWNERS = {
     "nvml-telemetry-compatibility": ("plugins/compat/cuda/management/",),
     "ptx-simt-semantics": ("plugins/compat/cuda/compiler/ptx/", "compiler/core/include/metaflux/compiler/kernel_ir.hpp", "compiler/core/src/kernel_ir.cpp"),
     "mlir-compiler-engineering": ("plugins/backend/cpu/compiler/", "plugins/backend/vulkan/compiler/"),
-    "cpu-backend-performance": ("plugins/backend/cpu/",),
-    "linux-device-driver-uapi": ("linux-kernel-drivers/", "contracts/uapi/linux/", "transports/cdev/"),
-    "gpu-virtualization-vfio-user": ("transports/vfio-user/", "services/metaflux-vfio-userd/", "contracts/protocol/transport/v1/schema/vfio_user.json"),
+    "cpu-backend-performance": ("plugins/backend/cpu/", "tests/performance/"),
+    "linux-device-driver-uapi": ("linux-kernel-drivers/", "contracts/uapi/linux/", "transports/cdev/", "tests/kernel/"),
+    "gpu-virtualization-vfio-user": ("transports/vfio-user/", "services/metaflux-vfio-userd/", "contracts/protocol/transport/v1/schema/vfio_user.json", "tests/transport/"),
     "pcie-vpci-device-model": ("linux-kernel-drivers/vroot/", "linux-kernel-drivers/pci/", "contracts/protocol/transport/v1/schema/extensions/vroot/"),
     "device-lifecycle-resilience": ("runtime/core/", "tests/lifecycle/", "contracts/protocol/transport/v1/schema/extensions/lifecycle/"),
     "vulkan-spirv-compute": ("plugins/backend/vulkan/",),
@@ -143,9 +147,12 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
         bodies.append("\n--- " + name + " ---\n" + path.read_text(encoding="utf-8"))
     state_path = ws.local_path(root, "state.json")
     state = ws.read_json(state_path) if state_path.exists() else {}
-    certificate = {"schema_version": 2, "action": action, "base_revision": base_revision, "head": ws.oid(root),
+    scope = tuple(paths or ())
+    tolerated = [name for name in files
+                 if action in stage_rules.TOLERANT_ACTIONS and any(overlaps(name, owner) for owner in scope)]
+    certificate = {"schema_version": 3, "action": action, "base_revision": base_revision, "head": ws.oid(root),
                    "workflow": workflow(kind), "request": None if state.get("commit") else state.get("run"),
-                   "skills": selected, "files": files}
+                   "skills": selected, "files": files, "tolerated": tolerated}
     certificate["digest"] = ws.digest(certificate)
     output.write("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
                  "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] +
@@ -161,9 +168,9 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
 def validate(root: Path, certificate: Any, *, kind: str,
              entries: dict[str, tuple[str, str]] | None = None) -> None:
     ws.require(isinstance(certificate, dict) and set(certificate) ==
-               {"schema_version", "action", "base_revision", "head", "workflow", "request", "skills", "files", "digest"},
+               {"schema_version", "action", "base_revision", "head", "workflow", "request", "skills", "files", "tolerated", "digest"},
                "Missing actual rule-loading receipt; use $main skill (main.py load-rules)")
-    ws.require(certificate["schema_version"] == 2 and certificate["digest"] ==
+    ws.require(certificate["schema_version"] == 3 and certificate["digest"] ==
                ws.digest({k: v for k, v in certificate.items() if k != "digest"}), "Rule-loading receipt changed")
     ws.require(certificate["workflow"] == workflow(kind), "Loaded rules belong to another workflow")
     action = certificate["action"]
@@ -173,13 +180,21 @@ def validate(root: Path, certificate: Any, *, kind: str,
     ws.require(isinstance(selected, list) and all(isinstance(s, str) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", s) for s in selected)
                and len(set(selected)) == len(selected) and {"main", workflow(kind)} <= set(selected), "Incomplete required skills")
     ws.require(set(certificate["files"]) == set(rule_paths(root, selected, action, kind)), "Rule-loading file set is incomplete")
+    ws.require(isinstance(certificate["tolerated"], list) and all(name in certificate["files"] for name in certificate["tolerated"])
+               and (action in stage_rules.TOLERANT_ACTIONS or not certificate["tolerated"]),
+               "Tolerated rule drift requires a preparation or implementation action")
     values = ws.entries(root) if entries is None else entries
     ws.exact_commit(root, certificate["base_revision"])
     baseline = ws.entries(root, certificate["base_revision"])
     changed = [name for name in baseline.keys() | values.keys() if baseline.get(name) != values.get(name)]
     ws.require((set(selected_skills(kind, changed if action in stage_rules.DOMAIN_ACTIONS else ())) | set(stage_rules.ACTION_SKILLS[action])) <= set(selected),
                "Changed paths require additional skill bodies; use $main skill (main.py load-rules --skill NAME)")
+    tolerated = set(certificate["tolerated"])
     for name, value in certificate["files"].items():
+        if name in tolerated:
+            # In-scope rule drift during preparation/implementation is the
+            # governed edit itself; review and delivery revalidate content.
+            continue
         ws.require(isinstance(value, list) and len(value) == 2 and value[0] in {"100644", "100755"}
                    and values.get(name) == tuple(value), "Loaded rule version changed: " + name + "; use $main skill (main.py load-rules)")
 

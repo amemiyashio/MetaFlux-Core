@@ -243,3 +243,9 @@ Stage/module ownership follows [decision-0062](../../docs/architecture/agent-exe
 the entry routes to short stage skills; complete current modules are emitted on
 demand. Review/verification retain immutable rule versions, and delivery checks
 its current action separately. Shared mechanisms live in `agent/lib/`.
+
+Post-delivery continuity follows [decision-0063](../../docs/architecture/agent-execution.md#handoff-continuity-decision-0063):
+the controller persists a typed `waiting-for-context` record containing the
+committed tip and an application-owned exact next context. Waiting performs no
+checks or compilation, `begin` requires an exact matching base/assignment, and
+only explicit Epoch governance may supersede a stale committed handoff.

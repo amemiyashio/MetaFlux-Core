@@ -160,4 +160,21 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     metaflux.architecture.batch-selftest
     PROPERTIES LABELS "architecture"
   )
+  add_test(
+    NAME metaflux.architecture.governance-preflight-selftest
+    COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-governance-preflight.py"
+      --selftest
+  )
+  add_test(
+    NAME metaflux.architecture.governance-preflight
+    COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-governance-preflight.py"
+      "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    metaflux.architecture.governance-preflight-selftest
+    metaflux.architecture.governance-preflight
+    PROPERTIES LABELS "architecture"
+  )
 endif()

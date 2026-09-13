@@ -110,7 +110,23 @@ def expect_error(document: dict, root: Path, fragment: str, *, confirmed: bool) 
         raise AssertionError(f"expected error containing {fragment!r}")
 
 
+def test_cycle_detection_reports_excessive_depth() -> None:
+    depth = 4000
+    nodes = [{"id": f"node-{index}", "disposition": "keep",
+              "depends_on": [f"node-{index + 1}"]} for index in range(depth)]
+    nodes[-1]["depends_on"] = []
+    route = {"objective": "Deep dependency chain", "observable_success": "Depth signal",
+             "nodes": nodes}
+    try:
+        GUARD.validate_graph(route)
+    except GUARD.ProposalError as error:
+        assert "depth limit" in str(error), error
+    else:
+        raise AssertionError("expected depth-limit ProposalError")
+
+
 def main() -> int:
+    test_cycle_detection_reports_excessive_depth()
     candidates = {
         "schema_version": 1,
         "focus": None,
@@ -152,7 +168,7 @@ def main() -> int:
         git(root, "commit", "-q", "-m", "changed baseline")
         expect_error(document, root, "baseline changed", confirmed=True)
 
-    print("replan roadmap proposal self-tests: 6 groups passed")
+    print("replan roadmap proposal self-tests: 7 groups passed")
     return 0
 
 

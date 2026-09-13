@@ -31,5 +31,7 @@ is ready, load [$review](../review/SKILL.md) skill, obtain parent approval, then
 The controlling parent immediately passes the exact candidate to
 [$batch](../batch/SKILL.md) skill using its matching integration context.
 If that context is absent, emit the exact application request; do not fabricate
-one. The candidate stays unaccepted and the worker never pushes. Failed checks
-stay in this bounded Iteration for repair.
+one. The candidate stays unaccepted and the worker never pushes. The delivery
+boundary records `waiting-for-context` with the Batch base and the same exact
+assignment; it does not schedule tests or silently pause the Goal. Failed
+checks stay in this bounded Iteration for repair.

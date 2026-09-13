@@ -108,6 +108,10 @@ def entries(root: Path, revision: str | None = None) -> dict[str, tuple[str, str
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     hashed.update(block)
             result[name] = (mode, hashed.hexdigest())
+        elif name not in indexed:
+            raise WorkflowError("Workspace path is not a regular file, symlink, or submodule: " + name)
+        # else: a tracked path deleted from the worktree is a deletion; its
+        # identity remains the index blob and the omission shows as drift.
     return result
 
 

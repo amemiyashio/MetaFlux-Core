@@ -6,7 +6,7 @@ from pathlib import Path
 ACTIONS = ("prepare", "implement", "review", "verify", "deliver", "publish", "recover", "handoff", "integration")
 STATE_ACTION = {"preparation": "prepare", "implementation": "implement", "review": "review",
                 "evaluation": "verify", "delivery": "deliver", "publication": "publish",
-                "handoff": "handoff", "complete": "handoff"}
+                "handoff": "handoff", "waiting-for-context": "handoff", "complete": "handoff"}
 EVENT_ACTION = {"prepared": "prepare", "review": "review", "evaluate": "verify",
                 "deliver": "deliver", "publish": "publish", "handoff": "handoff"}
 ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", "verify"),
@@ -15,6 +15,10 @@ ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", 
 COVERS = {action: {action} for action in ACTIONS}
 COVERS["review"].add("verify")
 COVERS["integration"].update(("review", "verify"))
+# Preparation and implementation may edit the rule files inside their declared
+# scope without reloading: that drift is the governed work itself. Review and
+# every later action stay bound to the exact versions they actually use.
+TOLERANT_ACTIONS = frozenset({"prepare", "implement"})
 DOMAIN_ACTIONS = {"implement", "review", "integration"}
 DONE = {
     "prepare": "The exact request is prepared; load implementation rules before editing.",
@@ -24,7 +28,7 @@ DONE = {
     "deliver": "The exact reviewed tree has a guarded commit and its delivery identity.",
     "publish": "The exact commit is published with remote equality or ancestry proof.",
     "recover": "The concrete cause is resolved and the next action has valid inputs.",
-    "handoff": "The exact next assignment is reused or requested from the application.",
+    "handoff": "The exact next assignment is reused or requested from the application; the operation remains waiting-for-context until that context arrives.",
     "integration": "Fresh combined evidence permits the exact Batch acceptance transaction.",
 }
 
@@ -32,7 +36,7 @@ DONE = {
 def action_for(kind: str, state: dict | None = None) -> str:
     if kind == "integration":
         return "integration"
-    return STATE_ACTION.get((state or {}).get("stage"), "review")
+    return STATE_ACTION.get((state or {}).get("stage"), "prepare")
 
 
 def references(action: str, kind: str) -> list[str]:

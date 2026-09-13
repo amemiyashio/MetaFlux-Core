@@ -82,8 +82,11 @@ array order. Batch completion does not complete a milestone or create an Epoch.
 Maintenance, acceptance, and Epoch activation automatically publish their exact
 guarded commit unless the user limits publication. Worker candidates go to
 [$batch](skills/batch/SKILL.md) skill. Publication recovery retains the same commit. Next work continues only
-in a matching application-supplied context; otherwise [$main](skills/main/SKILL.md) skill emits the exact
-assignment request.
+in a matching application-supplied context. The delivery/publication boundary
+persists `waiting-for-context` with the exact next base and product assignment;
+it runs no checks or compilation while waiting. Otherwise [$main](skills/main/SKILL.md) skill emits the exact
+assignment request and preserves the committed delivery for explicit recovery
+or Epoch supersession.
 
 [$epoch](skills/epoch/SKILL.md) skill owns explicit replanning and governance. A complete
 approved implementation plan supplies confirmation for its unchanged baseline.

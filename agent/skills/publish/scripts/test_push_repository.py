@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -334,6 +336,58 @@ def test_publication_recovery_and_remote_graph(root: Path) -> None:
         PUSH.run = original_run
 
 
+def test_committed_policy_governs_transport(root: Path) -> None:
+    tools = PUSH.resolve_nix_tools()
+    repository = root / "repository"
+    initialize_repository(repository, tools)
+    governed = PUSH.TransportPolicy.load()
+    policy_path = repository / PUSH.COMMITTED_POLICY_PATH
+    policy_path.parent.mkdir(parents=True)
+    policy_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "remote_name": governed.remote_name,
+            "remote_url": governed.remote_url,
+            "destination_ref": governed.destination_ref,
+            "private_key_relative_to_repository": governed.private_key_relative,
+            "public_key_relative_to_repository": governed.public_key_relative,
+            "public_key_fingerprint": governed.public_key_fingerprint,
+            "ssh_options": list(governed.ssh_options),
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    require(run(repository, "git", "add", PUSH.COMMITTED_POLICY_PATH), "add policy")
+    require(run(repository, "git", "commit", "-q", "-m", "transport policy"), "commit policy")
+    revision = run(repository, "git", "rev-parse", "HEAD").stdout.strip()
+    assert PUSH.TransportPolicy.load_committed(repository, revision, tools.git) == governed
+
+    drifted = json.loads(policy_path.read_text())
+    drifted["remote_url"] = governed.remote_url + "/drifted"
+    policy_path.write_text(json.dumps(drifted), encoding="utf-8")
+    assert PUSH.TransportPolicy.load_committed(repository, revision, tools.git) == governed
+
+    expect_error(
+        lambda: PUSH.TransportPolicy.load_committed(repository, "0" * 40, tools.git),
+        "git-publish.policy-invalid",
+    )
+
+
+def test_private_key_inside_repository_is_rejected(root: Path) -> None:
+    tools = PUSH.resolve_nix_tools()
+    workspace = root / "workspace"
+    repository = workspace / "repos" / "MetaFlux-Core"
+    initialize_repository(repository, tools)
+    fingerprint = generate_key_pair(workspace / "keys", tools)
+    inside = dataclasses.replace(
+        policy(fingerprint), private_key_relative="agent/secrets/github-ssh-key"
+    )
+    error = expect_error(
+        lambda: PUSH.validate_key_pair(inside, repository, tools),
+        "git-publish.key-invalid",
+    )
+    assert "inside the repository" in error.summary
+
+
 def main() -> int:
     test_nix_tools_and_policy()
     with tempfile.TemporaryDirectory(prefix="metaflux-main-") as temp:
@@ -343,7 +397,9 @@ def main() -> int:
         test_push_shape(root / "push")
         test_local_clone_is_preserved(root / "topology")
         test_publication_recovery_and_remote_graph(root / "recovery")
-    print("push repository self-test: 6/6 passed")
+        test_committed_policy_governs_transport(root / "committed-policy")
+        test_private_key_inside_repository_is_rejected(root / "inside-key")
+    print("push repository self-test: 8/8 passed")
     return 0
 
 

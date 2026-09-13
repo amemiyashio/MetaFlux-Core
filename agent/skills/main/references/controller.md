@@ -13,8 +13,8 @@ Every application invocation uses the clean Nix entry in
 | `step review --payload-json JSON` | [$review](../../review/SKILL.md) skill's parent conclusion → evaluation |
 | `preflight`, `step evaluate` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → delivery |
 | `step deliver --payload-json JSON` | [$deliver](../../deliver/SKILL.md) skill's exact guarded commit |
-| `step publish` | [$publish](../../publish/SKILL.md) skill's exact commit → handoff |
-| `step handoff --payload-json JSON` | Record exact assignment request; complete this operation |
+| `step publish` | [$publish](../../publish/SKILL.md) skill's exact commit → waiting-for-context |
+| `step handoff --payload-json JSON` | Record or validate the structured handoff; keep the operation waiting-for-context |
 | `resume`, `rescope`, `supersede`, `step repair` | [$recover](../../recover/SKILL.md) skill |
 
 Load the card's current modules before its action. Before parent review, use
@@ -48,3 +48,10 @@ Current operation/certificates/receipts/transactions remain ignored under
 [Tool hooks](tool-hooks.md) cover supported calls only when their exact host
 definition is trusted. They emit required modules before retrying a blocked call;
 the repository neither activates that trust nor proves model comprehension.
+
+The `waiting-for-context` state is the durable post-delivery boundary. Its
+handoff record binds the source operation and committed tip to one exact
+application-owned next context. Inspection exposes that context and explicitly
+states that no checks, compilation or repository edits are scheduled. Only a
+matching application request can begin the next operation; Epoch governance is
+the sole explicit supersession path.

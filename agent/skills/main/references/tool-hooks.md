@@ -34,7 +34,7 @@ rule text exceeding 128 KiB before the loader writes a receipt. Narrow an
 oversized operation to its actual required scope; do not truncate the rules.
 
 `PostCompact` invalidates an existing binding for any active mutable operation,
-including committed publication and handoff. It emits the supported
+including committed publication and `waiting-for-context` handoff. It emits the supported
 `systemMessage`; the next write or publication reloads the bodies. It leaves
 the controller's stage, Goal, commit, receipt, and publication recovery intact.
 Ordinary read-only tools never create temporary state or reset an active task.

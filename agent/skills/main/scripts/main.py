@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools"))
 from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
 
+WAITING_STAGE = "waiting-for-context"
+PRECOMMIT_STAGES = {"preparation", "implementation", "review", "evaluation", "delivery"}
+
 NEXT = {"preparation": "identify the requested behavior, affected owners and supplied context; load rules and prepare",
         "implementation": "complete the requested behavior, then obtain parent review",
         "review": "parent reviews the behavior change, reachable boundaries and covering check plan",
@@ -29,7 +32,140 @@ NEXT = {"preparation": "identify the requested behavior, affected owners and sup
         "delivery": "stage the reviewed paths and create one guarded commit",
         "publication": "publish the exact commit through the governed transport",
         "handoff": "supply or reuse the exact next execution context",
+        WAITING_STAGE: "wait for the application to supply or reuse the exact next execution context",
         "complete": "report the exact delivery"}
+
+
+def compact_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def assignment_shape(assignment: Any) -> dict[str, Any]:
+    """Validate the serialized application-owned coordinate without issuing one."""
+    ws.require(isinstance(assignment, dict), "An exact application-supplied assignment is required")
+    ws.require(set(assignment) == {"epoch", "batch", "lane", "iteration"},
+               "Assignment must contain exactly Epoch, Batch, lane and Iteration")
+    patterns = {"epoch": r"epoch-[0-9]{4}", "batch": r"batch-[0-9]{4}",
+                "lane": r"lane-[a-z0-9]+(?:-[a-z0-9]+)*", "iteration": r"iteration-[0-9]{4}"}
+    for key, pattern in patterns.items():
+        ws.require(isinstance(assignment[key], str) and bool(re.fullmatch(pattern, assignment[key])),
+                   "Assignment coordinates must use their canonical identifiers")
+    return assignment
+
+
+def exact_assignment(goal: dict[str, Any], assignment: Any) -> dict[str, Any]:
+    """Validate the application-owned product tuple against the current Goal."""
+    assignment = assignment_shape(assignment)
+    lane_id = assignment["lane"]
+    lanes = [x for x in goal["lanes"] if x.get("id") == lane_id]
+    ws.require(len(lanes) == 1, "An exact application-supplied lane assignment is required")
+    lane = lanes[0]
+    expected = {"epoch": goal["epoch"], "batch": goal["batch"]["id"],
+                "lane": lane["id"], "iteration": lane["iteration"]}
+    ws.require(assignment == expected, "Assignment is stale or contains an unissued coordinate")
+    ws.require(lane["status"] == "planned" and lane["work_item"] == goal["target"]["work_item"],
+               "Assignment is not the current target")
+    return expected
+
+
+def next_context(root: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """Describe constraints for the next context; never create that context."""
+    request = state["request"]
+    tip = state.get("commit")
+    ws.require(isinstance(tip, str) and bool(tip), "A committed delivery is required before handoff")
+    kind = request["kind"]
+    if kind == "iteration":
+        return {"kind": "batch", "base_revision": tip, "candidate_revision": tip,
+                "assignment": request["assignment"], "owner": "application"}
+    if kind == "batch":
+        goal = ws.read_json(root / "agent/goal.json")
+        statuses = {lane["id"]: lane["status"] for lane in goal.get("lanes", [])}
+        lane = next((x for x in goal.get("lanes", []) if x.get("status") == "planned" and
+                     all(statuses.get(dep) == "integrated" for dep in x.get("depends_on", []))), None)
+        if lane is not None:
+            assignment = {"epoch": goal["epoch"], "batch": goal["batch"]["id"],
+                          "iteration": lane["iteration"], "lane": lane["id"]}
+            return {"kind": "iteration", "base_revision": tip, "assignment": assignment,
+                    "objective": lane["outcome"], "acceptance": lane["acceptance"],
+                    "owner": "application"}
+    if kind == "epoch":
+        return {"kind": "application", "base_revision": state.get("remote_main_revision", tip),
+                "owner": "application", "reason": "Read the published Goal before selecting product work"}
+    return {"kind": "application", "base_revision": tip, "owner": "application",
+            "reason": "Select the next bounded request in a supplied context"}
+
+
+def build_handoff(root: Path, state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    ws.require(isinstance(payload, dict) and set(payload) <= {"assignment_request"},
+               "Handoff accepts only an optional structured assignment_request")
+    supplied = payload.get("assignment_request")
+    ws.require(supplied is None or isinstance(supplied, dict),
+               "assignment_request must be an object describing application input")
+    request = state["request"]
+    return {"schema_version": 1, "status": WAITING_STAGE,
+            "source": {"kind": request["kind"], "base_revision": request["base_revision"],
+                       "tip_revision": state["commit"]},
+            "required_context": next_context(root, state),
+            "assignment_request": supplied}
+
+
+def validate_handoff(root: Path, state: dict[str, Any]) -> dict[str, Any]:
+    handoff = state.get("handoff")
+    ws.require(isinstance(handoff, dict),
+               "Waiting operation lacks its structured handoff; recover the exact delivery before resuming")
+    ws.require(set(handoff) == {"schema_version", "status", "source", "required_context", "assignment_request"},
+               "Handoff record has an incomplete schema")
+    ws.require(handoff["schema_version"] == 1 and handoff["status"] == WAITING_STAGE,
+               "Handoff record is not waiting-for-context")
+    source = handoff["source"]
+    request = state["request"]
+    ws.require(source == {"kind": request["kind"], "base_revision": request["base_revision"],
+                          "tip_revision": state.get("commit")},
+               "Handoff source does not match the committed operation")
+    ws.exact_commit(root, state["commit"])
+    required = handoff["required_context"]
+    ws.require(isinstance(required, dict) and isinstance(required.get("kind"), str) and
+               isinstance(required.get("base_revision"), str) and
+               bool(re.fullmatch(r"[0-9a-f]{40}", required["base_revision"])),
+               "Handoff required_context must name an exact base revision")
+    context_kind = required["kind"]
+    if context_kind == "batch":
+        ws.require(set(required) == {"kind", "base_revision", "candidate_revision", "assignment", "owner"},
+                   "Batch handoff context has an incomplete schema")
+        ws.require(required["candidate_revision"] == state["commit"],
+                   "Batch handoff candidate revision does not match the delivery")
+        assignment_shape(required["assignment"])
+    elif context_kind == "iteration":
+        ws.require(set(required) == {"kind", "base_revision", "assignment", "objective", "acceptance", "owner"},
+                   "Iteration handoff context has an incomplete schema")
+        assignment_shape(required["assignment"])
+        ws.require(isinstance(required["objective"], str) and bool(required["objective"].strip()),
+                   "Iteration handoff objective must be non-empty")
+        ws.require(isinstance(required["acceptance"], list) and bool(required["acceptance"]) and
+                   all(isinstance(item, str) and bool(item.strip()) for item in required["acceptance"]),
+                   "Iteration handoff acceptance must be a non-empty string list")
+    elif context_kind == "application":
+        ws.require(set(required) == {"kind", "base_revision", "owner", "reason"},
+                   "Application handoff context has an incomplete schema")
+        ws.require(isinstance(required["reason"], str) and bool(required["reason"].strip()),
+                   "Application handoff reason must be non-empty")
+    else:
+        ws.require(False, "Handoff context kind is unsupported")
+    if context_kind in {"batch", "iteration"}:
+        ws.exact_commit(root, required["base_revision"])
+    ws.require(required.get("owner") == "application", "Handoff context ownership must remain with the application")
+    ws.require(handoff["assignment_request"] is None or isinstance(handoff["assignment_request"], dict),
+               "Handoff assignment_request must remain structured application input")
+    return handoff
+
+
+def handoff_guidance(state: dict[str, Any]) -> str:
+    handoff = state.get("handoff")
+    if isinstance(handoff, dict) and isinstance(handoff.get("required_context"), dict):
+        return ("waiting-for-context: reuse or supply the exact application context "
+                + compact_json(handoff["required_context"]) +
+                "; no checks, compilation, or repository edits are scheduled")
+    return "record the structured handoff, then wait for an application-supplied exact context"
 
 
 def operation_condition(root: Path, state: dict | None, attempt: dict | None) -> str:
@@ -57,13 +193,19 @@ def operation_condition(root: Path, state: dict | None, attempt: dict | None) ->
 def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> str:
     """Describe the next action from existing facts; never advance or verify here."""
     condition = operation_condition(root, state, attempt)
+    if state is None:
+        # A busy shared verification lock is observable without an operation;
+        # the dispatch text must not mask it.
+        if condition == "shared-running":
+            return "verification is running in the shared repository; inspect its owning session before editing or starting checks"
+        return "read the request and dispatch $main skill, $epoch skill, $batch skill, or $iteration skill"
+    if state["stage"] == WAITING_STAGE or (state["stage"] == "handoff" and state.get("handoff")):
+        return handoff_guidance(state)
     if condition == "own-running":
         return ("continue the existing verification tool session; inspect check " + attempt.get("check", "preflight") +
                 " at " + attempt.get("log", "the current attempt") + "; do not start another evaluation")
     if condition == "shared-running":
         return "verification is running in the shared repository; inspect its owning session before editing or starting checks"
-    if state is None:
-        return "read the request and dispatch $main skill, $epoch skill, $batch skill, or $iteration skill"
     task = state["request"]
     if condition == "repair":
         return ("repair " + task["objective"] + ": inspect " + attempt.get("check", "verification") +
@@ -111,14 +253,20 @@ def inspect(root: Path) -> dict[str, Any]:
     state = ws.read_json(path) if path.exists() else None
     goal_path = root / "agent/goal.json"
     goal = ws.read_json(goal_path) if goal_path.exists() else {}
-    stage = state["stage"] if state else "preparation"
+    raw_stage = state["stage"] if state else "preparation"
+    # Older ignored state may have completed the handoff before this state was
+    # introduced. Expose that record as waiting without mutating it.
+    stage = WAITING_STAGE if state and raw_stage == "complete" and isinstance(state.get("handoff"), dict) else raw_stage
     target: Any = state["request"]["kind"] if state else None
     running = verification.status(root)
     next_operation = operation_guidance(root, state, running)
-    if state and stage == "handoff" and state.get("context_refresh_required"):
+    if state and raw_stage in {"handoff", WAITING_STAGE, "complete"} and isinstance(state.get("handoff"), dict):
+        target = state["handoff"].get("required_context")
+        next_operation = handoff_guidance(state)
+    elif state and raw_stage == "handoff" and state.get("context_refresh_required"):
         target = {"operation": state["request"]["kind"], "required_base_revision": state["remote_main_revision"]}
         next_operation = "application supplies a context at remote main; reread its Goal before selecting work"
-    elif state and stage == "handoff" and state["request"]["kind"] == "batch":
+    elif state and raw_stage == "handoff" and state["request"]["kind"] == "batch":
         statuses = {lane["id"]: lane["status"] for lane in goal.get("lanes", [])}
         lane = next((x for x in goal.get("lanes", []) if x["status"] == "planned" and
                      all(statuses.get(d) == "integrated" for d in x["depends_on"])), None)
@@ -160,7 +308,7 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
             pass
     executable = ["python3", "-B", "agent/skills/main/scripts/main.py"]
     command = None
-    if state and state["stage"] != "complete":
+    if state and state["stage"] not in {"complete", WAITING_STAGE}:
         if not loaded and action != "integration":
             command = [*executable, "load-rules", "--for", action]
         elif action in {"prepare", "verify", "publish"}:
@@ -225,13 +373,7 @@ def validate_request(root: Path, request: dict[str, Any]) -> None:
                    "Epoch requires the explicit confirmed proposal from the conversation")
     if request["kind"] in {"iteration", "batch"}:
         goal = ws.read_json(root / "agent/goal.json")
-        assignment = request.get("assignment", {})
-        lanes = [x for x in goal["lanes"] if x["id"] == assignment.get("lane")]
-        ws.require(len(lanes) == 1, "An exact application-supplied lane assignment is required")
-        lane = lanes[0]
-        ws.require(assignment == {"epoch": goal["epoch"], "batch": goal["batch"]["id"],
-                                 "lane": lane["id"], "iteration": lane["iteration"]}, "Assignment is stale")
-        ws.require(lane["status"] == "planned" and lane["work_item"] == goal["target"]["work_item"], "Assignment is not the current target")
+        exact_assignment(goal, request.get("assignment"))
     scope(root, request)
 
 
@@ -242,12 +384,32 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         request = {**request, "checks": batch_metadata_checks()}
     validate_request(root, request)
     path = ws.local_path(root, "state.json")
+    previous = ws.read_json(path) if path.exists() else None
     if path.exists():
-        ws.require(ws.read_json(path)["stage"] == "complete",
-                   "An active operation exists; inspect, rescope same-task paths, resume delivery, or supersede for explicit Epoch governance")
+        previous_stage = previous.get("stage")
+        if previous_stage in {WAITING_STAGE, "complete"} and isinstance(previous.get("handoff"), dict):
+            validate_handoff(root, previous)
+            required = previous["handoff"]["required_context"]
+            if request.get("kind") != "epoch":
+                ws.require(request.get("kind") == required.get("kind") or required.get("kind") == "application",
+                           "The waiting handoff requires its exact next workflow context")
+                ws.require(request.get("base_revision") == required.get("base_revision"),
+                           "The supplied context does not use the handoff base revision")
+                if required.get("assignment") is not None:
+                    ws.require(request.get("assignment") == required["assignment"],
+                               "The supplied context does not match the handoff assignment")
+        elif previous_stage == "handoff":
+            ws.require(request.get("kind") == "epoch",
+                       "Finish the current handoff or use an explicitly confirmed Epoch governance request")
+        else:
+            ws.require(previous_stage == "complete",
+                       "An active operation exists; inspect, rescope same-task paths, resume delivery, or supersede for explicit Epoch governance")
     state = {"schema_version": 1, "request": request, "run": ws.digest(request),
              "stage": "preparation", "input": ws.snapshot(root)}
     ws.atomic_json(path, state)
+    if previous is not None and previous.get("stage") in {WAITING_STAGE, "handoff", "complete"}:
+        for name in ("rules.json", "hook-context.json"):
+            ws.local_path(root, name).unlink(missing_ok=True)
     return inspect(root)
 
 
@@ -262,18 +424,24 @@ def replace_precommit(root: Path, expected_state: str, reason: str, *,
     ws.require(path.is_file(), "No operation to revise; read the request and begin")
     state = ws.read_json(path)
     ws.require(expected_state == recovery_token(root, state), "Recovery input changed; inspect the current operation before retrying")
-    ws.require(not state.get("commit") and state.get("stage") in
-               {"preparation", "implementation", "review", "evaluation", "delivery"},
-               "Committed operations resume their exact delivery/publication; do not replace them")
+    waiting_committed = bool(state.get("commit")) and state.get("stage") == WAITING_STAGE
+    ws.require((not state.get("commit") and state.get("stage") in PRECOMMIT_STAGES) or waiting_committed,
+               "Committed operations resume their exact delivery/publication; only a waiting handoff may be superseded by Epoch governance")
     old = state["request"]
     ws.require(ws.digest(old) == state["run"], "Current request changed; re-read the user scope")
-    ws.require(ws.oid(root) == old["base_revision"],
-               "Execution baseline changed; use $main skill resume to check for an interrupted committed delivery before requesting a new context")
+    if waiting_committed:
+        validate_handoff(root, state)
+        ws.require(ws.oid(root) == state["commit"],
+                   "Waiting handoff changed after delivery; obtain a fresh application context")
+    else:
+        ws.require(ws.oid(root) == old["base_revision"],
+                   "Execution baseline changed; use $main skill resume to check for an interrupted committed delivery before requesting a new context")
     ws.require(not ws.local_path(root, "acceptance.json").exists(),
                "Pending acceptance must be recovered before revising an operation")
     ws.require(isinstance(reason, str) and bool(reason.strip()), "Explain the same-task dependency or explicit governance request")
     ws.require((paths is None) != (request is None), "Choose scope amendment or explicit Epoch replacement")
     if paths is not None:
+        ws.require(not waiting_committed, "A committed waiting handoff accepts only an explicitly confirmed Epoch replacement")
         validate_paths(root, paths)
         ws.require(set(old["allowed_paths"]) < set(paths), "Scope amendment adds necessary paths and retains every existing path")
         if old["kind"] in {"maintenance", "iteration"}:
@@ -357,9 +525,23 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
             result["next_operation"] = "re-read the request, review and evaluate before commit; supply an exact revision for post-commit recovery"
             return result
         record = commit_record(root, revision)
-        ws.atomic_json(path, {"schema_version": 1, "request": {"kind": record["kind"],
-                       "publication": record["publication"]}, "run": record["run"],
-                       "commit": revision, "stage": "handoff" if record["publication"] == "local" or record["kind"] == "iteration" else "publication"})
+        request = {"kind": record["kind"], "publication": record["publication"],
+                   "base_revision": record.get("base_revision", ws.git(root, "show", "-s", "--format=%P", revision).decode().split()[0])}
+        if "objective" in record:
+            request["objective"] = record["objective"]
+        if record.get("assignment") is not None:
+            request["assignment"] = record["assignment"]
+        recovered = {"schema_version": 1, "request": request, "run": record["run"],
+                     "commit": revision, "stage": "publication"}
+        if record["publication"] == "local" or record["kind"] == "iteration":
+            recovered["handoff"] = {"schema_version": 1, "status": WAITING_STAGE,
+                                     "source": {"kind": record["kind"], "base_revision": request["base_revision"],
+                                                "tip_revision": revision},
+                                     "required_context": {"kind": "application", "base_revision": revision,
+                                                           "owner": "application", "reason": "Supply the exact recovered workflow context"},
+                                     "assignment_request": None}
+            recovered["stage"] = WAITING_STAGE
+        ws.atomic_json(path, recovered)
         return inspect(root)
     state = ws.read_json(path)
     if state.get("commit"):
@@ -373,7 +555,11 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
         except (ws.WorkflowError, ValueError, KeyError):
             continue
         state["commit"] = candidate
-        state["stage"] = "handoff" if state["request"].get("publication") == "local" or state["request"]["kind"] == "iteration" else "publication"
+        if state["request"].get("publication") == "local" or state["request"]["kind"] == "iteration":
+            state["handoff"] = build_handoff(root, state, {})
+            state["stage"] = WAITING_STAGE
+        else:
+            state["stage"] = "publication"
         ws.atomic_json(path, state)
         clear_committed_transaction(root, candidate)
         return inspect(root)
@@ -396,6 +582,8 @@ def validate_state(root: Path, state: dict[str, Any]) -> None:
         record = commit_record(root, state["commit"], state["run"])
         ws.require(record["kind"] == state["request"]["kind"] and
                    record["publication"] == state["request"].get("publication", "auto"), "Cached request disagrees with its committed delivery")
+        if state.get("stage") == WAITING_STAGE:
+            validate_handoff(root, state)
     else:
         ws.require(ws.digest(state["request"]) == state["run"], "Current request changed; re-read the user scope")
         require_batch_metadata_checks(state["request"])
@@ -460,7 +648,10 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         receipt_path = ws.local_path(root, "receipts/" + state["receipt"]["digest"] + ".json")
         record = {"schema_version": 1, "run": state["run"], "kind": request["kind"],
                   "publication": request.get("publication", "auto"), "head": ws.oid(root),
-                  "tree": tree, "receipt": state["receipt"]["digest"]}
+                  "tree": tree, "receipt": state["receipt"]["digest"],
+                  "base_revision": request["base_revision"], "objective": request["objective"]}
+        if request.get("assignment") is not None:
+            record["assignment"] = request["assignment"]
         message = payload.get("message", "")
         ws.require(isinstance(message, str) and bool(message.strip()) and "MetaFlux-" not in message, "Supply a plain commit message")
         message += "\n\nMetaFlux-Workflow: " + json.dumps(record, sort_keys=True, separators=(",", ":"))
@@ -486,7 +677,11 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         commit_record(root, state["commit"], state["run"])
         if txn_path.exists() and request["kind"] == "batch":
             txn_path.unlink()
-        state["stage"] = "handoff" if request.get("publication") == "local" or request["kind"] == "iteration" else "publication"
+        if request.get("publication") == "local" or request["kind"] == "iteration":
+            state["handoff"] = build_handoff(root, state, {})
+            state["stage"] = WAITING_STAGE
+        else:
+            state["stage"] = "publication"
     elif event == "publish":
         ws.require(stage == "publication", "publish requires an exact committed delivery")
         commit_record(root, state["commit"], state["run"])
@@ -501,11 +696,19 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         ws.require(len(reports) == 1, "Publication helper did not report the exact completed revision")
         state["remote_main_revision"] = reports[0]["remote_main_revision"]
         state["context_refresh_required"] = reports[0]["context_refresh_required"]
-        state["stage"] = "handoff"
+        state["handoff"] = build_handoff(root, state, {})
+        state["stage"] = WAITING_STAGE
     elif event == "handoff":
-        ws.require(stage == "handoff", "handoff requires delivery and its publication boundary")
-        state["stage"] = "complete"
-        state["handoff"] = payload.get("assignment_request", "Report the completed delivery; application supplies the next exact context")
+        ws.require(stage in {"handoff", WAITING_STAGE},
+                   "handoff requires delivery and its publication boundary")
+        if stage == WAITING_STAGE:
+            validate_handoff(root, state)
+            if payload:
+                ws.require(payload == {"assignment_request": state["handoff"]["assignment_request"]},
+                           "A waiting handoff is immutable; reuse its exact application request")
+        else:
+            state["handoff"] = build_handoff(root, state, payload)
+            state["stage"] = WAITING_STAGE
     elif event == "repair":
         ws.require(stage in {"implementation", "review", "evaluation", "delivery"}, "Committed operations recover publication instead of reimplementation")
         ws.require(set(payload) <= {"checks"}, "Repair may revise checks only; it preserves scope, baseline, and publication")
