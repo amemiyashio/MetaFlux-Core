@@ -23,6 +23,7 @@ UUID_RE = re.compile(
 EXPECTED_HANDLE_CASES = {
     "repeated-live-lookup",
     "invalid-module",
+    "malformed-context-index",
     "destroyed-module",
     "stale-generation",
     "cross-module-name-collision",

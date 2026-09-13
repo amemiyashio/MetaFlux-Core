@@ -273,8 +273,8 @@ and decision-0053 remains the closed library boundary.
   Classify every entry as implemented, typed-stubbed, observed, or
   MetaFlux-strengthened and preserve stable failure for unsupported entries.
 - [x] Add focused handle tests for repeated live lookup, invalid module,
-  destroyed module, stale generation, cross-module name collision, duplicate
-  teardown, and capacity reuse.
+  malformed context index, destroyed module, stale generation, cross-module name
+  collision, duplicate teardown, and capacity reuse.
 - [ ] Generalize the lane-1 request without adding CUDA, PyTorch, MLIR, LLVM, or
   target-specific types to the wire; validate each accepted request into
   versioned canonical Kernel IR in the daemon/compiler worker.

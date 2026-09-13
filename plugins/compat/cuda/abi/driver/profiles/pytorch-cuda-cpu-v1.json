@@ -100,6 +100,7 @@
   "handle_cases": [
     {"id": "repeated-live-lookup", "expected": "same-token"},
     {"id": "invalid-module", "expected": "CUDA_ERROR_INVALID_HANDLE"},
+    {"id": "malformed-context-index", "expected": "CUDA_ERROR_INVALID_CONTEXT"},
     {"id": "destroyed-module", "expected": "CUDA_ERROR_INVALID_HANDLE"},
     {"id": "stale-generation", "expected": "CUDA_ERROR_INVALID_HANDLE"},
     {"id": "cross-module-name-collision", "expected": "distinct-token"},

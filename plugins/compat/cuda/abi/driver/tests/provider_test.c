@@ -1309,6 +1309,7 @@ int main(void) {
   CUdevice current_device = -1;
   CUdevice reordered_device = -1;
   CUcontext context = (CUcontext)0;
+  CUcontext malformed_context = (CUcontext)0;
   CUcontext primary_context = (CUcontext)0;
   CUcontext retained_primary_context = (CUcontext)0;
   CUcontext overflow_primary_context = (CUcontext)0;
@@ -1737,10 +1738,17 @@ int main(void) {
   parameters[3] = &element_count;
   MF_TEST_REQUIRE(
       cuLaunchKernel(stale_function, UINT32_C(1), UINT32_C(1), UINT32_C(1), element_count,
-                     UINT32_C(1), UINT32_C(1), UINT32_C(0), stream, parameters, (void**)0) ==
+                      UINT32_C(1), UINT32_C(1), UINT32_C(0), stream, parameters, (void**)0) ==
               CUDA_ERROR_INVALID_HANDLE &&
           cuModuleUnload(reused_module) == CUDA_SUCCESS,
       172);
+  /* MF_HANDLE_CASE: malformed-context-index */
+  malformed_context = (CUcontext)(uintptr_t)(UINT64_C(0x4355000000000000) |
+                                             (UINT64_C(4096) << 32U) | UINT64_C(1));
+  MF_TEST_REQUIRE(cuCtxSetCurrent(malformed_context) == CUDA_ERROR_INVALID_CONTEXT &&
+                      cuCtxGetCurrent(&popped_context) == CUDA_SUCCESS && popped_context == context,
+                  173);
+  malformed_context = (CUcontext)0;
   reused_module = (CUmodule)0;
   reused_function = (CUfunction)0;
   MF_TEST_REQUIRE(cuCtxCreate_v2(&foreign_context, UINT32_C(0), device) == CUDA_SUCCESS &&

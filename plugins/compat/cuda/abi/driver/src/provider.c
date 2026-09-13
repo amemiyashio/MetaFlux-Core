@@ -2717,6 +2717,7 @@ static CUresult mf_cuda_context_locked(CUcontext token, uint32_t* index, mf_cuda
                                   mf_cuda_global.contexts, index, context);
   if (result == CUDA_ERROR_INVALID_HANDLE &&
       mf_cuda_decode((void*)token, MF_CUDA_TAG_CONTEXT, &decoded_index, &generation) &&
+      decoded_index < MF_CUDA_OBJECT_CAPACITY &&
       mf_cuda_global.contexts[decoded_index].generation == generation &&
       mf_cuda_global.contexts[decoded_index].type == MF_CUDA_OBJECT_CONTEXT &&
       mf_cuda_global.contexts[decoded_index].active == UINT32_C(0)) {
