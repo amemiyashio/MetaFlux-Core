@@ -1380,6 +1380,8 @@ struct Object final {
   PayloadMapping mapped_bytes;
   std::unique_ptr<PreparedModule> prepared_module;
   std::unique_ptr<VulkanKernelModule> vulkan_module;
+  bool vulkan_preparation_failed = false;
+  std::string vulkan_diagnostic;
   uint32_t kernel_operation = 0U;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   mf_backend_memory_v1 cdev_backend_memory = 0U;
@@ -3102,8 +3104,13 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (vulkan_route_ == nullptr) {
     vulkan_route_ = global_vulkan_execution_route();
   }
-  if (vulkan_route_ != nullptr && module->vulkan_module != nullptr &&
-      module->vulkan_module->dispatchable()) {
+  if (vulkan_route_ != nullptr) {
+    if (module->vulkan_preparation_failed) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    if (module->vulkan_module == nullptr || !module->vulkan_module->dispatchable()) {
+      return MF_SHARED_DEVICE_LOST;
+    }
     std::vector<VulkanLaunchBuffer> launch_buffers;
     launch_buffers.reserve(arguments.size());
     std::vector<std::uint32_t> scalar_storage;
@@ -3131,6 +3138,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (vulkan_route_->launch(*module->vulkan_module, launch_buffers, element_count,
                               vulkan_diagnostic)) {
       memory_active = true;
+      if (trace_execution_) {
+        std::fprintf(stderr,
+                     "MF_VULKAN_EXECUTION pid=%ld session=%llu request=%llu module=%llu "
+                     "generation=%llu operation=%u status=complete\n",
+                     static_cast<long>(credentials_.pid),
+                     static_cast<unsigned long long>(process_session_id_),
+                     static_cast<unsigned long long>(command.request_id),
+                     static_cast<unsigned long long>(command.target_id),
+                     static_cast<unsigned long long>(command.arguments[0]),
+                     module->kernel_operation);
+      }
       return MF_SHARED_SUCCESS;
     }
     std::cerr << "metafluxd: vulkan launch failed diagnostic=" << vulkan_diagnostic << '\n';
@@ -3261,13 +3279,19 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
     if (vulkan_route_ != nullptr && module_object != nullptr &&
         resolve(result_id, result_generation, ObjectKind::kModule,
                 module_object) == MF_SHARED_SUCCESS &&
-        module_object->vulkan_module == nullptr) {
+        module_object->vulkan_module == nullptr &&
+        !module_object->vulkan_preparation_failed) {
       std::string vulkan_diagnostic;
       module_object->vulkan_module =
           vulkan_route_->prepare(*parsed.kernel, vulkan_diagnostic);
       if (module_object->vulkan_module != nullptr) {
         std::cerr << "metafluxd: vulkan route prepared artifact entry="
                   << module_object->vulkan_module->entry_point() << '\n';
+      } else {
+        module_object->vulkan_preparation_failed = true;
+        module_object->vulkan_diagnostic = std::move(vulkan_diagnostic);
+        std::cerr << "metafluxd: vulkan route preparation failed diagnostic="
+                  << module_object->vulkan_diagnostic << '\n';
       }
     }
     return MF_SHARED_SUCCESS;

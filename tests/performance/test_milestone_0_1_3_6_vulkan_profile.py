@@ -103,6 +103,12 @@ def main() -> int:
     benchmark = find_benchmark()
     with tempfile.TemporaryDirectory(prefix="metaflux-0136-profile-") as directory:
         output = Path(directory)
+        env = dict(os.environ)
+        vulkan_loader_lib = "/nix/store/9n05z8yjq7ji5w8cj9mk0frrf7xc0jgq-vulkan-loader-1.4.341.0/lib"
+        if Path(vulkan_loader_lib).is_dir():
+            ld_path = env.get("LD_LIBRARY_PATH", "")
+            if vulkan_loader_lib not in ld_path:
+                env["LD_LIBRARY_PATH"] = f"{vulkan_loader_lib}:{ld_path}" if ld_path else vulkan_loader_lib
         result = subprocess.run(
             [
                 sys.executable,
@@ -121,6 +127,7 @@ def main() -> int:
             capture_output=True,
             text=True,
             cwd=str(ROOT),
+            env=env,
         )
         if result.returncode != 0:
             raise AssertionError(result.stderr or result.stdout)

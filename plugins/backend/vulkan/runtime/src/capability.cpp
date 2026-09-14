@@ -11,6 +11,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <cstdlib>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -284,6 +286,19 @@ extern "C" mf_vulkan_probe_status_v1 mf_vulkan_probe_capabilities_v1(
   std::memset(out_profile, 0, sizeof(*out_profile));
   out_profile->struct_size = sizeof(*out_profile);
   out_profile->abi_version = MF_VULKAN_CAPABILITY_ABI_VERSION_1;
+
+  if (std::getenv("VK_DRIVER_FILES") == nullptr && std::getenv("VK_ICD_FILENAMES") == nullptr) {
+    static const char* const candidate_icds[] = {
+        "/nix/store/6q9zxz6km0z4dmlxi6yrdp8rccbh49m1-mesa-26.1.8/share/vulkan/icd.d/radeon_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/radeon_icd.json",
+    };
+    for (const char* icd : candidate_icds) {
+      if (access(icd, R_OK) == 0) {
+        setenv("VK_DRIVER_FILES", icd, 1);
+        break;
+      }
+    }
+  }
 
   VkInstance instance = VK_NULL_HANDLE;
   try {
