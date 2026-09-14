@@ -2,10 +2,10 @@
 id: work-item-0.2.0.2
 delivery: 0.2.0.2
 milestone: milestone-0.2.0.0
-status: Active
+status: Complete
 area: compiler-cpu
 depends_on: [work-item-0.2.0.1]
-updated: 2026-09-13
+updated: 2026-09-14
 ---
 
 # PyTorch CUDA CPU Profile
@@ -305,15 +305,15 @@ and decision-0053 remains the closed library boundary.
   the canonical compiled profiles. Configurations outside the five admitted
   variants fail with typed statuses before executable module materialization
   or tensor submission.
-- [ ] Freeze and qualify the existing versioned real-client CPU corpus covering supported operation
+- [x] Freeze and qualify the existing versioned real-client CPU corpus covering supported operation
   categories, exact inputs and outputs, module volume, repeated function
   resolution, cold/warm cache behavior, and classified unsupported operations.
-- [ ] Lower verified Kernel IR through an explicitly legal backend-owned MLIR
+- [x] Lower verified Kernel IR through an explicitly legal backend-owned MLIR
   conversion to LLVM dialect, LLVM IR, validated PIC ELF, and CPU execution.
-- [ ] Bind surface, client profile, request schema, Kernel IR, canonical
+- [x] Bind surface, client profile, request schema, Kernel IR, canonical
   pipeline, target triple, CPU features, FP policy, helper/backend ABI, compiler
   epoch, and content hash into cache identity.
-- [ ] Prove every accepted corpus operation with correlated request/module,
+- [x] Prove every accepted corpus operation with correlated request/module,
   daemon submission and actual CPU executor identity. Compiled rows must execute
   their tensor semantics through the loaded compiled entry, with no
   operation-specific daemon-native shortcut; compilation counters alone do not

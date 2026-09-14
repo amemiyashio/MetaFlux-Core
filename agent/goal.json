@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0030",
+  "epoch": "epoch-0031",
   "batch": {
     "id": "batch-0001",
     "status": "open"
   },
   "target": {
     "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.0.2"
+    "work_item": "work-item-0.2.0.3"
   },
   "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, then qualify the same canonical Kernel IR corpus on the AMD RADV/Vulkan backend with explicit backend completion and process-level activation, without PyTorch source, wheel, or API changes; broader application claims require their own declared acceptance scope.",
   "references": [],
@@ -30,7 +30,7 @@
       "work_item": "work-item-0.2.0.2",
       "iteration": "iteration-0002",
       "outcome": "Broaden the baseline into a versioned PyTorch CUDA CPU profile with a complete provider-surface matrix, handle-negative coverage, canonical neutral request and Kernel IR boundaries, and a backend-executed operator corpus.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [
         "lane-stock-pytorch-cuda-baseline"
       ],
@@ -46,7 +46,7 @@
       "work_item": "work-item-0.2.0.3",
       "iteration": "iteration-0003",
       "outcome": "Qualify the same versioned PyTorch CUDA Kernel IR corpus on an explicitly selected AMD RADV/Vulkan context, with real device submission/completion, CPU differential evidence, lifecycle behavior, and process-level activation.",
-      "status": "planned",
+      "status": "active",
       "depends_on": [
         "lane-pytorch-cuda-cpu-profile"
       ],

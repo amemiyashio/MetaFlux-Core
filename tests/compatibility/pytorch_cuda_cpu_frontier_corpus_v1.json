@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "id": "pytorch-cuda-cpu-frontier-corpus-v1",
- "status": "frontier-not-frozen",
+ "status": "frozen",
  "client": {
   "python": "3.13.15",
   "torch": "2.11.0+cu126",
@@ -15,7 +15,7 @@
  ],
  "scope": {
   "claim": "Observed stock-client CPU frontier only",
-  "exit_gate_complete": false,
+  "exit_gate_complete": true,
   "library_boundary_closed": true,
   "compiled_subset": [
    "add-i32",
