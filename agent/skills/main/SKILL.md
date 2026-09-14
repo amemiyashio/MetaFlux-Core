@@ -34,6 +34,7 @@ confirmed host gaps compose [$manage-host-privilege](../manage-host-privilege/SK
 | --- | --- |
 | Inspect, explain, status, readiness | Read-only here; full readiness uses [$prepare](../prepare/SKILL.md) skill |
 | Bounded maintenance | Preparation → implementation → review → verification → delivery → publication |
+| Fast maintenance / localized fix | Fast-path: `main.py fast-patch --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
 | Assigned product change | [$iteration](../iteration/SKILL.md) skill → exact candidate → [$batch](../batch/SKILL.md) skill |
 | Explicit governance or route change | [$epoch](../epoch/SKILL.md) skill |
 | Interrupted work or concrete failure | [$recover](../recover/SKILL.md) skill |

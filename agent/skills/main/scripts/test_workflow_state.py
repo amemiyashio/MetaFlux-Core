@@ -138,7 +138,10 @@ class WorkflowScenarios(unittest.TestCase):
         self.base = fixture(self.root)
 
     def tearDown(self):
-        self.temp.cleanup()
+        try:
+            self.temp.cleanup()
+        except OSError:
+            shutil.rmtree(self.temp.name, ignore_errors=True)
 
     def test_read_only_preserves_active_task_and_creates_nothing(self):
         before = ws.snapshot(self.root)
@@ -813,6 +816,21 @@ class WorkflowScenarios(unittest.TestCase):
         result = controller.recover(self.root)
         self.assertIn("review and evaluate", result["next_operation"])
         self.assertEqual(ws.oid(self.root), self.base)
+
+    def test_fast_patch_single_step_delivery(self):
+        (self.root / "product.txt").write_text("fast patch applied\n")
+        check_plan = [{"id": "fast-check", "argv": [sys.executable, "-B", "-c",
+                       "from pathlib import Path; assert Path('product.txt').read_text().strip() == 'fast patch applied'"]}]
+        with ws.lock(self.root):
+            result = controller.fast_patch(self.root, "Fast patch product", checks=check_plan,
+                                           message="Fast patch product update", agent_tool="fixture-agent")
+        self.assertEqual(result["stage"], "waiting-for-context")
+        tip = ws.oid(self.root)
+        self.assertNotEqual(tip, self.base)
+        self.assertEqual(ws.oid(self.root, ":"), ws.oid(self.root, "HEAD^{tree}"))
+        receipt = ws.read_json(ws.local_path(self.root, "receipts/" + result["evidence"]["verification"]["receipt"] + ".json"))
+        self.assertEqual(receipt["kind"], "maintenance")
+        self.assertEqual(receipt["results"][0]["returncode"], 0)
 
 
 if __name__ == "__main__":

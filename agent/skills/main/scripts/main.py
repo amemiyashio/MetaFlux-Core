@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -832,6 +833,124 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     return inspect(root)
 
 
+def fast_patch(root: Path, objective: str, checks: list[dict[str, Any]] | None = None,
+               message: str | None = None, agent_tool: str = "",
+               allowed_paths: list[str] | None = None) -> dict[str, Any]:
+    """Execute a single-step verified patch delivery for maintenance / localized updates.
+
+    Bypasses interactive prepare/review ceremonies while strictly preserving:
+    - Zero-trust cryptographic verification receipts via ws.evaluate()
+    - Real test execution (capturing logging, exit codes, digest)
+    - Guarded commits with matching tree and receipt digests
+    - Transition to waiting-for-context
+    """
+    import io
+    ws.require(isinstance(objective, str) and bool(objective.strip()), "A bounded objective is required")
+    base = ws.oid(root)
+    detected = sorted(changed_paths(root, base))
+    if allowed_paths is None:
+        ws.require(bool(detected), "No changes in worktree to deliver as a fast-patch")
+        allowed_paths = detected
+    else:
+        validate_paths(root, allowed_paths)
+    ws.require("agent/goal.json" not in allowed_paths, "Only batch or epoch may change Goal")
+    checks = checks or []
+    ws.validate_plan(checks)
+
+    request = {
+        "schema_version": 1,
+        "kind": "maintenance",
+        "objective": objective,
+        "base_revision": base,
+        "allowed_paths": allowed_paths,
+        "checks": checks,
+        "publication": "local",
+    }
+
+    # Stage modified paths
+    for p in allowed_paths:
+        ws.git(root, "add", "-A", p)
+
+    snapshot = ws.snapshot(root)
+
+    path = ws.local_path(root, "state.json")
+    state = {
+        "schema_version": 1,
+        "request": request,
+        "run": ws.digest(request),
+        "stage": "implementation",
+        "input": snapshot,
+    }
+    ws.atomic_json(path, state)
+
+    # Automatically load review rules and construct review object
+    rules.load(root, "maintenance", base, paths=allowed_paths, action="review", output=io.StringIO())
+    review = ws.review(root, "Fast-patch: " + objective, checks)
+    state["review"] = review
+    state["stage"] = "evaluation"
+    ws.atomic_json(path, state)
+
+    # Load verify rules and execute checks via verification engine
+    rules.load(root, "maintenance", base, paths=allowed_paths, action="verify", output=io.StringIO())
+    try:
+        receipt = ws.evaluate(root, "maintenance", base, checks, review)
+        state["receipt"] = receipt
+        state["stage"] = "delivery"
+        ws.atomic_json(path, state)
+    except BaseException:
+        state["stage"] = "implementation"
+        state.pop("receipt", None)
+        ws.atomic_json(path, state)
+        raise
+
+    # Load deliver rules and guard commit
+    rules.load(root, "maintenance", base, paths=allowed_paths, action="deliver", output=io.StringIO())
+    tree = ws.oid(root, ":")
+    ws.commit_guard(root, state["receipt"]["input"]["head"], tree, state["receipt"], kind="maintenance")
+    receipt_path = ws.local_path(root, "receipts/" + state["receipt"]["digest"] + ".json")
+    record = {
+        "schema_version": 1,
+        "run": state["run"],
+        "kind": "maintenance",
+        "publication": "local",
+        "head": ws.oid(root),
+        "tree": tree,
+        "receipt": state["receipt"]["digest"],
+        "base_revision": base,
+        "objective": objective,
+    }
+    commit_msg = (message or f"Fast-patch: {objective}").strip()
+    full_message = commit_msg + "\n\nMetaFlux-Workflow: " + json.dumps(record, sort_keys=True, separators=(",", ":"))
+    message_path = ws.local_path(root, "commit-message.txt")
+    message_path.write_text(full_message + "\n", encoding="utf-8")
+
+    helper = ROOT / "agent/skills/deliver/scripts/commit_as_agent_tool.py"
+    environment = ws.environment(root)
+    descriptors = ()
+    if ws.ACTIVE_LOCK_FD is not None:
+        environment["METAFLUX_MAIN_LOCK_FD"] = str(ws.ACTIVE_LOCK_FD)
+        descriptors = (ws.ACTIVE_LOCK_FD,)
+
+    cmd_args = [sys.executable, "-B", str(helper)]
+    if agent_tool:
+        cmd_args.extend(["--agent-tool", agent_tool])
+    cmd_args.extend([
+        "--expected-head", record["head"],
+        "--expected-tree", tree,
+        "--receipt", str(receipt_path),
+        "--kind", "maintenance",
+        "--", "-F", str(message_path),
+    ])
+    result = subprocess.run(cmd_args, cwd=root, env=environment, pass_fds=descriptors)
+    ws.require(result.returncode == 0, "Guarded fast-patch commit failed")
+    state["commit"] = ws.oid(root)
+    commit_record(root, state["commit"], state["run"])
+    state["handoff"] = build_handoff(root, state, {})
+    state["stage"] = WAITING_STAGE
+    ws.atomic_json(path, state)
+    return inspect(root)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
@@ -857,6 +976,13 @@ def main() -> int:
         revision.add_argument("--expected-state", required=(action == "rescope"))
         revision.add_argument("--reason", required=True)
         revision.add_argument("--paths-json" if action == "rescope" else "--request-json", required=True)
+    fast = sub.add_parser("fast-patch")
+    fast.add_argument("--objective", required=True)
+    fast.add_argument("--message")
+    fast.add_argument("--checks", type=Path)
+    fast.add_argument("--check-cmd", action="append", default=[])
+    fast.add_argument("--agent-tool", default=os.environ.get("METAFLUX_AGENT_TOOL", ""))
+    fast.add_argument("--paths", nargs="*", default=None)
     args = parser.parse_args()
     root = args.root.resolve()
     try:
@@ -876,6 +1002,15 @@ def main() -> int:
                 elif args.action in {"rescope", "supersede"}:
                     values = {"paths": json.loads(args.paths_json)} if args.action == "rescope" else {"request": json.loads(args.request_json)}
                     result = replace_precommit(root, args.expected_state, args.reason, **values)
+                elif args.action == "fast-patch":
+                    checks = []
+                    if args.checks:
+                        checks = ws.read_json(args.checks)
+                    elif args.check_cmd:
+                        import shlex
+                        checks = [{"id": f"check-{i}", "argv": shlex.split(cmd)} for i, cmd in enumerate(args.check_cmd)]
+                    result = fast_patch(root, args.objective, checks=checks, message=args.message,
+                                        agent_tool=args.agent_tool, allowed_paths=args.paths)
                 else:
                     result = step(root, args.event, ws.read_json(args.payload) if args.payload else json.loads(args.payload_json) if args.payload_json else {})
     except (ws.WorkflowError, OSError, ValueError, KeyError, TypeError) as error:
