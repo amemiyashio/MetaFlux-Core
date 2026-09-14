@@ -11,6 +11,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -193,6 +194,13 @@ using KernelEntry = std::uint32_t (*)(const std::uint64_t*, const std::uint64_t*
                                       const std::uint32_t*, const std::uint32_t*, std::uint32_t,
                                       std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                                       std::uint32_t, ExpF32Helper, ExpF64Helper);
+
+struct CompiledLaunchArguments final {
+  std::array<std::uint64_t, kMaximumCompiledKernelParameters> addresses;
+  std::array<std::uint64_t, kMaximumCompiledKernelParameters> sizes;
+  std::array<std::uint32_t, kMaximumCompiledKernelParameters> writable;
+  std::array<std::uint32_t, kMaximumCompiledKernelParameters> scalars;
+};
 
 } // namespace
 
@@ -557,77 +565,79 @@ ExecutionResult LoadedCompiledKernel::launch(CpuExecutor& executor,
     return failure(ExecutionError::UnsupportedFpEnvironment);
   }
 
-  std::vector<std::uint64_t> addresses(arguments.size(), 0U);
-  std::vector<std::uint64_t> sizes(arguments.size(), 0U);
-  std::vector<std::uint32_t> writable(arguments.size(), 0U);
-  std::vector<std::uint32_t> scalars(arguments.size(), 0U);
+  CompiledLaunchArguments encoded;
   for (std::size_t index = 0; index < arguments.size(); ++index) {
+    encoded.addresses[index] = 0U;
+    encoded.sizes[index] = 0U;
+    encoded.writable[index] = 0U;
+    encoded.scalars[index] = 0U;
     switch (state_->signature.parameters[index]) {
     case CompiledParameterKind::BufferU32: {
       if (!std::holds_alternative<BufferArgument>(arguments[index])) {
         return failure(ExecutionError::ArgumentType);
       }
       const auto buffer = std::get<BufferArgument>(arguments[index]);
-      addresses[index] =
+      encoded.addresses[index] =
           static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(buffer.words.data()));
-      sizes[index] = static_cast<std::uint64_t>(buffer.words.size());
-      writable[index] = buffer.writable ? 1U : 0U;
+      encoded.sizes[index] = static_cast<std::uint64_t>(buffer.words.size());
+      encoded.writable[index] = buffer.writable ? 1U : 0U;
       break;
     }
     case CompiledParameterKind::ScalarU32:
       if (!std::holds_alternative<std::uint32_t>(arguments[index])) {
         return failure(ExecutionError::ArgumentType);
       }
-      scalars[index] = std::get<std::uint32_t>(arguments[index]);
+      encoded.scalars[index] = std::get<std::uint32_t>(arguments[index]);
       break;
     case CompiledParameterKind::ScalarF32:
       if (!std::holds_alternative<Float32Argument>(arguments[index])) {
         return failure(ExecutionError::ArgumentType);
       }
-      scalars[index] = std::get<Float32Argument>(arguments[index]).bits;
+      encoded.scalars[index] = std::get<Float32Argument>(arguments[index]).bits;
       break;
     }
   }
 
   const auto cta_count = static_cast<std::uint64_t>(launch.grid_x) * launch.grid_y;
-  return executor.run_ctas(
-      cta_count,
-      [this, addresses = std::move(addresses), sizes = std::move(sizes),
-       writable = std::move(writable), scalars = std::move(scalars),
-       arguments_size = arguments.size(), launch,
-       cancellation](std::uint64_t cta_index, std::uint32_t) {
-        if (cancellation.stop_requested()) {
-          return failure(ExecutionError::Cancelled);
-        }
-        const auto status = static_cast<CompiledStatus>(state_->entry(
-            addresses.data(), sizes.data(), writable.data(), scalars.data(),
-            static_cast<std::uint32_t>(arguments_size), static_cast<std::uint32_t>(cta_index),
-            launch.grid_x, launch.block_x, launch.grid_y, launch.block_y, state_->exp_f32,
-            state_->exp_f64));
-        switch (status) {
-        case CompiledStatus::Success:
-          return ExecutionResult{};
-        case CompiledStatus::InvalidLaunch:
-          return failure(ExecutionError::InvalidLaunch);
-        case CompiledStatus::ArgumentCount:
-          return failure(ExecutionError::ArgumentCount);
-        case CompiledStatus::AddressOverflow:
-          return failure(ExecutionError::AddressOverflow);
-        case CompiledStatus::MisalignedAddress:
-          return failure(ExecutionError::MisalignedAddress);
-        case CompiledStatus::OutOfBounds:
-          return failure(ExecutionError::OutOfBounds);
-        case CompiledStatus::WriteToReadOnly:
-          return failure(ExecutionError::WriteToReadOnly);
-        }
-        return failure(ExecutionError::InvalidArtifact);
-      },
-      cancellation);
+  // run_ctas completes synchronously, so the reference keeps the large launch
+  // capture on the caller's stack without extending its lifetime past return.
+  const auto task = [this, encoded = &encoded, arguments_size = arguments.size(), launch,
+                     cancellation](std::uint64_t cta_index, std::uint32_t) {
+    if (cancellation.stop_requested()) {
+      return failure(ExecutionError::Cancelled);
+    }
+    const auto status = static_cast<CompiledStatus>(
+        state_->entry(encoded->addresses.data(), encoded->sizes.data(), encoded->writable.data(),
+                      encoded->scalars.data(), static_cast<std::uint32_t>(arguments_size),
+                      static_cast<std::uint32_t>(cta_index), launch.grid_x, launch.block_x,
+                      launch.grid_y, launch.block_y, state_->exp_f32, state_->exp_f64));
+    switch (status) {
+    case CompiledStatus::Success:
+      return ExecutionResult{};
+    case CompiledStatus::InvalidLaunch:
+      return failure(ExecutionError::InvalidLaunch);
+    case CompiledStatus::ArgumentCount:
+      return failure(ExecutionError::ArgumentCount);
+    case CompiledStatus::AddressOverflow:
+      return failure(ExecutionError::AddressOverflow);
+    case CompiledStatus::MisalignedAddress:
+      return failure(ExecutionError::MisalignedAddress);
+    case CompiledStatus::OutOfBounds:
+      return failure(ExecutionError::OutOfBounds);
+    case CompiledStatus::WriteToReadOnly:
+      return failure(ExecutionError::WriteToReadOnly);
+    }
+    return failure(ExecutionError::InvalidArtifact);
+  };
+  return executor.run_ctas(cta_count, std::ref(task), cancellation);
 }
 
 LoadCompiledKernelResult load_compiled_kernel(const std::filesystem::path& path,
                                               std::string_view expected_sha256,
                                               CompiledKernelSignature signature) {
+  if (signature.parameters.size() > kMaximumCompiledKernelParameters) {
+    return {.kernel = {}, .diagnostic = "compiled signature exceeds the parameter bound"};
+  }
   const auto bytes = read_file(path);
   if (!bytes.has_value()) {
     return {.kernel = {}, .diagnostic = "compiled ELF cannot be read"};

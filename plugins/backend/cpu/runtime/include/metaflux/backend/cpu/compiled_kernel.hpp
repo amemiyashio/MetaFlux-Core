@@ -3,6 +3,7 @@
 
 #include "metaflux/backend/cpu/interpreter.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -17,6 +18,7 @@ namespace metaflux::backend::cpu {
 inline constexpr std::uint32_t kCompiledKernelHelperAbiVersion = 4;
 inline constexpr const char* kCompiledKernelEntrySymbol = "metaflux_cpu_cta_v4";
 inline constexpr const char* kCompiledMathIdentitySymbol = "metaflux_cpu_math_identity_v1";
+inline constexpr std::size_t kMaximumCompiledKernelParameters = 64U;
 
 using ExpF32Helper = float (*)(float);
 using ExpF64Helper = double (*)(double);
