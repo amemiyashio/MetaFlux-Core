@@ -127,6 +127,21 @@ extern "C" {
 #define MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1 UINT32_C(44)
 #define MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F64_V1 UINT32_C(45)
 #define MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 UINT32_C(46)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1 UINT32_C(47)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 UINT32_C(48)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F16_V1 UINT32_C(49)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_BF16_V1 UINT32_C(50)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 UINT32_C(51)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F32_V1 UINT32_C(52)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1 UINT32_C(53)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_BF16_V1 UINT32_C(54)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F32_V1 UINT32_C(55)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F16_V1 UINT32_C(56)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_BF16_V1 UINT32_C(57)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F16_V1 UINT32_C(58)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_BF16_V1 UINT32_C(59)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F16_V1 UINT32_C(60)
+#define MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_BF16_V1 UINT32_C(61)
 #define MF_CLIENT_KERNEL_REQUEST_OPERATION_ABI_VERSION_V1 UINT32_C(1)
 #define MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1 UINT32_C(2)
 #define MF_CLIENT_KERNEL_REQUEST_LIFETIME_MODULE_LOAD_V1 UINT32_C(1)
@@ -337,7 +352,47 @@ static inline uint32_t mf_client_kernel_request_validate_v1(const uint8_t* paylo
        mf_client_load_le32_v1(request->bytes + 20) !=
            MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F32_V1 &&
        mf_client_load_le32_v1(request->bytes + 20) !=
-           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F64_V1) ||
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F64_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F64_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F64_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F32_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F32_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_BF16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F16_V1 &&
+       mf_client_load_le32_v1(request->bytes + 20) !=
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_BF16_V1) ||
       mf_client_load_le32_v1(request->bytes + 24) !=
           MF_CLIENT_KERNEL_REQUEST_OPERATION_ABI_VERSION_V1 ||
       mf_client_load_le32_v1(request->bytes + 28) !=

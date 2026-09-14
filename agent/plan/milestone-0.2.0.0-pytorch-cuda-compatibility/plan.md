@@ -204,7 +204,7 @@ establish support for their execution paths.
 | [work-item-0.2.0.1](work/work-item-0.2.0.1-torch-client-bringup.md) | Complete | Stock PyTorch CUDA five-stage baseline through daemon CPU execution |
 | [work-item-0.2.0.2](work/work-item-0.2.0.2-torch-kernel-intake.md) | Complete | Complete CPU profile, neutral Kernel IR boundary, and versioned operator corpus |
 | [work-item-0.2.0.3](work/work-item-0.2.0.3-framework-qualification.md) | Complete | PyTorch CUDA Vulkan and lifecycle qualification |
-| [work-item-0.2.1.0](work/work-item-0.2.1.0-llm-transformer-operators.md) | Active | PyTorch CUDA LLM & Transformer operator intake (FP16/BF16, SDPA, RoPE, Norm) |
+| [work-item-0.2.0.4](work/work-item-0.2.0.4-llm-transformer-operators.md) | Active | PyTorch CUDA LLM & Transformer operator intake (FP16/BF16, SDPA, RoPE, Norm) |
 
 ## Global Acceptance
 

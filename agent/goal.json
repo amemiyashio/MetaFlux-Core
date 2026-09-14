@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0032",
+  "epoch": "epoch-0033",
   "batch": {
     "id": "batch-0001",
     "status": "open"
   },
   "target": {
     "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.1.0"
+    "work_item": "work-item-0.2.0.4"
   },
   "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, qualify the Kernel IR corpus on AMD RADV Vulkan backend, and expand operator coverage to LLM/Transformer core operators (FP16/BF16, SDPA, RoPE, Norm) without PyTorch source, wheel, or API changes.",
   "references": [],
@@ -60,7 +60,7 @@
     },
     {
       "id": "lane-pytorch-cuda-llm-operators",
-      "work_item": "work-item-0.2.1.0",
+      "work_item": "work-item-0.2.0.4",
       "iteration": "iteration-0004",
       "outcome": "Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer operator families, including bfloat16/float16 half-precision data types, Scaled Dot-Product Attention (SDPA), Rotary Position Embedding (RoPE), and Fused RMSNorm/LayerNorm across CPU and Vulkan GPU execution routes.",
       "status": "active",

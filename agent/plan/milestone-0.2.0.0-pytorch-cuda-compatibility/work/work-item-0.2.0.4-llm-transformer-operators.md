@@ -1,6 +1,6 @@
 ---
-id: work-item-0.2.1.0
-delivery: 0.2.1.0
+id: work-item-0.2.0.4
+delivery: 0.2.0.4
 milestone: milestone-0.2.0.0
 status: Active
 area: compatibility
