@@ -45,6 +45,9 @@ normal review/verification recovery. See
 
 Current operation/certificates/receipts/transactions remain ignored under
 `agent/tmp/main/`. Goal alone owns product route and accepted progress.
+Epoch force delivery is the exception to ordinary evidence binding: it stages
+the current worktree, creates a minimal cutover checkpoint, and leaves old
+operation rules and verification results without authority.
 [Tool hooks](tool-hooks.md) cover supported calls only when their exact host
 definition is trusted. They emit required modules before retrying a blocked call;
 the repository neither activates that trust nor proves model comprehension.

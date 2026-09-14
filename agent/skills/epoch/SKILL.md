@@ -28,5 +28,9 @@ Parent review and actual verification use their stage skills when qualification
 is requested. A route reset does not run a complete dev build/full CTest; an
 explicit release or activation qualification can request that plan separately.
 Qualified activation automatically proceeds to guarded delivery and publication.
-Report old/new Epoch, actual changes and evidence, and exact local/remote commit;
+Epoch delivery is a shallow cutover checkpoint: it absorbs all current
+non-ignored worktree bytes, discards superseded operation rules/receipts and
+does not run product checks or full regression. The only delivery facts are
+the unchanged baseline HEAD, the next Epoch Goal shape and the guarded commit
+identity. Report old/new Epoch, absorbed paths, and exact local/remote commit;
 governance does not promote product capability or performance.

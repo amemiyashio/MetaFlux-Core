@@ -672,6 +672,59 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertEqual(before, ws.entries(self.root))
         self.assertEqual(index, ws.git(self.root, "ls-files", "--stage", "-z"))
 
+    def test_epoch_force_switch_absorbs_unstaged_residual_and_bypasses_agent_hook(self):
+        """A half-written route is shallowly committed by an explicit Epoch."""
+        old_task = request(self.root, "iteration")
+        old_task["checks"] = [{"id": "old-failure", "argv": [sys.executable, "-B", "-c",
+            "raise SystemExit(19)"]}]
+        old_task["allowed_paths"].append("vulkan_partial.cpp")
+        controller.begin(self.root, old_task)
+        prepare(self.root)
+        # Simulate a failed old verification and a partially written Vulkan
+        # route. None of this superseded state may gate the new Epoch.
+        ws.atomic_json(ws.local_path(self.root, "verification.json"), {
+            "request": "old-operation", "status": "failed", "check": "old-full-ctest",
+            "error": "fixture failure", "log": "old-log"})
+        ws.atomic_json(ws.local_path(self.root, "receipts/old.json"), {"stale": True})
+        ws.atomic_json(ws.local_path(self.root, "acceptance.json"), {"stale": True})
+        (self.root / "vulkan_partial.cpp").write_text("partial Vulkan implementation\n")
+        # Leave the residual file unstaged to exercise Epoch absorption.
+        controller.step(self.root, "review", {"summary": "Review the superseded failed candidate"})
+        with self.assertRaisesRegex(ws.WorkflowError, "Required verification failed: old-failure"):
+            controller.step(self.root, "evaluate", {})
+        self.assertEqual(ws.read_json(ws.local_path(self.root, "verification.json"))["status"], "failed")
+        ws.local_path(self.root, "rules.json").write_text("{broken rules fixture", encoding="utf-8")
+        goal_path = self.root / "agent/goal.json"
+        goal = ws.read_json(goal_path)
+        goal["epoch"] = "epoch-0002"
+        for number, lane in enumerate(goal["lanes"], 1):
+            lane["iteration"] = f"iteration-{number:04d}"
+        goal_path.write_text(json.dumps(goal, indent=2) + "\n")
+        governance = {**request(self.root, "epoch"), "confirmation": "Explicit Epoch force-switch"}
+        self.revise(request=governance)
+        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
+        self.assertFalse(ws.local_path(self.root, "verification.json").exists())
+        self.assertFalse(ws.local_path(self.root, "acceptance.json").exists())
+        self.assertFalse((ws.local_path(self.root, "receipts") / "old.json").exists())
+        self.assertFalse(ws.local_path(self.root, "rules.json").exists())
+
+        # A damaged rule cache created after supersession must remain irrelevant
+        # to the Epoch force checkpoint and its real pre-commit hook.
+        ws.local_path(self.root, "rules.json").write_text("{damaged after supersession", encoding="utf-8")
+
+        # Install the real hook. The Epoch environment must short-circuit its
+        # Agent gate before it attempts to load any old rule/check module.
+        hook = self.root / ".git/hooks/pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SOURCE_ROOT / ".githooks/pre-commit", hook)
+        hook.chmod(0o755)
+        self.assertEqual(hook.read_bytes(), (SOURCE_ROOT / ".githooks/pre-commit").read_bytes())
+        revision = controller.step(self.root, "deliver", {
+            "agent_tool": "fixture-agent", "message": "Epoch force-switch residual route"})["evidence"]["commit"]
+        self.assertTrue(revision)
+        self.assertIn("vulkan_partial.cpp", ws.git(self.root, "diff-tree", "--no-commit-id", "--name-only", "-r", revision).decode())
+        self.assertEqual(ws.git(self.root, "show", revision + ":vulkan_partial.cpp").decode(), "partial Vulkan implementation\n")
+
     def test_replacement_rejects_unconfirmed_governance_and_pending_acceptance(self):
         controller.begin(self.root, request(self.root))
         prepare(self.root)
@@ -704,22 +757,14 @@ class WorkflowScenarios(unittest.TestCase):
             controller.step(self.root, "prepared", {})
         prepare(self.root)
 
-    def test_replacement_rejects_committed_and_interrupted_commit_before_resume(self):
+    def test_epoch_replacement_can_supersede_an_active_operation(self):
         controller.begin(self.root, request(self.root))
         prepare(self.root)
-        (self.root / "product.txt").write_text("delivered\n")
-        revision = commit_operation(self.root)
-        with self.assertRaisesRegex(ws.WorkflowError, "Committed operations"):
-            self.revise(request={**request(self.root, "epoch"), "confirmation": "Govern"})
-        path = ws.local_path(self.root, "state.json")
-        state = ws.read_json(path)
-        state.pop("commit")
-        state["stage"] = "delivery"
-        ws.atomic_json(path, state)
-        with self.assertRaisesRegex(ws.WorkflowError, "interrupted committed delivery"):
-            self.revise(request={**request(self.root, "epoch"), "confirmation": "Govern"})
-        self.assertEqual(controller.recover(self.root)["stage"], "publication")
-        self.assertEqual(ws.read_json(path)["commit"], revision)
+        (self.root / "product.txt").write_text("partial active operation\n")
+        governance = {**request(self.root, "epoch"), "confirmation": "Govern"}
+        self.revise(request=governance)
+        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
+        self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json"))["request"], governance)
 
     def test_stale_head_and_staging_reject_delivery(self):
         (self.root / "product.txt").write_text("reviewed\n")

@@ -14,14 +14,16 @@ same-task paths while preserving previous paths, objective, assignment, base,
 checks and publication. It grants no Goal ownership. Success returns to
 preparation; load rules, prepare, implement, review and verify the revised scope.
 
-`supersede --expected-state TOKEN --request-json JSON --reason TEXT` replaces
-only an uncommitted operation with an explicitly confirmed Epoch request.
+`supersede --request-json JSON --reason TEXT` replaces an operation with an
+explicitly confirmed Epoch request. It does not require the superseded
+operation's recovery token; `rescope` still uses `--expected-state TOKEN`.
 First preserve unrelated edits in Git outside the governance tree; retain their
 exact object, modes/blobs and staged disposition for restoration after publication.
 Older-Epoch product work needs new matching context/evidence before acceptance.
 
-Both commands hold the common Git lock, validate the exact token twice, reject
-pending acceptance/committed replacements, and invalidate old request bindings.
+Both commands hold the common Git lock and invalidate old request bindings.
+Rescope validates its exact token twice; Epoch supersession intentionally
+discards the old token, pending acceptance and verification state.
 They do not mutate product files or create contexts. Never edit temporary state
 to simulate recovery. Interrupted acceptance restores only transaction-owned
 before/after files and index entries; unrelated changes remain visible.

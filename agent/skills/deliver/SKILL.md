@@ -6,7 +6,9 @@ description: Commit the exact reviewed and verified MetaFlux tree through the gu
 # Deliver
 
 Role: candidate-delivery parent, Batch integrator, or Epoch governor.
-Input: current delivery state and its actual content-bound verification receipt.
+Input: current delivery state and its actual content-bound verification receipt;
+Epoch cutovers use a shallow checkpoint that absorbs the current worktree and
+discard superseded operation evidence.
 First action: `main.py load-rules` for delivery, then inspect and stage the exact
 reviewed paths through the clean Nix entry.
 

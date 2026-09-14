@@ -429,8 +429,7 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     if request.get("kind") == "epoch":
         # Epoch is the explicit force-switch path. Keep source edits, discard
         # only ignored workflow bookkeeping from the previous operation.
-        for name in ("state.json", "rules.json", "hook-context.json", "acceptance.json", "verification.json"):
-            ws.local_path(root, name).unlink(missing_ok=True)
+        discard_superseded_state(root)
         state["stage"] = "implementation"
     ws.atomic_json(path, state)
     if previous is not None and previous.get("stage") in {WAITING_STAGE, "handoff", "complete"}:
@@ -439,7 +438,18 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     return inspect(root)
 
 
-def replace_precommit(root: Path, expected_state: str, reason: str, *,
+def discard_superseded_state(root: Path) -> None:
+    """Drop ignored bookkeeping from the operation replaced by Epoch."""
+    for name in ("state.json", "rules.json", "hook-context.json", "acceptance.json", "verification.json"):
+        ws.local_path(root, name).unlink(missing_ok=True)
+    receipts = ws.local_path(root, "receipts")
+    if receipts.is_dir():
+        for entry in receipts.iterdir():
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+
+
+def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
                       paths: list[str] | None = None, request: dict[str, Any] | None = None) -> dict[str, Any]:
     """Amend declared paths or honor explicit Epoch governance, without accepting work.
 
@@ -449,7 +459,22 @@ def replace_precommit(root: Path, expected_state: str, reason: str, *,
     path = ws.local_path(root, "state.json")
     ws.require(path.is_file(), "No operation to revise; read the request and begin")
     state = ws.read_json(path)
-    ws.require(expected_state == recovery_token(root, state), "Recovery input changed; inspect the current operation before retrying")
+    # An explicit Epoch is the force-switch boundary. It does not depend on
+    # the superseded operation's recovery token, handoff, acceptance
+    # transaction, rules, or verification result.
+    if request is not None and request.get("kind") == "epoch":
+        ws.require(isinstance(reason, str) and bool(reason.strip()),
+                   "Explain the explicit Epoch governance request")
+        validate_request(root, request)
+        ws.require(ws.digest(request) != state.get("run"), "Unchanged request uses resume; no replacement is needed")
+        updated = {"schema_version": 1, "request": request, "run": ws.digest(request),
+                   "stage": "implementation", "input": ws.snapshot(root),
+                   "revision_reason": reason}
+        discard_superseded_state(root)
+        ws.atomic_json(path, updated)
+        return inspect(root)
+    ws.require(isinstance(expected_state, str) and expected_state == recovery_token(root, state),
+               "Recovery input changed; inspect the current operation before retrying")
     waiting_committed = bool(state.get("commit")) and state.get("stage") == WAITING_STAGE
     ws.require((not state.get("commit") and state.get("stage") in PRECOMMIT_STAGES) or waiting_committed,
                "Committed operations resume their exact delivery/publication; only a waiting handoff may be superseded by Epoch governance")
@@ -682,13 +707,20 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         state["stage"] = "delivery"
     elif event == "deliver":
         if request.get("kind") == "epoch" and stage == "implementation":
-            # Materialize the current governance rules for the checkpoint; no
-            # product qualification or dependency gate is involved.
-            rules.load(root, request["kind"], request["base_revision"], action="review")
-            state["review"] = ws.review(root, "Epoch route reset checkpoint", [])
+            # Epoch absorbs the whole current worktree.  The superseded
+            # operation's rules, receipt and verification state have no
+            # authority at this boundary, so create only a tiny checkpoint
+            # identity from the current bytes.
+            ws.git(root, "add", "-A")
+            snapshot = ws.snapshot(root)
+            state["review"] = {"content": snapshot["content"],
+                               "summary": "Epoch route reset checkpoint",
+                               "plan": ws.digest([]),
+                               "rules": {"action": "epoch-force", "head": snapshot["head"],
+                                         "base_revision": request["base_revision"]}}
             receipt = {"schema_version": 3, "attempt": __import__("uuid").uuid4().hex,
                        "kind": "epoch", "base_revision": request["base_revision"],
-                       "input": ws.snapshot(root), "review": state["review"],
+                       "input": snapshot, "review": state["review"],
                        "verification_rules": state["review"]["rules"], "checks": [], "results": []}
             receipt["digest"] = ws.digest(receipt)
             ws.atomic_json(ws.local_path(root, "receipts/" + receipt["digest"] + ".json"), receipt)
@@ -822,7 +854,7 @@ def main() -> int:
     resume.add_argument("--revision")
     for action in ("rescope", "supersede"):
         revision = sub.add_parser(action)
-        revision.add_argument("--expected-state", required=True)
+        revision.add_argument("--expected-state", required=(action == "rescope"))
         revision.add_argument("--reason", required=True)
         revision.add_argument("--paths-json" if action == "rescope" else "--request-json", required=True)
     args = parser.parse_args()
