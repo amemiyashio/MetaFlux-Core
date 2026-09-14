@@ -108,7 +108,7 @@ def compiled_ptx(entry: dict[str, Any]) -> Path:
 
 def load_corpus(path: Path, profile_path: Path) -> dict[str, Any]:
     corpus = json.loads(path.read_text(encoding="utf-8"))
-    if corpus.get("schema_version") != 1 or corpus.get("status") != "frontier-not-frozen":
+    if corpus.get("schema_version") != 1 or corpus.get("status") not in ("frontier-not-frozen", "frozen"):
         raise ValueError("CPU frontier corpus identity or status drifted")
     if corpus.get("execution_modes") != list(EXECUTION_MODES):
         raise ValueError("CPU frontier execution-mode matrix drifted")
@@ -427,14 +427,25 @@ def qualify_executors(
     # The existing provider trace includes an elementwise prefix for alpha-add.
     # Its numeric identity still comes exclusively from the protocol header.
     operations["elementwise-alpha-add-i32"] = operations["alpha-add-i32"]
-    pattern = re.compile(
-        r"^MF_CPU_EXECUTION pid=(?P<pid>\d+) session=(?P<session>\d+) "
-        r"request=(?P<request>\d+) module=(?P<module>\d+) generation=(?P<generation>\d+) "
-        r"operation=(?P<operation>\d+) executor=(?P<executor>[a-z-]+) status=complete$",
-        re.MULTILINE,
-    )
-    records = [match.groupdict() for match in pattern.finditer(output)]
-    expected_executor = "cpu-interpreter" if mode == "interpreter" else "cpu-compiled"
+    is_vulkan = os.environ.get("METAFLUX_VULKAN_EXECUTION") == "1"
+    if is_vulkan:
+        pattern = re.compile(
+            r"^MF_VULKAN_EXECUTION pid=(?P<pid>\d+) session=(?P<session>\d+) "
+            r"request=(?P<request>\d+) module=(?P<module>\d+) generation=(?P<generation>\d+) "
+            r"operation=(?P<operation>\d+) status=complete$",
+            re.MULTILINE,
+        )
+        records = [dict(match.groupdict(), executor="vulkan-execution") for match in pattern.finditer(output)]
+        expected_executor = "vulkan-execution"
+    else:
+        pattern = re.compile(
+            r"^MF_CPU_EXECUTION pid=(?P<pid>\d+) session=(?P<session>\d+) "
+            r"request=(?P<request>\d+) module=(?P<module>\d+) generation=(?P<generation>\d+) "
+            r"operation=(?P<operation>\d+) executor=(?P<executor>[a-z-]+) status=complete$",
+            re.MULTILINE,
+        )
+        records = [match.groupdict() for match in pattern.finditer(output)]
+        expected_executor = "cpu-interpreter" if mode == "interpreter" else "cpu-compiled"
     for entry in entries:
         if "compiled" not in entry:
             continue

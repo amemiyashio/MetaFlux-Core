@@ -3136,8 +3136,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         scalar_storage.push_back(*scalar);
         launch_buffers.push_back(VulkanLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
-      } else if (const auto* scalar = std::get_if<backend::cpu::Float32Argument>(&argument)) {
-        scalar_storage.push_back(scalar->bits);
+      } else if (const auto* f32_scalar = std::get_if<backend::cpu::Float32Argument>(&argument)) {
+        scalar_storage.push_back(f32_scalar->bits);
         launch_buffers.push_back(VulkanLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       }

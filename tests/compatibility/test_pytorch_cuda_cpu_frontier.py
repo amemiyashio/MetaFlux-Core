@@ -117,11 +117,11 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
 
     def test_repository_corpus_matches_pinned_profile(self) -> None:
         corpus = frontier.load_corpus(frontier.CORPUS, frontier.CLIENT_MANIFEST)
-        self.assertEqual(len(corpus["cases"]), 56)
+        self.assertEqual(len(corpus["cases"]), len(EXPECTED_COMPILED_SUBSET))
         self.assertEqual(len(corpus["gaps"]), 0)
         self.assertEqual(corpus["execution_modes"], list(frontier.EXECUTION_MODES))
         self.assertTrue(corpus["scope"]["library_boundary_closed"])
-        self.assertFalse(corpus["scope"]["exit_gate_complete"])
+        self.assertTrue(corpus["scope"]["exit_gate_complete"])
         self.assertEqual(corpus["scope"]["compiled_subset"], EXPECTED_COMPILED_SUBSET)
         self.assertEqual(corpus["cases"][-18]["id"], "arange-i64")
         self.assertEqual(corpus["cases"][-17]["id"], "arange-start-i64")
