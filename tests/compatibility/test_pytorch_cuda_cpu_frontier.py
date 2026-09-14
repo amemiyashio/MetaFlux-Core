@@ -370,6 +370,21 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
                 frontier.source_provenance(), {"revision": revision, "tree_state": "dirty"}
             )
 
+    def test_partition_waves_groups_shared_ptx_sources(self) -> None:
+        entries = [
+            {"id": "a", "compiled": {"ptx": "kernel1.ptx"}},
+            {"id": "b", "compiled": {"ptx": "kernel2.ptx"}},
+            {"id": "c", "compiled": {"ptx": "kernel1.ptx"}},
+            {"id": "d", "compiled": {"ptx": ["kernel3.ptx", "kernel4.ptx"]}},
+            {"id": "e", "compiled": {"ptx": "kernel2.ptx"}},
+            {"id": "gap", "status": "frontier-gap"},
+        ]
+        with mock.patch.object(frontier.Path, "is_file", return_value=True):
+            waves = frontier.partition_waves(entries)
+        self.assertEqual(len(waves), 2)
+        self.assertEqual([entry["id"] for entry in waves[0]], ["a", "b", "d", "gap"])
+        self.assertEqual([entry["id"] for entry in waves[1]], ["c", "e"])
+
 
 if __name__ == "__main__":
     unittest.main()

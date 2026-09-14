@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -505,13 +506,23 @@ def require_stable_gap(payload: dict[str, Any], expected_error: str) -> None:
         )
 
 
-def prewarm_aot(daemon_path: Path, cache_root: Path, source: Path) -> dict[str, Any]:
+def prewarm_aot(
+    daemon_path: Path,
+    cache_root: Path,
+    source: Path,
+    target_cpu: int | None = None,
+) -> dict[str, Any]:
     environment = os.environ.copy()
     environment.update(
         {
             "METAFLUX_CPU_EXECUTION_MODE": "aot",
             "METAFLUX_COMPILER_CACHE": str(cache_root),
         }
+    )
+    preexec = (
+        (lambda: os.sched_setaffinity(0, {target_cpu}))
+        if hasattr(os, "sched_setaffinity") and target_cpu is not None
+        else None
     )
     process = subprocess.run(
         [str(daemon_path), "--prewarm-aot", str(source)],
@@ -520,6 +531,7 @@ def prewarm_aot(daemon_path: Path, cache_root: Path, source: Path) -> dict[str, 
         capture_output=True,
         text=True,
         timeout=120,
+        preexec_fn=preexec,
     )
     match = re.search(
         r"AOT prewarm compiled cache-key=(mf-cache-v1-[0-9a-f]{64})", process.stdout
@@ -536,14 +548,39 @@ def prewarm_aot(daemon_path: Path, cache_root: Path, source: Path) -> dict[str, 
     }
 
 
+def partition_waves(entries: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Partition entries into waves to prevent concurrent compilation races on shared PTX kernels."""
+    seen_sources: set[str] = set()
+    wave1: list[dict[str, Any]] = []
+    wave2: list[dict[str, Any]] = []
+    for entry in entries:
+        sources = (
+            [str(s) for s in compiled_ptx_sources(entry)]
+            if "compiled" in entry
+            else []
+        )
+        if any(s in seen_sources for s in sources):
+            wave2.append(entry)
+        else:
+            wave1.append(entry)
+            seen_sources.update(sources)
+    return [wave1, wave2] if wave2 else [wave1]
+
+
 def run_case(
     entry: dict[str, Any],
     environment: dict[str, str],
     corpus_path: Path,
     profile_path: Path,
     expect_success: bool = True,
+    target_cpu: int | None = None,
 ) -> dict[str, Any]:
     case_id = entry["id"]
+    preexec = (
+        (lambda: os.sched_setaffinity(0, {target_cpu}))
+        if hasattr(os, "sched_setaffinity") and target_cpu is not None
+        else None
+    )
     process = subprocess.run(
         [
             sys.executable,
@@ -562,8 +599,15 @@ def run_case(
         capture_output=True,
         text=True,
         timeout=120,
+        preexec_fn=preexec,
     )
-    payload = json.loads(process.stdout)
+    try:
+        payload = json.loads(process.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"application {case_id} failed to emit valid JSON (exit {process.returncode}):\n"
+            f"stdout:\n{process.stdout}\nstderr:\n{process.stderr}"
+        ) from error
     provider = parse_provider_evidence(process.stderr)
     if provider["local_execution"] != 0:
         raise RuntimeError(f"provider performed local execution for {case_id}: {provider!r}")
@@ -652,6 +696,7 @@ def run_corpus(
     cache_root: Path | None,
     expect_success: bool,
     label: str,
+    original_affinity: set[int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int | str]]:
     with tempfile.TemporaryDirectory(prefix=f"mf-pytorch-frontier-{label}-", dir="/tmp") as temporary:
         # The daemon binds its socket inside this directory; AF_UNIX sun_path
@@ -679,23 +724,53 @@ def run_corpus(
         environment["LD_PRELOAD"] = str(cublas_provider) + (
             os.pathsep + environment["LD_PRELOAD"] if environment.get("LD_PRELOAD") else ""
         )
+        daemon_preexec = (
+            (lambda: os.sched_setaffinity(0, original_affinity))
+            if hasattr(os, "sched_setaffinity") and original_affinity
+            else None
+        )
         daemon = subprocess.Popen(
             [str(daemon_path), "--socket", str(socket_path)],
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            preexec_fn=daemon_preexec,
         )
         daemon_output = ""
         application_failure: Exception | None = None
+        cases: dict[str, Any] = {}
         try:
             wait_for_socket(daemon, socket_path)
-            cases = {
-                entry["id"]: run_case(
-                    entry, environment, corpus_path, profile_path, expect_success
-                )
-                for entry in entries
-            }
+            # Partition entries to avoid concurrent compilation races on shared PTX kernels in cold-jit mode
+            waves = (
+                partition_waves(entries)
+                if execution_mode == "cold-jit" and expect_success
+                else [entries]
+            )
+            available_cpus = sorted(original_affinity) if original_affinity else [0]
+            max_workers = min(len(available_cpus), os.cpu_count() or 4)
+            for wave in waves:
+                if not wave:
+                    continue
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    future_to_id = {
+                        pool.submit(
+                            run_case,
+                            entry,
+                            environment,
+                            corpus_path,
+                            profile_path,
+                            expect_success,
+                            available_cpus[idx % len(available_cpus)],
+                        ): entry["id"]
+                        for idx, entry in enumerate(wave)
+                    }
+                    for future in concurrent.futures.as_completed(future_to_id):
+                        case_id = future_to_id[future]
+                        cases[case_id] = future.result()
+            # Preserve exact order of cases matching the input entries
+            cases = {entry["id"]: cases[entry["id"]] for entry in entries}
         except Exception as error:
             application_failure = error
         finally:
@@ -793,6 +868,7 @@ def runner(parsed: argparse.Namespace) -> dict[str, Any]:
                     cache_root if mode != "interpreter" else None,
                     expect_success,
                     label,
+                    original_affinity,
                 )
 
             seed_evidence: dict[str, Any] | None = None
@@ -847,10 +923,23 @@ def runner(parsed: argparse.Namespace) -> dict[str, Any]:
                 }
                 if not compiled_sources:
                     raise RuntimeError("AOT qualification has no compiled sources")
-                prewarm_evidence = [
-                    prewarm_aot(daemon_path, cache_root, source)
-                    for source in compiled_sources
-                ]
+                available_cpus = sorted(original_affinity) if original_affinity else [0]
+                max_prewarm_workers = min(len(available_cpus), os.cpu_count() or 4)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_prewarm_workers) as pool:
+                    future_to_source = {
+                        pool.submit(
+                            prewarm_aot,
+                            daemon_path,
+                            cache_root,
+                            source,
+                            available_cpus[idx % len(available_cpus)],
+                        ): source
+                        for idx, source in enumerate(compiled_sources)
+                    }
+                    prewarm_evidence = [
+                        future.result()
+                        for future in concurrent.futures.as_completed(future_to_source)
+                    ]
                 prewarmed_identities = sorted(
                     evidence["cache_identity"] for evidence in prewarm_evidence
                 )

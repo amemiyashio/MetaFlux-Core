@@ -131,7 +131,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         metaflux.compatibility.pytorch-cuda-cpu-frontier
         PROPERTIES
           LABELS "compatibility;integration;cuda;pytorch;cpu"
-          TIMEOUT 600
+          TIMEOUT 300
           WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
       )
       foreach(metaflux_pytorch_frontier_mode IN ITEMS cold-jit warm-jit aot)
@@ -153,7 +153,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
           "metaflux.compatibility.pytorch-cuda-cpu-frontier.compiled-subset.${metaflux_pytorch_frontier_mode}"
           PROPERTIES
             LABELS "compatibility;integration;cuda;pytorch;compiler;cpu"
-            TIMEOUT 900
+            TIMEOUT 300
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         )
       endforeach()
