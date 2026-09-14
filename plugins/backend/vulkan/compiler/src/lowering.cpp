@@ -152,6 +152,18 @@ SpirvSemanticOpcode map_opcode(Opcode opcode) noexcept {
     return SpirvSemanticOpcode::select_u32;
   case StoreGlobalU8:
     return SpirvSemanticOpcode::store_global_u8;
+  case MultiplyHiU32:
+  case AddRnF64:
+  case SubRnF64:
+  case DivRnF64:
+  case ConvertRnF64U32:
+  case LoadGlobalF64:
+  case StoreGlobalF64:
+  case ConvertRnF32S32:
+  case ExpF32:
+  case ExpF64:
+  default:
+    return SpirvSemanticOpcode::return_value;
   }
   return SpirvSemanticOpcode::return_value;
 }
