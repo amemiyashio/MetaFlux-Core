@@ -1,15 +1,15 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0031",
+  "epoch": "epoch-0032",
   "batch": {
     "id": "batch-0001",
     "status": "open"
   },
   "target": {
     "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.0.3"
+    "work_item": "work-item-0.2.1.0"
   },
-  "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, then qualify the same canonical Kernel IR corpus on the AMD RADV/Vulkan backend with explicit backend completion and process-level activation, without PyTorch source, wheel, or API changes; broader application claims require their own declared acceptance scope.",
+  "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, qualify the Kernel IR corpus on AMD RADV Vulkan backend, and expand operator coverage to LLM/Transformer core operators (FP16/BF16, SDPA, RoPE, Norm) without PyTorch source, wheel, or API changes.",
   "references": [],
   "lanes": [
     {
@@ -44,9 +44,9 @@
     {
       "id": "lane-pytorch-cuda-vulkan-qualification",
       "work_item": "work-item-0.2.0.3",
-      "iteration": "iteration-0004",
+      "iteration": "iteration-0003",
       "outcome": "Qualify the same versioned PyTorch CUDA Kernel IR corpus on an explicitly selected AMD RADV/Vulkan context, with real device submission/completion, CPU differential evidence, lifecycle behavior, and process-level activation.",
-      "status": "active",
+      "status": "integrated",
       "depends_on": [
         "lane-pytorch-cuda-cpu-profile"
       ],
@@ -56,6 +56,20 @@
         "Stream, event, allocator, multi-stream, synchronization, teardown, and daemon-loss rows pass for the pinned client on the Vulkan daemon route.",
         "CPU and Vulkan execute the same corpus manifest with bit-exact differential evidence, current baseline/frontier gap manifests, and green cumulative v0.1.x regression; missing physical GPU execution is not a qualification pass.",
         "The declared corpus runs through one process-level activation entry without PyTorch changes or test-only orchestration. Any additional model, training, mixed-precision, or compiled-framework claim first closes its exact application scope and acceptance evidence; Intel and physical NVIDIA/dual-driver gates remain v2 scope."
+      ]
+    },
+    {
+      "id": "lane-pytorch-cuda-llm-operators",
+      "work_item": "work-item-0.2.1.0",
+      "iteration": "iteration-0004",
+      "outcome": "Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer operator families, including bfloat16/float16 half-precision data types, Scaled Dot-Product Attention (SDPA), Rotary Position Embedding (RoPE), and Fused RMSNorm/LayerNorm across CPU and Vulkan GPU execution routes.",
+      "status": "active",
+      "depends_on": [
+        "lane-pytorch-cuda-vulkan-qualification"
+      ],
+      "acceptance": [
+        "The pinned stock PyTorch CUDA profile supports bfloat16 and float16 data types, SDPA attention, RoPE position embeddings, and FP16/BF16 normalization operators without PyTorch source or wheel changes.",
+        "All new LLM operator corpus cases execute with zero CPU fallback on physical AMD RADV Vulkan backend, producing bit-exact differential evidence against CPU reference runs and 100% green regression."
       ]
     }
   ]
