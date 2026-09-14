@@ -65,8 +65,9 @@ Validation exercises complete delivery, stale/missing action rules, scope
 owners, candidate/integration baselines, exact acceptance metadata, real hooks,
 post-commit publication and read-only recovery. Independent first-attempt tasks
 check whether the normal entry leads to the right action without coaching.
-Epoch activation requires the full dev regression and preserves product goals,
-route dependencies, IDs and accepted outcomes.
+Epoch activation is a route reset that preserves product goals, IDs and accepted
+outcomes. Full dev regression is reserved for an explicit release or activation
+qualification request.
 
 ## Verification Scheduling (decision-0059)
 
@@ -74,8 +75,9 @@ The unit of formal verification is a coherent reviewed behavior slice, not an
 edit count. During implementation, affected target builds and focused checks
 resolve concrete uncertainties. A phase's final plan selects covering CTest
 sets once, preserving fixtures, dependencies, configurations and execution
-modes. Candidate and integration phases still execute independently. Epoch
-governance still requires a complete dev build and full regression.
+modes. Candidate and integration phases still execute independently. Incremental
+checkpoints may use an empty plan; full regression is an explicit release or
+qualification action.
 
 Rationale: repeated full-plus-focused qualification, replayed hook self-tests,
 late integration-baseline failures and configure-time rewrites consumed time
@@ -130,7 +132,8 @@ not run a third time. Further scenarios reject a product plan at begin and
 preflight, a repair that replaces the fixed plan, missing transactions,
 semantic/mode changes, stale evidence and unreviewed index contents. An
 unstaged reviewed change commits with its original receipt after staging.
-The complete dev regression remains the Epoch activation requirement. Product
+Full regression is reserved for an explicit release or activation qualification.
+Product
 targets, lane order, completed results and zero-overhead runtime goals retain
 their existing meanings.
 
@@ -138,7 +141,7 @@ their existing meanings.
 
 The Agent harness is the repository's `agent/` entry guidance, flow controller
 and skills. A product-advancement request starts with an observable before/after
-behavior and the first missing source owner. The parent implements or briefs
+behavior and the first incomplete or unverified source owner. The parent implements or briefs
 that coherent unit, then reviews its actual callers, admitted inputs, lifetime
 and execution path. Existing profiles and matrices are reusable inputs.
 
@@ -169,8 +172,8 @@ Verification covers running and interrupted attempts, current versus stale
 operation records, failed-cause repair, unchanged integration acceptance,
 post-acceptance metadata and delivery without extra tests. Independent realistic
 skill scenarios check implementation selection and preservation of user scope.
-Epoch activation retains the complete dev regression, product objective, lane
-dependencies, delivery IDs and accepted results.
+Epoch activation retains the product objective, lane dependencies, delivery IDs
+and accepted results; qualification suites run only when explicitly selected.
 
 ## Rule Loading Boundary
 

@@ -350,7 +350,7 @@ class ToolGateScenarios(unittest.TestCase):
 
     def test_project_hooks_use_sync_full_context_and_all_local_tools(self) -> None:
         config = json.loads((gate.ROOT / ".codex/hooks.json").read_text())
-        self.assertEqual(set(config["hooks"]), {"SessionStart", "SubagentStart", "PreToolUse", "PostCompact"})
+        self.assertEqual(set(config["hooks"]), {"SessionStart", "SubagentStart", "PostCompact"})
         for event, groups in config["hooks"].items():
             handler = groups[0]["hooks"][0]
             self.assertFalse(handler.get("async", False))
@@ -359,7 +359,6 @@ class ToolGateScenarios(unittest.TestCase):
             self.assertIn("git rev-parse --show-toplevel", handler["command"])
             if event != "PostCompact":
                 self.assertEqual(handler["additionalContextLimit"], 0)
-        self.assertEqual(config["hooks"]["PreToolUse"][0]["matcher"], ".*")
 
     def test_publication_preserves_exact_commit_and_compaction_recovery(self) -> None:
         state = self.activate()

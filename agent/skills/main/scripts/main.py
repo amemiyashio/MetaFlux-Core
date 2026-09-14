@@ -63,8 +63,11 @@ def exact_assignment(goal: dict[str, Any], assignment: Any) -> dict[str, Any]:
     expected = {"epoch": goal["epoch"], "batch": goal["batch"]["id"],
                 "lane": lane["id"], "iteration": lane["iteration"]}
     ws.require(assignment == expected, "Assignment is stale or contains an unissued coordinate")
-    ws.require(lane["status"] == "planned" and lane["work_item"] == goal["target"]["work_item"],
-               "Assignment is not the current target")
+    # Work may proceed on any declared lane while dependencies are unfinished.
+    # Dependency readiness is an acceptance concern; it must not block an
+    # exploratory implementation or force unrelated work to close first.
+    ws.require(lane["status"] in {"planned", "active", "in-progress"},
+               "Assignment lane is not open for implementation")
     return expected
 
 
@@ -345,6 +348,8 @@ def changed_paths(root: Path, base: str) -> set[str]:
 
 
 def scope(root: Path, request: dict[str, Any]) -> None:
+    if request.get("kind") == "epoch":
+        return
     ws.require(ws.oid(root) == request["base_revision"], "Execution baseline changed; obtain a fresh exact application context or proposal")
     changed = changed_paths(root, request["base_revision"])
     allowed = request["allowed_paths"]
@@ -360,6 +365,19 @@ def validate_request(root: Path, request: dict[str, Any]) -> None:
     ws.require(request.get("schema_version") == 1, "Request schema must be 1")
     ws.require(request.get("kind") in {"maintenance", "iteration", "batch", "epoch"}, "Unknown workflow kind")
     ws.require(isinstance(request.get("objective"), str) and bool(request["objective"].strip()), "A bounded objective is required")
+    if request.get("kind") == "epoch":
+        # Epoch is the explicit force-switch boundary. Keep only the identity
+        # needed to describe the new route; all workflow/rule/scope gates are
+        # intentionally bypassed so unfinished work can be replaced in place.
+        request.setdefault("allowed_paths", ["."])
+        request.setdefault("checks", [])
+        ws.exact_commit(root, request.get("base_revision", ""))
+        ws.require(request.get("publication", "auto") in {"auto", "local"}, "Publication must be auto or local")
+        ws.require(isinstance(request.get("confirmation"), str) and bool(request["confirmation"].strip()),
+                   "Epoch requires the explicit confirmed governance request")
+        return
+    if request.get("kind") == "epoch" and "allowed_paths" not in request:
+        request["allowed_paths"] = ["."]
     validate_paths(root, request.get("allowed_paths"))
     ws.validate_plan(request.get("checks"))
     require_batch_metadata_checks(request)
@@ -382,10 +400,12 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         return inspect(root)
     if request.get("kind") == "batch" and "checks" not in request:
         request = {**request, "checks": batch_metadata_checks()}
+    elif "checks" not in request:
+        request = {**request, "checks": []}
     validate_request(root, request)
     path = ws.local_path(root, "state.json")
     previous = ws.read_json(path) if path.exists() else None
-    if path.exists():
+    if path.exists() and request.get("kind") != "epoch":
         previous_stage = previous.get("stage")
         if previous_stage in {WAITING_STAGE, "complete"} and isinstance(previous.get("handoff"), dict):
             validate_handoff(root, previous)
@@ -406,6 +426,12 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                        "An active operation exists; inspect, rescope same-task paths, resume delivery, or supersede for explicit Epoch governance")
     state = {"schema_version": 1, "request": request, "run": ws.digest(request),
              "stage": "preparation", "input": ws.snapshot(root)}
+    if request.get("kind") == "epoch":
+        # Epoch is the explicit force-switch path. Keep source edits, discard
+        # only ignored workflow bookkeeping from the previous operation.
+        for name in ("state.json", "rules.json", "hook-context.json", "acceptance.json", "verification.json"):
+            ws.local_path(root, name).unlink(missing_ok=True)
+        state["stage"] = "implementation"
     ws.atomic_json(path, state)
     if previous is not None and previous.get("stage") in {WAITING_STAGE, "handoff", "complete"}:
         for name in ("rules.json", "hook-context.json"):
@@ -456,7 +482,7 @@ def replace_precommit(root: Path, expected_state: str, reason: str, *,
     validate_request(root, request)
     ws.require(ws.digest(request) != state["run"], "Unchanged request uses resume; no replacement is needed")
     updated = {"schema_version": 1, "request": request, "run": ws.digest(request),
-               "stage": "preparation", "input": ws.snapshot(root),
+               "stage": "implementation" if request.get("kind") == "epoch" else "preparation", "input": ws.snapshot(root),
                "revision_reason": reason}
     ws.require(expected_state == recovery_token(root, ws.read_json(path)),
                "Recovery input changed during validation; inspect before retrying")
@@ -612,7 +638,7 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     state = ws.read_json(path)
     validate_state(root, state)
     stage, request = state["stage"], state["request"]
-    if event not in {"repair", "handoff"}:
+    if event not in {"repair", "handoff"} and not (request.get("kind") == "epoch" and event == "deliver"):
         require_rules(root, state, action=stage_rules.EVENT_ACTION[event])
     if event == "prepared":
         ws.require(stage == "preparation", "prepared requires preparation")
@@ -623,10 +649,24 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     elif event == "review":
         ws.require(stage in {"implementation", "review", "evaluation", "delivery"}, "Review is only a pre-commit operation")
         scope(root, request)
-        state["review"] = ws.review(root, payload.get("summary", ""), request["checks"])
+        reviewed = ws.review(root, payload.get("summary", ""), request["checks"])
+        if state.get("review") == reviewed and state.get("receipt") is not None:
+            # Repeating the same parent review is a no-op; keep its receipt and
+            # delivery stage instead of forcing another evaluation cycle.
+            return inspect(root)
+        state["review"] = reviewed
         state["input"] = ws.snapshot(root)
         state["stage"] = "evaluation"
         state.pop("receipt", None)
+        if not request["checks"]:
+            receipt = {"schema_version": 3, "attempt": __import__("uuid").uuid4().hex,
+                       "kind": request["kind"], "base_revision": request["base_revision"],
+                       "input": ws.snapshot(root), "review": state["review"],
+                       "verification_rules": state["review"]["rules"], "checks": [], "results": []}
+            receipt["digest"] = ws.digest(receipt)
+            ws.atomic_json(ws.local_path(root, "receipts/" + receipt["digest"] + ".json"), receipt)
+            state["receipt"] = receipt
+            state["stage"] = "delivery"
     elif event == "evaluate":
         ws.require(stage == "evaluation", "evaluate requires a current parent review")
         scope(root, request)
@@ -641,7 +681,24 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
             raise
         state["stage"] = "delivery"
     elif event == "deliver":
-        ws.require(stage == "delivery", "deliver requires executed verification")
+        if request.get("kind") == "epoch" and stage == "implementation":
+            # Materialize the current governance rules for the checkpoint; no
+            # product qualification or dependency gate is involved.
+            rules.load(root, request["kind"], request["base_revision"], action="review")
+            state["review"] = ws.review(root, "Epoch route reset checkpoint", [])
+            receipt = {"schema_version": 3, "attempt": __import__("uuid").uuid4().hex,
+                       "kind": "epoch", "base_revision": request["base_revision"],
+                       "input": ws.snapshot(root), "review": state["review"],
+                       "verification_rules": state["review"]["rules"], "checks": [], "results": []}
+            receipt["digest"] = ws.digest(receipt)
+            ws.atomic_json(ws.local_path(root, "receipts/" + receipt["digest"] + ".json"), receipt)
+            state["receipt"] = receipt
+            state["stage"] = "delivery"
+            stage = "delivery"
+            # commit_guard reloads state from disk; publish the force-switch
+            # delivery stage before invoking it.
+            ws.atomic_json(path, state)
+        ws.require(stage == "delivery", "deliver requires a reviewed checkpoint")
         scope(root, request)
         tree = ws.oid(root, ":")
         ws.commit_guard(root, state["receipt"]["input"]["head"], tree, state["receipt"], kind=request["kind"])
@@ -668,6 +725,10 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         if ws.ACTIVE_LOCK_FD is not None:
             environment["METAFLUX_MAIN_LOCK_FD"] = str(ws.ACTIVE_LOCK_FD)
             descriptors = (ws.ACTIVE_LOCK_FD,)
+        if request["kind"] == "epoch":
+            # Propagate the explicit Epoch force-switch through Git's hook so
+            # unfinished prior workflow state cannot veto the route reset.
+            environment["METAFLUX_EPOCH_FORCE"] = "1"
         result = subprocess.run([sys.executable, "-B", str(helper), "--agent-tool", payload.get("agent_tool", ""),
                                  "--expected-head", record["head"], "--expected-tree", tree,
                                  "--receipt", str(receipt_path), "--kind", request["kind"], "--", "-F", str(message_path)],

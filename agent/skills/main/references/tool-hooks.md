@@ -3,8 +3,9 @@
 The project [.codex/hooks.json](../../../../.codex/hooks.json) connects the
 current Codex lifecycle to [tool_gate.py](../scripts/tool_gate.py). Use this
 reference when enabling hooks or diagnosing a tool call stopped before execution.
-The gate prevents missed workflow preparation in supported calls. It is not a
-shell sandbox or a user-authorization service.
+The optional gate provides workflow hints for supported calls. It is not a
+required write approval layer; project configuration leaves PreToolUse disabled
+so implementation can proceed without per-call blocking.
 
 ## Loading And Context
 

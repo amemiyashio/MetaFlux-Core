@@ -154,9 +154,9 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
                    "workflow": workflow(kind), "request": None if state.get("commit") else state.get("run"),
                    "skills": selected, "files": files, "tolerated": tolerated}
     certificate["digest"] = ws.digest(certificate)
-    output.write("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
-                 "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] +
-                 "\n" + "".join(bodies) + "\n")
+    header = ("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
+              "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] + "\n")
+    output.write(header + "".join(bodies) + "\n")
     output.flush()
     # Failed output or concurrent edits must not leave a successful receipt.
     validate(root, certificate, kind=kind)

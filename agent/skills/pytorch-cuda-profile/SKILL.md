@@ -8,7 +8,7 @@ description: Implement or review the pinned stock PyTorch CUDA execution profile
 Start from the failing stock operation in the
 [frontier corpus](../../../tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json)
 and selected [client manifest](../../../toolchains/pytorch-cuda-clients-1.json).
-Trace its first missing behavior in `cuLibraryLoadData`, `mf_module_parse_kernels`,
+Trace its first incomplete behavior in `cuLibraryLoadData`, `mf_module_parse_kernels`,
 `mf_cuda_launch_kernel` or `mf_cuda_materialize_pytorch_baseline_locked` in
 [Driver provider.c](../../../plugins/compat/cuda/abi/driver/src/provider.c).
 Distinguish startup, name/argument decoding, profile admission, materialization

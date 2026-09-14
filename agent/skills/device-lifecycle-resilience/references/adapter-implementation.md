@@ -1,6 +1,6 @@
 # Implement One Lifecycle Transition
 
-Select one event and the first missing owning behavior. The
+Select one event and the first incomplete owning behavior. The
 [canonical state machine](state-machine.md) supplies identity and commit rules;
 the mandatory [model command](model-checking.md) precedes adapter implementation.
 Reuse established decisions instead of drafting a second transition model.

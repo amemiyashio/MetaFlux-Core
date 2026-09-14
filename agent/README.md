@@ -20,7 +20,7 @@ and validated experience. Proposed material describes intent, not capability.
 ## Implementation Direction
 
 For a request to advance the product, identify the next observable behavior and
-its missing implementation owner, then deliver that coherent change. Reuse
+its incomplete or unverified implementation owner, then deliver that coherent change. Reuse
 established profiles and contracts. Inspection and focused checks resolve
 specific uncertainties; the formal plan validates the completed slice. Passing
 unchanged tests, growing case counts or deleting code does not alone establish
@@ -62,10 +62,11 @@ identify deliveries, not scheduling priority. The current values live in Goal.
 Git retains committed prior states. There is no duplicate roadmap, process
 archive, progress diary, or numbered review record.
 
-Choose coherent behavior slices and preflight verification coverage before
-long runs. The [verification scheduling decision](../docs/architecture/agent-execution.md#verification-scheduling-decision-0059)
-and [controller protocol](skills/verify/references/verification.md)
-own this boundary; current attempts and logs stay in ignored `tmp/main/`.
+Choose coherent behavior slices and use focused checks for specific
+uncertainties. Full CTest or an Exit-Gate plan runs only when explicitly
+requested or required at acceptance; an empty plan is a review-only checkpoint
+for incremental source work. The [controller protocol](skills/verify/references/verification.md)
+owns this boundary; current attempts and logs stay in ignored `tmp/main/`.
 
 ## Delivery Loop
 

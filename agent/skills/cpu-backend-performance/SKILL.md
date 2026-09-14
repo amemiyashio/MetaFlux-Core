@@ -13,7 +13,7 @@ Start with `PreparedModule::launch` in
 it selects the generic interpreter or loaded compiled entry. Read the active
 work item's accepted corpus and remaining boundary before extending a family.
 
-For an implementation request, identify the first missing semantic or execution
+For an implementation request, identify the first incomplete semantic or execution
 step and change its owner. For tuning, identify a warm operation to eliminate,
 move invariant work to preparation, then measure the same request path. A
 compilation counter or faster suite is not an execution/performance result.

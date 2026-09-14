@@ -140,6 +140,16 @@ class RuleLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
             rules.current(self.root)
 
+    def test_repeated_load_confirms_unseen_bodies_by_digest(self):
+        controller.begin(self.root, fixture.request(self.root))
+        first = self.load()
+        for name in first["files"]:
+            self.assertIn((self.root / name).read_text(), self.output.getvalue())
+        second = self.load()
+        self.assertIn("content digests match", self.output.getvalue())
+        for name in second["files"]:
+            self.assertNotIn((self.root / name).read_text(), self.output.getvalue())
+
     def test_mode_change_invalidates_loaded_rule(self):
         self.load()
         (self.root / "AGENTS.md").chmod(0o755)

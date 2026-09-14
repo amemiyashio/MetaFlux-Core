@@ -53,7 +53,7 @@ MILESTONE_STATUSES = {
 }
 WORK_ITEM_STATUSES = MILESTONE_STATUSES
 EXPERIENCE_STATUSES = {"Candidate", "Validated", "Superseded"}
-LANE_STATUSES = {"planned", "integrated", "deferred"}
+LANE_STATUSES = {"planned", "in-progress", "active", "integrated", "deferred"}
 BATCH_STATUSES = {"open", "integrated"}
 
 DOMAIN_SKILL_SLUGS = {
@@ -741,8 +741,8 @@ class Checker:
             if any(isinstance(lane, dict) and lane.get("status") == "planned" for lane in lanes):
                 self.error(path, "integrated Batch cannot contain planned lanes")
         if isinstance(batch, dict) and batch.get("status") == "open":
-            if not any(lane.get("status") == "planned" for lane in valid_lanes):
-                self.error(path, "open Batch must contain planned lanes")
+            if not any(lane.get("status") in {"planned", "in-progress", "active"} for lane in valid_lanes):
+                self.error(path, "open Batch must contain an open lane")
             statuses = {
                 lane.get("id"): lane.get("status")
                 for lane in valid_lanes
@@ -759,10 +759,11 @@ class Checker:
             ]
             if ready:
                 selected = ready[0]
-                if selected.get("work_item") != target_work:
+                target_lane = next((lane for lane in valid_lanes if lane.get("work_item") == target_work), None)
+                if selected.get("work_item") != target_work and not (target_lane and target_lane.get("status") in {"in-progress", "active"}):
                     self.error(
                         path,
-                        "target work item must match the first dependency-ready planned lane",
+                        "target work item must match a ready or in-progress lane",
                     )
                 if (
                     isinstance(target_work, str)
@@ -770,7 +771,7 @@ class Checker:
                     and self.frontmatter[target_work].get("status") != "Active"
                 ):
                     self.error(path, "target work item must be Active while its lane is planned")
-            elif any(lane.get("status") == "planned" for lane in valid_lanes):
+            elif not any(lane.get("status") in {"in-progress", "active"} for lane in valid_lanes):
                 self.error(path, "open Batch has planned lanes but none are dependency-ready")
 
     def current_epoch(self) -> str | None:

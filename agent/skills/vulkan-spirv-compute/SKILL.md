@@ -5,8 +5,8 @@ description: Implement or review Vulkan compute lowering, fixed-context physical
 
 # Vulkan and SPIR-V Compute
 
-For an implementation request, connect its first missing step to selected-device
-completion and readback. For analysis, review or benchmarking, stay within that
+For an implementation request, connect the first incomplete or unverified step
+in the requested scope to selected-device completion and readback. For analysis, review or benchmarking, stay within that
 requested mode and report evidence without claiming a new GPU route.
 Begin with `Session::process_launch` and
 module preparation in

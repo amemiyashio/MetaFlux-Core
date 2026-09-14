@@ -5,7 +5,7 @@ description: Implement or review CUDA Driver ABI exports, version resolution, co
 
 # CUDA Driver ABI Compatibility
 
-Start with the requested client call and its first missing translation or
+Start with the requested client call and its first incomplete translation or
 lifecycle behavior. Read the relevant work item and selected provider manifest,
 then trace that call in
 [Driver dispatch](../../../plugins/compat/cuda/abi/driver/src/dispatch.c),

@@ -21,7 +21,8 @@ Keep a current-HEAD candidate in place; compose only the exact supplied tip.
 Fresh integration receipt → `batch.py advance` prepares the sole
 Goal/work-item transaction → `batch.py check-metadata` proves its exact delta.
 Then load review rules, review the advanced tree, load verification rules and
-execute the fixed final plan. Semantic changes require fresh integration.
+execute the fixed final plan. Semantic changes require fresh integration;
+unchanged candidate verification receipts are adopted, not re-run.
 
 Slice acceptance preserves lane/target/work item and allocates the Batch maximum
 Iteration plus one. Whole-work-item acceptance needs the complete Exit Gate.

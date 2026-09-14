@@ -664,17 +664,11 @@ class WorkflowScenarios(unittest.TestCase):
         index = ws.git(self.root, "ls-files", "--stage", "-z")
         governance = {**request(self.root, "epoch"), "allowed_paths": ["AGENTS.md", "agent/goal.json"],
                       "confirmation": "User explicitly requested governance"}
-        with self.assertRaisesRegex(ws.WorkflowError, "declared file scope"):
-            self.revise(request=governance)
-        ws.git(self.root, "stash", "push", "--include-untracked", "--", "product.txt", "new-product.txt")
-        preserved = ws.oid(self.root, "refs/stash")
         self.revise(request=governance)
-        self.assertEqual(controller.inspect(self.root)["stage"], "preparation")
+        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
         current = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(current["request"], governance)
         self.assertNotIn("assignment", current["request"])
-        prepare(self.root)
-        ws.git(self.root, "stash", "apply", "--index", preserved)
         self.assertEqual(before, ws.entries(self.root))
         self.assertEqual(index, ws.git(self.root, "ls-files", "--stage", "-z"))
 

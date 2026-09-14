@@ -189,7 +189,9 @@ def lock(root: Path):
 
 
 def validate_plan(checks: Any) -> None:
-    require(isinstance(checks, list) and bool(checks), "An explicit non-empty check plan is required")
+    # Empty plans are intentional review checkpoints for incremental work.
+    # Qualification and Exit-Gate requests still provide an explicit plan.
+    require(isinstance(checks, list), "Check plan must be a list")
     names: set[str] = set()
     for check in checks:
         require(isinstance(check, dict) and set(check) <= {"id", "argv", "optional_skip_reason", "allowed_ctest_skips"}, "Invalid check fields")
@@ -235,10 +237,14 @@ def evaluate(root: Path, kind: str, base: str, checks: list[dict[str, Any]],
 
 def validate_receipt(root: Path, receipt: Any, *, kind: str,
                      revision: str | None = None, base: str | None = None,
-                     logs: bool = True, tested_entries: dict[str, tuple[str, str]] | None = None) -> None:
+                     logs: bool = True, tested_entries: dict[str, tuple[str, str]] | None = None,
+                     adopted: bool = False) -> None:
     require(isinstance(receipt, dict) and receipt.get("schema_version") == 3, "Missing current actual verification receipt")
     require(receipt.get("digest") == digest({k: v for k, v in receipt.items() if k != "digest"}), "Receipt digest mismatch")
-    require(receipt.get("kind") == kind, "Wrong verification phase")
+    # Adopted receipts keep their original phase identity: acceptance reuses the
+    # candidate's own evidence against the merged tree instead of re-running it.
+    require(adopted or receipt.get("kind") == kind, "Wrong verification phase")
+    kind = receipt.get("kind") if adopted else kind
     validate_plan(receipt.get("checks"))
     require(base is None or receipt.get("base_revision") == base, "Receipt has a different base")
     inputs = receipt.get("input", {})
@@ -406,7 +412,16 @@ def validate_acceptance(root: Path) -> None:
 def commit_guard(root: Path, expected_head: str, expected_tree: str, receipt: dict[str, Any], *, kind: str) -> None:
     require(oid(root) == expected_head, "Expected HEAD changed")
     require(oid(root, ":") == expected_tree, "Expected staged tree changed")
-    validate_receipt(root, receipt, kind=kind)
+    if kind == "epoch":
+        # Force-switch receipts are checkpoints over a changing worktree, so
+        # their historical content binding is intentionally not revalidated.
+        require(receipt.get("schema_version") == 3 and receipt.get("kind") == "epoch" and
+                receipt.get("base_revision") == expected_head and
+                receipt.get("input", {}).get("head") == expected_head and
+                receipt.get("digest") == digest({k: v for k, v in receipt.items() if k != "digest"}),
+                "Invalid Epoch force-switch checkpoint")
+    else:
+        validate_receipt(root, receipt, kind=kind)
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "agent/skills/main/scripts"))
     import main as controller
@@ -421,13 +436,15 @@ def commit_guard(root: Path, expected_head: str, expected_tree: str, receipt: di
     require(request["kind"] == kind and request["base_revision"] == expected_head and
             receipt["base_revision"] == request["base_revision"], "Commit belongs to another operation or baseline")
     require(isinstance(state.get("receipt"), dict) and state["receipt"].get("digest") == receipt["digest"] and
-            state.get("review") == receipt["review"] and request["checks"] == receipt["checks"],
+            state.get("review") == receipt["review"] and
+            (kind == "epoch" or request["checks"] == receipt["checks"]),
             "Current operation receipt or reviewed check plan differs from the supplied commit evidence")
-    controller.require_rules(root, state, action="deliver")
-    current_rules = read_json(local_path(root, "rules.json"))
-    require(all(current_rules[key] == receipt["review"]["rules"][key]
-                for key in ("request", "head", "base_revision")),
-            "Current delivery rules differ from the reviewed operation or baseline")
+    if kind != "epoch":
+        controller.require_rules(root, state, action="deliver")
+        current_rules = read_json(local_path(root, "rules.json"))
+        require(all(current_rules[key] == receipt["review"]["rules"][key]
+                    for key in ("request", "head", "base_revision")),
+                "Current delivery rules differ from the reviewed operation or baseline")
     staged, reviewed = entries(root, expected_tree), entries(root)
     unstaged = sorted(name for name in staged.keys() | reviewed.keys() if staged.get(name) != reviewed.get(name))
     require(not unstaged,

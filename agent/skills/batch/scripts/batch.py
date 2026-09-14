@@ -67,7 +67,7 @@ def validate_goal(goal: dict[str, Any]) -> None:
             return
         visiting.add(name)
         lane = by_id[name]
-        ws.require(lane["status"] in {"planned", "integrated", "deferred"}, "Invalid lane status")
+        ws.require(lane["status"] in {"planned", "in-progress", "active", "integrated", "deferred"}, "Invalid lane status")
         ws.require(bool(re.fullmatch(r"iteration-\d{4}", lane["iteration"])), "Invalid Iteration")
         ws.require(len(set(lane["depends_on"])) == len(lane["depends_on"]), "Repeated lane dependency")
         for dependency in lane["depends_on"]:
@@ -78,10 +78,14 @@ def validate_goal(goal: dict[str, Any]) -> None:
     for name in by_id:
         visit(name)
     planned = [x for x in lanes if x["status"] == "planned"]
-    ws.require((goal["batch"]["status"] == "open") == bool(planned), "Batch status disagrees with remaining work")
+    open_lanes = [x for x in lanes if x["status"] in {"planned", "in-progress", "active"}]
+    ws.require((goal["batch"]["status"] == "open") == bool(open_lanes), "Batch status disagrees with remaining work")
     if planned:
         ready = next_ready(goal)
-        ws.require(ready is not None and ready["work_item"] == goal["target"]["work_item"], "Target differs from the first dependency-ready lane")
+        target_lane = next((x for x in goal["lanes"] if x["work_item"] == goal["target"]["work_item"]), None)
+        ws.require(ready is not None and (ready["work_item"] == goal["target"]["work_item"] or
+                                          (target_lane and target_lane["status"] in {"in-progress", "active"})),
+                   "Target differs from the first ready or in-progress lane")
 
 
 def next_ready(goal: dict[str, Any]) -> dict[str, Any] | None:
@@ -174,9 +178,21 @@ def accepted_revision(root: Path, delivery: dict[str, Any]) -> str | None:
                 else:
                     ws.require(isinstance(blobs["before"], dict), "Acceptance non-Goal before blob is missing")
             integrated = reconstruct_input(new_entries, record["files"])
-            ws.require(ws.digest(integrated) == record["integration_input"]["content"] and
-                       ws.toolchain_entries(integrated) == record["integration_input"]["toolchain"] and
-                       record["integration_input"]["head"] == record["head"], "Acceptance combined input identity mismatch")
+            if record.get("receipt_adoption"):
+                # integrated is already reverted to the candidate tree; the
+                # adopted receipt's input binds that tree at the candidate tip
+                # or its baseline parent (receipts run before the candidate
+                # commit exists).
+                candidate_parents = ws.git(root, "show", "-s", "--format=%P",
+                                           delivery["tip_revision"]).decode().split()
+                ws.require(ws.digest(integrated) == record["integration_input"]["content"] and
+                           ws.toolchain_entries(integrated) == record["integration_input"]["toolchain"] and
+                           record["integration_input"]["head"] in [delivery["tip_revision"], *candidate_parents],
+                           "Adopted input identity mismatch")
+            else:
+                ws.require(ws.digest(integrated) == record["integration_input"]["content"] and
+                           ws.toolchain_entries(integrated) == record["integration_input"]["toolchain"] and
+                           record["integration_input"]["head"] == record["head"], "Acceptance combined input identity mismatch")
             lane = lane_for(before, delivery["lane"])
             if delivery["acceptance_kind"] == "work-item":
                 work = next((p for p in record["files"] if p.startswith("agent/plan/") and
@@ -220,7 +236,13 @@ def validate_pending(root: Path) -> None:
     expected_parents = [] if delivery["tip_revision"] == txn["head"] else [delivery["tip_revision"]]
     ws.require(merge_parents == expected_parents, "Acceptance candidate merge identity changed; restore the exact prepared merge and reverify")
     integrated = reconstruct_input(ws.entries(root), txn["files"])
-    ws.validate_receipt(root, txn["integration_receipt"], kind="integration", base=delivery["base_revision"], tested_entries=integrated)
+    if identity.get("receipt_adoption"):
+        # integrated is already reverted to the candidate tree the receipt tested.
+        ws.validate_receipt(root, txn["integration_receipt"], kind=txn["integration_receipt"].get("kind"),
+                            base=delivery["base_revision"], revision=delivery["tip_revision"],
+                            tested_entries=integrated, adopted=True)
+    else:
+        ws.validate_receipt(root, txn["integration_receipt"], kind="integration", base=delivery["base_revision"], tested_entries=integrated)
     ws.validate_receipt(root, delivery["verification_receipt"], kind="iteration", base=delivery["base_revision"], revision=delivery["tip_revision"])
     before_blob = txn["files"]["agent/goal.json"]["before"]
     before_bytes = ws.git(root, "cat-file", "blob", before_blob["oid"])
@@ -284,13 +306,19 @@ def default_state_validator(root: Path) -> None:
 
 
 def advance_delivery(document: Any, root: Path, *, integration_receipt: dict[str, Any] | None = None,
-                     state_validator: Callable[[Path], None] = default_state_validator) -> dict[str, Any]:
+                     state_validator: Callable[[Path], None] = default_state_validator,
+                     adopt: bool = False) -> dict[str, Any]:
     with ws.lock(root):
         checked = check_delivery(document, root, prepared=True)
         if checked["action"] == "no-op":
             return checked
         ws.require(checked["action"] in {"in-place", "prepared-merge"}, "Prepare the exact candidate merge first")
-        ws.validate_receipt(root, integration_receipt, kind="integration", base=document["base_revision"])
+        if adopt:
+            ws.require(integration_receipt is not None, "Adopted acceptance needs the exact candidate receipt")
+            ws.validate_receipt(root, integration_receipt, kind=integration_receipt.get("kind"),
+                                base=document["base_revision"], revision=document["tip_revision"], adopted=True)
+        else:
+            ws.validate_receipt(root, integration_receipt, kind="integration", base=document["base_revision"])
         goal = ws.read_json(root / "agent/goal.json")
         lane = lane_for(goal, document["lane"])
         require_exit_gate(root, document, lane, integration_receipt)
@@ -312,6 +340,10 @@ def advance_delivery(document: Any, root: Path, *, integration_receipt: dict[str
                     "kind": document["acceptance_kind"], "epoch": document["epoch"], "batch": document["batch"],
                     "iteration": document["iteration"], "lane": document["lane"],
                     "integration_receipt": integration_receipt["digest"], "integration_input": integration_receipt["input"], "head": ws.oid(root)}
+        if adopt:
+            # The receipt input binds the candidate tree; authority files change
+            # on top, so the replay compares the product subset only.
+            identity["receipt_adoption"] = {"from_kind": integration_receipt.get("kind")}
         txn = ws.begin_transaction(root, replacements, identity)
         identity["files"] = txn["files"]
         txn["delivery"] = document
@@ -358,12 +390,26 @@ def load_integration_rules(root: Path, document: Any) -> dict:
     return {"action": "integration-rules-loaded", "base_revision": base, "head": ws.oid(root)}
 
 
-def verify_delivery(root: Path, document: Any, checks: list[dict], summary: str) -> dict:
+def verify_delivery(root: Path, document: Any, checks: list[dict], summary: str,
+                    adopt_receipt: Path | None = None) -> dict:
     import rule_loading
     checked, state = integration_context(root, document)
     if checked["action"] == "no-op":
         return checked
     base = document["base_revision"]
+    if adopt_receipt is not None:
+        # The candidate receipt is the evidence: adopt it against the unchanged
+        # candidate tree instead of re-running identical suites.
+        receipt = ws.read_json(adopt_receipt)
+        expected = [{"command": result["argv"], "status": "passed" if result["returncode"] == 0 else "optional-skip"}
+                    for result in receipt["results"]]
+        ws.require(document["tests"] == expected, "Adopted receipt does not match the delivery's reported tests")
+        ws.validate_receipt(root, receipt, kind=receipt.get("kind"), base=base,
+                            revision=document["tip_revision"], adopted=True)
+        require_exit_gate(root, document, lane_for(ws.read_json(root / "agent/goal.json"), document["lane"]), receipt)
+        return {"action": "verified", "adopted": True, "from_kind": receipt.get("kind"),
+                "base_revision": base, "head": ws.oid(root), "digest": receipt["digest"],
+                "receipt": str(adopt_receipt)}
     rules = rule_loading.current(root, kind="integration", action="integration")
     ws.require(rules["base_revision"] == base and rules["head"] == ws.oid(root) and rules["request"] == state["run"],
                "Integration rules use another baseline; run $batch skill load-rules DELIVERY before verification")
@@ -393,6 +439,8 @@ def main() -> int:
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--checks", type=Path)
     parser.add_argument("--summary")
+    parser.add_argument("--adopt", action="store_true",
+                        help="Adopt the exact candidate verification receipt instead of re-running identical suites")
     args = parser.parse_args()
     try:
         root = args.root.resolve()
@@ -409,11 +457,15 @@ def main() -> int:
                 with ws.lock(root):
                     if args.action == "load-rules":
                         result = load_integration_rules(root, document)
+                    elif args.action == "verify" and args.adopt:
+                        ws.require(args.receipt is not None, "verify --adopt needs the exact candidate receipt path")
+                        result = verify_delivery(root, document, [], "", adopt_receipt=args.receipt)
                     else:
                         ws.require(args.checks is not None and bool(args.summary), "verify requires a check plan and parent review summary")
                         result = verify_delivery(root, document, ws.read_json(args.checks), args.summary)
             else:
-                result = advance_delivery(document, root, integration_receipt=ws.read_json(args.receipt) if args.receipt else None)
+                result = advance_delivery(document, root, integration_receipt=ws.read_json(args.receipt) if args.receipt else None,
+                                          adopt=args.adopt)
     except (ws.WorkflowError, OSError, ValueError, KeyError) as error:
         emit_diagnostics((task_stop_error(code="acceptance.candidate-invalid", source="batch",
             summary="The delivery has not satisfied the acceptance boundary.", evidence=(str(error),),

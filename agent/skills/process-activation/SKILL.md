@@ -5,7 +5,7 @@ description: Implement or review process-scoped MetaFlux provider selection, loa
 
 # Process Activation
 
-Start with the actual process entry and the first missing boundary: selected
+Start with the actual process entry and the first incomplete boundary: selected
 provider DSO, daemon connection, inherited activation descriptor or backend
 device access. Follow its current caller into the source below. For a requested
 implementation, deliver that launch/connection behavior and clean exit; an

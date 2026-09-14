@@ -14,7 +14,7 @@ the current function and caller with `rg` before fixing a source location.
 ## Implement The Ownership Change
 
 1. Follow one request with its actual fd/VMA/buffer to completion. Write the
-   before/after result and name the first missing handler or reference edge.
+   before/after result and name the first incomplete handler or reference edge.
 2. Read [UAPI](uapi-compatibility.md) for changed public bytes and
    [lifetime](object-and-vma-lifetime.md) for changed owners. Name the authority,
    lock, generation, terminal state and finalizer for affected objects.

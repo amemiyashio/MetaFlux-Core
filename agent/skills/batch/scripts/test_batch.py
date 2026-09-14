@@ -75,6 +75,27 @@ class BatchScenarios(unittest.TestCase):
         batch.advance_delivery(self.delivery, self.root, integration_receipt=evidence, state_validator=lambda root: None)
         self.assertEqual(controller.inspect(self.root)["action_card"]["action"], "review")
 
+    def test_adopted_candidate_receipt_skips_the_duplicate_suite_run(self):
+        controller.begin(self.root, fixture.request(self.root, "batch"))
+        fixture.prepare(self.root)
+        with contextlib.redirect_stdout(io.StringIO()):
+            batch.load_integration_rules(self.root, self.delivery)
+        receipt_path = ws.local_path(self.root, "candidate-receipt.json")
+        ws.atomic_json(receipt_path, self.delivery["verification_receipt"])
+        result = batch.verify_delivery(self.root, self.delivery, [], "", adopt_receipt=receipt_path)
+        self.assertTrue(result["adopted"])
+        self.assertEqual(result["from_kind"], "iteration")
+        self.assertEqual(result["digest"], self.delivery["verification_receipt"]["digest"])
+        evidence = ws.read_json(receipt_path)
+        batch.advance_delivery(self.delivery, self.root, integration_receipt=evidence, adopt=True,
+                               state_validator=lambda root: None)
+        metadata = batch.check_metadata(self.root)
+        self.assertTrue(metadata["integration_receipt"])
+        txn = ws.read_json(ws.local_path(self.root, "acceptance.json"))
+        self.assertEqual(txn["identity"]["receipt_adoption"], {"from_kind": "iteration"})
+        revision = fixture.commit_operation(self.root, "batch")
+        self.assertEqual(batch.accepted_revision(self.root, self.delivery), revision)
+
     def test_final_plan_is_generated_and_product_plan_rejected_before_execution(self):
         task = fixture.request(self.root, "batch")
         wrong = {**task, "checks": fixture.checks()}

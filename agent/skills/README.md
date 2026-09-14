@@ -66,7 +66,7 @@ client integration (PyTorch, cuBLAS, Driver, NVML and activation), execution and
 compilation (neutral contracts, daemon, PTX, MLIR, compiler worker/cache and
 CPU/Vulkan), and device transport/lifecycle (Linux UAPI, vfio-user, PCI/vPCI and
 lifecycle). These groups organize discovery; they are not new workflow stages.
-Select by the missing behavior, then compose only the crossed owners. For
+Select by the requested behavior gap, then compose only the crossed owners. For
 example, a new stock shape family uses profile admission plus PTX/backend
 semantics; a compiler timeout starts at worker isolation, without loading a
 registry or Driver manual. Path-owned rules select implementation modules;

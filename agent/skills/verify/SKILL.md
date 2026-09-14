@@ -10,18 +10,20 @@ Input: current parent review, exact base/tree, checks and toolchain inputs.
 First action: load the verification card's rules and preflight the plan.
 Read [verification contract](references/verification.md) for plan and receipt fields.
 
-Use the clean Nix entry for `main.py preflight`, then `main.py step evaluate`.
-A plan may configure/build first. Initial deferred CTest enumeration becomes
-strict before execution. Full CTest covers its registered focused gates and
-self-tests; preserve distinct modes/devices and required fixtures. Declared
+Use the clean Nix entry for `main.py preflight`, then `main.py step evaluate`
+only when the request contains an explicit check plan. An empty plan is a
+reviewed checkpoint for incremental work and proceeds directly to delivery.
+A plan may configure/build first. CTest is selected only by that plan; there is
+no automatic full-suite run for a small change. Preserve distinct modes/devices and required fixtures. Declared
 environment skips never qualify the skipped product requirement.
 
 During implementation, a focused check should resolve a named uncertainty.
 Do not invoke the formal plan for an intermediate implementation repair; remain
 in implementation and use focused checks until the parent explicitly closes the
 slice for review.
-Formal candidate and integration checks execute independently. Epoch activation
-requires the complete dev build/full CTest. Batch final checks use only its fixed
+Formal candidate and integration checks execute independently. Explicit release
+or activation qualification may require the complete dev build/full CTest.
+Batch final checks use only its fixed
 acceptance metadata/state/routing plan; product checks belong to integration.
 
 Read output from the existing live tool session; inspect exposes its check/log.

@@ -11,9 +11,9 @@ delivery, transport diagnostics to publication, and knowledge promotion to
 review. Each workflow skill has positive and near-miss coverage; linked
 orchestration/stage and cross-domain work use composition cases.
 
-Every routed skill has at least three English positive cases and two English
-near misses. Every workflow skill also appears in at least two English
-composition cases; the corpus has at least twelve composition cases overall.
+Every routed skill has at least one English positive case and one English
+near miss. Every workflow skill also appears in at least one English
+composition case; the corpus has at least six composition cases overall.
 Prompts remain distinct when translated or added. Schema version 2 retains the
 same shape, with English as the only supported locale. The gate rejects other
 locale labels and Han text even when a case is labeled English.

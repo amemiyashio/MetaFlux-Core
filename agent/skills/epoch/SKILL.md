@@ -24,8 +24,9 @@ Then read [cutover](references/cutover.md) before rewriting authority.
 An unfinished pre-commit operation uses [$recover](../recover/SKILL.md) skill's
 supersede after preserving unrelated edits.
 
-Parent review and actual verification use their stage skills. Governance always
-runs a complete dev build/full CTest once after the coherent diff and preflight.
+Parent review and actual verification use their stage skills when qualification
+is requested. A route reset does not run a complete dev build/full CTest; an
+explicit release or activation qualification can request that plan separately.
 Qualified activation automatically proceeds to guarded delivery and publication.
 Report old/new Epoch, actual changes and evidence, and exact local/remote commit;
 governance does not promote product capability or performance.

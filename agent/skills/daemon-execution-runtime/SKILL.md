@@ -8,8 +8,8 @@ description: Implement or review metafluxd session execution, object retention, 
 Start at the requested control/ring opcode and its handler in
 [server.cpp](../../../services/metafluxd/src/server.cpp). Trace the session's
 object admission, prepared module, arguments, selected executor and completion.
-For implementation, change the first missing service behavior and its unwind
-path together. An explanation or benchmark request preserves that scope.
+For implementation, change the first incomplete service behavior in the
+requested scope and its unwind path together. An explanation or benchmark request preserves that scope.
 
 The service owns resource and dispatch mechanics, not tensor algorithms.
 Reuse existing contracts and backend APIs; source and actual execution outrank

@@ -16,7 +16,7 @@ repository-relative; confirm the actual call site with `rg`.
 Identify the active consumer first: the C++ protocol fixture and the C live
 adapter are distinct paths. A change to one does not prove the other uses it.
 Trace one request from that consumer through negotiation, mapping, descriptor
-lookup and completion; choose the first missing behavior in the assigned scope.
+lookup and completion; choose the first incomplete behavior in the assigned scope.
 
 Reuse the exact QEMU/libvfio-user/profile inputs. Standard protocol negotiation
 and MetaFlux readiness are separate: accepted direct maps need mmap-capable fds,

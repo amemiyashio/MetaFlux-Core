@@ -16,11 +16,10 @@ A green existing corpus alone does not establish a removed path was unreachable.
 Review unsupported cases and real client fallbacks against their owning contract.
 State whether the briefing goal was achieved before another coding dispatch.
 Keep implementation work in the implementation stage until the requested
-behavior family is coherent across its owned boundaries. A local defect repair,
-fixture refresh, or focused regression does not by itself complete the slice or
-justify entering evaluation. During implementation, use only focused checks
-that resolve a named uncertainty; select the full covering plan once when the
-parent explicitly concludes that the slice is ready for review.
+behavior family is coherent across its owned boundaries. During implementation,
+use focused checks only for named uncertainties. Small edits may use an empty
+check plan and a review-only checkpoint; select a covering plan only when the
+parent explicitly concludes that the slice is ready for qualification.
 
 Choose covering checks for this exact phase. Preserve required modes, fixtures,
 build prerequisites and Exit Gate claims. Read [$verify](../verify/SKILL.md) skill

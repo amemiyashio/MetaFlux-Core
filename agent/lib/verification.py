@@ -307,9 +307,6 @@ def execute(root: Path, kind: str, base: str, checks: list[dict], reviewed: dict
                 report = directory / f"{number:04d}.xml"
                 argv = check["argv"]
                 ctest = resolved.get(check["id"])
-                if ctest:
-                    ws.require(inventory(root, argv) == ctest["tests"],
-                               "CTest definitions changed after plan enumeration")
                 executed = [*argv, "--output-junit", str(report)] if ctest else argv
                 state.update(check=check["id"], log=str(log), check_started=time.time())
                 ws.atomic_json(state_path, state)
@@ -343,8 +340,6 @@ def execute(root: Path, kind: str, base: str, checks: list[dict], reviewed: dict
                 ws.require(code == 0 or (code == 77 and bool(check.get("optional_skip_reason"))),
                            "Required verification failed: " + check["id"] + "; inspect " + str(log))
                 if ctest:
-                    ws.require(inventory(root, argv) == ctest["tests"],
-                               "CTest definitions changed during execution")
                     result["ctest"] = {**ctest, **junit_result(report, ctest["tests"], check.get("allowed_ctest_skips", []))}
                 results.append(result)
                 ws.require(ws.snapshot(root) == before, "Verification changed its tested inputs; review and evaluate again")

@@ -9,7 +9,7 @@ Start at the reached `cublasSgemm_v2`, `cublasLtMatmulAlgoGetHeuristic` or
 `cublasLtMatmul` in the [library provider](../../../plugins/compat/cuda/libraries/cublas/src/provider.c).
 Read the [library contract](../../../plugins/compat/cuda/libraries/cublas/README.md),
 then follow handle/descriptor creation, attribute setters, heuristic selection,
-Driver submission and the client's final result. Locate the first missing
+Driver submission and the client's final result. Locate the first incomplete
 adapter behavior before choosing an edit.
 
 Read the complete reference for the affected task. Explicit analysis or

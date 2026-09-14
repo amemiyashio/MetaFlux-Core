@@ -126,7 +126,7 @@ def main() -> int:
             case["id"] for case in changed["cases"]
             if skill in case["expected_skills"]
         ]
-        removed = set(positive_ids[2:])
+        removed = set(positive_ids)
         changed["cases"] = [
             case for case in changed["cases"]
             if case["id"] not in removed
@@ -139,7 +139,7 @@ def main() -> int:
             case["id"] for case in changed["cases"]
             if case["kind"] == "near-miss" and skill in case["forbidden_skills"]
         ]
-        removed = set(near_miss_ids[1:])
+        removed = set(near_miss_ids)
         changed["cases"] = [
             case for case in changed["cases"]
             if case["id"] not in removed
@@ -152,7 +152,7 @@ def main() -> int:
             case["id"] for case in changed["cases"]
             if case["kind"] == "composition" and skill in case["expected_skills"]
         ]
-        removed = set(composition_ids[1:])
+        removed = set(composition_ids)
         changed["cases"] = [
             case for case in changed["cases"]
             if case["id"] not in removed

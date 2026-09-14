@@ -8,7 +8,7 @@ Request schema 1 contains:
 - `objective`: concrete outcome preserving user intent.
 - `base_revision`: full current HEAD.
 - `allowed_paths`: repository-relative exact files or trailing-slash subtrees.
-- `checks`: the formal plan; see [$verify](../../verify/SKILL.md) skill.
+- `checks`: optional focused/formal plan; omit it for an incremental checkpoint.
 - `publication`: auto, or local when requested by the user.
 - Optional `skills`: additional required owners, supplementing path ownership.
 - Iteration/Batch `assignment`: exact epoch, batch, iteration and lane from the
@@ -19,6 +19,10 @@ Request schema 1 contains:
 Batch requests omit `checks`; [$batch](../../batch/SKILL.md) skill owns its fixed
 final metadata plan and separate integration checks. For read-only work call
 inspect directly; `begin {"kind":"read-only"}` also preserves an active operation.
+
+An Epoch request is the force-switch path. It may replace an active operation,
+retain unfinished source edits and use the current route without waiting for
+lane dependencies or a product test plan.
 
 Begin captures existing edits. Immediately load preparation rules and enter
 prepared before further edits; then load implementation rules. Paths must stay
