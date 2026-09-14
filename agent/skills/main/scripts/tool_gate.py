@@ -46,7 +46,8 @@ MAIN_NOTICE = (
     "nix develop . --ignore-environment --keep HOME --keep USER --command; "
     "do not retain host PATH or LD_PRELOAD. Rule receipts record emitted "
     "bodies, not understanding or authorization. Coding subagents follow their "
-    "parent briefing and never govern, commit, publish, or create contexts."
+    "parent briefing and never govern, commit, publish, or create contexts; "
+    "controlling parents consume handoff targets to enter Batch."
 )
 READ_TOOLS = {
     "view_image", "get_goal", "list_mcp_resources", "list_mcp_resource_templates",

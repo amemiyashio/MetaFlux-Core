@@ -405,6 +405,9 @@ class WorkflowScenarios(unittest.TestCase):
         observed = controller.inspect(self.root)
         self.assertIn("waiting-for-context", observed["next_operation"])
         self.assertIn("no checks, compilation, or repository edits", observed["next_operation"])
+        self.assertIsNotNone(observed["action_card"]["next_command"])
+        self.assertEqual(observed["action_card"]["next_command"][:4], ["python3", "-B", "agent/skills/main/scripts/main.py", "begin"])
+        self.assertEqual(observed["action_card"]["next_command"][4], "--request-json")
         before = state_path.read_bytes()
         controller.step(self.root, "handoff", {})
         self.assertEqual(json.loads(state_path.read_text()), json.loads(before.decode()))
@@ -413,6 +416,24 @@ class WorkflowScenarios(unittest.TestCase):
         resumed = controller.begin(self.root, next_request)
         self.assertEqual(resumed["stage"], "preparation")
         self.assertFalse("handoff" in ws.read_json(state_path))
+
+    def test_batch_begin_defaults_allowed_paths_and_objective(self):
+        task = request(self.root, "iteration")
+        controller.begin(self.root, task)
+        prepare(self.root)
+        (self.root / "product.txt").write_text("candidate result\n")
+        revision = commit_operation(self.root, "iteration")
+        minimal_batch = {
+            "schema_version": 1,
+            "kind": "batch",
+            "base_revision": revision,
+            "assignment": task["assignment"],
+        }
+        resumed = controller.begin(self.root, minimal_batch)
+        self.assertEqual(resumed["stage"], "preparation")
+        state = ws.read_json(ws.local_path(self.root, "state.json"))
+        self.assertEqual(state["request"]["allowed_paths"], ["agent/goal.json"])
+        self.assertIn("Integrate", state["request"]["objective"])
 
     def test_waiting_context_rejects_stale_base_and_assignment_without_mutation(self):
         task = request(self.root, "iteration")

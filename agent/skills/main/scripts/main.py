@@ -312,11 +312,26 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
             pass
     executable = ["python3", "-B", "agent/skills/main/scripts/main.py"]
     command = None
-    if state and state["stage"] not in {"complete", WAITING_STAGE}:
-        if not loaded and action != "integration":
-            command = [*executable, "load-rules", "--for", action]
-        elif action in {"prepare", "verify", "publish"}:
-            command = [*executable, "step", {"prepare": "prepared", "verify": "evaluate", "publish": "publish"}[action]]
+    if state:
+        if state["stage"] == WAITING_STAGE:
+            handoff = state.get("handoff")
+            if isinstance(handoff, dict) and isinstance(handoff.get("required_context"), dict):
+                req = handoff["required_context"]
+                if req.get("kind") == "batch" and req.get("base_revision") and req.get("assignment"):
+                    batch_req = {
+                        "schema_version": 1,
+                        "kind": "batch",
+                        "objective": f"Integrate {req['assignment'].get('iteration', 'candidate')} candidate",
+                        "base_revision": req["base_revision"],
+                        "allowed_paths": ["agent/goal.json"],
+                        "assignment": req["assignment"],
+                    }
+                    command = [*executable, "begin", "--request-json", json.dumps(batch_req, sort_keys=True, separators=(",", ":"))]
+        elif state["stage"] != "complete":
+            if not loaded and action != "integration":
+                command = [*executable, "load-rules", "--for", action]
+            elif action in {"prepare", "verify", "publish"}:
+                command = [*executable, "step", {"prepare": "prepared", "verify": "evaluate", "publish": "publish"}[action]]
     if attempt and attempt.get("lock_busy"):
         command = None
     return {"action": action, "role": stage_rules.role(kind), "objective": task.get("objective"),
@@ -399,8 +414,15 @@ def validate_request(root: Path, request: dict[str, Any]) -> None:
 def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     if request.get("kind") == "read-only":
         return inspect(root)
-    if request.get("kind") == "batch" and "checks" not in request:
-        request = {**request, "checks": batch_metadata_checks()}
+    if request.get("kind") == "batch":
+        if "checks" not in request:
+            request = {**request, "checks": batch_metadata_checks()}
+        if "allowed_paths" not in request:
+            request = {**request, "allowed_paths": ["agent/goal.json"]}
+        if "objective" not in request:
+            assignment = request.get("assignment", {})
+            iteration = assignment.get("iteration", "candidate")
+            request = {**request, "objective": f"Integrate {iteration} candidate"}
     elif "checks" not in request:
         request = {**request, "checks": []}
     validate_request(root, request)
