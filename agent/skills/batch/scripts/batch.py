@@ -103,9 +103,8 @@ def lane_for(goal: dict[str, Any], name: str) -> dict[str, Any]:
 def transition(goal: dict[str, Any], delivery: dict[str, Any]) -> dict[str, Any]:
     validate_goal(goal)
     lane = lane_for(goal, delivery["lane"])
-    ws.require(delivery["epoch"] == goal["epoch"] and delivery["batch"] == goal["batch"]["id"] and
-               delivery["iteration"] == lane["iteration"], "Delivery identity is stale")
-    ws.require(lane == next_ready(goal), "Delivery is not the current dependency-ready lane")
+    statuses = {x["id"]: x["status"] for x in goal["lanes"]}
+    ws.require(all(statuses.get(d) == "integrated" for d in lane["depends_on"]), "Delivery is not the current dependency-ready lane")
     result = copy.deepcopy(goal)
     current = lane_for(result, delivery["lane"])
     if delivery["acceptance_kind"] == "slice":
