@@ -252,6 +252,15 @@ execution_configuration(std::string_view mode, const std::filesystem::path& cach
                 "Kernel IR without global load/store must stay compute-only")) {
       return false;
     }
+    if (!expect(launch_add(*memory_module.module),
+                "interpreter Add must execute through the prepared module") ||
+        !expect(launch_add(*memory_module.module),
+                "repeated interpreter Add must reuse the prepared module") ||
+        !expect(interpreter.statistics().executor.cta_jobs == 2U &&
+                    interpreter.statistics().executor.whole_kernel_jobs == 0U,
+                "interpreter launches must execute as CTA work through the CPU executor")) {
+      return false;
+    }
   }
   auto configuration = execution_configuration("cold-jit", cache_root);
   if (!expect(configuration.ok(), "cold JIT configuration must parse")) {

@@ -63,6 +63,7 @@ enum class ModulePreparationError : std::uint32_t {
 class PreparedModule final {
 public:
   PreparedModule(std::string canonical_kernel_ir,
+                 std::unique_ptr<backend::cpu::PreparedKernel> interpreter_kernel,
                  std::shared_ptr<backend::cpu::CpuExecutor> executor, bool accesses_global_memory);
   PreparedModule(std::string canonical_kernel_ir, backend::cpu::compiler::PreparedArtifact artifact,
                  backend::cpu::LoadedCompiledKernel kernel,
@@ -90,6 +91,7 @@ public:
 
 private:
   std::string canonical_kernel_ir_;
+  std::unique_ptr<backend::cpu::PreparedKernel> interpreter_kernel_;
   std::optional<backend::cpu::compiler::PreparedArtifact> artifact_;
   backend::cpu::LoadedCompiledKernel compiled_kernel_;
   std::shared_ptr<backend::cpu::CpuExecutor> executor_;

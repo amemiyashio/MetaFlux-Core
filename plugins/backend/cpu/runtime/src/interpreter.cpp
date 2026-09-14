@@ -700,6 +700,29 @@ ParseResult parse_kernel(std::string_view text) {
   return ParseResult{.kernel = std::move(kernel), .diagnostic = {}};
 }
 
+std::optional<ExecutionDiagnostic> bind_math_helpers(Kernel& kernel) {
+  const bool needs_exp_f32 =
+      std::any_of(kernel.operations.begin(), kernel.operations.end(),
+                  [](const auto& operation) { return operation.opcode == Opcode::ExpF32; });
+  const bool needs_exp_f64 =
+      std::any_of(kernel.operations.begin(), kernel.operations.end(),
+                  [](const auto& operation) { return operation.opcode == Opcode::ExpF64; });
+  if (!needs_exp_f32 && !needs_exp_f64) {
+    return std::nullopt;
+  }
+
+  const auto& math = host_math_helper();
+  if (needs_exp_f32 && math.exp_f32 == nullptr) {
+    return base_diagnostic(ExecutionError::UnsupportedOperation);
+  }
+  if (needs_exp_f64 && math.exp_f64 == nullptr) {
+    return base_diagnostic(ExecutionError::UnsupportedOperation);
+  }
+  kernel.exp_f32 = math.exp_f32;
+  kernel.exp_f64 = math.exp_f64;
+  return std::nullopt;
+}
+
 struct GlobalAddress {
   std::uint32_t parameter;
   std::uint64_t byte_offset;
@@ -1400,7 +1423,62 @@ ExecutionResult execute_cta(const Kernel& kernel, std::span<const Argument> argu
   }
 }
 
+ExecutionResult execute_prepared_kernel(CpuExecutor& executor, const Kernel& kernel,
+                                        std::span<const Argument> arguments,
+                                        LaunchDimensions launch, std::stop_token cancellation) {
+  if (launch.grid_x == 0U || launch.grid_y == 0U || launch.block_x == 0U || launch.block_y == 0U) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
+  }
+  const auto threads_per_cta = static_cast<std::uint64_t>(launch.block_x) * launch.block_y;
+  if (threads_per_cta > kMaximumThreadsPerCta ||
+      launch.grid_x > kMaximumLogicalThreads / threads_per_cta) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
+  }
+  const auto x_threads = threads_per_cta * launch.grid_x;
+  if (launch.grid_y > kMaximumLogicalThreads / x_threads) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
+  }
+  if (const auto error = validate_arguments(kernel, arguments); error.has_value()) {
+    return ExecutionResult{.diagnostic = base_diagnostic(*error)};
+  }
+  if (has_fp_operations(kernel) && !fp_environment_supported()) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedFpEnvironment)};
+  }
+  const auto cta_count = static_cast<std::uint64_t>(launch.grid_x) * launch.grid_y;
+  return executor.run_ctas(
+      cta_count,
+      [&, cancellation](std::uint64_t cta_index, std::uint32_t) {
+        const auto block_x = static_cast<std::uint32_t>(cta_index % launch.grid_x);
+        const auto block_y = static_cast<std::uint32_t>(cta_index / launch.grid_x);
+        return execute_cta(kernel, arguments, launch, block_x, block_y, cancellation);
+      },
+      cancellation);
+}
+
 } // namespace
+
+struct PreparedKernel::Impl final {
+  Kernel kernel;
+};
+
+PreparedKernel::PreparedKernel(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+PreparedKernel::~PreparedKernel() = default;
+PreparedKernel::PreparedKernel(PreparedKernel&&) noexcept = default;
+PreparedKernel& PreparedKernel::operator=(PreparedKernel&&) noexcept = default;
+
+PreparedKernelResult prepare_kernel_ir(std::string_view canonical_kernel_ir) {
+  auto parsed = parse_kernel(canonical_kernel_ir);
+  if (!parsed.kernel.has_value()) {
+    return {.kernel = nullptr, .diagnostic = parsed.diagnostic};
+  }
+  if (const auto diagnostic = bind_math_helpers(*parsed.kernel); diagnostic.has_value()) {
+    return {.kernel = nullptr, .diagnostic = *diagnostic};
+  }
+  auto impl = std::make_unique<PreparedKernel::Impl>();
+  impl->kernel = std::move(*parsed.kernel);
+  return {.kernel = std::unique_ptr<PreparedKernel>(new PreparedKernel(std::move(impl))),
+          .diagnostic = std::nullopt};
+}
 
 std::string_view execution_error_name(ExecutionError error) noexcept {
   switch (error) {
@@ -1453,54 +1531,23 @@ ExecutionResult execute_kernel_ir(CpuExecutor& executor, std::string_view canoni
   if (cancellation.stop_requested()) {
     return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::Cancelled)};
   }
-  auto parsed = parse_kernel(canonical_kernel_ir);
-  if (!parsed.kernel.has_value()) {
-    return ExecutionResult{.diagnostic = parsed.diagnostic};
+  auto prepared = prepare_kernel_ir(canonical_kernel_ir);
+  if (!prepared.ok()) {
+    return ExecutionResult{.diagnostic = prepared.diagnostic};
   }
-  if (std::any_of(parsed.kernel->operations.begin(), parsed.kernel->operations.end(),
-                  [](const auto& operation) { return operation.opcode == Opcode::ExpF32; })) {
-    const auto& math = host_math_helper();
-    if (math.exp_f32 == nullptr) {
-      return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedOperation)};
-    }
-    parsed.kernel->exp_f32 = math.exp_f32;
+  return execute_kernel_ir(executor, *prepared.kernel, arguments, launch, cancellation);
+}
+
+ExecutionResult execute_kernel_ir(CpuExecutor& executor, const PreparedKernel& kernel,
+                                  std::span<const Argument> arguments, LaunchDimensions launch,
+                                  std::stop_token cancellation) {
+  if (cancellation.stop_requested()) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::Cancelled)};
   }
-  if (std::any_of(parsed.kernel->operations.begin(), parsed.kernel->operations.end(),
-                  [](const auto& operation) { return operation.opcode == Opcode::ExpF64; })) {
-    const auto& math = host_math_helper();
-    if (math.exp_f64 == nullptr) {
-      return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedOperation)};
-    }
-    parsed.kernel->exp_f64 = math.exp_f64;
+  if (kernel.impl_ == nullptr) {
+    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidArtifact)};
   }
-  const auto& kernel = *parsed.kernel;
-  if (launch.grid_x == 0U || launch.grid_y == 0U || launch.block_x == 0U || launch.block_y == 0U) {
-    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
-  }
-  const auto threads_per_cta = static_cast<std::uint64_t>(launch.block_x) * launch.block_y;
-  if (threads_per_cta > kMaximumThreadsPerCta ||
-      launch.grid_x > kMaximumLogicalThreads / threads_per_cta) {
-    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
-  }
-  const auto x_threads = threads_per_cta * launch.grid_x;
-  if (launch.grid_y > kMaximumLogicalThreads / x_threads) {
-    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::InvalidLaunch)};
-  }
-  if (const auto error = validate_arguments(kernel, arguments); error.has_value()) {
-    return ExecutionResult{.diagnostic = base_diagnostic(*error)};
-  }
-  if (has_fp_operations(kernel) && !fp_environment_supported()) {
-    return ExecutionResult{.diagnostic = base_diagnostic(ExecutionError::UnsupportedFpEnvironment)};
-  }
-  const auto cta_count = static_cast<std::uint64_t>(launch.grid_x) * launch.grid_y;
-  return executor.run_ctas(
-      cta_count,
-      [&, cancellation](std::uint64_t cta_index, std::uint32_t) {
-        const auto block_x = static_cast<std::uint32_t>(cta_index % launch.grid_x);
-        const auto block_y = static_cast<std::uint32_t>(cta_index / launch.grid_x);
-        return execute_cta(kernel, arguments, launch, block_x, block_y, cancellation);
-      },
-      cancellation);
+  return execute_prepared_kernel(executor, kernel.impl_->kernel, arguments, launch, cancellation);
 }
 
 ExecutionResult execute_kernel_ir(std::string_view canonical_kernel_ir,

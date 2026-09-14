@@ -264,9 +264,11 @@ CpuExecutionConfigurationResult cpu_execution_configuration_from_environment() {
 }
 
 PreparedModule::PreparedModule(std::string canonical_kernel_ir,
+                               std::unique_ptr<backend::cpu::PreparedKernel> interpreter_kernel,
                                std::shared_ptr<backend::cpu::CpuExecutor> executor,
                                bool accesses_global_memory)
-    : canonical_kernel_ir_(std::move(canonical_kernel_ir)), executor_(std::move(executor)),
+    : canonical_kernel_ir_(std::move(canonical_kernel_ir)),
+      interpreter_kernel_(std::move(interpreter_kernel)), executor_(std::move(executor)),
       accesses_global_memory_(accesses_global_memory) {}
 
 PreparedModule::PreparedModule(std::string canonical_kernel_ir,
@@ -275,8 +277,8 @@ PreparedModule::PreparedModule(std::string canonical_kernel_ir,
                                std::shared_ptr<backend::cpu::CpuExecutor> executor,
                                bool accesses_global_memory)
     : canonical_kernel_ir_(std::move(canonical_kernel_ir)), artifact_(std::move(artifact)),
-      compiled_kernel_(std::move(kernel)),
-      executor_(std::move(executor)), accesses_global_memory_(accesses_global_memory) {}
+      compiled_kernel_(std::move(kernel)), executor_(std::move(executor)),
+      accesses_global_memory_(accesses_global_memory) {}
 
 PreparedModule::~PreparedModule() = default;
 PreparedModule::PreparedModule(PreparedModule&&) noexcept = default;
@@ -299,7 +301,11 @@ PreparedModule::launch(std::span<const backend::cpu::Argument> arguments,
   if (artifact_.has_value()) {
     return compiled_kernel_.launch(*executor_, arguments, dimensions, cancellation);
   }
-  return backend::cpu::execute_kernel_ir(*executor_, canonical_kernel_ir_, arguments, dimensions,
+  if (interpreter_kernel_ == nullptr) {
+    return {.diagnostic = backend::cpu::ExecutionDiagnostic{
+                .error = backend::cpu::ExecutionError::InvalidArtifact}};
+  }
+  return backend::cpu::execute_kernel_ir(*executor_, *interpreter_kernel_, arguments, dimensions,
                                          cancellation);
 }
 
@@ -358,16 +364,28 @@ PrepareModuleResult CpuExecutionEngine::prepare(std::uint32_t peer_uid,
   try {
     std::string boundary_diagnostic;
     if (!validate_canonical_kernel_ir(kernel, canonical_kernel_ir, boundary_diagnostic)) {
-      return preparation_failure(ModulePreparationError::Malformed,
-                                 std::move(boundary_diagnostic));
+      return preparation_failure(ModulePreparationError::Malformed, std::move(boundary_diagnostic));
     }
     const bool accesses_global_memory = kernel_accesses_global_memory(kernel);
     if (cancellation.stop_requested()) {
       return preparation_failure(ModulePreparationError::System, "module preparation cancelled");
     }
     if (configuration_.mode == CpuExecutionMode::Interpreter) {
-      auto module = std::make_unique<PreparedModule>(std::move(canonical_kernel_ir), executor_,
-                                                     accesses_global_memory);
+      auto interpreter_kernel = backend::cpu::prepare_kernel_ir(canonical_kernel_ir);
+      if (!interpreter_kernel.ok()) {
+        const auto error = interpreter_kernel.diagnostic.has_value()
+                               ? interpreter_kernel.diagnostic->error
+                               : backend::cpu::ExecutionError::InvalidArtifact;
+        const auto preparation_error = error == backend::cpu::ExecutionError::UnsupportedOperation
+                                           ? ModulePreparationError::NotSupported
+                                           : ModulePreparationError::Malformed;
+        return preparation_failure(preparation_error,
+                                   std::string("interpreter Kernel IR preparation failed: ") +
+                                       std::string(backend::cpu::execution_error_name(error)));
+      }
+      auto module = std::make_unique<PreparedModule>(std::move(canonical_kernel_ir),
+                                                     std::move(interpreter_kernel.kernel),
+                                                     executor_, accesses_global_memory);
       loaded_modules_.fetch_add(1U, std::memory_order_relaxed);
       return {.module = std::move(module), .error = ModulePreparationError::None, .diagnostic = {}};
     }

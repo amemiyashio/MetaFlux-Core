@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -67,6 +68,37 @@ struct ExecutionResult {
 };
 
 class CpuExecutor;
+class PreparedKernel;
+
+struct PreparedKernelResult final {
+  std::unique_ptr<PreparedKernel> kernel;
+  std::optional<ExecutionDiagnostic> diagnostic;
+
+  [[nodiscard]] bool ok() const noexcept { return kernel != nullptr; }
+};
+
+class PreparedKernel final {
+public:
+  ~PreparedKernel();
+
+  PreparedKernel(PreparedKernel&&) noexcept;
+  PreparedKernel& operator=(PreparedKernel&&) noexcept;
+  PreparedKernel(const PreparedKernel&) = delete;
+  PreparedKernel& operator=(const PreparedKernel&) = delete;
+
+private:
+  struct Impl;
+
+  explicit PreparedKernel(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+
+  friend PreparedKernelResult prepare_kernel_ir(std::string_view canonical_kernel_ir);
+  friend ExecutionResult execute_kernel_ir(CpuExecutor& executor, const PreparedKernel& kernel,
+                                           std::span<const Argument> arguments,
+                                           LaunchDimensions launch, std::stop_token cancellation);
+};
+
+[[nodiscard]] PreparedKernelResult prepare_kernel_ir(std::string_view canonical_kernel_ir);
 
 [[nodiscard]] ExecutionResult execute_kernel_ir(CpuExecutor& executor,
                                                 std::string_view canonical_kernel_ir,
@@ -74,6 +106,10 @@ class CpuExecutor;
                                                 LaunchDimensions launch);
 [[nodiscard]] ExecutionResult execute_kernel_ir(CpuExecutor& executor,
                                                 std::string_view canonical_kernel_ir,
+                                                std::span<const Argument> arguments,
+                                                LaunchDimensions launch,
+                                                std::stop_token cancellation);
+[[nodiscard]] ExecutionResult execute_kernel_ir(CpuExecutor& executor, const PreparedKernel& kernel,
                                                 std::span<const Argument> arguments,
                                                 LaunchDimensions launch,
                                                 std::stop_token cancellation);

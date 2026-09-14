@@ -1,3 +1,4 @@
+#include "metaflux/backend/cpu/executor.hpp"
 #include "metaflux/backend/cpu/interpreter.hpp"
 
 #include <algorithm>
@@ -101,6 +102,32 @@ bool test_copy_execution() {
                                                                 {.grid_x = 5, .block_x = 64});
   return expect(result.ok(), "canonical Copy Kernel IR must execute") &&
          expect(destination == source, "all logical lanes must copy exact u32 bits");
+}
+
+bool test_prepared_copy_execution() {
+  auto prepared = metaflux::backend::cpu::prepare_kernel_ir(kCopyKernelIr);
+  if (!expect(prepared.ok(), "canonical Copy Kernel IR must prepare once")) {
+    return false;
+  }
+
+  std::vector<std::uint32_t> source{11U, 22U, 33U, 44U};
+  std::vector<std::uint32_t> destination(source.size(), 0U);
+  auto arguments = copy_arguments(destination, source, static_cast<std::uint32_t>(source.size()));
+  const auto launch = metaflux::backend::cpu::LaunchDimensions{.grid_x = 1U, .block_x = 4U};
+  auto result = metaflux::backend::cpu::execute_kernel_ir(
+      metaflux::backend::cpu::default_cpu_executor(), *prepared.kernel, arguments, launch,
+      std::stop_token{});
+  if (!expect(result.ok() && destination == source,
+              "a prepared Kernel IR must execute through the actual CPU executor")) {
+    return false;
+  }
+
+  std::fill(destination.begin(), destination.end(), 0U);
+  result = metaflux::backend::cpu::execute_kernel_ir(metaflux::backend::cpu::default_cpu_executor(),
+                                                     *prepared.kernel, arguments, launch,
+                                                     std::stop_token{});
+  return expect(result.ok() && destination == source,
+                "repeated prepared launches must reuse the verified interpreter kernel");
 }
 
 bool test_multiply_hi_execution() {
@@ -260,8 +287,8 @@ bool test_error_names() {
 } // namespace
 
 int main() {
-  return test_copy_execution() && test_multiply_hi_execution() && test_execution_failures() &&
-                 test_pre_cancelled_launch() && test_error_names()
+  return test_copy_execution() && test_prepared_copy_execution() && test_multiply_hi_execution() &&
+                 test_execution_failures() && test_pre_cancelled_launch() && test_error_names()
              ? 0
              : 1;
 }
