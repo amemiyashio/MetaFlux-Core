@@ -293,6 +293,12 @@ def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
         "sigmoid-f64": lambda: torch.sigmoid(
             f64([-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0])
         ),
+        "silu-f32": lambda: torch.nn.functional.silu(
+            f32([-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0])
+        ),
+        "silu-f64": lambda: torch.nn.functional.silu(
+            f64([-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0])
+        ),
     }
 
 

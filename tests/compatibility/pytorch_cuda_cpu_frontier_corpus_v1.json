@@ -67,7 +67,9 @@
    "exp-f32",
    "clamp-min-i32",
    "exp-f64",
-   "sigmoid-f64"
+   "sigmoid-f64",
+   "silu-f32",
+   "silu-f64"
   ]
  },
  "cases": [
@@ -1044,6 +1046,48 @@
    ],
    "compiled": {
     "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f64.ptx"
+   }
+  },
+  {
+   "id": "silu-f32",
+   "oracle": {
+    "kind": "f32-bits",
+    "expected": [
+     "0xbd9357d1",
+     "0xbe7420a9",
+     "0xbe89b2b1",
+     "0x00000000",
+     "0x3f3b26a8",
+     "0x3fe17bea",
+     "0x407b6541"
+    ]
+   },
+   "expected_requests": [
+    "baseline:elementwise-silu-f32:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/silu-f32.ptx"
+   }
+  },
+  {
+   "id": "silu-f64",
+   "oracle": {
+    "kind": "f64-bits",
+    "expected": [
+     "0xbfb26afa1e43c2c3",
+     "0xbfce84152bac31ae",
+     "0xbfd136561454ba86",
+     "0x0000000000000000",
+     "0x3fe764d4f5d5a2bd",
+     "0x3ffc2f7d5a8a79c9",
+     "0x400f6ca82f0de1ea"
+    ]
+   },
+   "expected_requests": [
+    "baseline:elementwise-silu-f64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/silu-f64.ptx"
    }
   }
  ],

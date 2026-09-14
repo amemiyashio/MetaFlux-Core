@@ -203,6 +203,7 @@ bool uses_floating_point(const Kernel& kernel) {
     case Opcode::AddRnF64:
     case Opcode::SubRnF64:
     case Opcode::DivRnF64:
+    case Opcode::MultiplyRnF64:
     case Opcode::ConvertRnF64U32:
     case Opcode::ExpF64:
     case Opcode::LoadGlobalF64:
@@ -1567,6 +1568,7 @@ private:
     case Opcode::AddRnF64:
     case Opcode::SubRnF64:
     case Opcode::DivRnF64:
+    case Opcode::MultiplyRnF64:
     case Opcode::ConvertRnF64U32:
     case Opcode::SetPredicateGeU32:
     case Opcode::SetPredicateEqU32:
@@ -1905,6 +1907,9 @@ private:
       break;
     case Opcode::DivRnF64:
       result = binary("fdiv", input(0U), input(1U), "f64", &operation);
+      break;
+    case Opcode::MultiplyRnF64:
+      result = binary("fmul", input(0U), input(1U), "f64", &operation);
       break;
     case Opcode::MultiplyRnF32:
       result = binary("fmul", input(0U), input(1U), "f32", &operation);

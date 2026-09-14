@@ -156,6 +156,7 @@ SpirvSemanticOpcode map_opcode(Opcode opcode) noexcept {
   case AddRnF64:
   case SubRnF64:
   case DivRnF64:
+  case MultiplyRnF64:
   case ConvertRnF64U32:
   case LoadGlobalF64:
   case StoreGlobalF64:

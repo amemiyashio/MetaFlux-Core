@@ -17,7 +17,7 @@
 namespace metaflux::compiler::ptx {
 namespace {
 
-constexpr std::array<SupportedForm, 50> kSupportedForms{{
+constexpr std::array<SupportedForm, 51> kSupportedForms{{
     {"ld-param-u64", "ld.param.u64", "b64,param.u64", "param,register", "", 70,
      "load_parameter_address", "bounded global buffer handle"},
     {"ld-param-u32", "ld.param.u32", "b32,param.u32", "param,register", "", 70,
@@ -55,6 +55,8 @@ constexpr std::array<SupportedForm, 50> kSupportedForms{{
     {"sub-rn-f64", "sub.rn.f64", "f64,f64,f64", "register", "rn", 70, "sub_rn_f64",
      "binary64 round-nearest-even"},
     {"div-rn-f64", "div.rn.f64", "f64,f64,f64", "register", "rn", 70, "div_rn_f64",
+     "binary64 round-nearest-even"},
+    {"mul-rn-f64", "mul.rn.f64", "f64,f64,f64", "register", "rn", 70, "multiply_rn_f64",
      "binary64 round-nearest-even"},
     {"setp-gt-s32", "setp.gt.s32", "pred,s32,s32", "register", "gt", 70, "set_predicate_gt_s32",
      "signed greater-than"},
@@ -913,6 +915,8 @@ private:
       parse_binary_f64(opcode, Opcode::SubRnF64);
     } else if (opcode.text == "div.rn.f64") {
       parse_binary_f64(opcode, Opcode::DivRnF64);
+    } else if (opcode.text == "mul.rn.f64") {
+      parse_binary_f64(opcode, Opcode::MultiplyRnF64);
     } else if (opcode.text == "abs.f32") {
       parse_unary_f32(opcode, Opcode::AbsF32);
     } else if (opcode.text == "sqrt.rn.f32") {

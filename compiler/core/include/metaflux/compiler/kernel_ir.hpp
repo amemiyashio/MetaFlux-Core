@@ -102,6 +102,7 @@ enum class Opcode : std::uint32_t {
   AddRnF64,
   SubRnF64,
   DivRnF64,
+  MultiplyRnF64,
   ConvertRnF64U32,
   MultiplyRnF32,
   MadRnF32,

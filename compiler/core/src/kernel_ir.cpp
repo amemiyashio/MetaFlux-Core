@@ -87,6 +87,7 @@ OperationContract operation_contract(Opcode opcode) {
   case AddRnF64:
   case SubRnF64:
   case DivRnF64:
+  case MultiplyRnF64:
     return {true, F64, {F64, F64, U32}, 2};
   case ConvertRnF64U32:
     return {true, F64, {U32, U32, U32}, 1};
@@ -292,6 +293,8 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "sub_rn_f64";
   case DivRnF64:
     return "div_rn_f64";
+  case MultiplyRnF64:
+    return "multiply_rn_f64";
   case ConvertRnF64U32:
     return "convert_rn_f64_u32";
   case ExpF64:

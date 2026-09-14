@@ -87,6 +87,7 @@ enum class Opcode : std::uint32_t {
   AddRnF64,
   SubRnF64,
   DivRnF64,
+  MultiplyRnF64,
   MultiplyRnF32,
   MadRnF32,
   FmaRnF32,
@@ -219,7 +220,7 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
 
 std::optional<Opcode> parse_opcode(std::string_view text) {
   using Pair = std::pair<std::string_view, Opcode>;
-  constexpr std::array<Pair, 51> entries{{
+  constexpr std::array<Pair, 52> entries{{
       {"load_parameter_address", Opcode::LoadParameterAddress},
       {"load_parameter_u32", Opcode::LoadParameterU32},
       {"load_parameter_f32", Opcode::LoadParameterF32},
@@ -234,6 +235,7 @@ std::optional<Opcode> parse_opcode(std::string_view text) {
       {"add_rn_f64", Opcode::AddRnF64},
       {"sub_rn_f64", Opcode::SubRnF64},
       {"div_rn_f64", Opcode::DivRnF64},
+      {"multiply_rn_f64", Opcode::MultiplyRnF64},
       {"convert_rn_f64_u32", Opcode::ConvertRnF64U32},
       {"load_global_f64", Opcode::LoadGlobalF64},
       {"store_global_f64", Opcode::StoreGlobalF64},
@@ -340,6 +342,7 @@ OperationContract operation_contract(Opcode opcode) {
   case AddRnF64:
   case SubRnF64:
   case DivRnF64:
+  case MultiplyRnF64:
     return {true, F64, {F64, F64, U32}, 2};
   case ConvertRnF64U32:
     return {true, F64, {U32, U32, U32}, 1};
@@ -1070,6 +1073,11 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     break;
   case Opcode::DivRnF64:
     values[operation.result] = std::get<double>(values[operation.inputs[0]]) /
+                               std::get<double>(values[operation.inputs[1]]);
+    ++thread.pc;
+    break;
+  case Opcode::MultiplyRnF64:
+    values[operation.result] = std::get<double>(values[operation.inputs[0]]) *
                                std::get<double>(values[operation.inputs[1]]);
     ++thread.pc;
     break;

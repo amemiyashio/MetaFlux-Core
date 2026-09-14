@@ -45,6 +45,10 @@ _Static_assert(MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_EXP_F64_V1 == UINT
                "elementwise-exp-f64 operation");
 _Static_assert(MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SIGMOID_F64_V1 == UINT32_C(39),
                "elementwise-sigmoid-f64 operation");
+_Static_assert(MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F32_V1 == UINT32_C(40),
+               "elementwise-silu-f32 operation");
+_Static_assert(MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F64_V1 == UINT32_C(41),
+               "elementwise-silu-f64 operation");
 
 int main(void) {
   static const uint32_t kernel_operations[] = {
@@ -87,6 +91,8 @@ int main(void) {
       MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_EXP_F32_V1,
       MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_EXP_F64_V1,
       MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SIGMOID_F64_V1,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F32_V1,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F64_V1,
   };
   mf_client_negotiation_request_v1 request;
   mf_client_negotiation_response_v1 response;

@@ -7203,6 +7203,48 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
 
     if (kernel_name[0] != '\0' &&
         strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
+        (strstr(kernel_name, "silu_kernel_cuda") != (char*)0 ||
+         strstr(kernel_name, "SiluFunctor") != (char*)0 ||
+         strstr(kernel_name, "silu") != (char*)0) &&
+        strstr(kernel_name, "EUlfE_") != (char*)0 && kernel_parameters[0] != (void*)0 &&
+        kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
+      /* Pinned torch.nn.functional.silu(float32) uses a two-pointer unary closure. */
+      void** silu_data_array = (void**)kernel_parameters[2];
+      normalized_element_count = *(const uint32_t*)kernel_parameters[0];
+      normalized_pointers[0] = (CUdeviceptr)(uintptr_t)silu_data_array[0];
+      normalized_pointers[1] = (CUdeviceptr)(uintptr_t)silu_data_array[1];
+      normalized_buffer_count = UINT32_C(2);
+      normalized_element_count_index = UINT32_C(4);
+      normalized_entry_total = UINT32_C(5);
+      normalized_kinds[2] = MF_CUDA_NORMALIZED_KIND_F32;
+      normalized_scalars[2] = UINT32_C(0x00000000);
+      normalized_parameters[2] = &normalized_scalars[2];
+      normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_F32;
+      normalized_scalars[3] = UINT32_C(0x3f800000);
+      normalized_parameters[3] = &normalized_scalars[3];
+      normalized_parameters[4] = &normalized_element_count;
+      if (normalized_element_count == UINT32_C(0) ||
+          normalized_pointers[0] == (CUdeviceptr)0 ||
+          normalized_pointers[1] == (CUdeviceptr)0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F32_V1,
+          mf_pytorch_baseline_siluf32_ptx,
+          sizeof(mf_pytorch_baseline_siluf32_ptx) - 1U,
+          "elementwise-silu-f32");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+
+    if (kernel_name[0] != '\0' &&
+        strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
         strstr(kernel_name, "TensorCompare") != (char*)0 &&
         strstr(kernel_name, "launch_clamp_scalar") != (char*)0 &&
         strstr(kernel_name, "EUlfE_") != (char*)0 && kernel_parameters[0] != (void*)0 &&
@@ -8112,6 +8154,39 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mf_pytorch_baseline_sigmoidf64_ptx,
           sizeof(mf_pytorch_baseline_sigmoidf64_ptx) - 1U,
           "elementwise-sigmoid-f64");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+
+    if (kernel_name[0] != '\0' &&
+        strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
+        (strstr(kernel_name, "silu_kernel_cuda") != (char*)0 ||
+         strstr(kernel_name, "SiluFunctor") != (char*)0 ||
+         strstr(kernel_name, "silu") != (char*)0) &&
+        strstr(kernel_name, "EUldE_") != (char*)0 && kernel_parameters[0] != (void*)0 &&
+        kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
+      /* Pinned torch.nn.functional.silu(float64) uses the same two-pointer unary closure. */
+      void** silu64_data_array = (void**)kernel_parameters[2];
+      normalized_element_count = *(const uint32_t*)kernel_parameters[0];
+      normalized_pointers[0] = (CUdeviceptr)(uintptr_t)silu64_data_array[0];
+      normalized_pointers[1] = (CUdeviceptr)(uintptr_t)silu64_data_array[1];
+      normalized_pointers[2] = normalized_pointers[1];
+      if (normalized_element_count == UINT32_C(0) ||
+          normalized_pointers[0] == (CUdeviceptr)0 ||
+          normalized_pointers[1] == (CUdeviceptr)0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SILU_F64_V1,
+          mf_pytorch_baseline_siluf64_ptx,
+          sizeof(mf_pytorch_baseline_siluf64_ptx) - 1U,
+          "elementwise-silu-f64");
       if (result != CUDA_SUCCESS) {
         mf_cuda_queue_unlock();
         return result;
