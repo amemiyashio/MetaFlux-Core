@@ -17,7 +17,7 @@
 namespace metaflux::compiler::ptx {
 namespace {
 
-constexpr std::array<SupportedForm, 51> kSupportedForms{{
+constexpr std::array<SupportedForm, 53> kSupportedForms{{
     {"ld-param-u64", "ld.param.u64", "b64,param.u64", "param,register", "", 70,
      "load_parameter_address", "bounded global buffer handle"},
     {"ld-param-u32", "ld.param.u32", "b32,param.u32", "param,register", "", 70,
@@ -117,6 +117,10 @@ constexpr std::array<SupportedForm, 51> kSupportedForms{{
     {"bar-sync-0", "bar.sync 0", "", "shared,control", "barrier-id:0,unconditional", 70,
      "barrier_sync", "full-CTA rendezvous and shared visibility"},
     {"ret", "ret", "", "control", "", 70, "return", "terminates one logical thread"},
+    {"ld-param-f64", "ld.param.f64", "f64,param.f64", "param,register", "", 70,
+     "load_parameter_f64", "exact binary64 parameter bits"},
+    {"sqrt-rn-f64", "sqrt.rn.f64", "f64,f64", "register", "rn", 70, "sqrt_rn_f64",
+     "binary64 correctly-rounded square root"},
 }};
 
 enum class TokenKind : std::uint32_t {
@@ -506,9 +510,11 @@ private:
         kind = ParameterKind::ScalarU32;
       } else if (type.text == ".f32") {
         kind = ParameterKind::ScalarF32;
+      } else if (type.text == ".f64") {
+        kind = ParameterKind::ScalarF64;
       } else {
         fail(DiagnosticCode::PtxTypeMismatch, type,
-             "only .u64 buffer, .u32 scalar, and .f32 scalar parameters are advertised");
+             "only .u64 buffer, .u32 scalar, .f32 scalar, and .f64 scalar parameters are advertised");
         return;
       }
       const auto name = take(TokenKind::Word, "parameter name");
@@ -887,6 +893,8 @@ private:
       parse_load_parameter(opcode, ParameterKind::ScalarU32);
     } else if (opcode.text == "ld.param.f32") {
       parse_load_parameter(opcode, ParameterKind::ScalarF32);
+    } else if (opcode.text == "ld.param.f64") {
+      parse_load_parameter(opcode, ParameterKind::ScalarF64);
     } else if (opcode.text == "mov.u32") {
       parse_move(opcode);
     } else if (opcode.text == "add.u32") {
@@ -921,6 +929,8 @@ private:
       parse_unary_f32(opcode, Opcode::AbsF32);
     } else if (opcode.text == "sqrt.rn.f32") {
       parse_unary_f32(opcode, Opcode::SqrtRnF32);
+    } else if (opcode.text == "sqrt.rn.f64") {
+      parse_unary_f64(opcode, Opcode::SqrtRnF64);
     } else if (opcode.text == "call") {
       parse_call(opcode);
     } else if (opcode.text == "abs.s32") {
@@ -1016,6 +1026,10 @@ private:
       declared_kind = DeclaredRegisterKind::F32;
       value_kind = ValueKind::F32;
       kernel_opcode = Opcode::LoadParameterF32;
+    } else if (kind == ParameterKind::ScalarF64) {
+      declared_kind = DeclaredRegisterKind::F64;
+      value_kind = ValueKind::F64;
+      kernel_opcode = Opcode::LoadParameterF64;
     }
     const auto result = take_result(declared_kind, value_kind);
     comma();
@@ -1233,6 +1247,16 @@ private:
     const auto result = take_result(DeclaredRegisterKind::F32, ValueKind::F32);
     comma();
     const auto input = take_source(DeclaredRegisterKind::F32, ValueKind::F32);
+    semicolon();
+    if (!failed_ && result.has_value() && input.has_value()) {
+      add_operation(kernel_opcode, result->index, {input->index}, 0, false, opcode.location);
+    }
+  }
+
+  void parse_unary_f64(const Token& opcode, Opcode kernel_opcode) {
+    const auto result = take_result(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto input = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
     semicolon();
     if (!failed_ && result.has_value() && input.has_value()) {
       add_operation(kernel_opcode, result->index, {input->index}, 0, false, opcode.location);

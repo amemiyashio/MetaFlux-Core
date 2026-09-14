@@ -1904,14 +1904,18 @@ mf_shared_status_v1 Session::cdev_launch_resolve(
     const mf_argument_entry_v1& source_entry = source_entries[index];
     mf_cpu_backend_argument_v1& destination_entry = destination_entries[index];
     destination_entry = {};
-    if (source_entry.kind == MF_ARGUMENT_KIND_U32 || source_entry.kind == MF_ARGUMENT_KIND_F32) {
+    if (source_entry.kind == MF_ARGUMENT_KIND_U32 || source_entry.kind == MF_ARGUMENT_KIND_F32 ||
+        source_entry.kind == MF_ARGUMENT_KIND_F64) {
       if (source_entry.flags != 0U || source_entry.object_id != 0U ||
-          source_entry.object_generation != 0U || source_entry.value > UINT32_MAX) {
+          source_entry.object_generation != 0U ||
+          (source_entry.kind != MF_ARGUMENT_KIND_F64 && source_entry.value > UINT32_MAX)) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
-      destination_entry.kind = source_entry.kind == MF_ARGUMENT_KIND_F32
-                                   ? MF_CPU_BACKEND_ARGUMENT_KIND_F32_V1
-                                   : MF_CPU_BACKEND_ARGUMENT_KIND_U32_V1;
+      destination_entry.kind = source_entry.kind == MF_ARGUMENT_KIND_F64
+                                   ? MF_CPU_BACKEND_ARGUMENT_KIND_F64_V1
+                                   : (source_entry.kind == MF_ARGUMENT_KIND_F32
+                                          ? MF_CPU_BACKEND_ARGUMENT_KIND_F32_V1
+                                          : MF_CPU_BACKEND_ARGUMENT_KIND_U32_V1);
       destination_entry.value = source_entry.value;
       if (source_entry.kind == MF_ARGUMENT_KIND_U32) {
         launch_count = static_cast<std::uint32_t>(source_entry.value);
@@ -3041,11 +3045,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   std::uint32_t launch_count = 1U;
   for (std::uint32_t index = 0; index < header->entry_count; ++index) {
     const mf_argument_entry_v1& entry = entries[index];
-    if (entry.kind == MF_ARGUMENT_KIND_U32 || entry.kind == MF_ARGUMENT_KIND_F32) {
-      const auto value = static_cast<std::uint32_t>(entry.value);
-      if (entry.kind == MF_ARGUMENT_KIND_F32) {
+    if (entry.kind == MF_ARGUMENT_KIND_U32 || entry.kind == MF_ARGUMENT_KIND_F32 ||
+        entry.kind == MF_ARGUMENT_KIND_F64) {
+      if (entry.kind == MF_ARGUMENT_KIND_F64) {
+        arguments.emplace_back(backend::cpu::Float64Argument{.bits = entry.value});
+      } else if (entry.kind == MF_ARGUMENT_KIND_F32) {
+        const auto value = static_cast<std::uint32_t>(entry.value);
         arguments.emplace_back(backend::cpu::Float32Argument{.bits = value});
       } else {
+        const auto value = static_cast<std::uint32_t>(entry.value);
         arguments.emplace_back(value);
         launch_count = value;
       }

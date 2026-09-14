@@ -185,8 +185,10 @@ bool uses_floating_point(const Kernel& kernel) {
   return std::any_of(kernel.operations.begin(), kernel.operations.end(), [](const Operation& op) {
     switch (op.opcode) {
     case Opcode::LoadParameterF32:
+    case Opcode::LoadParameterF64:
     case Opcode::AbsF32:
     case Opcode::SqrtRnF32:
+    case Opcode::SqrtRnF64:
     case Opcode::ExpF32:
     case Opcode::AddRnF32:
     case Opcode::SubRnF32:
@@ -936,6 +938,7 @@ private:
     case Opcode::LoadParameterAddress:
     case Opcode::LoadParameterU32:
     case Opcode::LoadParameterF32:
+    case Opcode::LoadParameterF64:
     case Opcode::LoadSharedAddress:
     case Opcode::MoveSpecialU32:
     case Opcode::MoveImmediateU32:
@@ -950,6 +953,7 @@ private:
     case Opcode::AbsS32:
     case Opcode::AbsF32:
     case Opcode::SqrtRnF32:
+    case Opcode::SqrtRnF64:
     case Opcode::AddRnF32:
     case Opcode::SubRnF32:
     case Opcode::DivRnF32:
@@ -1194,6 +1198,11 @@ private:
         result = splat_scalar(cast("bitcast", bits, "i32", "f32", &operation), "f32");
         break;
       }
+      case Opcode::LoadParameterF64: {
+        const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+        result = splat_scalar(load(pointer, "f64", &operation), "f64");
+        break;
+      }
       case Opcode::MoveSpecialU32:
         switch (static_cast<SpecialRegister>(operation.attribute)) {
         case SpecialRegister::ThreadIdX:
@@ -1241,6 +1250,10 @@ private:
       }
       case Opcode::SqrtRnF32: {
         result = intrinsic_sqrt(vinput(0U), vtype("f32"), &operation);
+        break;
+      }
+      case Opcode::SqrtRnF64: {
+        result = intrinsic_sqrt(vinput(0U), vtype("f64"), &operation);
         break;
       }
       case Opcode::AddU32:
@@ -1543,6 +1556,7 @@ private:
     case Opcode::LoadParameterAddress:
     case Opcode::LoadParameterU32:
     case Opcode::LoadParameterF32:
+    case Opcode::LoadParameterF64:
     case Opcode::LoadSharedAddress:
     case Opcode::MoveSpecialU32:
     case Opcode::MoveImmediateU32:
@@ -1556,6 +1570,7 @@ private:
     case Opcode::AbsS32:
     case Opcode::AbsF32:
     case Opcode::SqrtRnF32:
+    case Opcode::SqrtRnF64:
     case Opcode::AddRnF32:
     case Opcode::SubRnF32:
     case Opcode::DivRnF32:
@@ -1793,6 +1808,11 @@ private:
       result = cast("bitcast", bits, "i32", "f32", &operation);
       break;
     }
+    case Opcode::LoadParameterF64: {
+      const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+      result = load(pointer, "f64", &operation);
+      break;
+    }
     case Opcode::MoveSpecialU32:
       switch (static_cast<SpecialRegister>(operation.attribute)) {
       case SpecialRegister::ThreadIdX:
@@ -1866,6 +1886,10 @@ private:
     }
     case Opcode::SqrtRnF32: {
       result = intrinsic_sqrt(input(0U), "f32", &operation);
+      break;
+    }
+    case Opcode::SqrtRnF64: {
+      result = intrinsic_sqrt(input(0U), "f64", &operation);
       break;
     }
     case Opcode::ExpF32: {

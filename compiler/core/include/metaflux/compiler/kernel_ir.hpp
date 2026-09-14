@@ -55,6 +55,7 @@ enum class ParameterKind : std::uint32_t {
   BufferU32,
   ScalarU32,
   ScalarF32,
+  ScalarF64,
 };
 
 enum class ValueKind : std::uint32_t {
@@ -140,6 +141,8 @@ enum class Opcode : std::uint32_t {
   // IEEE-754 binary64 RNE (2 ULP finite-result bound, classified specials,
   // bit-exact CPU mode agreement under one math-helper identity).
   ExpF64,
+  LoadParameterF64,
+  SqrtRnF64,
 };
 
 // Encoded consumers use the same operation vocabulary as the core verifier.

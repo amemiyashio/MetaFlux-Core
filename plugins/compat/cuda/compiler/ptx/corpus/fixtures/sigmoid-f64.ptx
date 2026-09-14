@@ -5,16 +5,17 @@
 .visible .entry sigmoid_f64(
   .param .u64 destination,
   .param .u64 input,
-  .param .u64 unused,
+  .param .f64 unused,
   .param .u32 count
 )
 {
   .reg .pred %p;
   .reg .b32 %r<12>;
-  .reg .f64 %f<10>;
+  .reg .f64 %f<12>;
   .reg .b64 %rd<10>;
   ld.param.u64 %rd0, [destination];
   ld.param.u64 %rd1, [input];
+  ld.param.f64 %f0, [unused];
   ld.param.u32 %r0, [count];
   mov.u32 %r1, %tid.x;
   mov.u32 %r2, %ctaid.x;
@@ -34,7 +35,9 @@
   cvt.rn.f64.u32 %f5, %r6;
   add.rn.f64 %f6, %f5, %f4;
   div.rn.f64 %f7, %f5, %f6;
-  st.global.f64 [%rd4], %f7;
+  mul.rn.f64 %f8, %f7, %f5;
+  sqrt.rn.f64 %f9, %f8;
+  st.global.f64 [%rd4], %f9;
 done:
   ret;
 }

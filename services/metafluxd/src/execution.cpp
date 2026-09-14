@@ -55,6 +55,9 @@ compiled_signature(const backend::cpu::compiler::PreparedArtifact& artifact) {
     case compiler::ParameterKind::ScalarF32:
       signature.parameters.push_back(backend::cpu::CompiledParameterKind::ScalarF32);
       break;
+    case compiler::ParameterKind::ScalarF64:
+      signature.parameters.push_back(backend::cpu::CompiledParameterKind::ScalarF64);
+      break;
     default:
       return std::nullopt;
     }

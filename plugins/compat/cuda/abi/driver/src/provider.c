@@ -252,6 +252,7 @@ static uint32_t mf_module_kernel_count(uint32_t module_index, uint32_t module_ge
 #define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
 #define MF_CUDA_NORMALIZED_KIND_U32 UINT32_C(1)
 #define MF_CUDA_NORMALIZED_KIND_F32 UINT32_C(2)
+#define MF_CUDA_NORMALIZED_KIND_F64 UINT32_C(3)
 /* One destination, N sources, N lengths, and one total must fit in 64 entries. */
 #define MF_CUDA_CONCAT_SOURCE_CAPACITY (MF_CUDA_LAUNCH_BUFFER_CAPACITY - UINT32_C(1))
 #define MF_CUDA_COPY_ARGUMENT_SIZE                                                                 \
@@ -6496,7 +6497,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   /* Adapter entries may carry runtime u32 scalars instead of buffer handles;
      normalized_kinds marks those entries. The element-count index is normally
      three and moves to the final entry for variable-arity concatenation. */
-  uint32_t normalized_scalars[MF_CUDA_LAUNCH_ARGUMENT_CAPACITY] = {0};
+  uint64_t normalized_scalars[MF_CUDA_LAUNCH_ARGUMENT_CAPACITY] = {0};
   uint32_t normalized_kinds[MF_CUDA_LAUNCH_ARGUMENT_CAPACITY] = {0};
   uint32_t normalized_buffer_element_counts[MF_CUDA_LAUNCH_BUFFER_CAPACITY] = {0};
   uint32_t normalized_buffer_count = UINT32_C(3);
@@ -8195,16 +8196,134 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       goto daemon_launch;
     }
 
+    if (kernel_name[0] != '\0' &&
+        (strstr(kernel_name, "vectorized_layer_norm_kernel") != (char*)0 ||
+         strstr(kernel_name, "RowwiseMomentsCUDAKernel") != (char*)0) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0 && kernel_parameters[5] != (void*)0) {
+      /* Pinned torch.nn.functional.layer_norm and rms_norm (f32 and f64).
+         slot 0: N (inner dim elements count)
+         slot 1: eps (float or double)
+         slot 2: X (input pointer)
+         slot 3: gamma (weight pointer or NULL)
+         slot 4: beta (bias pointer or NULL)
+         slot 5: Y (output pointer)
+         grid_x: M (row count)
+      */
+      const int is_f64 = (strstr(kernel_name, "RowwiseMomentsCUDAKernel") != (char*)0) ||
+                         (strstr(kernel_name, "double") != (char*)0);
+      const int rms_only = strstr(kernel_name, "true") != (char*)0;
+
+      const uint32_t inner_n = *(const uint32_t*)kernel_parameters[0];
+      const void* input_x = *(void* const*)kernel_parameters[2];
+      const void* gamma_ptr = kernel_parameters[3] != (void*)0 ? *(void* const*)kernel_parameters[3] : (void*)0;
+      const void* beta_ptr = kernel_parameters[4] != (void*)0 ? *(void* const*)kernel_parameters[4] : (void*)0;
+      const void* output_y = *(void* const*)kernel_parameters[5];
+
+      normalized_pointers[0] = (CUdeviceptr)(uintptr_t)output_y;
+      normalized_pointers[1] = (CUdeviceptr)(uintptr_t)input_x;
+      normalized_pointers[2] = gamma_ptr != (void*)0 ? (CUdeviceptr)(uintptr_t)gamma_ptr : normalized_pointers[1];
+      normalized_pointers[3] = beta_ptr != (void*)0 ? (CUdeviceptr)(uintptr_t)beta_ptr : normalized_pointers[1];
+
+      normalized_buffer_count = UINT32_C(4);
+      normalized_output_element_size = is_f64 ? UINT32_C(8) : UINT32_C(4);
+      normalized_element_count = inner_n * (grid_x > 0 ? grid_x : 1U);
+      normalized_buffer_element_counts[0] = normalized_element_count;
+      normalized_buffer_element_counts[1] = normalized_element_count;
+      normalized_buffer_element_counts[2] = inner_n;
+      normalized_buffer_element_counts[3] = inner_n;
+
+      normalized_kinds[4] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[4] = (uint64_t)inner_n;
+      normalized_parameters[4] = &normalized_scalars[4];
+
+      if (is_f64) {
+        const double eps_val = *(const double*)kernel_parameters[1];
+        uint64_t eps_bits = 0;
+        memcpy(&eps_bits, &eps_val, sizeof(eps_bits));
+        normalized_kinds[5] = MF_CUDA_NORMALIZED_KIND_F64;
+        normalized_scalars[5] = eps_bits;
+        normalized_parameters[5] = &normalized_scalars[5];
+      } else {
+        const float eps_val = *(const float*)kernel_parameters[1];
+        uint32_t eps_bits = 0;
+        memcpy(&eps_bits, &eps_val, sizeof(eps_bits));
+        normalized_kinds[5] = MF_CUDA_NORMALIZED_KIND_F32;
+        normalized_scalars[5] = (uint64_t)eps_bits;
+        normalized_parameters[5] = &normalized_scalars[5];
+      }
+
+      normalized_kinds[6] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[6] = gamma_ptr != (void*)0 ? UINT64_C(1) : UINT64_C(0);
+      normalized_parameters[6] = &normalized_scalars[6];
+
+      normalized_kinds[7] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[7] = beta_ptr != (void*)0 ? UINT64_C(1) : UINT64_C(0);
+      normalized_parameters[7] = &normalized_scalars[7];
+
+      normalized_kinds[8] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[8] = (uint64_t)(grid_x > 0 ? grid_x : 1U);
+      normalized_parameters[8] = &normalized_scalars[8];
+
+      normalized_entry_total = UINT32_C(9);
+
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      if (rms_only) {
+        if (is_f64) {
+          result = mf_cuda_materialize_pytorch_baseline_locked(
+              module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F64_V1,
+              mf_pytorch_baseline_rmsnormf64_ptx,
+              sizeof(mf_pytorch_baseline_rmsnormf64_ptx) - 1U,
+              "rmsnorm-f64");
+        } else {
+          result = mf_cuda_materialize_pytorch_baseline_locked(
+              module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1,
+              mf_pytorch_baseline_rmsnormf32_ptx,
+              sizeof(mf_pytorch_baseline_rmsnormf32_ptx) - 1U,
+              "rmsnorm-f32");
+        }
+      } else {
+        if (is_f64) {
+          result = mf_cuda_materialize_pytorch_baseline_locked(
+              module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F64_V1,
+              mf_pytorch_baseline_layernormf64_ptx,
+              sizeof(mf_pytorch_baseline_layernormf64_ptx) - 1U,
+              "layernorm-f64");
+        } else {
+          result = mf_cuda_materialize_pytorch_baseline_locked(
+              module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
+              mf_pytorch_baseline_layernormf32_ptx,
+              sizeof(mf_pytorch_baseline_layernormf32_ptx) - 1U,
+              "layernorm-f32");
+        }
+      }
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+
     /* The baseline must not accept provider-side tensor emulation. Every
      * deferred kernel other than a daemon-owned adapter route fails at the
      * CUDA boundary until its Kernel IR route is implemented; the trace dump
      * records the deferred identity and parameter bytes for adapter design. */
     if (mf_cuda_entry_trace_enabled() != 0) {
       uint32_t dump_index = 0;
-      fprintf(stderr, "MF_DEFERRED_UNSUPPORTED name=%s\n", kernel_name);
-      for (dump_index = 0; dump_index < UINT32_C(4); ++dump_index) {
-        fprintf(stderr, "MF_DEFERRED_PARAMS slot=%u raw=%llx\n", dump_index,
-                (unsigned long long)(uintptr_t)kernel_parameters[dump_index]);
+      fprintf(stderr, "MF_DEFERRED_UNSUPPORTED name=%s grid_x=%u block_x=%u\n", kernel_name, grid_x, block_x);
+      for (dump_index = 0; dump_index < UINT32_C(8); ++dump_index) {
+        if (kernel_parameters[dump_index] != NULL) {
+          uint64_t val = 0;
+          memcpy(&val, kernel_parameters[dump_index], sizeof(val));
+          fprintf(stderr, "MF_DEFERRED_PARAMS slot=%u ptr=%p val_u64=0x%llx val_u32=%u val_f32=%f val_f64=%g\n",
+                  dump_index, kernel_parameters[dump_index], (unsigned long long)val,
+                  *(const uint32_t*)kernel_parameters[dump_index],
+                  *(const float*)kernel_parameters[dump_index],
+                  *(const double*)kernel_parameters[dump_index]);
+        } else {
+          fprintf(stderr, "MF_DEFERRED_PARAMS slot=%u ptr=NULL\n", dump_index);
+        }
       }
     }
     mf_cuda_queue_unlock();
@@ -8299,19 +8418,27 @@ daemon_launch:
       if (normalized_kinds[parameter_index] != UINT32_C(0) ||
           parameter_index == normalized_element_count_index ||
           parameter_index >= normalized_buffer_count) {
-        uint32_t scalar_value = UINT32_C(0);
+        uint64_t scalar_value = UINT64_C(0);
+        uint32_t arg_kind = MF_ARGUMENT_KIND_U32;
         if (normalized_kinds[parameter_index] != UINT32_C(0)) {
           scalar_value = normalized_scalars[parameter_index];
+          if (normalized_kinds[parameter_index] == MF_CUDA_NORMALIZED_KIND_F32) {
+            arg_kind = MF_ARGUMENT_KIND_F32;
+          } else if (normalized_kinds[parameter_index] == MF_CUDA_NORMALIZED_KIND_F64) {
+            arg_kind = MF_ARGUMENT_KIND_F64;
+          } else {
+            arg_kind = MF_ARGUMENT_KIND_U32;
+          }
         } else {
-          (void)memcpy(&scalar_value, kernel_parameters[parameter_index], sizeof(scalar_value));
+          uint32_t val32 = 0;
+          (void)memcpy(&val32, kernel_parameters[parameter_index], sizeof(val32));
+          scalar_value = (uint64_t)val32;
         }
-        arguments.entries[parameter_index].kind =
-            normalized_kinds[parameter_index] == MF_CUDA_NORMALIZED_KIND_F32 ? MF_ARGUMENT_KIND_F32
-                                                                             : MF_ARGUMENT_KIND_U32;
+        arguments.entries[parameter_index].kind = arg_kind;
         arguments.entries[parameter_index].flags = UINT32_C(0);
         arguments.entries[parameter_index].object_id = UINT64_C(0);
         arguments.entries[parameter_index].object_generation = UINT64_C(0);
-        arguments.entries[parameter_index].value = (uint64_t)scalar_value;
+        arguments.entries[parameter_index].value = scalar_value;
         continue;
       }
       arguments.entries[parameter_index].kind = MF_ARGUMENT_KIND_BUFFER;

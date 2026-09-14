@@ -130,7 +130,7 @@ private:
 }
 
 [[nodiscard]] bool valid_parameter_kind(std::uint32_t value) {
-  return value <= static_cast<std::uint32_t>(compiler::ParameterKind::ScalarF32);
+  return value <= static_cast<std::uint32_t>(compiler::ParameterKind::ScalarF64);
 }
 
 [[nodiscard]] bool valid_value_kind(std::uint32_t value) {

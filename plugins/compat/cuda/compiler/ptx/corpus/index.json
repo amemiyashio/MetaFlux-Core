@@ -5,7 +5,7 @@
  "digest_algorithm": "sha256",
  "aggregate_definition": "sha256 of UTF-8 id, NUL, fixture sha256, LF in lexical id order",
  "corpus_sha256": "74f8499535acc30b537c641e021194a8deebf6fa9dc44b502170e8459c0be46e",
- "forms_sha256": "ea20a8c08342df5fb662368d4fc4703a136e39a0b0494baffd7a9346e2ee02a9",
+ "forms_sha256": "f5a2ee9fd36321101b9dece141b2e9b50d14b6419ba827e1a8d756bcba3a58f4",
  "fixtures": [
   {
    "id": "edge-2d-specials",
@@ -456,13 +456,14 @@
   {
    "id": "sigmoid-f64",
    "path": "fixtures/sigmoid-f64.ptx",
-   "sha256": "ae150ed63fa19a123da980ec149d77636bb8ed64531c929f03ea42c668d35321",
+   "sha256": "915c2747a4080c54271bef4ec46182987f880e6ddecac4e15ba146d069482482",
    "classes": [
     "positive",
     "edge"
    ],
    "forms": [
     "ld-param-u64",
+    "ld-param-f64",
     "ld-param-u32",
     "mov-special-u32",
     "mad-lo-u32",
@@ -477,6 +478,8 @@
     "extern-call-exp-f64",
     "add-rn-f64",
     "div-rn-f64",
+    "mul-rn-f64",
+    "sqrt-rn-f64",
     "st-global-f64",
     "ret"
    ],

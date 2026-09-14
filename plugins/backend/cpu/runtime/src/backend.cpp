@@ -549,15 +549,18 @@ mf_backend_status_v1 submit(mf_backend_instance_v1 instance, mf_backend_queue_v1
       continue;
     }
     if ((entry.kind != MF_CPU_BACKEND_ARGUMENT_KIND_U32_V1 &&
-         entry.kind != MF_CPU_BACKEND_ARGUMENT_KIND_F32_V1) ||
+         entry.kind != MF_CPU_BACKEND_ARGUMENT_KIND_F32_V1 &&
+         entry.kind != MF_CPU_BACKEND_ARGUMENT_KIND_F64_V1) ||
         entry.flags != 0U || entry.memory != 0U || entry.offset != 0U || entry.byte_count != 0U ||
-        entry.value > UINT32_MAX) {
+        (entry.kind != MF_CPU_BACKEND_ARGUMENT_KIND_F64_V1 && entry.value > UINT32_MAX)) {
       return MF_BACKEND_INVALID_ARGUMENT;
     }
     if (entry.kind == MF_CPU_BACKEND_ARGUMENT_KIND_U32_V1) {
       arguments[index] = static_cast<std::uint32_t>(entry.value);
-    } else {
+    } else if (entry.kind == MF_CPU_BACKEND_ARGUMENT_KIND_F32_V1) {
       arguments[index] = Float32Argument{.bits = static_cast<std::uint32_t>(entry.value)};
+    } else {
+      arguments[index] = Float64Argument{.bits = entry.value};
     }
   }
 

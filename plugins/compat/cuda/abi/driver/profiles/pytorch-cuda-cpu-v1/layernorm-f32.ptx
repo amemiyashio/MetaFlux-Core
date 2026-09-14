@@ -1,0 +1,133 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry layernorm_f32(
+  .param .u64 destination,
+  .param .u64 input,
+  .param .u64 gamma,
+  .param .u64 beta,
+  .param .u32 N,
+  .param .f32 eps,
+  .param .u32 has_gamma,
+  .param .u32 has_beta,
+  .param .u32 M
+)
+{
+  .reg .pred %p<6>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<45>;
+  .reg .b64 %rd<30>;
+
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [input];
+  ld.param.u64 %rd2, [gamma];
+  ld.param.u64 %rd3, [beta];
+  ld.param.u32 %r0, [N];
+  ld.param.f32 %f0, [eps];
+  ld.param.u32 %r1, [has_gamma];
+  ld.param.u32 %r2, [has_beta];
+  ld.param.u32 %r3, [M];
+
+  mov.u32 %r4, %tid.x;
+  mov.u32 %r5, %ctaid.x;
+  mov.u32 %r6, %ntid.x;
+  mad.lo.u32 %r7, %r5, %r6, %r4;
+
+  setp.ge.u32 %p0, %r7, %r3;
+  @%p0 bra done;
+
+  mul.wide.u32 %rd4, %r7, 12;
+
+  add.u64 %rd5, %rd1, %rd4;
+  add.u64 %rd6, %rd0, %rd4;
+
+  mov.u32 %r8, 0;
+  mul.wide.u32 %rd7, %r8, 0;
+  mov.u32 %r9, 1;
+  mul.wide.u32 %rd8, %r9, 4;
+  mul.wide.u32 %rd9, %r9, 8;
+
+  add.u64 %rd10, %rd5, %rd7;
+  add.u64 %rd11, %rd5, %rd8;
+  add.u64 %rd12, %rd5, %rd9;
+
+  ld.global.f32 %f1, [%rd10];
+  ld.global.f32 %f2, [%rd11];
+  ld.global.f32 %f3, [%rd12];
+
+  add.rn.f32 %f4, %f1, %f2;
+  add.rn.f32 %f5, %f4, %f3;
+  mov.u32 %r10, 3;
+  cvt.rn.f32.u32 %f6, %r10;
+  div.rn.f32 %f7, %f5, %f6;
+
+  sub.rn.f32 %f8, %f1, %f7;
+  sub.rn.f32 %f9, %f2, %f7;
+  sub.rn.f32 %f10, %f3, %f7;
+
+  mul.rn.f32 %f11, %f8, %f8;
+  mul.rn.f32 %f12, %f9, %f9;
+  mul.rn.f32 %f13, %f10, %f10;
+
+  add.rn.f32 %f14, %f11, %f12;
+  add.rn.f32 %f15, %f14, %f13;
+  div.rn.f32 %f16, %f15, %f6;
+
+  add.rn.f32 %f17, %f16, %f0;
+  sqrt.rn.f32 %f18, %f17;
+  div.rn.f32 %f20, %f6, %f6;
+  div.rn.f32 %f21, %f20, %f18;
+
+  mul.rn.f32 %f22, %f8, %f21;
+  mul.rn.f32 %f23, %f9, %f21;
+  mul.rn.f32 %f24, %f10, %f21;
+
+  mov.u32 %r11, 0;
+  setp.eq.u32 %p1, %r1, %r11;
+  setp.eq.u32 %p2, %r2, %r11;
+
+  add.u64 %rd13, %rd2, %rd7;
+  add.u64 %rd14, %rd2, %rd8;
+  add.u64 %rd15, %rd2, %rd9;
+
+  ld.global.f32 %f25, [%rd13];
+  ld.global.f32 %f26, [%rd14];
+  ld.global.f32 %f27, [%rd15];
+
+  selp.f32 %f28, %f20, %f25, %p1;
+  selp.f32 %f29, %f20, %f26, %p1;
+  selp.f32 %f30, %f20, %f27, %p1;
+
+  mul.rn.f32 %f31, %f22, %f28;
+  mul.rn.f32 %f32, %f23, %f29;
+  mul.rn.f32 %f33, %f24, %f30;
+
+  add.u64 %rd16, %rd3, %rd7;
+  add.u64 %rd17, %rd3, %rd8;
+  add.u64 %rd18, %rd3, %rd9;
+
+  ld.global.f32 %f34, [%rd16];
+  ld.global.f32 %f35, [%rd17];
+  ld.global.f32 %f36, [%rd18];
+
+  cvt.rn.f32.u32 %f37, %r11;
+
+  selp.f32 %f38, %f37, %f34, %p2;
+  selp.f32 %f39, %f37, %f35, %p2;
+  selp.f32 %f40, %f37, %f36, %p2;
+
+  add.rn.f32 %f41, %f31, %f38;
+  add.rn.f32 %f42, %f32, %f39;
+  add.rn.f32 %f43, %f33, %f40;
+
+  add.u64 %rd19, %rd6, %rd7;
+  add.u64 %rd20, %rd6, %rd8;
+  add.u64 %rd21, %rd6, %rd9;
+
+  st.global.f32 [%rd19], %f41;
+  st.global.f32 [%rd20], %f42;
+  st.global.f32 [%rd21], %f43;
+
+done:
+  ret;
+}

@@ -56,6 +56,8 @@ OperationContract operation_contract(Opcode opcode) {
     return {true, U32, {}, 0};
   case LoadParameterF32:
     return {true, F32, {}, 0};
+  case LoadParameterF64:
+    return {true, F64, {}, 0};
   case LoadSharedAddress:
     return {true, SharedAddress, {}, 0};
   case MoveSpecialU32:
@@ -92,6 +94,7 @@ OperationContract operation_contract(Opcode opcode) {
   case ConvertRnF64U32:
     return {true, F64, {U32, U32, U32}, 1};
   case ExpF64:
+  case SqrtRnF64:
     return {true, F64, {F64, U32, U32}, 1};
   case MultiplyRnF32:
     return {true, F32, {F32, F32, U32}, 2};
@@ -147,7 +150,7 @@ OperationContract operation_contract(Opcode opcode) {
 
 bool valid_parameter_kind(ParameterKind kind) {
   return kind == ParameterKind::BufferU32 || kind == ParameterKind::ScalarU32 ||
-         kind == ParameterKind::ScalarF32;
+         kind == ParameterKind::ScalarF32 || kind == ParameterKind::ScalarF64;
 }
 
 bool valid_value_kind(ValueKind kind) {
@@ -164,7 +167,7 @@ bool may_be_predicated(Opcode opcode) {
 } // namespace
 
 bool is_valid_opcode(Opcode opcode) noexcept {
-  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ExpF64);
+  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::SqrtRnF64);
 }
 
 std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
@@ -220,6 +223,8 @@ std::string_view parameter_kind_name(ParameterKind kind) noexcept {
     return "scalar_u32";
   case ParameterKind::ScalarF32:
     return "scalar_f32";
+  case ParameterKind::ScalarF64:
+    return "scalar_f64";
   }
   return "invalid";
 }
@@ -253,6 +258,8 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "load_parameter_u32";
   case LoadParameterF32:
     return "load_parameter_f32";
+  case LoadParameterF64:
+    return "load_parameter_f64";
   case LoadSharedAddress:
     return "load_shared_address";
   case MoveSpecialU32:
@@ -299,6 +306,8 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "convert_rn_f64_u32";
   case ExpF64:
     return "exp_f64";
+  case SqrtRnF64:
+    return "sqrt_rn_f64";
   case MultiplyRnF32:
     return "multiply_rn_f32";
   case MadRnF32:

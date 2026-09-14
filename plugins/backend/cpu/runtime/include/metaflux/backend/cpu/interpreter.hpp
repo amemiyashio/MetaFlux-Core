@@ -21,7 +21,11 @@ struct Float32Argument {
   std::uint32_t bits = 0;
 };
 
-using Argument = std::variant<std::uint32_t, Float32Argument, BufferArgument>;
+struct Float64Argument {
+  std::uint64_t bits = 0;
+};
+
+using Argument = std::variant<std::uint32_t, Float32Argument, Float64Argument, BufferArgument>;
 
 struct LaunchDimensions {
   std::uint32_t grid_x = 1;

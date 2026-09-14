@@ -177,6 +177,9 @@ signature_for(std::span<const metaflux::compiler::ParameterKind> parameters, boo
     case metaflux::compiler::ParameterKind::ScalarF32:
       signature.parameters.push_back(metaflux::backend::cpu::CompiledParameterKind::ScalarF32);
       break;
+    case metaflux::compiler::ParameterKind::ScalarF64:
+      signature.parameters.push_back(metaflux::backend::cpu::CompiledParameterKind::ScalarF64);
+      break;
     }
   }
   return signature;

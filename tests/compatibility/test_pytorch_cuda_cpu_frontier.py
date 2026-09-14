@@ -71,6 +71,10 @@ EXPECTED_COMPILED_SUBSET = [
     "sigmoid-f64",
     "silu-f32",
     "silu-f64",
+    "layernorm-f32",
+    "layernorm-f64",
+    "rmsnorm-f32",
+    "rmsnorm-f64",
 ]
 
 
@@ -113,39 +117,43 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
 
     def test_repository_corpus_matches_pinned_profile(self) -> None:
         corpus = frontier.load_corpus(frontier.CORPUS, frontier.CLIENT_MANIFEST)
-        self.assertEqual(len(corpus["cases"]), 52)
+        self.assertEqual(len(corpus["cases"]), 56)
         self.assertEqual(len(corpus["gaps"]), 0)
         self.assertEqual(corpus["execution_modes"], list(frontier.EXECUTION_MODES))
         self.assertTrue(corpus["scope"]["library_boundary_closed"])
         self.assertFalse(corpus["scope"]["exit_gate_complete"])
         self.assertEqual(corpus["scope"]["compiled_subset"], EXPECTED_COMPILED_SUBSET)
-        self.assertEqual(corpus["cases"][-14]["id"], "arange-i64")
-        self.assertEqual(corpus["cases"][-13]["id"], "arange-start-i64")
-        self.assertEqual(corpus["cases"][-12]["id"], "arange-step-i64")
-        self.assertEqual(corpus["cases"][-11]["id"], "arange-negstep-i64")
-        self.assertEqual(corpus["cases"][-10]["id"], "arange-large-start-i64")
-        self.assertEqual(corpus["cases"][-9]["id"], "arange-large-negative-start-i64")
-        self.assertEqual(corpus["cases"][-8]["id"], "arange-large-step-i64")
-        self.assertEqual(corpus["cases"][-7]["id"], "arange-large-negstep-i64")
-        self.assertEqual(corpus["cases"][-6]["id"], "exp-f32")
-        self.assertEqual(corpus["cases"][-5]["id"], "clamp-min-i32")
-        self.assertEqual(corpus["cases"][-4]["id"], "exp-f64")
-        self.assertEqual(corpus["cases"][-3]["id"], "sigmoid-f64")
-        self.assertEqual(corpus["cases"][-2]["id"], "silu-f32")
-        self.assertEqual(corpus["cases"][-1]["id"], "silu-f64")
-        self.assertEqual(corpus["cases"][-16]["id"], "softmax-f32-nonlast")
-        self.assertEqual(corpus["cases"][-17]["id"], "softmax-f32")
-        self.assertEqual(corpus["cases"][-18]["id"], "linear-bias-f32")
+        self.assertEqual(corpus["cases"][-18]["id"], "arange-i64")
+        self.assertEqual(corpus["cases"][-17]["id"], "arange-start-i64")
+        self.assertEqual(corpus["cases"][-16]["id"], "arange-step-i64")
+        self.assertEqual(corpus["cases"][-15]["id"], "arange-negstep-i64")
+        self.assertEqual(corpus["cases"][-14]["id"], "arange-large-start-i64")
+        self.assertEqual(corpus["cases"][-13]["id"], "arange-large-negative-start-i64")
+        self.assertEqual(corpus["cases"][-12]["id"], "arange-large-step-i64")
+        self.assertEqual(corpus["cases"][-11]["id"], "arange-large-negstep-i64")
+        self.assertEqual(corpus["cases"][-10]["id"], "exp-f32")
+        self.assertEqual(corpus["cases"][-9]["id"], "clamp-min-i32")
+        self.assertEqual(corpus["cases"][-8]["id"], "exp-f64")
+        self.assertEqual(corpus["cases"][-7]["id"], "sigmoid-f64")
+        self.assertEqual(corpus["cases"][-6]["id"], "silu-f32")
+        self.assertEqual(corpus["cases"][-5]["id"], "silu-f64")
+        self.assertEqual(corpus["cases"][-4]["id"], "layernorm-f32")
+        self.assertEqual(corpus["cases"][-3]["id"], "layernorm-f64")
+        self.assertEqual(corpus["cases"][-2]["id"], "rmsnorm-f32")
+        self.assertEqual(corpus["cases"][-1]["id"], "rmsnorm-f64")
+        self.assertEqual(corpus["cases"][-20]["id"], "softmax-f32-nonlast")
+        self.assertEqual(corpus["cases"][-21]["id"], "softmax-f32")
+        self.assertEqual(corpus["cases"][-22]["id"], "linear-bias-f32")
         self.assertEqual(
-            corpus["cases"][-18]["expected_library_calls"], ["lt-matmul-bias-f32"]
+            corpus["cases"][-22]["expected_library_calls"], ["lt-matmul-bias-f32"]
         )
-        self.assertEqual(corpus["cases"][-19]["id"], "addmm-f32")
-        self.assertEqual(corpus["cases"][-19]["expected_library_calls"], ["sgemm-f32"])
-        self.assertEqual(corpus["cases"][-20]["id"], "linear-no-bias-f32")
-        self.assertEqual(corpus["cases"][-21]["id"], "matmul-rect-f32")
-        self.assertEqual(corpus["cases"][-22]["id"], "matmul-f32")
+        self.assertEqual(corpus["cases"][-23]["id"], "addmm-f32")
+        self.assertEqual(corpus["cases"][-23]["expected_library_calls"], ["sgemm-f32"])
+        self.assertEqual(corpus["cases"][-24]["id"], "linear-no-bias-f32")
+        self.assertEqual(corpus["cases"][-25]["id"], "matmul-rect-f32")
+        self.assertEqual(corpus["cases"][-26]["id"], "matmul-f32")
         self.assertEqual(
-            corpus["cases"][-22]["aot_miss_error"],
+            corpus["cases"][-26]["aot_miss_error"],
             "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`",
         )
         self.assertEqual(
@@ -183,7 +191,7 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             frontier.ROOT
             / "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx",
         )
-        self.assertEqual(corpus["cases"][-23]["id"], "clamp-min-negative-f32")
+        self.assertEqual(corpus["cases"][-27]["id"], "clamp-min-negative-f32")
         self.assertEqual(len(corpus["gaps"]), 0)
         compiled_entries = [entry for entry in corpus["cases"] if "compiled" in entry]
         compiled_sources = [
@@ -191,8 +199,8 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             for entry in compiled_entries
             for source in frontier.compiled_ptx_sources(entry)
         ]
-        self.assertEqual(len(compiled_entries), 52)
-        self.assertEqual(len(set(compiled_sources)), 45)
+        self.assertEqual(len(compiled_entries), 56)
+        self.assertEqual(len(set(compiled_sources)), 49)
         sqrt = next(entry for entry in compiled_entries if entry["id"] == "sqrt-f32")
         self.assertEqual(
             frontier.compiled_ptx(sqrt),

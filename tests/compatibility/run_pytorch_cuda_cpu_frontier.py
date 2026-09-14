@@ -299,6 +299,18 @@ def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
         "silu-f64": lambda: torch.nn.functional.silu(
             f64([-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0])
         ),
+        "layernorm-f32": lambda: torch.nn.functional.layer_norm(
+            f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "layernorm-f64": lambda: torch.nn.functional.layer_norm(
+            f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "rmsnorm-f32": lambda: torch.nn.functional.rms_norm(
+            f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "rmsnorm-f64": lambda: torch.nn.functional.rms_norm(
+            f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
     }
 
 

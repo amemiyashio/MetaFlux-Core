@@ -45,7 +45,7 @@ parse_signature(std::string_view payload) {
     std::uint32_t value = 0;
     const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
     if (error != std::errc{} || end != token.data() + token.size() ||
-        value > static_cast<std::uint32_t>(metaflux::compiler::ParameterKind::ScalarF32)) {
+        value > static_cast<std::uint32_t>(metaflux::compiler::ParameterKind::ScalarF64)) {
       return std::nullopt;
     }
     parameters.push_back(static_cast<metaflux::compiler::ParameterKind>(value));
@@ -63,8 +63,10 @@ bool kernel_uses_floating_point(const metaflux::compiler::Kernel& kernel) {
     using metaflux::compiler::Opcode;
     switch (operation.opcode) {
     case Opcode::LoadParameterF32:
+    case Opcode::LoadParameterF64:
     case Opcode::AbsF32:
     case Opcode::SqrtRnF32:
+    case Opcode::SqrtRnF64:
     case Opcode::ExpF32:
     case Opcode::AddRnF32:
     case Opcode::SubRnF32:

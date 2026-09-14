@@ -49,7 +49,7 @@ constexpr std::uint64_t kMaximumLogicalThreads = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumThreadsPerCta = 1024;
 constexpr std::uint64_t kMaximumThreadSteps = 131072;
 
-enum class ParameterKind : std::uint32_t { BufferU32, ScalarU32, ScalarF32 };
+enum class ParameterKind : std::uint32_t { BufferU32, ScalarU32, ScalarF32, ScalarF64 };
 
 enum class ValueKind : std::uint32_t {
   Predicate,
@@ -65,12 +65,14 @@ enum class Opcode : std::uint32_t {
   LoadParameterAddress,
   LoadParameterU32,
   LoadParameterF32,
+  LoadParameterF64,
   LoadSharedAddress,
   MoveSpecialU32,
   MoveImmediateU32,
   AbsS32,
   AbsF32,
   SqrtRnF32,
+  SqrtRnF64,
   ExpF32,
   ExpF64,
   AddU32,
@@ -190,6 +192,9 @@ std::optional<ParameterKind> parse_parameter_kind(std::string_view text) {
   if (text == "scalar_f32") {
     return ParameterKind::ScalarF32;
   }
+  if (text == "scalar_f64") {
+    return ParameterKind::ScalarF64;
+  }
   return std::nullopt;
 }
 
@@ -220,16 +225,18 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
 
 std::optional<Opcode> parse_opcode(std::string_view text) {
   using Pair = std::pair<std::string_view, Opcode>;
-  constexpr std::array<Pair, 52> entries{{
+  constexpr std::array<Pair, 54> entries{{
       {"load_parameter_address", Opcode::LoadParameterAddress},
       {"load_parameter_u32", Opcode::LoadParameterU32},
       {"load_parameter_f32", Opcode::LoadParameterF32},
+      {"load_parameter_f64", Opcode::LoadParameterF64},
       {"load_shared_address", Opcode::LoadSharedAddress},
       {"move_special_u32", Opcode::MoveSpecialU32},
       {"move_immediate_u32", Opcode::MoveImmediateU32},
       {"abs_s32", Opcode::AbsS32},
       {"abs_f32", Opcode::AbsF32},
       {"sqrt_rn_f32", Opcode::SqrtRnF32},
+      {"sqrt_rn_f64", Opcode::SqrtRnF64},
       {"exp_f32", Opcode::ExpF32},
       {"exp_f64", Opcode::ExpF64},
       {"add_rn_f64", Opcode::AddRnF64},
@@ -309,6 +316,8 @@ OperationContract operation_contract(Opcode opcode) {
     return {true, U32, {}, 0};
   case LoadParameterF32:
     return {true, F32, {}, 0};
+  case LoadParameterF64:
+    return {true, F64, {}, 0};
   case LoadSharedAddress:
     return {true, SharedAddress, {}, 0};
   case MoveSpecialU32:
@@ -347,6 +356,7 @@ OperationContract operation_contract(Opcode opcode) {
   case ConvertRnF64U32:
     return {true, F64, {U32, U32, U32}, 1};
   case ExpF64:
+  case SqrtRnF64:
     return {true, F64, {F64, U32, U32}, 1};
   case MadRnF32:
   case FmaRnF32:
@@ -478,6 +488,12 @@ std::optional<ExecutionError> validate_kernel(const Kernel& kernel) {
     case Opcode::LoadParameterF32:
       if (operation.attribute >= kernel.parameters.size() ||
           kernel.parameters[operation.attribute] != ParameterKind::ScalarF32) {
+        return ExecutionError::InvalidArtifact;
+      }
+      break;
+    case Opcode::LoadParameterF64:
+      if (operation.attribute >= kernel.parameters.size() ||
+          kernel.parameters[operation.attribute] != ParameterKind::ScalarF64) {
         return ExecutionError::InvalidArtifact;
       }
       break;
@@ -788,6 +804,11 @@ std::optional<ExecutionError> validate_arguments(const Kernel& kernel,
         return ExecutionError::ArgumentType;
       }
       break;
+    case ParameterKind::ScalarF64:
+      if (!std::holds_alternative<Float64Argument>(arguments[index])) {
+        return ExecutionError::ArgumentType;
+      }
+      break;
     }
   }
   return std::nullopt;
@@ -797,6 +818,7 @@ bool has_fp_operations(const Kernel& kernel) {
   return std::any_of(kernel.operations.begin(), kernel.operations.end(), [](const Operation& op) {
     switch (op.opcode) {
     case Opcode::LoadParameterF32:
+    case Opcode::LoadParameterF64:
     case Opcode::AddRnF32:
     case Opcode::SubRnF32:
     case Opcode::DivRnF32:
@@ -812,6 +834,7 @@ bool has_fp_operations(const Kernel& kernel) {
     case Opcode::AddRnF64:
     case Opcode::SubRnF64:
     case Opcode::DivRnF64:
+    case Opcode::SqrtRnF64:
     case Opcode::ConvertRnF64U32:
     case Opcode::ExpF64:
     case Opcode::LoadGlobalF64:
@@ -1029,6 +1052,11 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
         bit_cast_compatible<float>(std::get<Float32Argument>(arguments[operation.attribute]).bits);
     ++thread.pc;
     break;
+  case Opcode::LoadParameterF64:
+    values[operation.result] =
+        bit_cast_compatible<double>(std::get<Float64Argument>(arguments[operation.attribute]).bits);
+    ++thread.pc;
+    break;
   case Opcode::LoadSharedAddress:
     values[operation.result] = SharedAddress{.allocation = operation.attribute, .byte_offset = 0};
     ++thread.pc;
@@ -1051,6 +1079,10 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     break;
   case Opcode::SqrtRnF32:
     values[operation.result] = sqrt_rn(std::get<float>(values[operation.inputs[0]]));
+    ++thread.pc;
+    break;
+  case Opcode::SqrtRnF64:
+    values[operation.result] = std::sqrt(std::get<double>(values[operation.inputs[0]]));
     ++thread.pc;
     break;
   case Opcode::ExpF32:

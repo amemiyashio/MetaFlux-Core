@@ -160,7 +160,7 @@ bool test_manifest() {
       return false;
     }
   }
-  return expect(forms.size() == 50U && ids.size() == forms.size(),
+  return expect(forms.size() == 53U && ids.size() == forms.size(),
                 "the supported PTX form manifest must be complete and unique");
 }
 

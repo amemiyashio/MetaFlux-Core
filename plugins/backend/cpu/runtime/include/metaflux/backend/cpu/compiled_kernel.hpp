@@ -50,6 +50,7 @@ enum class CompiledParameterKind : std::uint32_t {
   BufferU32 = 0,
   ScalarU32 = 1,
   ScalarF32 = 2,
+  ScalarF64 = 3,
 };
 
 struct CompiledKernelSignature {

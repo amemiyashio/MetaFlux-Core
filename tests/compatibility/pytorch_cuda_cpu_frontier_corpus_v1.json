@@ -69,7 +69,11 @@
    "exp-f64",
    "sigmoid-f64",
    "silu-f32",
-   "silu-f64"
+   "silu-f64",
+   "layernorm-f32",
+   "layernorm-f64",
+   "rmsnorm-f32",
+   "rmsnorm-f64"
   ]
  },
  "cases": [
@@ -1088,6 +1092,86 @@
    ],
    "compiled": {
     "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/silu-f64.ptx"
+   }
+  },
+  {
+   "id": "layernorm-f32",
+   "oracle": {
+    "kind": "f32-bits",
+    "expected": [
+     "0xbf9cc423",
+     "0x00000000",
+     "0x3f9cc423",
+     "0xbf9cc423",
+     "0x00000000",
+     "0x3f9cc423"
+    ]
+   },
+   "expected_requests": [
+    "baseline:layernorm-f32:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f32.ptx"
+   }
+  },
+  {
+   "id": "layernorm-f64",
+   "oracle": {
+    "kind": "f64-bits",
+    "expected": [
+     "0xbff39884725387d7",
+     "0x0000000000000000",
+     "0x3ff39884725387d7",
+     "0xbff39884725387d7",
+     "0x0000000000000000",
+     "0x3ff39884725387d7"
+    ]
+   },
+   "expected_requests": [
+    "baseline:layernorm-f64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f64.ptx"
+   }
+  },
+  {
+   "id": "rmsnorm-f32",
+   "oracle": {
+    "kind": "f32-bits",
+    "expected": [
+     "0x3eed028c",
+     "0x3f6d028c",
+     "0x3fb1c1e9",
+     "0x3f4a1f6e",
+     "0x3f7ca74a",
+     "0x3f979792"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rmsnorm-f32:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f32.ptx"
+   }
+  },
+  {
+   "id": "rmsnorm-f64",
+   "oracle": {
+    "kind": "f64-bits",
+    "expected": [
+     "0x3fdda05179501504",
+     "0x3feda05179501504",
+     "0x3ff6383d1afc0fc3",
+     "0x3fe943eda7d47aa4",
+     "0x3fef94e911c9994d",
+     "0x3ff2f2f23ddf5bfb"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rmsnorm-f64:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f64.ptx"
    }
   }
  ],

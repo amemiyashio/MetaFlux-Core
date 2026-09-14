@@ -595,6 +595,15 @@ ExecutionResult LoadedCompiledKernel::launch(CpuExecutor& executor,
       }
       encoded.scalars[index] = std::get<Float32Argument>(arguments[index]).bits;
       break;
+    case CompiledParameterKind::ScalarF64:
+      if (!std::holds_alternative<Float64Argument>(arguments[index])) {
+        return failure(ExecutionError::ArgumentType);
+      }
+      {
+        const auto f64_bits = std::get<Float64Argument>(arguments[index]).bits;
+        std::memcpy(&encoded.scalars[index], &f64_bits, sizeof(std::uint64_t));
+      }
+      break;
     }
   }
 
