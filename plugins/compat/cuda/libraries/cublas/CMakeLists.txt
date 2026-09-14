@@ -10,7 +10,7 @@ string(
   "    cublasGetPointerMode_v2;\n    cublasSetPointerMode_v2;\n"
   "    cublasGetMathMode;\n    cublasSetMathMode;\n"
   "    cublasGetStatusName;\n    cublasGetStatusString;\n"
-  "    cublasSgemm_v2;\n  local:\n    *;\n} METAFLUX_CUBLAS_PROVIDER_1;\n"
+  "    cublasSgemm_v2;\n    cublasHgemm;\n    cublasHgemm_v2;\n  local:\n    *;\n} METAFLUX_CUBLAS_PROVIDER_1;\n"
   "libcublasLt.so.12 {\n  global:\n"
   "    cublasLtMatmulDescCreate;\n    cublasLtMatmulDescDestroy;\n"
   "    cublasLtMatmulDescSetAttribute;\n"

@@ -88,6 +88,8 @@ bool kernel_uses_floating_point(const metaflux::compiler::Kernel& kernel) {
     case Opcode::ExpF64:
     case Opcode::LoadGlobalF64:
     case Opcode::StoreGlobalF64:
+    case Opcode::ConvertRnF32U16:
+    case Opcode::ConvertRnU16F32:
       return true;
     default:
       return false;

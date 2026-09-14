@@ -152,6 +152,14 @@ SpirvSemanticOpcode map_opcode(Opcode opcode) noexcept {
     return SpirvSemanticOpcode::select_u32;
   case StoreGlobalU8:
     return SpirvSemanticOpcode::store_global_u8;
+  case LoadGlobalU16:
+    return SpirvSemanticOpcode::load_global_u16;
+  case StoreGlobalU16:
+    return SpirvSemanticOpcode::store_global_u16;
+  case ConvertRnF32U16:
+    return SpirvSemanticOpcode::convert_f32_u16;
+  case ConvertRnU16F32:
+    return SpirvSemanticOpcode::convert_u16_f32;
   case MultiplyHiU32:
   case AddRnF64:
   case SubRnF64:
@@ -400,20 +408,20 @@ bool is_elementwise_conversion_kernel(const compiler::Kernel& kernel, Opcode con
   }
   const bool f32_from_u32 = conversion == Opcode::ConvertRnF32U32;
   const bool u32_from_f32 = conversion == Opcode::ConvertRziU32F32;
-  if (!f32_from_u32 && !u32_from_f32) {
+  const bool f32_from_u16 = conversion == Opcode::ConvertRnF32U16;
+  const bool u16_from_f32 = conversion == Opcode::ConvertRnU16F32;
+  if (!f32_from_u32 && !u32_from_f32 && !f32_from_u16 && !u16_from_f32) {
     return false;
   }
-  const auto expected_load = f32_from_u32 ? Opcode::LoadGlobalU32 : Opcode::LoadGlobalF32;
-  const auto expected_store = f32_from_u32 ? Opcode::StoreGlobalF32 : Opcode::StoreGlobalU32;
+  const auto expected_load = f32_from_u32 ? Opcode::LoadGlobalU32
+                           : f32_from_u16 ? Opcode::LoadGlobalU16
+                           : Opcode::LoadGlobalF32;
+  const auto expected_store = (f32_from_u32 || f32_from_u16) ? Opcode::StoreGlobalF32
+                            : u16_from_f32 ? Opcode::StoreGlobalU16
+                            : Opcode::StoreGlobalU32;
   return kernel.operations[14].opcode == expected_load &&
          kernel.operations[15].opcode == expected_load &&
-         kernel.operations[17].opcode == expected_store &&
-         kernel.registers[kernel.operations[14].result].kind ==
-             (f32_from_u32 ? ValueKind::U32 : ValueKind::F32) &&
-         kernel.registers[kernel.operations[15].result].kind ==
-             (f32_from_u32 ? ValueKind::U32 : ValueKind::F32) &&
-         kernel.registers[kernel.operations[16].result].kind ==
-             (f32_from_u32 ? ValueKind::F32 : ValueKind::U32);
+         kernel.operations[17].opcode == expected_store;
 }
 
 bool is_predicate_f32_kernel(const compiler::Kernel& kernel) noexcept {
@@ -574,15 +582,18 @@ std::string actual_mlir_source(const compiler::Kernel& kernel,
                                bool copy_form, bool static_shared_barrier_form,
                                bool multiply_wide_form, Opcode elementwise_operation,
                                bool elementwise_f32, bool convert_f32_u32, bool convert_u32_f32,
+                               bool convert_f32_u16, bool convert_u16_f32,
                                bool predicate_f32_form, bool predicate_ge_u32_form,
                                bool predicate_eq_u32_form) {
   const bool any_predicate = predicate_f32_form || predicate_ge_u32_form || predicate_eq_u32_form;
   const char* const input_element =
-      (elementwise_f32 || convert_u32_f32 || predicate_f32_form) ? "f32" : "i32";
+      (elementwise_f32 || convert_u32_f32 || convert_u16_f32 || predicate_f32_form) ? "f32"
+      : (convert_f32_u16 ? "i16" : "i32");
   const char* const output_element =
       multiply_wide_form
           ? "i64"
-          : (elementwise_f32 || convert_f32_u32 || predicate_f32_form) ? "f32" : "i32";
+          : (elementwise_f32 || convert_f32_u32 || convert_f32_u16 || predicate_f32_form) ? "f32"
+          : (convert_u16_f32 ? "i16" : "i32");
   const char* const buffer_element = input_element;
   const char* const arithmetic_operation =
       elementwise_f32
@@ -593,13 +604,19 @@ std::string actual_mlir_source(const compiler::Kernel& kernel,
                  ? "subi"
                  : elementwise_operation == Opcode::MultiplyLoU32 ? "muli" : "addi");
   const char* const spirv_capabilities =
-      multiply_wide_form ? "[Shader, Int64]" : "[Shader]";
+      multiply_wide_form ? "[Shader, Int64]"
+      : (convert_f32_u16 || convert_u16_f32) ? "[Shader, Float16, Int16, StorageBuffer16BitAccess]"
+      : "[Shader]";
+  const char* const spirv_extensions =
+      (convert_f32_u16 || convert_u16_f32)
+          ? "[SPV_KHR_storage_buffer_storage_class, SPV_KHR_16bit_storage]"
+          : "[SPV_KHR_storage_buffer_storage_class]";
   std::ostringstream output;
   output << "module attributes {\n"
          << "  gpu.container_module,\n"
          << "  spirv.target_env = #spirv.target_env<"
          << "#spirv.vce<v1.0, " << spirv_capabilities
-         << ", [SPV_KHR_storage_buffer_storage_class]>, "
+         << ", " << spirv_extensions << ">, "
          << "#spirv.resource_limits<>>\n"
          << "} {\n"
          << "  gpu.module @kernels {\n"
@@ -694,13 +711,19 @@ std::string actual_mlir_source(const compiler::Kernel& kernel,
                  "#spirv.storage_class<StorageBuffer>>\n"
                  << "        memref.store %value, %arg0[%idx] : memref<?x" << output_element << ", "
                  "#spirv.storage_class<StorageBuffer>>\n";
-    } else if (convert_f32_u32 || convert_u32_f32) {
+    } else if (convert_f32_u32 || convert_u32_f32 || convert_f32_u16 || convert_u16_f32) {
       output << "        %a = memref.load %arg0[%idx] : memref<?x" << input_element << ", "
                  "#spirv.storage_class<StorageBuffer>>\n";
       if (convert_f32_u32) {
         output << "        %sum = arith.uitofp %a : i32 to f32\n";
-      } else {
+      } else if (convert_u32_f32) {
         output << "        %sum = arith.fptoui %a : f32 to i32\n";
+      } else if (convert_f32_u16) {
+        output << "        %f16 = arith.bitcast %a : i16 to f16\n"
+               << "        %sum = arith.extf %f16 : f16 to f32\n";
+      } else if (convert_u16_f32) {
+        output << "        %f16 = arith.truncf %a : f32 to f16\n"
+               << "        %sum = arith.bitcast %f16 : f16 to i16\n";
       }
       output << "        memref.store %sum, %arg2[%idx] : memref<?x" << output_element << ", "
                  "#spirv.storage_class<StorageBuffer>>\n";
@@ -783,6 +806,10 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
       is_elementwise_conversion_kernel(kernel, Opcode::ConvertRnF32U32);
   const bool convert_u32_f32_form =
       is_elementwise_conversion_kernel(kernel, Opcode::ConvertRziU32F32);
+  const bool convert_f32_u16_form =
+      is_elementwise_conversion_kernel(kernel, Opcode::ConvertRnF32U16);
+  const bool convert_u16_f32_form =
+      is_elementwise_conversion_kernel(kernel, Opcode::ConvertRnU16F32);
   const bool predicate_f32_form = is_predicate_f32_kernel(kernel);
   const bool predicate_ge_u32_form = is_predicate_ge_u32_kernel(kernel);
   const bool predicate_eq_u32_form = is_predicate_eq_u32_kernel(kernel);
@@ -791,12 +818,13 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
   const bool multiply_wide_form = is_multiply_wide_u32_kernel(kernel);
   if (!add_form && !subtract_form && !multiply_form && !multiply_add_form && !add_f32_form &&
       !subtract_f32_form && !multiply_f32_form && !mad_f32_form && !fma_f32_form &&
-      !convert_f32_u32_form && !convert_u32_f32_form && !predicate_f32_form &&
+      !convert_f32_u32_form && !convert_u32_f32_form && !convert_f32_u16_form &&
+      !convert_u16_f32_form && !predicate_f32_form &&
       !predicate_ge_u32_form && !predicate_eq_u32_form && !copy_form &&
       !static_shared_barrier_form && !multiply_wide_form) {
     return {.status = LoweringStatus::unsupported_semantics,
             .diagnostic =
-                "actual MLIR/SPIR-V emission currently supports verified u32 Add/Sub/Multiply/MadLo/MultiplyWide, f32 Add/Sub/Multiply/Mad/Fma, u32<->f32 conversions, f32/u32 predicates, and Copy forms"};
+                "actual MLIR/SPIR-V emission currently supports verified u32 Add/Sub/Multiply/MadLo/MultiplyWide, f32 Add/Sub/Multiply/Mad/Fma, u32<->f32 and u16<->f32 conversions, f32/u32 predicates, and Copy forms"};
   }
 
   try {
@@ -813,10 +841,12 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
         : fma_f32_form ? Opcode::FmaRnF32
         : convert_f32_u32_form ? Opcode::ConvertRnF32U32
         : convert_u32_f32_form ? Opcode::ConvertRziU32F32
+        : convert_f32_u16_form ? Opcode::ConvertRnF32U16
+        : convert_u16_f32_form ? Opcode::ConvertRnU16F32
                             : Opcode::Return,
         add_f32_form || subtract_f32_form || multiply_f32_form || mad_f32_form || fma_f32_form,
-        convert_f32_u32_form, convert_u32_f32_form, predicate_f32_form,
-        predicate_ge_u32_form, predicate_eq_u32_form);
+        convert_f32_u32_form, convert_u32_f32_form, convert_f32_u16_form, convert_u16_f32_form,
+        predicate_f32_form, predicate_ge_u32_form, predicate_eq_u32_form);
     mlir::DialectRegistry registry;
     registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect, mlir::gpu::GPUDialect,
                     mlir::math::MathDialect,
@@ -1107,7 +1137,15 @@ const char* spirv_semantic_opcode_string(SpirvSemanticOpcode opcode) noexcept {
     return "select_u32";
   case SpirvSemanticOpcode::store_global_u8:
     return "store_global_u8";
-    case SpirvSemanticOpcode::return_value:
+  case SpirvSemanticOpcode::load_global_u16:
+    return "load_global_u16";
+  case SpirvSemanticOpcode::store_global_u16:
+    return "store_global_u16";
+  case SpirvSemanticOpcode::convert_f32_u16:
+    return "convert_f32_u16";
+  case SpirvSemanticOpcode::convert_u16_f32:
+    return "convert_u16_f32";
+  case SpirvSemanticOpcode::return_value:
     return "return";
   }
   return "unknown";

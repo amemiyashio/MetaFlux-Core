@@ -51,10 +51,12 @@ typedef enum mf_cublas_math {
 } cublasMath_t;
 
 typedef enum mf_cuda_data_type {
-  CUDA_R_32F = 0
+  CUDA_R_32F = 0,
+  CUDA_R_16F = 2
 } cudaDataType_t;
 
 typedef enum mf_cublas_compute_type {
+  CUBLAS_COMPUTE_16F = 67,
   CUBLAS_COMPUTE_32F = 68
 } cublasComputeType_t;
 
@@ -188,6 +190,16 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOpe
                                                 const float* alpha, const float* a, int lda,
                                                 const float* b, int ldb, const float* beta,
                                                 float* c, int ldc);
+MF_CUBLAS_ABI_API cublasStatus_t cublasHgemm(cublasHandle_t handle, cublasOperation_t transa,
+                                             cublasOperation_t transb, int m, int n, int k,
+                                             const void* alpha, const void* a, int lda,
+                                             const void* b, int ldb, const void* beta,
+                                             void* c, int ldc);
+MF_CUBLAS_ABI_API cublasStatus_t cublasHgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
+                                                cublasOperation_t transb, int m, int n, int k,
+                                                const void* alpha, const void* a, int lda,
+                                                const void* b, int ldb, const void* beta,
+                                                void* c, int ldc);
 
 #ifdef __cplusplus
 }

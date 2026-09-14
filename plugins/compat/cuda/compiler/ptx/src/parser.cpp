@@ -17,7 +17,7 @@
 namespace metaflux::compiler::ptx {
 namespace {
 
-constexpr std::array<SupportedForm, 53> kSupportedForms{{
+constexpr std::array<SupportedForm, 57> kSupportedForms{{
     {"ld-param-u64", "ld.param.u64", "b64,param.u64", "param,register", "", 70,
      "load_parameter_address", "bounded global buffer handle"},
     {"ld-param-u32", "ld.param.u32", "b32,param.u32", "param,register", "", 70,
@@ -121,6 +121,14 @@ constexpr std::array<SupportedForm, 53> kSupportedForms{{
      "load_parameter_f64", "exact binary64 parameter bits"},
     {"sqrt-rn-f64", "sqrt.rn.f64", "f64,f64", "register", "rn", 70, "sqrt_rn_f64",
      "binary64 correctly-rounded square root"},
+    {"ld-global-u16", "ld.global.u16", "u32,global-address", "global,register", "", 70,
+     "load_global_u16", "checked exact u16 load"},
+    {"st-global-u16", "st.global.u16", "global-address,u32", "global,register", "guard:none|@p|@!p",
+     70, "store_global_u16", "guarded checked exact u16 store"},
+    {"cvt-rn-f32-u16", "cvt.rn.f32.u16", "f32,u32", "register", "rn", 70, "convert_rn_f32_u16",
+     "u16 float bits to binary32"},
+    {"cvt-rn-u16-f32", "cvt.rn.u16.f32", "u32,f32", "register", "rn", 70, "convert_rn_u16_f32",
+     "binary32 to u16 float bits"},
 }};
 
 enum class TokenKind : std::uint32_t {
@@ -994,6 +1002,19 @@ private:
       parse_store_memory(opcode, Opcode::StoreGlobalF64, DeclaredRegisterKind::B64,
                          ValueKind::GlobalAddress, DeclaredRegisterKind::F64, ValueKind::F64,
                          guard);
+    } else if (opcode.text == "ld.global.u16") {
+      parse_load_memory(opcode, Opcode::LoadGlobalU16, DeclaredRegisterKind::B32, ValueKind::U32,
+                        DeclaredRegisterKind::B64, ValueKind::GlobalAddress);
+    } else if (opcode.text == "st.global.u16") {
+      parse_store_memory(opcode, Opcode::StoreGlobalU16, DeclaredRegisterKind::B64,
+                         ValueKind::GlobalAddress, DeclaredRegisterKind::B32, ValueKind::U32,
+                         guard);
+    } else if (opcode.text == "cvt.rn.f32.u16") {
+      parse_conversion(opcode, Opcode::ConvertRnF32U16, DeclaredRegisterKind::F32, ValueKind::F32,
+                       DeclaredRegisterKind::B32, ValueKind::U32);
+    } else if (opcode.text == "cvt.rn.u16.f32") {
+      parse_conversion(opcode, Opcode::ConvertRnU16F32, DeclaredRegisterKind::B32, ValueKind::U32,
+                       DeclaredRegisterKind::F32, ValueKind::F32);
     } else if (opcode.text == "ld.shared.u32") {
       parse_load_memory(opcode, Opcode::LoadSharedU32, DeclaredRegisterKind::B32, ValueKind::U32,
                         DeclaredRegisterKind::B32, ValueKind::SharedAddress);

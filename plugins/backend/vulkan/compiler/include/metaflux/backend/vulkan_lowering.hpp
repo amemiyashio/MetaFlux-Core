@@ -60,6 +60,10 @@ enum class SpirvSemanticOpcode : std::uint32_t {
   set_predicate_gt_s32 = 36,
   select_u32 = 37,
   store_global_u8 = 38,
+  load_global_u16 = 39,
+  store_global_u16 = 40,
+  convert_f32_u16 = 41,
+  convert_u16_f32 = 42,
 };
 
 struct SpirvLoweredInstruction final {

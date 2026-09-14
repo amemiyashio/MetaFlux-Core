@@ -4,7 +4,7 @@
  "target": "sm_70",
  "digest_algorithm": "sha256",
  "aggregate_definition": "sha256 of UTF-8 id, NUL, fixture sha256, LF in lexical id order",
- "corpus_sha256": "74f8499535acc30b537c641e021194a8deebf6fa9dc44b502170e8459c0be46e",
+ "corpus_sha256": "b81a8a866dc8908afa824b2c557a25066c88154c7cd7acd9588793c1534e8bc1",
  "forms_sha256": "f5a2ee9fd36321101b9dece141b2e9b50d14b6419ba827e1a8d756bcba3a58f4",
  "fixtures": [
   {

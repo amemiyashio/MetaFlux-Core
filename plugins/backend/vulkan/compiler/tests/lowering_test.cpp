@@ -215,11 +215,13 @@ Kernel conversion_kernel(Opcode opcode, const char* name) {
   Kernel kernel = add_kernel();
   kernel.name = name;
   const bool f32_from_u32 = opcode == Opcode::ConvertRnF32U32;
-  kernel.registers[13].kind = f32_from_u32 ? ValueKind::U32 : ValueKind::F32;
-  kernel.registers[14].kind = f32_from_u32 ? ValueKind::U32 : ValueKind::F32;
-  kernel.registers[15].kind = f32_from_u32 ? ValueKind::F32 : ValueKind::U32;
-  const auto load = f32_from_u32 ? Opcode::LoadGlobalU32 : Opcode::LoadGlobalF32;
-  const auto store = f32_from_u32 ? Opcode::StoreGlobalF32 : Opcode::StoreGlobalU32;
+  const bool f32_from_u16 = opcode == Opcode::ConvertRnF32U16;
+  const bool u16_from_f32 = opcode == Opcode::ConvertRnU16F32;
+  kernel.registers[13].kind = (f32_from_u32 || f32_from_u16) ? ValueKind::U32 : ValueKind::F32;
+  kernel.registers[14].kind = (f32_from_u32 || f32_from_u16) ? ValueKind::U32 : ValueKind::F32;
+  kernel.registers[15].kind = (f32_from_u32 || f32_from_u16) ? ValueKind::F32 : ValueKind::U32;
+  const auto load = f32_from_u32 ? Opcode::LoadGlobalU32 : f32_from_u16 ? Opcode::LoadGlobalU16 : Opcode::LoadGlobalF32;
+  const auto store = (f32_from_u32 || f32_from_u16) ? Opcode::StoreGlobalF32 : u16_from_f32 ? Opcode::StoreGlobalU16 : Opcode::StoreGlobalU32;
   kernel.operations[14] = op(load, 13U, {11U});
   kernel.operations[15] = op(load, 14U, {12U});
   kernel.operations[16] = op(opcode, 15U, {13U});
@@ -652,7 +654,11 @@ bool valid_elementwise_conversion_lowering() {
   return validate(Opcode::ConvertRnF32U32, SpirvSemanticOpcode::convert_f32_u32, "i32", "f32",
                   "arith.uitofp", "convert_f32_u32") &&
          validate(Opcode::ConvertRziU32F32, SpirvSemanticOpcode::convert_u32_f32, "f32", "i32",
-                  "arith.fptoui", "convert_u32_f32");
+                  "arith.fptoui", "convert_u32_f32") &&
+         validate(Opcode::ConvertRnF32U16, SpirvSemanticOpcode::convert_f32_u16, "i16", "f32",
+                  "arith.extf", "convert_f32_u16") &&
+         validate(Opcode::ConvertRnU16F32, SpirvSemanticOpcode::convert_u16_f32, "f32", "i16",
+                  "arith.truncf", "convert_u16_f32");
 }
 
 bool valid_f32_predicate_lowering() {

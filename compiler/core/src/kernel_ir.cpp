@@ -141,6 +141,14 @@ OperationContract operation_contract(Opcode opcode) {
     return {true, U32, {SharedAddress, U32, U32}, 1};
   case StoreSharedU32:
     return {false, U32, {SharedAddress, U32, U32}, 2};
+  case LoadGlobalU16:
+    return {true, U32, {GlobalAddress, U32, U32}, 1};
+  case StoreGlobalU16:
+    return {false, U32, {GlobalAddress, U32, U32}, 2};
+  case ConvertRnF32U16:
+    return {true, F32, {U32, U32, U32}, 1};
+  case ConvertRnU16F32:
+    return {true, U32, {F32, U32, U32}, 1};
   case BarrierSync:
   case Return:
     return {false, U32, {}, 0};
@@ -161,13 +169,13 @@ bool valid_value_kind(ValueKind kind) {
 
 bool may_be_predicated(Opcode opcode) {
   return opcode == Opcode::StoreGlobalU32 || opcode == Opcode::StoreGlobalU64 ||
-         opcode == Opcode::StoreSharedU32;
+         opcode == Opcode::StoreSharedU32 || opcode == Opcode::StoreGlobalU16;
 }
 
 } // namespace
 
 bool is_valid_opcode(Opcode opcode) noexcept {
-  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::SqrtRnF64);
+  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ConvertRnU16F32);
 }
 
 std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
@@ -360,6 +368,14 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "barrier_sync";
   case Return:
     return "return";
+  case LoadGlobalU16:
+    return "load_global_u16";
+  case StoreGlobalU16:
+    return "store_global_u16";
+  case ConvertRnF32U16:
+    return "convert_rn_f32_u16";
+  case ConvertRnU16F32:
+    return "convert_rn_u16_f32";
   }
   return "invalid";
 }

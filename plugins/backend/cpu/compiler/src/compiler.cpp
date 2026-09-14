@@ -2018,8 +2018,27 @@ private:
     case Opcode::SelectF32:
       result = select(input(2U), input(0U), input(1U), "f32", &operation);
       break;
+    case Opcode::ConvertRnF32U16: {
+      const auto u16_val = cast("trunc", input(0U), "i32", "i16", &operation);
+      const auto f16_val = cast("bitcast", u16_val, "i16", "f16", &operation);
+      result = cast("fpext", f16_val, "f16", "f32", &operation);
+      break;
+    }
+    case Opcode::ConvertRnU16F32: {
+      const auto f16_val = cast("fptrunc", input(0U), "f32", "f16", &operation);
+      const auto u16_val = cast("bitcast", f16_val, "f16", "i16", &operation);
+      result = cast("zext", u16_val, "i16", "i32", &operation);
+      break;
+    }
     case Opcode::StoreGlobalU8:
       emit_global_store_u8(state, operation, lane64, input(1U));
+      line("llvm.br " + std::string(continuation));
+      return;
+    case Opcode::LoadGlobalU16:
+      result = emit_global_load_u16(state, operation, lane64);
+      break;
+    case Opcode::StoreGlobalU16:
+      emit_global_store_u16(state, operation, lane64, input(1U));
       line("llvm.br " + std::string(continuation));
       return;
     case Opcode::BranchIf: {
@@ -2203,6 +2222,64 @@ private:
     const auto byte_pointer = gep(base, byte_offset, "i8");
     const auto byte_value = cast("trunc", stored_value, "i32", "i8", &operation);
     store(byte_value, byte_pointer, "i8", &operation);
+  }
+
+  [[nodiscard]] std::string emit_global_load_u16(const EntryState& state, const Operation& operation,
+                                                 std::string_view lane64) {
+    const auto address_register = operation.inputs[0];
+    const auto origin = origins_[address_register];
+    const auto byte_offset = load_register(state, address_register, lane64, &operation);
+    const auto low_bits = binary("and", byte_offset, constant_i64(1U), "i64", &operation);
+    const auto aligned = compare("eq", low_bits, state.zero_i64, "i64", &operation);
+    const auto alignment_ok = block();
+    line("llvm.cond_br " + aligned + ", " + alignment_ok + ", " + state.alignment_error);
+    declare_block(alignment_ok);
+    const auto size_pointer = gep_constant("%sizes", origin.index, "i64");
+    const auto size_words = load(size_pointer, "i64", &operation);
+    const auto size_bytes = binary("shl", size_words, constant_i64(2U), "i64", &operation);
+    const auto second_byte = binary("add", byte_offset, constant_i64(1U), "i64", &operation);
+    const auto in_bounds = compare("ult", second_byte, size_bytes, "i64", &operation);
+    const auto bounds_ok = block();
+    line("llvm.cond_br " + in_bounds + ", " + bounds_ok + ", " + state.bounds_error);
+    declare_block(bounds_ok);
+    const auto address_pointer = gep_constant("%buffers", origin.index, "i64");
+    const auto address = load(address_pointer, "i64", &operation);
+    const auto base = cast("inttoptr", address, "i64", "!llvm.ptr", &operation);
+    const auto u16_pointer = gep(base, byte_offset, "i8");
+    const auto u16_val = load(u16_pointer, "i16", &operation);
+    return cast("zext", u16_val, "i16", "i32", &operation);
+  }
+
+  void emit_global_store_u16(const EntryState& state, const Operation& operation,
+                             std::string_view lane64, std::string stored_value) {
+    const auto address_register = operation.inputs[0];
+    const auto origin = origins_[address_register];
+    const auto byte_offset = load_register(state, address_register, lane64, &operation);
+    const auto low_bits = binary("and", byte_offset, constant_i64(1U), "i64", &operation);
+    const auto aligned = compare("eq", low_bits, state.zero_i64, "i64", &operation);
+    const auto alignment_ok = block();
+    line("llvm.cond_br " + aligned + ", " + alignment_ok + ", " + state.alignment_error);
+    declare_block(alignment_ok);
+    const auto writable_pointer = gep_constant("%writable", origin.index, "i32");
+    const auto writable_value = load(writable_pointer, "i32", &operation);
+    const auto writable = compare("ne", writable_value, state.zero_i32, "i32", &operation);
+    const auto writable_ok = block();
+    line("llvm.cond_br " + writable + ", " + writable_ok + ", " + state.readonly_error);
+    declare_block(writable_ok);
+    const auto size_pointer = gep_constant("%sizes", origin.index, "i64");
+    const auto size_words = load(size_pointer, "i64", &operation);
+    const auto size_bytes = binary("shl", size_words, constant_i64(2U), "i64", &operation);
+    const auto second_byte = binary("add", byte_offset, constant_i64(1U), "i64", &operation);
+    const auto in_bounds = compare("ult", second_byte, size_bytes, "i64", &operation);
+    const auto bounds_ok = block();
+    line("llvm.cond_br " + in_bounds + ", " + bounds_ok + ", " + state.bounds_error);
+    declare_block(bounds_ok);
+    const auto address_pointer = gep_constant("%buffers", origin.index, "i64");
+    const auto address = load(address_pointer, "i64", &operation);
+    const auto base = cast("inttoptr", address, "i64", "!llvm.ptr", &operation);
+    const auto u16_pointer = gep(base, byte_offset, "i8");
+    const auto u16_value = cast("trunc", stored_value, "i32", "i16", &operation);
+    store(u16_value, u16_pointer, "i16", &operation);
   }
 
   void emit_global_store_u64(const EntryState& state, const Operation& operation,

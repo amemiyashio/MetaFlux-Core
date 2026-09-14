@@ -143,6 +143,10 @@ enum class Opcode : std::uint32_t {
   ExpF64,
   LoadParameterF64,
   SqrtRnF64,
+  LoadGlobalU16,
+  StoreGlobalU16,
+  ConvertRnF32U16,
+  ConvertRnU16F32,
 };
 
 // Encoded consumers use the same operation vocabulary as the core verifier.

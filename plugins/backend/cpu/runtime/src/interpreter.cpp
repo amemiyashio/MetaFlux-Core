@@ -116,6 +116,10 @@ enum class Opcode : std::uint32_t {
   BarrierSync,
   Return,
   ConvertRnF32S32,
+  LoadGlobalU16,
+  StoreGlobalU16,
+  ConvertRnF32U16,
+  ConvertRnU16F32,
 };
 
 struct Operation {
@@ -225,7 +229,7 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
 
 std::optional<Opcode> parse_opcode(std::string_view text) {
   using Pair = std::pair<std::string_view, Opcode>;
-  constexpr std::array<Pair, 54> entries{{
+  constexpr std::array<Pair, 58> entries{{
       {"load_parameter_address", Opcode::LoadParameterAddress},
       {"load_parameter_u32", Opcode::LoadParameterU32},
       {"load_parameter_f32", Opcode::LoadParameterF32},
@@ -280,6 +284,10 @@ std::optional<Opcode> parse_opcode(std::string_view text) {
       {"store_shared_u32", Opcode::StoreSharedU32},
       {"barrier_sync", Opcode::BarrierSync},
       {"return", Opcode::Return},
+      {"load_global_u16", Opcode::LoadGlobalU16},
+      {"store_global_u16", Opcode::StoreGlobalU16},
+      {"convert_rn_f32_u16", Opcode::ConvertRnF32U16},
+      {"convert_rn_u16_f32", Opcode::ConvertRnU16F32},
   }};
   const auto found = std::find_if(entries.begin(), entries.end(),
                                   [&](const Pair& entry) { return entry.first == text; });
@@ -395,6 +403,14 @@ OperationContract operation_contract(Opcode opcode) {
     return {false, U32, {GlobalAddress, U32, U32}, 2};
   case StoreGlobalU64:
     return {false, U32, {GlobalAddress, U64, U32}, 2};
+  case LoadGlobalU16:
+    return {true, U32, {GlobalAddress, U32, U32}, 1};
+  case StoreGlobalU16:
+    return {false, U32, {GlobalAddress, U32, U32}, 2};
+  case ConvertRnF32U16:
+    return {true, F32, {U32, U32, U32}, 1};
+  case ConvertRnU16F32:
+    return {true, U32, {F32, U32, U32}, 1};
   case LoadSharedU32:
     return {true, U32, {SharedAddress, U32, U32}, 1};
   case StoreSharedU32:
@@ -408,7 +424,7 @@ OperationContract operation_contract(Opcode opcode) {
 
 bool may_be_predicated(Opcode opcode) {
   return opcode == Opcode::StoreGlobalU32 || opcode == Opcode::StoreGlobalU64 ||
-         opcode == Opcode::StoreSharedU32;
+         opcode == Opcode::StoreSharedU32 || opcode == Opcode::StoreGlobalU16;
 }
 
 std::optional<std::uint32_t> take_u32(TokenReader& reader) {
@@ -952,6 +968,73 @@ std::optional<ExecutionError> global_byte(const GlobalAddress& address,
   return std::nullopt;
 }
 
+std::optional<ExecutionError> global_u16(const GlobalAddress& address,
+                                         std::span<const Argument> arguments, bool write,
+                                         std::uint16_t*& u16_ptr) {
+  if (address.parameter >= arguments.size() ||
+      !std::holds_alternative<BufferArgument>(arguments[address.parameter])) {
+    return ExecutionError::ArgumentType;
+  }
+  if ((address.byte_offset % sizeof(std::uint16_t)) != 0U) {
+    return ExecutionError::MisalignedAddress;
+  }
+  auto buffer = std::get<BufferArgument>(arguments[address.parameter]);
+  if (write && !buffer.writable) {
+    return ExecutionError::WriteToReadOnly;
+  }
+  const auto byte_offset = address.byte_offset;
+  if (byte_offset + sizeof(std::uint16_t) > buffer.words.size() * sizeof(std::uint32_t)) {
+    return ExecutionError::OutOfBounds;
+  }
+  u16_ptr = reinterpret_cast<std::uint16_t*>(buffer.words.data()) + (byte_offset / sizeof(std::uint16_t));
+  return std::nullopt;
+}
+
+std::uint16_t float_to_half(float f) noexcept {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  std::uint32_t sign = (u >> 16U) & 0x8000U;
+  std::int32_t exp = static_cast<std::int32_t>((u >> 23U) & 0xffU) - 127 + 15;
+  std::uint32_t mant = u & 0x7fffffU;
+  if (exp >= 31) {
+    return static_cast<std::uint16_t>(sign | 0x7c00U);
+  }
+  if (exp <= 0) {
+    if (exp < -10) {
+      return static_cast<std::uint16_t>(sign);
+    }
+    mant |= 0x800000U;
+    std::uint32_t shift = static_cast<std::uint32_t>(1 - exp);
+    std::uint32_t half_mant = (mant >> (13U + shift));
+    return static_cast<std::uint16_t>(sign | half_mant);
+  }
+  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10U) | (mant >> 13U));
+}
+
+float half_to_float(std::uint16_t h) noexcept {
+  std::uint32_t w = static_cast<std::uint32_t>(h & 0x7fffU) << 13U;
+  std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
+  std::uint32_t exp = static_cast<std::uint32_t>(h & 0x7c00U);
+  if (exp == 0x7c00U) {
+    w |= 0x7f800000U;
+  } else if (exp != 0U) {
+    w += 0x38000000U;
+  } else if (w != 0U) {
+    std::uint32_t m = static_cast<std::uint32_t>(h & 0x03ffU) << 13U;
+    int e = 0;
+    while ((m & 0x00800000U) == 0U) {
+      m <<= 1U;
+      e--;
+    }
+    m &= ~0x00800000U;
+    w = (static_cast<std::uint32_t>(127 - 15 + 1 + e) << 23U) | m;
+  }
+  std::uint32_t u = sign | w;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
 std::optional<ExecutionError> store_global_u64(const GlobalAddress& address,
                                                std::span<const Argument> arguments,
                                                std::uint64_t value) {
@@ -1216,6 +1299,16 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
     values[operation.result] = convert_rzi_u32(std::get<float>(values[operation.inputs[0]]));
     ++thread.pc;
     break;
+  case Opcode::ConvertRnF32U16:
+    values[operation.result] =
+        half_to_float(static_cast<std::uint16_t>(std::get<std::uint32_t>(values[operation.inputs[0]])));
+    ++thread.pc;
+    break;
+  case Opcode::ConvertRnU16F32:
+    values[operation.result] =
+        static_cast<std::uint32_t>(float_to_half(std::get<float>(values[operation.inputs[0]])));
+    ++thread.pc;
+    break;
   case Opcode::SetPredicateGeU32:
     values[operation.result] = std::get<std::uint32_t>(values[operation.inputs[0]]) >=
                                std::get<std::uint32_t>(values[operation.inputs[1]]);
@@ -1344,6 +1437,26 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
         error.has_value()) {
       return execution_failure(*error, thread.pc, coordinates);
     }
+    ++thread.pc;
+    break;
+  }
+  case Opcode::LoadGlobalU16: {
+    const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
+    std::uint16_t* u16_ptr = nullptr;
+    if (const auto error = global_u16(address, arguments, false, u16_ptr); error.has_value()) {
+      return execution_failure(*error, thread.pc, coordinates);
+    }
+    values[operation.result] = static_cast<std::uint32_t>(*u16_ptr);
+    ++thread.pc;
+    break;
+  }
+  case Opcode::StoreGlobalU16: {
+    const auto address = std::get<GlobalAddress>(values[operation.inputs[0]]);
+    std::uint16_t* u16_ptr = nullptr;
+    if (const auto error = global_u16(address, arguments, true, u16_ptr); error.has_value()) {
+      return execution_failure(*error, thread.pc, coordinates);
+    }
+    *u16_ptr = static_cast<std::uint16_t>(std::get<std::uint32_t>(values[operation.inputs[1]]));
     ++thread.pc;
     break;
   }

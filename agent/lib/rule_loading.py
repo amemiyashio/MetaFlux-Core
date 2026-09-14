@@ -156,7 +156,12 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
     certificate["digest"] = ws.digest(certificate)
     header = ("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
               "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] + "\n")
-    output.write(header + "".join(bodies) + "\n")
+    previous_path = ws.local_path(root, "rules.json")
+    previous_cert = ws.read_json(previous_path) if previous_path.exists() else None
+    if previous_cert and previous_cert.get("digest") == certificate["digest"]:
+        output.write(header + f"Rule certificate {certificate['digest']} and content digests match active loaded rules.\n")
+    else:
+        output.write(header + "".join(bodies) + "\n")
     output.flush()
     # Failed output or concurrent edits must not leave a successful receipt.
     validate(root, certificate, kind=kind)

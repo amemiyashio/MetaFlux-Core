@@ -50,5 +50,5 @@
  "forms_path": "forms.jsonl",
  "forms_sha256": "f5a2ee9fd36321101b9dece141b2e9b50d14b6419ba827e1a8d756bcba3a58f4",
  "corpus_index_path": "../corpus/index.json",
-  "corpus_index_sha256": "f796de9445e8e90b7c5792c38be07b6580b8e1431727060fda029dce73263898"
+ "corpus_index_sha256": "bc2c76a178c1dfcf418becf07a8f92a3566dd7f66b3d33af13774acc17a08fd0"
 }

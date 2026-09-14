@@ -4863,7 +4863,8 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
         image_size = (size_t)request_size;
         kernel_operation = mf_client_load_le32_v1(request->bytes + 20);
         defer_module_load =
-            kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1;
+            (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
+             kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1);
         control_opcode = MF_CLIENT_CONTROL_KERNEL_REQUEST_REGISTER_V1;
         control_flags = MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD;
       }
@@ -4907,10 +4908,12 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
     mf_cuda_global.modules[module_index].materialized_id = artifact_id;
     mf_cuda_global.modules[module_index].materialized_generation = artifact_generation;
     mf_module_kernel_operation[module_index] = kernel_operation;
-    if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+    if ((kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
+         kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1) &&
         mf_cuda_entry_trace_enabled() != 0) {
-      fprintf(stderr, "MF_PYTORCH_BASELINE_REQUEST profile=baseline operation=matmul-f32 "
-                      "version=1 kernel-ir=2 lifetime=module-load\n");
+      fprintf(stderr, "MF_PYTORCH_BASELINE_REQUEST profile=baseline operation=%s "
+                      "version=1 kernel-ir=2 lifetime=module-load\n",
+              kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ? "matmul-f16" : "matmul-f32");
     }
     *module = (CUmodule)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_MODULE, module_index,
                                                  mf_cuda_global.modules[module_index].generation);
@@ -4969,7 +4972,8 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule module, const char* 
      daemon artifact at launch time. */
   if (result == CUDA_SUCCESS && mf_module_deferred[module_index] == 0 &&
       module_record->remote_id == UINT64_C(0) &&
-      mf_module_kernel_operation[module_index] != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
+      mf_module_kernel_operation[module_index] != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+      mf_module_kernel_operation[module_index] != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1) {
     mf_client_completion_v1 load_completion = {0};
     const mf_cuda_command load_command = {MF_CUDA_COMMAND_MODULE_LOAD,
                                           module_record->materialized_id,
@@ -6335,14 +6339,15 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
   if (module_record->aux >= MF_CUDA_MODULE_CAPACITY) {
     return CUDA_ERROR_INVALID_HANDLE;
   }
-  if (operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
-    if (strcmp(operation_name, "matmul-rect-f32") == 0) {
+  if (operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
+      operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1) {
+    if (strcmp(operation_name, "matmul-rect-f32") == 0 || strcmp(operation_name, "matmul-rect-f16") == 0) {
       materialized_variant = UINT32_C(2);
-    } else if (strcmp(operation_name, "linear-f32") == 0) {
+    } else if (strcmp(operation_name, "linear-f32") == 0 || strcmp(operation_name, "linear-f16") == 0) {
       materialized_variant = UINT32_C(3);
-    } else if (strcmp(operation_name, "addmm-f32") == 0) {
+    } else if (strcmp(operation_name, "addmm-f32") == 0 || strcmp(operation_name, "addmm-f16") == 0) {
       materialized_variant = UINT32_C(4);
-    } else if (strcmp(operation_name, "linear-bias-f32") == 0) {
+    } else if (strcmp(operation_name, "linear-bias-f32") == 0 || strcmp(operation_name, "linear-bias-f16") == 0) {
       materialized_variant = UINT32_C(5);
     } else {
       materialized_variant = UINT32_C(1);
@@ -6384,7 +6389,9 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
   if (result != CUDA_SUCCESS) {
     return result;
   }
-  if (mf_cuda_entry_trace_enabled() != 0 && operation != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
+  if (mf_cuda_entry_trace_enabled() != 0 &&
+      operation != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+      operation != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1) {
     fprintf(stderr, "MF_PYTORCH_BASELINE_REQUEST profile=baseline operation=%s "
                     "version=1 kernel-ir=2 lifetime=module-load\n", operation_name);
   }
@@ -6550,8 +6557,12 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mf_cuda_lookup_token_locked((void*)function, MF_CUDA_TAG_FUNCTION, MF_CUDA_OBJECT_FUNCTION,
                                     mf_cuda_global.functions, &function_index, &function_record);
   }
-  if (result == CUDA_SUCCESS && mf_module_kernel_operation[function_record->aux] ==
-                                    MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
+  if (result == CUDA_SUCCESS &&
+      (mf_module_kernel_operation[function_record->aux] ==
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
+       mf_module_kernel_operation[function_record->aux] ==
+           MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)) {
+    const uint32_t target_op = mf_module_kernel_operation[function_record->aux];
     const char* kernel_name = mf_function_names[function_index];
     uint32_t descriptor[12] = {0};
     uint32_t output_span = UINT32_C(0);
@@ -6596,12 +6607,12 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         descriptor[1] > UINT32_C(1) || descriptor[2] > UINT32_C(1) ||
         descriptor[3] == UINT32_C(0) || descriptor[4] == UINT32_C(0) ||
         descriptor[5] == UINT32_C(0) || (uint64_t)descriptor[3] * descriptor[4] != descriptor[0] ||
-        descriptor[9] != UINT32_C(0x3f800000) ||
+        (descriptor[9] != UINT32_C(0x3f800000) && descriptor[9] != UINT32_C(0x3c00)) ||
         (with_bias == UINT32_C(0) && descriptor[10] != UINT32_C(0) &&
-         descriptor[10] != UINT32_C(0x3f800000)) ||
+         descriptor[10] != UINT32_C(0x3f800000) && descriptor[10] != UINT32_C(0x3c00)) ||
         (with_bias != UINT32_C(0) &&
          (descriptor[10] != UINT32_C(0) ||
-          descriptor[11] != UINT32_C(4))) ||
+          (descriptor[11] != UINT32_C(4) && descriptor[11] != UINT32_C(2)))) ||
         !mf_cuda_matrix_span(descriptor[1] == UINT32_C(0) ? descriptor[3] : descriptor[5],
                              descriptor[1] == UINT32_C(0) ? descriptor[5] : descriptor[3],
                              descriptor[6], &left_span) ||
@@ -6616,58 +6627,111 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       return CUDA_ERROR_INVALID_VALUE;
     }
     module_record = &mf_cuda_global.modules[function_record->aux];
-    compiled_matmul = with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
-        descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
-        descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
-        descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
-        descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2) &&
-        descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0);
-    if (compiled_matmul != 0) {
-      compiled_matmul_ptx = mf_pytorch_baseline_matmulf32_ptx;
-      compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulf32_ptx) - 1U;
-      compiled_matmul_name = "matmul-f32";
-    } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
-               descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
-               descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
-               descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
-               descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2) &&
-               descriptor[9] == UINT32_C(0x3f800000) &&
-               descriptor[10] == UINT32_C(0x3f800000)) {
-      compiled_matmul = 4;
-      compiled_matmul_ptx = mf_pytorch_baseline_addmmf32_ptx;
-      compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_addmmf32_ptx) - 1U;
-      compiled_matmul_name = "addmm-f32";
-    } else if (with_bias != UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
-               descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
-               descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
-               descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
-               descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
-               descriptor[9] == UINT32_C(0x3f800000) &&
-               descriptor[10] == UINT32_C(0) && descriptor[11] == UINT32_C(4)) {
-      compiled_matmul = 5;
-      compiled_matmul_ptx = mf_pytorch_baseline_linearbiasf32_ptx;
-      compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearbiasf32_ptx) - 1U;
-      compiled_matmul_name = "linear-bias-f32";
-    } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
-               descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
-               descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
-               descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
-               descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
-               descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0)) {
-      compiled_matmul = 3;
-      compiled_matmul_ptx = mf_pytorch_baseline_linearf32_ptx;
-      compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearf32_ptx) - 1U;
-      compiled_matmul_name = "linear-f32";
-    } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
-               descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(8) &&
-               descriptor[3] == UINT32_C(4) && descriptor[4] == UINT32_C(2) &&
-               descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(4) &&
-               descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(4) &&
-               descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0)) {
-      compiled_matmul = 2;
-      compiled_matmul_ptx = mf_pytorch_baseline_matmulrectf32_ptx;
-      compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulrectf32_ptx) - 1U;
-      compiled_matmul_name = "matmul-rect-f32";
+    if (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1) {
+      compiled_matmul = with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+          descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+          descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+          descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
+          descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2) &&
+          descriptor[10] == UINT32_C(0);
+      if (compiled_matmul != 0) {
+        compiled_matmul_ptx = mf_pytorch_baseline_matmulf16_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulf16_ptx) - 1U;
+        compiled_matmul_name = "matmul-f16";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
+                 descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2)) {
+        compiled_matmul = 4;
+        compiled_matmul_ptx = mf_pytorch_baseline_addmmf16_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_addmmf16_ptx) - 1U;
+        compiled_matmul_name = "addmm-f16";
+      } else if (with_bias != UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
+                 descriptor[10] == UINT32_C(0)) {
+        compiled_matmul = 5;
+        compiled_matmul_ptx = mf_pytorch_baseline_linearbiasf16_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearbiasf16_ptx) - 1U;
+        compiled_matmul_name = "linear-bias-f16";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
+                 descriptor[10] == UINT32_C(0)) {
+        compiled_matmul = 3;
+        compiled_matmul_ptx = mf_pytorch_baseline_linearf16_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearf16_ptx) - 1U;
+        compiled_matmul_name = "linear-f16";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(8) &&
+                 descriptor[3] == UINT32_C(4) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(4) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(4) &&
+                 descriptor[10] == UINT32_C(0)) {
+        compiled_matmul = 2;
+        compiled_matmul_ptx = mf_pytorch_baseline_matmulrectf16_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulrectf16_ptx) - 1U;
+        compiled_matmul_name = "matmul-rect-f16";
+      }
+    } else {
+      compiled_matmul = with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+          descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+          descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+          descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
+          descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2) &&
+          descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0);
+      if (compiled_matmul != 0) {
+        compiled_matmul_ptx = mf_pytorch_baseline_matmulf32_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulf32_ptx) - 1U;
+        compiled_matmul_name = "matmul-f32";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(2) && descriptor[6] == UINT32_C(2) &&
+                 descriptor[7] == UINT32_C(2) && descriptor[8] == UINT32_C(2) &&
+                 descriptor[9] == UINT32_C(0x3f800000) &&
+                 descriptor[10] == UINT32_C(0x3f800000)) {
+        compiled_matmul = 4;
+        compiled_matmul_ptx = mf_pytorch_baseline_addmmf32_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_addmmf32_ptx) - 1U;
+        compiled_matmul_name = "addmm-f32";
+      } else if (with_bias != UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
+                 descriptor[9] == UINT32_C(0x3f800000) &&
+                 descriptor[10] == UINT32_C(0) && descriptor[11] == UINT32_C(4)) {
+        compiled_matmul = 5;
+        compiled_matmul_ptx = mf_pytorch_baseline_linearbiasf32_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearbiasf32_ptx) - 1U;
+        compiled_matmul_name = "linear-bias-f32";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(1) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(4) &&
+                 descriptor[3] == UINT32_C(2) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(3) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(2) &&
+                 descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0)) {
+        compiled_matmul = 3;
+        compiled_matmul_ptx = mf_pytorch_baseline_linearf32_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_linearf32_ptx) - 1U;
+        compiled_matmul_name = "linear-f32";
+      } else if (with_bias == UINT32_C(0) && descriptor[1] == UINT32_C(0) &&
+                 descriptor[2] == UINT32_C(0) && descriptor[0] == UINT32_C(8) &&
+                 descriptor[3] == UINT32_C(4) && descriptor[4] == UINT32_C(2) &&
+                 descriptor[5] == UINT32_C(3) && descriptor[6] == UINT32_C(4) &&
+                 descriptor[7] == UINT32_C(3) && descriptor[8] == UINT32_C(4) &&
+                 descriptor[9] == UINT32_C(0x3f800000) && descriptor[10] == UINT32_C(0)) {
+        compiled_matmul = 2;
+        compiled_matmul_ptx = mf_pytorch_baseline_matmulrectf32_ptx;
+        compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulrectf32_ptx) - 1U;
+        compiled_matmul_name = "matmul-rect-f32";
+      }
     }
     if (compiled_matmul == 0) {
       /* Only the declared variants carry executable tensor semantics. The
@@ -6679,7 +6743,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     normalized_buffer_count = buffer_count;
     normalized_element_count_index = buffer_count;
     normalized_entry_total = argument_count;
-    normalized_output_element_size = UINT32_C(4);
+    normalized_output_element_size = target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ? UINT32_C(2) : UINT32_C(4);
     normalized_output_read = descriptor[10] != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0);
     normalized_buffer_element_counts[0] = output_span;
     normalized_buffer_element_counts[1] = left_span;
@@ -6697,7 +6761,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       normalized_parameters[index] = &normalized_scalars[index];
     }
     result = mf_cuda_materialize_pytorch_baseline_locked(
-        module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1,
+        module_record, target_op,
         compiled_matmul_ptx, compiled_matmul_ptx_size, compiled_matmul_name);
     if (result != CUDA_SUCCESS) {
       mf_cuda_queue_unlock();
