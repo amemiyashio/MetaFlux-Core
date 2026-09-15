@@ -73,7 +73,11 @@
    "layernorm-f32",
    "layernorm-f64",
    "rmsnorm-f32",
-   "rmsnorm-f64"
+   "rmsnorm-f64",
+   "layernorm-f16",
+   "layernorm-bf16",
+   "rmsnorm-f16",
+   "rmsnorm-bf16"
   ]
  },
  "cases": [
@@ -1172,6 +1176,86 @@
    ],
    "compiled": {
     "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f64.ptx"
+   }
+  },
+  {
+   "id": "layernorm-f16",
+   "oracle": {
+    "kind": "f16-bits",
+    "expected": [
+     "0xbce6",
+     "0x0000",
+     "0x3ce6",
+     "0xbce6",
+     "0x0000",
+     "0x3ce6"
+    ]
+   },
+   "expected_requests": [
+    "baseline:layernorm-f16:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f16.ptx"
+   }
+  },
+  {
+   "id": "layernorm-bf16",
+   "oracle": {
+    "kind": "bf16-bits",
+    "expected": [
+     "0xbf9d",
+     "0x0000",
+     "0x3f9d",
+     "0xbf9d",
+     "0x0000",
+     "0x3f9d"
+    ]
+   },
+   "expected_requests": [
+    "baseline:layernorm-bf16:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-bf16.ptx"
+   }
+  },
+  {
+   "id": "rmsnorm-f16",
+   "oracle": {
+    "kind": "f16-bits",
+    "expected": [
+     "0x3768",
+     "0x3b68",
+     "0x3d8e",
+     "0x3a51",
+     "0x3be5",
+     "0x3cbd"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rmsnorm-f16:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f16.ptx"
+   }
+  },
+  {
+   "id": "rmsnorm-bf16",
+   "oracle": {
+    "kind": "bf16-bits",
+    "expected": [
+     "0x3eed",
+     "0x3f6d",
+     "0x3fb2",
+     "0x3f4a",
+     "0x3f7d",
+     "0x3f98"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rmsnorm-bf16:1:2:module-load"
+   ],
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-bf16.ptx"
    }
   }
  ],

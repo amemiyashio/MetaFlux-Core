@@ -151,6 +151,10 @@ OperationContract operation_contract(Opcode opcode) {
     return {true, F32, {U32, U32, U32}, 1};
   case ConvertRnU16F32:
     return {true, U32, {F32, U32, U32}, 1};
+  case ConvertRnF32Bf16:
+    return {true, F32, {U32, U32, U32}, 1};
+  case ConvertRnBf16F32:
+    return {true, U32, {F32, U32, U32}, 1};
   case BarrierSync:
   case Return:
     return {false, U32, {}, 0};
@@ -177,7 +181,7 @@ bool may_be_predicated(Opcode opcode) {
 } // namespace
 
 bool is_valid_opcode(Opcode opcode) noexcept {
-  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ConvertRnU16F32);
+  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ConvertRnBf16F32);
 }
 
 std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
@@ -380,6 +384,10 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "convert_rn_f32_u16";
   case ConvertRnU16F32:
     return "convert_rn_u16_f32";
+  case ConvertRnF32Bf16:
+    return "convert_rn_f32_bf16";
+  case ConvertRnBf16F32:
+    return "convert_rn_bf16_f32";
   }
   return "invalid";
 }

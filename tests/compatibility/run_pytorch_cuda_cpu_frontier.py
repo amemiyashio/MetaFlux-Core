@@ -193,6 +193,8 @@ def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
     i32 = lambda values: cuda_tensor(torch, values, torch.int32)
     f32 = lambda values: cuda_tensor(torch, values, torch.float32)
     f64 = lambda values: cuda_tensor(torch, values, torch.float64)
+    f16 = lambda values: cuda_tensor(torch, values, torch.float16)
+    bf16 = lambda values: cuda_tensor(torch, values, torch.bfloat16)
     negative_zero = struct.unpack("<f", struct.pack("<I", 0x80000000))[0]
     quiet_nan = struct.unpack("<f", struct.pack("<I", 0x7FC00000))[0]
     return {
@@ -311,6 +313,18 @@ def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
         "rmsnorm-f64": lambda: torch.nn.functional.rms_norm(
             f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
         ),
+        "layernorm-f16": lambda: torch.nn.functional.layer_norm(
+            f16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "layernorm-bf16": lambda: torch.nn.functional.layer_norm(
+            bf16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "rmsnorm-f16": lambda: torch.nn.functional.rms_norm(
+            f16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
+        "rmsnorm-bf16": lambda: torch.nn.functional.rms_norm(
+            bf16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
+        ),
     }
 
 
@@ -322,6 +336,9 @@ def observed_value(torch: Any, value: Any, oracle_kind: str) -> Any:
     if oracle_kind == "f64-bits":
         bits = cpu.view(torch.int64).reshape(-1).tolist()
         return [f"0x{int(item) & 0xFFFFFFFFFFFFFFFF:016x}" for item in bits]
+    if oracle_kind in {"f16-bits", "bf16-bits"}:
+        bits = cpu.view(torch.int16).reshape(-1).tolist()
+        return [f"0x{int(item) & 0xFFFF:04x}" for item in bits]
     observed = cpu.tolist()
     if isinstance(observed, list) and observed and isinstance(observed[0], list):
         return cpu.reshape(-1).tolist()

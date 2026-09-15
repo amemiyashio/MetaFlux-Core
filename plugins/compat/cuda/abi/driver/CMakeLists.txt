@@ -105,8 +105,12 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_addmmf16_ptx addmm-f16.ptx
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_linearbiasf16_ptx linear-bias-f16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_layernormf32_ptx layernorm-f32.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_layernormf64_ptx layernorm-f64.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_layernormf16_ptx layernorm-f16.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_layernormbf16_ptx layernorm-bf16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_rmsnormf32_ptx rmsnorm-f32.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_rmsnormf64_ptx rmsnorm-f64.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_rmsnormf16_ptx rmsnorm-f16.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_rmsnormbf16_ptx rmsnorm-bf16.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n")
 metaflux_write_if_different("${cuda_pytorch_cpu_kernels}" "${cuda_pytorch_cpu_kernels_content}")
 

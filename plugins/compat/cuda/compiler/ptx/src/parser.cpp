@@ -17,7 +17,7 @@
 namespace metaflux::compiler::ptx {
 namespace {
 
-constexpr std::array<SupportedForm, 57> kSupportedForms{{
+constexpr std::array<SupportedForm, 59> kSupportedForms{{
     {"ld-param-u64", "ld.param.u64", "b64,param.u64", "param,register", "", 70,
      "load_parameter_address", "bounded global buffer handle"},
     {"ld-param-u32", "ld.param.u32", "b32,param.u32", "param,register", "", 70,
@@ -129,6 +129,10 @@ constexpr std::array<SupportedForm, 57> kSupportedForms{{
      "u16 float bits to binary32"},
     {"cvt-rn-u16-f32", "cvt.rn.u16.f32", "u32,f32", "register", "rn", 70, "convert_rn_u16_f32",
      "binary32 to u16 float bits"},
+    {"cvt-rn-f32-bf16", "cvt.rn.f32.bf16", "f32,u32", "register", "rn", 70, "convert_rn_f32_bf16",
+     "bf16 float bits to binary32"},
+    {"cvt-rn-bf16-f32", "cvt.rn.bf16.f32", "u32,f32", "register", "rn", 70, "convert_rn_bf16_f32",
+     "binary32 to bf16 float bits"},
 }};
 
 enum class TokenKind : std::uint32_t {
@@ -1016,6 +1020,12 @@ private:
                        DeclaredRegisterKind::B32, ValueKind::U32);
     } else if (opcode.text == "cvt.rn.u16.f32") {
       parse_conversion(opcode, Opcode::ConvertRnU16F32, DeclaredRegisterKind::B32, ValueKind::U32,
+                       DeclaredRegisterKind::F32, ValueKind::F32);
+    } else if (opcode.text == "cvt.rn.f32.bf16") {
+      parse_conversion(opcode, Opcode::ConvertRnF32Bf16, DeclaredRegisterKind::F32, ValueKind::F32,
+                       DeclaredRegisterKind::B32, ValueKind::U32);
+    } else if (opcode.text == "cvt.rn.bf16.f32") {
+      parse_conversion(opcode, Opcode::ConvertRnBf16F32, DeclaredRegisterKind::B32, ValueKind::U32,
                        DeclaredRegisterKind::F32, ValueKind::F32);
     } else if (opcode.text == "ld.shared.u32") {
       parse_load_memory(opcode, Opcode::LoadSharedU32, DeclaredRegisterKind::B32, ValueKind::U32,

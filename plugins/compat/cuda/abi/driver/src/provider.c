@@ -8809,8 +8809,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                          (strstr(kernel_name, "CUDAKerneld") != (char*)0) ||
                          (strstr(kernel_name, "CUDAKernelId") != (char*)0);
       const int is_f16 = (strstr(kernel_name, "half") != (char*)0) ||
+                         (strstr(kernel_name, "Half") != (char*)0) ||
                          (strstr(kernel_name, "f16") != (char*)0) ||
-                         (strstr(kernel_name, "4half") != (char*)0);
+                         (strstr(kernel_name, "4half") != (char*)0) ||
+                         (strstr(kernel_name, "4Half") != (char*)0);
       const int is_bf16 = (strstr(kernel_name, "bfloat16") != (char*)0) ||
                           (strstr(kernel_name, "bf16") != (char*)0) ||
                           (strstr(kernel_name, "8BFloat16") != (char*)0);
@@ -8914,14 +8916,14 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         if (is_bf16) {
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_BF16_V1,
-              mf_pytorch_baseline_reduce_stub_ptx,
-              sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U,
+              mf_pytorch_baseline_rmsnormbf16_ptx,
+              sizeof(mf_pytorch_baseline_rmsnormbf16_ptx) - 1U,
               "rmsnorm-bf16");
         } else if (is_f16) {
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F16_V1,
-              mf_pytorch_baseline_reduce_stub_ptx,
-              sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U,
+              mf_pytorch_baseline_rmsnormf16_ptx,
+              sizeof(mf_pytorch_baseline_rmsnormf16_ptx) - 1U,
               "rmsnorm-f16");
         } else if (is_f64) {
           result = mf_cuda_materialize_pytorch_baseline_locked(
@@ -8940,14 +8942,14 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         if (is_bf16) {
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_BF16_V1,
-              mf_pytorch_baseline_reduce_stub_ptx,
-              sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U,
+              mf_pytorch_baseline_layernormbf16_ptx,
+              sizeof(mf_pytorch_baseline_layernormbf16_ptx) - 1U,
               "layernorm-bf16");
         } else if (is_f16) {
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F16_V1,
-              mf_pytorch_baseline_reduce_stub_ptx,
-              sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U,
+              mf_pytorch_baseline_layernormf16_ptx,
+              sizeof(mf_pytorch_baseline_layernormf16_ptx) - 1U,
               "layernorm-f16");
         } else if (is_f64) {
           result = mf_cuda_materialize_pytorch_baseline_locked(

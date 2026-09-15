@@ -121,6 +121,8 @@ enum class Opcode : std::uint32_t {
   StoreGlobalU16,
   ConvertRnF32U16,
   ConvertRnU16F32,
+  ConvertRnF32Bf16,
+  ConvertRnBf16F32,
 };
 
 struct Operation {
@@ -230,7 +232,7 @@ std::optional<ValueKind> parse_value_kind(std::string_view text) {
 
 std::optional<Opcode> parse_opcode(std::string_view text) {
   using Pair = std::pair<std::string_view, Opcode>;
-  constexpr std::array<Pair, 59> entries{{
+  constexpr std::array<Pair, 61> entries{{
       {"load_parameter_address", Opcode::LoadParameterAddress},
       {"load_parameter_u32", Opcode::LoadParameterU32},
       {"load_parameter_f32", Opcode::LoadParameterF32},
@@ -290,6 +292,8 @@ std::optional<Opcode> parse_opcode(std::string_view text) {
       {"store_global_u16", Opcode::StoreGlobalU16},
       {"convert_rn_f32_u16", Opcode::ConvertRnF32U16},
       {"convert_rn_u16_f32", Opcode::ConvertRnU16F32},
+      {"convert_rn_f32_bf16", Opcode::ConvertRnF32Bf16},
+      {"convert_rn_bf16_f32", Opcode::ConvertRnBf16F32},
   }};
   const auto found = std::find_if(entries.begin(), entries.end(),
                                   [&](const Pair& entry) { return entry.first == text; });
@@ -414,6 +418,10 @@ OperationContract operation_contract(Opcode opcode) {
   case ConvertRnF32U16:
     return {true, F32, {U32, U32, U32}, 1};
   case ConvertRnU16F32:
+    return {true, U32, {F32, U32, U32}, 1};
+  case ConvertRnF32Bf16:
+    return {true, F32, {U32, U32, U32}, 1};
+  case ConvertRnBf16F32:
     return {true, U32, {F32, U32, U32}, 1};
   case LoadSharedU32:
     return {true, U32, {SharedAddress, U32, U32}, 1};
@@ -995,45 +1003,28 @@ std::optional<ExecutionError> global_u16(const GlobalAddress& address,
 }
 
 std::uint16_t float_to_half(float f) noexcept {
-  std::uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(u));
-  std::uint32_t sign = (u >> 16U) & 0x8000U;
-  std::int32_t exp = static_cast<std::int32_t>((u >> 23U) & 0xffU) - 127 + 15;
-  std::uint32_t mant = u & 0x7fffffU;
-  if (exp >= 31) {
-    return static_cast<std::uint16_t>(sign | 0x7c00U);
-  }
-  if (exp <= 0) {
-    if (exp < -10) {
-      return static_cast<std::uint16_t>(sign);
-    }
-    mant |= 0x800000U;
-    std::uint32_t shift = static_cast<std::uint32_t>(1 - exp);
-    std::uint32_t half_mant = (mant >> (13U + shift));
-    return static_cast<std::uint16_t>(sign | half_mant);
-  }
-  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10U) | (mant >> 13U));
+  _Float16 h = static_cast<_Float16>(f);
+  std::uint16_t bits = 0;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
 }
 
 float half_to_float(std::uint16_t h) noexcept {
-  std::uint32_t w = static_cast<std::uint32_t>(h & 0x7fffU) << 13U;
-  std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-  std::uint32_t exp = static_cast<std::uint32_t>(h & 0x7c00U);
-  if (exp == 0x7c00U) {
-    w |= 0x7f800000U;
-  } else if (exp != 0U) {
-    w += 0x38000000U;
-  } else if (w != 0U) {
-    std::uint32_t m = static_cast<std::uint32_t>(h & 0x03ffU) << 13U;
-    int e = 0;
-    while ((m & 0x00800000U) == 0U) {
-      m <<= 1U;
-      e--;
-    }
-    m &= ~0x00800000U;
-    w = (static_cast<std::uint32_t>(127 - 15 + 1 + e) << 23U) | m;
-  }
-  std::uint32_t u = sign | w;
+  _Float16 val = 0;
+  std::memcpy(&val, &h, sizeof(val));
+  return static_cast<float>(val);
+}
+
+std::uint16_t float_to_bfloat16(float f) noexcept {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  const std::uint32_t rounding_bias = 0x7fffU + ((u >> 16U) & 1U);
+  u += rounding_bias;
+  return static_cast<std::uint16_t>(u >> 16U);
+}
+
+float bfloat16_to_float(std::uint16_t b) noexcept {
+  const std::uint32_t u = static_cast<std::uint32_t>(b) << 16U;
   float f = 0.0f;
   std::memcpy(&f, &u, sizeof(f));
   return f;
@@ -1311,6 +1302,16 @@ std::optional<ExecutionResult> execute_one(const Kernel& kernel,
   case Opcode::ConvertRnU16F32:
     values[operation.result] =
         static_cast<std::uint32_t>(float_to_half(std::get<float>(values[operation.inputs[0]])));
+    ++thread.pc;
+    break;
+  case Opcode::ConvertRnF32Bf16:
+    values[operation.result] =
+        bfloat16_to_float(static_cast<std::uint16_t>(std::get<std::uint32_t>(values[operation.inputs[0]])));
+    ++thread.pc;
+    break;
+  case Opcode::ConvertRnBf16F32:
+    values[operation.result] =
+        static_cast<std::uint32_t>(float_to_bfloat16(std::get<float>(values[operation.inputs[0]])));
     ++thread.pc;
     break;
   case Opcode::SetPredicateGeU32:

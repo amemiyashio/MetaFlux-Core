@@ -214,6 +214,8 @@ bool uses_floating_point(const Kernel& kernel) {
     case Opcode::SelectF64:
     case Opcode::ConvertRnF32U16:
     case Opcode::ConvertRnU16F32:
+    case Opcode::ConvertRnF32Bf16:
+    case Opcode::ConvertRnBf16F32:
       return true;
     default:
       return false;
@@ -2038,6 +2040,18 @@ private:
     case Opcode::ConvertRnU16F32: {
       const auto f16_val = cast("fptrunc", input(0U), "f32", "f16", &operation);
       const auto u16_val = cast("bitcast", f16_val, "f16", "i16", &operation);
+      result = cast("zext", u16_val, "i16", "i32", &operation);
+      break;
+    }
+    case Opcode::ConvertRnF32Bf16: {
+      const auto u16_val = cast("trunc", input(0U), "i32", "i16", &operation);
+      const auto bf16_val = cast("bitcast", u16_val, "i16", "bf16", &operation);
+      result = cast("fpext", bf16_val, "bf16", "f32", &operation);
+      break;
+    }
+    case Opcode::ConvertRnBf16F32: {
+      const auto bf16_val = cast("fptrunc", input(0U), "f32", "bf16", &operation);
+      const auto u16_val = cast("bitcast", bf16_val, "bf16", "i16", &operation);
       result = cast("zext", u16_val, "i16", "i32", &operation);
       break;
     }

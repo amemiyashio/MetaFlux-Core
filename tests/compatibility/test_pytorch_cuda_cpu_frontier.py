@@ -75,6 +75,10 @@ EXPECTED_COMPILED_SUBSET = [
     "layernorm-f64",
     "rmsnorm-f32",
     "rmsnorm-f64",
+    "layernorm-f16",
+    "layernorm-bf16",
+    "rmsnorm-f16",
+    "rmsnorm-bf16",
 ]
 
 
@@ -123,37 +127,41 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
         self.assertTrue(corpus["scope"]["library_boundary_closed"])
         self.assertTrue(corpus["scope"]["exit_gate_complete"])
         self.assertEqual(corpus["scope"]["compiled_subset"], EXPECTED_COMPILED_SUBSET)
-        self.assertEqual(corpus["cases"][-18]["id"], "arange-i64")
-        self.assertEqual(corpus["cases"][-17]["id"], "arange-start-i64")
-        self.assertEqual(corpus["cases"][-16]["id"], "arange-step-i64")
-        self.assertEqual(corpus["cases"][-15]["id"], "arange-negstep-i64")
-        self.assertEqual(corpus["cases"][-14]["id"], "arange-large-start-i64")
-        self.assertEqual(corpus["cases"][-13]["id"], "arange-large-negative-start-i64")
-        self.assertEqual(corpus["cases"][-12]["id"], "arange-large-step-i64")
-        self.assertEqual(corpus["cases"][-11]["id"], "arange-large-negstep-i64")
-        self.assertEqual(corpus["cases"][-10]["id"], "exp-f32")
-        self.assertEqual(corpus["cases"][-9]["id"], "clamp-min-i32")
-        self.assertEqual(corpus["cases"][-8]["id"], "exp-f64")
-        self.assertEqual(corpus["cases"][-7]["id"], "sigmoid-f64")
-        self.assertEqual(corpus["cases"][-6]["id"], "silu-f32")
-        self.assertEqual(corpus["cases"][-5]["id"], "silu-f64")
-        self.assertEqual(corpus["cases"][-4]["id"], "layernorm-f32")
-        self.assertEqual(corpus["cases"][-3]["id"], "layernorm-f64")
-        self.assertEqual(corpus["cases"][-2]["id"], "rmsnorm-f32")
-        self.assertEqual(corpus["cases"][-1]["id"], "rmsnorm-f64")
-        self.assertEqual(corpus["cases"][-20]["id"], "softmax-f32-nonlast")
-        self.assertEqual(corpus["cases"][-21]["id"], "softmax-f32")
-        self.assertEqual(corpus["cases"][-22]["id"], "linear-bias-f32")
+        self.assertEqual(corpus["cases"][-22]["id"], "arange-i64")
+        self.assertEqual(corpus["cases"][-21]["id"], "arange-start-i64")
+        self.assertEqual(corpus["cases"][-20]["id"], "arange-step-i64")
+        self.assertEqual(corpus["cases"][-19]["id"], "arange-negstep-i64")
+        self.assertEqual(corpus["cases"][-18]["id"], "arange-large-start-i64")
+        self.assertEqual(corpus["cases"][-17]["id"], "arange-large-negative-start-i64")
+        self.assertEqual(corpus["cases"][-16]["id"], "arange-large-step-i64")
+        self.assertEqual(corpus["cases"][-15]["id"], "arange-large-negstep-i64")
+        self.assertEqual(corpus["cases"][-14]["id"], "exp-f32")
+        self.assertEqual(corpus["cases"][-13]["id"], "clamp-min-i32")
+        self.assertEqual(corpus["cases"][-12]["id"], "exp-f64")
+        self.assertEqual(corpus["cases"][-11]["id"], "sigmoid-f64")
+        self.assertEqual(corpus["cases"][-10]["id"], "silu-f32")
+        self.assertEqual(corpus["cases"][-9]["id"], "silu-f64")
+        self.assertEqual(corpus["cases"][-8]["id"], "layernorm-f32")
+        self.assertEqual(corpus["cases"][-7]["id"], "layernorm-f64")
+        self.assertEqual(corpus["cases"][-6]["id"], "rmsnorm-f32")
+        self.assertEqual(corpus["cases"][-5]["id"], "rmsnorm-f64")
+        self.assertEqual(corpus["cases"][-4]["id"], "layernorm-f16")
+        self.assertEqual(corpus["cases"][-3]["id"], "layernorm-bf16")
+        self.assertEqual(corpus["cases"][-2]["id"], "rmsnorm-f16")
+        self.assertEqual(corpus["cases"][-1]["id"], "rmsnorm-bf16")
+        self.assertEqual(corpus["cases"][-24]["id"], "softmax-f32-nonlast")
+        self.assertEqual(corpus["cases"][-25]["id"], "softmax-f32")
+        self.assertEqual(corpus["cases"][-26]["id"], "linear-bias-f32")
         self.assertEqual(
-            corpus["cases"][-22]["expected_library_calls"], ["lt-matmul-bias-f32"]
+            corpus["cases"][-26]["expected_library_calls"], ["lt-matmul-bias-f32"]
         )
-        self.assertEqual(corpus["cases"][-23]["id"], "addmm-f32")
-        self.assertEqual(corpus["cases"][-23]["expected_library_calls"], ["sgemm-f32"])
-        self.assertEqual(corpus["cases"][-24]["id"], "linear-no-bias-f32")
-        self.assertEqual(corpus["cases"][-25]["id"], "matmul-rect-f32")
-        self.assertEqual(corpus["cases"][-26]["id"], "matmul-f32")
+        self.assertEqual(corpus["cases"][-27]["id"], "addmm-f32")
+        self.assertEqual(corpus["cases"][-27]["expected_library_calls"], ["sgemm-f32"])
+        self.assertEqual(corpus["cases"][-28]["id"], "linear-no-bias-f32")
+        self.assertEqual(corpus["cases"][-29]["id"], "matmul-rect-f32")
+        self.assertEqual(corpus["cases"][-30]["id"], "matmul-f32")
         self.assertEqual(
-            corpus["cases"][-26]["aot_miss_error"],
+            corpus["cases"][-30]["aot_miss_error"],
             "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`",
         )
         self.assertEqual(
@@ -191,7 +199,7 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             frontier.ROOT
             / "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx",
         )
-        self.assertEqual(corpus["cases"][-27]["id"], "clamp-min-negative-f32")
+        self.assertEqual(corpus["cases"][-31]["id"], "clamp-min-negative-f32")
         self.assertEqual(len(corpus["gaps"]), 0)
         compiled_entries = [entry for entry in corpus["cases"] if "compiled" in entry]
         compiled_sources = [
@@ -199,8 +207,8 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             for entry in compiled_entries
             for source in frontier.compiled_ptx_sources(entry)
         ]
-        self.assertEqual(len(compiled_entries), 56)
-        self.assertEqual(len(set(compiled_sources)), 49)
+        self.assertEqual(len(compiled_entries), 60)
+        self.assertEqual(len(set(compiled_sources)), 53)
         sqrt = next(entry for entry in compiled_entries if entry["id"] == "sqrt-f32")
         self.assertEqual(
             frontier.compiled_ptx(sqrt),

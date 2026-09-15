@@ -148,6 +148,8 @@ enum class Opcode : std::uint32_t {
   StoreGlobalU16,
   ConvertRnF32U16,
   ConvertRnU16F32,
+  ConvertRnF32Bf16,
+  ConvertRnBf16F32,
 };
 
 // Encoded consumers use the same operation vocabulary as the core verifier.
