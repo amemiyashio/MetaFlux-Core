@@ -20,6 +20,7 @@ option(
   OFF
 )
 option(METAFLUX_BUILD_TESTS "Build MetaFlux tests when BUILD_TESTING is enabled" ON)
+option(METAFLUX_BUILD_BENCHMARKS "Build MetaFlux performance benchmarks" OFF)
 
 set(
   METAFLUX_VULKAN_SDK_DIR

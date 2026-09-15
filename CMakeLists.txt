@@ -46,6 +46,7 @@ if(
   OR METAFLUX_BUILD_VULKAN_BACKEND
   OR METAFLUX_BUILD_CUDA_PTX_FRONTEND
   OR (METAFLUX_BUILD_MEMFD_TRANSPORT AND METAFLUX_BUILD_RUNTIME_CORE)
+  OR METAFLUX_BUILD_BENCHMARKS
 )
   enable_language(CXX)
   set(CMAKE_CXX_STANDARD 20)
@@ -103,6 +104,10 @@ endif()
 
 if(METAFLUX_BUILD_DAEMON)
   add_subdirectory(services)
+endif()
+
+if(METAFLUX_BUILD_BENCHMARKS)
+  add_subdirectory(benchmark)
 endif()
 
 metaflux_write_component_graph("${CMAKE_BINARY_DIR}/metaflux-component-graph.json")

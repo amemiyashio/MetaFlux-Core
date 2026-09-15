@@ -117,6 +117,15 @@
       "inherits": "dev",
       "displayName": "Live cdev qualification",
       "binaryDir": "${sourceDir}/tmp/build/live"
+    },
+    {
+      "name": "bench",
+      "inherits": "cxx-base",
+      "displayName": "MetaFlux performance benchmarks",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "METAFLUX_BUILD_BENCHMARKS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -128,9 +137,15 @@
     { "name": "coverage", "configurePreset": "coverage" },
     { "name": "provider", "configurePreset": "provider" },
     { "name": "vulkan", "configurePreset": "vulkan" },
-    { "name": "live", "configurePreset": "live" }
+    { "name": "live", "configurePreset": "live" },
+    { "name": "bench", "configurePreset": "bench" }
   ],
   "testPresets": [
+    {
+      "name": "bench",
+      "configurePreset": "bench",
+      "output": { "outputOnFailure": true }
+    },
     {
       "name": "dev",
       "configurePreset": "dev",
