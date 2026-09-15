@@ -107,9 +107,9 @@ guarded quotient with the pinned profile's bit-exact arithmetic order.
 
 | Corpus metric | Count |
 | --- | --- |
-| Supported cases | 60 |
-| Compiled cases | 60 |
-| Unique compiled PTX sources | 53 |
+| Supported cases | 66 |
+| Compiled cases | 66 |
+| Unique compiled PTX sources | 59 |
 | Cases outside compiled subset | 0 |
 | Classified gaps | 0 |
 

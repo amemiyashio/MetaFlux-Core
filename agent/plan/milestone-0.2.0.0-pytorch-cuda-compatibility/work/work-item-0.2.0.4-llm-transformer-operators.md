@@ -42,3 +42,37 @@ Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer o
 ## Exit Gate
 
 The pinned stock PyTorch CUDA profile supports `bfloat16` and `float16` data types, SDPA attention, RoPE position embeddings, and FP16/BF16 normalization operators without PyTorch source/wheel changes. All new LLM operator corpus cases execute with zero CPU fallback on physical AMD RADV Vulkan backend, producing bit-exact differential evidence against CPU reference runs and 100% green regression.
+
+## Intake Records
+
+### iteration-0004 slice (2026-09-15): SDPA and RoPE CPU-frontier corpus intake
+
+- Added six frontier corpus rows — `sdpa-f32`, `sdpa-bf16`, `sdpa-f16`,
+  `rope-f32`, `rope-bf16`, `rope-f16` — to
+  `tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json` with frozen
+  bit-exact oracles and `repetitions: 2` warm-launch evidence.
+- Added representative baseline PTX artifacts under
+  `plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/`
+  (`sdpa-*.ptx`, `rope-*.ptx`), embedded into the CUDA provider.
+  No new Kernel IR opcodes or PTX instruction forms were required; the
+  kernels reuse the instruction vocabulary introduced through 064e100
+  (u16 storage with `cvt.rn` half/bfloat conversions, f32 arithmetic,
+  whitelisted `expf` extern call).
+- Provider adaptations (`provider.c`): client modules whose entry names follow
+  `metaflux_<family>_<dtype>` register their operation identity, defer their
+  own daemon module load, and are adapted at launch into normalized buffer +
+  scalar arguments that materialize the matching baseline kernel. The
+  baseline kernel-request payload bound grew from 4096 to 16384 bytes for the
+  unrolled attention artifact (per-line string literals are pragma-scoped for
+  `-Woverlength-strings` in the generated embed header).
+- Runner qualification (`run_pytorch_cuda_cpu_frontier.py`): the six cases
+  compile client launch adapters to PTX with the pinned wheel's own NVRTC and
+  load them through `torch.cuda._utils._cuda_load_module`
+  (`torch.cuda._compile_kernel` is unusable here because the pinned wheel
+  retrieves a NVRTC CUBIN, which plain module intake does not carry).
+- Selftest (`test_pytorch_cuda_cpu_frontier.py`): scalar reference
+  implementations (f32 arithmetic, host-libm `expf`, identical operation
+  order) regenerate and verify the six frozen oracles.
+- Verified bit-exact across interpreter, cold-jit, warm-jit, and AOT
+  execution modes on the CPU frontier. Vulkan-route qualification remains
+  open for later slices.

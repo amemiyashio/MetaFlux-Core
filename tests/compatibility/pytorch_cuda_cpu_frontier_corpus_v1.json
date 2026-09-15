@@ -77,7 +77,13 @@
    "layernorm-f16",
    "layernorm-bf16",
    "rmsnorm-f16",
-   "rmsnorm-bf16"
+   "rmsnorm-bf16",
+   "sdpa-f32",
+   "sdpa-bf16",
+   "sdpa-f16",
+   "rope-f32",
+   "rope-bf16",
+   "rope-f16"
   ]
  },
  "cases": [
@@ -1256,6 +1262,168 @@
    ],
    "compiled": {
     "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-bf16.ptx"
+   }
+  },
+  {
+   "id": "sdpa-f32",
+   "oracle": {
+    "kind": "f32-bits",
+    "expected": [
+     "0x3f3af0e0",
+     "0x3e997272",
+     "0x3eb0fa93",
+     "0x3f75a57a",
+     "0x3ee9759c",
+     "0x3f16d9b2",
+     "0x3ec494e8",
+     "0x3eaa6fa2"
+    ]
+   },
+   "expected_requests": [
+    "baseline:sdpa-f32:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f32.ptx"
+   }
+  },
+  {
+   "id": "sdpa-bf16",
+   "oracle": {
+    "kind": "bf16-bits",
+    "expected": [
+     "0x3f3b",
+     "0x3e99",
+     "0x3eb1",
+     "0x3f76",
+     "0x3ee9",
+     "0x3f17",
+     "0x3ec5",
+     "0x3eaa"
+    ]
+   },
+   "expected_requests": [
+    "baseline:sdpa-bf16:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-bf16.ptx"
+   }
+  },
+  {
+   "id": "sdpa-f16",
+   "oracle": {
+    "kind": "f16-bits",
+    "expected": [
+     "0x39d8",
+     "0x34cc",
+     "0x3588",
+     "0x3bad",
+     "0x374c",
+     "0x38b7",
+     "0x3625",
+     "0x3553"
+    ]
+   },
+   "expected_requests": [
+    "baseline:sdpa-f16:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f16.ptx"
+   }
+  },
+  {
+   "id": "rope-f32",
+   "oracle": {
+    "kind": "f32-bits",
+    "expected": [
+     "0x3f800000",
+     "0xc0000000",
+     "0xbfe00000",
+     "0x40100000",
+     "0xc0200000",
+     "0xbfc00000",
+     "0xbfa00000",
+     "0x3fe00000",
+     "0x3ee00000",
+     "0xbf300000",
+     "0xbf880000",
+     "0x3fa80000",
+     "0xbf000000",
+     "0x40000000",
+     "0xbe800000",
+     "0xc0480000"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rope-f32:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-f32.ptx"
+   }
+  },
+  {
+   "id": "rope-bf16",
+   "oracle": {
+    "kind": "bf16-bits",
+    "expected": [
+     "0x3f80",
+     "0xc000",
+     "0xbfe0",
+     "0x4010",
+     "0xc020",
+     "0xbfc0",
+     "0xbfa0",
+     "0x3fe0",
+     "0x3ee0",
+     "0xbf30",
+     "0xbf88",
+     "0x3fa8",
+     "0xbf00",
+     "0x4000",
+     "0xbe80",
+     "0xc048"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rope-bf16:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-bf16.ptx"
+   }
+  },
+  {
+   "id": "rope-f16",
+   "oracle": {
+    "kind": "f16-bits",
+    "expected": [
+     "0x3c00",
+     "0xc000",
+     "0xbf00",
+     "0x4080",
+     "0xc100",
+     "0xbe00",
+     "0xbd00",
+     "0x3f00",
+     "0x3700",
+     "0xb980",
+     "0xbc40",
+     "0x3d40",
+     "0xb800",
+     "0x4000",
+     "0xb400",
+     "0xc240"
+    ]
+   },
+   "expected_requests": [
+    "baseline:rope-f16:1:2:module-load"
+   ],
+   "repetitions": 2,
+   "compiled": {
+    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-f16.ptx"
    }
   }
  ],

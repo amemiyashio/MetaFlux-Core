@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -79,7 +80,135 @@ EXPECTED_COMPILED_SUBSET = [
     "layernorm-bf16",
     "rmsnorm-f16",
     "rmsnorm-bf16",
+    "sdpa-f32",
+    "sdpa-bf16",
+    "sdpa-f16",
+    "rope-f32",
+    "rope-bf16",
+    "rope-f16",
 ]
+
+# The transformer-operator oracles are frozen from the scalar reference below:
+# f32 arithmetic with the exact operation order of the representative PTX
+# kernels, including host-libm expf for the softmax normalization.
+SDPA_KV = 4
+SDPA_DIM = 8
+SDPA_SCALE = 0.25
+SDPA_QUERY = [0.5, -1.0, 2.0, 1.5, -0.5, 1.0, -2.0, 0.25]
+SDPA_KEYS = [
+    [1.0, 0.5, -0.5, 1.0, -1.0, 0.5, 0.25, -0.25],
+    [0.5, 1.0, 1.0, -0.5, 0.25, -1.0, -0.5, 0.5],
+    [-1.0, 0.25, 0.5, 0.5, 1.0, 0.5, -0.25, 1.0],
+    [0.25, -0.5, 1.0, 0.25, 0.5, 1.0, 0.5, -1.0],
+]
+SDPA_VALUES = [
+    [1.0, -0.5, 2.0, 1.0, 0.5, -1.0, 0.25, 1.5],
+    [0.5, 1.0, -1.0, 0.25, 1.5, 0.5, -0.5, 1.0],
+    [-0.25, 0.5, 1.0, 2.0, -1.0, 0.25, 1.0, 0.5],
+    [1.5, 0.25, -0.5, 0.5, 1.0, 2.0, 0.5, -1.0],
+]
+ROPE_SEQ = 2
+ROPE_DIM = 8
+ROPE_SOURCE = [
+    [1.0, -2.0, 0.5, 4.0, -1.5, 2.5, 3.0, -0.5],
+    [0.25, -1.0, 2.0, 0.75, -2.5, 1.5, 0.5, -3.0],
+]
+ROPE_COS_TABLE = [[1.0, 0.5, 0.0, -0.5], [0.75, -0.25, 0.5, 1.0]]
+ROPE_SIN_TABLE = [[0.0, 0.5, 1.0, 0.5], [0.25, 0.75, -0.5, -0.25]]
+
+_libm = None
+
+
+def _expf(value: float) -> float:
+    """Host libm expf: the helper both daemon executors bind for PTX expf."""
+    global _libm
+    import ctypes
+
+    if _libm is None:
+        _libm = ctypes.CDLL("libm.so.6")
+        _libm.expf.restype = ctypes.c_float
+        _libm.expf.argtypes = [ctypes.c_float]
+    return float(_libm.expf(ctypes.c_float(value)))
+
+
+def _round_f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _f32_bits(value: float) -> str:
+    return f"0x{struct.unpack('<I', struct.pack('<f', value))[0]:08x}"
+
+
+def _f16_bits(value: float) -> str:
+    return f"0x{struct.unpack('<H', struct.pack('<e', value))[0]:04x}"
+
+
+def _bf16_bits(value: float) -> str:
+    (word,) = struct.unpack("<I", struct.pack("<f", value))
+    word += 0x7FFF + ((word >> 16) & 1)
+    return f"0x{(word >> 16) & 0xFFFF:04x}"
+
+
+def _load_storage(value: float, kind: str) -> float:
+    """Storage rounding to the row dtype, then exact widening back to f32."""
+    if kind == "f32":
+        return _round_f32(value)
+    bits = {"f16": _f16_bits, "bf16": _bf16_bits}[kind](value)
+    if kind == "f16":
+        return _round_f32(struct.unpack("<e", struct.pack("<H", int(bits, 16)))[0])
+    return _round_f32(struct.unpack("<f", struct.pack("<I", int(bits, 16) << 16))[0])
+
+
+def sdpa_reference_oracle(kind: str) -> list[str]:
+    assert kind in {"f32", "f16", "bf16"}
+    query = [_load_storage(value, kind) for value in SDPA_QUERY]
+    keys = [[_load_storage(value, kind) for value in row] for row in SDPA_KEYS]
+    values = [[_load_storage(value, kind) for value in row] for row in SDPA_VALUES]
+    scale = _round_f32(SDPA_SCALE)
+    scores = []
+    for row in range(SDPA_KV):
+        acc = _round_f32(query[0] * keys[row][0])
+        for d in range(1, SDPA_DIM):
+            acc = _round_f32(acc + _round_f32(query[d] * keys[row][d]))
+        scores.append(_round_f32(acc * scale))
+    peak = scores[0]
+    for row in range(1, SDPA_KV):
+        if peak < scores[row]:
+            peak = scores[row]
+    weights = [_expf(_round_f32(score - peak)) for score in scores]
+    total = weights[0]
+    for row in range(1, SDPA_KV):
+        total = _round_f32(total + weights[row])
+    probabilities = [_round_f32(weight / total) for weight in weights]
+    oracle_bits = {"f32": _f32_bits, "f16": _f16_bits, "bf16": _bf16_bits}[kind]
+    outputs = []
+    for d in range(SDPA_DIM):
+        acc = _round_f32(probabilities[0] * values[0][d])
+        for row in range(1, SDPA_KV):
+            acc = _round_f32(acc + _round_f32(probabilities[row] * values[row][d]))
+        outputs.append(oracle_bits(acc))
+    return outputs
+
+
+def rope_reference_oracle(kind: str) -> list[str]:
+    assert kind in {"f32", "f16", "bf16"}
+    source = [[_load_storage(value, kind) for value in row] for row in ROPE_SOURCE]
+    cosines = [[_load_storage(value, kind) for value in row] for row in ROPE_COS_TABLE]
+    sines = [[_load_storage(value, kind) for value in row] for row in ROPE_SIN_TABLE]
+    oracle_bits = {"f32": _f32_bits, "f16": _f16_bits, "bf16": _bf16_bits}[kind]
+    outputs = []
+    half = ROPE_DIM // 2
+    for position in range(ROPE_SEQ):
+        for pair in range(half):
+            x1 = source[position][2 * pair]
+            x2 = source[position][2 * pair + 1]
+            cosine = cosines[position][pair]
+            sine = sines[position][pair]
+            even = _round_f32(_round_f32(x1 * cosine) - _round_f32(x2 * sine))
+            odd = _round_f32(_round_f32(x1 * sine) + _round_f32(x2 * cosine))
+            outputs.append(oracle_bits(even))
+            outputs.append(oracle_bits(odd))
+    return outputs
 
 
 class CpuFrontierEvidenceTests(unittest.TestCase):
@@ -127,41 +256,47 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
         self.assertTrue(corpus["scope"]["library_boundary_closed"])
         self.assertTrue(corpus["scope"]["exit_gate_complete"])
         self.assertEqual(corpus["scope"]["compiled_subset"], EXPECTED_COMPILED_SUBSET)
-        self.assertEqual(corpus["cases"][-22]["id"], "arange-i64")
-        self.assertEqual(corpus["cases"][-21]["id"], "arange-start-i64")
-        self.assertEqual(corpus["cases"][-20]["id"], "arange-step-i64")
-        self.assertEqual(corpus["cases"][-19]["id"], "arange-negstep-i64")
-        self.assertEqual(corpus["cases"][-18]["id"], "arange-large-start-i64")
-        self.assertEqual(corpus["cases"][-17]["id"], "arange-large-negative-start-i64")
-        self.assertEqual(corpus["cases"][-16]["id"], "arange-large-step-i64")
-        self.assertEqual(corpus["cases"][-15]["id"], "arange-large-negstep-i64")
-        self.assertEqual(corpus["cases"][-14]["id"], "exp-f32")
-        self.assertEqual(corpus["cases"][-13]["id"], "clamp-min-i32")
-        self.assertEqual(corpus["cases"][-12]["id"], "exp-f64")
-        self.assertEqual(corpus["cases"][-11]["id"], "sigmoid-f64")
-        self.assertEqual(corpus["cases"][-10]["id"], "silu-f32")
-        self.assertEqual(corpus["cases"][-9]["id"], "silu-f64")
-        self.assertEqual(corpus["cases"][-8]["id"], "layernorm-f32")
-        self.assertEqual(corpus["cases"][-7]["id"], "layernorm-f64")
-        self.assertEqual(corpus["cases"][-6]["id"], "rmsnorm-f32")
-        self.assertEqual(corpus["cases"][-5]["id"], "rmsnorm-f64")
-        self.assertEqual(corpus["cases"][-4]["id"], "layernorm-f16")
-        self.assertEqual(corpus["cases"][-3]["id"], "layernorm-bf16")
-        self.assertEqual(corpus["cases"][-2]["id"], "rmsnorm-f16")
-        self.assertEqual(corpus["cases"][-1]["id"], "rmsnorm-bf16")
-        self.assertEqual(corpus["cases"][-24]["id"], "softmax-f32-nonlast")
-        self.assertEqual(corpus["cases"][-25]["id"], "softmax-f32")
-        self.assertEqual(corpus["cases"][-26]["id"], "linear-bias-f32")
+        self.assertEqual(corpus["cases"][-28]["id"], "arange-i64")
+        self.assertEqual(corpus["cases"][-27]["id"], "arange-start-i64")
+        self.assertEqual(corpus["cases"][-26]["id"], "arange-step-i64")
+        self.assertEqual(corpus["cases"][-25]["id"], "arange-negstep-i64")
+        self.assertEqual(corpus["cases"][-24]["id"], "arange-large-start-i64")
+        self.assertEqual(corpus["cases"][-23]["id"], "arange-large-negative-start-i64")
+        self.assertEqual(corpus["cases"][-22]["id"], "arange-large-step-i64")
+        self.assertEqual(corpus["cases"][-21]["id"], "arange-large-negstep-i64")
+        self.assertEqual(corpus["cases"][-20]["id"], "exp-f32")
+        self.assertEqual(corpus["cases"][-19]["id"], "clamp-min-i32")
+        self.assertEqual(corpus["cases"][-18]["id"], "exp-f64")
+        self.assertEqual(corpus["cases"][-17]["id"], "sigmoid-f64")
+        self.assertEqual(corpus["cases"][-16]["id"], "silu-f32")
+        self.assertEqual(corpus["cases"][-15]["id"], "silu-f64")
+        self.assertEqual(corpus["cases"][-14]["id"], "layernorm-f32")
+        self.assertEqual(corpus["cases"][-13]["id"], "layernorm-f64")
+        self.assertEqual(corpus["cases"][-12]["id"], "rmsnorm-f32")
+        self.assertEqual(corpus["cases"][-11]["id"], "rmsnorm-f64")
+        self.assertEqual(corpus["cases"][-10]["id"], "layernorm-f16")
+        self.assertEqual(corpus["cases"][-9]["id"], "layernorm-bf16")
+        self.assertEqual(corpus["cases"][-8]["id"], "rmsnorm-f16")
+        self.assertEqual(corpus["cases"][-7]["id"], "rmsnorm-bf16")
+        self.assertEqual(corpus["cases"][-6]["id"], "sdpa-f32")
+        self.assertEqual(corpus["cases"][-5]["id"], "sdpa-bf16")
+        self.assertEqual(corpus["cases"][-4]["id"], "sdpa-f16")
+        self.assertEqual(corpus["cases"][-3]["id"], "rope-f32")
+        self.assertEqual(corpus["cases"][-2]["id"], "rope-bf16")
+        self.assertEqual(corpus["cases"][-1]["id"], "rope-f16")
+        self.assertEqual(corpus["cases"][-30]["id"], "softmax-f32-nonlast")
+        self.assertEqual(corpus["cases"][-31]["id"], "softmax-f32")
+        self.assertEqual(corpus["cases"][-32]["id"], "linear-bias-f32")
         self.assertEqual(
-            corpus["cases"][-26]["expected_library_calls"], ["lt-matmul-bias-f32"]
+            corpus["cases"][-32]["expected_library_calls"], ["lt-matmul-bias-f32"]
         )
-        self.assertEqual(corpus["cases"][-27]["id"], "addmm-f32")
-        self.assertEqual(corpus["cases"][-27]["expected_library_calls"], ["sgemm-f32"])
-        self.assertEqual(corpus["cases"][-28]["id"], "linear-no-bias-f32")
-        self.assertEqual(corpus["cases"][-29]["id"], "matmul-rect-f32")
-        self.assertEqual(corpus["cases"][-30]["id"], "matmul-f32")
+        self.assertEqual(corpus["cases"][-33]["id"], "addmm-f32")
+        self.assertEqual(corpus["cases"][-33]["expected_library_calls"], ["sgemm-f32"])
+        self.assertEqual(corpus["cases"][-34]["id"], "linear-no-bias-f32")
+        self.assertEqual(corpus["cases"][-35]["id"], "matmul-rect-f32")
+        self.assertEqual(corpus["cases"][-36]["id"], "matmul-f32")
         self.assertEqual(
-            corpus["cases"][-30]["aot_miss_error"],
+            corpus["cases"][-36]["aot_miss_error"],
             "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`",
         )
         self.assertEqual(
@@ -199,7 +334,7 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             frontier.ROOT
             / "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx",
         )
-        self.assertEqual(corpus["cases"][-31]["id"], "clamp-min-negative-f32")
+        self.assertEqual(corpus["cases"][-37]["id"], "clamp-min-negative-f32")
         self.assertEqual(len(corpus["gaps"]), 0)
         compiled_entries = [entry for entry in corpus["cases"] if "compiled" in entry]
         compiled_sources = [
@@ -207,14 +342,42 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
             for entry in compiled_entries
             for source in frontier.compiled_ptx_sources(entry)
         ]
-        self.assertEqual(len(compiled_entries), 60)
-        self.assertEqual(len(set(compiled_sources)), 53)
+        self.assertEqual(len(compiled_entries), 66)
+        self.assertEqual(len(set(compiled_sources)), 59)
+        for case_id in (
+            "sdpa-f32",
+            "sdpa-bf16",
+            "sdpa-f16",
+            "rope-f32",
+            "rope-bf16",
+            "rope-f16",
+        ):
+            self.assertEqual(
+                frontier.compiled_ptx(
+                    next(entry for entry in corpus["cases"] if entry["id"] == case_id)
+                ),
+                frontier.ROOT
+                / f"plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/{case_id}.ptx",
+            )
         sqrt = next(entry for entry in compiled_entries if entry["id"] == "sqrt-f32")
         self.assertEqual(
             frontier.compiled_ptx(sqrt),
             frontier.ROOT
             / "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sqrt-f32.ptx",
         )
+
+    def test_transformer_operator_oracles_match_scalar_reference(self) -> None:
+        corpus = frontier.load_corpus(frontier.CORPUS, frontier.CLIENT_MANIFEST)
+        entries = {entry["id"]: entry for entry in corpus["cases"]}
+        for case_id, reference in (
+            ("sdpa-f32", sdpa_reference_oracle("f32")),
+            ("sdpa-bf16", sdpa_reference_oracle("bf16")),
+            ("sdpa-f16", sdpa_reference_oracle("f16")),
+            ("rope-f32", rope_reference_oracle("f32")),
+            ("rope-bf16", rope_reference_oracle("bf16")),
+            ("rope-f16", rope_reference_oracle("f16")),
+        ):
+            self.assertEqual(entries[case_id]["oracle"]["expected"], reference)
 
     def test_arange_boundary_oracles_cover_signed_word_carry(self) -> None:
         corpus = frontier.load_corpus(frontier.CORPUS, frontier.CLIENT_MANIFEST)

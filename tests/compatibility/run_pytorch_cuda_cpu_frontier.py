@@ -187,6 +187,344 @@ def cuda_tensor(torch: Any, values: Any, dtype: Any) -> Any:
     return destination
 
 
+# The SDPA and RoPE representative shapes: one collapsed attention row over a
+# fixed four-entry kv window with head dimension eight, and two rotary
+# positions over head dimension eight (four interleaved pairs). All scalars
+# are dyadic so every dtype variant stores them exactly.
+SDPA_KV = 4
+SDPA_DIM = 8
+SDPA_SCALE = 0.25
+SDPA_QUERY = [0.5, -1.0, 2.0, 1.5, -0.5, 1.0, -2.0, 0.25]
+SDPA_KEYS = [
+    [1.0, 0.5, -0.5, 1.0, -1.0, 0.5, 0.25, -0.25],
+    [0.5, 1.0, 1.0, -0.5, 0.25, -1.0, -0.5, 0.5],
+    [-1.0, 0.25, 0.5, 0.5, 1.0, 0.5, -0.25, 1.0],
+    [0.25, -0.5, 1.0, 0.25, 0.5, 1.0, 0.5, -1.0],
+]
+SDPA_VALUES = [
+    [1.0, -0.5, 2.0, 1.0, 0.5, -1.0, 0.25, 1.5],
+    [0.5, 1.0, -1.0, 0.25, 1.5, 0.5, -0.5, 1.0],
+    [-0.25, 0.5, 1.0, 2.0, -1.0, 0.25, 1.0, 0.5],
+    [1.5, 0.25, -0.5, 0.5, 1.0, 2.0, 0.5, -1.0],
+]
+ROPE_SEQ = 2
+ROPE_DIM = 8
+ROPE_SOURCE = [
+    [1.0, -2.0, 0.5, 4.0, -1.5, 2.5, 3.0, -0.5],
+    [0.25, -1.0, 2.0, 0.75, -2.5, 1.5, 0.5, -3.0],
+]
+ROPE_COS_TABLE = [[1.0, 0.5, 0.0, -0.5], [0.75, -0.25, 0.5, 1.0]]
+ROPE_SIN_TABLE = [[0.0, 0.5, 1.0, 0.5], [0.25, 0.75, -0.5, -0.25]]
+
+# Client launch adapters compiled by the pinned client's own NVRTC surface.
+# They carry the client argument contract and the entry name the provider
+# selects its daemon-owned baseline kernel by; the MetaFlux path never
+# executes their bodies.
+SDPA_F32_SOURCE = """
+extern "C" __global__ void metaflux_sdpa_f32(
+    float* destination, const float* query, const float* keys, const float* values,
+    unsigned int kv_length, unsigned int head_dim, double scale) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || kv_length > 4u) {
+    return;
+  }
+  float scores[4];
+  float weights[4];
+  float peak = 0.0f;
+  float total = 0.0f;
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    float acc = 0.0f;
+    for (unsigned int d = 0; d < head_dim; ++d) {
+      acc += query[d] * keys[i * head_dim + d];
+    }
+    scores[i] = acc * (float)scale;
+    peak = (i == 0u) ? scores[0] : fmaxf(peak, scores[i]);
+  }
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    weights[i] = expf(scores[i] - peak);
+    total += weights[i];
+  }
+  for (unsigned int d = 0; d < head_dim; ++d) {
+    float acc = 0.0f;
+    for (unsigned int i = 0; i < kv_length; ++i) {
+      acc += (weights[i] / total) * values[i * head_dim + d];
+    }
+    destination[d] = acc;
+  }
+}
+"""
+
+SDPA_F16_SOURCE = """
+__device__ float f16_bits_to_float(unsigned short bits) {
+  float result;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(bits));
+  return result;
+}
+__device__ unsigned short float_to_f16_bits(float value) {
+  unsigned short result;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(value));
+  return result;
+}
+extern "C" __global__ void metaflux_sdpa_f16(
+    unsigned short* destination, const unsigned short* query, const unsigned short* keys,
+    const unsigned short* values, unsigned int kv_length, unsigned int head_dim,
+    double scale) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || kv_length > 4u) {
+    return;
+  }
+  float scores[4];
+  float weights[4];
+  float peak = 0.0f;
+  float total = 0.0f;
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    float acc = 0.0f;
+    for (unsigned int d = 0; d < head_dim; ++d) {
+      acc += f16_bits_to_float(query[d]) * f16_bits_to_float(keys[i * head_dim + d]);
+    }
+    scores[i] = acc * (float)scale;
+    peak = (i == 0u) ? scores[0] : fmaxf(peak, scores[i]);
+  }
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    weights[i] = expf(scores[i] - peak);
+    total += weights[i];
+  }
+  for (unsigned int d = 0; d < head_dim; ++d) {
+    float acc = 0.0f;
+    for (unsigned int i = 0; i < kv_length; ++i) {
+      acc += (weights[i] / total) * f16_bits_to_float(values[i * head_dim + d]);
+    }
+    destination[d] = float_to_f16_bits(acc);
+  }
+}
+"""
+
+SDPA_BF16_SOURCE = """
+__device__ float bf16_bits_to_float(unsigned short bits) {
+  return __uint_as_float(((unsigned int)bits) << 16);
+}
+__device__ unsigned short float_to_bf16_bits(float value) {
+  unsigned int wide = __float_as_uint(value);
+  return (unsigned short)((wide + 0x7fffU + ((wide >> 16) & 1U)) >> 16);
+}
+extern "C" __global__ void metaflux_sdpa_bf16(
+    unsigned short* destination, const unsigned short* query, const unsigned short* keys,
+    const unsigned short* values, unsigned int kv_length, unsigned int head_dim,
+    double scale) {
+  if (blockIdx.x != 0 || threadIdx.x != 0 || kv_length > 4u) {
+    return;
+  }
+  float scores[4];
+  float weights[4];
+  float peak = 0.0f;
+  float total = 0.0f;
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    float acc = 0.0f;
+    for (unsigned int d = 0; d < head_dim; ++d) {
+      acc += bf16_bits_to_float(query[d]) * bf16_bits_to_float(keys[i * head_dim + d]);
+    }
+    scores[i] = acc * (float)scale;
+    peak = (i == 0u) ? scores[0] : fmaxf(peak, scores[i]);
+  }
+  for (unsigned int i = 0; i < kv_length; ++i) {
+    weights[i] = expf(scores[i] - peak);
+    total += weights[i];
+  }
+  for (unsigned int d = 0; d < head_dim; ++d) {
+    float acc = 0.0f;
+    for (unsigned int i = 0; i < kv_length; ++i) {
+      acc += (weights[i] / total) * bf16_bits_to_float(values[i * head_dim + d]);
+    }
+    destination[d] = float_to_bf16_bits(acc);
+  }
+}
+"""
+
+ROPE_F32_SOURCE = """
+extern "C" __global__ void metaflux_rope_f32(
+    float* destination, const float* source, const float* cos_table, const float* sin_table,
+    unsigned int seq_len, unsigned int head_dim) {
+  const unsigned int position = blockIdx.x * blockDim.x + threadIdx.x;
+  if (position >= seq_len || (head_dim & 1u) != 0u) {
+    return;
+  }
+  const unsigned int pairs = head_dim / 2u;
+  const float* row = source + position * head_dim;
+  float* out_row = destination + position * head_dim;
+  const float* cos_row = cos_table + position * pairs;
+  const float* sin_row = sin_table + position * pairs;
+  for (unsigned int j = 0; j < pairs; ++j) {
+    const float x1 = row[2u * j];
+    const float x2 = row[2u * j + 1u];
+    const float c = cos_row[j];
+    const float s = sin_row[j];
+    out_row[2u * j] = x1 * c - x2 * s;
+    out_row[2u * j + 1u] = x1 * s + x2 * c;
+  }
+}
+"""
+
+ROPE_F16_SOURCE = """
+__device__ float f16_bits_to_float(unsigned short bits) {
+  float result;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(bits));
+  return result;
+}
+__device__ unsigned short float_to_f16_bits(float value) {
+  unsigned short result;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(value));
+  return result;
+}
+extern "C" __global__ void metaflux_rope_f16(
+    unsigned short* destination, const unsigned short* source, const unsigned short* cos_table,
+    const unsigned short* sin_table, unsigned int seq_len, unsigned int head_dim) {
+  const unsigned int position = blockIdx.x * blockDim.x + threadIdx.x;
+  if (position >= seq_len || (head_dim & 1u) != 0u) {
+    return;
+  }
+  const unsigned int pairs = head_dim / 2u;
+  const unsigned short* row = source + position * head_dim;
+  unsigned short* out_row = destination + position * head_dim;
+  const unsigned short* cos_row = cos_table + position * pairs;
+  const unsigned short* sin_row = sin_table + position * pairs;
+  for (unsigned int j = 0; j < pairs; ++j) {
+    const float x1 = f16_bits_to_float(row[2u * j]);
+    const float x2 = f16_bits_to_float(row[2u * j + 1u]);
+    const float c = f16_bits_to_float(cos_row[j]);
+    const float s = f16_bits_to_float(sin_row[j]);
+    out_row[2u * j] = float_to_f16_bits(x1 * c - x2 * s);
+    out_row[2u * j + 1u] = float_to_f16_bits(x1 * s + x2 * c);
+  }
+}
+"""
+
+ROPE_BF16_SOURCE = """
+__device__ float bf16_bits_to_float(unsigned short bits) {
+  return __uint_as_float(((unsigned int)bits) << 16);
+}
+__device__ unsigned short float_to_bf16_bits(float value) {
+  unsigned int wide = __float_as_uint(value);
+  return (unsigned short)((wide + 0x7fffU + ((wide >> 16) & 1U)) >> 16);
+}
+extern "C" __global__ void metaflux_rope_bf16(
+    unsigned short* destination, const unsigned short* source, const unsigned short* cos_table,
+    const unsigned short* sin_table, unsigned int seq_len, unsigned int head_dim) {
+  const unsigned int position = blockIdx.x * blockDim.x + threadIdx.x;
+  if (position >= seq_len || (head_dim & 1u) != 0u) {
+    return;
+  }
+  const unsigned int pairs = head_dim / 2u;
+  const unsigned short* row = source + position * head_dim;
+  unsigned short* out_row = destination + position * head_dim;
+  const unsigned short* cos_row = cos_table + position * pairs;
+  const unsigned short* sin_row = sin_table + position * pairs;
+  for (unsigned int j = 0; j < pairs; ++j) {
+    const float x1 = bf16_bits_to_float(row[2u * j]);
+    const float x2 = bf16_bits_to_float(row[2u * j + 1u]);
+    const float c = bf16_bits_to_float(cos_row[j]);
+    const float s = bf16_bits_to_float(sin_row[j]);
+    out_row[2u * j] = float_to_bf16_bits(x1 * c - x2 * s);
+    out_row[2u * j + 1u] = float_to_bf16_bits(x1 * s + x2 * c);
+  }
+}
+"""
+
+SDPA_SOURCES = {"f32": SDPA_F32_SOURCE, "f16": SDPA_F16_SOURCE, "bf16": SDPA_BF16_SOURCE}
+ROPE_SOURCES = {"f32": ROPE_F32_SOURCE, "f16": ROPE_F16_SOURCE, "bf16": ROPE_BF16_SOURCE}
+_CLIENT_KERNELS: dict[str, Any] = {}
+
+
+def transformer_kernel(torch: Any, family: str, kind: str) -> Any:
+    """Compile (once per client process) the client launch adapter through the
+    pinned client's own NVRTC and return its launch callable."""
+    key = f"{family}-{kind}"
+    kernel = _CLIENT_KERNELS.get(key)
+    if kernel is None:
+        source = (SDPA_SOURCES if family == "sdpa" else ROPE_SOURCES)[kind]
+        kernel = compile_transformer_kernel(torch, source, f"metaflux_{family}_{kind}")
+        _CLIENT_KERNELS[key] = kernel
+    return kernel
+
+
+def compile_transformer_kernel(torch: Any, source: str, entry: str) -> Any:
+    """Compile CUDA source to a PTX module with the pinned client's NVRTC.
+
+    torch.cuda._compile_kernel cannot be used here: the pinned wheel retrieves
+    a NVRTC CUBIN, and the managed provider's plain module intake is a PTX
+    artifact channel. Compiling to PTX keeps the client artifact inside the
+    provider's supported module identity."""
+    import ctypes
+
+    libnvrtc = torch.cuda._utils._get_gpu_rtc_library()
+
+    def check(result: int) -> None:
+        if result != 0:
+            raise RuntimeError(f"nvrtc call failed with status {result}")
+
+    program = ctypes.c_void_p()
+    check(
+        libnvrtc.nvrtcCreateProgram(
+            ctypes.byref(program),
+            source.encode("utf-8"),
+            f"{entry}.cu".encode("utf-8"),
+            0,
+            None,
+            None,
+        )
+    )
+    check(libnvrtc.nvrtcAddNameExpression(program, entry.encode("utf-8")))
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    options = [
+        f"--gpu-architecture=sm_{properties.major}{properties.minor}".encode("utf-8")
+    ]
+    options_array = (ctypes.c_char_p * len(options))(*options)
+    check(libnvrtc.nvrtcCompileProgram(program, len(options), options_array))
+    ptx_size = ctypes.c_size_t()
+    check(libnvrtc.nvrtcGetPTXSize(program, ctypes.byref(ptx_size)))
+    ptx_buffer = ctypes.create_string_buffer(ptx_size.value)
+    check(libnvrtc.nvrtcGetPTX(program, ptx_buffer))
+    lowered = ctypes.c_char_p()
+    check(
+        libnvrtc.nvrtcGetLoweredName(
+            program, entry.encode("utf-8"), ctypes.byref(lowered)
+        )
+    )
+    mangled = lowered.value.decode("utf-8")
+    check(libnvrtc.nvrtcDestroyProgram(ctypes.byref(program)))
+    kernels = torch.cuda._utils._cuda_load_module(ptx_buffer.raw, [mangled])
+    return kernels[mangled]
+
+
+def launch_sdpa(torch: Any, kind: str) -> Any:
+    dtype = {"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16}[kind]
+    stored = lambda values: cuda_tensor(torch, values, dtype)
+    query = stored(SDPA_QUERY)
+    keys = stored(SDPA_KEYS)
+    values = stored(SDPA_VALUES)
+    destination = torch.empty(SDPA_DIM, dtype=dtype, device="cuda:0")
+    kernel = transformer_kernel(torch, "sdpa", kind)
+    kernel(
+        grid=(1, 1, 1),
+        block=(1, 1, 1),
+        args=[destination, query, keys, values, SDPA_KV, SDPA_DIM, SDPA_SCALE],
+    )
+    return destination
+
+
+def launch_rope(torch: Any, kind: str) -> Any:
+    dtype = {"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16}[kind]
+    stored = lambda values: cuda_tensor(torch, values, dtype)
+    source = stored(ROPE_SOURCE)
+    cos_table = stored(ROPE_COS_TABLE)
+    sin_table = stored(ROPE_SIN_TABLE)
+    destination = torch.empty(ROPE_SEQ * ROPE_DIM, dtype=dtype, device="cuda:0")
+    kernel = transformer_kernel(torch, "rope", kind)
+    kernel(
+        grid=(1, 1, 1),
+        block=(ROPE_SEQ, 1, 1),
+        args=[destination, source, cos_table, sin_table, ROPE_SEQ, ROPE_DIM],
+    )
+    return destination
+
+
 def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
     left_i32 = [12, -7, 100, 0, -999, 5]
     right_i32 = [3, 4, -6, 1, 2, -3]
@@ -325,6 +663,12 @@ def operation_cases(torch: Any) -> dict[str, Callable[[], Any]]:
         "rmsnorm-bf16": lambda: torch.nn.functional.rms_norm(
             bf16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).reshape(2, 3), (3,)
         ),
+        "sdpa-f32": lambda: launch_sdpa(torch, "f32"),
+        "sdpa-bf16": lambda: launch_sdpa(torch, "bf16"),
+        "sdpa-f16": lambda: launch_sdpa(torch, "f16"),
+        "rope-f32": lambda: launch_rope(torch, "f32"),
+        "rope-bf16": lambda: launch_rope(torch, "bf16"),
+        "rope-f16": lambda: launch_rope(torch, "f16"),
     }
 
 
