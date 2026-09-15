@@ -353,6 +353,10 @@ int main(int argc, char** argv) {
       "timestamp_period_fs",
       static_cast<std::uint64_t>(properties.limits.timestampPeriod));
 
+  std::vector<std::uint64_t> window_samples;
+  std::vector<std::uint64_t> wall_samples;
+  std::vector<std::uint64_t> device_throughput_samples;
+  std::vector<std::uint64_t> wall_throughput_samples;
   for (std::uint32_t index = 0U; index < sample_count; ++index) {
     if (!record_and_run(2U + index, &window, &wall)) {
       (void)std::fprintf(stderr, "sample launch failed\n");
@@ -361,14 +365,28 @@ int main(int argc, char** argv) {
     }
     const double flops = static_cast<double>(elements) * static_cast<double>(kChains) *
                          static_cast<double>(iterations) * 2.0;
+    const std::uint64_t device_throughput =
+        static_cast<std::uint64_t>(flops * 1e9 / static_cast<double>(window));
+    const std::uint64_t wall_throughput =
+        static_cast<std::uint64_t>(flops * 1e9 / static_cast<double>(wall));
     mf_benchmark_emit_sample("gpu_fma_dispatch_window_ns", index, window, "ns");
     mf_benchmark_emit_sample("gpu_fma_wall_ns", index, wall, "ns");
-    mf_benchmark_emit_sample("gpu_fma_throughput", index,
-                             static_cast<std::uint64_t>(flops * 1e9 / static_cast<double>(window)),
-                             "flop/s");
-    mf_benchmark_emit_sample("gpu_fma_wall_throughput", index,
-                             static_cast<std::uint64_t>(flops * 1e9 / static_cast<double>(wall)),
-                             "flop/s");
+    mf_benchmark_emit_sample("gpu_fma_throughput", index, device_throughput, "flop/s");
+    mf_benchmark_emit_sample("gpu_fma_wall_throughput", index, wall_throughput, "flop/s");
+    window_samples.push_back(window);
+    wall_samples.push_back(wall);
+    device_throughput_samples.push_back(device_throughput);
+    wall_throughput_samples.push_back(wall_throughput);
+  }
+  if (all_ok) {
+    mf_benchmark_emit_summary_u64("gpu_fma_dispatch_window_ns", window_samples.data(),
+                                  static_cast<std::uint32_t>(window_samples.size()));
+    mf_benchmark_emit_summary_u64("gpu_fma_wall_ns", wall_samples.data(),
+                                  static_cast<std::uint32_t>(wall_samples.size()));
+    mf_benchmark_emit_summary_u64("gpu_fma_throughput", device_throughput_samples.data(),
+                                  static_cast<std::uint32_t>(device_throughput_samples.size()));
+    mf_benchmark_emit_summary_u64("gpu_fma_wall_throughput", wall_throughput_samples.data(),
+                                  static_cast<std::uint32_t>(wall_throughput_samples.size()));
   }
 
   destroy_all();

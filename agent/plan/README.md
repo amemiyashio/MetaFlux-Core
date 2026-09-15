@@ -19,7 +19,8 @@ Cross-release research: [PyTorch compatibility](pytorch-compatibility-roadmap.md
 tracks optional baseline and frontier client probes. Its promotion vehicle is
 [milestone-0.2.0.0](milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md);
 probe-only evidence stays diagnostic until a milestone work item records it as
-qualification evidence.
+qualification evidence. Performance tracking across layers is governed by the
+[Benchmark Suite Architecture & Execution Plan](benchmark-suite-plan.md).
 
 Each milestone owns one `plan.md` and a `work/` directory. The plan defines the
 release outcome, scope, dependencies, global acceptance criteria, unresolved
