@@ -42,7 +42,10 @@ constexpr std::uint32_t kSpirvExecutionModelGlCompute = 5U;
 constexpr std::uint8_t kBindingRoleRead = 0U;
 constexpr std::uint8_t kBindingRoleWrite = 1U;
 constexpr std::uint8_t kBindingRoleScalar = 2U;
-constexpr std::uint8_t kMaxBindingArguments = 8U;
+// The daemon Vulkan execution adapter binds one storage-buffer descriptor per
+// Kernel IR parameter; the LLM transformer rows (layernorm with nine
+// parameters is the current maximum) set this bound.
+constexpr std::uint8_t kMaxBindingArguments = 16U;
 
 constexpr std::uint32_t kReflectionBuiltinLocalInvocationId = 1U << 0U;
 constexpr std::uint32_t kReflectionBuiltinWorkgroupId = 1U << 1U;

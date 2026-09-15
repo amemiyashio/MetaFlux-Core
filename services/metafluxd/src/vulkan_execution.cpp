@@ -73,7 +73,7 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const compiler
     return nullptr;
   }
   state.argument_count = state.lowered.reflection.argument_count;
-  if (state.argument_count == 0U || state.argument_count > 8U) {
+  if (state.argument_count == 0U || state.argument_count > backend::vulkan::kMaxBindingArguments) {
     diagnostic = "vulkan lowering: unsupported argument count";
     return nullptr;
   }
@@ -81,7 +81,7 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const compiler
   backend::vulkan::VulkanDeviceContext& context = state_->context;
   state.context = &context;
   VkDevice device = context.device_handle();
-  std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
+  std::array<VkDescriptorSetLayoutBinding, backend::vulkan::kMaxBindingArguments> bindings{};
   for (std::uint32_t index = 0U; index < state.argument_count; ++index) {
     bindings[index].binding = index;
     bindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -212,8 +212,8 @@ bool VulkanExecutionRoute::launch(VulkanKernelModule& module,
     diagnostic = "vulkan launch: descriptor set allocation failed";
     return false;
   }
-  std::array<VkDescriptorBufferInfo, 8> buffer_infos{};
-  std::array<VkWriteDescriptorSet, 8> writes{};
+  std::array<VkDescriptorBufferInfo, backend::vulkan::kMaxBindingArguments> buffer_infos{};
+  std::array<VkWriteDescriptorSet, backend::vulkan::kMaxBindingArguments> writes{};
   for (std::uint32_t index = 0; index < state.argument_count; ++index) {
     buffer_infos[index] = VkDescriptorBufferInfo{state.staging[index]->allocation().buffer, 0U,
                                                  VK_WHOLE_SIZE};

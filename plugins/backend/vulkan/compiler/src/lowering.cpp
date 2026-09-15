@@ -24,10 +24,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
+#include <string>
 #include <utility>
 
 #include "llvm/ADT/SmallVector.h"
@@ -160,6 +164,14 @@ SpirvSemanticOpcode map_opcode(Opcode opcode) noexcept {
     return SpirvSemanticOpcode::convert_f32_u16;
   case ConvertRnU16F32:
     return SpirvSemanticOpcode::convert_u16_f32;
+  case SelectF32:
+    return SpirvSemanticOpcode::select_f32;
+  case ExpF32:
+    return SpirvSemanticOpcode::exp_f32;
+  case ConvertRnF32Bf16:
+    return SpirvSemanticOpcode::convert_f32_bf16;
+  case ConvertRnBf16F32:
+    return SpirvSemanticOpcode::convert_bf16_f32;
   case MultiplyHiU32:
   case AddRnF64:
   case SubRnF64:
@@ -169,7 +181,6 @@ SpirvSemanticOpcode map_opcode(Opcode opcode) noexcept {
   case LoadGlobalF64:
   case StoreGlobalF64:
   case ConvertRnF32S32:
-  case ExpF32:
   case ExpF64:
   default:
     return SpirvSemanticOpcode::return_value;
@@ -790,6 +801,956 @@ void apply_binding_roles(SpirvLoweredModule& module) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// General straight-line lowering.
+//
+// The verified template forms above only cover small fixed kernel shapes. The
+// LLM transformer corpus rows (layernorm, rmsnorm, SDPA, RoPE) are longer
+// straight-line kernels guarded by a bounds branch, so this second path lowers
+// a restricted general shape one Kernel IR operation at a time:
+//
+//   * buffers are whole-element storage (i16/f32/i32 memref elements); every
+//     global address is a byte offset rooted at one buffer parameter and the
+//     element index is the byte offset shifted by the element size, matching
+//     the CPU interpreter's alignment contract;
+//   * Kernel IR v2 branches always forward to the final Return, so control
+//     flow lowers to nested scf.if regions (a taken branch skips to Return);
+//   * bfloat16 has no SPIR-V type, so the bf16 conversions reproduce the CPU
+//     backend's bit-exact integer recipes on the f32 bit pattern;
+//   * expf reproduces the host libm algorithm (double-precision table and
+//     polynomial, special cases through selects) that the CPU interpreter and
+//     compiled modes share, keeping GPU results bit-exact with the CPU oracle.
+//
+// Everything else (shared memory, barriers, f64, per-operation guards, mixed
+// element access, stores through any parameter other than the first) remains
+// unsupported and is classified before emission.
+// ---------------------------------------------------------------------------
+
+struct GeneralBufferElement {
+  enum class Kind : std::uint32_t { unaccessed, u32, f32, u16 } kind = Kind::unaccessed;
+  bool written = false;
+};
+
+struct GeneralKernelInfo {
+  bool supported = false;
+  std::string diagnostic;
+  std::vector<GeneralBufferElement> buffer_elements;  // one entry per BufferU32 parameter
+  bool uses_f16 = false;
+  bool uses_f64 = false;
+  bool uses_exp = false;
+};
+
+bool general_opcode_supported(compiler::Opcode opcode) noexcept {
+  using enum compiler::Opcode;
+  switch (opcode) {
+  case LoadParameterAddress:
+  case LoadParameterU32:
+  case LoadParameterF32:
+  case MoveSpecialU32:
+  case MoveImmediateU32:
+  case AddU32:
+  case SubU32:
+  case MultiplyLoU32:
+  case MadLoU32:
+  case MultiplyWideU32:
+  case AddGlobalAddress:
+  case AddRnF32:
+  case SubRnF32:
+  case MultiplyRnF32:
+  case MadRnF32:
+  case FmaRnF32:
+  case DivRnF32:
+  case SqrtRnF32:
+  case ConvertRnF32U32:
+  case SetPredicateGeU32:
+  case SetPredicateEqU32:
+  case SetPredicateLtF32:
+  case SetPredicateGtS32:
+  case SelectU32:
+  case SelectF32:
+  case BranchIf:
+  case LoadGlobalU32:
+  case StoreGlobalU32:
+  case LoadGlobalF32:
+  case StoreGlobalF32:
+  case LoadGlobalU16:
+  case StoreGlobalU16:
+  case ConvertRnF32U16:
+  case ConvertRnU16F32:
+  case ConvertRnF32Bf16:
+  case ConvertRnBf16F32:
+  case ExpF32:
+  case Return:
+    return true;
+  default:
+    return false;
+  }
+}
+
+GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
+  using enum compiler::Opcode;
+  GeneralKernelInfo info;
+  if (!kernel.shared_allocations.empty()) {
+    info.diagnostic = "general lowering: shared allocations are unsupported";
+    return info;
+  }
+  if (kernel.parameters.empty() || kernel.parameters.size() > kMaxBindingArguments) {
+    info.diagnostic = "general lowering: parameter count is empty or exceeds the binding bound";
+    return info;
+  }
+  if (kernel.parameters[0].kind != compiler::ParameterKind::BufferU32) {
+    info.diagnostic = "general lowering: the first parameter must be the written buffer";
+    return info;
+  }
+  for (const auto& parameter : kernel.parameters) {
+    switch (parameter.kind) {
+    case compiler::ParameterKind::BufferU32:
+    case compiler::ParameterKind::ScalarU32:
+    case compiler::ParameterKind::ScalarF32:
+      break;
+    default:
+      info.diagnostic = "general lowering: only u32 buffers and u32/f32 scalars are supported";
+      return info;
+    }
+  }
+  info.buffer_elements.resize(kernel.parameters.size());
+
+  std::vector<std::size_t> address_parameter(kernel.registers.size(),
+                                             std::numeric_limits<std::size_t>::max());
+  for (std::size_t index = 0; index < kernel.operations.size(); ++index) {
+    const auto& operation = kernel.operations[index];
+    if (!general_opcode_supported(operation.opcode)) {
+      info.diagnostic = "general lowering: opcode is unsupported: " +
+                        std::string(compiler::opcode_name(operation.opcode));
+      return info;
+    }
+    if (operation.predicate != compiler::kNoValue) {
+      info.diagnostic = "general lowering: per-operation guards are unsupported";
+      return info;
+    }
+    if (operation.opcode == LoadParameterAddress) {
+      address_parameter[operation.result] = static_cast<std::size_t>(operation.attribute);
+    } else if (operation.opcode == AddGlobalAddress) {
+      address_parameter[operation.result] = address_parameter[operation.inputs[0]];
+    } else if (operation.opcode == MoveSpecialU32) {
+      const auto special = static_cast<SpecialRegister>(operation.attribute);
+      if (special != SpecialRegister::ThreadIdX && special != SpecialRegister::ThreadIdY &&
+          special != SpecialRegister::BlockIdX && special != SpecialRegister::BlockIdY &&
+          special != SpecialRegister::BlockDimX && special != SpecialRegister::BlockDimY) {
+        info.diagnostic = "general lowering: grid-dimension special registers are unsupported";
+        return info;
+      }
+    } else if (operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
+               operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16 ||
+               operation.opcode == LoadGlobalU32 || operation.opcode == StoreGlobalU32) {
+      const bool is_u16 = operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16;
+      const bool is_f32 = operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32;
+      const bool is_store = operation.opcode == StoreGlobalF32 ||
+                            operation.opcode == StoreGlobalU16 ||
+                            operation.opcode == StoreGlobalU32;
+      const auto parameter = address_parameter[operation.inputs[0]];
+      auto& element = info.buffer_elements[parameter];
+      const auto needed = is_u16 ? GeneralBufferElement::Kind::u16
+                          : is_f32 ? GeneralBufferElement::Kind::f32
+                                   : GeneralBufferElement::Kind::u32;
+      if (element.kind != GeneralBufferElement::Kind::unaccessed && element.kind != needed) {
+        info.diagnostic = "general lowering: buffer parameters need one uniform element type";
+        return info;
+      }
+      element.kind = needed;
+      if (is_store) {
+        element.written = true;
+        if (parameter != 0U) {
+          info.diagnostic = "general lowering: stores must target the first parameter";
+          return info;
+        }
+      }
+      info.uses_f16 = info.uses_f16 || is_u16;
+    } else if (operation.opcode == ExpF32) {
+      info.uses_exp = true;
+    } else if (operation.opcode == DivRnF32 || operation.opcode == SqrtRnF32) {
+      // Vulkan only bounds f32 divide/sqrt accuracy; the CPU oracle is IEEE
+      // correctly rounded. Both lower through the f64 double path, so the
+      // target needs the Float64 capability.
+      info.uses_f64 = true;
+    }
+  }
+  for (std::size_t parameter = 1; parameter < info.buffer_elements.size(); ++parameter) {
+    if (info.buffer_elements[parameter].written) {
+      info.diagnostic = "general lowering: stores must target the first parameter";
+      return info;
+    }
+  }
+  info.supported = true;
+  return info;
+}
+
+// Bit-exact host libm expf data (glibc e_exp2f_data.c, EXP2F_TABLE_BITS=5).
+constexpr std::uint32_t kExp2fTableBits = 5U;
+constexpr std::uint64_t kExp2fTable[1U << kExp2fTableBits] = {
+    0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL, 0x3fef9301d0125b51ULL,
+    0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL, 0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL,
+    0x3fef06fe0a31b715ULL, 0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+    0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL, 0x3feea47eb03a5585ULL,
+    0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL, 0x3feea11473eb0187ULL, 0x3feea589994cce13ULL,
+    0x3feeace5422aa0dbULL, 0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+    0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL, 0x3fef3720dcef9069ULL,
+    0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL,
+};
+
+class GeneralEmitter {
+ public:
+  GeneralEmitter(const compiler::Kernel& kernel, const GeneralKernelInfo& info,
+                 const std::array<std::uint32_t, 3>& workgroup_size)
+      : kernel_(kernel), info_(info), workgroup_size_(workgroup_size) {}
+
+  std::string run() {
+    value_names_.assign(kernel_.registers.size(), "");
+    addresses_.assign(kernel_.registers.size(), 0U);
+    for (std::uint32_t parameter = 0; parameter < kernel_.parameters.size(); ++parameter) {
+      argument_names_.push_back("%arg" + std::to_string(parameter));
+      const auto& kind = kernel_.parameters[parameter].kind;
+      if (kind == compiler::ParameterKind::BufferU32) {
+        std::ostringstream text;
+        text << "memref<?x" << element_type(info_.buffer_elements[parameter].kind)
+             << ", #spirv.storage_class<StorageBuffer>>";
+        parameter_types_.push_back(text.str());
+      } else {
+        parameter_types_.push_back(kind == compiler::ParameterKind::ScalarF32 ? "f32" : "i32");
+      }
+    }
+    // The module header; capabilities match exactly what the kernel uses.
+    // i64 arithmetic is always present because global byte offsets are 64-bit.
+    std::string capabilities = "[Shader, Int64";
+    std::string extensions = "[SPV_KHR_storage_buffer_storage_class";
+    if (info_.uses_f16) {
+      capabilities += ", Float16, Int16, StorageBuffer16BitAccess";
+      extensions += ", SPV_KHR_16bit_storage";
+    }
+    if (info_.uses_exp || info_.uses_f64) {
+      capabilities += ", Float64";
+    }
+    capabilities += "]";
+    extensions += "]";
+
+    std::ostringstream header;
+    header << "module attributes {\n"
+           << "  gpu.container_module,\n"
+           << "  spirv.target_env = #spirv.target_env<"
+           << "#spirv.vce<v1.0, " << capabilities << ", " << extensions << ">, "
+           << "#spirv.resource_limits<>>\n"
+           << "} {\n"
+           << "  gpu.module @kernels {\n"
+           << "    gpu.func " << mlir_symbol(kernel_.name) << "(";
+    for (std::size_t parameter = 0; parameter < kernel_.parameters.size(); ++parameter) {
+      if (parameter != 0U) {
+        header << ", ";
+      }
+      header << argument_names_[parameter] << ": " << parameter_types_[parameter];
+    }
+    header << ") kernel attributes {spirv.entry_point_abi = #spirv.entry_point_abi<"
+           << "workgroup_size = [" << workgroup_size_[0] << ", " << workgroup_size_[1] << ", "
+           << workgroup_size_[2] << "]>} {\n";
+    output_ = std::move(header);
+
+    indent_ = "      ";
+    const std::size_t return_index = kernel_.operations.size() - 1U;
+    emit_range(0U, return_index);
+    output_ << indent_ << "gpu.return\n";
+    output_ << "    }\n"
+            << "  }\n"
+            << "}\n";
+    return output_.str();
+  }
+
+ private:
+  const char* element_type(GeneralBufferElement::Kind kind) const noexcept {
+    switch (kind) {
+    case GeneralBufferElement::Kind::f32:
+      return "f32";
+    case GeneralBufferElement::Kind::u16:
+      return "i16";
+    case GeneralBufferElement::Kind::u32:
+    case GeneralBufferElement::Kind::unaccessed:
+      return "i32";
+    }
+    return "i32";
+  }
+
+  std::string fresh(const char* hint) {
+    return std::string("%") + hint + std::to_string(counter_++);
+  }
+
+  std::string i32_constant(std::uint32_t value) {
+    const auto found = i32_constants_.find(value);
+    if (found != i32_constants_.end()) {
+      return found->second;
+    }
+    const auto name = fresh("k");
+    indent_line(name + " = arith.constant " + std::to_string(value) + " : i32");
+    return i32_constants_.emplace(value, name).first->second;
+  }
+
+  std::string i64_constant(std::uint64_t value) {
+    const auto found = i64_constants_.find(value);
+    if (found != i64_constants_.end()) {
+      return found->second;
+    }
+    const auto name = fresh("k");
+    indent_line(name + " = arith.constant " + std::to_string(value) + " : i64");
+    return i64_constants_.emplace(value, name).first->second;
+  }
+
+  std::string f32_from_bits(std::uint32_t bits) {
+    const auto found = f32_constants_.find(bits);
+    if (found != f32_constants_.end()) {
+      return found->second;
+    }
+    const auto raw = fresh("k");
+    indent_line(raw + " = arith.constant " + std::to_string(bits) + " : i32");
+    const auto name = fresh("k");
+    indent_line(name + " = arith.bitcast " + raw + " : i32 to f32");
+    return f32_constants_.emplace(bits, name).first->second;
+  }
+
+  std::string f64_from_bits(std::uint64_t bits) {
+    const auto found = f64_constants_.find(bits);
+    if (found != f64_constants_.end()) {
+      return found->second;
+    }
+    const auto raw = fresh("k");
+    indent_line(raw + " = arith.constant " + std::to_string(bits) + " : i64");
+    const auto name = fresh("k");
+    indent_line(name + " = arith.bitcast " + raw + " : i64 to f64");
+    return f64_constants_.emplace(bits, name).first->second;
+  }
+
+  void indent_line(const std::string& text) {
+    output_ << indent_ << text << '\n';
+  }
+
+  void emit_range(std::size_t from, std::size_t to) {
+    using enum compiler::Opcode;
+    for (std::size_t index = from; index < to; ++index) {
+      const auto& operation = kernel_.operations[index];
+      if (operation.opcode == BranchIf) {
+        // Kernel IR v2 branches always target the final Return; a taken
+        // branch skips the enclosed range, so the body runs when the
+        // predicate is the branch-negation of the guard.
+        auto condition = value_names_[operation.inputs[0]];
+        if (!operation.flag) {
+          const auto negated = fresh("g");
+          indent_line(negated + " = arith.xori " + condition + ", " + i1_constant() + " : i1");
+          condition = negated;
+        }
+        indent_line(std::string("scf.if ") + condition + " {");
+        indent_ += "  ";
+        emit_range(index + 1U, to);
+        indent_ = indent_.substr(0U, indent_.size() - 2U);
+        indent_line("}");
+        return;
+      }
+      emit_operation(operation);
+    }
+  }
+
+  std::string i1_constant() {
+    if (i1_constant_.empty()) {
+      const auto name = fresh("k");
+      indent_line(name + " = arith.constant true");
+      i1_constant_ = name;
+    }
+    return i1_constant_;
+  }
+
+  const char* register_type(compiler::ValueKind kind) const noexcept {
+    switch (kind) {
+    case compiler::ValueKind::U32:
+      return "i32";
+    case compiler::ValueKind::U64:
+      return "i64";
+    case compiler::ValueKind::F32:
+      return "f32";
+    case compiler::ValueKind::Predicate:
+      return "i1";
+    default:
+      return "i32";
+    }
+  }
+
+  std::string element_index_expression(std::uint32_t address, GeneralBufferElement::Kind kind,
+                                       std::string& index_name) {
+    const auto shift = kind == GeneralBufferElement::Kind::u16 ? 1U : 2U;
+    const auto shifted = fresh("g");
+    indent_line(shifted + " = arith.shrui " + value_names_[address] + ", " +
+                i64_constant(shift) + " : i64");
+    index_name = fresh("g");
+    indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+    return argument_names_[addresses_[address]];
+  }
+
+  void emit_operation(const compiler::Operation& operation) {
+    using enum compiler::Opcode;
+    const auto result = operation.result;
+    const auto& inputs = operation.inputs;
+    if (result != compiler::kNoValue) {
+      value_names_[result] = "%r" + std::to_string(result);
+    }
+    std::ostringstream line;
+    switch (operation.opcode) {
+    case LoadParameterAddress:
+      value_names_[result] = i64_constant(0U);
+      addresses_[result] = operation.attribute;
+      return;
+    case LoadParameterU32:
+    case LoadParameterF32:
+      value_names_[result] = argument_names_[operation.attribute];
+      return;
+    case MoveSpecialU32: {
+      const auto found = special_casts_.find(operation.attribute);
+      if (found == special_casts_.end()) {
+        const char* builtin = "";
+        const char* axis = "x";
+        switch (static_cast<SpecialRegister>(operation.attribute)) {
+        case SpecialRegister::ThreadIdX:
+          builtin = "gpu.thread_id";
+          break;
+        case SpecialRegister::ThreadIdY:
+          builtin = "gpu.thread_id";
+          axis = "y";
+          break;
+        case SpecialRegister::BlockIdX:
+          builtin = "gpu.block_id";
+          break;
+        case SpecialRegister::BlockIdY:
+          builtin = "gpu.block_id";
+          axis = "y";
+          break;
+        case SpecialRegister::BlockDimX:
+          builtin = "gpu.block_dim";
+          break;
+        case SpecialRegister::BlockDimY:
+          builtin = "gpu.block_dim";
+          axis = "y";
+          break;
+        default:
+          builtin = "gpu.thread_id";
+          break;
+        }
+        const auto builtin_name = fresh("g");
+        indent_line(builtin_name + " = " + builtin + " " + axis);
+        const auto cast_name = fresh("g");
+        indent_line(cast_name + " = arith.index_cast " + builtin_name + " : index to i32");
+        special_casts_.emplace(operation.attribute, cast_name);
+      }
+      value_names_[result] = special_casts_[operation.attribute];
+      return;
+    }
+    case MoveImmediateU32:
+      value_names_[result] = i32_constant(operation.attribute);
+      return;
+    case AddU32:
+    case SubU32:
+    case MultiplyLoU32:
+    case AddRnF32:
+    case SubRnF32:
+    case MultiplyRnF32: {
+      const bool is_f32 = operation.opcode == AddRnF32 || operation.opcode == SubRnF32 ||
+                          operation.opcode == MultiplyRnF32;
+      const char* mnemonic = operation.opcode == AddU32 ? "arith.addi"
+                             : operation.opcode == SubU32 ? "arith.subi"
+                             : operation.opcode == MultiplyLoU32 ? "arith.muli"
+                             : operation.opcode == AddRnF32 ? "arith.addf"
+                             : operation.opcode == SubRnF32 ? "arith.subf"
+                                                            : "arith.mulf";
+      line << value_names_[result] << " = " << mnemonic << " " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : " << (is_f32 ? "f32" : "i32");
+      indent_line(line.str());
+      return;
+    }
+    case MadLoU32: {
+      const auto product = fresh("g");
+      indent_line(product + " = arith.muli " + value_names_[inputs[0]] + ", " +
+                  value_names_[inputs[1]] + " : i32");
+      line << value_names_[result] << " = arith.addi " << product << ", "
+           << value_names_[inputs[2]] << " : i32";
+      indent_line(line.str());
+      return;
+    }
+    case MadRnF32:
+    case FmaRnF32:
+      line << value_names_[result] << " = math.fma " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << ", " << value_names_[inputs[2]] << " : f32";
+      indent_line(line.str());
+      return;
+    case MultiplyWideU32: {
+      const auto widened = fresh("g");
+      indent_line(widened + " = arith.extui " + value_names_[inputs[0]] + " : i32 to i64");
+      line << value_names_[result] << " = arith.muli " << widened << ", "
+           << i64_constant(operation.attribute) << " : i64";
+      indent_line(line.str());
+      return;
+    }
+    case AddGlobalAddress:
+      line << value_names_[result] << " = arith.addi " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : i64";
+      indent_line(line.str());
+      addresses_[result] = addresses_[inputs[0]];
+      return;
+    case DivRnF32: {
+      // Vulkan bounds f32 OpFDiv accuracy while the CPU oracle is IEEE
+      // correctly rounded; the f64 double path restores bit-exact results.
+      const auto left_f64 = fresh("g");
+      const auto right_f64 = fresh("g");
+      const auto quotient = fresh("g");
+      indent_line(left_f64 + " = arith.extf " + value_names_[inputs[0]] + " : f32 to f64");
+      indent_line(right_f64 + " = arith.extf " + value_names_[inputs[1]] + " : f32 to f64");
+      indent_line(quotient + " = arith.divf " + left_f64 + ", " + right_f64 + " : f64");
+      line << value_names_[result] << " = arith.truncf " << quotient << " : f64 to f32";
+      indent_line(line.str());
+      return;
+    }
+    case SqrtRnF32: {
+      const auto widened = fresh("g");
+      const auto root = fresh("g");
+      indent_line(widened + " = arith.extf " + value_names_[inputs[0]] + " : f32 to f64");
+      indent_line(root + " = math.sqrt " + widened + " : f64");
+      line << value_names_[result] << " = arith.truncf " << root << " : f64 to f32";
+      indent_line(line.str());
+      return;
+    }
+    case ConvertRnF32U32:
+      line << value_names_[result] << " = arith.uitofp " << value_names_[inputs[0]]
+           << " : i32 to f32";
+      indent_line(line.str());
+      return;
+    case SetPredicateGeU32:
+      line << value_names_[result] << " = arith.cmpi uge, " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : i32";
+      indent_line(line.str());
+      return;
+    case SetPredicateEqU32:
+      line << value_names_[result] << " = arith.cmpi eq, " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : i32";
+      indent_line(line.str());
+      return;
+    case SetPredicateLtF32:
+      line << value_names_[result] << " = arith.cmpf olt, " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : f32";
+      indent_line(line.str());
+      return;
+    case SetPredicateGtS32:
+      line << value_names_[result] << " = arith.cmpi sgt, " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : i32";
+      indent_line(line.str());
+      return;
+    case SelectU32:
+    case SelectF32:
+      line << value_names_[result] << " = arith.select " << value_names_[inputs[2]] << ", "
+           << value_names_[inputs[0]] << ", " << value_names_[inputs[1]] << " : "
+           << (operation.opcode == SelectF32 ? "f32" : "i32");
+      indent_line(line.str());
+      return;
+    case LoadGlobalF32:
+    case LoadGlobalU32:
+    case LoadGlobalU16: {
+      const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
+      std::string index_name;
+      const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
+      const bool is_u16 = operation.opcode == LoadGlobalU16;
+      if (is_u16) {
+        const auto loaded = fresh("g");
+        indent_line(loaded + " = memref.load " + buffer + "[" + index_name +
+                    "] : memref<?xi16, #spirv.storage_class<StorageBuffer>>");
+        line << value_names_[result] << " = arith.extui " << loaded << " : i16 to i32";
+      } else {
+        line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
+             << "] : memref<?x" << element_type(element.kind)
+             << ", #spirv.storage_class<StorageBuffer>>";
+      }
+      indent_line(line.str());
+      return;
+    }
+    case StoreGlobalF32:
+    case StoreGlobalU32:
+    case StoreGlobalU16: {
+      const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
+      std::string index_name;
+      const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
+      if (operation.opcode == StoreGlobalU16) {
+        const auto narrowed = fresh("g");
+        indent_line(narrowed + " = arith.trunci " + value_names_[inputs[1]] + " : i32 to i16");
+        line << "memref.store " << narrowed << ", " << buffer << "[" << index_name
+             << "] : memref<?xi16, #spirv.storage_class<StorageBuffer>>";
+      } else {
+        line << "memref.store " << value_names_[inputs[1]] << ", " << buffer << "[" << index_name
+             << "] : memref<?x" << element_type(element.kind)
+             << ", #spirv.storage_class<StorageBuffer>>";
+      }
+      indent_line(line.str());
+      return;
+    }
+    case ConvertRnF32U16: {
+      const auto narrowed = fresh("g");
+      const auto converted = fresh("g");
+      indent_line(narrowed + " = arith.trunci " + value_names_[inputs[0]] + " : i32 to i16");
+      indent_line(converted + " = arith.bitcast " + narrowed + " : i16 to f16");
+      line << value_names_[result] << " = arith.extf " << converted << " : f16 to f32";
+      indent_line(line.str());
+      return;
+    }
+    case ConvertRnU16F32: {
+      const auto converted = fresh("g");
+      const auto narrowed = fresh("g");
+      indent_line(converted + " = arith.truncf " + value_names_[inputs[0]] + " : f32 to f16");
+      indent_line(narrowed + " = arith.bitcast " + converted + " : f16 to i16");
+      line << value_names_[result] << " = arith.extui " << narrowed << " : i16 to i32";
+      indent_line(line.str());
+      return;
+    }
+    case ConvertRnBf16F32: {
+      // f32 -> bfloat16 storage, round-to-nearest-even on the bit pattern:
+      // u32 bits; bias = 0x7fff + ((bits >> 16) & 1); (bits + bias) >> 16.
+      const auto raw = fresh("g");
+      const auto shifted = fresh("g");
+      const auto masked = fresh("g");
+      const auto biased = fresh("g");
+      const auto sum = fresh("g");
+      const auto rounded = fresh("g");
+      indent_line(raw + " = arith.bitcast " + value_names_[inputs[0]] + " : f32 to i32");
+      indent_line(shifted + " = arith.shrui " + raw + ", " + i32_constant(16U) + " : i32");
+      indent_line(masked + " = arith.andi " + shifted + ", " + i32_constant(1U) + " : i32");
+      indent_line(biased + " = arith.addi " + masked + ", " + i32_constant(0x7fffU) + " : i32");
+      indent_line(sum + " = arith.addi " + raw + ", " + biased + " : i32");
+      indent_line(rounded + " = arith.shrui " + sum + ", " + i32_constant(16U) + " : i32");
+      value_names_[result] = rounded;
+      return;
+    }
+    case ConvertRnF32Bf16: {
+      // bfloat16 storage -> f32: exact widening of the bit pattern.
+      const auto widened = fresh("g");
+      indent_line(widened + " = arith.shli " + value_names_[inputs[0]] + ", " +
+                  i32_constant(16U) + " : i32");
+      line << value_names_[result] << " = arith.bitcast " << widened << " : i32 to f32";
+      indent_line(line.str());
+      return;
+    }
+    case ExpF32:
+      emit_exp(operation);
+      return;
+    case Return:
+    case BranchIf:
+      return;  // handled structurally
+    default:
+      return;
+    }
+  }
+
+  void emit_exp(const compiler::Operation& operation) {
+    // Bit-exact host libm expf: double-precision reduction, table scale and
+    // polynomial, with the special cases folded through selects. The host
+    // CPU modes share one expf identity, so matching it keeps the GPU route
+    // bit-exact against the CPU oracle.
+    using enum compiler::Opcode;
+    const auto input = value_names_[operation.inputs[0]];
+    const auto f64_bits = [](double value) {
+      std::uint64_t raw = 0;
+      std::memcpy(&raw, &value, sizeof(raw));
+      return raw;
+    };
+    const auto f32_bits = [](float value) {
+      std::uint32_t raw = 0;
+      std::memcpy(&raw, &value, sizeof(raw));
+      return raw;
+    };
+
+    // Normal path: z = InvLn2N * x; kd = (z + Shift); ki = bits(kd); kd -= Shift;
+    // r = z - kd; s = asdouble(T[ki % 32] + (ki << 47)); y = (C0*r + C1)*r^2
+    // + (C2*r + 1); result = (float)(y * s). The reduction stays on separate
+    // f64 mul/add: the software fp64 pipeline miscompiles GLSL Fma with a
+    // computed addend (the product collapses and r reads back as zero), and
+    // the fused form only differs from the reference oracle on ~1e-10 of
+    // inputs (final-place double rounding, quantified by the host sweep).
+    const auto widened = fresh("g");
+    indent_line(widened + " = arith.extf " + input + " : f32 to f64");
+    const double invln2_scaled = 0x1.71547652b82fep+0 * 32.0;
+    const double shift = 0x1.8p+52;
+    const double poly_c0 = 0x1.c6af84b912394p-5 / 32.0 / 32.0 / 32.0;
+    const double poly_c1 = 0x1.ebfce50fac4f3p-3 / 32.0 / 32.0;
+    const double poly_c2 = 0x1.62e42ff0c52d6p-1 / 32.0;
+    const auto z_value = fresh("g");
+    indent_line(z_value + " = arith.mulf " + f64_from_bits(f64_bits(invln2_scaled)) + ", " +
+                widened + " : f64");
+    const auto shifted = fresh("g");
+    indent_line(shifted + " = arith.addf " + z_value + ", " + f64_from_bits(f64_bits(shift)) +
+                " : f64");
+    const auto ki = fresh("g");
+    indent_line(ki + " = arith.bitcast " + shifted + " : f64 to i64");
+    // kd = round(z) travels through the integer bits: the low word of the
+    // shifted bit pattern is exactly the two's-complement round(z) for the
+    // whole kernel domain. Deriving kd through subf(shifted, Shift) instead
+    // lets the driver's optimizer cancel x - ((x + S) - S) to zero on the
+    // software fp64 path, which silently flattens the polynomial to 1.
+    const auto ki_low = fresh("g");
+    indent_line(ki_low + " = arith.trunci " + ki + " : i64 to i32");
+    const auto kd = fresh("g");
+    indent_line(kd + " = arith.sitofp " + ki_low + " : i32 to f64");
+    const auto r_value = fresh("g");
+    indent_line(r_value + " = arith.subf " + z_value + ", " + kd + " : f64");
+    // Table row: a select chain over the 32 constant entries, indexed by
+    // ki % 32 (ki is the bit pattern of a positive double, so a mask works).
+    // The 64-bit packing runs as explicit 32-bit words so the scale is built
+    // only from 32-bit integer arithmetic and pure bit reinterpretation; the
+    // host sweep proves the decomposition identical to the 64-bit form.
+    const auto table_index = fresh("g");
+    indent_line(table_index + " = arith.andi " + ki_low + ", " + i32_constant(31U) + " : i32");
+    auto selected_hi = i32_constant(static_cast<std::uint32_t>(kExp2fTable[0] >> 32U));
+    auto selected_lo = i32_constant(static_cast<std::uint32_t>(kExp2fTable[0]));
+    for (std::uint32_t entry = 1U; entry < 32U; ++entry) {
+      const auto matches = fresh("g");
+      indent_line(matches + " = arith.cmpi eq, " + table_index + ", " + i32_constant(entry) +
+                  " : i32");
+      const auto merged_hi = fresh("g");
+      indent_line(merged_hi + " = arith.select " + matches + ", " +
+                      i32_constant(static_cast<std::uint32_t>(kExp2fTable[entry] >> 32U)) + ", " +
+                      selected_hi + " : i32");
+      const auto merged_lo = fresh("g");
+      indent_line(merged_lo + " = arith.select " + matches + ", " +
+                      i32_constant(static_cast<std::uint32_t>(kExp2fTable[entry])) + ", " +
+                      selected_lo + " : i32");
+      selected_hi = merged_hi;
+      selected_lo = merged_lo;
+    }
+    // ki << 47 moves bits 0..16 of ki into positions 47..63: the low word
+    // is zero and the high word is (lo & 0x1ffff) << 15. Adding it to the
+    // selected high word reproduces the 64-bit add exactly, because the low
+    // word adds zero (no cross-word carry can arise) and the high word wraps
+    // modulo 2^32 exactly like the original in-register 64-bit add.
+    const auto exponent_field = fresh("g");
+    indent_line(exponent_field + " = arith.andi " + ki_low + ", " + i32_constant(0x1ffffU) +
+                " : i32");
+    const auto exponent_shifted = fresh("g");
+    indent_line(exponent_shifted + " = arith.shli " + exponent_field + ", " +
+                i32_constant(15U) + " : i32");
+    const auto scaled_hi = fresh("g");
+    indent_line(scaled_hi + " = arith.addi " + selected_hi + ", " + exponent_shifted + " : i32");
+    const auto scale_words = fresh("g");
+    indent_line(scale_words + " = spirv.CompositeConstruct " + selected_lo + ", " + scaled_hi +
+                " : (i32, i32) -> vector<2xi32>");
+    const auto scale_bits = fresh("g");
+    indent_line(scale_bits + " = spirv.Bitcast " + scale_words + " : vector<2xi32> to i64");
+    const auto scale = fresh("g");
+    indent_line(scale + " = arith.bitcast " + scale_bits + " : i64 to f64");
+    const auto z_poly = fresh("g");
+    indent_line(z_poly + " = arith.mulf " + f64_from_bits(f64_bits(poly_c0)) + ", " + r_value +
+                " : f64");
+    const auto z_sum = fresh("g");
+    indent_line(z_sum + " = arith.addf " + z_poly + ", " + f64_from_bits(f64_bits(poly_c1)) +
+                " : f64");
+    const auto r_squared = fresh("g");
+    indent_line(r_squared + " = arith.mulf " + r_value + ", " + r_value + " : f64");
+    const auto linear = fresh("g");
+    indent_line(linear + " = arith.mulf " + f64_from_bits(f64_bits(poly_c2)) + ", " + r_value +
+                " : f64");
+    const auto linear_one = fresh("g");
+    indent_line(linear_one + " = arith.addf " + linear + ", " +
+                f64_from_bits(f64_bits(1.0)) + " : f64");
+    const auto polynomial = fresh("g");
+    indent_line(polynomial + " = arith.mulf " + z_sum + ", " + r_squared + " : f64");
+    const auto poly_sum = fresh("g");
+    indent_line(poly_sum + " = arith.addf " + polynomial + ", " + linear_one + " : f64");
+    const auto product = fresh("g");
+    indent_line(product + " = arith.mulf " + poly_sum + ", " + scale + " : f64");
+    const auto narrowed = fresh("g");
+    indent_line(narrowed + " = arith.truncf " + product + " : f64 to f32");
+
+    // Special cases (|x| >= 88 or NaN), selected without control flow. The
+    // normal path is always computed and only discarded outside its domain.
+    const auto raw_bits = fresh("g");
+    indent_line(raw_bits + " = arith.bitcast " + input + " : f32 to i32");
+    const auto top = fresh("g");
+    indent_line(top + " = arith.shrui " + raw_bits + ", " + i32_constant(20U) + " : i32");
+    const auto abstop = fresh("g");
+    indent_line(abstop + " = arith.andi " + top + ", " + i32_constant(0x7ffU) + " : i32");
+    const auto large = fresh("g");
+    indent_line(large + " = arith.cmpi uge, " + abstop + ", " + i32_constant(0x42bU) + " : i32");
+    const auto negative_infinity = fresh("g");
+    indent_line(negative_infinity + " = arith.cmpi eq, " + raw_bits + ", " +
+                i32_constant(0xff800000U) + " : i32");
+    const auto nonfinite = fresh("g");
+    indent_line(nonfinite + " = arith.cmpi uge, " + abstop + ", " + i32_constant(0x7f8U) +
+                " : i32");
+    const auto doubled = fresh("g");
+    indent_line(doubled + " = arith.addf " + input + ", " + input + " : f32");
+    const float overflow_bound = 0x1.62e42ep6f;
+    const float underflow_bound = -0x1.9fe368p6f;
+    const auto overflowing = fresh("g");
+    indent_line(overflowing + " = arith.cmpf ogt, " + input + ", " +
+                f32_from_bits(f32_bits(overflow_bound)) + " : f32");
+    const auto underflowing = fresh("g");
+    indent_line(underflowing + " = arith.cmpf olt, " + input + ", " +
+                f32_from_bits(f32_bits(underflow_bound)) + " : f32");
+    const auto zero = f32_from_bits(0U);
+    // Select priority mirrors the reference libm ordering: the may-underflow
+    // smallest-subnormal constant loses to the underflow flush, which loses
+    // to overflow, which loses to the nonfinite x+x form (+inf doubles to
+    // +inf, NaN stays NaN), and -inf must resolve to +0 on top of it all.
+    const float may_underflow_bound = -0x1.9d1d9ep6f;
+    const auto may_underflow = fresh("g");
+    indent_line(may_underflow + " = arith.cmpf olt, " + input + ", " +
+                f32_from_bits(f32_bits(may_underflow_bound)) + " : f32");
+    auto chained = narrowed;
+    const auto select_may_underflow = fresh("g");
+    indent_line(select_may_underflow + " = arith.select " + may_underflow + ", " +
+                f32_from_bits(1U) + ", " + chained + " : f32");
+    chained = select_may_underflow;
+    const auto select_underflow = fresh("g");
+    indent_line(select_underflow + " = arith.select " + underflowing + ", " + zero + ", " +
+                chained + " : f32");
+    chained = select_underflow;
+    const auto select_overflow = fresh("g");
+    indent_line(select_overflow + " = arith.select " + overflowing + ", " +
+                f32_from_bits(0x7f800000U) + ", " + chained + " : f32");
+    chained = select_overflow;
+    const auto select_nonfinite = fresh("g");
+    indent_line(select_nonfinite + " = arith.select " + nonfinite + ", " + doubled + ", " +
+                chained + " : f32");
+    chained = select_nonfinite;
+    const auto select_negative_infinity = fresh("g");
+    indent_line(select_negative_infinity + " = arith.select " + negative_infinity + ", " + zero +
+                ", " + chained + " : f32");
+    chained = select_negative_infinity;
+    const auto result = fresh("g");
+    indent_line(result + " = arith.select " + large + ", " + chained + ", " + narrowed +
+                " : f32");
+    value_names_[operation.result] = result;
+  }
+
+  const compiler::Kernel& kernel_;
+  const GeneralKernelInfo& info_;
+  std::array<std::uint32_t, 3> workgroup_size_;
+  std::ostringstream output_;
+  std::vector<std::string> value_names_;
+  std::vector<std::uint32_t> addresses_;
+  std::vector<std::string> argument_names_;
+  std::vector<std::string> parameter_types_;
+  std::map<std::uint32_t, std::string> i32_constants_;
+  std::map<std::uint64_t, std::string> i64_constants_;
+  std::map<std::uint32_t, std::string> f32_constants_;
+  std::map<std::uint64_t, std::string> f64_constants_;
+  std::map<std::uint32_t, std::string> special_casts_;
+  std::string i1_constant_;
+  std::string indent_ = "      ";
+  std::uint32_t counter_ = 0U;
+};
+
+void apply_general_binding_roles(const compiler::Kernel& kernel, SpirvLoweredModule& module) {
+  auto& roles = module.reflection.argument_roles;
+  auto& sources = module.reflection.argument_sources;
+  roles.fill(kBindingRoleRead);
+  sources.fill(0U);
+  for (std::uint32_t parameter = 0; parameter < module.reflection.argument_count; ++parameter) {
+    sources[parameter] = static_cast<std::uint8_t>(parameter);
+    if (parameter == 0U) {
+      roles[parameter] = kBindingRoleWrite;
+    } else if (kernel.parameters[parameter].kind == compiler::ParameterKind::BufferU32) {
+      roles[parameter] = kBindingRoleRead;
+    } else {
+      roles[parameter] = kBindingRoleScalar;
+    }
+  }
+}
+
+LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
+                                  const std::array<std::uint32_t, 3>& workgroup_size,
+                                  const GeneralKernelInfo& info, SpirvLoweredModule* module) {
+  try {
+    const auto source = GeneralEmitter(kernel, info, workgroup_size).run();
+    if (std::getenv("METAFLUX_VULKAN_DUMP_MLIR") != nullptr) {
+      const auto dump_path = std::string("/tmp/metaflux-general-lowering.mlir");
+      std::ofstream dump(dump_path, std::ios::trunc);
+      dump << source;
+    }
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect, mlir::gpu::GPUDialect,
+                    mlir::math::MathDialect, mlir::memref::MemRefDialect, mlir::scf::SCFDialect,
+                    mlir::spirv::SPIRVDialect>();
+    mlir::spirv::registerSPIRVTargetInterfaceExternalModels(registry);
+    mlir::MLIRContext context(registry);
+    std::string diagnostics;
+    const auto handler = context.getDiagEngine().registerHandler(
+        [&diagnostics](mlir::Diagnostic& diagnostic) {
+          diagnostics += diagnostic_text(diagnostic);
+          diagnostics.push_back('\n');
+          return mlir::success();
+        });
+    mlir::ParserConfig parser_config(&context);
+    auto parsed = mlir::parseSourceString<mlir::ModuleOp>(source, parser_config, "metaflux-kernel");
+    if (!parsed) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::invalid_kernel,
+              .diagnostic = "general MLIR parse failed: " + diagnostics};
+    }
+
+    mlir::PassManager pass_manager(&context);
+    pass_manager.enableVerifier(true);
+    pass_manager.addPass(mlir::createConvertMathToSPIRVPass());
+    pass_manager.addPass(mlir::createConvertGPUToSPIRVPass());
+    pass_manager.addNestedPass<mlir::spirv::ModuleOp>(
+        mlir::spirv::createSPIRVLowerABIAttributesPass());
+    if (mlir::failed(pass_manager.run(*parsed))) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "general MLIR GPU-to-SPIR-V conversion failed: " + diagnostics};
+    }
+
+    mlir::Operation* spirv_operation = nullptr;
+    parsed->walk([&spirv_operation](mlir::spirv::ModuleOp candidate) {
+      if (spirv_operation == nullptr) {
+        spirv_operation = candidate.getOperation();
+      }
+    });
+    auto spirv_module = llvm::dyn_cast_or_null<mlir::spirv::ModuleOp>(spirv_operation);
+    if (!spirv_module) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "general MLIR conversion produced no SPIR-V module"};
+    }
+
+    const auto target_environment =
+        parsed->getOperation()->getAttrOfType<mlir::spirv::TargetEnvAttr>("spirv.target_env");
+    if (!target_environment) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "general SPIR-V serialization target environment is missing"};
+    }
+    spirv_module.setVceTripleAttr(target_environment.getTripleAttr());
+
+    llvm::SmallVector<std::uint32_t, 0> binary;
+    if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "general SPIR-V serialization failed: " + diagnostics};
+    }
+    std::string lowered_text;
+    llvm::raw_string_ostream text_stream(lowered_text);
+    parsed->print(text_stream);
+    text_stream.flush();
+    context.getDiagEngine().eraseHandler(handler);
+    module->mlir_text = std::move(lowered_text);
+    module->spirv_binary.assign(binary.begin(), binary.end());
+    apply_general_binding_roles(kernel, *module);
+    return {.status = LoweringStatus::success, .diagnostic = {}};
+  } catch (const std::exception& error) {
+    return {.status = LoweringStatus::resource_exhausted,
+            .diagnostic = std::string("general MLIR/SPIR-V emission failed: ") + error.what()};
+  } catch (...) {
+    return {.status = LoweringStatus::resource_exhausted,
+            .diagnostic = "general MLIR/SPIR-V emission failed with an unknown exception"};
+  }
+}
+
+
 LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
                                  const std::array<std::uint32_t, 3>& workgroup_size,
                                  SpirvLoweredModule* module) {
@@ -822,9 +1783,18 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
       !convert_u16_f32_form && !predicate_f32_form &&
       !predicate_ge_u32_form && !predicate_eq_u32_form && !copy_form &&
       !static_shared_barrier_form && !multiply_wide_form) {
-    return {.status = LoweringStatus::unsupported_semantics,
-            .diagnostic =
-                "actual MLIR/SPIR-V emission currently supports verified u32 Add/Sub/Multiply/MadLo/MultiplyWide, f32 Add/Sub/Multiply/Mad/Fma, u32<->f32 and u16<->f32 conversions, f32/u32 predicates, and Copy forms"};
+    // No verified template form matches; try the restricted general
+    // straight-line lowering before classifying the kernel unsupported.
+    const auto general = analyze_general_kernel(kernel);
+    if (!general.supported) {
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "actual MLIR/SPIR-V emission currently supports verified u32 "
+                            "Add/Sub/Multiply/MadLo/MultiplyWide, f32 Add/Sub/Multiply/Mad/Fma, "
+                            "u32<->f32 and u16<->f32 conversions, f32/u32 predicates, and Copy "
+                            "forms; " +
+                            general.diagnostic};
+    }
+    return emit_general_spirv(kernel, workgroup_size, general, module);
   }
 
   try {
@@ -1145,6 +2115,14 @@ const char* spirv_semantic_opcode_string(SpirvSemanticOpcode opcode) noexcept {
     return "convert_f32_u16";
   case SpirvSemanticOpcode::convert_u16_f32:
     return "convert_u16_f32";
+  case SpirvSemanticOpcode::select_f32:
+    return "select_f32";
+  case SpirvSemanticOpcode::exp_f32:
+    return "exp_f32";
+  case SpirvSemanticOpcode::convert_f32_bf16:
+    return "convert_f32_bf16";
+  case SpirvSemanticOpcode::convert_bf16_f32:
+    return "convert_bf16_f32";
   case SpirvSemanticOpcode::return_value:
     return "return";
   }

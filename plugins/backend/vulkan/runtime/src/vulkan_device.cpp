@@ -313,10 +313,45 @@ VulkanDeviceContext::initialize(const mf_vulkan_capability_profile_v1& profile) 
     enabled12.pNext = &enabled13;
     enabled12.timelineSemaphore = VK_TRUE;
     enabled12.bufferDeviceAddress = VK_TRUE;
+    // Lowered kernels reach for wider arithmetic (f64 divide/sqrt double
+    // paths, the expf double algorithm, and 16-bit storage for half/short
+    // buffers), so every required feature is queried and enabled up front
+    // where the adapter provides it.
+    VkPhysicalDevice16BitStorageFeatures enabled16{};
+    enabled16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceShaderFloat16Int8Features enabled_float16{};
+    enabled_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    enabled12.pNext = &enabled16;
+    enabled16.pNext = &enabled_float16;
+    enabled_float16.pNext = &enabled13;
+    VkPhysicalDeviceVulkan12Features queried12{};
+    queried12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan13Features queried13{};
+    queried13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    queried12.pNext = &queried13;
+    VkPhysicalDevice16BitStorageFeatures queried16{};
+    queried16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceShaderFloat16Int8Features queried_float16{};
+    queried_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    queried12.pNext = &queried16;
+    queried16.pNext = &queried_float16;
+    queried_float16.pNext = &queried13;
+    VkPhysicalDeviceFeatures2 queried{};
+    queried.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    queried.pNext = &queried12;
+    vkGetPhysicalDeviceFeatures2(physical_device_, &queried);
+    enabled12.bufferDeviceAddress = queried12.bufferDeviceAddress;
+    enabled16.storageBuffer16BitAccess = queried16.storageBuffer16BitAccess;
+    enabled_float16.shaderFloat16 = queried_float16.shaderFloat16;
+    VkPhysicalDeviceFeatures enabled_core{};
+    enabled_core.shaderInt16 = queried.features.shaderInt16;
+    enabled_core.shaderInt64 = queried.features.shaderInt64;
+    enabled_core.shaderFloat64 = queried.features.shaderFloat64;
 
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.pNext = &enabled12;
+    device_info.pEnabledFeatures = &enabled_core;
     device_info.queueCreateInfoCount = 1U;
     device_info.pQueueCreateInfos = &queue_info;
     const auto device_result = vkCreateDevice(physical_device_, &device_info, nullptr, &device_);

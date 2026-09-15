@@ -205,9 +205,29 @@ Kernel arithmetic_f32_kernel(Opcode opcode, const char* name) {
   return kernel;
 }
 
-Kernel unsupported_f32_kernel() {
-  Kernel kernel = arithmetic_f32_kernel(Opcode::MadRnF32, "unsupported_fma_f32");
-  kernel.operations[16] = op(Opcode::FmaRnF32, 15U, {13U, 14U, 14U});
+Kernel unsupported_semantics_kernel() {
+  // u32 high-multiply has no verified template form and no general-form
+  // lowering, so the kernel must be classified before any emission.
+  Kernel kernel = arithmetic_kernel(Opcode::MultiplyHiU32, "unsupported_high_multiply_u32");
+  kernel.operations[14] = op(Opcode::LoadGlobalU32, 13U, {11U});
+  kernel.operations[15] = op(Opcode::LoadGlobalU32, 14U, {12U});
+  kernel.operations[16] = op(Opcode::MultiplyHiU32, 15U, {13U, 14U});
+  kernel.operations[17] = op(Opcode::StoreGlobalU32, metaflux::compiler::kNoValue, {10U, 15U});
+  return kernel;
+}
+
+Kernel general_exp_f32_kernel() {
+  // One f32 input through the bit-exact expf general lowering: no verified
+  // template form matches, so the kernel exercises the general emitter with
+  // the 32-bit word scale construction and the fused reduction.
+  Kernel kernel = arithmetic_kernel(Opcode::ExpF32, "general_exp_f32");
+  kernel.registers[13].kind = ValueKind::F32;
+  kernel.registers[14].kind = ValueKind::F32;
+  kernel.registers[15].kind = ValueKind::F32;
+  kernel.operations[14] = op(Opcode::LoadGlobalF32, 13U, {11U});
+  kernel.operations[15] = op(Opcode::LoadGlobalF32, 14U, {12U});
+  kernel.operations[16] = op(Opcode::ExpF32, 15U, {13U});
+  kernel.operations[17] = op(Opcode::StoreGlobalF32, metaflux::compiler::kNoValue, {10U, 15U});
   return kernel;
 }
 
@@ -830,6 +850,7 @@ bool independently_validates_spirv() {
          validate(arithmetic_f32_kernel(Opcode::MadRnF32, "mad_f32")) &&
          validate(conversion_kernel(Opcode::ConvertRnF32U32, "convert_f32_u32")) &&
          validate(conversion_kernel(Opcode::ConvertRziU32F32, "convert_u32_f32")) &&
+         validate(general_exp_f32_kernel()) &&
          validate(predicate_f32_kernel()) && validate(predicate_ge_u32_kernel()) &&
          validate(predicate_eq_u32_kernel());
 #else
@@ -838,8 +859,40 @@ bool independently_validates_spirv() {
 #endif
 }
 
+bool valid_general_exp_lowering() {
+  // The general expf lowering must compile through MLIR/SPIR-V and carry
+  // the 32-bit word scale construction: the 64-bit integer packing it
+  // replaces is corrupted by software-emulated i64 pipelines, so the
+  // emitted module must reassemble the scale from i32 words only.
+  SpirvLoweredModule module{};
+  const auto result = metaflux::backend::vulkan::lower_kernel(
+      general_exp_f32_kernel(), target(), {8U, 1U, 1U}, &module);
+  const bool valid =
+      result.status == LoweringStatus::success && module.instructions.size() == 19U &&
+      module.instructions[14].opcode == SpirvSemanticOpcode::load_global_f32 &&
+      module.instructions[16].opcode == SpirvSemanticOpcode::exp_f32 &&
+      module.instructions[17].opcode == SpirvSemanticOpcode::store_global_f32 &&
+      module.mlir_text.find("spirv.CompositeConstruct") != std::string::npos &&
+      module.mlir_text.find("Fma") == std::string::npos &&
+      module.spirv_binary.size() > 5U && module.spirv_binary[0] == 0x07230203U;
+  if (!valid) {
+    std::cerr << "Vulkan general exp lowering failure: status="
+              << metaflux::backend::vulkan::lowering_status_string(result.status)
+              << " diagnostic=" << result.diagnostic << " instructions="
+              << module.instructions.size() << " spirv-words=" << module.spirv_binary.size()
+              << '\n';
+    if (!module.mlir_text.empty()) {
+      std::cerr << module.mlir_text << '\n';
+    }
+  }
+  if (std::getenv("MF_DUMP_EXP_MLIR") != nullptr && !module.mlir_text.empty()) {
+    std::cout << module.mlir_text << '\n';
+  }
+  return valid;
+}
+
 bool unsupported_semantics_fail_before_emission() {
-  auto kernel = unsupported_f32_kernel();
+  auto kernel = unsupported_semantics_kernel();
   SpirvLoweredModule module{};
   const auto result = metaflux::backend::vulkan::lower_kernel(
       kernel, target(), {8U, 1U, 1U}, &module);
@@ -951,6 +1004,10 @@ int main() {
   }
   if (!valid_eq_u32_predicate_lowering()) {
     std::cerr << "Vulkan lowering stage failed: eq-u32-predicate\n";
+    return 1;
+  }
+  if (!valid_general_exp_lowering()) {
+    std::cerr << "Vulkan lowering stage failed: general-exp\n";
     return 1;
   }
   if (!independently_validates_spirv()) {
