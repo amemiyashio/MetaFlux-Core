@@ -76,3 +76,26 @@ The pinned stock PyTorch CUDA profile supports `bfloat16` and `float16` data typ
 - Verified bit-exact across interpreter, cold-jit, warm-jit, and AOT
   execution modes on the CPU frontier. Vulkan-route qualification remains
   open for later slices.
+
+### iteration-0006 slice (2026-09-15): physical-device Vulkan acceptance entry
+
+- Added `tests/compatibility/run_llm_vulkan_acceptance.py`, the repeatable
+  `llm-vulkan-acceptance` Exit Gate check. It bootstraps itself into the
+  pinned baseline torch environment (`nix develop .#pytorch-baseline`,
+  guarded by a torch-version probe plus the `MF_ACCEPTANCE_REEXEC` marker
+  against recursion), resolves the Nix-provisioned RADV ICD through
+  `nix build .#vulkan-runtime` into `VK_DRIVER_FILES` (decision-0041), and
+  invokes `run_pytorch_cuda_cpu_frontier.py` once per corpus row with
+  `--execution-mode interpreter` under `METAFLUX_VULKAN_EXECUTION=1`.
+- Each row must exit 0 with a top-level `result == "complete"` and carry
+  daemon launch evidence whose `daemon_executions` records are all
+  `executor == "vulkan-execution"` (zero CPU fallback). The gate exits
+  non-zero on any drift and summarizes only the failing row's output tail,
+  so the check stays honestly repeatable from a fixed argv.
+- Verification on the physical adapter (AMD Radeon 780M Graphics
+  (RADV PHOENIX), driver `radv`): the fixed argv
+  `nix develop .#pytorch-baseline --ignore-environment --keep HOME --keep USER --command python3 -B tests/compatibility/run_llm_vulkan_acceptance.py`
+  exits 0 with all ten rows — `sdpa-f32`, `sdpa-bf16`, `sdpa-f16`,
+  `rope-f32`, `rope-bf16`, `rope-f16`, `layernorm-f16`, `layernorm-bf16`,
+  `rmsnorm-f16`, `rmsnorm-bf16` — bit-exact against their frozen oracles
+  and all 16 daemon launches executed on the `vulkan-execution` route.
