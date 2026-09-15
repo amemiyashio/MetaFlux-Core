@@ -2,10 +2,10 @@
 id: work-item-0.2.0.4
 delivery: 0.2.0.4
 milestone: milestone-0.2.0.0
-status: Active
+status: Complete
 area: compatibility
 depends_on: [work-item-0.2.0.3]
-updated: 2026-09-15
+updated: 2026-09-16
 ---
 
 # PyTorch CUDA LLM & Transformer Operator Intake
