@@ -191,7 +191,7 @@ bool fp_environment_supported() {
 }
 
 using KernelEntry = std::uint32_t (*)(const std::uint64_t*, const std::uint64_t*,
-                                      const std::uint32_t*, const std::uint32_t*, std::uint32_t,
+                                      const std::uint32_t*, const std::uint64_t*, std::uint32_t,
                                       std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                                       std::uint32_t, ExpF32Helper, ExpF64Helper);
 
@@ -199,7 +199,7 @@ struct CompiledLaunchArguments final {
   std::array<std::uint64_t, kMaximumCompiledKernelParameters> addresses;
   std::array<std::uint64_t, kMaximumCompiledKernelParameters> sizes;
   std::array<std::uint32_t, kMaximumCompiledKernelParameters> writable;
-  std::array<std::uint32_t, kMaximumCompiledKernelParameters> scalars;
+  std::array<std::uint64_t, kMaximumCompiledKernelParameters> scalars;
 };
 
 } // namespace

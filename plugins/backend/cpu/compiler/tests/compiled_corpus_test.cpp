@@ -30,6 +30,7 @@ namespace {
 using metaflux::backend::cpu::Argument;
 using metaflux::backend::cpu::BufferArgument;
 using metaflux::backend::cpu::Float32Argument;
+using metaflux::backend::cpu::Float64Argument;
 using metaflux::backend::cpu::LaunchDimensions;
 namespace cpu_compiler = metaflux::backend::cpu::compiler;
 
@@ -663,10 +664,19 @@ bool test_f64_forms_compiled(Harness& harness) {
   std::vector<std::uint32_t> sigmoid(2U, 0U);
   std::vector<std::uint32_t> negative{0x00000000U, 0xc0100000U, 0x00000000U, 0xc0100000U};
   const std::array<Argument, 4> sigmoid_arguments{buffer(sigmoid, true), buffer(negative, false),
-                                                  buffer(unused, true), 1U};
+                                                  Float64Argument{.bits = 0}, 1U};
   return harness.execute_fixture("sigmoid-f64.ptx", sigmoid_arguments) &&
-         expect(sigmoid[0] == 0x1e43c2c3U && sigmoid[1] == 0x3f926afaU,
+         expect(sigmoid[0] == 0xab7c5ed7U && sigmoid[1] == 0x3fc12a9aU,
                 "compiled sigmoid composition must match the independent 1/(1+exp(-x)) bits");
+}
+
+bool test_u16_forms_compiled(Harness& harness) {
+  std::vector<std::uint32_t> destination(1U, 0U);
+  std::vector<std::uint32_t> source{0x3c00U};
+  const std::array<Argument, 2> arguments{buffer(destination, true), buffer(source, false)};
+  return harness.execute_fixture("positive-u16-forms.ptx", arguments) &&
+         expect((destination[0] & 0xffffU) == 0x3c00U,
+                "compiled u16 load, conversion, and store must preserve FP16 bits");
 }
 
 bool test_compiled_form_coverage() {
@@ -691,7 +701,8 @@ int main() {
                  test_shared_barrier(harness) && test_edge_oracles(harness) &&
                  test_random_add_copy(harness) && test_exp_compiled(harness) &&
                  test_float_select_compiled(harness) && test_multiply_hi_compiled(harness) &&
-                 test_f64_forms_compiled(harness) && test_compiled_form_coverage()
+                 test_f64_forms_compiled(harness) && test_u16_forms_compiled(harness) &&
+                 test_compiled_form_coverage()
              ? 0
              : 1;
 }

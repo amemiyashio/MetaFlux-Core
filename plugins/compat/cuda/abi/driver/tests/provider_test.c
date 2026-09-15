@@ -2393,6 +2393,155 @@ int main(void) {
             mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_ARTIFACT) == UINT32_C(0),
         127);
   }
+  {
+    /* Test FP16/BF16 and extended opcodes 47 through 61 */
+    uint8_t payload_buf[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1U] = {0};
+    mf_client_kernel_request_v1* req = (mf_client_kernel_request_v1*)payload_buf;
+    CUdeviceptr dev_out = 0, dev_in1 = 0, dev_in2 = 0, dev_in3 = 0;
+    CUcontext test_ctx = 0;
+    CUmodule test_mod = 0;
+    CUfunction test_func = 0;
+    uint32_t count_val = 4;
+    uint32_t desc_matmul[11] = {4, 0, 0, 2, 2, 2, 2, 2, 2, 0x3f800000, 0};
+    uint32_t desc_sdpa[8] = {1, 1, 4, 4, 4, 0, 0x3f800000, 0};
+    uint32_t desc_rope[4] = {1, 4, 1, 4};
+    uint32_t desc_layernorm[3] = {2, 4, 0x3c000000};
+    uint32_t desc_rmsnorm[3] = {2, 4, 0x3c000000};
+    uint32_t op_code = 0;
+
+    mf_cuda_provider_test_reset_v1();
+    MF_TEST_REQUIRE(
+        setenv("CUDA_VISIBLE_DEVICES", "0", 1) == 0 &&
+            mf_cuda_provider_test_install_transport_v1(&transport) == 0 &&
+            cuInit(UINT32_C(0)) == CUDA_SUCCESS &&
+            cuDeviceGet(&device, 0) == CUDA_SUCCESS &&
+            cuCtxCreate_v2(&test_ctx, UINT32_C(0), device) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&dev_out, 64) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&dev_in1, 64) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&dev_in2, 64) == CUDA_SUCCESS &&
+            cuMemAlloc_v2(&dev_in3, 64) == CUDA_SUCCESS,
+        250);
+
+    for (op_code = 47; op_code <= 61; ++op_code) {
+      void* launch_params[14] = {0};
+      uint32_t i = 0;
+      mf_client_kernel_request_init_v1(
+          req, MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+          op_code,
+          MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+          sizeof(payload_buf));
+      payload_buf[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1] = UINT8_C(0x7f);
+
+      const char* func_name = "test_op_func";
+      if (op_code == 51) {
+        func_name = "metaflux_cublas_hgemm_bf16";
+      }
+
+      MF_TEST_REQUIRE(cuModuleLoadData(&test_mod, payload_buf) == CUDA_SUCCESS, 251);
+      MF_TEST_REQUIRE(cuModuleGetFunction(&test_func, test_mod, func_name) == CUDA_SUCCESS, 252);
+
+      if (op_code == 47 || op_code == 48 || op_code == 49 || op_code == 50) {
+        /* Elementwise ADD / MUL (F16 / BF16) */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        launch_params[3] = &count_val;
+      } else if (op_code == 51) {
+        /* MATMUL BF16 */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        for (i = 0; i < 11; ++i) {
+          launch_params[3 + i] = &desc_matmul[i];
+        }
+      } else if (op_code == 52 || op_code == 53 || op_code == 54) {
+        /* SDPA (F32 / F16 / BF16) */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        launch_params[3] = &dev_in3;
+        for (i = 0; i < 8; ++i) {
+          launch_params[4 + i] = &desc_sdpa[i];
+        }
+      } else if (op_code == 55 || op_code == 56 || op_code == 57) {
+        /* ROPE (F32 / F16 / BF16) */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        launch_params[3] = &dev_in3;
+        for (i = 0; i < 4; ++i) {
+          launch_params[4 + i] = &desc_rope[i];
+        }
+      } else if (op_code == 58 || op_code == 59) {
+        /* LayerNorm (F16 / BF16) */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        launch_params[3] = &dev_in3;
+        for (i = 0; i < 3; ++i) {
+          launch_params[4 + i] = &desc_layernorm[i];
+        }
+      } else if (op_code == 60 || op_code == 61) {
+        /* RMSNorm (F16 / BF16) */
+        launch_params[0] = &dev_out;
+        launch_params[1] = &dev_in1;
+        launch_params[2] = &dev_in2;
+        for (i = 0; i < 3; ++i) {
+          launch_params[3 + i] = &desc_rmsnorm[i];
+        }
+      }
+
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(test_func, 1, 1, 1, 8, 8, 1, 0, (CUstream)0, launch_params, (void**)0) ==
+              CUDA_SUCCESS,
+          253);
+      MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 254);
+      MF_TEST_REQUIRE(cuModuleUnload(test_mod) == CUDA_SUCCESS, 255);
+    }
+
+    /* Test alignment check: 2-byte aligned vs 1-byte misaligned for FP16 opcode 47 */
+    {
+      void* align_params[4] = {0};
+      CUdeviceptr misaligned_out = dev_out + 1;
+      CUdeviceptr half_aligned_out = dev_out + 2;
+
+      mf_client_kernel_request_init_v1(
+          req, MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+          MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1,
+          MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+          sizeof(payload_buf));
+      payload_buf[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1] = UINT8_C(0x7f);
+
+      MF_TEST_REQUIRE(cuModuleLoadData(&test_mod, payload_buf) == CUDA_SUCCESS, 256);
+      MF_TEST_REQUIRE(cuModuleGetFunction(&test_func, test_mod, "test_align_func") == CUDA_SUCCESS, 257);
+
+      /* Odd byte offset should fail for half precision (requires 2-byte alignment) */
+      align_params[0] = &misaligned_out;
+      align_params[1] = &dev_in1;
+      align_params[2] = &dev_in2;
+      align_params[3] = &count_val;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(test_func, 1, 1, 1, 8, 8, 1, 0, (CUstream)0, align_params, (void**)0) ==
+              CUDA_ERROR_INVALID_VALUE,
+          258);
+
+      /* 2-byte aligned offset (dev_out + 2) should succeed for FP16 */
+      align_params[0] = &half_aligned_out;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(test_func, 1, 1, 1, 8, 8, 1, 0, (CUstream)0, align_params, (void**)0) ==
+              CUDA_SUCCESS,
+          259);
+      MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 260);
+      MF_TEST_REQUIRE(cuModuleUnload(test_mod) == CUDA_SUCCESS, 261);
+    }
+
+    MF_TEST_REQUIRE(cuMemFree_v2(dev_in3) == CUDA_SUCCESS &&
+                        cuMemFree_v2(dev_in2) == CUDA_SUCCESS &&
+                        cuMemFree_v2(dev_in1) == CUDA_SUCCESS &&
+                        cuMemFree_v2(dev_out) == CUDA_SUCCESS &&
+                        cuCtxDestroy_v2(test_ctx) == CUDA_SUCCESS,
+                    262);
+  }
   context = (CUcontext)0;
   module = (CUmodule)0;
   function = (CUfunction)0;

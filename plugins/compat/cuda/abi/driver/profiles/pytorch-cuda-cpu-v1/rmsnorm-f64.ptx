@@ -61,8 +61,7 @@
 
   add.rn.f64 %f14, %f11, %f12;
   add.rn.f64 %f15, %f14, %f13;
-  mov.u32 %r10, 3;
-  cvt.rn.f64.u32 %f6, %r10;
+  cvt.rn.f64.u32 %f6, %r0;
   div.rn.f64 %f16, %f15, %f6;
 
   add.rn.f64 %f17, %f16, %f0;
@@ -74,6 +73,10 @@
   mul.rn.f64 %f23, %f2, %f21;
   mul.rn.f64 %f24, %f3, %f21;
 
+  mov.u32 %r11, 0;
+  setp.eq.u32 %p1, %r1, %r11;
+  setp.eq.u32 %p2, %r2, %r11;
+
   add.u64 %rd13, %rd2, %rd7;
   add.u64 %rd14, %rd2, %rd8;
   add.u64 %rd15, %rd2, %rd9;
@@ -82,9 +85,13 @@
   ld.global.f64 %f26, [%rd14];
   ld.global.f64 %f27, [%rd15];
 
-  mul.rn.f64 %f31, %f22, %f25;
-  mul.rn.f64 %f32, %f23, %f26;
-  mul.rn.f64 %f33, %f24, %f27;
+  selp.f64 %f28, %f20, %f25, %p1;
+  selp.f64 %f29, %f20, %f26, %p1;
+  selp.f64 %f30, %f20, %f27, %p1;
+
+  mul.rn.f64 %f31, %f22, %f28;
+  mul.rn.f64 %f32, %f23, %f29;
+  mul.rn.f64 %f33, %f24, %f30;
 
   add.u64 %rd16, %rd3, %rd7;
   add.u64 %rd17, %rd3, %rd8;
@@ -94,9 +101,15 @@
   ld.global.f64 %f35, [%rd17];
   ld.global.f64 %f36, [%rd18];
 
-  add.rn.f64 %f41, %f31, %f34;
-  add.rn.f64 %f42, %f32, %f35;
-  add.rn.f64 %f43, %f33, %f36;
+  cvt.rn.f64.u32 %f37, %r11;
+
+  selp.f64 %f38, %f37, %f34, %p2;
+  selp.f64 %f39, %f37, %f35, %p2;
+  selp.f64 %f40, %f37, %f36, %p2;
+
+  add.rn.f64 %f41, %f31, %f38;
+  add.rn.f64 %f42, %f32, %f39;
+  add.rn.f64 %f43, %f33, %f40;
 
   add.u64 %rd19, %rd6, %rd7;
   add.u64 %rd20, %rd6, %rd8;

@@ -57,8 +57,7 @@
 
   add.rn.f32 %f4, %f1, %f2;
   add.rn.f32 %f5, %f4, %f3;
-  mov.u32 %r10, 3;
-  cvt.rn.f32.u32 %f6, %r10;
+  cvt.rn.f32.u32 %f6, %r0;
   div.rn.f32 %f7, %f5, %f6;
 
   sub.rn.f32 %f8, %f1, %f7;
@@ -76,11 +75,10 @@
   add.rn.f32 %f17, %f16, %f0;
   sqrt.rn.f32 %f18, %f17;
   div.rn.f32 %f20, %f6, %f6;
-  div.rn.f32 %f21, %f20, %f18;
 
-  mul.rn.f32 %f22, %f8, %f21;
-  mul.rn.f32 %f23, %f9, %f21;
-  mul.rn.f32 %f24, %f10, %f21;
+  div.rn.f32 %f22, %f8, %f18;
+  div.rn.f32 %f23, %f9, %f18;
+  div.rn.f32 %f24, %f10, %f18;
 
   mov.u32 %r11, 0;
   setp.eq.u32 %p1, %r1, %r11;

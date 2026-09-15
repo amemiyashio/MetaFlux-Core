@@ -116,6 +116,7 @@ enum class Opcode : std::uint32_t {
   SetPredicateGtS32,
   SelectU32,
   SelectF32,
+  SelectF64,
   BranchIf,
   LoadGlobalU32,
   StoreGlobalU32,

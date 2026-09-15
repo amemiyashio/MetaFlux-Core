@@ -974,6 +974,8 @@ private:
       parse_select(opcode);
     } else if (opcode.text == "selp.f32") {
       parse_select_f32(opcode);
+    } else if (opcode.text == "selp.f64") {
+      parse_select_f64(opcode);
     } else if (opcode.text == "st.global.u8") {
       parse_store_memory(opcode, Opcode::StoreGlobalU8, DeclaredRegisterKind::B64,
                          ValueKind::GlobalAddress, DeclaredRegisterKind::B32, ValueKind::U32,
@@ -1259,6 +1261,23 @@ private:
     if (!failed_ && result.has_value() && true_value.has_value() && false_value.has_value() &&
         predicate.has_value()) {
       add_operation(Opcode::SelectF32, result->index,
+                    {true_value->index, false_value->index, predicate->index}, 0, false,
+                    opcode.location);
+    }
+  }
+
+  void parse_select_f64(const Token& opcode) {
+    const auto result = take_result(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto true_value = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto false_value = take_source(DeclaredRegisterKind::F64, ValueKind::F64);
+    comma();
+    const auto predicate = take_source(DeclaredRegisterKind::Predicate, ValueKind::Predicate);
+    semicolon();
+    if (!failed_ && result.has_value() && true_value.has_value() && false_value.has_value() &&
+        predicate.has_value()) {
+      add_operation(Opcode::SelectF64, result->index,
                     {true_value->index, false_value->index, predicate->index}, 0, false,
                     opcode.location);
     }

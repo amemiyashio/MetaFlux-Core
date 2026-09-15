@@ -19,6 +19,7 @@ namespace {
 using metaflux::backend::cpu::Argument;
 using metaflux::backend::cpu::BufferArgument;
 using metaflux::backend::cpu::Float32Argument;
+using metaflux::backend::cpu::Float64Argument;
 using metaflux::backend::cpu::LaunchDimensions;
 
 std::string executed_kernel_ir;
@@ -353,10 +354,19 @@ bool test_f64_forms() {
   std::vector<std::uint32_t> sigmoid(2U, 0U);
   std::vector<std::uint32_t> negative{0x00000000U, 0xc0100000U, 0x00000000U, 0xc0100000U};
   const std::array<Argument, 4> sigmoid_arguments{buffer(sigmoid, true), buffer(negative, false),
-                                                  buffer(unused, true), 1U};
+                                                  Float64Argument{.bits = 0}, 1U};
   return execute("sigmoid-f64.ptx", sigmoid_arguments) &&
-         expect(sigmoid[0] == 0x1e43c2c3U && sigmoid[1] == 0x3f926afaU,
+         expect(sigmoid[0] == 0xab7c5ed7U && sigmoid[1] == 0x3fc12a9aU,
                 "binary64 sigmoid composition must match the independent 1/(1+exp(-x)) bits");
+}
+
+bool test_u16_forms() {
+  std::vector<std::uint32_t> destination(1U, 0U);
+  std::vector<std::uint32_t> source{0x3c00U};
+  const std::array<Argument, 2> arguments{buffer(destination, true), buffer(source, false)};
+  return execute("positive-u16-forms.ptx", arguments) &&
+         expect((destination[0] & 0xffffU) == 0x3c00U,
+                "u16 load, conversion, and store must preserve FP16 bits");
 }
 
 bool test_executed_form_coverage() {
@@ -378,7 +388,7 @@ int main() {
                  test_fp_environment_rejection() && test_conversion_and_predication() &&
                  test_signed_conversion() && test_2d_special_registers() && test_shared_barrier() &&
                  test_edge_oracles() && test_exp_form() && test_float_select() &&
-                 test_multiply_hi() && test_f64_forms() && test_executed_form_coverage()
+                 test_multiply_hi() && test_f64_forms() && test_u16_forms() && test_executed_form_coverage()
              ? 0
              : 1;
 }

@@ -119,6 +119,8 @@ OperationContract operation_contract(Opcode opcode) {
     return {true, U32, {U32, U32, Predicate}, 3};
   case SelectF32:
     return {true, F32, {F32, F32, Predicate}, 3};
+  case SelectF64:
+    return {true, F64, {F64, F64, Predicate}, 3};
   case BranchIf:
     return {false, U32, {Predicate, U32, U32}, 1};
   case LoadGlobalU32:
@@ -342,6 +344,8 @@ std::string_view opcode_name(Opcode opcode) noexcept {
     return "select_u32";
   case SelectF32:
     return "select_f32";
+  case SelectF64:
+    return "select_f64";
   case BranchIf:
     return "branch_if";
   case LoadGlobalU32:

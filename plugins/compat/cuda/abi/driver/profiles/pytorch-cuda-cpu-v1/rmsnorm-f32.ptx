@@ -61,8 +61,7 @@
 
   add.rn.f32 %f14, %f11, %f12;
   add.rn.f32 %f15, %f14, %f13;
-  mov.u32 %r10, 3;
-  cvt.rn.f32.u32 %f6, %r10;
+  cvt.rn.f32.u32 %f6, %r0;
   div.rn.f32 %f16, %f15, %f6;
 
   add.rn.f32 %f17, %f16, %f0;

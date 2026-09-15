@@ -210,6 +210,10 @@ bool uses_floating_point(const Kernel& kernel) {
     case Opcode::ExpF64:
     case Opcode::LoadGlobalF64:
     case Opcode::StoreGlobalF64:
+    case Opcode::SelectF32:
+    case Opcode::SelectF64:
+    case Opcode::ConvertRnF32U16:
+    case Opcode::ConvertRnU16F32:
       return true;
     default:
       return false;
@@ -790,7 +794,7 @@ private:
 
   void emit_elementwise_lane_loop(const EntryState& state, const ElementwisePlan& plan,
                                   std::string_view block_coordinate_x) {
-    const auto count_pointer = gep_constant("%scalars", plan.count_parameter, "i32");
+    const auto count_pointer = gep_constant("%scalars", plan.count_parameter, "i64");
     const auto count = load(count_pointer, "i32");
     const auto start = binary("mul", block_coordinate_x, "%block_x", "i32");
     const auto starts_before_end = compare("ult", start, count, "i32");
@@ -1188,18 +1192,18 @@ private:
         result = splat_scalar(state.zero_i64, "i64");
         break;
       case Opcode::LoadParameterU32: {
-        const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+        const auto pointer = gep_constant("%scalars", operation.attribute, "i64");
         result = splat_scalar(load(pointer, "i32", &operation), "i32");
         break;
       }
       case Opcode::LoadParameterF32: {
-        const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+        const auto pointer = gep_constant("%scalars", operation.attribute, "i64");
         const auto bits = load(pointer, "i32", &operation);
         result = splat_scalar(cast("bitcast", bits, "i32", "f32", &operation), "f32");
         break;
       }
       case Opcode::LoadParameterF64: {
-        const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+        const auto pointer = gep_constant("%scalars", operation.attribute, "f64");
         result = splat_scalar(load(pointer, "f64", &operation), "f64");
         break;
       }
@@ -1403,6 +1407,10 @@ private:
         break;
       case Opcode::SelectF32:
         result = select(vinput(2U), vinput(0U), vinput(1U), vtype("f32"), &operation,
+                        vtype("i1"));
+        break;
+      case Opcode::SelectF64:
+        result = select(vinput(2U), vinput(0U), vinput(1U), vtype("f64"), &operation,
                         vtype("i1"));
         break;
       default:
@@ -1798,18 +1806,18 @@ private:
       result = state.zero_i64;
       break;
     case Opcode::LoadParameterU32: {
-      const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+      const auto pointer = gep_constant("%scalars", operation.attribute, "i64");
       result = load(pointer, "i32", &operation);
       break;
     }
     case Opcode::LoadParameterF32: {
-      const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+      const auto pointer = gep_constant("%scalars", operation.attribute, "i64");
       const auto bits = load(pointer, "i32", &operation);
       result = cast("bitcast", bits, "i32", "f32", &operation);
       break;
     }
     case Opcode::LoadParameterF64: {
-      const auto pointer = gep_constant("%scalars", operation.attribute, "i32");
+      const auto pointer = gep_constant("%scalars", operation.attribute, "f64");
       result = load(pointer, "f64", &operation);
       break;
     }
@@ -2017,6 +2025,9 @@ private:
       break;
     case Opcode::SelectF32:
       result = select(input(2U), input(0U), input(1U), "f32", &operation);
+      break;
+    case Opcode::SelectF64:
+      result = select(input(2U), input(0U), input(1U), "f64", &operation);
       break;
     case Opcode::ConvertRnF32U16: {
       const auto u16_val = cast("trunc", input(0U), "i32", "i16", &operation);
