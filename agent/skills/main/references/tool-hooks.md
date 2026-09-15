@@ -1,7 +1,11 @@
 # Tool Hooks
 
-The project [.codex/hooks.json](../../../../.codex/hooks.json) connects the
-current Codex lifecycle to [tool_gate.py](../scripts/tool_gate.py). Use this
+The canonical entry hook construct lives in
+[agent/hooks/hooks.json](../../../hooks/hooks.json): every session, subagent,
+and post-compact continuation reads the [$main](../SKILL.md) skill entrypoint
+first. The project [.codex/hooks.json](../../../../.codex/hooks.json) mirrors
+that construct for the current Codex lifecycle and connects it to
+[tool_gate.py](../scripts/tool_gate.py). Use this
 reference when enabling hooks or diagnosing a tool call stopped before execution.
 The optional gate provides workflow hints for supported calls. It is not a
 required write approval layer; project configuration leaves PreToolUse disabled

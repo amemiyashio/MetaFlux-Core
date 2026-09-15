@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Universal repository entry hook for MetaFlux-Core.
+#
+# Any harness (Codex, Claude, ZCode, or any other agent runtime) wires its
+# session-start / subagent-start lifecycle event to this single script. It
+# emits the [$main](agent/skills/main/SKILL.md) skill entrypoint reminder
+# through agent/skills/main/scripts/tool_gate.py without creating or
+# replacing an operation. It orients entry; it approves no writes.
+#
+# See agent/hooks/README.md for the per-harness wiring table.
+set -euo pipefail
+
+reference_root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+cd "$reference_root"
+
+# Harnesses pipe their lifecycle event JSON on stdin. When no payload is
+# provided (interactive manual runs, /dev/null), default to a SessionStart
+# reminder payload; SessionStart handling only emits the main-skill notice
+# and never binds writes.
+input=""
+if [ ! -t 0 ]; then
+  input=$(cat) || input=""
+fi
+if [ -z "$input" ]; then
+  input='{"hook_event_name":"SessionStart","session_id":"agent-hooks-entry","turn_id":"agent-hooks-entry"}'
+fi
+printf '%s' "$input" | nix develop . --ignore-environment --keep HOME --keep USER \
+  --command python3 -B agent/skills/main/scripts/tool_gate.py --root "$reference_root"
