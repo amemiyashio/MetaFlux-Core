@@ -45,10 +45,11 @@ constexpr std::uint32_t kMeasuredRuns = 8U;
 constexpr std::uint32_t kPushConstantBytes = 16U;
 constexpr double kRelativeTolerance = 1.0e-4;
 
-// GEMM (square, row-major): M = N = K.
+// GEMM (square, row-major): M = N = K. kGemmTile must match the BM/BN
+// workgroup tile in shaders/gemm.comp.
 constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U};
 constexpr std::uint32_t kGemmMaxDim = 4096U;
-constexpr std::uint32_t kGemmTile = 16U;
+constexpr std::uint32_t kGemmTile = 128U;
 
 // Single-head flash-style SDPA.
 constexpr std::uint32_t kSdpaSeqs[] = {512U, 1024U};
