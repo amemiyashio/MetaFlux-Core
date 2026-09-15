@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0033",
+  "epoch": "epoch-0034",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -61,7 +61,7 @@
     {
       "id": "lane-pytorch-cuda-llm-operators",
       "work_item": "work-item-0.2.0.4",
-      "iteration": "iteration-0006",
+      "iteration": "iteration-0004",
       "outcome": "Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer operator families, including bfloat16/float16 half-precision data types, Scaled Dot-Product Attention (SDPA), Rotary Position Embedding (RoPE), and Fused RMSNorm/LayerNorm across CPU and Vulkan GPU execution routes.",
       "status": "active",
       "depends_on": [

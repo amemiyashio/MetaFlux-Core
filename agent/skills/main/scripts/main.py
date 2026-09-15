@@ -168,7 +168,8 @@ def handoff_guidance(state: dict[str, Any]) -> str:
     if isinstance(handoff, dict) and isinstance(handoff.get("required_context"), dict):
         return ("waiting-for-context: reuse or supply the exact application context "
                 + compact_json(handoff["required_context"]) +
-                "; no checks, compilation, or repository edits are scheduled")
+                "; with standing continuation consume it immediately via begin; the record itself "
+                "schedules no checks, compilation, or repository edits")
     return "record the structured handoff, then wait for an application-supplied exact context"
 
 

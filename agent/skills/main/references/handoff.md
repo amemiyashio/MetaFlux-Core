@@ -11,9 +11,12 @@ delivery/publication boundary. It includes the committed source, the exact
 next base, and (for product work) the application-owned Epoch/Batch/Iteration/
 lane assignment. This is an observable waiting state, not a completed Goal or
 a scheduler. Reuse an already supplied matching context; otherwise the
-application must supply one. The controller never manufactures a branch,
-worktree, clone, application task or agent context. A Batch close does not
-complete its milestone or advance Epoch.
+application must supply one. When the application owner grants standing
+continuation, the same session consumes each recorded context immediately at
+the delivery boundary and proceeds without manufacturing a context; an explicit
+user limit or revocation ends that loop. The controller never manufactures a
+branch, worktree, clone, application task or agent context. A Batch close does
+not complete its milestone or advance Epoch.
 
 `main.py step handoff --payload-json '{}'` validates or records the structured
 handoff. A waiting record is immutable and does not run checks, compile, edit

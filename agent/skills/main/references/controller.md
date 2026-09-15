@@ -54,7 +54,8 @@ the repository neither activates that trust nor proves model comprehension.
 
 The `waiting-for-context` state is the durable post-delivery boundary. Its
 handoff record binds the source operation and committed tip to one exact
-application-owned next context. Inspection exposes that context and explicitly
-states that no checks, compilation or repository edits are scheduled. Only a
-matching application request can begin the next operation; Epoch governance is
-the sole explicit supersession path.
+application-owned next context. Inspection exposes that context and states that
+the record itself schedules no checks, compilation or repository edits. Only a
+matching application request can begin the next operation; under standing
+continuation that request is the recorded context consumed immediately by the
+same session. Epoch governance remains the sole explicit supersession path.

@@ -1,12 +1,13 @@
 ---
 status: Current
-updated: 2026-09-10
+updated: 2026-09-15
 ---
 
 # Glossary
 
 | Term | Working meaning | Canonical context |
 | --- | --- | --- |
+| Standing continuation | Application-owner grant letting one session consume each recorded waiting-for-context context immediately and continue the delivery loop | [Standing continuity](../../docs/architecture/agent-execution.md#standing-continuity-decision-0064) |
 | Compatibility provider | Application-facing implementation of an existing ecosystem ABI or management API | [plugins](../../plugins/README.md) |
 | Execution backend | Compiler/runtime implementation for a concrete compute target behind `mf_backend_api_v1` | [backend contract](../../contracts/plugin/backend/v1/README.md) |
 | Client fast path | Small C17 application-side code used by providers for negotiated mappings and steady-state operations | [runtime](../../runtime/README.md) |

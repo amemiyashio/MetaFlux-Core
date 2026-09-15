@@ -321,13 +321,15 @@ next context. Product contexts carry the exact Epoch, Batch, Iteration, lane,
 base, objective and Exit Gate; non-product contexts carry an exact base and a
 reason for application selection.
 
-Inspection exposes the record and says that no checks, compilation, or
-repository edits are scheduled while waiting. `begin` accepts only a matching
-kind, base and assignment, so a stale candidate cannot silently retarget a new
-lane. The controller never allocates a context. Explicit Epoch governance may
-supersede a committed waiting record after preserving its delivery; ordinary
-recovery resumes publication or validates the same handoff without rerunning
-completed evidence.
+Inspection exposes the record and states that the record itself schedules no
+checks, compilation, or repository edits while waiting. `begin` accepts only a
+matching kind, base and assignment, so a stale candidate cannot silently
+retarget a new lane. The controller never allocates a context. Explicit Epoch
+governance may supersede a committed waiting record after preserving its
+delivery; ordinary recovery resumes publication or validates the same handoff
+without rerunning completed evidence. Standing continuation
+([decision-0064](#standing-continuity-decision-0064)) consumes the record
+automatically instead of pausing.
 
 Rationale: the former handoff event changed the ignored operation state to a
 terminal `complete` value and retained only free-form text. The Goal therefore
@@ -340,6 +342,29 @@ Verification exercises automatic handoff creation at local delivery and
 publication, exact context matching and rejection, immutable reinspection,
 post-compact rule reload, and explicit Epoch supersession. It does not invoke a
 product or PyTorch suite while the operation is waiting.
+
+## Standing Continuity (decision-0064)
+
+The application owner may grant standing continuation for a session. Under that
+grant, each delivery/publication boundary still records the structured
+`waiting-for-context` handoff of decision-0063, and the same session immediately
+consumes that recorded context with `begin` at its exact base and assignment,
+continuing the delivery loop without a further per-step request. The record
+remains immutable, context creation remains application-owned (only the
+recorded context is consumed, never an inferred one), and Goal ownership,
+exact matching and guarded delivery are unchanged. An explicit user limit or
+revocation stops the loop at the next boundary.
+
+Rationale: without the grant each boundary paused work until the application
+re-supplied an equivalent context, which added a round trip without changing
+the selected assignment. Consuming the already-recorded context keeps the
+observable waiting boundary and crash-recovery semantics while removing the
+pause.
+
+Verification keeps the decision-0063 invariants (typed record, exact matching,
+immutable reinspection) and adds inspection guidance that names immediate
+consumption under standing continuation while the record itself still
+schedules no checks, compilation, or repository edits.
 
 ## Scope Recovery (decision-0058)
 
