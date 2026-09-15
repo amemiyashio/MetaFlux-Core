@@ -1,0 +1,87 @@
+#version 450
+
+// Single-head flash-style SDPA: O = softmax(Q * K^T * scale) * V with the
+// online (streaming) softmax: per key tile the running row max and denominator
+// are rescaled instead of materializing the full S x S score matrix. One
+// workgroup processes BLOCK_M query rows; axis X lanes cover head_dim, axis Y
+// lanes cover rows. Per-lane partial dot products are reduced through shared
+// memory. FLOP model: 4 * S * S * D (two S x S x D GEMMs: Q K^T and P V).
+
+layout(local_size_x = 64, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer QBuf {
+    float q[];
+};
+
+layout(std430, set = 0, binding = 1) restrict readonly buffer KBuf {
+    float k[];
+};
+
+layout(std430, set = 0, binding = 2) restrict readonly buffer VBuf {
+    float v[];
+};
+
+layout(std430, set = 0, binding = 3) restrict writeonly buffer OBuf {
+    float o[];
+};
+
+layout(push_constant) uniform Push {
+    uint seq;
+    uint dim;
+    float scale;
+} push_constants;
+
+const uint HEAD_DIM = 64U;
+const uint BLOCK_M = 8U;  // query rows per workgroup (axis Y)
+const uint BLOCK_N = 16U; // keys per streamed tile
+
+shared float tile_q[BLOCK_M][HEAD_DIM];
+shared float tile_k[BLOCK_N][HEAD_DIM];
+shared float tile_v[BLOCK_N][HEAD_DIM];
+shared float partial[BLOCK_M][BLOCK_N][HEAD_DIM];
+shared float scores[BLOCK_M][BLOCK_N];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;  // head_dim lane
+    const uint local_row = gl_LocalInvocationID.y;
+    const uint row = gl_WorkGroupID.x * BLOCK_M + local_row;
+    tile_q[local_row][lane] = q[row * HEAD_DIM + lane];
+    // Finite stand-in for -inf: exp(m - m_new) underflows to exactly 0 on the
+    // first tile, so the online rescaling starts from the empty state.
+    float running_max = -1.0e30;
+    float denominator = 0.0;
+    float acc = 0.0;
+    const uint tiles = push_constants.seq / BLOCK_N;
+    for (uint t = 0U; t < tiles; ++t) {
+        for (uint e = gl_LocalInvocationIndex; e < BLOCK_N * HEAD_DIM; e += 512U) {
+            const uint j = e / HEAD_DIM;
+            const uint d = e % HEAD_DIM;
+            tile_k[j][d] = k[(t * BLOCK_N + j) * HEAD_DIM + d];
+            tile_v[j][d] = v[(t * BLOCK_N + j) * HEAD_DIM + d];
+        }
+        barrier();
+        for (uint j = 0U; j < BLOCK_N; ++j) {
+            partial[local_row][j][lane] = tile_q[local_row][lane] * tile_k[j][lane];
+        }
+        barrier();
+        if (lane < BLOCK_N) {
+            float s = 0.0;
+            for (uint d = 0U; d < HEAD_DIM; ++d) {
+                s += partial[local_row][lane][d];
+            }
+            scores[local_row][lane] = s * push_constants.scale;
+        }
+        barrier();
+        for (uint j = 0U; j < BLOCK_N; ++j) {
+            const float s = scores[local_row][j];
+            const float new_max = max(running_max, s);
+            const float correction = exp(running_max - new_max);
+            const float p = exp(s - new_max);
+            denominator = denominator * correction + p;
+            acc = acc * correction + p * tile_v[j][lane];
+            running_max = new_max;
+        }
+        barrier();
+    }
+    o[row * HEAD_DIM + lane] = acc / denominator;
+}

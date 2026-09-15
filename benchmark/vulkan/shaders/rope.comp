@@ -1,0 +1,45 @@
+#version 450
+
+// Memory-bound rotary position embedding over precomputed cos/sin tables held
+// in device buffers. Each adjacent pair (x[2f], x[2f + 1]) at sequence
+// position pos rotates by (cos[pos, f], sin[pos, f]). Dispatch axis X covers
+// 256-pair frequency blocks, axis Y covers sequence positions. Byte model:
+// read x + write y + read cos + read sin = seq * dim * 4 * 3 bytes.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer XBuf {
+    float x[];
+};
+
+layout(std430, set = 0, binding = 1) restrict readonly buffer CosBuf {
+    float cos_tab[];
+};
+
+layout(std430, set = 0, binding = 2) restrict readonly buffer SinBuf {
+    float sin_tab[];
+};
+
+layout(std430, set = 0, binding = 3) restrict writeonly buffer YBuf {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint half_dim;
+    uint seq;
+} push_constants;
+
+void main() {
+    const uint f = gl_GlobalInvocationID.x;
+    const uint pos = gl_GlobalInvocationID.y;
+    if (f >= push_constants.half_dim || pos >= push_constants.seq) {
+        return;
+    }
+    const uint base = pos * (2U * push_constants.half_dim);
+    const float x0 = x[base + 2U * f];
+    const float x1 = x[base + 2U * f + 1U];
+    const float c = cos_tab[pos * push_constants.half_dim + f];
+    const float s = sin_tab[pos * push_constants.half_dim + f];
+    y[base + 2U * f] = x0 * c - x1 * s;
+    y[base + 2U * f + 1U] = x0 * s + x1 * c;
+}

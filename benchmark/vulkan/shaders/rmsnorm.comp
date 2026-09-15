@@ -1,0 +1,54 @@
+#version 450
+
+// Memory-bound RMSNorm without affine weight: y = x * rsqrt(mean(x^2) + eps).
+// One workgroup per row; the row is staged through shared memory so the global
+// traffic is exactly one read plus one write of the row, i.e.
+// rows * hidden * 4 * 2 bytes. MAX_HIDDEN must cover the pushed hidden size.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer XBuf {
+    float x[];
+};
+
+layout(std430, set = 0, binding = 1) restrict writeonly buffer YBuf {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint hidden;
+    float eps;
+} push_constants;
+
+const uint MAX_HIDDEN = 4096U;
+const uint THREADS = 256U;
+
+shared float row_tile[MAX_HIDDEN];
+shared float partial[THREADS];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hidden = push_constants.hidden;
+    float ssq = 0.0;
+    for (uint e = lane; e < hidden; e += THREADS) {
+        const float value = x[row * hidden + e];
+        row_tile[e] = value;
+        ssq += value * value;
+    }
+    partial[lane] = ssq;
+    barrier();
+    if (lane == 0U) {
+        float total = 0.0;
+        for (uint i = 0U; i < THREADS; ++i) {
+            total += partial[i];
+        }
+        partial[0] = inversesqrt(total / float(hidden) + push_constants.eps);
+    }
+    barrier();
+    const float scale = partial[0];
+    for (uint e = lane; e < hidden; e += THREADS) {
+        y[row * hidden + e] = row_tile[e] * scale;
+    }
+}

@@ -1,0 +1,50 @@
+#version 450
+
+// Classic tiled FP32 SGEMM: C[M,N] = A[M,K] * B[K,N], row-major. One 16x16
+// tile of C per workgroup; A and B sub-tiles are staged through shared memory
+// (tile size 16), so each global A/B element is loaded once per workgroup tile
+// row/column and reused by the whole workgroup. FLOP model: 2 * M * N * K.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ABuf {
+    float a[];
+};
+
+layout(std430, set = 0, binding = 1) restrict readonly buffer BBuf {
+    float b[];
+};
+
+layout(std430, set = 0, binding = 2) restrict writeonly buffer CBuf {
+    float c[];
+};
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+} push_constants;
+
+const uint TILE = 16U;
+
+shared float tile_a[TILE][TILE];
+shared float tile_b[TILE][TILE];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint row = gl_WorkGroupID.y * TILE + ty;
+    const uint col = gl_WorkGroupID.x * TILE + tx;
+    float acc = 0.0;
+    const uint tiles = push_constants.k / TILE;
+    for (uint t = 0U; t < tiles; ++t) {
+        tile_a[ty][tx] = a[row * push_constants.k + (t * TILE + tx)];
+        tile_b[ty][tx] = b[(t * TILE + ty) * push_constants.n + col];
+        barrier();
+        for (uint kk = 0U; kk < TILE; ++kk) {
+            acc += tile_a[ty][kk] * tile_b[kk][tx];
+        }
+        barrier();
+    }
+    c[row * push_constants.n + col] = acc;
+}
