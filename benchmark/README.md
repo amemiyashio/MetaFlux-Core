@@ -172,3 +172,29 @@ Measured contributions and rejections behind the final configuration:
   cross-workgroup L2 sharing would raise arithmetic intensity further, but
   128 VGPR wave allocation caps per-thread accumulators at 64 (8x8), and
   co-resident workgroups never hit L2 for each other's A/B tiles on this part.
+
+### Cooperative-matrix (WMMA) investigation (not shipped)
+
+VK_KHR_cooperative_matrix (rev 2) is exposed on the reference 780M with the
+feature enabled for compute, and glslang 16.2.0 compiles GL_KHR_cooperative_matrix
+to SPV_KHR_cooperative_matrix. The route was still rejected for this benchmark,
+on driver-evidence grounds (Mesa 26.1.8 RADV PHOENIX):
+
+- gfx11 WMMA has no f32-input instruction (`v_wmma_f32_16x16x16_f16/_bf16/_fp8`
+  exist; an f32-input cooperative matrix segfaults `vkCreateComputePipelines`),
+  so only f16-input / f32-accumulate is available - which changes the numeric
+  contract and caps verification at 1e-2 relative.
+- Subgroup builtins (`gl_SubgroupSize`, `gl_SubgroupID`) read back 0 inside
+  cooperative-matrix shaders, so per-subgroup output-tile routing is
+  impossible; deriving the id from `gl_LocalInvocationIndex / 64` (with
+  requiredSubgroupSize pinned to 64) still produced miscompiled results.
+- Every structural variant of a 128x256 or 128x128 f16-in/f32-acc GEMM
+  (shared-memory staged, direct-from-global RowMajor and ColumnMajor) failed
+  host-reference verification with NaN, zero, or garbage regions, while the
+  same fragments verify correct only in a trivial single-fragment kernel.
+
+Should a future Mesa build fix cooperative-matrix lowering on gfx1103, the
+shared-memory-staged 128x256 design remains the candidate: it needs ~2.15 GB
+of binary16 traffic per 4096 launch (half the scalar kernel), for a ~5.7
+TFLOP/s DRAM roofline at 90 GB/s. The scalar kernel shipped here is the
+verified-fallback champion.
