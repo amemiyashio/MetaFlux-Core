@@ -224,3 +224,10 @@ p50 2.05, 6.4x over the naive kernel at 38 percent of the 8.9 TFLOP/s
 theoretical peak. Remaining levers: B-side k-pair LDS packing (staging
 needs two-row burst loads, modest expected gain) and the Mesa
 cooperative-matrix fix (blocked upstream, see the investigation above).
+
+### Full-load GEMM (8192^3, sustained)
+
+The m-pair binary16 kernel at 8192^3 sustains p50 3.37 TFLOP/s (p95 3.54,
+best window 3.75) over 330 ms dispatches -- no frequency-ramp noise at this
+size; the FP32 kernel sustains 2.84 TFLOP/s. The device FMA saturation probe
+remains 7.65 TFLOP/s on the same part.

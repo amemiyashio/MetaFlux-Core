@@ -49,8 +49,8 @@ constexpr double kRelativeTolerance = 1.0e-4;
 // tile in shaders/gemm.comp. kGemmATransposed must match AMJOR there: A is
 // staged k-major (a[k][m]) so the kernel's k-tile A reads are long contiguous
 // DRAM bursts, and the host reference indexes A the same way.
-constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U};
-constexpr std::uint32_t kGemmMaxDim = 4096U;
+constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U, 8192U};
+constexpr std::uint32_t kGemmMaxDim = 8192U;
 constexpr std::uint32_t kGemmTile = 128U;
 constexpr bool kGemmATransposed = true;
 
