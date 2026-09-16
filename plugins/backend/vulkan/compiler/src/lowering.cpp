@@ -1793,6 +1793,7 @@ LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
                                   const GeneralKernelInfo& info, SpirvLoweredModule* module) {
   try {
     const auto source = GeneralEmitter(kernel, info, workgroup_size).run();
+    module->mlir_text = source;
     if (std::getenv("METAFLUX_VULKAN_DUMP_MLIR") != nullptr) {
       const auto dump_path = std::string("/tmp/metaflux-general-lowering.mlir");
       std::ofstream dump(dump_path, std::ios::trunc);
