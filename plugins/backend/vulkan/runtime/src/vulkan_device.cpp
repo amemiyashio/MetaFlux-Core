@@ -336,10 +336,43 @@ VulkanDeviceContext::initialize(const mf_vulkan_capability_profile_v1& profile) 
     queried12.pNext = &queried16;
     queried16.pNext = &queried_float16;
     queried_float16.pNext = &queried13;
+    // Cooperative matrix (RDNA3 WMMA) is opt-in through its device extension;
+    // enable it only when the adapter exposes both the extension and the
+    // feature so unsupported drivers see an unchanged device definition.
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR queried_coopmat{};
+    queried_coopmat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    bool coopmat_available = false;
+    {
+      std::uint32_t extension_count = 0U;
+      if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &extension_count,
+                                               nullptr) == VK_SUCCESS &&
+          extension_count > 0U) {
+        std::vector<VkExtensionProperties> extensions(extension_count);
+        if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &extension_count,
+                                                 extensions.data()) == VK_SUCCESS) {
+          coopmat_available =
+              std::any_of(extensions.begin(), extensions.end(),
+                          [](const VkExtensionProperties& entry) {
+                            return std::strcmp(entry.extensionName,
+                                               "VK_KHR_cooperative_matrix") == 0;
+                          });
+        }
+      }
+    }
+    queried_float16.pNext = &queried_coopmat;
+    queried_coopmat.pNext = &queried13;
     VkPhysicalDeviceFeatures2 queried{};
     queried.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     queried.pNext = &queried12;
     vkGetPhysicalDeviceFeatures2(physical_device_, &queried);
+    const bool enable_coopmat = coopmat_available && queried_coopmat.cooperativeMatrix == VK_TRUE;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR enabled_coopmat{};
+    enabled_coopmat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    if (enable_coopmat) {
+      enabled_coopmat.cooperativeMatrix = VK_TRUE;
+      enabled_float16.pNext = &enabled_coopmat;
+      enabled_coopmat.pNext = &enabled13;
+    }
     enabled12.bufferDeviceAddress = queried12.bufferDeviceAddress;
     enabled16.storageBuffer16BitAccess = queried16.storageBuffer16BitAccess;
     enabled_float16.shaderFloat16 = queried_float16.shaderFloat16;
@@ -354,6 +387,11 @@ VulkanDeviceContext::initialize(const mf_vulkan_capability_profile_v1& profile) 
     device_info.pEnabledFeatures = &enabled_core;
     device_info.queueCreateInfoCount = 1U;
     device_info.pQueueCreateInfos = &queue_info;
+    static const char* const kEnabledCooperativeMatrixExtension[] = {"VK_KHR_cooperative_matrix"};
+    if (enable_coopmat) {
+      device_info.enabledExtensionCount = 1U;
+      device_info.ppEnabledExtensionNames = kEnabledCooperativeMatrixExtension;
+    }
     const auto device_result = vkCreateDevice(physical_device_, &device_info, nullptr, &device_);
     const auto device_status = map_initialization_result(device_result);
     if (device_status != DeviceStatus::success) {

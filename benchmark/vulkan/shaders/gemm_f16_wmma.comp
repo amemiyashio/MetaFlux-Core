@@ -1,0 +1,144 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// WMMA (cooperative-matrix) FP32-accumulate GEMM over binary16 operands:
+// C[M,N] = A[M,K] * B[K,N]. Each 256-thread workgroup owns a 128 x 128 tile
+// of C and covers it with 8x8=64 16x16 V_WMMA_F32_16X16X16_F16 fragments,
+// eight per subgroup (2 m-tiles x 4 n-tiles, 64 FP32 accumulators per lane).
+// A and B k-tiles (BK = 32) are staged into shared memory as binary16 so
+// every global operand byte is reused across the whole workgroup tile;
+// arithmetic intensity is 64 FLOP/byte against packed binary16 DRAM traffic.
+// Fragment loads read the shared tiles with cooperative-matrix row-major
+// loads (stride in elements), and accumulators are stored straight to the
+// row-major global C (each fragment row is one contiguous 64-byte burst).
+// The subgroup layout assumes 32-lane subgroups (RADV/ACO selects wave32 for
+// cooperative-matrix shaders on RDNA3); 8 subgroups per workgroup.
+//
+// Layout assumptions (satisfied by the benchmark shapes): K is a multiple of
+// BK, M and N are multiples of BM/BN, and packed words carry two adjacent
+// binary16 values (m-pairs in k-major A, n-pairs in row-major B).
+
+#define BM 128
+#define BN 128
+#define BK 32
+#define LDS_A_STRIDE (BK + 8)   // f16 elements: [m][k]
+#define LDS_B_STRIDE (BN + 8)   // f16 elements: [k][n]
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ABuf {
+    uvec4 a[];   // k-major packed A, four words (four m-pairs) per vector
+};
+
+layout(std430, set = 0, binding = 1) restrict readonly buffer BBuf {
+    uvec4 b[];   // row-major packed B, four words (four n-pairs) per vector
+};
+
+layout(std430, set = 0, binding = 2) restrict writeonly buffer CBuf {
+    float c[];
+};
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+} push_constants;
+
+shared float16_t tile_a[BM * LDS_A_STRIDE];
+shared float16_t tile_b[BK * LDS_B_STRIDE];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m = push_constants.m;
+    const uint n = push_constants.n;
+    const uint k = push_constants.k;
+
+    const uint block_row = gl_WorkGroupID.y * BM;
+    const uint block_col = gl_WorkGroupID.x * BN;
+
+    const uint warp = gl_SubgroupID;
+    const uint warp_m = (warp >> 1U) * 32U;   // 2 m-tiles (32 rows) per warp
+    const uint warp_n = (warp & 1U) * 64U;    // 4 n-tiles (64 cols) per warp
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+        acc[2][4];
+    for (uint i = 0U; i < 2U; ++i) {
+        for (uint j = 0U; j < 4U; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                                gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    const uint ktiles = k / BK;
+    // Per k-step each thread stages sixteen packed words of A and B via two
+    // vector loads per tile (2048 words = 512 uvec4 over 256 threads). The
+    // packed words of one vector land on four consecutive m-pairs (A) or
+    // n-pairs (B) of one k row: word w of the tile at vector index v is
+    // (v*4 + w), so the four pairs scatter within one k row.
+    for (uint t = 0U; t < ktiles; ++t) {
+        const uint k0 = t * BK;
+        for (uint s = 0U; s < 2U; ++s) {
+            const uint vec = tid + s * 256U;
+            const uint k_row = vec >> 4U;             // 16 uvec4 per k row
+            const uint base_pair = (vec & 15U) << 2U; // four pairs per vector
+            // A: k-major packed, eight adjacent m at one k.
+            {
+                const uvec4 va = a[(((k0 + k_row) * m) + block_row + 2U * base_pair) >> 3U];
+                for (uint w = 0U; w < 4U; ++w) {
+                    const uint pair = base_pair + w;
+                    const vec2 ha = unpackHalf2x16(va[w]);
+                    tile_a[(2U * pair) * LDS_A_STRIDE + k_row] = float16_t(ha.x);
+                    tile_a[(2U * pair + 1U) * LDS_A_STRIDE + k_row] = float16_t(ha.y);
+                }
+            }
+            // B: row-major packed, eight adjacent n at one k.
+            {
+                const uvec4 vb = b[(((k0 + k_row) * n) + block_col + 2U * base_pair) >> 3U];
+                for (uint w = 0U; w < 4U; ++w) {
+                    const uint pair = base_pair + w;
+                    const vec2 hb = unpackHalf2x16(vb[w]);
+                    tile_b[k_row * LDS_B_STRIDE + 2U * pair] = float16_t(hb.x);
+                    tile_b[k_row * LDS_B_STRIDE + 2U * pair + 1U] = float16_t(hb.y);
+                }
+            }
+        }
+        barrier();
+        for (uint kf = 0U; kf < BK; kf += 16U) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+                afrags[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+                bfrags[4];
+            for (uint i = 0U; i < 2U; ++i) {
+                coopMatLoad(afrags[i], tile_a,
+                            (warp_m + i * 16U) * LDS_A_STRIDE + kf,
+                            LDS_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0U; j < 4U; ++j) {
+                coopMatLoad(bfrags[j], tile_b,
+                            (kf * LDS_B_STRIDE) + warp_n + j * 16U,
+                            LDS_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint i = 0U; i < 2U; ++i) {
+                for (uint j = 0U; j < 4U; ++j) {
+                    acc[i][j] = coopMatMulAdd(afrags[i], bfrags[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Each lane of the 16x16 fragment owns elements e = lane + 32*i; the
+    // row-major cooperative store writes each fragment row as one 64-byte
+    // burst of the global C.
+    for (uint i = 0U; i < 2U; ++i) {
+        for (uint j = 0U; j < 4U; ++j) {
+            const uint base = (block_row + warp_m + i * 16U) * n +
+                              block_col + warp_n + j * 16U;
+            coopMatStore(acc[i][j], c, base, n,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

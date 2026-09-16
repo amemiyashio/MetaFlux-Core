@@ -41,7 +41,7 @@ if(TARGET MetaFlux::VulkanBackend)
   )
   if(METAFLUX_BENCH_GLSLANG_VALIDATOR)
     set(METAFLUX_BENCH_VULKAN_OPERATOR_SPIRVS "")
-    foreach(bench_operator IN ITEMS gemm gemm_f16 sdpa rmsnorm rope)
+    foreach(bench_operator IN ITEMS gemm gemm_f16 gemm_f16_wmma sdpa rmsnorm rope)
       set(bench_operator_spirv
           "${CMAKE_CURRENT_BINARY_DIR}/metaflux-op-${bench_operator}.spv")
       add_custom_command(

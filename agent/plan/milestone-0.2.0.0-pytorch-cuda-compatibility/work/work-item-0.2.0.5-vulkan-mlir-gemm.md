@@ -60,6 +60,35 @@ MetaFlux compilation stack rather than host GLSL toolchains.
   the unblock path; the harness and Kernel IR are ready and the gate
   completes when the device executes the loop kernel.
 
+### iteration-0006 slice (2026-09-16): defect re-characterized, Mesa upgrade assessed
+
+- The blocked case was re-examined with a standalone reproducer
+  (tmp/probe/mlir_dump_probe.cpp, built against the bench libraries). The
+  lowered 518-word loop-kernel module is spirv-val clean and its bytes are
+  deterministic (stable md5 across lowerings).
+- The "loop-containing SPIR-V" attribution is WRONG. The identical module
+  bytes create pipelines, dispatch on the device, and verify correct
+  (64x64x64 GEMM, host-double reference) when handed to RADV from certain
+  process states; the segfault in radv_shader_spirv_to_nir fires
+  heap-layout-dependently -- changing only the harness binary's argv parsing
+  flipped the file-loaded path from passing to crashing at the same call.
+- The module content is exonerated; the defect is a latent memory bug inside
+  RADV's SPIR-V to NIR conversion that application code can only avoid by
+  luck, not by construction.
+- Mesa upgrade assessed: nixpkgs-unstable ships mesa 26.2.2 (binary-cached,
+  one flake-line bump). The crash reproduces identically under 26.2.2
+  (3/3 in-process, driver verified functional with the same module loaded
+  from file 3/3). Upgrading Mesa does NOT unblock the gate.
+- Remaining unblock paths: (a) upstream RADV fix (reproducer ready for
+  filing), or (b) work-item-0.2.0.6's native amdgpu route, which removes
+  Mesa from the executed path entirely. The harness keeps the MLIR GEMM case
+  behind METAFLUX_BENCH_MLIR_GEMM=1 (opt-in) so the default suite stays
+  green while the case remains blocked.
+- WMMA baseline for the same GEMM shape family: the shipped
+  cooperative-matrix kernel (gemm_f16_wmma) reaches 4.1-4.7 TFLOP/s p50 at
+  4096^3 on this device, raising the host-toolchain baseline the MLIR route
+  must eventually match.
+
 ## Exit Gate
 
 The MLIR-pipeline GEMM operator executes on the physical AMD RADV Vulkan

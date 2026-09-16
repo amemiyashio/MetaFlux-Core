@@ -76,10 +76,10 @@ AMD Radeon 780M (RADV PHOENIX) the saturating shape measures p50 ~7.58 TFLOP/s
 
 ### LLM-Shape Operator TFLOPS (`metaflux_vulkan_operator_tflops`)
 
-`benchmark/vulkan/operator_tflops.cpp` is one harness over four GLSL compute
-kernels in `benchmark/vulkan/shaders/` (`gemm`, `sdpa`, `rmsnorm`, `rope`),
-compiled to SPIR-V by the glslangValidator rules in
-`benchmark/vulkan/CMakeLists.txt`. Per operator it stages deterministic
+`benchmark/vulkan/operator_tflops.cpp` is one harness over six GLSL compute
+kernels in `benchmark/vulkan/shaders/` (`gemm`, `gemm_f16`, `gemm_f16_wmma`,
+`sdpa`, `rmsnorm`, `rope`), compiled to SPIR-V by the glslangValidator rules
+in `benchmark/vulkan/CMakeLists.txt`. Per operator it stages deterministic
 pseudo-random inputs, executes ten device dispatches (the first two are
 warmup), reports the device timestamp window p50/p95 over the remaining eight,
 and verifies the output against a double-precision host reference (relative
@@ -173,31 +173,49 @@ Measured contributions and rejections behind the final configuration:
   128 VGPR wave allocation caps per-thread accumulators at 64 (8x8), and
   co-resident workgroups never hit L2 for each other's A/B tiles on this part.
 
-### Cooperative-matrix (WMMA) investigation (not shipped)
+### Cooperative-matrix (WMMA) GEMM, shipped after earlier rejection
 
-VK_KHR_cooperative_matrix (rev 2) is exposed on the reference 780M with the
-feature enabled for compute, and glslang 16.2.0 compiles GL_KHR_cooperative_matrix
-to SPV_KHR_cooperative_matrix. The route was still rejected for this benchmark,
-on driver-evidence grounds (Mesa 26.1.8 RADV PHOENIX):
+An earlier investigation rejected VK_KHR_cooperative_matrix on driver-evidence
+grounds; that conclusion was wrong, and `shaders/gemm_f16_wmma.comp` is the
+corrected, verified implementation. Two concrete defects in the earlier
+attempt explain every recorded failure:
 
-- gfx11 WMMA has no f32-input instruction (`v_wmma_f32_16x16x16_f16/_bf16/_fp8`
-  exist; an f32-input cooperative matrix segfaults `vkCreateComputePipelines`),
-  so only f16-input / f32-accumulate is available - which changes the numeric
-  contract and caps verification at 1e-2 relative.
-- Subgroup builtins (`gl_SubgroupSize`, `gl_SubgroupID`) read back 0 inside
-  cooperative-matrix shaders, so per-subgroup output-tile routing is
-  impossible; deriving the id from `gl_LocalInvocationIndex / 64` (with
-  requiredSubgroupSize pinned to 64) still produced miscompiled results.
-- Every structural variant of a 128x256 or 128x128 f16-in/f32-acc GEMM
-  (shared-memory staged, direct-from-global RowMajor and ColumnMajor) failed
-  host-reference verification with NaN, zero, or garbage regions, while the
-  same fragments verify correct only in a trivial single-fragment kernel.
+- Packed binary16 bits were materialized with `float16_t(word)`, which
+  converts the integer VALUE (0x3400 becomes 13312.0) instead of
+  re-interpreting bits. Every "garbage magnitude" verification failure
+  matches this signature. The shipped staging path re-interprets bits with
+  `unpackHalf2x16` and stores the f32 result back as binary16 (exact for
+  every binary16 value).
+- The subgroup layout was pinned to 64 lanes. gfx11 `V_WMMA_*` is a wave32
+  instruction; with `requiredSubgroupSize` pinned to 32 and eight 32-lane
+  subgroups per 256-thread workgroup, `gl_SubgroupID` routes tiles correctly
+  and the recorded "subgroup builtins read 0" breakage does not reproduce.
 
-Should a future Mesa build fix cooperative-matrix lowering on gfx1103, the
-shared-memory-staged 128x256 design remains the candidate: it needs ~2.15 GB
-of binary16 traffic per 4096 launch (half the scalar kernel), for a ~5.7
-TFLOP/s DRAM roofline at 90 GB/s. The scalar kernel shipped here is the
-verified-fallback champion.
+The shipped kernel: 128x128 output tile per workgroup, eight 16x16
+`V_WMMA_F32_16X16X16_F16` fragments per subgroup (2 m-tiles x 4 n-tiles, 64
+FP32 accumulators per lane), BK = 32 binary16 shared-memory staging (LDS
+18.9 KiB per workgroup) with uvec4 global staging loads, cooperative-matrix
+row-major fragment loads from shared memory, and cooperative stores straight
+to row-major global C. `VulkanDeviceContext` (plugins/backend/vulkan/runtime)
+now enables `VK_KHR_cooperative_matrix` and its feature when the adapter
+exposes both, so this kernel and future lowered cooperative-matrix kernels
+can create pipelines.
+
+Measured on the AMD Radeon 780M (RADV PHOENIX), same harness, dyadic
+operands, host-double reference with max_abs_err = 0 across 66 samples per
+shape (f16 products of multiples of 0.25 are exact and FP32 accumulation
+over the shape range stays exact):
+
+| Kernel | 2048^3 | 4096^3 | 8192^3 |
+| --- | --- | --- | --- |
+| scalar m-pair binary16 (`gemm_f16`) | 1.98-2.05 | 2.85-3.16 | 2.88-3.37 |
+| WMMA (`gemm_f16_wmma`) p50 | 2.49-2.56 | 4.49-4.76 | 3.42 |
+| WMMA p95 | 2.20 | 4.39 | 3.40 |
+
+At 4096^3 the WMMA kernel is +57 to +67 percent over the scalar binary16
+kernel in the same run and reaches up to 62 percent of the 7.65 TFLOP/s
+scalar-FMA saturation probe. The 8192^3 drop is the DRAM/L2 roofline: per-launch
+operand traffic grows with k-tile sweeps faster than L2 reuse covers.
 
 ### Binary16-stored GEMM (f16 operands, FP32 accumulation)
 
@@ -221,9 +239,9 @@ fragments: 12 LDS reads per 128 FMAs instead of 16 per 64. Measured on the
 AMD Radeon 780M (RADV PHOENIX): 4096^3 p50 3.37 TFLOP/s (p95 3.56) --
 past the 3.34 TFLOP/s scalar-FMA sustained-bandwidth roofline -- and 2048^3
 p50 2.05, 6.4x over the naive kernel at 38 percent of the 8.9 TFLOP/s
-theoretical peak. Remaining levers: B-side k-pair LDS packing (staging
-needs two-row burst loads, modest expected gain) and the Mesa
-cooperative-matrix fix (blocked upstream, see the investigation above).
+theoretical peak. The remaining levers have since been resolved: B-side
+packing stayed rejected on measurement, and the cooperative-matrix route is
+now shipped as `gemm_f16_wmma` (see the section above).
 
 ### Full-load GEMM (8192^3, sustained)
 
