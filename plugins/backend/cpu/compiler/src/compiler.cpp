@@ -1803,6 +1803,15 @@ private:
     };
     std::string result;
     switch (operation.opcode) {
+    case Opcode::LoopBegin:
+    case Opcode::LoopEnd:
+    case Opcode::LoadGlobalF32Indexed:
+    case Opcode::StoreGlobalF32Indexed:
+      // The loop form is a GPU-route program shape: the CPU engine does not
+      // execute loop programs (Kernel IR contract, work-item-0.2.0.5).
+      throw std::runtime_error(
+          "cpu backend: loop-form operation " + std::string(opcode_name(operation.opcode)) +
+          " requires the Vulkan route; CPU modes do not execute loop programs");
     case Opcode::LoadParameterAddress:
     case Opcode::LoadSharedAddress:
       result = state.zero_i64;

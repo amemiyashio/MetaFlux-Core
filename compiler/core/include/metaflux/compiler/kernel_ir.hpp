@@ -3,6 +3,8 @@
 
 #include <array>
 #include <cstdint>
+
+#include <stdexcept>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -49,6 +51,9 @@ struct Diagnostic {
   SourceLocation location{};
   std::string message;
   std::string form;
+  // Programmatic-IR context: the operation index this diagnostic is scoped
+  // to (kNoValue when the diagnostic is not operation-scoped).
+  std::uint32_t operation_index = kNoValue;
 };
 
 enum class ParameterKind : std::uint32_t {
@@ -208,6 +213,47 @@ struct Kernel {
   std::vector<SharedAllocation> shared_allocations;
   std::vector<Register> registers;
   std::vector<Operation> operations;
+};
+
+// Lifecycle phase of a Kernel IR diagnostic: where in the compilation the
+// condition was detected.
+enum class KernelIrPhase : std::uint32_t {
+  Construct,
+  Verify,
+  Lower,
+};
+
+[[nodiscard]] std::string_view kernel_ir_phase_name(KernelIrPhase phase) noexcept;
+
+// Structured Kernel IR diagnostic: one condition with its full context. The
+// canonical rendering (render) is the single formatting authority for the
+// phase, code, operation index, opcode, detail, and expected/actual pair.
+struct KernelIrDiagnostic final {
+  KernelIrPhase phase = KernelIrPhase::Construct;
+  DiagnosticCode code = DiagnosticCode::KernelIrInvalidOperation;
+  std::uint32_t operation_index = kNoValue;
+  std::string opcode;
+  std::string detail;
+  std::string expected;
+  std::string actual;
+
+  [[nodiscard]] std::string render() const;
+};
+
+// Exception carrying one structured Kernel IR diagnostic; derives from
+// std::invalid_argument so construction-site failures remain catchable
+// through the existing contract-violation handling.
+class KernelIrError final : public std::invalid_argument {
+ public:
+  explicit KernelIrError(KernelIrDiagnostic diagnostic)
+      : std::invalid_argument(diagnostic.render()), diagnostic_(std::move(diagnostic)) {}
+
+  [[nodiscard]] const KernelIrDiagnostic& diagnostic() const noexcept {
+    return diagnostic_;
+  }
+
+ private:
+  KernelIrDiagnostic diagnostic_;
 };
 
 [[nodiscard]] std::vector<Diagnostic> verify_kernel(const Kernel& kernel);
