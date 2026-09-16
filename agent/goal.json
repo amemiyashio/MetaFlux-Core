@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0035",
+  "epoch": "epoch-0036",
   "batch": {
     "id": "batch-0001",
     "status": "open"
   },
   "target": {
     "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.0.5"
+    "work_item": "work-item-0.2.0.6"
   },
   "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, qualify the Kernel IR corpus on AMD RADV Vulkan backend, and expand operator coverage to LLM/Transformer core operators (FP16/BF16, SDPA, RoPE, Norm) without PyTorch source, wheel, or API changes.",
   "references": [],
@@ -85,6 +85,20 @@
         "The Vulkan general lowering emits real loop constructs (scf.for) for k-looped kernel programs, verified by an MLIR-pipeline GEMM case executing on the physical AMD RADV route with zero CPU fallback.",
         "Sustained GEMM TFLOPS through the MLIR pipeline are measured on the reference 780M and recorded against the device saturation probe and the host-toolchain kernel baseline.",
         "The existing frontier corpus qualification remains fully green across all four CPU execution modes."
+      ]
+    },
+    {
+      "id": "lane-native-amdgpu-compute",
+      "work_item": "work-item-0.2.0.6",
+      "iteration": "iteration-0006",
+      "outcome": "GEMM compute on the reference AMD 780M executes without Mesa: near-term through ROCm/HIP submission over the amdgpu kernel driver measured in sustained TFLOPS against the saturation probe; deep track is hand-rolled PM4 command construction and RDNA3 ISA assembly inside MetaFlux's own backend.",
+      "status": "active",
+      "depends_on": [
+        "lane-pytorch-cuda-llm-operators"
+      ],
+      "acceptance": [
+        "GEMM compute on the reference 780M runs through a Mesa-free submission path with host-verified results and sustained TFLOPS recorded against the device saturation probe.",
+        "The Mesa dependency is absent from the executed path; the route, its toolchain pinning, and its limitations are documented in the work item."
       ]
     }
   ]
