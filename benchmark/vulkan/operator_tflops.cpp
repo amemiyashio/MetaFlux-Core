@@ -1244,10 +1244,10 @@ int main(int argc, char** argv) {
 
   std::uint64_t timeline = 1U;
   bool all_ok = true;
-  if (!run_gemm_mlir(context, profile, &timeline)) {
+  if (!run_gemm(context, gemm_spirv, &timeline)) {
     all_ok = false;
   }
-  if (!run_gemm(context, gemm_spirv, &timeline)) {
+  if (!run_gemm_mlir(context, profile, &timeline)) {
     all_ok = false;
   }
   if (!run_gemm_f16(context, gemm_f16_spirv, &timeline)) {
