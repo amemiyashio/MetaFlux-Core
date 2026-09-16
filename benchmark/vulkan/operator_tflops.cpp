@@ -45,11 +45,14 @@ constexpr std::uint32_t kMeasuredRuns = 8U;
 constexpr std::uint32_t kPushConstantBytes = 16U;
 constexpr double kRelativeTolerance = 1.0e-4;
 
-// GEMM (square, row-major): M = N = K. kGemmTile must match the BM/BN
-// workgroup tile in shaders/gemm.comp.
+// GEMM: M = N = K, C row-major. kGemmTile must match the BM/BN workgroup
+// tile in shaders/gemm.comp. kGemmATransposed must match AMJOR there: A is
+// staged k-major (a[k][m]) so the kernel's k-tile A reads are long contiguous
+// DRAM bursts, and the host reference indexes A the same way.
 constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U};
 constexpr std::uint32_t kGemmMaxDim = 4096U;
 constexpr std::uint32_t kGemmTile = 128U;
+constexpr bool kGemmATransposed = true;
 
 // Single-head flash-style SDPA.
 constexpr std::uint32_t kSdpaSeqs[] = {512U, 1024U};
@@ -539,7 +542,10 @@ bool run_gemm(VulkanDeviceContext& context, const std::vector<std::uint32_t>& sp
       }
       double reference = 0.0;
       for (std::uint32_t k = 0U; k < dim; ++k) {
-        reference += static_cast<double>(host_a[static_cast<std::uint64_t>(row) * dim + k]) *
+        const std::uint64_t a_index = kGemmATransposed
+                                          ? static_cast<std::uint64_t>(k) * dim + row
+                                          : static_cast<std::uint64_t>(row) * dim + k;
+        reference += static_cast<double>(host_a[a_index]) *
                      static_cast<double>(host_b[static_cast<std::uint64_t>(k) * dim + col]);
       }
       check_element(

@@ -88,8 +88,10 @@ launch exits non-zero.
 
 - GEMM (`gemm_2048`, `gemm_4096`): register-blocked tiled SGEMM, C = A x B,
   M = N = K, FLOPs = 2*M*N*K. One 128x128 workgroup tile; each of the 256
-  threads accumulates an 8x8 register block over 16-wide shared-memory k-tiles
-  (`kGemmTile` in `operator_tflops.cpp` must equal the shader's BM/BN).
+  threads accumulates an 8x8 register block over 16-wide shared-memory k-tiles.
+  A is consumed k-major (`a[k][m]`, staged by the harness) and B row-major;
+  `kGemmTile`/`kGemmATransposed` in `operator_tflops.cpp` must match the
+  shader's BM/BN and AMJOR settings.
 - SDPA (`sdpa_512`, `sdpa_1024`): single head, head_dim 64, flash-style
   online softmax over streamed key/value tiles, FLOPs = 4*S*S*D.
 - RMSNorm (`rmsnorm_2048x4096`): rows 2048, hidden 4096, no affine weight;
@@ -115,9 +117,9 @@ These are hardware operator numbers for native Vulkan compute kernels on the
 same execution substrate as the MetaFlux Vulkan backend, not PyTorch operator
 throughput; the Kernel IR route needs loop-emission support for LLM shapes,
 which is separate engineering. On the reference AMD Radeon 780M (RADV PHOENIX)
-the register-blocked SGEMM measures ~1.7-1.8 TFLOP/s at 2048 and ~2.5-2.6
-TFLOP/s at 4096, the single-head flash SDPA ~0.035 TFLOP/s at seq 512 and
-~0.041 at seq 1024, RMSNorm ~30 GB/s, and RoPE ~90 GB/s.
+the register-blocked SGEMM measures ~1.7 TFLOP/s at 2048 and ~2.7-2.9 TFLOP/s
+at 4096, the single-head flash SDPA ~0.035 TFLOP/s at seq 512 and ~0.041 at
+seq 1024, RMSNorm ~30 GB/s, and RoPE ~90 GB/s.
 
 ### GEMM kernel tuning record (AMD Radeon 780M, RADV PHOENIX)
 
@@ -129,31 +131,44 @@ harness and shapes (p50 over eight device windows).
 | --- | --- | --- |
 | Original 16x16 tile, scalar loads, 1 output/thread | 0.53-0.59 | 0.55-0.58 |
 | 64x64 tile, 4x4/thread, vec4 staging | 1.50 | 1.81 |
-| Final: 128x128 tile, 8x8/thread, transposed-B LDS, swizzle | 1.77 | 2.51-2.60 |
+| 128x128 tile, 8x8/thread, transposed-B LDS | 1.76 | 2.51-2.60 |
+| Final: same + A consumed k-major (`a[k][m]`) | 1.72 | 2.69-2.87 |
 
 Measured contributions and rejections behind the final configuration:
 
 - Register blocking (4x4 -> 8x8 per thread) plus the 128x128 workgroup tile is
   the dominant win: it cuts global traffic per FMA and lifts LDS arithmetic
-  intensity (64 accumulator registers per thread, no spills, 112 VGPRs).
+  intensity (64 accumulator registers per thread, 112 VGPRs, no spills).
 - 128-bit `vec4` global loads for A/B staging (the original scalar loads made
   the kernel ~7x slower).
+- A consumed k-major (`a[k][m]`; the harness stages A in this order and the
+  host reference indexes it the same way): row-major A k-tile reads are 64 B
+  chunks with a K*4-byte stride, which caps sustained read throughput at
+  ~81 GB/s; k-major turns each (row-tile, k-tile) read into one contiguous
+  8 KiB burst and lifts the kernel to ~90 GB/s (+12% at 4096).
 - Staging B transposed with odd LDS row stride (BK+1) plus strided fragment
   columns (tx + j*16) keeps staging stores and fragment reads free of bank
   conflicts; a per-thread-contiguous B mapping measured ~10% slower.
-- Workgroup super-tile swizzle (8x8) measured neutral-to-slightly-positive and
-  is kept; LDS padding of 1 dword measured the same as 4.
-- Rejected by measurement: LDS double buffering (1.97 at 4096; the prefetch
-  stores contend with compute reads and the roofline at this tile size is
-  DRAM bandwidth, not latency), BK=32 (1.94; 33 KB LDS drops residency to one
-  workgroup per CU), 512-thread workgroups (2.18; fewer FMA reuse per LDS
-  byte), forced full unroll of the k loop (2.44), and vec4 fragment gathers
-  from transposed LDS (1.85).
-- Sharing one staged B tile across two sequential 128-row halves (256x128
-  effective tile) is not implementable within the register budget: it needs
-  both halves' accumulators live (128 registers/thread), so 128x128 with 64
-  accumulators stands as the practical tile ceiling.
-- At 4096 the kernel sustains ~81 GB/s of A/B traffic, so the remaining gap to
-  the 7.6 TFLOP/s FMA-probe peak is dominated by LPDDR bandwidth at this tile
-  size; the 2048 p50 additionally absorbs iGPU clock ramp during the ten
-  dispatches (window samples fall monotonically across the run).
+- Workgroup super-tile swizzles (4x4/8x8), software pipelining of the next
+  k-tile into registers, and barrier-free direct-from-global fragments all
+  measured within noise of the plain LDS kernel (2.54-2.56 at 4096) or worse
+  (direct 2.17): cross-workgroup L2 reuse never materialized on this iGPU, so
+  the effective DRAM stream is the binding roofline.
+- Rejected by measurement: LDS double buffering (1.97), BK=32 at 128x128
+  (1.94; 33 KB LDS forces one workgroup per CU), BK=32 at 64x128 with longer
+  bursts (2.06; the 1.5x traffic increase dominates), 512-thread workgroups
+  (2.18), forced full unroll of the k loop (2.44), and vec4 A-fragment LDS
+  reads (2.56, neutral).
+- Split-K is not implementable inside this single-dispatch harness: Vulkan
+  core GLSL has no floating-point atomic add, a second reduction pass would
+  need a second dispatch outside the timed window, and CAS-loop emulation is
+  orders of magnitude slower than the FMA it would rescue.
+- Remaining headroom is bounded by hardware: at 128x128 tiles the kernel must
+  stream 4.3 GB per 4096 launch; the measured 2.69-2.87 TFLOP/s corresponds to
+  ~88-90 GB/s sustained, i.e. ~87% of the 102.4 GB/s LPDDR5 pin rate and above
+  the 3.0 TFLOP/s that a perfect 90 GB/s stream would yield only if the clock
+  ramp at 2048 were also eliminated (its p50 absorbs the iGPU boost ramp; fully
+  ramped windows reach ~2.3 TFLOP/s). Larger effective tiles (192x192+) or
+  cross-workgroup L2 sharing would raise arithmetic intensity further, but
+  128 VGPR wave allocation caps per-thread accumulators at 64 (8x8), and
+  co-resident workgroups never hit L2 for each other's A/B tiles on this part.

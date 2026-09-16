@@ -1,24 +1,25 @@
 #version 450
 
-// Register-blocked FP32 SGEMM: C[M,N] = A[M,K] * B[K,N], row-major. One
-// BM x BN tile of C per workgroup; each of the LOCAL_X*LOCAL_Y threads
-// computes a TM x TN register block, so FMAs dominate LDS traffic. A and B
-// k-tiles (depth BK) are staged through shared memory with 128-bit global
-// loads. B is staged transposed (one LDS row per output column with odd
-// stride BK + PAD_B); both the staging stores and the hot per-k-step fragment
-// reads then stay free of LDS bank conflicts, and B fragment columns are
-// spread as tx + j*LOCAL_X. C is written as coalesced scalars. With SWZ
-// nonzero the linear workgroup id is remapped into square SWZ x SWZ
-// super-tiles so concurrently resident workgroups share A/B strips through
-// L2. FLOP model: 2 * M * N * K.
+// Register-blocked FP32 SGEMM: C[M,N] = A[M,K] * B[K,N]. One BM x BN tile of
+// C per workgroup; each of the LOCAL_X*LOCAL_Y threads computes a TM x TN
+// register block, so FMAs dominate LDS traffic. A is consumed from a k-major
+// layout (a[k][m]; the caller stages the buffer in this order) so every
+// (row-tile, k-tile) read is one long contiguous 8 KiB burst; measured on the
+// reference Radeon 780M this lifts sustained read throughput from ~81 GB/s
+// (row-major 64 B chunks with a K*4-byte stride) to ~90 GB/s. B stays
+// row-major (its 512 B column chunks already stream well) and is staged
+// transposed into LDS (one row per output column with odd stride BK + PAD_B);
+// both the staging stores and the hot per-k-step fragment reads then stay
+// free of LDS bank conflicts, and B fragment columns are spread as
+// tx + j*LOCAL_X. C is written row-major as coalesced scalars. FLOP model:
+// 2 * M * N * K.
 //
 // Layout assumptions (satisfied by the benchmark shapes): K and N are
 // multiples of 4 so every vec4 global access is 16-byte aligned, and M, N are
 // multiples of BM, BN while K is a multiple of BK.
 
-// Tunable configuration (kept in sync with kGemmTile = BM = BN in
-// operator_tflops.cpp).
-#define SWZ 8
+// Tunable configuration (kept in sync with kGemmTile = BM = BN and
+// kGemmATransposed = true in operator_tflops.cpp).
 #define BM 128
 #define BN 128
 #define BK 16
@@ -63,26 +64,12 @@ void main() {
     const uint tx = gl_LocalInvocationID.x;
     const uint ty = gl_LocalInvocationID.y;
     const uint tid = gl_LocalInvocationIndex;
+    const uint m = push_constants.m;
     const uint n = push_constants.n;
     const uint k = push_constants.k;
 
-    const uint block_row_raw = gl_WorkGroupID.y * BM;
-    const uint block_col_raw = gl_WorkGroupID.x * BN;
-#if SWZ
-    // Square super-tile swizzle: remap the linear workgroup id so concurrent
-    // workgroups cluster inside SWZ x SWZ tile blocks, sharing A and B strips
-    // through L2. Requires gl_NumWorkGroups.x % SWZ == 0 (holds for the
-    // benchmark shapes).
-    const uint linear_wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    const uint st_x = gl_NumWorkGroups.x / uint(SWZ);
-    const uint st_linear = linear_wg / uint(SWZ * SWZ);
-    const uint st_within = linear_wg % uint(SWZ * SWZ);
-    const uint block_row = (st_linear / st_x * uint(SWZ) + st_within / uint(SWZ)) * BM;
-    const uint block_col = (st_linear % st_x * uint(SWZ) + st_within % uint(SWZ)) * BN;
-#else
-    const uint block_row = block_row_raw;
-    const uint block_col = block_col_raw;
-#endif
+    const uint block_row = gl_WorkGroupID.y * BM;
+    const uint block_col = gl_WorkGroupID.x * BN;
 
     float acc[TM][TN];
     for (uint i = 0U; i < TM; ++i) {
@@ -96,15 +83,15 @@ void main() {
     for (uint t = 0U; t < tiles; ++t) {
         const uint k0 = t * BK;
         for (uint s = 0U; s < A_STEPS; ++s) {
+            // k-major A: one vec4 covers four consecutive rows at one k step.
             const uint load_flat = tid + s * THREADS;
-            const uint load_row = load_flat / (BK >> 2U);
-            const uint load_quad = (load_flat % (BK >> 2U)) << 2U;
-            const vec4 av = a[(((block_row + load_row) * k) + k0 + load_quad) >> 2U];
-            const uint la = (load_row * LDS_A_STRIDE) + load_quad;
-            tile_a[la] = av.x;
-            tile_a[la + 1U] = av.y;
-            tile_a[la + 2U] = av.z;
-            tile_a[la + 3U] = av.w;
+            const uint load_k = load_flat >> 5U;
+            const uint load_row = (load_flat & 31U) << 2U;
+            const uint gai = (((k0 + load_k) * m) + block_row + load_row) >> 2U;
+            tile_a[(load_row + 0U) * LDS_A_STRIDE + load_k] = a[gai].x;
+            tile_a[(load_row + 1U) * LDS_A_STRIDE + load_k] = a[gai].y;
+            tile_a[(load_row + 2U) * LDS_A_STRIDE + load_k] = a[gai].z;
+            tile_a[(load_row + 3U) * LDS_A_STRIDE + load_k] = a[gai].w;
         }
         for (uint s = 0U; s < B_STEPS; ++s) {
             const uint load_flat = tid + s * THREADS;
