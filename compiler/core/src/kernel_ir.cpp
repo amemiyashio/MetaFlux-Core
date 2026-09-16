@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstddef>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace metaflux::compiler {
@@ -489,7 +490,10 @@ std::vector<Diagnostic> verify_kernel(const Kernel& kernel) {
     }
     if (operation.input_count != contract.input_count || operation.input_count > 3U) {
       append_diagnostic(diagnostics, DiagnosticCode::KernelIrOperandCount, operation.location,
-                        "operation has the wrong operand count",
+                        "operation has the wrong operand count (index " +
+                            std::to_string(operation_index) + ": expected " +
+                            std::to_string(contract.input_count) + ", got " +
+                            std::to_string(operation.input_count) + ")",
                         std::string(opcode_name(operation.opcode)));
     }
     if (contract.has_result) {
@@ -499,7 +503,9 @@ std::vector<Diagnostic> verify_kernel(const Kernel& kernel) {
       } else {
         if (kernel.registers[operation.result].kind != contract.result_kind) {
           append_diagnostic(diagnostics, DiagnosticCode::KernelIrTypeMismatch, operation.location,
-                            "operation result has the wrong value kind",
+                            "operation result has the wrong value kind (index " +
+                                std::to_string(operation_index) + ": register " +
+                                std::to_string(operation.result) + ")",
                             std::string(opcode_name(operation.opcode)));
         }
         if (defined[operation.result]) {
@@ -534,7 +540,8 @@ std::vector<Diagnostic> verify_kernel(const Kernel& kernel) {
       if (!defined[register_index]) {
         append_diagnostic(diagnostics, DiagnosticCode::KernelIrUseBeforeDefinition,
                           operation.location, "operation reads a register before its definition",
-                          std::to_string(register_index));
+                          std::to_string(register_index) + " (index " +
+                              std::to_string(operation_index) + ")");
       }
     }
 
@@ -683,6 +690,127 @@ SerializationResult serialize_kernel(const Kernel& kernel) {
   }
   output << "END\n";
   return SerializationResult{.text = output.str(), .diagnostics = {}};
+}
+
+KernelBuilder::KernelBuilder(std::string name) {
+  kernel_.name = std::move(name);
+}
+
+std::uint32_t KernelBuilder::add_parameter(ParameterKind kind) {
+  kernel_.parameters.push_back(
+      Parameter{.kind = kind, .location = SourceLocation{.line = 1, .column = 1}});
+  return static_cast<std::uint32_t>(kernel_.parameters.size()) - 1U;
+}
+
+std::uint32_t KernelBuilder::add_register(ValueKind kind) {
+  kernel_.registers.push_back(Register{.kind = kind, .location = SourceLocation{}});
+  defined_.push_back(false);
+  return static_cast<std::uint32_t>(kernel_.registers.size()) - 1U;
+}
+
+void KernelBuilder::add_shared_allocation(std::uint32_t words) {
+  kernel_.shared_allocations.push_back(
+      SharedAllocation{.words = words, .location = SourceLocation{}});
+}
+
+void KernelBuilder::append(Operation operation) {
+  const auto contract = operation_contract(operation.opcode);
+  const auto index = constructed_;
+  operation.location = SourceLocation{.line = index + 1U, .column = 1U};
+  const auto fail = [&](const std::string& detail) {
+    throw std::invalid_argument("kernel builder op " + std::to_string(index) + " (" +
+                                std::string(opcode_name(operation.opcode)) + "): " + detail);
+  };
+  if (operation.input_count != contract.input_count || operation.input_count > 3U) {
+    fail("expected " + std::to_string(contract.input_count) + " operands, got " +
+         std::to_string(operation.input_count));
+  }
+  if (contract.has_result) {
+    if (operation.result >= kernel_.registers.size()) {
+      fail("result register " + std::to_string(operation.result) + " is out of range");
+    }
+    if (kernel_.registers[operation.result].kind != contract.result_kind) {
+      fail("result register " + std::to_string(operation.result) + " has kind " +
+           std::string(value_kind_name(kernel_.registers[operation.result].kind)) +
+           ", expected " + std::string(value_kind_name(contract.result_kind)));
+    }
+    if (defined_[operation.result]) {
+      fail("register " + std::to_string(operation.result) + " is defined more than once");
+    }
+  } else if (operation.result != kNoValue) {
+    fail("operation must not define a result");
+  }
+  for (std::uint32_t input_index = 0U; input_index < contract.input_count; ++input_index) {
+    const auto register_index = operation.inputs[input_index];
+    if (register_index >= kernel_.registers.size()) {
+      fail("input register " + std::to_string(register_index) + " is out of range");
+    }
+    if (kernel_.registers[register_index].kind != contract.input_kinds[input_index]) {
+      fail("input register " + std::to_string(register_index) + " has kind " +
+           std::string(value_kind_name(kernel_.registers[register_index].kind)) + ", expected " +
+           std::string(value_kind_name(contract.input_kinds[input_index])));
+    }
+    if (!defined_[register_index]) {
+      fail("input register " + std::to_string(register_index) +
+           " is read before its definition");
+    }
+    defined_[register_index] = true;
+  }
+  if (contract.has_result) {
+    defined_[operation.result] = true;
+  }
+  kernel_.operations.push_back(operation);
+  ++constructed_;
+}
+
+const Kernel& KernelBuilder::kernel() const noexcept {
+  return kernel_;
+}
+
+Kernel KernelBuilder::take_kernel() {
+  Kernel out = std::move(kernel_);
+  kernel_ = Kernel{};
+  defined_.assign(kernel_.registers.size(), false);
+  constructed_ = 0U;
+  return out;
+}
+
+std::string dump_kernel(const Kernel& kernel) {
+  std::ostringstream out;
+  out << "kernel " << kernel.name << " (schema " << kernel.schema_version << ")\n";
+  for (std::uint32_t index = 0U; index < kernel.parameters.size(); ++index) {
+    out << "  param " << index << ": "
+        << parameter_kind_name(kernel.parameters[index].kind) << "\n";
+  }
+  for (std::uint32_t index = 0U; index < kernel.registers.size(); ++index) {
+    out << "  reg " << index << ": "
+        << value_kind_name(kernel.registers[index].kind) << "\n";
+  }
+  for (std::size_t index = 0; index < kernel.operations.size(); ++index) {
+    const auto& operation = kernel.operations[index];
+    out << "  op " << index << ": " << opcode_name(operation.opcode);
+    if (operation.result != kNoValue) {
+      out << " -> %" << operation.result;
+    }
+    if (operation.input_count != 0U) {
+      out << " (";
+      for (std::uint32_t input = 0U; input < operation.input_count; ++input) {
+        if (input != 0U) {
+          out << ", ";
+        }
+        out << "%" << operation.inputs[input];
+      }
+      out << ")";
+    }
+    if (operation.attribute != 0U) {
+      out << " attr " << operation.attribute;
+    }
+    if (operation.flag) {
+      out << " negated";
+    }
+    out << "\n";
+  }
+  return out.str();
 }
 
 } // namespace metaflux::compiler

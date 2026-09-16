@@ -63,9 +63,11 @@ if(TARGET MetaFlux::VulkanBackend)
     target_include_directories(
       metaflux_vulkan_operator_tflops
       PRIVATE "${PROJECT_SOURCE_DIR}/plugins/backend/vulkan/runtime/src"
+              "${PROJECT_SOURCE_DIR}/plugins/backend/vulkan/compiler/include"
+              "${PROJECT_SOURCE_DIR}/compiler/core/include"
               "${PROJECT_SOURCE_DIR}/tests/performance"
     )
-    target_link_libraries(metaflux_vulkan_operator_tflops PRIVATE MetaFlux::VulkanBackend)
+    target_link_libraries(metaflux_vulkan_operator_tflops PRIVATE MetaFlux::VulkanBackend metaflux_vulkan_compiler)
     metaflux_configure_target(metaflux_vulkan_operator_tflops CXX)
     add_dependencies(metaflux_vulkan_operator_tflops metaflux_benchmark_vulkan_operator_spirv)
     get_filename_component(bench_operator_loader_dir "${METAFLUX_VULKAN_LIBRARY}" DIRECTORY)

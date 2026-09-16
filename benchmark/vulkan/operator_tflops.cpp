@@ -23,6 +23,9 @@
 
 #include "metaflux/backend/vulkan.h"
 
+#include "metaflux/backend/vulkan_lowering.hpp"
+#include "metaflux/compiler/kernel_ir.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -49,8 +52,12 @@ constexpr double kRelativeTolerance = 1.0e-4;
 // tile in shaders/gemm.comp. kGemmATransposed must match AMJOR there: A is
 // staged k-major (a[k][m]) so the kernel's k-tile A reads are long contiguous
 // DRAM bursts, and the host reference indexes A the same way.
-constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U, 8192U};
-constexpr std::uint32_t kGemmMaxDim = 8192U;
+constexpr std::uint32_t kGemmShapes[] = {2048U, 4096U};
+constexpr std::uint32_t kGemmMaxDim = 4096U;
+// The binary16 GEMM keeps the full-load 8192 shape (its operands are half
+// the bytes); the FP32 shape list stops at 4096 to bound staging memory.
+constexpr std::uint32_t kGemmF16Shapes[] = {2048U, 4096U, 8192U};
+constexpr std::uint32_t kGemmF16MaxDim = 8192U;
 constexpr std::uint32_t kGemmTile = 128U;
 constexpr bool kGemmATransposed = true;
 
@@ -607,10 +614,10 @@ float half_bits_to_float(std::uint16_t bits) {
 bool run_gemm_f16(VulkanDeviceContext& context, const std::vector<std::uint32_t>& spirv,
                   std::uint64_t* timeline) {
   const VkDeviceSize packed_elements =
-      static_cast<VkDeviceSize>(kGemmMaxDim) * static_cast<VkDeviceSize>(kGemmMaxDim) / 2U;
+      static_cast<VkDeviceSize>(kGemmF16MaxDim) * static_cast<VkDeviceSize>(kGemmF16MaxDim) / 2U;
   const VkDeviceSize packed_bytes = packed_elements * 4U;
-  const VkDeviceSize out_bytes = static_cast<VkDeviceSize>(kGemmMaxDim) *
-                                 static_cast<VkDeviceSize>(kGemmMaxDim) *
+  const VkDeviceSize out_bytes = static_cast<VkDeviceSize>(kGemmF16MaxDim) *
+                                 static_cast<VkDeviceSize>(kGemmF16MaxDim) *
                                  static_cast<VkDeviceSize>(sizeof(float));
   VulkanStagingBuffer a_buffer(context);
   VulkanStagingBuffer b_buffer(context);
@@ -649,7 +656,7 @@ bool run_gemm_f16(VulkanDeviceContext& context, const std::vector<std::uint32_t>
   }
 
   bool all_ok = true;
-  for (const std::uint32_t dim : kGemmShapes) {
+  for (const std::uint32_t dim : kGemmF16Shapes) {
     const std::array<std::uint32_t, 4> push = {dim, dim, dim, 0U};
     const std::string metric = "gemm_f16_" + std::to_string(dim);
     std::uint64_t window = 0U;
@@ -720,6 +727,195 @@ bool run_gemm_f16(VulkanDeviceContext& context, const std::vector<std::uint32_t>
         2.0 * static_cast<double>(dim) * static_cast<double>(dim) * static_cast<double>(dim);
     emit_flops_result(metric, flops, measurement, verification, true);
   }
+  return all_ok;
+}
+
+// ---------------------------------------------------------------------------
+// MLIR-pipeline GEMM: the Kernel IR program is constructed directly and
+// lowered through the Vulkan general lowering (Kernel IR -> MLIR -> SPIR-V),
+// then dispatched on the physical device. The k loop is a real scf.for
+// region; accumulation flows through read-modify-write on C.
+// ---------------------------------------------------------------------------
+bool run_gemm_mlir(VulkanDeviceContext& context,
+                   const mf_vulkan_capability_profile_v1& profile,
+                   std::uint64_t* timeline) {
+  using enum metaflux::compiler::Opcode;
+  constexpr std::uint32_t kDim = 4096U;
+  constexpr std::uint32_t kBytesPerRow = kDim * 4U;   // A k-major / B row-major stride
+  constexpr std::uint32_t kLocalX = 32U;
+  constexpr std::uint32_t kLocalY = 32U;
+
+  const auto mk_op = [](metaflux::compiler::Opcode opcode, std::uint32_t result,
+                        std::array<std::uint32_t, 3> inputs, std::uint32_t input_count,
+                        std::uint32_t attribute) {
+    return metaflux::compiler::Operation{.opcode = opcode,
+                                         .result = result,
+                                         .inputs = inputs,
+                                         .input_count = input_count,
+                                         .attribute = attribute};
+  };
+  metaflux::compiler::Kernel kernel;
+  kernel.name = "mlir_gemm_f32";
+  kernel.parameters = {metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::BufferU32},
+                       metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::BufferU32},
+                       metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::BufferU32},
+                       metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::ScalarU32},
+                       metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::ScalarU32},
+                       metaflux::compiler::Parameter{.kind = metaflux::compiler::ParameterKind::ScalarU32}};
+  kernel.registers = {
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},  // 0  C base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},            // 1  A base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},            // 2  B base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 3  M
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 4  N
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 5  K
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 6  tid x (m)
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 7  tid y (n)
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 8  constant 4
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U64},                      // 9  m*4 (i64 byte offset)
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U64},                      // 10 n*4 (i64 byte offset)
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 11 m*N+n
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},            // 12 C row base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},            // 13 A base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::GlobalAddress},            // 14 B base
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::U32},                      // 15 induction
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::F32},                      // 16 a
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::F32},                      // 17 b
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::F32},                      // 18 c
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::F32},                      // 19 prod
+      metaflux::compiler::Register{.kind = metaflux::compiler::ValueKind::F32},                      // 20 sum
+  };
+  kernel.operations = {
+      mk_op(metaflux::compiler::Opcode::LoadParameterAddress, 0U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 0U),
+      mk_op(metaflux::compiler::Opcode::LoadParameterAddress, 1U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 1U),
+      mk_op(metaflux::compiler::Opcode::LoadParameterAddress, 2U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 2U),
+      mk_op(metaflux::compiler::Opcode::LoadParameterU32, 3U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 3U),
+      mk_op(metaflux::compiler::Opcode::LoadParameterU32, 4U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 4U),
+      mk_op(metaflux::compiler::Opcode::LoadParameterU32, 5U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 5U),
+      mk_op(metaflux::compiler::Opcode::MoveSpecialU32, 6U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 0U),
+      mk_op(metaflux::compiler::Opcode::MoveSpecialU32, 7U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 1U),
+      mk_op(metaflux::compiler::Opcode::MoveImmediateU32, 8U, {metaflux::compiler::kNoValue, metaflux::compiler::kNoValue, metaflux::compiler::kNoValue}, 0U, 0U),
+      mk_op(metaflux::compiler::Opcode::MultiplyWideU32, 9U, {6U}, 1U, 4U),
+      mk_op(metaflux::compiler::Opcode::MultiplyWideU32, 10U, {7U}, 1U, 4U),
+      mk_op(metaflux::compiler::Opcode::MadLoU32, 11U, {6U, 4U, 7U}, 3U, 0U),
+      mk_op(metaflux::compiler::Opcode::AddGlobalAddress, 13U, {1U, 9U}, 2U, 0U),
+      mk_op(metaflux::compiler::Opcode::AddGlobalAddress, 14U, {2U, 10U}, 2U, 0U),
+      mk_op(metaflux::compiler::Opcode::AddGlobalAddress, 12U, {0U, 9U}, 2U, 0U),
+      mk_op(metaflux::compiler::Opcode::LoopBegin, 15U, {5U}, 1U, 0U),
+      mk_op(metaflux::compiler::Opcode::LoadGlobalF32Indexed, 16U, {13U, 15U}, 2U, kBytesPerRow),
+      mk_op(metaflux::compiler::Opcode::LoadGlobalF32Indexed, 17U, {14U, 15U}, 2U, kBytesPerRow),
+      mk_op(metaflux::compiler::Opcode::LoadGlobalF32Indexed, 18U, {12U, 11U}, 2U, 4U),
+      mk_op(metaflux::compiler::Opcode::MultiplyRnF32, 19U, {16U, 17U}, 2U, 0U),
+      mk_op(metaflux::compiler::Opcode::AddRnF32, 20U, {18U, 19U}, 2U, 0U),
+      mk_op(metaflux::compiler::Opcode::StoreGlobalF32Indexed, metaflux::compiler::kNoValue,
+            {12U, 11U, 20U}, 3U, 4U),
+      mk_op(metaflux::compiler::Opcode::LoopEnd, metaflux::compiler::kNoValue, {}, 0U, 0U),
+      mk_op(metaflux::compiler::Opcode::Return, metaflux::compiler::kNoValue, {}, 0U, 0U),
+  };
+
+  for (std::uint32_t pi = 0U; pi < kernel.parameters.size(); ++pi) {
+    (void)std::printf("  param %u: kind %u\n", pi,
+                      static_cast<unsigned>(kernel.parameters[pi].kind));
+  }
+  (void)std::printf("[mlir] constructing kernel IR\n");
+  (void)std::fflush(stdout);
+  metaflux::backend::vulkan::SpirvLoweredModule module{};
+  (void)std::printf("[mlir] lowering\n");
+  (void)std::fflush(stdout);
+  const auto lowered = metaflux::backend::vulkan::lower_kernel(
+      kernel, profile, {kLocalX, kLocalY, 1U}, &module);
+  if (lowered.status != metaflux::backend::vulkan::LoweringStatus::success || module.spirv_binary.empty()) {
+    (void)std::printf("mlir gemm lowering failed: %s\n", lowered.diagnostic.c_str());
+    return false;
+  }
+
+  const VkDeviceSize elements =
+      static_cast<VkDeviceSize>(kDim) * static_cast<VkDeviceSize>(kDim);
+  const VkDeviceSize bytes = elements * static_cast<VkDeviceSize>(sizeof(float));
+  VulkanStagingBuffer a_buffer(context);
+  VulkanStagingBuffer b_buffer(context);
+  VulkanStagingBuffer c_buffer(context);
+  (void)std::printf("[mlir] lowering done\n");
+  (void)std::fflush(stdout);
+  if (!allocate_staging(a_buffer, bytes, "mlir gemm A") ||
+      !allocate_staging(b_buffer, bytes, "mlir gemm B") ||
+      !allocate_staging(c_buffer, bytes, "mlir gemm C")) {
+    return false;
+  }
+  fill_random(a_buffer, static_cast<std::uint64_t>(elements), UINT32_C(0x11AA11AA));
+  fill_random(b_buffer, static_cast<std::uint64_t>(elements), UINT32_C(0x22BB22BB));
+  const float* host_a = static_cast<const float*>(a_buffer.allocation().mapped);
+  const float* host_b = static_cast<const float*>(b_buffer.allocation().mapped);
+  float* host_c = static_cast<float*>(c_buffer.allocation().mapped);
+
+  (void)std::printf("[mlir] staging done\n");
+  (void)std::fflush(stdout);
+  OperatorKernel op_kernel(context, "mlir_gemm");
+  if (!op_kernel.initialize(module.spirv_binary, {c_buffer.allocation().buffer,
+                                                  a_buffer.allocation().buffer,
+                                                  b_buffer.allocation().buffer})) {
+    (void)std::printf("mlir gemm pipeline initialization failed\n");
+    return false;
+  }
+
+  (void)std::printf("[mlir] pipeline done\n");
+  (void)std::fflush(stdout);
+  bool all_ok = true;
+  const std::array<std::uint32_t, 4> push = {kDim, kDim, kDim, 0U};
+  const std::string metric = "gemm_mlir_" + std::to_string(kDim);
+  std::uint64_t window = 0U;
+  bool launch_ok = true;
+  for (std::uint32_t index = 0U; index < kWarmupRuns && launch_ok; ++index) {
+    launch_ok = op_kernel.run(kDim / kLocalX, kDim / kLocalY, 1U, push, (*timeline)++, &window);
+  }
+  if (!launch_ok) {
+    (void)std::printf("mlir gemm %u warmup launch failed\n", kDim);
+    return false;
+  }
+  (void)c_buffer.invalidate(0U, bytes);
+  Verification verification;
+  for (std::uint32_t sample = 0U; sample < 66U; ++sample) {
+    std::uint32_t row = 0U;
+    std::uint32_t col = 0U;
+    if (sample == 0U) {
+      row = 0U;
+      col = 0U;
+    } else if (sample == 1U) {
+      row = kDim - 1U;
+      col = kDim - 1U;
+    } else {
+      const std::uint32_t pick = sample - 2U;
+      row = static_cast<std::uint32_t>(
+          (static_cast<std::uint64_t>(pick) * UINT64_C(2654435761)) % kDim);
+      col = static_cast<std::uint32_t>(
+          (static_cast<std::uint64_t>(pick) * UINT64_C(40503)) % kDim);
+    }
+    double reference = 0.0;
+    for (std::uint32_t k = 0U; k < kDim; ++k) {
+      reference += static_cast<double>(host_a[static_cast<std::uint64_t>(k) * kDim + row]) *
+                   static_cast<double>(host_b[static_cast<std::uint64_t>(k) * kDim + col]);
+    }
+    check_element(
+        verification,
+        static_cast<double>(host_c[static_cast<std::uint64_t>(row) * kDim + col]), reference);
+    if (!verification.ok) {
+      (void)std::printf("mlir gemm first failure at (row %u, col %u)\n", row, col);
+    }
+  }
+  if (!verification.ok) {
+    (void)std::printf("mlir gemm %u host reference verification failed\n", kDim);
+    return false;
+  }
+  Measurement measurement;
+  launch_ok = measure_shape(op_kernel, kDim / kLocalX, kDim / kLocalY, 1U, push, timeline,
+                            &measurement);
+  if (!launch_ok) {
+    (void)std::printf("mlir gemm %u measured launch failed\n", kDim);
+    return false;
+  }
+  const double flops = 2.0 * static_cast<double>(kDim) * static_cast<double>(kDim) *
+                       static_cast<double>(kDim);
+  emit_flops_result(metric, flops, measurement, verification, true);
   return all_ok;
 }
 
@@ -1001,6 +1197,8 @@ bool run_rope(VulkanDeviceContext& context, const std::vector<std::uint32_t>& sp
 } // namespace
 
 int main(int argc, char** argv) {
+  (void)std::printf("[main] start\n");
+  (void)std::fflush(stdout);
   if (argc != 2) {
     (void)std::fprintf(stderr, "usage: %s SPIR-V_DIRECTORY\n", argv[0]);
     return 2;
@@ -1046,6 +1244,9 @@ int main(int argc, char** argv) {
 
   std::uint64_t timeline = 1U;
   bool all_ok = true;
+  if (!run_gemm_mlir(context, profile, &timeline)) {
+    all_ok = false;
+  }
   if (!run_gemm(context, gemm_spirv, &timeline)) {
     all_ok = false;
   }

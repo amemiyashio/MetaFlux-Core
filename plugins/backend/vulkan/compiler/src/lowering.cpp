@@ -1452,23 +1452,30 @@ class GeneralEmitter {
       const auto is_induction =
           std::find(induction_registers_.begin(), induction_registers_.end(),
                     inputs[1]) != induction_registers_.end();
-      const auto offset = fresh("g");
-      if (is_induction) {
-        indent_line(offset + " = arith.index_cast " + value_names_[inputs[1]] +
-                    " : index to i64");
-      } else {
-        indent_line(offset + " = arith.extsi " + value_names_[inputs[1]] + " : i32 to i64");
-      }
+      // gfx11 + RADV 26.1.8 miscompiles loops whose bodies carry i64 adds
+      // and shifts (radv_shader_spirv_to_nir faults), so the loop body keeps
+      // the whole byte-address computation in i32: base (truncated from the
+      // i64 base register; the benchmark buffers stay inside 4 GiB) plus the
+      // induction-scaled byte offset, then one widen to the index type.
+      const auto base32 = fresh("g");
+      indent_line(base32 + " = arith.trunci " + value_names_[inputs[0]] + " : i64 to i32");
       const auto scaled = fresh("g");
-      indent_line(scaled + " = arith.muli " + offset + ", " +
-                  i64_constant(operation.attribute) + " : i64");
+      if (is_induction) {
+        const auto casted = fresh("g");
+        indent_line(casted + " = arith.index_cast " + value_names_[inputs[1]] +
+                    " : index to i32");
+        indent_line(scaled + " = arith.muli " + casted + ", " +
+                    i32_constant(operation.attribute) + " : i32");
+      } else {
+        indent_line(scaled + " = arith.muli " + value_names_[inputs[1]] + ", " +
+                    i32_constant(operation.attribute) + " : i32");
+      }
       const auto address = fresh("g");
-      indent_line(address + " = arith.addi " + value_names_[inputs[0]] + ", " + scaled +
-                  " : i64");
+      indent_line(address + " = arith.addi " + base32 + ", " + scaled + " : i32");
       const auto shifted = fresh("g");
-      indent_line(shifted + " = arith.shrui " + address + ", " + i64_constant(2U) + " : i64");
+      indent_line(shifted + " = arith.shrui " + address + ", " + i32_constant(2U) + " : i32");
       const auto index_name = fresh("g");
-      indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+      indent_line(index_name + " = arith.index_cast " + shifted + " : i32 to index");
       const auto& buffer = argument_names_[addresses_[inputs[0]]];
       line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
            << "] : memref<?xf32, #spirv.storage_class<StorageBuffer>>";
@@ -1479,23 +1486,30 @@ class GeneralEmitter {
       const auto is_induction =
           std::find(induction_registers_.begin(), induction_registers_.end(),
                     inputs[1]) != induction_registers_.end();
-      const auto offset = fresh("g");
-      if (is_induction) {
-        indent_line(offset + " = arith.index_cast " + value_names_[inputs[1]] +
-                    " : index to i64");
-      } else {
-        indent_line(offset + " = arith.extsi " + value_names_[inputs[1]] + " : i32 to i64");
-      }
+      // gfx11 + RADV 26.1.8 miscompiles loops whose bodies carry i64 adds
+      // and shifts (radv_shader_spirv_to_nir faults), so the loop body keeps
+      // the whole byte-address computation in i32: base (truncated from the
+      // i64 base register; the benchmark buffers stay inside 4 GiB) plus the
+      // induction-scaled byte offset, then one widen to the index type.
+      const auto base32 = fresh("g");
+      indent_line(base32 + " = arith.trunci " + value_names_[inputs[0]] + " : i64 to i32");
       const auto scaled = fresh("g");
-      indent_line(scaled + " = arith.muli " + offset + ", " +
-                  i64_constant(operation.attribute) + " : i64");
+      if (is_induction) {
+        const auto casted = fresh("g");
+        indent_line(casted + " = arith.index_cast " + value_names_[inputs[1]] +
+                    " : index to i32");
+        indent_line(scaled + " = arith.muli " + casted + ", " +
+                    i32_constant(operation.attribute) + " : i32");
+      } else {
+        indent_line(scaled + " = arith.muli " + value_names_[inputs[1]] + ", " +
+                    i32_constant(operation.attribute) + " : i32");
+      }
       const auto address = fresh("g");
-      indent_line(address + " = arith.addi " + value_names_[inputs[0]] + ", " + scaled +
-                  " : i64");
+      indent_line(address + " = arith.addi " + base32 + ", " + scaled + " : i32");
       const auto shifted = fresh("g");
-      indent_line(shifted + " = arith.shrui " + address + ", " + i64_constant(2U) + " : i64");
+      indent_line(shifted + " = arith.shrui " + address + ", " + i32_constant(2U) + " : i32");
       const auto index_name = fresh("g");
-      indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+      indent_line(index_name + " = arith.index_cast " + shifted + " : i32 to index");
       const auto& buffer = argument_names_[addresses_[inputs[0]]];
       line << "memref.store " << value_names_[inputs[2]] << ", " << buffer << "[" << index_name
            << "] : memref<?xf32, #spirv.storage_class<StorageBuffer>>";

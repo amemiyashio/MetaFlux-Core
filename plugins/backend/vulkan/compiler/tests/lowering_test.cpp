@@ -848,6 +848,72 @@ bool valid_general_loop_lowering() {
   return valid;
 }
 
+
+bool kernel_builder_validates_at_construction() {
+  // Construction-time validation: a wrong operand count throws immediately
+  // with the construction index, the opcode name, and expected vs actual --
+  // instead of surfacing as a bare lowering-time diagnostic.
+  metaflux::compiler::KernelBuilder builder("builder_validation");
+  const auto param_c = builder.add_parameter(metaflux::compiler::ParameterKind::BufferU32);
+  const auto param_a = builder.add_parameter(metaflux::compiler::ParameterKind::BufferU32);
+  const auto param_k = builder.add_parameter(metaflux::compiler::ParameterKind::ScalarU32);
+  (void)param_c;
+  (void)param_a;
+  (void)param_k;
+  const auto c_base = builder.add_register(metaflux::compiler::ValueKind::GlobalAddress);
+  const auto k_count = builder.add_register(metaflux::compiler::ValueKind::U32);
+  const auto induction = builder.add_register(metaflux::compiler::ValueKind::U32);
+  const auto value = builder.add_register(metaflux::compiler::ValueKind::F32);
+  const auto kNo = metaflux::compiler::kNoValue;
+  builder.append({metaflux::compiler::Opcode::LoadParameterU32, k_count,
+                  {kNo, kNo, kNo}, 0U, 2U});
+  builder.append({metaflux::compiler::Opcode::LoadParameterAddress, c_base,
+                  {kNo, kNo, kNo}, 0U, 0U});
+  builder.append({metaflux::compiler::Opcode::LoopBegin, induction, {k_count}, 1U, 0U});
+  bool threw = false;
+  std::string message;
+  try {
+    builder.append({metaflux::compiler::Opcode::LoadGlobalF32Indexed, value,
+                    {c_base}, 1U, 16U});
+  } catch (const std::invalid_argument& error) {
+    threw = true;
+    message = error.what();
+  }
+  if (!threw || message.find("op 3") == std::string::npos ||
+      message.find("load_global_f32_indexed") == std::string::npos ||
+      message.find("expected 2 operands, got 1") == std::string::npos) {
+    std::cerr << "kernel builder validation failure: threw=" << threw << " msg=" << message
+              << '\n';
+    return false;
+  }
+  // The corrected append passes, the loop closes, and the built kernel
+  // carries the construction-index locations.
+  builder.append({metaflux::compiler::Opcode::LoadGlobalF32Indexed, value,
+                  {c_base, induction}, 2U, 16U});
+  builder.append({metaflux::compiler::Opcode::LoopEnd, kNo, {}, 0U, 0U});
+  builder.append({metaflux::compiler::Opcode::Return, kNo, {}, 0U, 0U});
+  const auto kernel = builder.take_kernel();
+  const auto diagnostics = verify_kernel(kernel);
+  for (const auto& operation : kernel.operations) {
+    if (operation.opcode == metaflux::compiler::Opcode::LoadParameterU32 ||
+        operation.opcode == metaflux::compiler::Opcode::LoadParameterAddress) {
+      std::cerr << "debug load: attr=" << operation.attribute << " kind=" << (kernel.parameters.size() > operation.attribute ? static_cast<unsigned>(kernel.parameters[operation.attribute].kind) : 255U)
+                << " params=" << kernel.parameters.size() << '\n';
+    }
+  }
+  if (!diagnostics.empty() || kernel.operations.size() != 6U) {
+    for (const auto& diagnostic : diagnostics) {
+      std::cerr << "verify: " << diagnostic.message << " at line " << diagnostic.location.line
+                << '\n';
+    }
+    std::cerr << "builder kernel verify failed (ops=" << kernel.operations.size() << ")\n";
+    return false;
+  }
+  const auto dump = dump_kernel(kernel);
+  return dump.find("op 0: load_parameter_u32") != std::string::npos &&
+         dump.find("op 4: loop_end") != std::string::npos;
+}
+
 bool independently_validates_spirv() {
 #ifdef METAFLUX_VULKAN_SPIRV_VAL
   const auto validate = [](const Kernel& kernel) {
@@ -1075,7 +1141,10 @@ int main() {
   if (!valid_general_loop_lowering()) {
     return 1;
   }
-  if (!valid_general_exp_lowering()) {
+  if (!kernel_builder_validates_at_construction()) {
+    return 1;
+  }
+    if (!valid_general_exp_lowering()) {
     std::cerr << "Vulkan lowering stage failed: general-exp\n";
     return 1;
   }

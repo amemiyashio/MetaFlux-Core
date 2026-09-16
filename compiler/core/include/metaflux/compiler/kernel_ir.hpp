@@ -212,6 +212,35 @@ struct Kernel {
 
 [[nodiscard]] std::vector<Diagnostic> verify_kernel(const Kernel& kernel);
 
+// Construction-time validated builder for programmatic Kernel IR. Every
+// append is checked against the operation contract immediately -- opcode
+// validity, operand count, input register kinds, result kind, duplicate
+// definition, and use-before-definition -- and violations throw
+// std::invalid_argument carrying the construction index, the opcode name,
+// and the expected vs actual details. Diagnostics therefore surface at the
+// construction site instead of at lowering time, and the built kernel
+// carries per-operation locations naming the construction index.
+class KernelBuilder final {
+ public:
+  explicit KernelBuilder(std::string name);
+  [[nodiscard]] std::uint32_t add_parameter(ParameterKind kind);
+  [[nodiscard]] std::uint32_t add_register(ValueKind kind);
+  void add_shared_allocation(std::uint32_t words);
+  void append(Operation operation);
+  [[nodiscard]] const Kernel& kernel() const noexcept;
+  [[nodiscard]] Kernel take_kernel();
+
+ private:
+  Kernel kernel_;
+  std::vector<bool> defined_;
+  std::uint32_t constructed_ = 0;
+};
+
+// Canonical indexed dump for troubleshooting: one line per operation with
+// the construction index, opcode name, result and operand registers, and
+// the attribute.
+[[nodiscard]] std::string dump_kernel(const Kernel& kernel);
+
 struct SerializationResult {
   std::string text;
   std::vector<Diagnostic> diagnostics;
