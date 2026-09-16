@@ -50,6 +50,14 @@ OperationContract operation_contract(Opcode opcode) {
   using enum Opcode;
   using enum ValueKind;
   switch (opcode) {
+  case LoopBegin:
+    return {true, U32, {U32, U32, U32}, 1};
+  case LoopEnd:
+    return {false, U32, {}, 0};
+  case LoadGlobalF32Indexed:
+    return {true, F32, {GlobalAddress, U32, U32}, 2};
+  case StoreGlobalF32Indexed:
+    return {false, U32, {GlobalAddress, U32, F32}, 3};
   case LoadParameterAddress:
     return {true, GlobalAddress, {}, 0};
   case LoadParameterU32:
@@ -181,7 +189,9 @@ bool may_be_predicated(Opcode opcode) {
 } // namespace
 
 bool is_valid_opcode(Opcode opcode) noexcept {
-  return static_cast<std::uint32_t>(opcode) <= static_cast<std::uint32_t>(Opcode::ConvertRnBf16F32);
+  return static_cast<std::uint32_t>(opcode) <=
+             static_cast<std::uint32_t>(Opcode::ConvertRnBf16F32) ||
+         (opcode >= Opcode::LoopBegin && opcode <= Opcode::StoreGlobalF32Indexed);
 }
 
 std::string_view diagnostic_code_name(DiagnosticCode code) noexcept {
@@ -266,6 +276,14 @@ std::string_view value_kind_name(ValueKind kind) noexcept {
 std::string_view opcode_name(Opcode opcode) noexcept {
   using enum Opcode;
   switch (opcode) {
+  case LoopBegin:
+    return "loop_begin";
+  case LoopEnd:
+    return "loop_end";
+  case LoadGlobalF32Indexed:
+    return "load_global_f32_indexed";
+  case StoreGlobalF32Indexed:
+    return "store_global_f32_indexed";
   case LoadParameterAddress:
     return "load_parameter_address";
   case LoadParameterU32:

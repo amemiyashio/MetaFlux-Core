@@ -862,6 +862,10 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case DivRnF32:
   case SqrtRnF32:
   case ConvertRnF32U32:
+  case LoopBegin:
+  case LoopEnd:
+  case LoadGlobalF32Indexed:
+  case StoreGlobalF32Indexed:
   case SetPredicateGeU32:
   case SetPredicateEqU32:
   case SetPredicateLtF32:
@@ -941,11 +945,16 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
         return info;
       }
     } else if (operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
+               operation.opcode == LoadGlobalF32Indexed ||
+               operation.opcode == StoreGlobalF32Indexed ||
                operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16 ||
                operation.opcode == LoadGlobalU32 || operation.opcode == StoreGlobalU32) {
       const bool is_u16 = operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16;
-      const bool is_f32 = operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32;
+      const bool is_f32 = operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
+                          operation.opcode == LoadGlobalF32Indexed ||
+                          operation.opcode == StoreGlobalF32Indexed;
       const bool is_store = operation.opcode == StoreGlobalF32 ||
+                            operation.opcode == StoreGlobalF32Indexed ||
                             operation.opcode == StoreGlobalU16 ||
                             operation.opcode == StoreGlobalU32;
       const auto parameter = address_parameter[operation.inputs[0]];
@@ -968,6 +977,8 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       info.uses_f16 = info.uses_f16 || is_u16;
     } else if (operation.opcode == ExpF32) {
       info.uses_exp = true;
+    } else if (operation.opcode == LoopBegin || operation.opcode == LoopEnd) {
+      // Loop structure: bounds-checked and emitted as a real scf.for region.
     } else if (operation.opcode == DivRnF32 || operation.opcode == SqrtRnF32) {
       // Vulkan only bounds f32 divide/sqrt accuracy; the CPU oracle is IEEE
       // correctly rounded. Both lower through the f64 double path, so the
@@ -1131,26 +1142,71 @@ class GeneralEmitter {
 
   void emit_range(std::size_t from, std::size_t to) {
     using enum compiler::Opcode;
-    for (std::size_t index = from; index < to; ++index) {
+    std::vector<std::size_t> open_loops;
+    std::size_t index = from;
+    while (index < to) {
       const auto& operation = kernel_.operations[index];
-      if (operation.opcode == BranchIf) {
-        // Kernel IR v2 branches always target the final Return; a taken
-        // branch skips the enclosed range, so the body runs when the
-        // predicate is the branch-negation of the guard.
-        auto condition = value_names_[operation.inputs[0]];
-        if (!operation.flag) {
-          const auto negated = fresh("g");
-          indent_line(negated + " = arith.xori " + condition + ", " + i1_constant() + " : i1");
-          condition = negated;
-        }
-        indent_line(std::string("scf.if ") + condition + " {");
+      if (operation.opcode == LoopBegin) {
+        // Real loop region: the induction register is the scf.for block
+        // argument ranging [0, count); the body accumulates through memory,
+        // so no loop-carried SSA results are required.
+        const auto count_index = fresh("g");
+        indent_line(count_index + " = arith.index_cast " + value_names_[operation.inputs[0]] +
+                    " : i32 to index");
+        const auto zero = fresh("g");
+        indent_line(zero + " = arith.constant 0 : index");
+        const auto one = fresh("g");
+        indent_line(one + " = arith.constant 1 : index");
+        const auto induction = fresh("g");
+        indent_line("scf.for " + induction + " = " + zero + " to " + count_index + " step " +
+                    one + " {");
         indent_ += "  ";
-        emit_range(index + 1U, to);
-        indent_ = indent_.substr(0U, indent_.size() - 2U);
-        indent_line("}");
-        return;
+        value_names_[operation.result] = induction;
+        induction_registers_.push_back(operation.result);
+        open_loops.push_back(index);
+        ++index;
+        continue;
+      }
+      if (operation.opcode == LoopEnd) {
+        if (!open_loops.empty()) {
+          indent_ = indent_.substr(0U, indent_.size() - 2U);
+          indent_line("} // scf.for");
+          open_loops.pop_back();
+        }
+        ++index;
+        continue;
+      }
+      if (operation.opcode == BranchIf) {
+        if (open_loops.empty()) {
+          // Kernel IR v2 branches always target the final Return; a taken
+          // branch skips the enclosed range, so the body runs when the
+          // predicate is the branch-negation of the guard.
+          auto condition = value_names_[operation.inputs[0]];
+          if (!operation.flag) {
+            const auto negated = fresh("g");
+            indent_line(negated + " = arith.xori " + condition + ", " + i1_constant() +
+                        " : i1");
+            condition = negated;
+          }
+          indent_line(std::string("scf.if ") + condition + " {");
+          indent_ += "  ";
+          emit_range(index + 1U, to);
+          indent_ = indent_.substr(0U, indent_.size() - 2U);
+          indent_line("}");
+          return;
+        }
+        // Guarded control flow inside a loop region is not part of the
+        // supported loop form; the bounds guard precedes the loop.
+        ++index;
+        continue;
       }
       emit_operation(operation);
+      ++index;
+    }
+    while (!open_loops.empty()) {
+      indent_ = indent_.substr(0U, indent_.size() - 2U);
+      indent_line("} // scf.for");
+      open_loops.pop_back();
     }
   }
 
@@ -1387,6 +1443,62 @@ class GeneralEmitter {
              << "] : memref<?x" << element_type(element.kind)
              << ", #spirv.storage_class<StorageBuffer>>";
       }
+      indent_line(line.str());
+      return;
+    }
+    case LoadGlobalF32Indexed: {
+      // Effective byte address = base address register + index * stride.
+      // The stride steps one FP32 element per loop induction step.
+      const auto is_induction =
+          std::find(induction_registers_.begin(), induction_registers_.end(),
+                    inputs[1]) != induction_registers_.end();
+      const auto offset = fresh("g");
+      if (is_induction) {
+        indent_line(offset + " = arith.index_cast " + value_names_[inputs[1]] +
+                    " : index to i64");
+      } else {
+        indent_line(offset + " = arith.extsi " + value_names_[inputs[1]] + " : i32 to i64");
+      }
+      const auto scaled = fresh("g");
+      indent_line(scaled + " = arith.muli " + offset + ", " +
+                  i64_constant(operation.attribute) + " : i64");
+      const auto address = fresh("g");
+      indent_line(address + " = arith.addi " + value_names_[inputs[0]] + ", " + scaled +
+                  " : i64");
+      const auto shifted = fresh("g");
+      indent_line(shifted + " = arith.shrui " + address + ", " + i64_constant(2U) + " : i64");
+      const auto index_name = fresh("g");
+      indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+      const auto& buffer = argument_names_[addresses_[inputs[0]]];
+      line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
+           << "] : memref<?xf32, #spirv.storage_class<StorageBuffer>>";
+      indent_line(line.str());
+      return;
+    }
+    case StoreGlobalF32Indexed: {
+      const auto is_induction =
+          std::find(induction_registers_.begin(), induction_registers_.end(),
+                    inputs[1]) != induction_registers_.end();
+      const auto offset = fresh("g");
+      if (is_induction) {
+        indent_line(offset + " = arith.index_cast " + value_names_[inputs[1]] +
+                    " : index to i64");
+      } else {
+        indent_line(offset + " = arith.extsi " + value_names_[inputs[1]] + " : i32 to i64");
+      }
+      const auto scaled = fresh("g");
+      indent_line(scaled + " = arith.muli " + offset + ", " +
+                  i64_constant(operation.attribute) + " : i64");
+      const auto address = fresh("g");
+      indent_line(address + " = arith.addi " + value_names_[inputs[0]] + ", " + scaled +
+                  " : i64");
+      const auto shifted = fresh("g");
+      indent_line(shifted + " = arith.shrui " + address + ", " + i64_constant(2U) + " : i64");
+      const auto index_name = fresh("g");
+      indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+      const auto& buffer = argument_names_[addresses_[inputs[0]]];
+      line << "memref.store " << value_names_[inputs[2]] << ", " << buffer << "[" << index_name
+           << "] : memref<?xf32, #spirv.storage_class<StorageBuffer>>";
       indent_line(line.str());
       return;
     }
@@ -1639,6 +1751,7 @@ class GeneralEmitter {
   std::map<std::uint32_t, std::string> f32_constants_;
   std::map<std::uint64_t, std::string> f64_constants_;
   std::map<std::uint32_t, std::string> special_casts_;
+  std::vector<std::uint32_t> induction_registers_;
   std::string i1_constant_;
   std::string indent_ = "      ";
   std::uint32_t counter_ = 0U;

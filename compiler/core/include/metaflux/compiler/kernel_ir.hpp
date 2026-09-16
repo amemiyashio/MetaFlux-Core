@@ -150,6 +150,20 @@ enum class Opcode : std::uint32_t {
   ConvertRnU16F32,
   ConvertRnF32Bf16,
   ConvertRnBf16F32,
+  // Loop-program structure for the Vulkan general lowering: LoopBegin defines
+  // an induction register (result) ranging [0, count) with the count taken
+  // from the input register, and LoopEnd closes the innermost open loop. The
+  // general lowering emits a real scf.for region for the enclosed range;
+  // accumulation across iterations flows through memory (read-modify-write),
+  // so no loop-carried SSA values are required. CPU modes do not yet execute
+  // loop programs.
+  LoopBegin,
+  LoopEnd,
+  // Indexed global access: the effective address is the base address register
+  // plus the index register times the byte stride carried in the operation
+  // attribute.
+  LoadGlobalF32Indexed,
+  StoreGlobalF32Indexed,
 };
 
 // Encoded consumers use the same operation vocabulary as the core verifier.

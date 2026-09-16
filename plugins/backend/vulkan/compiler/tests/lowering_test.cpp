@@ -782,6 +782,72 @@ bool valid_shared_barrier_lowering() {
   return valid;
 }
 
+Kernel general_loop_gemm_kernel() {
+  // One FP32 output element per thread accumulated over an indexed k-loop
+  // through LoopBegin/LoopEnd and the indexed global access vocabulary: the
+  // accumulator lives in the output buffer (read-modify-write inside the
+  // loop), so the loop carries no SSA values. Exercises the scf.for emission
+  // end to end.
+  Kernel kernel{
+      .name = "general_loop_gemm",
+      .parameters = {Parameter{.kind = ParameterKind::BufferU32},
+                     Parameter{.kind = ParameterKind::BufferU32},
+                     Parameter{.kind = ParameterKind::BufferU32},
+                     Parameter{.kind = ParameterKind::ScalarU32}},
+      .shared_allocations = {},
+      .registers = {Register{.kind = ValueKind::GlobalAddress},
+                    Register{.kind = ValueKind::GlobalAddress},
+                    Register{.kind = ValueKind::GlobalAddress},
+                    Register{.kind = ValueKind::U32},
+                    Register{.kind = ValueKind::U32},
+                    Register{.kind = ValueKind::U32},
+                    Register{.kind = ValueKind::F32},
+                    Register{.kind = ValueKind::F32},
+                    Register{.kind = ValueKind::F32},
+                    Register{.kind = ValueKind::F32}},
+      .operations = {}};
+  kernel.operations = {
+      op(Opcode::LoadParameterAddress, 0U, {}, 0U),
+      op(Opcode::LoadParameterAddress, 1U, {}, 1U),
+      op(Opcode::LoadParameterAddress, 2U, {}, 2U),
+      op(Opcode::LoadParameterU32, 3U, {}, 3U),
+      op(Opcode::MoveSpecialU32, 4U, {}, 0U),
+      op(Opcode::LoopBegin, 5U, {3U}),
+      op(Opcode::LoadGlobalF32Indexed, 6U, {1U, 5U}, 16U),
+      op(Opcode::LoadGlobalF32Indexed, 7U, {2U, 5U}, 16U),
+      op(Opcode::LoadGlobalF32Indexed, 8U, {0U, 4U}, 4U),
+      op(Opcode::FmaRnF32, 9U, {6U, 7U, 8U}),
+      op(Opcode::StoreGlobalF32Indexed, metaflux::compiler::kNoValue, {0U, 4U, 9U}, 4U),
+      op(Opcode::LoopEnd, metaflux::compiler::kNoValue, {}),
+      op(Opcode::Return, metaflux::compiler::kNoValue, {}),
+  };
+  return kernel;
+}
+
+bool valid_general_loop_lowering() {
+  // The loop form must lower through MLIR to a real scf.for region with the
+  // packed-word memory accumulation, and the SPIR-V must validate.
+  SpirvLoweredModule module{};
+  const auto result = metaflux::backend::vulkan::lower_kernel(
+      general_loop_gemm_kernel(), target(), {8U, 1U, 1U}, &module);
+  const bool valid =
+      result.status == LoweringStatus::success && module.spirv_binary.size() > 5U &&
+      module.spirv_binary[0] == 0x07230203U &&
+      module.mlir_text.find("scf.for") != std::string::npos &&
+      module.mlir_text.find("memref.load") != std::string::npos &&
+      module.mlir_text.find("memref.store") != std::string::npos &&
+      module.mlir_text.find("arith.muli") != std::string::npos;
+  if (!valid) {
+    std::cerr << "Vulkan general loop lowering failure: status="
+              << metaflux::backend::vulkan::lowering_status_string(result.status)
+              << " diagnostic=" << result.diagnostic << '\n';
+    if (!module.mlir_text.empty()) {
+      std::cerr << module.mlir_text << '\n';
+    }
+  }
+  return valid;
+}
+
 bool independently_validates_spirv() {
 #ifdef METAFLUX_VULKAN_SPIRV_VAL
   const auto validate = [](const Kernel& kernel) {
@@ -1004,6 +1070,9 @@ int main() {
   }
   if (!valid_eq_u32_predicate_lowering()) {
     std::cerr << "Vulkan lowering stage failed: eq-u32-predicate\n";
+    return 1;
+  }
+  if (!valid_general_loop_lowering()) {
     return 1;
   }
   if (!valid_general_exp_lowering()) {
