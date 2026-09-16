@@ -212,3 +212,15 @@ kernel is now LDS-bound, not DRAM-bound). Operands are positive dyadic
 multiples of 0.25, exactly representable in binary16, keeping the host
 double reference well-conditioned. Next lever: packing the shared-memory
 tiles in binary16 to halve LDS traffic as well.
+
+### m-pair LDS words (binary16 GEMM, second iteration)
+
+The binary16 kernel's LDS A tile now stores the packed words verbatim (one
+uint = m, m+1 at one k step), and each compute read unpacks TWO rows'
+fragments: 12 LDS reads per 128 FMAs instead of 16 per 64. Measured on the
+AMD Radeon 780M (RADV PHOENIX): 4096^3 p50 3.37 TFLOP/s (p95 3.56) --
+past the 3.34 TFLOP/s scalar-FMA sustained-bandwidth roofline -- and 2048^3
+p50 2.05, 6.4x over the naive kernel at 38 percent of the 8.9 TFLOP/s
+theoretical peak. Remaining levers: B-side k-pair LDS packing (staging
+needs two-row burst loads, modest expected gain) and the Mesa
+cooperative-matrix fix (blocked upstream, see the investigation above).
