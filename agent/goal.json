@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0034",
+  "epoch": "epoch-0035",
   "batch": {
     "id": "batch-0001",
-    "status": "integrated"
+    "status": "open"
   },
   "target": {
     "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.0.4"
+    "work_item": "work-item-0.2.0.5"
   },
   "objective": "Converge the pinned stock PyTorch 2.11.0+cu126 torch.cuda CPU profile, qualify the Kernel IR corpus on AMD RADV Vulkan backend, and expand operator coverage to LLM/Transformer core operators (FP16/BF16, SDPA, RoPE, Norm) without PyTorch source, wheel, or API changes.",
   "references": [],
@@ -61,7 +61,7 @@
     {
       "id": "lane-pytorch-cuda-llm-operators",
       "work_item": "work-item-0.2.0.4",
-      "iteration": "iteration-0006",
+      "iteration": "iteration-0004",
       "outcome": "Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer operator families, including bfloat16/float16 half-precision data types, Scaled Dot-Product Attention (SDPA), Rotary Position Embedding (RoPE), and Fused RMSNorm/LayerNorm across CPU and Vulkan GPU execution routes.",
       "status": "integrated",
       "depends_on": [
@@ -70,6 +70,21 @@
       "acceptance": [
         "The pinned stock PyTorch CUDA profile supports bfloat16 and float16 data types, SDPA attention, RoPE position embeddings, and FP16/BF16 normalization operators without PyTorch source or wheel changes.",
         "All new LLM operator corpus cases execute with zero CPU fallback on physical AMD RADV Vulkan backend, producing bit-exact differential evidence against CPU reference runs and 100% green regression."
+      ]
+    },
+    {
+      "id": "lane-vulkan-mlir-gemm",
+      "work_item": "work-item-0.2.0.5",
+      "iteration": "iteration-0005",
+      "outcome": "Run a GEMM operator through the MetaFlux MLIR compilation pipeline on the physical AMD RADV Vulkan route at performance shapes: add loop-capable SPIR-V emission to the Vulkan general lowering, intake a k-looped GEMM kernel, and measure sustained operator TFLOPS against the device saturation probe.",
+      "status": "active",
+      "depends_on": [
+        "lane-pytorch-cuda-llm-operators"
+      ],
+      "acceptance": [
+        "The Vulkan general lowering emits real loop constructs (scf.for) for k-looped kernel programs, verified by an MLIR-pipeline GEMM case executing on the physical AMD RADV route with zero CPU fallback.",
+        "Sustained GEMM TFLOPS through the MLIR pipeline are measured on the reference 780M and recorded against the device saturation probe and the host-toolchain kernel baseline.",
+        "The existing frontier corpus qualification remains fully green across all four CPU execution modes."
       ]
     }
   ]
