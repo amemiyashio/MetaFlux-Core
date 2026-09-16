@@ -1,0 +1,138 @@
+#version 450
+
+// Register-blocked FP32-accumulate GEMM with binary16 storage: C[M,N] =
+// A[M,K] * B[K,N]. Identical tiling to shaders/gemm.comp (128x128 workgroup
+// tile, BK=16, 256 threads, 8x8 register fragments), but A and B are staged
+// as packed binary16 pairs in 32-bit words, halving the DRAM traffic of the
+// launch. Pairs are unpacked on load with unpackHalf2x16 (a core instruction,
+// no extension or driver cooperation required), converted to FP32 at the LDS
+// staging boundary, and accumulated in FP32 registers, so the numeric
+// contract (f16-exact inputs, FP32 accumulation) is independent of any
+// driver cooperative-matrix lowering. A is consumed k-major (a[k][m], pairs
+// packed over adjacent m); B stays row-major (pairs packed over adjacent n)
+// and is staged transposed into LDS with odd stride BK + PAD_B. FLOP model:
+// 2 * M * N * K (FP32-equivalent).
+//
+// Layout assumptions (satisfied by the benchmark shapes): K and N are
+// multiples of 8 so every vec4-of-uint global access covers eight aligned
+// binary16 values, and M, N are multiples of BM, BN while K is a multiple
+// of BK.
+
+// Tunable configuration (kept in sync with kGemmTile = BM = BN in
+// operator_tflops.cpp).
+#define BM 128
+#define BN 128
+#define BK 16
+#define TM 8
+#define TN 8
+#define LOCAL_X 16
+#define LOCAL_Y 16
+#define PAD_A 1
+#define PAD_B 1
+
+layout(local_size_x = LOCAL_X, local_size_y = LOCAL_Y, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) restrict readonly buffer ABuf {
+    uvec4 a[];
+};
+
+layout(std430, set = 0, binding = 1) restrict readonly buffer BBuf {
+    uvec4 b[];
+};
+
+layout(std430, set = 0, binding = 2) restrict writeonly buffer CBuf {
+    float c[];
+};
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+} push_constants;
+
+const uint LDS_A_STRIDE = uint(BK + PAD_A);
+const uint LDS_B_STRIDE = uint(BK + PAD_B);  // transposed B: [col][k step]
+const uint THREADS = uint(LOCAL_X * LOCAL_Y);
+// vec4-of-uint staging steps per thread: each covers eight binary16 values.
+// BM*BK/8 and BK*BN/8 are multiples of THREADS.
+const uint A_STEPS = (uint(BM) * uint(BK)) / (THREADS * 8U);
+const uint B_STEPS = (uint(BK) * uint(BN)) / (THREADS * 8U);
+
+shared float tile_a[BM * LDS_A_STRIDE];
+shared float tile_b_t[BN * LDS_B_STRIDE];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m = push_constants.m;
+    const uint n = push_constants.n;
+    const uint k = push_constants.k;
+
+    const uint block_row = gl_WorkGroupID.y * BM;
+    const uint block_col = gl_WorkGroupID.x * BN;
+
+    float acc[TM][TN];
+    for (uint i = 0U; i < TM; ++i) {
+        for (uint j = 0U; j < TN; ++j) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    const uint tiles = k / BK;
+
+    for (uint t = 0U; t < tiles; ++t) {
+        const uint k0 = t * BK;
+        for (uint s = 0U; s < A_STEPS; ++s) {
+            // k-major packed A: one vec4-of-uint covers eight consecutive m
+            // rows at one k step (lo half = even row, hi half = odd row).
+            const uint load_flat = tid + s * THREADS;
+            const uint load_k = load_flat >> 4U;
+            const uint load_row8 = (load_flat & 15U) << 3U;
+            const uint gai = (((k0 + load_k) * m) + block_row + load_row8) >> 3U;
+            const uvec4 av = a[gai];
+            for (uint l = 0U; l < 4U; ++l) {
+                const vec2 pair = unpackHalf2x16(av[l]);
+                tile_a[(load_row8 + 2U * l) * LDS_A_STRIDE + load_k] = pair.x;
+                tile_a[(load_row8 + 2U * l + 1U) * LDS_A_STRIDE + load_k] = pair.y;
+            }
+        }
+        for (uint s = 0U; s < B_STEPS; ++s) {
+            // Row-major packed B: one vec4-of-uint covers eight consecutive n
+            // columns at one k step. Transposed store: (k, col) -> [col][k].
+            const uint load_flat = tid + s * THREADS;
+            const uint load_k = load_flat >> 4U;
+            const uint load_col8 = (load_flat & 15U) << 3U;
+            const uint gbi = (((k0 + load_k) * n) + block_col + load_col8) >> 3U;
+            const uvec4 bv = b[gbi];
+            for (uint l = 0U; l < 4U; ++l) {
+                const vec2 pair = unpackHalf2x16(bv[l]);
+                const uint col = load_col8 + 2U * l;
+                tile_b_t[col * LDS_B_STRIDE + load_k] = pair.x;
+                tile_b_t[(col + 1U) * LDS_B_STRIDE + load_k] = pair.y;
+            }
+        }
+        barrier();
+        for (uint kk = 0U; kk < BK; ++kk) {
+            float bfrag[TN];
+            for (uint j = 0U; j < TN; ++j) {
+                bfrag[j] = tile_b_t[((tx + j * LOCAL_X) * LDS_B_STRIDE) + kk];
+            }
+            for (uint i = 0U; i < TM; ++i) {
+                const float afrag = tile_a[((ty * TM + i) * LDS_A_STRIDE) + kk];
+                for (uint j = 0U; j < TN; ++j) {
+                    acc[i][j] += afrag * bfrag[j];
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0U; i < TM; ++i) {
+        const uint grow = block_row + (ty * TM) + i;
+        const uint gcol = block_col + tx;
+        for (uint j = 0U; j < TN; ++j) {
+            c[(grow * n) + gcol + (j * LOCAL_X)] = acc[i][j];
+        }
+    }
+}

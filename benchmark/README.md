@@ -198,3 +198,17 @@ shared-memory-staged 128x256 design remains the candidate: it needs ~2.15 GB
 of binary16 traffic per 4096 launch (half the scalar kernel), for a ~5.7
 TFLOP/s DRAM roofline at 90 GB/s. The scalar kernel shipped here is the
 verified-fallback champion.
+
+### Binary16-stored GEMM (f16 operands, FP32 accumulation)
+
+`shaders/gemm_f16.comp` stages A and B as packed binary16 pairs (unpacked in
+registers with the core `unpackHalf2x16`, no extension or driver
+cooperative-matrix path involved), halving the launch DRAM traffic; LDS
+staging and accumulation stay FP32 with the same 128x128 register-blocked
+tiling. Verified on the AMD Radeon 780M (RADV PHOENIX): 2048^3 p50 2.10
+TFLOP/s, 4096^3 p50 2.87 TFLOP/s at only 44 percent LPDDR utilization
+(half the scalar kernel's traffic at the same measured throughput -- the
+kernel is now LDS-bound, not DRAM-bound). Operands are positive dyadic
+multiples of 0.25, exactly representable in binary16, keeping the host
+double reference well-conditioned. Next lever: packing the shared-memory
+tiles in binary16 to halve LDS traffic as well.

@@ -573,6 +573,157 @@ bool run_gemm(VulkanDeviceContext& context, const std::vector<std::uint32_t>& sp
 }
 
 // ---------------------------------------------------------------------------
+// FP32-accumulate GEMM over binary16-stored operands: C = A * B with A and B
+// staged as packed binary16 pairs (two values per 32-bit word), halving the
+// launch traffic relative to the FP32 kernel. Operands are dyadic values
+// (multiples of 0.25 in [-0.75, 0.75]), so every operand is exactly
+// representable in binary16 and the host double reference over the same k
+// order bounds the GPU FP32 accumulation to the standard tolerance.
+// ---------------------------------------------------------------------------
+
+uint16_t float_to_half_bits(float value) {
+  std::uint32_t bits = 0U;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const auto sign = static_cast<std::uint16_t>((bits >> 16U) & 0x8000U);
+  const auto exponent = static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 127 + 15;
+  const auto mantissa = static_cast<std::uint16_t>((bits >> 13U) & 0x3FFU);
+  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exponent) << 10U) |
+                                    mantissa);
+}
+
+float half_bits_to_float(std::uint16_t bits) {
+  const std::uint32_t sign = (std::uint32_t(bits) & 0x8000U) << 16U;
+  const auto exponent = static_cast<std::int32_t>(bits & 0x7C00U);
+  std::uint32_t out_bits = 0U;
+  if (exponent != 0U) {
+    out_bits = sign | (static_cast<std::uint32_t>((exponent >> 10) - 15 + 127) << 23U) |
+               ((std::uint32_t(bits) & 0x3FFU) << 13U);
+  }
+  float out = 0.0F;
+  std::memcpy(&out, &out_bits, sizeof(out));
+  return out;
+}
+
+bool run_gemm_f16(VulkanDeviceContext& context, const std::vector<std::uint32_t>& spirv,
+                  std::uint64_t* timeline) {
+  const VkDeviceSize packed_elements =
+      static_cast<VkDeviceSize>(kGemmMaxDim) * static_cast<VkDeviceSize>(kGemmMaxDim) / 2U;
+  const VkDeviceSize packed_bytes = packed_elements * 4U;
+  const VkDeviceSize out_bytes = static_cast<VkDeviceSize>(kGemmMaxDim) *
+                                 static_cast<VkDeviceSize>(kGemmMaxDim) *
+                                 static_cast<VkDeviceSize>(sizeof(float));
+  VulkanStagingBuffer a_buffer(context);
+  VulkanStagingBuffer b_buffer(context);
+  VulkanStagingBuffer c_buffer(context);
+  if (!allocate_staging(a_buffer, packed_bytes, "gemm f16 A") ||
+      !allocate_staging(b_buffer, packed_bytes, "gemm f16 B") ||
+      !allocate_staging(c_buffer, out_bytes, "gemm f16 C")) {
+    return false;
+  }
+  auto* a_packed = static_cast<std::uint32_t*>(a_buffer.allocation().mapped);
+  auto* b_packed = static_cast<std::uint32_t*>(b_buffer.allocation().mapped);
+  // A is staged k-major (a[k][m], pairs packed over adjacent m); B stays
+  // row-major (pairs packed over adjacent n) -- matching the shader indices.
+  // Positive dyadic operands (multiples of 0.25) keep every dot-product
+  // reference large and well-conditioned under FP32 accumulation over the
+  // full k extent.
+  for (std::uint64_t index = 0U; index < packed_elements; ++index) {
+    const float lo = static_cast<float>(static_cast<std::int32_t>(index % 3U) + 1) * 0.25F;
+    const float hi = static_cast<float>(static_cast<std::int32_t>((index * 3U + 1U) % 3U) + 1) * 0.25F;
+    a_packed[index] = static_cast<std::uint32_t>(float_to_half_bits(lo)) |
+                      (static_cast<std::uint32_t>(float_to_half_bits(hi)) << 16U);
+    const float lo_b = static_cast<float>(static_cast<std::int32_t>((index * 5U + 2U) % 3U) + 1) * 0.25F;
+    const float hi_b = static_cast<float>(static_cast<std::int32_t>((index * 2U + 5U) % 3U) + 1) * 0.25F;
+    b_packed[index] = static_cast<std::uint32_t>(float_to_half_bits(lo_b)) |
+                      (static_cast<std::uint32_t>(float_to_half_bits(hi_b)) << 16U);
+  }
+  (void)a_buffer.flush(0U, packed_bytes);
+  (void)b_buffer.flush(0U, packed_bytes);
+  float* host_c = static_cast<float*>(c_buffer.allocation().mapped);
+
+  OperatorKernel kernel(context, "gemm_f16");
+  if (!kernel.initialize(spirv, {a_buffer.allocation().buffer, b_buffer.allocation().buffer,
+                                 c_buffer.allocation().buffer})) {
+    (void)std::printf("gemm f16 pipeline initialization failed\n");
+    return false;
+  }
+
+  bool all_ok = true;
+  for (const std::uint32_t dim : kGemmShapes) {
+    const std::array<std::uint32_t, 4> push = {dim, dim, dim, 0U};
+    const std::string metric = "gemm_f16_" + std::to_string(dim);
+    std::uint64_t window = 0U;
+    bool launch_ok = true;
+    for (std::uint32_t index = 0U; index < kWarmupRuns && launch_ok; ++index) {
+      launch_ok = kernel.run(dim / kGemmTile, dim / kGemmTile, 1U, push, (*timeline)++, &window);
+    }
+    if (!launch_ok) {
+      (void)std::printf("gemm f16 %u warmup launch failed\n", dim);
+      all_ok = false;
+      continue;
+    }
+    (void)c_buffer.invalidate(0U, out_bytes);
+    Verification verification;
+    for (std::uint32_t sample = 0U; sample < 66U; ++sample) {
+      std::uint32_t row = 0U;
+      std::uint32_t col = 0U;
+      if (sample == 0U) {
+        row = 0U;
+        col = 0U;
+      } else if (sample == 1U) {
+        row = dim - 1U;
+        col = dim - 1U;
+      } else {
+        const std::uint32_t pick = sample - 2U;
+        row = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(pick) * UINT64_C(2654435761)) % dim);
+        col = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(pick) * UINT64_C(40503)) % dim);
+      }
+      double reference = 0.0;
+      for (std::uint32_t k = 0U; k < dim; ++k) {
+        // A k-major packed: a[(k * dim + row) / 2], low half = even m.
+        const std::uint32_t a_word =
+            a_packed[(static_cast<std::uint64_t>(k) * dim + row) >> 1U];
+        const std::uint32_t b_word =
+            b_packed[(static_cast<std::uint64_t>(k) * dim + col) >> 1U];
+        const float a_value = half_bits_to_float(
+            static_cast<std::uint16_t>((row % 2U) != 0U ? (a_word >> 16U) : (a_word & 0xFFFFU)));
+        const float b_value = half_bits_to_float(
+            static_cast<std::uint16_t>((col % 2U) != 0U ? (b_word >> 16U) : (b_word & 0xFFFFU)));
+        reference += static_cast<double>(a_value) * static_cast<double>(b_value);
+      }
+      check_element(
+          verification,
+          static_cast<double>(host_c[static_cast<std::uint64_t>(row) * dim + col]), reference);
+      if (!verification.ok) {
+        (void)std::printf("gemm f16 %u FAIL (row %u, col %u) wg(%u,%u): gpu %.6g ref %.6g\n",
+                          dim, row, col, col / kGemmTile, row / kGemmTile,
+                          host_c[static_cast<std::uint64_t>(row) * dim + col], reference);
+        verification.ok = false;
+      }
+    }
+    if (!verification.ok) {
+      (void)std::printf("gemm f16 %u host reference verification failed\n", dim);
+      all_ok = false;
+      continue;
+    }
+    Measurement measurement;
+    launch_ok =
+        measure_shape(kernel, dim / kGemmTile, dim / kGemmTile, 1U, push, timeline, &measurement);
+    if (!launch_ok) {
+      (void)std::printf("gemm f16 %u measured launch failed\n", dim);
+      all_ok = false;
+      continue;
+    }
+    const double flops =
+        2.0 * static_cast<double>(dim) * static_cast<double>(dim) * static_cast<double>(dim);
+    emit_flops_result(metric, flops, measurement, verification, true);
+  }
+  return all_ok;
+}
+
+// ---------------------------------------------------------------------------
 // Single-head flash-style SDPA with online softmax (streamed key/value tiles).
 // ---------------------------------------------------------------------------
 bool run_sdpa(VulkanDeviceContext& context, const std::vector<std::uint32_t>& spirv,
@@ -856,11 +1007,14 @@ int main(int argc, char** argv) {
   }
   const std::string directory = argv[1];
   const std::vector<std::uint32_t> gemm_spirv = load_spirv(directory + "/metaflux-op-gemm.spv");
+  const std::vector<std::uint32_t> gemm_f16_spirv =
+      load_spirv(directory + "/metaflux-op-gemm_f16.spv");
   const std::vector<std::uint32_t> sdpa_spirv = load_spirv(directory + "/metaflux-op-sdpa.spv");
   const std::vector<std::uint32_t> rmsnorm_spirv =
       load_spirv(directory + "/metaflux-op-rmsnorm.spv");
   const std::vector<std::uint32_t> rope_spirv = load_spirv(directory + "/metaflux-op-rope.spv");
-  if (gemm_spirv.empty() || sdpa_spirv.empty() || rmsnorm_spirv.empty() || rope_spirv.empty()) {
+  if (gemm_spirv.empty() || gemm_f16_spirv.empty() || sdpa_spirv.empty() ||
+      rmsnorm_spirv.empty() || rope_spirv.empty()) {
     (void)std::fprintf(stderr, "cannot read SPIR-V shaders from %s\n", directory.c_str());
     return 1;
   }
@@ -893,6 +1047,9 @@ int main(int argc, char** argv) {
   std::uint64_t timeline = 1U;
   bool all_ok = true;
   if (!run_gemm(context, gemm_spirv, &timeline)) {
+    all_ok = false;
+  }
+  if (!run_gemm_f16(context, gemm_f16_spirv, &timeline)) {
     all_ok = false;
   }
   if (!run_sdpa(context, sdpa_spirv, &timeline)) {
