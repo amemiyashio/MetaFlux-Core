@@ -33,7 +33,7 @@ void gemm_wmma(
     // columns) decomposes its own linear range against the remaining
     // column count - without this, out-of-range x bands overrun the
     // operand buffers and page-fault the GPU.
-    const uint TILE_X = (num_wg_x < 8u) ? num_wg_x : 8u;
+    const uint TILE_X = (num_wg_x < 4u) ? num_wg_x : 4u;
     const uint full_stripes = num_wg_x / TILE_X;
     const uint rem_x = num_wg_x - full_stripes * TILE_X;
     const uint full_slots = full_stripes * TILE_X * num_wg_y;
