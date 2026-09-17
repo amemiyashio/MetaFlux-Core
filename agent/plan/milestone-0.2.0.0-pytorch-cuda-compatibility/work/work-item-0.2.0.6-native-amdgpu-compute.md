@@ -477,3 +477,24 @@ and the frontier corpus qualification fully green.
   targeting the 11.6 TFLOP/s compute roofline (large engineering
   effort). Mesa upstream issue: user directed it not be filed; the
   package remains internal at docs/reports/.
+
+### takeover slice (2026-09-18d): Phase 4 verdict — BN=128 small-shape variant rejected; 5.7-6.1 band reproduces
+
+- The 5.7-6.1 TFLOP/s steady band at 8192^3 reproduces again after an
+  extended idle period (6.041, bit-exact max_rel_err = 0): four
+  independent sessions now confirm the operating band.
+- Phase 4 verdict: the BN=128 small-shape variant (BM=128, BN=128,
+  BK=64; 2x workgroup parallelism) is REJECTED by measurement. At
+  4096^3 it sustains 2.378 TFLOP/s vs 5.7-5.8 for the default
+  BN=256 kernel — halving the tile arithmetic intensity (64
+  FLOP/B, bus roofline ~4.0-4.5) costs more than the doubled
+  workgroup concurrency gains, exactly as the AI model predicts.
+  The gemm_wmma_small.hsaco variant remains buildable for
+  experiments but is strictly dominated. The intermittent silent
+  death of the 2048 small-shape dispatch is consistent with the
+  device's post-wedge fragility (see the known-issue state).
+- The handoff plan's four phases are now fully measured and closed:
+  Phase 1 grid decoupling (landed), Phase 2 packed B (landed for
+  variants; scalar reads remain optimal for the default), Phase 3
+  hi tile (landed; rejected by measurement), Phase 4 small variant
+  (landed; rejected by measurement).
