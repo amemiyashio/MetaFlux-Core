@@ -496,3 +496,26 @@ and the frontier corpus qualification fully green.
   variants; scalar reads remain optimal for the default), Phase 3
   hi tile (landed; rejected by measurement), Phase 4 small variant
   (landed; rejected by measurement).
+
+### takeover slice (2026-09-18e): persistent-kernel prototype — dispatches at 5.0 TF, LDS visibility blocked pending root debugging
+
+- Persistent-kernel prototype implemented (tools/probe/gemm_wmma_persist.cl):
+  24 persistent WGs (2/CU, matching measured co-residency) locked to row
+  bands (strided by NUM_WG), sweeping the 32 column-tile epochs in shared
+  order — the B-stationary schedule that collapses matrix-B DRAM traffic
+  from 8.6 GB to ~64 MB per 8192^3 dispatch (L2-shared across all row
+  bands). Inner loop is the proven 128x256x64 WMMA pipeline.
+- STATUS: compiles clean (LDS 52224 B, no spills), dispatches 24 WGs,
+  and sustains 4.96-5.04 TFLOP/s of measured execution — but the C
+  buffer verifies all-zero: diagnostic probes (constant-marker epilogue,
+  LDS A read-back) confirm the epilogue executes and writes, while the
+  LDS staging data reads back zero at the a_frag loads — an LDS
+  data-visibility issue in the nested band/epoch loop context.
+- BLOCKED: root cause requires GPU-level shader debugging (umr wave
+  inspection or ROCgdb) which needs root; three candidate causes
+  (waitcnt tracking across the nested loops, the inline-asm barrier
+  interacting with the epoch loop's LLVM scheduling, or workgroup-ID
+  dependent LDS aliasing) are documented for the follow-up session.
+- Meanwhile the committed default kernel (5.72-6.07 TFLOP/s steady band,
+  bit-exact) remains the shipping configuration; the persistent prototype
+  is parked at tools/probe/ pending the debugging session.

@@ -77,7 +77,8 @@ bool run_benchmark_for_shape(
     uint32_t m, uint32_t n, uint32_t k,
     uint32_t tile_m = 128,
     uint32_t tile_n = 256,
-    uint16_t block_x = 512) {
+    uint16_t block_x = 512,
+    uint32_t wgs_override = 0) {
   const std::size_t elements = static_cast<std::size_t>(m) * std::max(k, n);
   const std::size_t f16_bytes = elements * sizeof(uint16_t);
   const std::size_t f32_bytes = elements * sizeof(float);
@@ -114,8 +115,11 @@ bool run_benchmark_for_shape(
   args.k = k;
   std::memcpy(kernarg_buf->cpu_ptr(), &args, sizeof(args));
 
-  const uint32_t grid_x = (n / tile_n) * block_x;
-  const uint32_t grid_y = m / tile_m;
+  /* wgs_override: persistent-kernel dispatch — exactly wgs workgroups
+   * of block_x threads in a 1D grid. */
+  const uint32_t grid_x = wgs_override ? wgs_override * block_x
+                                       : (n / tile_n) * block_x;
+  const uint32_t grid_y = wgs_override ? 1 : m / tile_m;
   const uint16_t block_y = 1;
 
   std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n", m, n, k, grid_x, grid_y, block_x, block_y);
@@ -255,6 +259,113 @@ int main(int argc, char** argv) {
       device, base_dir + "gemm_wmma_small.hsaco", "gemm_wmma") == AmdgpuStatus::Success;
   std::printf("Tile variants: hi=%s small=%s\n", have_hi ? "yes" : "no",
               have_small ? "yes" : "no");
+
+  /* Persistent-kernel mode: argv[2] == "persist" loads the persistent
+   * code object and dispatches exactly 24 workgroups (2 per CU). */
+  if (argc > 2 && std::strcmp(argv[2], "persist") == 0) {
+    const char* ppath = argc > 3 ? argv[3] : "/tmp/gemm_wmma_persist.hsaco";
+    KfdKernel kpersist;
+    if (kpersist.load_from_file(device, ppath, "gemm_wmma_persist") != AmdgpuStatus::Success) {
+      std::fprintf(stderr, "Failed to load persistent kernel from %s\n", ppath);
+      return 1;
+    }
+    std::printf("Loaded persistent kernel (LDS=%u B, Private=%u B)\n",
+                kpersist.group_segment_size(), kpersist.private_segment_size());
+
+    const uint32_t pm = 8192, pn = 8192, pk = 8192;
+    const std::size_t pelements = static_cast<std::size_t>(pm) * pn;
+    auto pa = pool.allocate_shared_host(static_cast<std::size_t>(pm) * pk * 2);
+    auto pb = pool.allocate_shared_host(static_cast<std::size_t>(pk) * pn * 2);
+    auto pc = pool.allocate_shared_host(pelements * 4);
+    auto pkarg = pool.allocate_kernarg(sizeof(GemmArgs));
+    if (!pa || !pb || !pc || !pkarg) {
+      std::fprintf(stderr, "persist alloc failed\n");
+      return 1;
+    }
+    auto* ha = static_cast<uint16_t*>(pa->cpu_ptr());
+    auto* hb = static_cast<uint16_t*>(pb->cpu_ptr());
+    for (std::size_t i = 0; i < static_cast<std::size_t>(pm) * pk; ++i) {
+      ha[i] = float_to_half(static_cast<float>((i % 5) + 1) * 0.25f);
+      hb[i] = float_to_half(static_cast<float>((i % 7) + 1) * 0.125f);
+    }
+    std::memset(pc->cpu_ptr(), 0, pelements * 4);
+    GemmArgs pargs{};
+    pargs.c = reinterpret_cast<float*>(pc->gpu_va());
+    pargs.a = reinterpret_cast<const uint16_t*>(pa->gpu_va());
+    pargs.b = reinterpret_cast<const uint16_t*>(pb->gpu_va());
+    pargs.m = pm; pargs.n = pn; pargs.k = pk;
+    std::memcpy(pkarg->cpu_ptr(), &pargs, sizeof(pargs));
+
+    std::printf("\n--- Persistent GEMM: %u x %u x %u (24 WG x 512) ---\n", pm, pn, pk);
+    constexpr int PWARM = 3;
+    for (int w = 0; w < PWARM; ++w) {
+      fence.reset(1);
+      (void)queue.submit_kernel(kpersist.kernel_object(), pkarg->gpu_va(),
+                                24 * 512, 1, 1, 512, 1, 1, &fence);
+      if (!fence.wait_equal(0, std::chrono::seconds(10))) {
+        std::fprintf(stderr, "persist warmup timed out\n");
+        return 1;
+      }
+    }
+    double max_rel = 0.0;
+    for (uint32_t sample = 0; sample < 66; ++sample) {
+      uint32_t r = 0, cc = 0;
+      if (sample == 0) { r = 0; cc = 0; }
+      else if (sample == 1) { r = pm - 1; cc = pn - 1; }
+      else {
+        uint32_t pick = sample - 2;
+        r = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 2654435761ull) % pm);
+        cc = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 40503ull) % pn);
+      }
+      double ref = 0.0;
+      for (uint32_t step = 0; step < pk; ++step) {
+        ref += static_cast<double>(half_to_float(ha[r * pk + step])) *
+               static_cast<double>(half_to_float(hb[step * pn + cc]));
+      }
+      float gv;
+      std::memcpy(&gv, reinterpret_cast<const float*>(pc->cpu_ptr()) +
+                  static_cast<std::size_t>(r) * pn + cc, 4);
+      double rel = std::fabs(static_cast<double>(gv) - ref) / std::max(1.0, std::fabs(ref));
+      if (rel > max_rel) max_rel = rel;
+    }
+    std::printf("  Persist verification: max_rel_err = %g\n", max_rel);
+    {
+      const float* cf = reinterpret_cast<const float*>(pc->cpu_ptr());
+      unsigned nz = 0;
+      unsigned long long first_nz_idx = 0;
+      float first_nz_val = 0;
+      for (unsigned long long i = 0; i < pelements; ++i) {
+        if (cf[i] != 0.0f) { if (nz == 0) { first_nz_idx = i; first_nz_val = cf[i]; } ++nz; }
+      }
+      std::printf("  C nonzero: %u / %llu (first at %llu = %g)\n",
+                  nz, (unsigned long long)pelements,
+                  first_nz_idx, static_cast<double>(first_nz_val));
+      std::printf("  C[0]=%g C[1]=%g C[n]=%g C[last]=%g\n",
+                  static_cast<double>(cf[0]), static_cast<double>(cf[1]),
+                  static_cast<double>(cf[pn]), static_cast<double>(cf[pelements - 1]));
+    }
+
+    constexpr std::size_t PBENCH = 10;
+    std::vector<uint64_t> plat(PBENCH);
+    for (std::size_t it = 0; it < PBENCH; ++it) {
+      fence.reset(1);
+      auto t0 = std::chrono::steady_clock::now();
+      (void)queue.submit_kernel(kpersist.kernel_object(), pkarg->gpu_va(),
+                                24 * 512, 1, 1, 512, 1, 1, &fence);
+      bool done = fence.wait_equal(0, std::chrono::seconds(10));
+      auto t1 = std::chrono::steady_clock::now();
+      if (!done) { std::fprintf(stderr, "persist bench timed out\n"); return 1; }
+      plat[it] = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    }
+    std::sort(plat.begin(), plat.end());
+    double p50 = static_cast<double>(plat[PBENCH / 2]);
+    double flops = 2.0 * static_cast<double>(pm) * pn * pk;
+    std::printf("  p50 Latency: %.3f ms\n", p50 / 1e6);
+    std::printf("  Sustained Throughput (p50): \033[1;32m%.3f TFLOP/s\033[0m\n",
+                (flops / p50) / 1000.0);
+    return 0;
+  }
 
   std::printf("Loaded kernel '%s' (kernel_object=0x%llx, LDS=%u B, Private=%u B, Kernarg=%u B)\n",
               kernel.symbol_name().c_str(),
