@@ -69,6 +69,11 @@ struct GemmArgs {
   uint32_t k;
 };
 
+/* K-split factor for the gemm_wmma_ksplit code object (MF_GEMM_KSPLIT env,
+ * 1 = plain grid kernel). The ksplit kernel atomic-adds partial sums into
+ * pre-zeroed C, so every dispatch must start from a zeroed C buffer. */
+static uint32_t g_ksplit = 1;
+
 bool run_benchmark_for_shape(
     KfdMemoryPool& pool,
     KfdQueue& queue,
@@ -119,7 +124,7 @@ bool run_benchmark_for_shape(
    * of block_x threads in a 1D grid. */
   const uint32_t grid_x = wgs_override ? wgs_override * block_x
                                        : (n / tile_n) * block_x;
-  const uint32_t grid_y = wgs_override ? 1 : m / tile_m;
+  const uint32_t grid_y = wgs_override ? 1 : (m / tile_m) * g_ksplit;
   const uint16_t block_y = 1;
 
   std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n", m, n, k, grid_x, grid_y, block_x, block_y);
@@ -128,6 +133,7 @@ bool run_benchmark_for_shape(
   // 1. Warmup runs
   constexpr int WARMUP_RUNS = 10;
   for (int w = 0; w < WARMUP_RUNS; ++w) {
+    if (g_ksplit > 1) std::memset(out_c, 0, f32_bytes);
     fence.reset(1);
     (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, block_x, block_y, 1, &fence);
     if (!fence.wait_equal(0, std::chrono::seconds(5))) {
@@ -174,6 +180,7 @@ bool run_benchmark_for_shape(
   std::vector<uint64_t> latencies_ns(BENCH_RUNS);
 
   for (std::size_t it = 0; it < BENCH_RUNS; ++it) {
+    if (g_ksplit > 1) std::memset(out_c, 0, f32_bytes);
     fence.reset(1);
     auto t0 = std::chrono::steady_clock::now();
     (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, block_x, block_y, 1, &fence);
@@ -215,6 +222,10 @@ int main(int argc, char** argv) {
   if (argc > 1) {
     hsaco_path = argv[1];
   }
+  if (const char* ks = std::getenv("MF_GEMM_KSPLIT")) {
+    g_ksplit = static_cast<uint32_t>(std::atoi(ks));
+  }
+  std::printf("  K-split factor: %u\n", g_ksplit);
 
   KfdDevice device;
   AmdgpuStatus status = device.initialize();

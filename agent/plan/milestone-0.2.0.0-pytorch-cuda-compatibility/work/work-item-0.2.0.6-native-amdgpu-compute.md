@@ -573,3 +573,33 @@ and the frontier corpus qualification fully green.
   parked at tools/probe/ as a working alternative; the tuned grid
   kernel (5.72-6.07 steady band) remains the shipping configuration
   and the measured local optimum for this APU's memory system.
+
+### takeover slice (2026-09-18h): split-K closed — CAS accumulation works, f32 atomic add does not, variant dominated
+
+- Hardware finding (micro-probe verified): gfx1103's
+  `global_atomic_add_f32` retires without any memory effect through
+  the KFD path — a single-instruction kernel atomic-adding 1.0 to
+  C[0] from 1024 threads over 10 warmup dispatches left C[0]=0, while
+  the identical address/dtype with a `global_atomic_cmpswap_b32`
+  loop accumulated exactly (10240.0 = 1024 threads x 10 runs). The
+  b32 cmpswap path is fully functional; the f32 add is not usable.
+- gemm_wmma_ksplit.cl fixed and completed: the k-split is now
+  orthogonal to the tile map (raw_wg_y>>1 selects the m-tile row,
+  raw_wg_y&1 the k half — the previous version derived block_row from
+  a doubled grid and would overrun m / divide by rem_x=0), and the
+  epilogue accumulates partial sums through the cmpswap CAS loop
+  (contention bounded by the split count).
+- gemm_native_benchmark.cpp gained MF_GEMM_KSPLIT (env, default 1):
+  multiplies grid_y and zeroes C before every dispatch, which the
+  atomic-accumulate contract requires.
+- Measurements, split=2: 8192^3 -> 3.557 TFLOP/s (PASSED, rel 3.4e-4)
+  vs 5.666 default — dominated by 37%. 2048^3/4096^3 compute correct
+  values but at rel ~1.0-1.1e-3, breaching the 1e-3 contract: the
+  two-phase accumulation reorders the f16-product sums and spends the
+  accuracy budget the single-order kernel stays inside (same class as
+  the hi kernel's 0.0029).
+- Verdict: split-K is rejected on both throughput (extra C pass, CAS
+  cost, doubled grid tail) and numerics (no headroom left); the
+  small-K shape lever stays closed. Recorded with the harness wiring
+  kept for future re-measurement should the f32 atomic add ever work
+  (e.g. a firmware/driver update).

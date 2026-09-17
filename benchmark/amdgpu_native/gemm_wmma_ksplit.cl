@@ -21,13 +21,16 @@ void gemm_wmma(
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
 
-    // 2D Swizzled Workgroup ID (4x4 tile) for optimal L2 cache locality
+    // 2D Swizzled Workgroup ID (4x4 tile) for optimal L2 cache locality.
+    // The k-split is orthogonal to the tile map: adjacent workgroup rows
+    // form a pair, raw_wg_y>>1 selects the m-tile row and raw_wg_y&1 the
+    // k half, so the swizzle below always sees m/BM rows.
     const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
     const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
     const uint num_wg_x = n / BN;
     const uint num_wg_y = m / BM;
 
-    const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
+    const uint linear_wg = (raw_wg_y >> 1) * num_wg_x + raw_wg_x;
     // Stripe width adapts to the grid, and a partial final stripe (when
     // num_wg_x is not a stripe-width multiple, e.g. n = 11008 gives 43
     // columns) decomposes its own linear range against the remaining
@@ -204,7 +207,10 @@ void gemm_wmma(
         }
     }
 
-    // Write accumulators to global C
+    // Atomically accumulate partial sums into global C (pre-zeroed by the
+    // host). gfx1103's global_atomic_add_f32 retires without effect on this
+    // path (micro-probe verified), so accumulate through the b32 cmpswap
+    // instead - contention is at most the split count per element.
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll
@@ -215,7 +221,17 @@ void gemm_wmma(
             for (int e = 0; e < 8; ++e) {
                 const uint out_row = row_base + e;
                 if (out_row < m && out_col < n) {
-                    c[out_row * n + out_col] = acc[i][j][e];
+                    __global uint* slot = (__global uint*)&c[out_row * n + out_col];
+                    union { float f; uint u; } o, n1;
+                    o.u = *slot;
+                    for (;;) {
+                        n1.f = o.f + acc[i][j][e];
+                        uint assumed = o.u;
+                        __atomic_compare_exchange_n(slot, &assumed, n1.u, 0,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                        if (assumed == o.u) break;
+                        o.u = assumed;
+                    }
                 }
             }
         }
