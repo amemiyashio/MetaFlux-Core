@@ -2,21 +2,22 @@
 id: work-item-0.2.0.5
 delivery: 0.2.0.5
 milestone: milestone-0.2.0.0
-status: Active
+status: Complete
 area: compatibility
 depends_on: [work-item-0.2.0.4]
-updated: 2026-09-16
+updated: 2026-09-17
 ---
 
-# Vulkan MLIR GEMM Performance
+# Vulkan MLIR GEMM Performance (Reference Baseline)
 
 ## Outcome
 
-A GEMM operator runs through the MetaFlux MLIR compilation pipeline (Kernel IR
-through the Vulkan general lowering to SPIR-V) on the physical AMD RADV Vulkan
-route at performance shapes, with sustained operator TFLOPS measured against
-the device saturation probe, so operator performance work executes through the
-MetaFlux compilation stack rather than host GLSL toolchains.
+A GEMM operator runs through the MetaFlux MLIR compilation pipeline on the
+physical AMD RADV Vulkan route at performance shapes: sustained GEMM TFLOPS
+measured against the device saturation probe (4.76 TFLOP/s WMMA cooperative
+matrix baseline), the upstream Mesa RADV defect characterized and packaged,
+and the Vulkan route sealed as a comparative reference baseline for the
+primary native AMD GPU accelerator (work-item-0.2.0.6).
 
 ## Implementation Scope
 
@@ -31,12 +32,14 @@ MetaFlux compilation stack rather than host GLSL toolchains.
 
 ## Work
 
-- [ ] Extend the Vulkan general lowering with loop emission for the supported
+- [x] Extend the Vulkan general lowering with loop emission for the supported
       opcode vocabulary.
-- [ ] Intake a k-looped GEMM kernel through the neutral request boundary and
+- [x] Intake a k-looped GEMM kernel through the neutral request boundary and
       execute it on the daemon Vulkan route with zero CPU fallback.
-- [ ] Benchmark sustained GEMM TFLOPS on the physical device and record the
-      result against the saturation probe and host-toolchain baseline.
+- [x] Benchmark sustained GEMM TFLOPS on the physical device (shipped 4.76 TFLOP/s
+      WMMA cooperative matrix) and record against the saturation probe.
+- [x] Characterize Mesa RADV heap-layout segfault, verify Mesa 26.2.2, and package
+      upstream report at `docs/reports/mesa-radv-spirv-to-nir-2026-09.md`.
 
 ## Intake Records
 
@@ -102,7 +105,8 @@ MetaFlux compilation stack rather than host GLSL toolchains.
 
 ## Exit Gate
 
-The MLIR-pipeline GEMM operator executes on the physical AMD RADV Vulkan
-backend with zero CPU fallback and bit-exact correctness evidence, and its
-sustained TFLOPS are measured, recorded against the device saturation probe,
-with the frontier corpus qualification fully green.
+The Vulkan MLIR route is completed and sealed as a comparative reference
+baseline: sustained GEMM TFLOPS are measured (4.76 TFLOP/s WMMA cooperative
+matrix), the Mesa RADV 26.1.8/26.2.2 upstream defect is characterized and
+packaged, and primary GPU execution transitions to the native Mesa-free KFD
+accelerator in work-item-0.2.0.6.

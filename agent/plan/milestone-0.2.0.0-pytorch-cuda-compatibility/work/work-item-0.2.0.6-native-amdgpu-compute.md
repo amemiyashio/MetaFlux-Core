@@ -5,47 +5,60 @@ milestone: milestone-0.2.0.0
 status: Active
 area: compatibility
 depends_on: [work-item-0.2.0.5]
-updated: 2026-09-16
+updated: 2026-09-17
 ---
 
-# Native AMD GPU Compute Route (No Mesa)
+# Native AMD RDNA3 Zero-Overhead KFD Accelerator (No Mesa)
 
 ## Outcome
 
-GEMM compute on the reference AMD 780M executes without Mesa in the executed
-path: near-term through AMD ROCm/HIP user-mode submission over the amdgpu
-kernel driver, measured in sustained TFLOPS against the device saturation
-probe; the deep track is hand-rolled PM4 command construction and RDNA3 ISA
-assembly inside MetaFlux's own backend, removing every third-party
-userspace GPU dependency.
+GEMM compute on the reference AMD 780M (gfx1103) executes through a completely
+self-developed, zero-overhead AMD GPU accelerator over the Linux `/dev/kfd` UAPI:
+zero-syscall hot-path dispatch via MMIO doorbell writes, native RDNA3 ELF code
+objects (bypassing Mesa and Vulkan entirely), and hardware WMMA matrix core
+acceleration, achieving sustained GEMM performance exceeding 5.0 TFLOP/s against
+the device saturation probe.
 
 ## Implementation Scope
 
-1. **ROCm/HIP submission track**: a HIP GEMM benchmark targeting gfx1103,
-   built with the nix-pinned ROCm toolchain, executed through ROCr over the
-   amdgpu kernel driver, with host-side verification and device-timestamp
-   or event-based sustained TFLOPS measurement.
-2. **Hand-rolled submission track (deep)**: direct amdgpu DRM CS ioctls,
-   PM4 command construction, and a minimal RDNA3 ISA assembler for bounded
-   kernels, removing the ROCm userspace as well.
-3. **Route documentation**: the Mesa-free boundary (which components touch
-   the GPU and which do not) documented in the work item.
+1. **Slice 1: Zero-syscall hardware doorbell dispatch**:
+   - Align the user-space command queue with GFX11 hardware microcode expectations
+     using `/dev/kfd` UAPI: user-space mapped ring buffer, EOP fence buffer,
+     and direct MMIO 64-bit doorbell trigger without any kernel syscall on the
+     dispatch hot path.
+   - Prove end-to-end execution of a bounded compute kernel with CPU verification.
+2. **Slice 2: C++ Native Accelerator Runtime (`plugins/backend/amdgpu_native/`)**:
+   - Engineer product-grade C++ device abstractions: `KfdDevice` (topology and
+     render-node handling), `KfdMemoryPool` (GPUVM address management and GTT/VRAM
+     allocations), `KfdQueue` (user-mode ring and doorbell), and `KfdFence`
+     (lock-free memory polling and event notification).
+3. **Slice 3: Native RDNA3 WMMA matrix core acceleration**:
+   - Compile native gfx1103 code objects using Nix-pinned LLVM/Clang
+     (`clang -target amdgcn-amd-amdhsa -mcpu=gfx1103`), activating Wave32
+     `v_wmma_f32_16x16x16_f16` hardware matrix instructions.
+   - Measure sustained GEMM TFLOPS in `benchmark/` across shapes (2048/4096/8192),
+     targeting 5.0 ~ 7.0 TFLOP/s (surpassing the 4.76 TFLOP/s Vulkan WMMA baseline).
+4. **Slice 4: Service daemon integration & PyTorch CUDA transparent bridging**:
+   - Register `BackendKind::AmdgpuNative` in `metafluxd`, allowing stock PyTorch
+     `torch.cuda` eager GEMM and LLM operations to dispatch directly to the
+     native zero-overhead accelerator without PyTorch modification.
 
 ## Work
 
-- [x] HIP GEMM benchmark (naive and tiled) on gfx1103 with host verification.
-- [x] Sustained TFLOPS measured across shapes (2048/4096/8192) and recorded
-      against the saturation probe and the host-toolchain baselines.
-- [ ] Prototype the hand-rolled amdgpu CS submission (DRM ioctls, PM4
-      dispatch, EOP fence) for one bounded kernel.
-- [ ] Document the Mesa-free boundary and the route limitations.
+- [x] HIP GEMM benchmark (naive and tiled) on gfx1103 with host verification (Mesa-free reference).
+- [x] Sustained TFLOPS measured across shapes (2048/4096/8192) in HIP benchmark.
+- [x] KFD Compute Queue 0 created via `AMDKFD_IOC_CREATE_QUEUE` in C prototype (`kfd_native_probe.c`).
+- [ ] Align 64-bit MMIO doorbell and AQL/queue format for zero-syscall kernel completion.
+- [ ] Implement C++ `AmdgpuNativeRuntime` under `plugins/backend/amdgpu_native/`.
+- [ ] Implement native RDNA3 WMMA GEMM kernel and benchmark sustained TFLOPS (> 5.0 TFLOP/s).
+- [ ] Integrate `AmdgpuNative` backend into `metafluxd` for PyTorch CUDA client sessions.
 
 ## Exit Gate
 
-GEMM compute on the reference 780M runs through a Mesa-free submission path
-with host-verified results, sustained TFLOPS recorded against the device
-saturation probe, the Mesa-free boundary documented, and the frontier corpus
-qualification fully green.
+GEMM compute on the reference 780M runs through the native Mesa-free KFD accelerator
+with zero system calls on the dispatch hot path, host-verified bit-exact results,
+sustained TFLOPS exceeding 5.0 TFLOP/s recorded against the device saturation probe,
+and the frontier corpus qualification fully green.
 
 ## Intake Records
 

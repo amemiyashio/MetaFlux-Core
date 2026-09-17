@@ -123,12 +123,12 @@ pytorch-v2.11.0 research readiness (satisfied for the completed baseline)
   -> baseline-required provider surface
   + minimal neutral request schema and lifetime
   + daemon CPU execution mode and cache identity
-      -> work-item-0.2.0.1 stock five-stage baseline
-          -> work-item-0.2.0.2 CPU profile and corpus
-               + library-backed matmul boundary before corpus freeze
-              -> work-item-0.2.0.3 Vulkan qualification
-                   + Vulkan route decision before qualifying-route implementation
-                       -> physical AMD add slice -> same corpus/lifecycle/activation
+      -> work-item-0.2.0.1 stock five-stage baseline (Complete)
+          -> work-item-0.2.0.2 CPU profile and corpus (Complete)
+              -> work-item-0.2.0.3 Vulkan qualification (Complete)
+                  -> work-item-0.2.0.4 LLM operators: BF16, SDPA, RoPE, Norm (Complete)
+                      -> work-item-0.2.0.5 Vulkan MLIR GEMM reference baseline (Complete)
+                          -> work-item-0.2.0.6 Native AMD RDNA3 zero-overhead KFD accelerator (Active)
 ```
 
 All three lanes are serial on this critical path. Bounded tests and contract
@@ -204,7 +204,9 @@ establish support for their execution paths.
 | [work-item-0.2.0.1](work/work-item-0.2.0.1-torch-client-bringup.md) | Complete | Stock PyTorch CUDA five-stage baseline through daemon CPU execution |
 | [work-item-0.2.0.2](work/work-item-0.2.0.2-torch-kernel-intake.md) | Complete | Complete CPU profile, neutral Kernel IR boundary, and versioned operator corpus |
 | [work-item-0.2.0.3](work/work-item-0.2.0.3-framework-qualification.md) | Complete | PyTorch CUDA Vulkan and lifecycle qualification |
-| [work-item-0.2.0.4](work/work-item-0.2.0.4-llm-transformer-operators.md) | Active | PyTorch CUDA LLM & Transformer operator intake (FP16/BF16, SDPA, RoPE, Norm) |
+| [work-item-0.2.0.4](work/work-item-0.2.0.4-llm-transformer-operators.md) | Complete | PyTorch CUDA LLM & Transformer operator intake (FP16/BF16, SDPA, RoPE, Norm) |
+| [work-item-0.2.0.5](work/work-item-0.2.0.5-vulkan-mlir-gemm.md) | Complete | Vulkan MLIR GEMM reference baseline sealed at 4.76 TFLOP/s WMMA |
+| [work-item-0.2.0.6](work/work-item-0.2.0.6-native-amdgpu-compute.md) | Active | Native AMD RDNA3 zero-overhead KFD accelerator (0-syscall doorbell, native WMMA) |
 
 ## Global Acceptance
 

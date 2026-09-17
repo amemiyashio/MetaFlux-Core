@@ -242,27 +242,23 @@ int main(void) {
     }
     unsigned int *ib = (unsigned int *)ring;
     int dwords = build_dispatch(ib, gem_va, gem_va + 0x1000);
-    unsigned wptr_bytes = (unsigned)dwords * 4u;
-    /* KFD_DB_MODE selects the write-pointer/doorbell unit convention:
-     * 0 = wptr bytes, doorbell dwords (default); 1 = both bytes;
-     * 2 = both dwords; 3 = wptr dwords, doorbell bytes. */
-    unsigned mode = getenv("KFD_DB_MODE") ? (unsigned)atoi(getenv("KFD_DB_MODE")) : 0u;
-    unsigned wptr_val = (mode == 1 || mode == 3) ? wptr_bytes : wptr_bytes / 4;
-    unsigned db_val = (mode == 1 || mode == 2) ? wptr_bytes : wptr_bytes / 4;
-    if (mode >= 4) { wptr_val = wptr_bytes; db_val = wptr_bytes / 4; }
-    *(volatile unsigned int *)wptr_map = wptr_val;
+    /* ROCr PM4Queue (FAMILY_AI = Vega10+ including gfx11): 64-bit write
+     * pointer in DWORDS, memory barrier, then a 64-bit doorbell write of
+     * the same value. */
+    unsigned long long wptr64 = (unsigned long long)dwords;
+    *(volatile unsigned long long *)wptr_map = wptr64;
+    __sync_synchronize();
     unsigned char *db = mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED,
                              kfd, q.doorbell_offset & ~0xFFFull);
     if (db == MAP_FAILED) { perror("mmap doorbell"); return 1; }
-    *(volatile unsigned int *)(db + (q.doorbell_offset & 0xFFF)) = db_val;
-    printf("dispatch written (%d dwords), wptr %u, doorbell %u (mode %u)\n",
-           dwords, wptr_val, db_val, mode);
-    printf("doorbell readback: in-page offset %u, value now %u, page0 %u\n",
-           (unsigned)(q.doorbell_offset & 0xFFF),
-           *(volatile unsigned int *)(db + (q.doorbell_offset & 0xFFF)),
-           *(volatile unsigned int *)db);
+    __sync_synchronize();
+    *(volatile unsigned long long *)(db + (q.doorbell_offset & 0xFFF)) = wptr64;
+    __sync_synchronize();
+    printf("dispatch written (%d dwords), 64-bit wptr/doorbell = %llu\n",
+           dwords, wptr64);
 
-    unsigned rptr_target = (mode == 1 || mode == 3) ? wptr_bytes : wptr_bytes / 4;
+    /* CP read pointer stays 32-bit in dword units. */
+    unsigned rptr_target = (unsigned)dwords;
     for (int i = 0; i < 1000; ++i) {
         unsigned rptr;
         memcpy(&rptr, rptr_map, 4);
