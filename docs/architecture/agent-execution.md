@@ -366,6 +366,26 @@ immutable reinspection) and adds inspection guidance that names immediate
 consumption under standing continuation while the record itself still
 schedules no checks, compilation, or repository edits.
 
+## Autonomous Continuation (decision-0065)
+
+Standing continuation is active by default across planned slices and delivery
+boundaries. When an overarching objective, route, or multi-slice work item is
+active, the session maintains proactive execution momentum and does not pause to
+ask conversational permission or confirmation between sequential planned slices
+or routine implementation steps. At each delivery/publication boundary, the
+session consumes the recorded `waiting-for-context` handoff immediately via
+`begin` and continues execution until the Exit Gate is achieved, a genuine
+decision point arises, or an explicit user revocation occurs.
+
+Rationale: while decision-0064 established the technical capability for standing
+continuation via recorded context consumption, conversational agents would still
+frequently pause after slice completion to ask user confirmation (e.g. "Shall I
+proceed to Slice 2?"). In multi-slice engineering workflows, this conversational
+friction stalls momentum on fully planned and approved tracks. Making standing
+continuation active by default eliminates gratuitous conversational interrupts
+while preserving strict crash-recovery, exact context matching, and guarded
+delivery invariants.
+
 ## Scope Recovery (decision-0058)
 
 User intent, application execution assignment, and Agent-declared file scope

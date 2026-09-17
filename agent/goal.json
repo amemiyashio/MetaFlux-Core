@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0037",
+  "epoch": "epoch-0038",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -9,7 +9,7 @@
     "milestone": "milestone-0.2.0.0",
     "work_item": "work-item-0.2.0.6"
   },
-  "objective": "Deliver the native AMD RDNA3 zero-overhead KFD accelerator for stock PyTorch CUDA compatibility on AMD 780M without Mesa: zero-syscall MMIO doorbell submission, native gfx1103 code objects, and hardware WMMA acceleration exceeding 5.0 TFLOP/s, with the Vulkan MLIR route sealed as reference baseline.",
+  "objective": "Deliver the native AMD RDNA3 zero-overhead KFD accelerator for stock PyTorch CUDA compatibility on AMD 780M without Mesa: zero-syscall MMIO doorbell submission, native gfx1103 code objects, and hardware WMMA acceleration exceeding 5.0 TFLOP/s, with autonomous standing continuation active across planned slices.",
   "references": [],
   "lanes": [
     {

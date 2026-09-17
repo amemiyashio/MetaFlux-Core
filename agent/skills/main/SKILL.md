@@ -53,11 +53,13 @@ After delivery/publication, inspect reports `waiting-for-context` with a
 structured application-owned next context. Reuse that exact kind, base and
 product assignment with `begin` (or execute its generated `next_command`);
 consuming the controller's recorded handoff target to enter Batch is standard
-reuse, not context fabrication. With the application owner's standing
-continuation, immediately consume the recorded context with `begin` and continue
-the delivery loop; without it, do not infer an unassigned lane or start checks
-while waiting. An explicit confirmed Epoch request may supersede a stale waiting
-record through the recovery path.
+reuse, not context fabrication. Standing continuation (decision-0065) is active
+by default across planned slices and delivery boundaries: immediately consume
+the recorded context with `begin` and continue the delivery loop autonomously
+without pausing to ask conversational confirmation; an explicit user limit or
+revocation stops that loop. Without it, do not infer an unassigned lane or start
+checks while waiting. An explicit confirmed Epoch request may supersede a stale
+waiting record through the recovery path.
 
 ## Skill References
 

@@ -61,11 +61,11 @@ static unsigned int pkt3(unsigned op, unsigned count, unsigned shader_type) {
     return (3u << 30) | (count << 16) | (shader_type << 8) | op;
 }
 
-static int emit_set_sh_reg(unsigned int *out, unsigned first_index,
+static int emit_set_sh_reg(unsigned int *out, unsigned reg_addr,
                            const unsigned int *values, unsigned n) {
     unsigned i = 0;
     out[i++] = pkt3(PKT3_SET_SH_REG, n, 0);
-    out[i++] = (first_index - SI_SH_REG_OFFSET) >> 2;
+    out[i++] = (reg_addr - SI_SH_REG_OFFSET) >> 2;
     for (unsigned v = 0; v < n; ++v) out[i++] = values[v];
     return (int)i;
 }
@@ -73,18 +73,18 @@ static int emit_set_sh_reg(unsigned int *out, unsigned first_index,
 static int build_dispatch(unsigned int *ib, unsigned long long code_va,
                           unsigned long long c_va) {
     unsigned i = 0;
-    i += (unsigned)emit_set_sh_reg(ib + i, (COMPUTE_PGM_LO - SI_SH_REG_OFFSET) >> 2,
+    i += (unsigned)emit_set_sh_reg(ib + i, COMPUTE_PGM_LO,
                                    (unsigned[]){(unsigned)(code_va >> 8),
                                                 (unsigned)(code_va >> 40)}, 2);
-    i += (unsigned)emit_set_sh_reg(ib + i, (COMPUTE_PGM_RSRC1 - SI_SH_REG_OFFSET) >> 2,
+    i += (unsigned)emit_set_sh_reg(ib + i, COMPUTE_PGM_RSRC1,
                                    (unsigned[]){(1u << 0) | (1u << 20) | (1u << 21) | (1u << 30),
                                                 2u << 1}, 2);
-    i += (unsigned)emit_set_sh_reg(ib + i, (COMPUTE_TMPRING_SIZE - SI_SH_REG_OFFSET) >> 2,
+    i += (unsigned)emit_set_sh_reg(ib + i, COMPUTE_TMPRING_SIZE,
                                    (unsigned[]){0u}, 1);
-    i += (unsigned)emit_set_sh_reg(ib + i, (COMPUTE_USER_DATA_0 - SI_SH_REG_OFFSET) >> 2,
+    i += (unsigned)emit_set_sh_reg(ib + i, COMPUTE_USER_DATA_0,
                                    (unsigned[]){(unsigned)(c_va & 0xFFFFFFFFu),
                                                 (unsigned)(c_va >> 32)}, 2);
-    i += (unsigned)emit_set_sh_reg(ib + i, (COMPUTE_NUM_THREAD_X - SI_SH_REG_OFFSET) >> 2,
+    i += (unsigned)emit_set_sh_reg(ib + i, COMPUTE_NUM_THREAD_X,
                                    (unsigned[]){64u, 1u, 1u}, 3);
     ib[i++] = pkt3(PKT3_DISPATCH_DIRECT, 3, 1);
     ib[i++] = 1; ib[i++] = 1; ib[i++] = 1;
@@ -213,7 +213,7 @@ int main(void) {
     q.read_pointer_address = arptr.va_addr;
     q.ring_size = 0x10000;
     q.gpu_id = gpu_id;
-    q.queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE;
+    q.queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL;
     q.queue_percentage = 100;
     q.queue_priority = 1;
     q.eop_buffer_address = aeop.va_addr;

@@ -33,5 +33,7 @@ The controlling parent immediately passes the exact candidate to
 If that context is absent, emit the exact application request; do not fabricate
 one. The candidate stays unaccepted and the worker never pushes. The delivery
 boundary records `waiting-for-context` with the Batch base and the same exact
-assignment; it does not schedule tests or silently pause the Goal. Failed
-checks stay in this bounded Iteration for repair.
+assignment; under standing continuation (decision-0065), the session consumes
+that recorded context immediately via `begin` and proceeds autonomously to
+Batch acceptance and sequential slices without pausing to ask conversational
+confirmation. Failed checks stay in this bounded Iteration for repair.

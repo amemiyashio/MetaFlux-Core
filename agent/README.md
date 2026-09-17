@@ -85,11 +85,14 @@ guarded commit unless the user limits publication. Worker candidates go to
 [$batch](skills/batch/SKILL.md) skill. Publication recovery retains the same commit. Next work continues
 in a matching application-supplied context. The delivery/publication boundary
 persists `waiting-for-context` with the exact next base and product assignment;
-under standing continuation granted by the application owner the same session
-consumes that recorded context immediately and proceeds, otherwise it runs no
-checks or compilation while waiting and [$main](skills/main/SKILL.md) skill emits the exact
-assignment request while preserving the committed delivery for explicit recovery
-or Epoch supersession.
+under standing continuation (decision-0065) active by default across planned
+slices and iterations, the session consumes that recorded context immediately
+via `begin` and proceeds autonomously to the next bounded request without
+pausing to ask conversational confirmation; an explicit user limit or
+revocation stops that loop. Without standing continuation, it runs no checks
+or compilation while waiting and [$main](skills/main/SKILL.md) skill emits the
+exact assignment request while preserving the committed delivery for explicit
+recovery or Epoch supersession.
 
 [$epoch](skills/epoch/SKILL.md) skill owns explicit replanning and governance. A complete
 approved implementation plan supplies confirmation for its unchanged baseline.

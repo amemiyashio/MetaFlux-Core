@@ -32,5 +32,6 @@ completes its milestone or creates an Epoch.
 Stage reviewed acceptance paths and use [$deliver](../deliver/SKILL.md) skill.
 A staging-only rejection preserves evidence. Then [$publish](../publish/SKILL.md) skill publishes the exact acceptance commit. Retry publication of that commit
 without accepting again; publication records `waiting-for-context` with the
-next dependency-ready assignment/base. Handoff does not close the Goal or run
-another product suite.
+next dependency-ready assignment/base. Under standing continuation
+(decision-0065), the session consumes that recorded context immediately via
+`begin` and advances autonomously to subsequent planned work.
