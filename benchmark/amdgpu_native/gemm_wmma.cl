@@ -28,15 +28,30 @@ void gemm_wmma(
     const uint num_wg_y = m / BM;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
-    // Stripe width adapts to the grid: a 16-wide band requires
-    // num_wg_x >= 16, otherwise the band overruns the column range and
-    // workgroups compute out-of-bounds tiles (GPU page fault).
+    // Stripe width adapts to the grid, and a partial final stripe (when
+    // num_wg_x is not a stripe-width multiple, e.g. n = 11008 gives 43
+    // columns) decomposes its own linear range against the remaining
+    // column count - without this, out-of-range x bands overrun the
+    // operand buffers and page-fault the GPU.
     const uint TILE_X = (num_wg_x < 8u) ? num_wg_x : 8u;
-    const uint stripe_size = TILE_X * num_wg_y;
-    const uint stripe_idx = linear_wg / stripe_size;
-    const uint in_stripe = linear_wg % stripe_size;
-    const uint swizzled_y = in_stripe / TILE_X;
-    const uint swizzled_x = stripe_idx * TILE_X + (in_stripe % TILE_X);
+    const uint full_stripes = num_wg_x / TILE_X;
+    const uint rem_x = num_wg_x - full_stripes * TILE_X;
+    const uint full_slots = full_stripes * TILE_X * num_wg_y;
+    uint stripe_idx;
+    uint x_off;
+    uint swizzled_y;
+    if (linear_wg < full_slots) {
+        stripe_idx = linear_wg / (TILE_X * num_wg_y);
+        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
+        x_off = in_stripe % TILE_X;
+        swizzled_y = in_stripe / TILE_X;
+    } else {
+        stripe_idx = full_stripes;
+        const uint lin2 = linear_wg - full_slots;
+        x_off = lin2 % rem_x;
+        swizzled_y = lin2 / rem_x;
+    }
+    const uint swizzled_x = stripe_idx * TILE_X + x_off;
 
     const uint block_row = swizzled_y * BM;
     const uint block_col = swizzled_x * BN;

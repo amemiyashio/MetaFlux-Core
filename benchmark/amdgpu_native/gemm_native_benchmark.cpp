@@ -74,11 +74,11 @@ bool run_benchmark_for_shape(
     KfdQueue& queue,
     KfdFence& fence,
     const KfdKernel& kernel,
-    uint32_t dim,
+    uint32_t m, uint32_t n, uint32_t k,
     uint32_t tile_m = 128,
     uint32_t tile_n = 256,
     uint16_t block_x = 512) {
-  const std::size_t elements = static_cast<std::size_t>(dim) * dim;
+  const std::size_t elements = static_cast<std::size_t>(m) * std::max(k, n);
   const std::size_t f16_bytes = elements * sizeof(uint16_t);
   const std::size_t f32_bytes = elements * sizeof(float);
 
@@ -88,7 +88,7 @@ bool run_benchmark_for_shape(
   auto kernarg_buf = pool.allocate_kernarg(sizeof(GemmArgs));
 
   if (!buf_a || !buf_b || !buf_c || !kernarg_buf) {
-    std::fprintf(stderr, "Failed to allocate memory buffers for shape %u\n", dim);
+    std::fprintf(stderr, "Failed to allocate memory buffers for shape %u\n", m);
     return false;
   }
 
@@ -109,17 +109,17 @@ bool run_benchmark_for_shape(
   args.c = reinterpret_cast<float*>(buf_c->gpu_va());
   args.a = reinterpret_cast<const uint16_t*>(buf_a->gpu_va());
   args.b = reinterpret_cast<const uint16_t*>(buf_b->gpu_va());
-  args.m = dim;
-  args.n = dim;
-  args.k = dim;
+  args.m = m;
+  args.n = n;
+  args.k = k;
   std::memcpy(kernarg_buf->cpu_ptr(), &args, sizeof(args));
 
-  const uint32_t grid_x = (dim / tile_n) * block_x;
-  const uint32_t grid_y = dim / tile_m;
+  const uint32_t grid_x = (n / tile_n) * block_x;
+  const uint32_t grid_y = m / tile_m;
   const uint16_t block_y = 1;
 
-  std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n",
-              dim, dim, dim, grid_x, grid_y, block_x, block_y);
+  std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n", m, n, k, grid_x, grid_y, block_x, block_y);
+  std::fflush(stdout);
 
   // 1. Warmup runs
   constexpr int WARMUP_RUNS = 10;
@@ -139,21 +139,21 @@ bool run_benchmark_for_shape(
     if (sample == 0) {
       r = 0; c = 0;
     } else if (sample == 1) {
-      r = dim - 1; c = dim - 1;
+      r = m - 1; c = n - 1;
     } else {
       uint32_t pick = sample - 2;
-      r = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 2654435761ull) % dim);
-      c = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 40503ull) % dim);
+      r = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 2654435761ull) % m);
+      c = static_cast<uint32_t>((static_cast<uint64_t>(pick) * 40503ull) % n);
     }
 
     double ref = 0.0;
-    for (uint32_t step = 0; step < dim; ++step) {
-      float a_val = half_to_float(in_a[r * dim + step]);
-      float b_val = half_to_float(in_b[step * dim + c]);
+    for (uint32_t step = 0; step < k; ++step) {
+      float a_val = half_to_float(in_a[r * k + step]);
+      float b_val = half_to_float(in_b[step * n + c]);
       ref += static_cast<double>(a_val) * static_cast<double>(b_val);
     }
 
-    float gpu_val = out_c[r * dim + c];
+    float gpu_val = out_c[r * n + c];
     double err = std::fabs(static_cast<double>(gpu_val) - ref);
     double rel_err = err / std::max(1.0, std::fabs(ref));
     if (rel_err > max_rel_err) max_rel_err = rel_err;
@@ -186,7 +186,7 @@ bool run_benchmark_for_shape(
   std::sort(latencies_ns.begin(), latencies_ns.end());
   double p50_ns = static_cast<double>(latencies_ns[BENCH_RUNS / 2]);
   double p95_ns = static_cast<double>(latencies_ns[BENCH_RUNS - 1]);
-  double flops = 2.0 * static_cast<double>(dim) * dim * dim;
+  double flops = 2.0 * static_cast<double>(m) * n * k;
   double p50_tflops = (flops / p50_ns) / 1000.0;
   double p95_tflops = (flops / p95_ns) / 1000.0;
 
@@ -263,9 +263,24 @@ int main(int argc, char** argv) {
               kernel.private_segment_size(),
               kernel.kernarg_segment_size());
 
-  std::vector<uint32_t> shapes = {2048, 4096, 8192};
-  if (argc > 2) {
-    shapes = {static_cast<uint32_t>(std::atoi(argv[2]))};
+  /* LLM layer GEMM shapes (m = sequence tokens, n/k = hidden dims):
+   * prefill QKV, MLP up/down, and a cache-friendly high-throughput
+   * projection. These exercise the runtime on non-square, smaller-K
+   * workloads where the operand set approaches L2 residency. */
+  struct Shape3 { uint32_t m, n, k; };
+  std::vector<Shape3> llm_shapes = {
+      {4096, 4096, 4096},   /* prefill QKV/projection            */
+      {8192, 4096, 4096},   /* long-sequence projection          */
+      {4096, 11008, 4096},  /* Llama-7B MLP up/gate              */
+      {4096, 4096, 11008},  /* Llama-7B MLP down                 */
+  };
+  std::vector<Shape3> shapes;
+  if (argc > 2 && std::strcmp(argv[2], "llm") == 0) {
+    shapes = llm_shapes;
+  } else {
+    uint32_t d = 2048;
+    if (argc > 2) d = static_cast<uint32_t>(std::atoi(argv[2]));
+    shapes = {Shape3{d, d, d}};
   }
   /* Optional CLI tile override: argv[3] = tile_m, argv[4] = tile_n,
    * argv[5] = block_x. When omitted, the dispatch adapts per shape:
@@ -277,17 +292,15 @@ int main(int argc, char** argv) {
     tile_n = static_cast<uint32_t>(std::atoi(argv[4]));
     if (argc > 5) block_x = static_cast<uint32_t>(std::atoi(argv[5]));
   }
-  for (uint32_t dim : shapes) {
-    const KfdKernel* selected = &kernel;
-    uint32_t sel_m = tile_m, sel_n = tile_n;
-    uint16_t sel_block = static_cast<uint16_t>(block_x);
-    /* Auto-dispatch of the experimental hi/small variants is disabled:
-     * the measured evening-thermal state favors the proven default tile
-     * (128x256x64) on every shape. Select them explicitly via argv[3..5]
-     * together with argv[1] pointed at their hsaco. */
-    if (!run_benchmark_for_shape(pool, queue, fence, *selected, dim,
-                                 sel_m, sel_n, sel_block)) {
-      std::fprintf(stderr, "Benchmark failed on shape %u\n", dim);
+  for (const Shape3& shape : shapes) {
+    /* The experimental hi/small variants are dispatched only through the
+     * explicit argv[3..5] tile override together with argv[1] pointed at
+     * their hsaco: the measured evening-thermal state favors the proven
+     * default tile (128x256x64) on every shape. */
+    if (!run_benchmark_for_shape(pool, queue, fence, kernel, shape.m, shape.n,
+                                 shape.k, tile_m, tile_n,
+                                 static_cast<uint16_t>(block_x))) {
+      std::fprintf(stderr, "Benchmark failed on shape %u\n", shape.m);
       return 1;
     }
   }

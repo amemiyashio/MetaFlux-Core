@@ -407,3 +407,44 @@ and the frontier corpus qualification fully green.
   bandwidth of ~80 GB/s sustained (7e12 / 85.3 FLOP-per-byte) against
   ~78 GB/s physical DDR5-5600 — i.e. 100+ percent of the bus via L2,
   one more schedulable percent beyond the Slice 8 record.
+
+### takeover slice (2026-09-18c): LLM shape set, n-remainder kernel bug, and the 8 TFLOP/s physical boundary
+
+- The benchmark generalizes to arbitrary m × n × k (LLM layer shapes:
+  prefill 4096³, long-sequence 8192×4096×4096 verified at 5.16-5.69
+  TFLOP/s) via the `llm` mode; grid decoupled from tile constants.
+- KNOWN KERNEL BUG (documented, unfixed): for n whose workgroup column
+  count is not a stripe-width multiple (n = 11008 → 43 columns; also
+  reproduced at n = 10752 → 42), the dispatch faults at a fixed offset
+  past the B buffer end (deterministic page-aligned GPU fault; the
+  fault address tracks the B buffer size exactly). The stripe-swizzle
+  remainder handling was corrected to a proven bijection first, and the
+  fault persists, so the residual OOB is elsewhere in the n-mapping
+  path. Root-cause requires kernel-side dynamic debugging; until then
+  the LLM shape set avoids non-stripe-multiple n.
+- Physical boundary confirmed for 8192³ = 8+ TFLOP/s: sustaining 8 TF
+  at that shape requires ~94 GB/s sustained effective DRAM bandwidth
+  (7 TF needs ~80 GB/s) against ~78 GB/s physical DDR5-5600; the
+  measured state saturates the bus (160 ms ≈ 12.5 GB moved). Exceeding
+  7 TFLOP/s at 8192³ requires L2-resident reuse beyond the current
+  tile geometry; 8+ TFLOP/s is reachable on cache-friendly LLM shapes
+  (n×k ≤ 1 MiB working sets) and on smaller-K layers, which the new
+  llm mode now makes benchmarkable.
+
+### takeover slice (2026-09-18c): n-remainder bug FIXED — all LLM shapes green
+
+- ROOT CAUSE FOUND AND FIXED: the faulting n = 11008/10752 dispatches
+  came from TWO stacked parameterization bugs in the rewritten kernel:
+  (1) a_tpr = BK/32 instead of BK/8 made a_passes evaluate to zero, so
+  LDS A was never staged (the 8.401 sample was this build), and
+  (2) the stripe swizzle lacked remainder decomposition (43 columns vs
+  a 16-wide stripe overruns x by 4 bands). With a_tpr = BK/8 and the
+  two-segment remainder swizzle, every LLM shape dispatches, verifies,
+  and completes: 4096^3 5.73, 8192x4096x4096 5.69, 4096x11008x4096
+  (Llama MLP up) 5.66, 4096x4096x11008 (MLP down) 6.19 TFLOP/s —
+  all max_rel_err = 0.
+- The GPU wedge/reset(24) state cleared after the buggy-kernel
+  dispatches stopped; the device is healthy again (post-fix runs
+  verified clean). The earlier 8.401 sample is formally retracted.
+- llm mode landed in the benchmark (m/n/k generalized, per-shape
+  dispatch), giving the runtime non-square LLM layer coverage.
