@@ -37,6 +37,7 @@ import mmap
 import os
 import struct
 import sys
+import time
 
 # --- DRM ioctl encoding: (3<<30) | (size << 16) | ('d' << 8) | nr ---
 DRM_IOCTL_BASE = 0x64
@@ -56,6 +57,9 @@ AMDGPU_WAIT_CS = 0x40 + 0x0A
 
 AMDGPU_GEM_DOMAIN_GTT = 0x2
 AMDGPU_VA_OP_MAP = 1
+AMDGPU_USERQ = 0x40 + 0x16
+AMDGPU_USERQ_OP_CREATE = 1
+AMDGPU_HW_IP_COMPUTE = 3
 AMDGPU_VM_PAGE_READABLE = 1 << 1
 AMDGPU_VM_PAGE_WRITABLE = 1 << 2
 AMDGPU_VM_PAGE_EXECUTABLE = 1 << 4
@@ -232,6 +236,70 @@ def build_ib(code_va, c_va):
     return ib
 
 
+def run_userq(gpu, ctx_id):
+    """Create a compute user queue through AMDGPU_USERQ, write the PM4
+    dispatch into its ring, ring the doorbell, and verify the readback.
+
+    One GEM object hosts everything (the driver caps distinct mapped
+    objects at two per file): page 0 code, page 1 output, page 2 IB,
+    page 3 queue ring, page 4 rptr/wptr + doorbell slot, page 5 EOP.
+    """
+    bo_handle, mem, base_va = gpu.gem_alloc(6 * 4096)
+    code_va, c_va, ib_va = base_va, base_va + 4096, base_va + 2 * 4096
+    queue_va, meta_va, eop_va = base_va + 3 * 4096, base_va + 4 * 4096, base_va + 5 * 4096
+    doorbell_off = 4 * 4096 + 0x800  # within the doorbell(=only) object
+
+    struct.pack_into("<512Q", mem, 4096, *([0xDEADBEEFDEADBEEF] * 512))
+    code_words = (len(KERNEL_CODE) + 1) // 2 * 2
+    struct.pack_into(f"<{code_words}I", mem, 0,
+                     *(KERNEL_CODE + [0] * (code_words - len(KERNEL_CODE))))
+    ib = build_ib(code_va, c_va)
+    struct.pack_into(f"<{len(ib)}I", mem, 2 * 4096, *ib)
+    # rptr/wptr start at zero
+    struct.pack_into("<QQ", mem, 4 * 4096, 0, 0)
+
+    # struct drm_amdgpu_userq_mqd_compute_gfx11 { __u64 eop_va; }
+    mqd = ctypes.create_string_buffer(struct.pack("<Q", eop_va), 64)
+    # struct drm_amdgpu_userq_in
+    uq_in = bytearray(128)
+    struct.pack_into("<IIIIII", uq_in, 0, AMDGPU_USERQ_OP_CREATE, 0,
+                     AMDGPU_HW_IP_COMPUTE, bo_handle, doorbell_off, 0)
+    struct.pack_into("<QQQQQQ", uq_in, 24, queue_va, 4096, meta_va,
+                     meta_va + 8, ctypes.addressof(mqd), 8)
+    buf = ctypes.create_string_buffer(bytes(uq_in), 128)
+    try:
+        fcntl.ioctl(gpu.fd, _IOWR(AMDGPU_USERQ, 72), buf, True)
+    except OSError as e:
+        import errno
+        name = errno.errorcode.get(e.errno, str(e.errno))
+        print(f"USERQ CREATE failed: {name} ({e.errno})")
+        if e.errno in (errno.EOPNOTSUPP, errno.ENODEV, errno.EINVAL):
+            print("BOUNDARY: this kernel/driver build does not accept a "
+                  "compute user queue for this IP (MES userq support is "
+                  "the dependency).")
+        return 2
+    queue_id = struct.unpack_from("<I", buf.raw, 0)[0]
+    print(f"user queue {queue_id} created")
+
+    # Ring the doorbell with the new wptr (byte offset within the ring).
+    wptr = len(ib) * 4
+    struct.pack_into("<I", mem, doorbell_off, wptr)
+    # Poll the read pointer until MES consumes the queue.
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        rptr = struct.unpack_from("<Q", mem, 4 * 4096)[0]
+        if rptr >= wptr:
+            break
+        time.sleep(0.01)
+    words = struct.unpack_from("<512Q", mem, 4096)
+    bad = [i for i, w in enumerate(words[:64]) if w != 0x5A5A5A5A]
+    if not bad:
+        print("USERQ VERIFIED: all 64 output slots contain 0x5A5A5A5A")
+        return 0
+    print(f"USERQ dispatch not confirmed (rptr path); {len(bad)}/64 slots wrong")
+    return 1
+
+
 def main():
     print("=== Native amdgpu compute submission (no Mesa, no Vulkan, no ROCm) ===")
     gpu = AmdGpuNative()
@@ -273,6 +341,14 @@ def main():
     print(f"FAILED: {len(bad)} slots wrong, first {bad[:4]}: "
           + ", ".join(f"{words[i]:#x}" for i in bad[:4]))
     return 1
+
+
+def main_userq():
+    print("=== USERQ submission probe ===")
+    gpu = AmdGpuNative()
+    h, m, va = gpu.gem_alloc(3 * 4096)
+    gpu.ctx_alloc()
+    return run_userq(gpu, 1)
 
 
 if __name__ == "__main__":

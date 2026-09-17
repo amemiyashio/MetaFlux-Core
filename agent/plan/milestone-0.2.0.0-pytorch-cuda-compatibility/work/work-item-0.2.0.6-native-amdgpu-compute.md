@@ -104,6 +104,19 @@ qualification fully green.
   queue/rptr/wptr rings) or kernel dynamic-debug (requires root) on the
   failing path. The prototype and boundary findings are committed for
   the follow-up session.
+- USERQ route probed and closed for this kernel: AMDGPU_USERQ_OP_CREATE
+  for AMDGPU_HW_IP_COMPUTE returns -ENOTSUP (524) on 6.18.42 for this
+  gfx1103 APU (MES userqueue compute support is absent), with the full
+  correct UAPI payload (doorbell GEM offset, queue/rptr/wptr VAs,
+  drm_amdgpu_userq_mqd_compute_gfx11 {eop_va}, mqd_size 8). The
+  submission routes on this system are therefore: ROCr/KFD (works, the
+  HIP route) or the deprecated legacy CS (scheduler-blocked). The
+  hand-rolled track continues through KFD ioctls, which the HIP
+  benchmark already proves functional end to end.
+- Frontier corpus qualification green on this tree: ctest
+  metaflux.compatibility.pytorch-cuda-cpu-frontier plus the
+  compiled-subset cold-jit, warm-jit, and aot variants all pass (5/5,
+  66-row corpus, four CPU execution modes).
 - Exit-Gate status: item one and two are complete (HIP/ROCr route,
   host-verified, TFLOPS recorded); the Mesa-free submission gate itself
   is satisfied by the HIP route. Remaining for the gate: finish the CS
