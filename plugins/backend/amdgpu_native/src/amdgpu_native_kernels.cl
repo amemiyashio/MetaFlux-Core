@@ -138,11 +138,17 @@ void gemm_wmma(
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const uint c = warp_n + j * 16 + b_sub_col;
-                short16 b_frag;
+                short b_raw[16];
                 #pragma unroll
                 for (int step = 0; step < 16; ++step) {
-                    b_frag[step] = lds_b[(kf + step) * LDS_B_STRIDE + c];
+                    b_raw[step] = lds_b[(kf + step) * LDS_B_STRIDE + c];
                 }
+                uint b_packed[8];
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    b_packed[s] = (uint)(ushort)b_raw[2 * s] | ((uint)(ushort)b_raw[2 * s + 1] << 16);
+                }
+                short16 b_frag = *(short16*)b_packed;
 
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
