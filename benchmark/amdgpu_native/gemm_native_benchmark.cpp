@@ -268,8 +268,14 @@ int main(int argc, char** argv) {
                                                 "gemm_wmma") == AmdgpuStatus::Success;
   const bool have_small = kernel_small.load_from_file(
       device, base_dir + "gemm_wmma_small.hsaco", "gemm_wmma") == AmdgpuStatus::Success;
-  std::printf("Tile variants: hi=%s small=%s\n", have_hi ? "yes" : "no",
-              have_small ? "yes" : "no");
+  /* Big-tile variant (256x256x32, TILE_X=8): the proven plain compute path
+   * on the high-intensity geometry. Measured wins above ~128 workgroups
+   * whenever the shape divides (m,n by 256, k by 32). */
+  KfdKernel kernel_bigtile;
+  const bool have_bigtile = kernel_bigtile.load_from_file(
+      device, base_dir + "gemm_wmma_bigtile.hsaco", "gemm_wmma") == AmdgpuStatus::Success;
+  std::printf("Tile variants: hi=%s small=%s bigtile=%s\n", have_hi ? "yes" : "no",
+              have_small ? "yes" : "no", have_bigtile ? "yes" : "no");
 
   /* Persistent-kernel mode: argv[2] == "persist" loads the persistent
    * code object and dispatches exactly 24 workgroups (2 per CU). */
@@ -440,12 +446,23 @@ int main(int argc, char** argv) {
     if (argc > 5) block_x = static_cast<uint32_t>(std::atoi(argv[5]));
   }
   for (const Shape3& shape : shapes) {
-    /* The experimental hi/small variants are dispatched only through the
-     * explicit argv[3..5] tile override together with argv[1] pointed at
-     * their hsaco: the measured evening-thermal state favors the proven
-     * default tile (128x256x64) on every shape. */
-    if (!run_benchmark_for_shape(pool, queue, fence, kernel, shape.m, shape.n,
-                                 shape.k, tile_m, tile_n,
+    /* Per-shape kernel selection: the big-tile 256x256x32 geometry wins
+     * whenever the shape divides and the grid provides at least ~128
+     * workgroups; thinner grids favor the 128x256 champion. The default
+     * 2048^3 ctest shape (64 workgroups) therefore stays on the champion.
+     * The experimental hi/small variants remain manual-only through the
+     * argv[3..5] tile override with argv[1] pointed at their hsaco. */
+    const bool bigtile_fits = have_bigtile && shape.m % 256 == 0 &&
+                              shape.n % 256 == 0 && shape.k % 32 == 0 &&
+                              (shape.m / 256) * (shape.n / 256) >= 128;
+    const KfdKernel& selected = bigtile_fits ? kernel_bigtile : kernel;
+    const uint32_t sel_tile_m = bigtile_fits ? 256 : tile_m;
+    const uint32_t sel_tile_n = bigtile_fits ? 256 : tile_n;
+    if (bigtile_fits) {
+      std::printf("  selecting big-tile 256x256x32 kernel\n");
+    }
+    if (!run_benchmark_for_shape(pool, queue, fence, selected, shape.m, shape.n,
+                                 shape.k, sel_tile_m, sel_tile_n,
                                  static_cast<uint16_t>(block_x))) {
       std::fprintf(stderr, "Benchmark failed on shape %u\n", shape.m);
       return 1;

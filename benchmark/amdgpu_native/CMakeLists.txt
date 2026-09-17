@@ -18,6 +18,8 @@ set(GEMM_WMMA_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma.hsaco")
 set(GEMM_WMMA_HI_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_hi.hsaco")
 set(GEMM_WMMA_PACKED_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_packed.cl")
 set(GEMM_WMMA_SMALL_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_small.hsaco")
+set(GEMM_WMMA_BIGTILE_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_bigtile.cl")
+set(GEMM_WMMA_BIGTILE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_bigtile.hsaco")
 
 add_custom_command(
   OUTPUT "${GEMM_WMMA_HSACO}"
@@ -69,9 +71,27 @@ add_custom_command(
   VERBATIM
 )
 
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_BIGTILE_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -DBK=32 -DTILE_X_OVERRIDE=8
+    "${GEMM_WMMA_BIGTILE_CL}"
+    -o "${GEMM_WMMA_BIGTILE_HSACO}"
+  DEPENDS "${GEMM_WMMA_BIGTILE_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 big-tile WMMA GEMM (256x256x32, TILE_X=8) into HSACO"
+  VERBATIM
+)
+
 add_custom_target(
   metaflux_amdgpu_native_gemm_hsaco
   DEPENDS "${GEMM_WMMA_HSACO}" "${GEMM_WMMA_HI_HSACO}" "${GEMM_WMMA_SMALL_HSACO}"
+          "${GEMM_WMMA_BIGTILE_HSACO}"
 )
 
 add_executable(

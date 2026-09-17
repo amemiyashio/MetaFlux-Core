@@ -650,3 +650,42 @@ and the frontier corpus qualification fully green.
   outlier unless a deeper-cooldown (overnight) revalidation is
   requested. The 8 TFLOP/s objective remains physically closed under
   every state measured.
+
+### takeover slice (2026-09-18k): BIG-TILE BREAKTHROUGH — the hi "collapse" was a packed-B confound; new champion 6.53-6.61 at 8192^3, 7.10 at MLP down
+
+- The 256x256 tile "collapse" (2.31-2.58) was never a tile-geometry
+  result: CMake builds gemm_wmma_hi.hsaco from gemm_wmma_packed.cl,
+  so the hi measurement carried the packed-B code path that already
+  measured slower on its own. The plain compute path had never been
+  tried on the big tile.
+- New kernel benchmark/amdgpu_native/gemm_wmma_bigtile.cl: the
+  champion plain path (scalar B fragment reads, double-buffered
+  staging) on a 4x4 warp grid with warp tile 64x64 (acc[4][4] = 128
+  regs forced by 256^2/512 threads), parameterized BM/BN/BK. First
+  build had a real staging bug: the A load decomposition
+  (idx>>3, (idx&7)<<3) hardcodes BK=64's eight column groups, so at
+  BK=32 rows 128-255 of every A tile were never staged (diagonal
+  sample [0,0] passed while [8191,8191] landed at 65% of reference);
+  fixed by parameterizing the column-group count. BK=48 also measured
+  a 0.4% shortfall from k-truncation (8192 % 48 != 0) - BK must
+  divide k; BK=64 does not fit LDS at BM=256 (70.7 KiB).
+- TILE_X sweep on the new geometry: 8 wins (6.572 vs 6.516/6.488/
+  6.465 at 4/2/16). vgpr 207-219, no spills, LDS 37-54 KiB.
+- Measurements, same thermal window head-to-head at 8192^3:
+  champion 5.695 vs big-tile 6.534 (+14.7%); repeated big-tile band
+  6.56-6.61. LLM set, all bit-exact (max_rel_err = 0): 4096^3 6.20,
+  8192x4096x4096 6.07-6.15, MLP up 5.81-5.87, MLP down 7.088-7.098
+  (first shape above 7 TFLOP/s), cache-friendly 4.3-4.5. 2048^3
+  stays on the champion (4.54 vs 4.46 - grid too thin at 64 WGs).
+- Productized: gemm_wmma_bigtile.cl tracked with a CMake rule
+  (-DBK=32 -DTILE_X_OVERRIDE=8); the runner auto-selects the big
+  tile when m,n divide by 256, k divides by 32, and
+  (m/256)*(n/256) >= 128, else keeps the champion - the default
+  2048^3 ctest shape stays on the champion and
+  metaflux.benchmark.amdgpu_native.gemm passes 100%.
+- Status vs the 8 TFLOP/s objective: the wall has MOVED. The
+  (256,256) geometry cuts pre-L2 operand traffic by a third
+  (8 GiB vs 12 GiB per 8192^3), putting the DRAM wall's effective
+  arrival beyond ~8 TFLOP/s on the traffic model. 6.6 at 8192^3 and
+  7.1 at MLP down are the new measured state; further geometry/
+  pipelining iterations are warranted before any seal.
