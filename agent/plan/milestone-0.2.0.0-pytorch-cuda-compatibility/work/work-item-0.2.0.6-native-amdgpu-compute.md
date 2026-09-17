@@ -33,8 +33,8 @@ userspace GPU dependency.
 
 ## Work
 
-- [ ] HIP GEMM benchmark (naive and tiled) on gfx1103 with host verification.
-- [ ] Sustained TFLOPS measured across shapes (2048/4096/8192) and recorded
+- [x] HIP GEMM benchmark (naive and tiled) on gfx1103 with host verification.
+- [x] Sustained TFLOPS measured across shapes (2048/4096/8192) and recorded
       against the saturation probe and the host-toolchain baselines.
 - [ ] Prototype the hand-rolled amdgpu CS submission (DRM ioctls, PM4
       dispatch, EOP fence) for one bounded kernel.
@@ -48,3 +48,32 @@ saturation probe, the Mesa-free boundary documented, and the frontier corpus
 qualification fully green.
 
 ## Intake Records
+
+### iteration slice (2026-09-17): ROCm/HIP GEMM benchmark on gfx1103
+
+- nix: new pinned `rocm` toolchain (toolchains/rocm-1.json +
+  nix/toolchains/rocm.nix + `.#rocm` shell): rocmPackages clr 7.2.3
+  (hipcc, libamdhip64), rocm-runtime 7.2.3 (ROCr), rocminfo, and
+  rocm-device-libs 22.0.0-rocm wired through HIP_DEVICE_LIB_PATH. All
+  paths binary-cached; gfx1103 is a native ROCm 7 target.
+- benchmark/hip/gemm_hip.cpp: naive and tiled HIP SGEMM through
+  hipMalloc/hipLaunchKernelGGL (ROCr over the amdgpu kernel driver, no
+  Vulkan loader and no Mesa in the executed path). The tiled kernel ports
+  benchmark/vulkan/shaders/gemm.comp (128x128 tile, BK=16, 8x8/thread,
+  k-major A, transposed-B LDS PAD=1) for a direct comparison with the
+  Vulkan gemm_* baselines; operands and verification follow the same
+  harness contract (deterministic xorshift operands, 66 samples against a
+  double reference, relative tolerance 1e-4), ten dispatches with HIP
+  events, p50/p95 over the last eight.
+- Measured on the 780M through ROCr (host-verified, max_rel_err <= 2.3e-05):
+  tiled p50 2.17 TFLOP/s at 2048^3, 1.98-2.14 at 4096^3, and 1.71-1.77 at
+  8192^3; naive 0.081/0.052/0.034 across the same shapes. The identical
+  tiled geometry on the Vulkan route measures 2.46-2.89 at 4096^3, so the
+  first HIP compiler submission lands ~72-88 percent of its Vulkan
+  counterpart - the next HIP-side levers are wave size and scheduling
+  flags, not kernel shape.
+- Mesa-free boundary evidence: the binary links only libamdhip64, ROCr
+  (libhsa-runtime64), and system libraries; no libvulkan, no
+  libvulkan_radeon. libamdhip64's GL-interop entries (libOpenGL/libGLX)
+  are loaded but never called by this compute-only path; rocminfo lists
+  amdgcn-amd-amdhsa--gfx1103 through /dev/kfd.

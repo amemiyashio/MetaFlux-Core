@@ -54,6 +54,9 @@ let
   vulkanRuntime = import ./toolchains/vulkan-runtime.nix {
     inherit lib pkgs;
   };
+  rocmTools = import ./toolchains/rocm.nix {
+    inherit lib pkgs;
+  };
   vfioUserTools = import ./toolchains/vfio-user.nix {
     inherit lib pkgs;
   };
@@ -77,6 +80,7 @@ let
     nvidia-stock-tools = providerTools;
     vulkan-tools = vulkanTools;
     vulkan-runtime = vulkanRuntime;
+    rocm-tools = rocmTools;
     vfio-user-tools = vfioUserTools;
     linux-debug-tools = linuxDebugTools;
     pytorch-baseline = pytorchBaseline;

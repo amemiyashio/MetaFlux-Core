@@ -249,3 +249,46 @@ The m-pair binary16 kernel at 8192^3 sustains p50 3.37 TFLOP/s (p95 3.54,
 best window 3.75) over 330 ms dispatches -- no frequency-ramp noise at this
 size; the FP32 kernel sustains 2.84 TFLOP/s. The device FMA saturation probe
 remains 7.65 TFLOP/s on the same part.
+
+### Mesa-free HIP GEMM (`benchmark/hip/gemm_hip.cpp`)
+
+`gemm_hip.cpp` submits SGEMM through the amdgpu kernel driver with no Mesa
+and no Vulkan loader in the executed path: HIP kernels compile to RDNA3
+code objects with the nix-pinned `rocm` toolchain (rocmPackages clr 7.2.3,
+`--offload-arch=gfx1103`) and ROCr dispatches them over /dev/kfd. Two
+kernels per shape (f32, M = N = K in {2048, 4096, 8192}): `naive` (one
+thread per output element) and `tiled` (a direct port of the Vulkan
+`gemm.comp` geometry: 128x128 workgroup tile, BK = 16, 8x8 register block
+per thread, k-major A, transposed-B LDS with PAD=1), so tiled numbers
+compare one-to-one with the `gemm_*` Vulkan baselines. Operands are the
+same deterministic xorshift stream as the Vulkan harness; 66 sampled
+elements verify against a double-precision reference (relative tolerance
+1e-4) before ten HIP-event-timed dispatches (two warmup), reported as
+METAFLUX_SAMPLE/METRIC_SUMMARY rows plus p50/p95 TFLOP/s.
+
+Build and run inside the `.#rocm` shell:
+
+```sh
+hipcc -O3 --offload-arch=gfx1103 benchmark/hip/gemm_hip.cpp \
+  -o tmp/build/hip/gemm_hip -Itests/performance
+tmp/build/hip/gemm_hip
+```
+
+Measured on the 780M (gfx1103, ROCr/amdgpu, host-verified,
+max_rel_err <= 2.3e-05), p50 over eight event-timed windows:
+
+| Kernel | 2048^3 | 4096^3 | 8192^3 |
+| --- | --- | --- | --- |
+| naive p50 | 0.081 | 0.052 | 0.034 |
+| tiled p50 | 2.17 | 1.98-2.14 | 1.71-1.77 |
+
+The identical tiled geometry on the Vulkan route measures 2.46-2.89 at
+4096^3, so the first HIP compiler submission lands at ~72-88 percent of
+its Vulkan counterpart. The gap is compiler/scheduling-side (wave
+selection, LDS scheduling, clock policy), not kernel shape; the next
+HIP-side levers are `-mwavefrontsize64`/wave32 selection and scheduling
+flags. The Mesa-free boundary: the binary links libamdhip64 and ROCr
+(libhsa-runtime64) only - no libvulkan, no libvulkan_radeon; ROCr lists
+amdgcn-amd-amdhsa--gfx1103 through /dev/kfd. libamdhip64's GL-interop
+entries (libOpenGL/libGLX) are loaded but never called by this
+compute-only path.

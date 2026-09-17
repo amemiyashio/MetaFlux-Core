@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "epoch": 1,
+  "rocm_version": "7.2.3",
+  "target": "gfx1103-compute",
+  "packages": {
+    "clr": {
+      "nix_attribute": "rocmPackages.clr",
+      "version": "7.2.3"
+    },
+    "rocm_runtime": {
+      "nix_attribute": "rocmPackages.rocm-runtime",
+      "version": "7.2.3"
+    },
+    "rocminfo": {
+      "nix_attribute": "rocmPackages.rocminfo",
+      "version": "7.2.3"
+    },
+    "rocm_device_libs": {
+      "nix_attribute": "rocmPackages.rocm-device-libs",
+      "version": "22.0.0-rocm"
+    }
+  }
+}

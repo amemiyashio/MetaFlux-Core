@@ -132,6 +132,20 @@ in
     '';
   };
 
+  rocm = mkClangShell {
+    name = "metaflux-rocm-tools";
+    prependPackages = [ toolPackages.rocm-tools ];
+    extraShellHook = ''
+      export ROCM_PATH="${toolPackages.rocm-tools}"
+      export HIP_PATH="${toolPackages.rocm-tools}"
+      export HIP_DEVICE_LIB_PATH="${toolPackages.rocm-tools}/amdgcn/bitcode"
+      export CMAKE_PREFIX_PATH="${toolPackages.rocm-tools}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+      export LD_LIBRARY_PATH="${toolPackages.rocm-tools}/lib:${toolPackages.toolchain}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export HCC_AMDGPU_TARGET=gfx1103
+      export GPU_ARCHS=gfx1103
+    '';
+  };
+
   vfio-user = mkClangShell {
     name = "metaflux-vfio-user-tools";
     prependPackages = [ toolPackages.vfio-user-tools ];
