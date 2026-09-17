@@ -89,6 +89,17 @@ MetaFlux compilation stack rather than host GLSL toolchains.
   4096^3 on this device, raising the host-toolchain baseline the MLIR route
   must eventually match.
 
+### iteration slice (2026-09-17): upstream report package prepared
+
+- The upstream bug report and the standalone reproducer source are
+  packaged at docs/reports/mesa-radv-spirv-to-nir-2026-09.md (+ the
+  -reproducer.cpp): full environment matrix (26.1.8 and 26.2.2), the
+  crash/pass behavior table, the gdb frame chain, the ruled-out list
+  (module content, SPIR-V validity, i64 addressing, MLIR process state,
+  Mesa version), and the build instructions for the probe. Filing on
+  gitlab.freedesktop.org needs an account-bound session; the package is
+  ready to paste and attach.
+
 ## Exit Gate
 
 The MLIR-pipeline GEMM operator executes on the physical AMD RADV Vulkan

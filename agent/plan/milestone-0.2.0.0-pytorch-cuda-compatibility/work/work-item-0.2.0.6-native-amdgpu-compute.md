@@ -113,6 +113,30 @@ qualification fully green.
   HIP route) or the deprecated legacy CS (scheduler-blocked). The
   hand-rolled track continues through KFD ioctls, which the HIP
   benchmark already proves functional end to end.
+
+### iteration slice (2026-09-17): KFD submission prototype
+
+- tools/probe/kfd_native_probe.py implements the ROCr-equivalent KFD
+  call sequence by hand: GET_VERSION (1.18), gpu_id from the topology
+  sysfs (0x9bca), ACQUIRE_VM of the render-node file (shares the GEM
+  GPUVM), ALLOC_MEMORY_OF_GPU + MAP_MEMORY_TO_GPU for ring/wptr/rptr/
+  CWSR/EOP, CREATE_QUEUE with node-exact sizing (ctl_stack 8192,
+  CWSR >= 4186112, EOP 4096 for gfx11), and the doorbell mmap encoding
+  (type bits [63:62], gpu_id [61:46], in-process offset below).
+- Two kernel-version facts discovered on the way: kfd_queue_buffer_get
+  (6.18) requires every queue buffer to start at an exact-size VM
+  mapping boundary, and node_props.debug_memory_size (32 B x 12 CU x
+  32 waves = 0x3000 here) joins the CWSR span.
+- BLOCKED: CREATE_QUEUE returns -EINVAL across compute and SDMA types
+  and every buffer-provenance variant (GEM exact-size mappings and
+  KFD-owned allocations alike), and ALLOC_MEMORY_OF_GPU itself returns
+  -EBADF (9) after ACQUIRE_VM while GET_VERSION on the same fd
+  continues to succeed. Both failures are silent at kernel log level
+  (dev_dbg-only paths), so completing the prototype needs kernel
+  dynamic-debug (root) or a matching kernel source build; the executed
+  Mesa-free path on this system remains ROCr (HIP route, proven).
+- The hand-rolled probe package is committed as the working baseline
+  for that follow-up (root dynamic-debug session or a debug kernel).
 - Frontier corpus qualification green on this tree: ctest
   metaflux.compatibility.pytorch-cuda-cpu-frontier plus the
   compiled-subset cold-jit, warm-jit, and aot variants all pass (5/5,

@@ -166,6 +166,21 @@ class AmdGpuNative:
         self._ioctl(AMDGPU_GEM_VA, 40, va_data)
         return handle, cpu, va
 
+    def gem_map(self, handle, va, offset_in_bo, size):
+        """Map an already created object at an explicit VA and object offset.
+
+        Used to build exact-size mappings for KFD queue buffers
+        (kfd_queue_buffer_get requires mapping.start == buffer VA and an
+        exact span). The VA needs 4 KiB alignment only.
+        """
+        flags = (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITABLE |
+                 AMDGPU_VM_PAGE_EXECUTABLE)
+        va_data = bytearray(128)
+        struct.pack_into("<IIIIQQQ", va_data, 0, handle, 0, AMDGPU_VA_OP_MAP,
+                         flags, va, offset_in_bo, size)
+        self._ioctl(AMDGPU_GEM_VA, 40, va_data)
+        return va
+
     def ctx_alloc(self):
         data = bytearray(128)  # in at 0, out.ctx_id at 16 (xarray ids start at 1)
         struct.pack_into("<IIiI", data, 0, AMDGPU_CTX_OP_ALLOC_CTX, 0, 0, 0)
