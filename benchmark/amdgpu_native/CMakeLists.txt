@@ -15,6 +15,9 @@ endif()
 
 set(GEMM_WMMA_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma.cl")
 set(GEMM_WMMA_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma.hsaco")
+set(GEMM_WMMA_HI_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_hi.hsaco")
+set(GEMM_WMMA_PACKED_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_packed.cl")
+set(GEMM_WMMA_SMALL_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_small.hsaco")
 
 add_custom_command(
   OUTPUT "${GEMM_WMMA_HSACO}"
@@ -32,9 +35,43 @@ add_custom_command(
   VERBATIM
 )
 
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_HI_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -DBM=256 -DBN=256 -DBK=32
+    "${GEMM_WMMA_PACKED_CL}"
+    -o "${GEMM_WMMA_HI_HSACO}"
+  DEPENDS "${GEMM_WMMA_PACKED_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 high-intensity WMMA GEMM (256x256x32) into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_SMALL_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -DBN=128
+    "${GEMM_WMMA_PACKED_CL}"
+    -o "${GEMM_WMMA_SMALL_HSACO}"
+  DEPENDS "${GEMM_WMMA_PACKED_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 small-shape WMMA GEMM (128x128) into HSACO"
+  VERBATIM
+)
+
 add_custom_target(
   metaflux_amdgpu_native_gemm_hsaco
-  DEPENDS "${GEMM_WMMA_HSACO}"
+  DEPENDS "${GEMM_WMMA_HSACO}" "${GEMM_WMMA_HI_HSACO}" "${GEMM_WMMA_SMALL_HSACO}"
 )
 
 add_executable(

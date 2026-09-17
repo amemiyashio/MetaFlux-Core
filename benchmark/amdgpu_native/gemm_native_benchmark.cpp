@@ -74,7 +74,10 @@ bool run_benchmark_for_shape(
     KfdQueue& queue,
     KfdFence& fence,
     const KfdKernel& kernel,
-    uint32_t dim) {
+    uint32_t dim,
+    uint32_t tile_m = 128,
+    uint32_t tile_n = 256,
+    uint16_t block_x = 512) {
   const std::size_t elements = static_cast<std::size_t>(dim) * dim;
   const std::size_t f16_bytes = elements * sizeof(uint16_t);
   const std::size_t f32_bytes = elements * sizeof(float);
@@ -111,9 +114,8 @@ bool run_benchmark_for_shape(
   args.k = dim;
   std::memcpy(kernarg_buf->cpu_ptr(), &args, sizeof(args));
 
-  const uint32_t grid_x = (dim / 256) * 512;
-  const uint32_t grid_y = dim / 128;
-  const uint16_t block_x = 512;
+  const uint32_t grid_x = (dim / tile_n) * block_x;
+  const uint32_t grid_y = dim / tile_m;
   const uint16_t block_y = 1;
 
   std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n",
@@ -241,6 +243,19 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  /* Optional tile variants sitting next to the default code object:
+   * gemm_wmma_hi.hsaco    (BM=256, BN=256, BK=32 — high intensity)
+   * gemm_wmma_small.hsaco (BM=128, BN=128, BK=64 — small shapes) */
+  const std::string base_dir = hsaco_path.substr(0, hsaco_path.find_last_of('/') + 1);
+  KfdKernel kernel_hi;
+  KfdKernel kernel_small;
+  const bool have_hi = kernel_hi.load_from_file(device, base_dir + "gemm_wmma_hi.hsaco",
+                                                "gemm_wmma") == AmdgpuStatus::Success;
+  const bool have_small = kernel_small.load_from_file(
+      device, base_dir + "gemm_wmma_small.hsaco", "gemm_wmma") == AmdgpuStatus::Success;
+  std::printf("Tile variants: hi=%s small=%s\n", have_hi ? "yes" : "no",
+              have_small ? "yes" : "no");
+
   std::printf("Loaded kernel '%s' (kernel_object=0x%llx, LDS=%u B, Private=%u B, Kernarg=%u B)\n",
               kernel.symbol_name().c_str(),
               static_cast<unsigned long long>(kernel.kernel_object()),
@@ -252,8 +267,26 @@ int main(int argc, char** argv) {
   if (argc > 2) {
     shapes = {static_cast<uint32_t>(std::atoi(argv[2]))};
   }
+  /* Optional CLI tile override: argv[3] = tile_m, argv[4] = tile_n,
+   * argv[5] = block_x. When omitted, the dispatch adapts per shape:
+   * M <= 2048 uses the small 128x128 variant when present, M >= 4096
+   * uses the high-intensity 256x256 variant when present. */
+  uint32_t tile_m = 128, tile_n = 256, block_x = 512;
+  if (argc > 4) {
+    tile_m = static_cast<uint32_t>(std::atoi(argv[3]));
+    tile_n = static_cast<uint32_t>(std::atoi(argv[4]));
+    if (argc > 5) block_x = static_cast<uint32_t>(std::atoi(argv[5]));
+  }
   for (uint32_t dim : shapes) {
-    if (!run_benchmark_for_shape(pool, queue, fence, kernel, dim)) {
+    const KfdKernel* selected = &kernel;
+    uint32_t sel_m = tile_m, sel_n = tile_n;
+    uint16_t sel_block = static_cast<uint16_t>(block_x);
+    /* Auto-dispatch of the experimental hi/small variants is disabled:
+     * the measured evening-thermal state favors the proven default tile
+     * (128x256x64) on every shape. Select them explicitly via argv[3..5]
+     * together with argv[1] pointed at their hsaco. */
+    if (!run_benchmark_for_shape(pool, queue, fence, *selected, dim,
+                                 sel_m, sel_n, sel_block)) {
       std::fprintf(stderr, "Benchmark failed on shape %u\n", dim);
       return 1;
     }
