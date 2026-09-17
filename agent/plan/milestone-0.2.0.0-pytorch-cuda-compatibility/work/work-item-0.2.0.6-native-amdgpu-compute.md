@@ -519,3 +519,20 @@ and the frontier corpus qualification fully green.
 - Meanwhile the committed default kernel (5.72-6.07 TFLOP/s steady band,
   bit-exact) remains the shipping configuration; the persistent prototype
   is parked at tools/probe/ pending the debugging session.
+
+### takeover slice (2026-09-18f): per-shape kernel comparison — default tile wins on every LLM shape
+
+- hi kernel (256x256x32) cross-checked on the full llm shape set:
+  2048-shape dispatch died silently (device fragility), 4096^3 2.31,
+  MLP up 2.58, MLP down 2.58 TFLOP/s — dominated by the default
+  128x256x64 kernel (5.7-6.4) on every shape. The hi variant also
+  shows relaxed numerics at the cache-friendly shape (rel_err 0.0029
+  vs 0 for the default, from the BK=32 accumulation order) — still
+  within the 1e-3 contract but a measurable regression.
+- Verdict: per-shape dispatch keeps the default kernel on all shapes;
+  the hi/small variants remain buildable for experiments only. The
+  small-K staging optimization (8192x1024x512 at 4.16) requires
+  split-K or multi-tile batching — a new kernel feature, recorded as
+  the next per-shape lever pending user authorization.
+- Reproducibility: the 5.7-6.1 steady band at 8192^3 re-confirmed in
+  a fifth independent session (6.041 cool, bit-exact).
