@@ -717,3 +717,28 @@ and the frontier corpus qualification fully green.
   required vs 64 KiB; B-only ping-pong still serializes on the
   cross-thread barrier). Overnight cold measurement
   (automation-a3e2ac15) will set the thermal ceiling reference.
+
+### takeover slice (2026-09-18m): packed-B hybrid built clean and measured — dominated; scalar-load path is the right answer
+
+- Built the verifier-directed hybrid: the CURRENT champion source
+  with only the B path swapped to packed b32 pairs (word (k_pair,col)
+  = (2k)|(2k+1)<<16), keeping TILE_X=8 striping and the 4x4 topology
+  - i.e. the historical packed confounds (old structure, TILE_X=16
+  thrash) removed. Staging becomes 1 pass of paired-row global loads
+  (2 short8 per thread) packed into one uint8v store; fragments drop
+  from 128 u16 reads + 64 pack ALUs to 64 b32 reads per lane per
+  tile.
+- Measured 8192^3: 5.294 TFLOP/s bit-exact vs 6.50-6.54 plain
+  same-window - dominated by ~19%. The u16 scalar-load path pipelines
+  better under 2-waves-per-SIMD residency (independent, cheap,
+  latency-tolerant reads) than the packed path's theoretical issue
+  savings; the paired-row global staging pattern also doubles
+  per-thread load targets. Packed-B is now closed on three
+  independent configurations (128x256 plain 3.67, 256x256 hi-confound
+  2.5, 256x256 clean hybrid 5.29).
+- Verdict: the plain scalar-load big-tile kernel is the confirmed
+  optimum of this architecture family on gfx1103. The 6.53-6.61 /
+  7.10 state stands as the measured frontier; the path to 8 (if any)
+  requires mechanisms outside the WMMA tiling family (e.g.
+  persistent scheduling with >64 KiB effective LDS, or different
+  dataflows), all of which have been measured dominated this session.
