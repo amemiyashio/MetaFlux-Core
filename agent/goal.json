@@ -90,7 +90,7 @@
     {
       "id": "lane-native-amdgpu-compute",
       "work_item": "work-item-0.2.0.6",
-      "iteration": "iteration-0012",
+      "iteration": "iteration-0013",
       "outcome": "Deliver the native AMD RDNA3 zero-overhead KFD accelerator on AMD 780M (gfx1103) bypassing Mesa: user-space ring buffer, zero-syscall MMIO doorbell dispatch, native ELF code objects, and hardware WMMA acceleration, achieving sustained GEMM performance exceeding 5.0 TFLOP/s against the saturation probe.",
       "status": "active",
       "depends_on": [
