@@ -339,3 +339,25 @@ and the frontier corpus qualification fully green.
   - 100% bit-exact CPU double precision verification maintained across all shapes (`max_rel_err = 0 <= 1e-3`).
   - Unit tests `metaflux.backend.amdgpu_native.runtime` and `metaflux.architecture.component-graph` pass green.
   - Zero Mesa / zero Vulkan and zero-syscall MMIO doorbell dispatch path maintained.
+### takeover slice (2026-09-17): Slice 9 handover repair and rejected directions
+
+- Handover WIP repaired and committed (`5f106fc`): the unconditional
+  TILE_X=16 L2 stripe overran the column range at M=2048 (64 of 128
+  workgroups computed out-of-bounds tiles -> GPU page fault
+  0x7fffef400000). Stripe width is now adaptive TILE_X = min(16,
+  num_wg_x); 2048^3 gains +4.2% from the 8-wide stripe (4.48-4.56 vs
+  4.31-4.36 baseline in the same session), 4096^3/8192^3 keep the
+  16-wide band (5.66-5.99 / 5.71-5.99 in evening thermal state).
+- Rejected by measurement: transposed-B LDS layout ([col][k] with
+  160 B aligned rows). The compute-side B fragment becomes one 32 B
+  vector load, but the staging stores turn into 32 scalar
+  column-strided stores per thread whose banks collapse 32-way for any
+  16-short-multiple stride (required for the aligned vector reads);
+  sustained throughput collapsed to 2.4-3.0 TFLOP/s across shapes.
+  The committed row-major B tile with scalar column reads stays.
+- Follow-up spec (next session): small-shape BN=128 kernel variant for
+  M <= 2048 (256 workgroups, 2x parallelism; warp mapping 4M x 4N,
+  acc[2][2]). The benchmark grid is hard-coupled to BN=256
+  (gemm_native_benchmark.cpp grid_x = dim/256*512) and must be
+  decoupled to dispatch the second hsaco (-DBN=128) for small shapes
+  before the variant can be measured.
