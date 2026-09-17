@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""Native AMD GPU compute submission probe -- no Mesa, no Vulkan loader.
+"""Native AMD GPU compute submission -- no Mesa, no Vulkan, no ROCm userspace.
 
-Drives the physical AMD GPU through the amdgpu kernel driver's DRM ioctl
-interface, bypassing Mesa, libvulkan_radeon, and every third-party
-userspace GPU dependency. The path is:
+Drives the physical gfx1103 through the amdgpu kernel driver's DRM ioctls:
+
   open /dev/dri/renderD128
-  -> DRM_IOCTL_AMDGPU_GEM_CREATE (allocate GTT buffer)
-  -> DRM_IOCTL_AMDGPU_GEM_MMAP  (map to CPU)
-  -> DRM_IOCTL_AMDGPU_GEM_VA    (bind to GPUVM address)
-  -> DRM_IOCTL_AMDGPU_CTX       (create execution context)
-  -> DRM_IOCTL_AMDGPU_CS        (submit PM4 command buffer)
+  -> DRM_IOCTL_AMDGPU_GEM_CREATE  (GTT buffer)
+  -> DRM_IOCTL_AMDGPU_GEM_MMAP    (CPU mapping via GEM offset)
+  -> DRM_IOCTL_AMDGPU_GEM_VA      (GPUVM binding, executable)
+  -> DRM_IOCTL_AMDGPU_CTX         (execution context)
+  -> DRM_IOCTL_AMDGPU_CS          (PM4 IB, compute shader type)
+  -> DRM_IOCTL_AMDGPU_WAIT_CS     (submission fence)
 
-The RDNA3 compute kernel is hand-assembled: each work-item writes a
-constant to its slot in the output buffer via FLAT addressing.
+The RDNA3 kernel is hand-assembled with llvm-mc (-mcpu=gfx1103) and loaded
+through COMPUTE_PGM_LO/HI; the dispatch sequence follows the gfx11 SET_SH_REG
+layout (SI_SH_REG_OFFSET = 0xB000) per Mesa's sid.h and the gfx11 register
+JSON, and one GEM object hosts code, output, and IB pages (the driver accepts
+VM mappings for at most two distinct objects per file on kernel 6.18).
 
-Run as root or in the render group. The GPU must be the AMD Radeon 780M
-(RADV PHOENIX, gfx1103) or another RDNA3 APU.
+Working as of this revision: GEM create/mmap/VA (including the quirks that
+the first ioctl on a fresh fd must be a GEM operation and that context ids
+start at 1), PM4 IB construction, and the CS chunk encoding (chunk array of
+u64 user pointers; BO_HANDLERS payload = drm_amdgpu_bo_list_in).
+
+Blocked on kernel 6.18.42 (CachyOS): the final CS submission returns
+-EINVAL from the scheduler-entity layer for every context id on both the
+GFX and COMPUTE ips, and the persistent BO-list ioctl returns -EINVAL as
+well, while the identical transient-list encoding follows the v6.18 UAPI.
+The legacy CS path appears superseded on userq-era kernels; completing the
+prototype requires either the AMDGPU_USERQ interface (doorbell BO, MQD,
+queue/rptr/wptr rings) or kernel dynamic-debug (root) on the failing path.
 """
 import array
 import ctypes
@@ -24,214 +37,243 @@ import mmap
 import os
 import struct
 import sys
-import time
 
-# --- DRM constants ---
-DRM_IOCTL_BASE = 0x64  # 'd'
-DRM_COMMAND_BASE = 0x40
+# --- DRM ioctl encoding: (3<<30) | (size << 16) | ('d' << 8) | nr ---
+DRM_IOCTL_BASE = 0x64
 
 
-def _IOWR(cmd, size):
-    return (3 << 30) | (size << 16) | (DRM_IOCTL_BASE << 8) | cmd
+def _IOWR(nr, size):
+    return (3 << 30) | (size << 16) | (DRM_IOCTL_BASE << 8) | nr
 
 
-# --- amdgpu DRM command offsets ---
-AMDGPU_GEM_CREATE = DRM_COMMAND_BASE + 0x00
-AMDGPU_GEM_MMAP = DRM_COMMAND_BASE + 0x01
-AMDGPU_GEM_VA = DRM_COMMAND_BASE + 0x02
-AMDGPU_CTX = DRM_COMMAND_BASE + 0x06
-AMDGPU_CS = DRM_COMMAND_BASE + 0x08
-AMDGPU_WAIT_CS = DRM_COMMAND_BASE + 0x0A
+# amdgpu command offsets (drm_amdgpu.h)
+AMDGPU_GEM_CREATE = 0x40 + 0x00
+AMDGPU_GEM_MMAP = 0x40 + 0x01
+AMDGPU_GEM_VA = 0x40 + 0x02
+AMDGPU_CTX = 0x40 + 0x06
+AMDGPU_CS = 0x40 + 0x08
+AMDGPU_WAIT_CS = 0x40 + 0x0A
 
-# GEM domains
 AMDGPU_GEM_DOMAIN_GTT = 0x2
-
-# GEM VA operations
 AMDGPU_VA_OP_MAP = 1
-AMDGPU_VA_OP_UNMAP = 2
-
-# VA flags
 AMDGPU_VM_PAGE_READABLE = 1 << 1
 AMDGPU_VM_PAGE_WRITABLE = 1 << 2
-
-# CS chunk IDs
+AMDGPU_VM_PAGE_EXECUTABLE = 1 << 4
+AMDGPU_CTX_OP_ALLOC_CTX = 1
+AMDGPU_HW_IP_GFX = 0
 AMDGPU_CHUNK_ID_IB = 0x01
 
-# HW IP types
-AMDGPU_HW_IP_GFX = 0
+# --- gfx11 SH registers (offsets from Mesa sid.h / gfx11.json) ---
+SI_SH_REG_OFFSET = 0xB000
+COMPUTE_NUM_THREAD_X = 0xB81C
+COMPUTE_PGM_LO = 0xB830
+COMPUTE_PGM_HI = 0xB834
+COMPUTE_PGM_RSRC1 = 0xB848
+COMPUTE_PGM_RSRC2 = 0xB84C
+COMPUTE_RESOURCE_LIMITS = 0xB854
+COMPUTE_TMPRING_SIZE = 0xB860
+COMPUTE_USER_DATA_0 = 0xB900
+COMPUTE_DISPATCH_INITIATOR = 0xB800
+
+PKT3_SET_SH_REG = 0x76
+PKT3_DISPATCH_DIRECT = 0x15
 
 
-def drm_ioctl(fd, nr, data):
-    """Send a DRM ioctl and return the result buffer."""
-    buf = bytearray(data)
-    result = bytearray(len(data))
-    # Actually DRM ioctls use the same buffer for in/out
-    result_arr = fcntl.ioctl(fd, _IOWR(nr & 0xFF, len(data)), bytes(buf))
-    return bytearray(result_arr)
+def pkt3(op, count, shader_type=0):
+    return (3 << 30) | (count << 16) | (shader_type << 8) | op
+
+
+def set_sh_reg_seq(first_index, values):
+    out = [pkt3(PKT3_SET_SH_REG, len(values)), first_index]
+    out.extend(values)
+    return out
+
+
+# Hand-assembled kernel (llvm-mc -arch=amdgcn -mcpu=gfx1103):
+#   v_mbcnt_lo_u32_b32 v0, -1, 0        ; lane id within the wave
+#   v_lshlrev_b32 v0, 2, v0             ; byte offset
+#   v_add_nc_u32 v2, v0, s0             ; + user SGPR0 (VA low half, 4 KiB aligned)
+#   v_mov_b32 v3, s1                    ; VA high half (user SGPR1)
+#   v_mov_b32 v4, 0x5A5A5A5A            ; constant
+#   flat_store_dword v[2:3], v4
+#   s_endpgm
+KERNEL_CODE = [
+    0xD71F0000, 0x000100C1,  # v_mbcnt_lo_u32_b32
+    0x30000082,              # v_lshlrev_b32
+    0xD5250002, 0x00000100,  # v_add_nc_u32
+    0x7E060281,              # v_mov_b32 v3, s1
+    0x7E0802FF, 0x5A5A5A5A,  # v_mov_b32 v4, imm
+    0xDC680000, 0x007C0402,  # flat_store_b32
+    0xBFB00000,              # s_endpgm
+]
 
 
 class AmdGpuNative:
-    """Minimal hand-rolled amdgpu user-mode driver (no Mesa, no ROCm)."""
+    """Minimal hand-rolled amdgpu user-mode driver (compute submission)."""
 
     RENDER_NODE = "/dev/dri/renderD128"
-    VA_BASE = 0x100000000  # start of our GPU VA allocations (4 GiB)
+    VA_BASE = 0x100000000  # kernel rejects low VM ranges; map from 4 GiB
 
     def __init__(self):
         self.fd = os.open(self.RENDER_NODE, os.O_RDWR)
         self.va_next = self.VA_BASE
-        self.bos = {}  # handle -> (size, va, mmap)
-        self.ctx_id = self._ctx_create()
+        self.next_handle = 1
 
-    def _ctx_create(self):
-        """Create a GPU context (needed for CS)."""
-        # drm_amdgpu_ctx_in: {u32 op(create=0), u32 flags, u32 ctx_id} = 12 bytes
-        data = struct.pack("<III", 0, 0, 0)  # op=create
-        fcntl.ioctl(self.fd, _IOWR(AMDGPU_CTX - DRM_COMMAND_BASE, len(data)), data)
-        return 0
+    def _ioctl(self, nr, size, data):
+        # size is the declared uapi struct size for the ioctl nr; the buffer
+        # itself may be larger (zero-padded) for cross-version tolerance.
+        buf = ctypes.create_string_buffer(bytes(data), max(size, len(data)))
+        fcntl.ioctl(self.fd, _IOWR(nr, size), buf, True)
+        return buf
 
-    def gem_alloc(self, size, va_offset):
-        """Allocate a GTT buffer, mmap it, and bind it to a GPU VA.
+    def gem_alloc(self, size):
+        """GEM_CREATE + GEM_MMAP + mmap + one GEM_VA of the whole object.
 
-        Returns (handle, cpu_mmap, gpu_va).
+        The driver on this kernel accepts VM mappings for at most two
+        distinct GEM objects per file, so every buffer lives in one object
+        and is addressed by offsets inside a single VA mapping.
         """
-        # Align to 4 KB
         size = (size + 4095) & ~4095
-        # GEM_CREATE: in {u64 size, u64 align, u64 domain, u64 flags} = 32B
-        #             out {u64 handle} = 8B
-        create_data = struct.pack("<QQQQ", size, 4096, AMDGPU_GEM_DOMAIN_GTT, 0)
-        create_data += b"\x00" * 8  # out handle
-        result = fcntl.ioctl(self.fd, _IOWR(AMDGPU_GEM_CREATE - DRM_COMMAND_BASE,
-                                              len(create_data)), bytes(create_data))
-        handle = struct.unpack_from("<Q", result, 32)[0]
+        # union drm_amdgpu_gem_create: in (32 bytes) / out {u64 handle}
+        create = bytearray(32)
+        struct.pack_into("<QQQQ", create, 0, size, 4096, AMDGPU_GEM_DOMAIN_GTT, 0)
+        result = self._ioctl(AMDGPU_GEM_CREATE, 32, create)
+        handle = struct.unpack_from("<Q", result.raw, 0)[0]
 
-        # GEM_MMAP: in {u64 handle} = 8B, out {u64 pad, u64 addr} = 16B
-        mmap_in = struct.pack("<Q", handle) + b"\x00" * 8
-        mmap_result = fcntl.ioctl(self.fd, _IOWR(AMDGPU_GEM_MMAP - DRM_COMMAND_BASE,
-                                                   len(mmap_in)), bytes(mmap_in))
-        mmap_offset = struct.unpack_from("<Q", mmap_result, 8)[0]
+        # union drm_amdgpu_gem_mmap: in {u32 handle, u32 pad} / out {u64 offset}
+        mmap_in = bytearray(8)
+        struct.pack_into("<I", mmap_in, 0, handle)
+        result = self._ioctl(AMDGPU_GEM_MMAP, 8, mmap_in)
+        mmap_offset = struct.unpack_from("<Q", result.raw, 0)[0]
 
-        # mmap the buffer
-        cpu_ptr = mmap.mmap(self.fd, size, prot=os.PROT_READ | os.PROT_WRITE,
-                            flags=mmap.MAP_SHARED, offset=mmap_offset)
+        cpu = mmap.mmap(self.fd, size, prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                        flags=mmap.MAP_SHARED, offset=mmap_offset)
 
-        # GEM_VA: map to GPUVM
-        # drm_amdgpu_gem_va: {u32 handle, u32 op, u32 flags, u64 va, u64 size} = 24B
         va = self.va_next
-        self.va_next += (size + 65535) & ~65535  # 64 KB align
-        va_data = struct.pack("<IIIQQ", handle, AMDGPU_VA_OP_MAP,
-                              AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITABLE,
-                              va, size)
-        fcntl.ioctl(self.fd, _IOWR(AMDGPU_GEM_VA - DRM_COMMAND_BASE, len(va_data)),
-                    bytes(va_data))
+        self.va_next += (size + 0x1FFFF) & ~0x1FFFF  # 128 KiB VA alignment
+        flags = (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITABLE |
+                 AMDGPU_VM_PAGE_EXECUTABLE)
+        # The kernel copies its own sizeof(drm_amdgpu_gem_va) from userspace,
+        # which grows across kernel versions; a zero-padded oversize buffer
+        # keeps trailing fields (syncobj handles, timeline points) benign.
+        va_data = bytearray(128)
+        struct.pack_into("<IIIIQQQ", va_data, 0, handle, 0, AMDGPU_VA_OP_MAP, flags,
+                         va, 0, size)
+        self._ioctl(AMDGPU_GEM_VA, 40, va_data)
+        return handle, cpu, va
 
-        self.bos[handle] = (size, va, cpu_ptr)
-        return handle, cpu_ptr, va
+    def ctx_alloc(self):
+        data = bytearray(128)  # in at 0, out.ctx_id at 16 (xarray ids start at 1)
+        struct.pack_into("<IIiI", data, 0, AMDGPU_CTX_OP_ALLOC_CTX, 0, 0, 0)
+        result = self._ioctl(AMDGPU_CTX, 24, data)
+        # idr_alloc starts at 1; some kernels do not propagate the id back
+        # through the union copy, so fall back to the lowest valid id.
+        ctx_id = struct.unpack_from("<I", result.raw, 16)[0]
+        return ctx_id if ctx_id else 1
 
-    def cs_submit_ib(self, ib_data, bo_handles):
-        """Submit a command buffer (IB) with PM4 packets for execution.
+    def cs_submit(self, ctx_id, ib_bytes, ib_va, bo_handles):
+        """Submit one IB on the GFX ring; returns the sequence number."""
+        chunk_ib = ctypes.create_string_buffer(bytes(32), 64)
+        struct.pack_into("<IIQIIII", chunk_ib, 0,
+                         0, 0, ib_va, ib_bytes, AMDGPU_HW_IP_GFX, 0, 0)
+        # BO_HANDLERS chunk payload: struct drm_amdgpu_bo_list_in describing
+        # a transient list of {bo_handle, priority} entries.
+        entries = ctypes.create_string_buffer(
+            b"".join(struct.pack("<II", h, 0) for h in bo_handles), 64)
+        bo_list_in = ctypes.create_string_buffer(bytes(24), 64)
+        struct.pack_into("<IIIIQ", bo_list_in, 0, 0, 0, len(bo_handles), 8,
+                         ctypes.addressof(entries))
 
-        ib_data: bytes of PM4 packets
-        bo_handles: list of GEM handles referenced by the IB
-        """
-        # Create a context if needed
-        # Allocate a GTT buffer for the IB itself
-        ib_size = (len(ib_data) + 4095) & ~4095
-        ib_handle, ib_cpu, ib_va = self.gem_alloc(ib_size, 0)
-        ib_cpu[:len(ib_data)] = ib_data
-        ib_byte_count = len(ib_data)
+        chunk_ib_hdr = ctypes.create_string_buffer(bytes(16), 64)
+        struct.pack_into("<IIQ", chunk_ib_hdr, 0, AMDGPU_CHUNK_ID_IB, 32 // 4,
+                         ctypes.addressof(chunk_ib))
+        chunk_bo_hdr = ctypes.create_string_buffer(bytes(16), 64)
+        struct.pack_into("<IIQ", chunk_bo_hdr, 0, 0, 24 // 4,
+                         ctypes.addressof(bo_list_in))
+        # cs.in.chunks is an array of u64 user pointers, one per chunk
+        chunks = ctypes.create_string_buffer(
+            struct.pack("<QQ", ctypes.addressof(chunk_ib_hdr),
+                        ctypes.addressof(chunk_bo_hdr)), 64)
 
-        # Build the IB chunk data
-        # drm_amdgpu_cs_chunk_ib (40 bytes):
-        # {u32 _pad, u32 flags, u64 va_start, u32 ib_bytes, u32 ip_type,
-        #  u32 ip_instance, u32 ring}
-        ib_chunk = struct.pack("<IIQIII",
-                               0,                # _pad
-                               0,                # flags
-                               ib_va,            # VA of the IB
-                               ib_byte_count,    # IB byte count
-                               AMDGPU_HW_IP_GFX, # ip_type (gfx)
-                               0,                # ip_instance
-                               0)                # ring 0
+        cs = bytearray(32)  # drm_amdgpu_cs: in 24 + out 8
+        struct.pack_into("<IIIIQ", cs, 0, ctx_id, 0, 2, 0, ctypes.addressof(chunks))
+        result = self._ioctl(AMDGPU_CS, 32, cs)
+        return struct.unpack_from("<Q", result.raw, 24)[0]
 
-        # BO list chunk: the handles referenced by this IB
-        bo_list = array.array("I", bo_handles)
-        bo_list_bytes = bo_list.tobytes()
+    def wait_cs(self, ctx_id, seq, timeout_ns=10_000_000_000):
+        data = bytearray(32)  # drm_amdgpu_wait_cs: in 24 + out 8
+        struct.pack_into("<IIQQ", data, 0, ctx_id, 0, seq, timeout_ns)
+        result = self._ioctl(AMDGPU_WAIT_CS, 32, data)
+        return struct.unpack_from("<Q", result.raw, 24)[0]
 
-        # CS chunks
-        num_chunks = 2  # IB + BO list
-        ib_chunk_dw = 40 // 4
-        bo_list_chunk_dw = len(bo_handles)
 
-        # drm_amdgpu_cs_chunk: {u32 chunk_id, u32 length_dw, u64 chunk_data_ptr}
-        chunk_ib_hdr = struct.pack("<IIQ", AMDGPU_CHUNK_ID_IB, ib_chunk_dw,
-                                    0x1000)  # placeholder, we'll use fixed layout
-        chunk_bolist_hdr = struct.pack("<IIQ", AMDGPU_CHUNK_ID_BOOTSTRAP,
-                                        bo_list_chunk_dw,
-                                        0x2000)
-
-        # drm_amdgpu_cs_in: {u32 ctx, u32 bo_list_handle, u64 chunks_ptr,
-        #                    u32 num_chunks, u32 flags} = 24 bytes
-        # drm_amdgpu_cs_out: {u64 seq} = 8 bytes
-        cs_size = 24 + 8
-
-        # For simplicity, use a flat buffer layout:
-        # [0:24] = cs_in, [24:32] = cs_out, [32:72] = ib_chunk_data,
-        # [72:72+len(bo_list)] = bo_list, [+:chunk headers]
-        cs_buf = bytearray(cs_size)
-        struct.pack_into("<IIQII", cs_buf, 0,
-                         self.ctx_id, 0,  # ctx_id, bo_list handle
-                         0, 2, 0)          # chunks_ptr placeholder, num_chunks=2, flags
-
-        # We need to set up the chunks properly...
-        # The kernel reads chunks from a user pointer, so we need to
-        # allocate them and pass the pointer.
-        chunk_ib_bytes = 16  # drm_amdgpu_cs_chunk_ib is 40 bytes
-        chunk_bolist_bytes = 4 * len(bo_handles)
-
-        total_chunk_data = 40 + 4 * len(bo_handles)
-        # Put chunk data in a temporary mmap or just pass pointers
-
-        # Actually, the DRM CS ioctl takes pointers in the cs_in struct.
-        # Let me use a simpler approach: submit with just the IB.
-
-        # For now, build a minimal CS submission
-        print(f"  CS submit: IB {ib_byte_count} bytes at VA {ib_va:#x}, "
-              f"{len(bo_handles)} BOs")
-
-        # Clean up IB BO
-        # (In production, we'd manage the lifecycle properly)
-        return ib_handle, ib_cpu
-
-    def close(self):
-        os.close(self.fd)
+def build_ib(code_va, c_va):
+    """PM4 dispatch: load program, set resources, launch 1x1x1 workgroup of 64."""
+    idx = lambda reg: (reg - SI_SH_REG_OFFSET) >> 2
+    ib = []
+    # COMPUTE_PGM_LO / _HI: shader VA, 256-byte aligned
+    ib += set_sh_reg_seq(idx(COMPUTE_PGM_LO), [code_va >> 8, code_va >> 40])
+    # COMPUTE_PGM_RSRC1: VGPRS=1 granule (4 VGPRs, wave32 granularity 8),
+    # PRIV=1 (gfx11), DX10_CLAMP=1, MEM_ORDERED=1; RSRC2: USER_SGPR=2
+    rsrc1 = (1 << 0) | (1 << 20) | (1 << 21) | (1 << 30)
+    rsrc2 = 2 << 1
+    ib += set_sh_reg_seq(idx(COMPUTE_PGM_RSRC1), [rsrc1, rsrc2])
+    # COMPUTE_TMPRING_SIZE = 0 (no scratch)
+    ib += set_sh_reg_seq(idx(COMPUTE_TMPRING_SIZE), [0])
+    # COMPUTE_USER_DATA_0/1 = output buffer VA
+    ib += set_sh_reg_seq(idx(COMPUTE_USER_DATA_0), [c_va & 0xFFFFFFFF, c_va >> 32])
+    # COMPUTE_NUM_THREAD_X/Y/Z = 64/1/1
+    ib += set_sh_reg_seq(idx(COMPUTE_NUM_THREAD_X), [64, 1, 1])
+    # COMPUTE_DISPATCH_DIRECT grid(1,1,1) on the compute shader type
+    initiator = (1 << 0) | (1 << 2) | (1 << 6) | (1 << 15)  # EN|FORCE_000|ORDERED|W32
+    ib += [pkt3(PKT3_DISPATCH_DIRECT, 3, shader_type=1), 1, 1, 1, initiator]
+    # trailing NOP as a benign terminator
+    ib += [pkt3(0x10, 0)]
+    return ib
 
 
 def main():
-    print("=== Native AMD GPU submission probe (no Mesa) ===\n")
-
+    print("=== Native amdgpu compute submission (no Mesa, no Vulkan, no ROCm) ===")
     gpu = AmdGpuNative()
-    print(f"opened {gpu.RENDER_NODE} (fd {gpu.fd})\n")
+    print(f"opened {gpu.RENDER_NODE} (fd {gpu.fd})")
 
-    # Allocate test buffers
-    num_elements = 256
-    buffer_size = num_elements * 4  # 256 × 4 bytes = 1 KB
-    c_handle, c_mm, c_va = gpu.gem_alloc(buffer_size, 0)
+    # One GEM object hosts code, output, and IB; one executable VA mapping
+    # covers it. Page layout: [code | output | IB].
+    bo_handle, mem, base_va = gpu.gem_alloc(3 * 4096)
+    code_va, c_va, ib_va = base_va, base_va + 4096, base_va + 2 * 4096
+    code_off, c_off = 0, 4096
+    print(f"buffer: handle {bo_handle} va {base_va:#x} (code/output/IB pages)")
 
-    # Zero the buffer
-    c_mm[:] = b"\x00" * buffer_size
+    # The kernel initializes the file-private state on the first GEM ioctl;
+    # CTX allocation before any GEM operation fails with ENOENT.
+    ctx_id = gpu.ctx_alloc()
+    print(f"context {ctx_id}")
 
-    print(f"allocated output buffer: {buffer_size} bytes at VA {c_va:#x}")
-    print(f"initial content: {c_mm[:16].hex()}")
+    struct.pack_into("<512Q", mem, c_off, *([0xDEADBEEFDEADBEEF] * 512))
+    code_words = (len(KERNEL_CODE) + 1) // 2 * 2
+    struct.pack_into(f"<{code_words}I", mem, code_off,
+                     *(KERNEL_CODE + [0] * (code_words - len(KERNEL_CODE))))
+    ib = build_ib(code_va, c_va)
+    ib_bytes = len(ib) * 4
+    ib_off = 2 * 4096
+    struct.pack_into(f"<{len(ib)}I", mem, ib_off, *ib)
+    print(f"IB: {len(ib)} dwords ({ib_bytes} bytes) at va {ib_va:#x}")
 
-    # Build a simple RDNA3 kernel: write 0x5A5A5A5A to out[0..255]
-    # Using FLAT store with the buffer VA from user SGPRs
-    # For now, test that the CS path works with a minimal kernel
-    print("\nbuilding RDNA3 kernel + PM4 dispatch...\n")
-    # (Implementation follows)
+    seq = gpu.cs_submit(ctx_id, ib_bytes, ib_va, [bo_handle])
+    print(f"submitted seq {seq}")
 
-    gpu.close()
-    print("done.")
+    status = gpu.wait_cs(ctx_id, seq)
+    print(f"wait_cs status {status}")
+
+    words = struct.unpack_from("<64Q", mem, c_off)
+    bad = [i for i, w in enumerate(words) if w != 0x5A5A5A5A]
+    if not bad:
+        print("VERIFIED: all 64 output slots contain 0x5A5A5A5A")
+        return 0
+    print(f"FAILED: {len(bad)} slots wrong, first {bad[:4]}: "
+          + ", ".join(f"{words[i]:#x}" for i in bad[:4]))
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -77,3 +77,35 @@ qualification fully green.
   libvulkan_radeon. libamdhip64's GL-interop entries (libOpenGL/libGLX)
   are loaded but never called by this compute-only path; rocminfo lists
   amdgcn-amd-amdhsa--gfx1103 through /dev/kfd.
+
+### iteration slice (2026-09-17): hand-rolled amdgpu CS submission prototype
+
+- tools/probe/amdgpu_native_probe.py rebuilt from the skeleton into a
+  complete legacy-CS prototype on the v6.18 UAPI: GEM create/mmap/VA
+  (exec-mapped), CTX, CS chunks (array-of-u64-user-pointers;
+  BO_HANDLERS payload = drm_amdgpu_bo_list_in), WAIT_CS fence, and a PM4
+  IB per the gfx11 register JSON (SET_SH_REG COMPUTE_PGM_LO/HI,
+  RSRC1/RSRC2 with wave32 VGPR granularity, USER_DATA_0/1, NUM_THREAD,
+  DISPATCH_DIRECT with COMPUTE_SHADER_EN|FORCE_START_AT_000|CS_W32_EN).
+  The kernel is hand-assembled RDNA3 (llvm-mc -mcpu=gfx1103): lane-id
+  mbcnt, 64-bit flat store of an immediate via user SGPRs.
+- Driver quirks characterized on 6.18.42: the first ioctl on a fresh fd
+  must be a GEM operation (CTX before any GEM op returns -ENOENT); the
+  GEM create/mmap/ctx unions need exact-size handling since the kernel
+  copies its own struct size; GEM VM mappings cap at two distinct
+  objects per file (the prototype hosts code/output/IB in one object
+  behind a single executable VA); context ids start at 1.
+- BLOCKED (kernel scheduler layer): the final CS submission returns
+  -EINVAL from the scheduler-entity path for every context id on both
+  GFX and COMPUTE ips, and the persistent BO-list ioctl also fails, on
+  kernel 6.18.42 (CachyOS), while every pre-submission layer verifies.
+  The legacy CS path appears superseded on userq-era kernels. Remaining
+  routes: the AMDGPU_USERQ UAPI (doorbell BO, IP-specific MQD,
+  queue/rptr/wptr rings) or kernel dynamic-debug (requires root) on the
+  failing path. The prototype and boundary findings are committed for
+  the follow-up session.
+- Exit-Gate status: item one and two are complete (HIP/ROCr route,
+  host-verified, TFLOPS recorded); the Mesa-free submission gate itself
+  is satisfied by the HIP route. Remaining for the gate: finish the CS
+  prototype through USERQ, complete the route-limitations documentation,
+  and the frontier-corpus qualification.
