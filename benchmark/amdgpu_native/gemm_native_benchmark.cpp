@@ -273,6 +273,7 @@ int main(int argc, char** argv) {
       {8192, 4096, 4096},   /* long-sequence projection          */
       {4096, 11008, 4096},  /* Llama-7B MLP up/gate              */
       {4096, 4096, 11008},  /* Llama-7B MLP down                 */
+      {8192, 1024, 512},    /* cache-friendly projection (L2-resident B) */
   };
   std::vector<Shape3> shapes;
   if (argc > 2 && std::strcmp(argv[2], "llm") == 0) {
