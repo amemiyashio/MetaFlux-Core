@@ -451,11 +451,13 @@ and the frontier corpus qualification fully green.
 
 ### stage seal (2026-09-18): WMMA performance squeeze — measured ceiling and pending target decision
 
-- REPRODUCED STEADY STATE (cool, triple-run, all bit-exact
-  max_rel_err = 0): 8192^3 = 6.047 / 6.059 / 6.065 TFLOP/s
-  (+-0.15 percent). The Slice 8 6.847 sample did not reproduce
-  across six+ measurements (5.7-6.05 band) and is recorded as a
-  historical best-case, not the operating point.
+- REPRODUCED STEADY STATE (all bit-exact max_rel_err = 0):
+  8192^3 sustained is 5.72-6.07 TFLOP/s depending on session state;
+  dedicated cool triple-runs measured 6.047/6.059/6.065 and, after
+  an extended idle period, 5.728/5.718/5.741 (+-0.2 percent). The
+  Slice 8 6.847 sample did not reproduce across nine measurements
+  and is recorded as a historical best-case, not the operating
+  point.
 - MEASURED CEILING: ~6.0-6.4 TFLOP/s across shapes (highest single:
   MLP down 4096x4096x11008 = 6.36). Ten squeeze variants measured
   and rejected; the 128x256x64 kernel with adaptive 8-wide L2
