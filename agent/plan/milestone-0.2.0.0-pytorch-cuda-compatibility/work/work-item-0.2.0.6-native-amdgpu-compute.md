@@ -361,3 +361,24 @@ and the frontier corpus qualification fully green.
   (gemm_native_benchmark.cpp grid_x = dim/256*512) and must be
   decoupled to dispatch the second hsaco (-DBN=128) for small shapes
   before the variant can be measured.
+
+### takeover slice (2026-09-18): continued squeeze experiments toward 7 TFLOP/s
+
+- Rejected by measurement: y-fastest stripe scheduling (swap of the L2
+  locality axis). The traffic model predicted halved DRAM (B stream
+  collapses to 4 passes), but 16 concurrently resident row-tile streams
+  (8 MiB working set) thrash the 4 MiB L2 - all shapes regressed
+  (2048^3 3.54, 4096^3 3.89, 8192^3 4.28 vs 4.4/5.8/5.9 baseline in
+  the same thermal state). The x-fastest stripe (2 MiB A tile cached,
+  B streams) remains optimal.
+- Rejected by measurement: BK 64 -> 32 occupancy variant (LDS 52 KiB
+  -> 27 KiB for a 4th resident workgroup). Throughput regressed
+  (2048^3 4.36, 4096^3 5.04, 8192^3 5.31): co-residency is VGPR-bound
+  (64 accumulator registers per lane), not LDS-bound, and the doubled
+  k-tile count adds 33 percent more staging/barrier rounds. Staging
+  mapping for BK=32 requires 4 threads per row (load_row = tid >> 2).
+- Net state: the committed BM=128/BN=256/BK=64 kernel with the
+  adaptive x-fastest stripe is the measured local optimum on this
+  part; evening-thermal sustained throughput 5.7-6.0 TFLOP/s at
+  8192^3 (6.85 recorded cool), against the 6.66 TFLOP/s DDR5 bus
+  roofline that L2 reuse already exceeds.
