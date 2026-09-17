@@ -111,9 +111,9 @@ bool run_benchmark_for_shape(
   args.k = dim;
   std::memcpy(kernarg_buf->cpu_ptr(), &args, sizeof(args));
 
-  const uint32_t grid_x = (dim / 128) * 256;
+  const uint32_t grid_x = (dim / 256) * 512;
   const uint32_t grid_y = dim / 128;
-  const uint16_t block_x = 256;
+  const uint16_t block_x = 512;
   const uint16_t block_y = 1;
 
   std::printf("\n--- Benchmark Shape: %u x %u x %u (Grid: %u x %u, Block: %u x %u) ---\n",

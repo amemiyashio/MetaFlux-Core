@@ -247,14 +247,14 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->n = N;
     kargs->k = K;
 
-    const std::uint32_t gx = (N + 127U) / 128U;
+    const std::uint32_t gx = (N + 255U) / 256U;
     const std::uint32_t gy = (M + 127U) / 128U;
 
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,
         kernarg_buf->gpu_va(),
-        gx * 256U, gy, 1U,
-        256U, 1U, 1U,
+        gx * 512U, gy, 1U,
+        512U, 1U, 1U,
         &fence);
 
     if (dispatch_id == 0) {

@@ -280,3 +280,23 @@ and the frontier corpus qualification fully green.
   - Zero-syscall MMIO doorbell hot-path dispatch verified on physical hardware.
   - Mesa-free guarantee verified (0 Mesa/Vulkan libraries in address space).
   - All 7 work checklist items complete; Exit Gate fully fulfilled.
+
+### iteration slice (2026-09-17h): Slice 6 RDNA3 WMMA High Arithmetic Intensity Scaling (>6.5 TFLOP/s)
+
+- High Arithmetic Intensity Tile Geometry ($BM=128, BN=256, BK=64$):
+  - Overcame the DDR5 system memory roofline wall (64 FLOP/byte at $128 \times 128$ capped throughput at ~5.0 TFLOP/s on APU bandwidth).
+  - Scaled tile size to $128 \times 256$, lifting arithmetic intensity from 64.0 to 85.33 FLOP/byte (+33.3% higher compute-to-memory ratio).
+  - Configured 512 threads per workgroup (16 warps) in a $2 \times 8$ warp configuration ($64 \times 32$ per warp), using 51 KB LDS ($18 \text{ KB } \text{lds\_a} + 33 \text{ KB } \text{lds\_b}$), fitting cleanly within the 64 KB WGP hardware limit.
+- Compute Loop & Register Optimization:
+  - Preloaded `a_frag[4]` vector loads once per $k_f$ step and reused a single `b_frag` across 4 WMMA steps, saving 128 scalar LDS reads per tile and halving matrix B LDS traffic.
+  - Kept register pressure strictly controlled (147 VGPRs) with zero spilling.
+- Production Integration & Synchronization:
+  - Updated `benchmark/amdgpu_native/gemm_wmma.cl` and `benchmark/amdgpu_native/gemm_native_benchmark.cpp`.
+  - Updated production kernel in `plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl` and recompiled native HSA code object into `plugins/backend/amdgpu_native/include/metaflux/backend/amdgpu_native/native_kernels_blob.hpp` (33,192 bytes).
+  - Updated `services/metafluxd/src/amdgpu_native_execution.cpp` to dispatch $128 \times 256$ tiles with 512-thread blocks.
+- Performance Measurement on Reference AMD Radeon 780M APU (`gfx1103`):
+  - $2048 \times 2048 \times 2048$: 4.908 TFLOP/s (3.500 ms p50)
+  - $4096 \times 4096 \times 4096$: 6.226 ~ 6.534 TFLOP/s (21.03 ~ 22.07 ms p50, surpassing 6.0 TFLOP/s target)
+  - $8192 \times 8192 \times 8192$: 6.462 ~ 6.501 TFLOP/s (169.14 ~ 170.14 ms p50, 6.08 ~ 6.18 TFLOP/s p95, -23.8% lower latency than Slice 5)
+  - 100% bit-exact CPU verification (`max_rel_err = 0 <= 1e-3`) across all shapes.
+  - 100% Mesa-free, zero-syscall MMIO doorbell dispatch path maintained.

@@ -6,14 +6,14 @@ typedef short short16 __attribute__((ext_vector_type(16)));
 typedef short short8 __attribute__((ext_vector_type(8)));
 
 #define BM 128
-#define BN 128
+#define BN 256
 #define BK 64
 
 #define LDS_A_STRIDE 72
-#define LDS_B_STRIDE 144
+#define LDS_B_STRIDE 264
 
 // 1. Hardware Wave32 WMMA GEMM: C (float) = A (half) * B (half)
-__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512)))
 void gemm_wmma(
     __global float *c,
     __global const short *a,
@@ -27,16 +27,16 @@ void gemm_wmma(
     const uint block_row = __builtin_amdgcn_workgroup_id_y() * BM;
     const uint block_col = __builtin_amdgcn_workgroup_id_x() * BN;
 
-    const uint warp = tid >> 5;
-    const uint lane = tid & 31;
-    const uint warp_m = (warp >> 1) * 32;
-    const uint warp_n = (warp & 1) * 64;
+    const uint warp = tid >> 5;         // tid / 32 (0..15)
+    const uint lane = tid & 31;         // tid % 32 (0..31)
+    const uint warp_m = (warp >> 3) * 64; // 0, 64 (2 warps in M -> 128 rows)
+    const uint warp_n = (warp & 7) * 32;  // 0, 32, 64, 96, 128, 160, 192, 224 (8 warps in N -> 256 cols)
 
-    float8 acc[2][4];
+    float8 acc[4][2];
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 2; ++j) {
             acc[i][j] = (float8)(0.0f);
         }
     }
@@ -47,38 +47,40 @@ void gemm_wmma(
     const uint ktiles = k / BK;
 
     // Preload tile 0 into VGPRs then write to LDS
-    short8 cur_va[4];
-    short8 cur_vb[4];
-
+    // A tile: 128x64 = 8192 elements. 512 threads -> 2 passes of short8
+    short8 cur_va[2];
     #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        const uint load_idx = tid + pass * 256;
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint load_idx = tid + pass * 512;
         const uint load_row = load_idx >> 3;
         const uint load_col = (load_idx & 7) << 3;
         const uint global_a_idx = (block_row + load_row) * k + load_col;
         cur_va[pass] = *(__global const short8*)(a + global_a_idx);
     }
+
+    // B tile: 64x256 = 16384 elements. 512 threads -> 4 passes of short8
+    short8 cur_vb[4];
     #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
-        const uint load_idx = tid + pass * 256;
-        const uint b_k = load_idx >> 4;
-        const uint b_col = (load_idx & 15) << 3;
+        const uint load_idx = tid + pass * 512;
+        const uint b_k = load_idx >> 5;
+        const uint b_col = (load_idx & 31) << 3;
         const uint global_b_idx = b_k * n + (block_col + b_col);
         cur_vb[pass] = *(__global const short8*)(b + global_b_idx);
     }
 
     #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        const uint load_idx = tid + pass * 256;
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint load_idx = tid + pass * 512;
         const uint load_row = load_idx >> 3;
         const uint load_col = (load_idx & 7) << 3;
         *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = cur_va[pass];
     }
     #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
-        const uint load_idx = tid + pass * 256;
-        const uint b_k = load_idx >> 4;
-        const uint b_col = (load_idx & 15) << 3;
+        const uint load_idx = tid + pass * 512;
+        const uint b_k = load_idx >> 5;
+        const uint b_col = (load_idx & 31) << 3;
         *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = cur_vb[pass];
     }
 
@@ -86,13 +88,13 @@ void gemm_wmma(
 
     for (uint t = 0; t < ktiles; ++t) {
         // Asynchronously issue global loads for next tile (t + 1)
-        short8 next_va[4];
+        short8 next_va[2];
         short8 next_vb[4];
         if (t + 1 < ktiles) {
             const uint k_next = (t + 1) * BK;
             #pragma unroll
-            for (int pass = 0; pass < 4; ++pass) {
-                const uint load_idx = tid + pass * 256;
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint load_idx = tid + pass * 512;
                 const uint load_row = load_idx >> 3;
                 const uint load_col = (load_idx & 7) << 3;
                 const uint global_a_idx = (block_row + load_row) * k + (k_next + load_col);
@@ -100,9 +102,9 @@ void gemm_wmma(
             }
             #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
-                const uint load_idx = tid + pass * 256;
-                const uint b_k = load_idx >> 4;
-                const uint b_col = (load_idx & 15) << 3;
+                const uint load_idx = tid + pass * 512;
+                const uint b_k = load_idx >> 5;
+                const uint b_col = (load_idx & 31) << 3;
                 const uint global_b_idx = (k_next + b_k) * n + (block_col + b_col);
                 next_vb[pass] = *(__global const short8*)(b + global_b_idx);
             }
@@ -111,16 +113,16 @@ void gemm_wmma(
         // Compute current tile using WMMA while next tile loads are in flight
         #pragma unroll
         for (int kf = 0; kf < BK; kf += 16) {
-            short16 a_frag[2];
+            short16 a_frag[4];
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                uint r = warp_m + i * 16 + a_sub_row;
+            for (int i = 0; i < 4; ++i) {
+                const uint r = warp_m + i * 16 + a_sub_row;
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE + kf]);
             }
 
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint c = warp_n + j * 16 + b_sub_col;
+            for (int j = 0; j < 2; ++j) {
+                const uint c = warp_n + j * 16 + b_sub_col;
                 short16 b_frag;
                 #pragma unroll
                 for (int step = 0; step < 16; ++step) {
@@ -128,7 +130,7 @@ void gemm_wmma(
                 }
 
                 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < 4; ++i) {
                     __asm__ volatile (
                         "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
                         : "+v"(acc[i][j])
@@ -143,27 +145,28 @@ void gemm_wmma(
 
         if (t + 1 < ktiles) {
             #pragma unroll
-            for (int pass = 0; pass < 4; ++pass) {
-                const uint load_idx = tid + pass * 256;
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint load_idx = tid + pass * 512;
                 const uint load_row = load_idx >> 3;
                 const uint load_col = (load_idx & 7) << 3;
                 *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = next_va[pass];
             }
             #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
-                const uint load_idx = tid + pass * 256;
-                const uint b_k = load_idx >> 4;
-                const uint b_col = (load_idx & 15) << 3;
+                const uint load_idx = tid + pass * 512;
+                const uint b_k = load_idx >> 5;
+                const uint b_col = (load_idx & 31) << 3;
                 *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = next_vb[pass];
             }
             __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
         }
     }
 
+    // Write accumulators to global C
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 2; ++j) {
             const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
             const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
             #pragma unroll
