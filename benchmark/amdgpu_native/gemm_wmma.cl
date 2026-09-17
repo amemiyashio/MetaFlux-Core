@@ -28,7 +28,10 @@ void gemm_wmma(
     const uint num_wg_y = m / BM;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
-    const uint TILE_X = 4;
+    // Stripe width adapts to the grid: a 16-wide band requires
+    // num_wg_x >= 16, otherwise the band overruns the column range and
+    // workgroups compute out-of-bounds tiles (GPU page fault).
+    const uint TILE_X = (num_wg_x < 16u) ? num_wg_x : 16u;
     const uint stripe_size = TILE_X * num_wg_y;
     const uint stripe_idx = linear_wg / stripe_size;
     const uint in_stripe = linear_wg % stripe_size;
