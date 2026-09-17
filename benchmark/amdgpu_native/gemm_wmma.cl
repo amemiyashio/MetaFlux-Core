@@ -20,8 +20,23 @@ void gemm_wmma(
     __local short lds_b[BK * LDS_B_STRIDE];
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
-    const uint block_row = __builtin_amdgcn_workgroup_id_y() * BM;
-    const uint block_col = __builtin_amdgcn_workgroup_id_x() * BN;
+
+    // 2D Swizzled Workgroup ID (4x4 tile) for optimal L2 cache locality
+    const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
+    const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
+    const uint num_wg_x = n / BN;
+    const uint num_wg_y = m / BM;
+
+    const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
+    const uint TILE_X = 4;
+    const uint stripe_size = TILE_X * num_wg_y;
+    const uint stripe_idx = linear_wg / stripe_size;
+    const uint in_stripe = linear_wg % stripe_size;
+    const uint swizzled_y = in_stripe / TILE_X;
+    const uint swizzled_x = stripe_idx * TILE_X + (in_stripe % TILE_X);
+
+    const uint block_row = swizzled_y * BM;
+    const uint block_col = swizzled_x * BN;
 
     const uint warp = tid >> 5;         // tid / 32 (0..15)
     const uint lane = tid & 31;         // tid % 32 (0..31)

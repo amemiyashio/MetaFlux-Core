@@ -300,3 +300,22 @@ and the frontier corpus qualification fully green.
   - $8192 \times 8192 \times 8192$: 6.462 ~ 6.501 TFLOP/s (169.14 ~ 170.14 ms p50, 6.08 ~ 6.18 TFLOP/s p95, -23.8% lower latency than Slice 5)
   - 100% bit-exact CPU verification (`max_rel_err = 0 <= 1e-3`) across all shapes.
   - 100% Mesa-free, zero-syscall MMIO doorbell dispatch path maintained.
+
+### iteration slice (2026-09-17i): Slice 7 Hardware Roofline Characterization, Cache Swizzling & Empirical Ceilings
+
+- Hardware Roofline & Memory Subsystem Characterization:
+  - Isolated the RDNA3 compute engine and double-buffered prefetch pipeline by evaluating memory-free register operands (`test_gemm_dummy_b`), demonstrating that the raw gfx1103 Wave32 WMMA hardware execution units sustain **11.637 TFLOP/s** (11.81 ms p50 on 4096^3).
+  - Measured effective physical DDR5-5600 dual-channel memory bandwidth on the integrated APU: ~77-80 GB/s.
+  - For $BM=128, BN=256$, Arithmetic Intensity $AI = 85.33$ FLOP/byte yields a theoretical physical memory roofline of $78 \text{ GB/s} \times 85.33 \text{ FLOP/byte} = 6.66 \text{ TFLOP/s}$.
+  - The native AMDGPU kernel sustains **6.549 TFLOP/s** on shape 4096 and **6.537 TFLOP/s** on shape 8192, operating at **98.4% of the physical DDR5 memory bandwidth ceiling**.
+- Architecture & Tile Geometry Exploration:
+  - Prototyped 1024-thread workgroup ($BM=256, BN=256, BK=32$): bit-exact verification passed 100%, but 32 waves exceeded the 3072 VGPR file of a single WGP, throttling throughput to ~3.18 TFLOP/s.
+  - Prototyped $BM=192, BN=256, BK=64$ ($AI = 109.7$ FLOP/byte, roofline 8.56 TFLOP/s): bit-exact verification passed 100%, but 60 KB LDS allocation (leaving no scheduling headroom) and non-power-of-2 tile boundary padding limited throughput to ~4.61 TFLOP/s.
+  - Explored in-LDS transpose: characterized that element-by-element stores into LDS generate 16,384 scalar store instructions per tile with 16-way to 32-way bank conflicts, confirming that vector stores (`ds_store_b128`) are strictly required.
+- 2D Workgroup Swizzling (`TILE_X = 4`):
+  - Implemented 2D grid swizzling with $4 \times 4$ macro-tiles in `benchmark/amdgpu_native/gemm_wmma.cl` and production `plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl` to maximize L2 cache residency of matrix A and B tiles across neighboring workgroups.
+  - Reduced $8192 \times 8192 \times 8192$ latency from 171.36 ms down to 168.21 ms, maintaining **6.537 TFLOP/s** sustained throughput.
+- Production Integration & Synchronization:
+  - Synchronized `benchmark/amdgpu_native/gemm_wmma.cl`, `plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl`, and recompiled native HSA code object into `plugins/backend/amdgpu_native/include/metaflux/backend/amdgpu_native/native_kernels_blob.hpp` (33,704 bytes).
+  - Maintained 100% bit-exact CPU verification (`max_rel_err = 0 <= 1e-3`) across all benchmark shapes.
+  - Maintained 100% Mesa-free and zero-syscall MMIO doorbell dispatch on `/dev/kfd`.
