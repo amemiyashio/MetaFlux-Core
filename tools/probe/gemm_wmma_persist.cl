@@ -63,11 +63,13 @@ void gemm_wmma_persist(
     /* Row bands owned by this WG (strided by NUM_WG). */
     for (uint band = wg; band < m / BM; band += NUM_WG) {
         const uint block_row = band * BM;
+        c[(block_row) * n] = 100.0f + (float)band; /* canary A */
 
         /* B-stationary epoch loop: all WGs sweep column tiles in the same
          * order so each B column tile is L2-hot for every row band. */
         for (uint epoch = 0; epoch < num_wg_x; ++epoch) {
             const uint block_col = epoch * BN;
+            c[(block_row) * n + 1] = 200.0f + (float)epoch; /* canary B */
 
             /* Fresh accumulators per (band, epoch): each epoch writes a
              * different 128x256 C tile for the same rows. */
@@ -111,8 +113,6 @@ void gemm_wmma_persist(
                 const uint b_col = (load_idx & 31) << 3;
                 *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = cur_vb[pass];
             }
-
-            __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
 
             for (uint t = 0; t < ktiles; ++t) {
                 short8 next_va[2];
@@ -193,6 +193,7 @@ void gemm_wmma_persist(
                 }
             }
 
+            c[(block_row) * n + 2] = 300.0f; /* canary C */
             /* Epilogue: write this epoch's 128x256 C tile. */
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
