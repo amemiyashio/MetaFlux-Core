@@ -536,3 +536,40 @@ and the frontier corpus qualification fully green.
   the next per-shape lever pending user authorization.
 - Reproducibility: the 5.7-6.1 steady band at 8192^3 re-confirmed in
   a fifth independent session (6.041 cool, bit-exact).
+
+### takeover slice (2026-09-18g): persistent-kernel SOLVED — root cause was a harness dispatch bug, not LDS visibility
+
+- The 2026-09-18e "LDS visibility blocker pending root debugging" is
+  RESOLVED without root access. Root cause: the persist dispatch sites
+  called `queue.submit_kernel(kpersist.kernel_object(), ...)` which
+  binds the u64 kernel-object overload whose `group_segment_size`
+  parameter defaults to **0** (queue.hpp). The AQL dispatch packet
+  therefore allocated zero workgroup LDS: every ds load returned 0 and
+  every ds store was dropped, while global stores (canaries), control
+  flow, and execution timing stayed perfectly healthy — exactly the
+  "epilogue runs, WMMA accumulates zeros, constant-fill also yields
+  C=0" symptom that had been misattributed to hardware/nested-loop
+  visibility. The earlier constant-fill diagnostic could not have
+  passed under LDS=0 regardless of kernel code.
+- Two genuine secondary fixes landed alongside:
+  1. gemm_wmma_persist.cl was missing the initial-staging
+     `s_waitcnt lgkmcnt(0); s_barrier` fence between the preload LDS
+     stores and the first k-tile fragment reads (a real t=0 race,
+     present in no shipped path).
+  2. gemm_native_benchmark.cpp persist canary printf read
+     `cf[128*pn]` one-past-the-end for pm=128 (host SIGSEGV); now
+     guarded. The duplicated dead persist block (5.7 KB) is removed,
+     and persist mode gained `argv[7]` = workgroup-count override that
+     must match the kernel's compiled NUM_WG band stride.
+- Results on 8192^3, all with max_rel_err = 0 (bit-exact at all 66
+  samples, stricter than the main kernel's 3e-4) and C fully
+  populated: NUM_WG=24 -> 4.761 TFLOP/s, NUM_WG=32 (perfect 2-band
+  balance) -> 4.956, NUM_WG=64 (1 band each) -> 5.125. The B-stationary
+  schedule's theoretical DRAM collapse does not convert to throughput:
+  1 WG/CU residency (52 KiB LDS) forfeits retire-backfill latency
+  hiding, and the grid kernel's TILE_X=4 L2 striping already captures
+  most of the B-tile reuse.
+- Verdict: the persistent architecture is numerically validated and
+  parked at tools/probe/ as a working alternative; the tuned grid
+  kernel (5.72-6.07 steady band) remains the shipping configuration
+  and the measured local optimum for this APU's memory system.

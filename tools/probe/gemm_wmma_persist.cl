@@ -113,6 +113,9 @@ void gemm_wmma_persist(
                 const uint b_col = (load_idx & 31) << 3;
                 *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = cur_vb[pass];
             }
+            /* Same initial-staging fence as the proven grid kernel: without
+             * it, t=0 fragment reads race the cross-thread LDS stores. */
+            __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
 
             for (uint t = 0; t < ktiles; ++t) {
                 short8 next_va[2];
