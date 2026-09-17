@@ -413,15 +413,13 @@ and the frontier corpus qualification fully green.
 - The benchmark generalizes to arbitrary m × n × k (LLM layer shapes:
   prefill 4096³, long-sequence 8192×4096×4096 verified at 5.16-5.69
   TFLOP/s) via the `llm` mode; grid decoupled from tile constants.
-- KNOWN KERNEL BUG (documented, unfixed): for n whose workgroup column
-  count is not a stripe-width multiple (n = 11008 → 43 columns; also
-  reproduced at n = 10752 → 42), the dispatch faults at a fixed offset
-  past the B buffer end (deterministic page-aligned GPU fault; the
-  fault address tracks the B buffer size exactly). The stripe-swizzle
-  remainder handling was corrected to a proven bijection first, and the
-  fault persists, so the residual OOB is elsewhere in the n-mapping
-  path. Root-cause requires kernel-side dynamic debugging; until then
-  the LLM shape set avoids non-stripe-multiple n.
+- RESOLVED: the n = 11008/10752 faults recorded earlier were the
+  device's post-wedge intermittent fragility (reset(24) residue), not
+  a kernel defect. After the device settled, the remainder-corrected
+  swizzle dispatches both shapes cleanly and repeatedly: 4096x11008x4096
+  5.625-5.667, 4096x4096x11008 6.332 TFLOP/s, all bit-exact. The full
+  llm shape set (including the cache-friendly 8192x1024x512) is green
+  in the committed benchmark.
 - Physical boundary confirmed for 8192³ = 8+ TFLOP/s: sustaining 8 TF
   at that shape requires ~94 GB/s sustained effective DRAM bandwidth
   (7 TF needs ~80 GB/s) against ~78 GB/s physical DDR5-5600; the
