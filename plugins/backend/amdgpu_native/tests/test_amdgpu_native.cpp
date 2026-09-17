@@ -87,15 +87,23 @@ int main() {
   std::memset(host_buf->cpu_ptr(), 0xAA, TEST_BUF_SIZE);
   auto* byte_ptr = static_cast<const unsigned char*>(host_buf->cpu_ptr());
   for (std::size_t i = 0; i < TEST_BUF_SIZE; ++i) {
-    assert(byte_ptr[i] == 0xAA);
+    if (byte_ptr[i] != 0xAA) {
+      std::fprintf(stderr, "Host memory write check failed at %zu\n", i);
+      return 1;
+    }
   }
 
   // 4. Fence Synchronization Primitive
   KfdFence fence(pool);
-  assert(fence.signal_handle() != 0);
-  assert(fence.read_value() == 1);
+  if (fence.signal_handle() == 0 || fence.read_value() != 1) {
+    std::fprintf(stderr, "Fence initial state check failed\n");
+    return 1;
+  }
   fence.reset(42);
-  assert(fence.read_value() == 42);
+  if (fence.read_value() != 42) {
+    std::fprintf(stderr, "Fence reset check failed\n");
+    return 1;
+  }
   fence.reset(1);
 
   // 5. Hardware Queue Creation & 0-Syscall MMIO Doorbell Dispatch
@@ -105,7 +113,10 @@ int main() {
     std::fprintf(stderr, "Failed to initialize KfdQueue: %s\n", status_string(status));
     return 1;
   }
-  assert(queue.is_valid());
+  if (!queue.is_valid()) {
+    std::fprintf(stderr, "Queue is not valid\n");
+    return 1;
+  }
   std::printf("KfdQueue created successfully (queue_id=%u)\n", queue.queue_id());
 
   // Submit Barrier packet via 0-syscall MMIO doorbell write
@@ -129,29 +140,38 @@ int main() {
     return 1;
   }
 
-
   std::printf("Hardware completed barrier packet in %llu ns (0 system calls on dispatch path!)\n",
               static_cast<unsigned long long>(fence.elapsed_nanoseconds()));
-  assert(queue.write_dispatch_id() >= 1);
+  if (queue.write_dispatch_id() < 1) {
+    std::fprintf(stderr, "write_dispatch_id is 0 after submit\n");
+    return 1;
+  }
 
   // 6. Native GFX1103 Code Object & KfdKernel Loading and Execution
   KfdKernel kernel;
   status = kernel.load_from_memory(
       device, g_test_fill_kernel_hsaco, sizeof(g_test_fill_kernel_hsaco), "fill_kernel");
-  assert(status == AmdgpuStatus::Success);
-  assert(kernel.is_valid());
-  assert(kernel.kernel_object() != 0);
+  if (status != AmdgpuStatus::Success || !kernel.is_valid() || kernel.kernel_object() == 0) {
+    std::fprintf(stderr, "Failed to load kernel: status=%s\n", status_string(status));
+    return 1;
+  }
   std::printf("KfdKernel loaded successfully: symbol=%s, kernel_object=0x%llx\n",
               kernel.symbol_name().c_str(),
               static_cast<unsigned long long>(kernel.kernel_object()));
 
   // Allocate output buffer (64 uints = 256 bytes) and kernarg buffer
   auto out_buf = pool.allocate_shared_host(64 * sizeof(std::uint32_t));
-  assert(out_buf != nullptr);
+  if (!out_buf) {
+    std::fprintf(stderr, "Failed to allocate out_buf\n");
+    return 1;
+  }
   std::memset(out_buf->cpu_ptr(), 0, 64 * sizeof(std::uint32_t));
 
   auto kernarg_buf = pool.allocate_kernarg(sizeof(std::uint64_t));
-  assert(kernarg_buf != nullptr);
+  if (!kernarg_buf) {
+    std::fprintf(stderr, "Failed to allocate kernarg_buf\n");
+    return 1;
+  }
   auto out_va = out_buf->gpu_va();
   std::memcpy(kernarg_buf->cpu_ptr(), &out_va, sizeof(out_va));
 
@@ -159,25 +179,37 @@ int main() {
   fence.reset(1);
   std::uint64_t kernel_dispatch_id = queue.submit_kernel(
       kernel, kernarg_buf->gpu_va(), 64, 1, 1, 64, 1, 1, &fence);
-  assert(kernel_dispatch_id > 0);
+  if (kernel_dispatch_id == 0) {
+    std::fprintf(stderr, "Failed to submit kernel\n");
+    return 1;
+  }
   std::printf("Dispatched native kernel via 0-syscall MMIO doorbell write: dispatch_id=%llu\n",
               static_cast<unsigned long long>(kernel_dispatch_id));
 
   completed = fence.wait_equal(0, std::chrono::milliseconds(500));
-  assert(completed);
+  if (!completed) {
+    std::fprintf(stderr, "Kernel execution timed out\n");
+    return 1;
+  }
   std::printf("Hardware executed native kernel in %llu ns\n",
               static_cast<unsigned long long>(fence.elapsed_nanoseconds()));
 
   // Verify bit-exact output
   auto* out_words = static_cast<const std::uint32_t*>(out_buf->cpu_ptr());
   for (std::size_t i = 0; i < 64; ++i) {
-    assert(out_words[i] == 0x5A5A5A5AU);
+    if (out_words[i] != 0x5A5A5A5AU) {
+      std::fprintf(stderr, "Bit-exact check failed at %zu: 0x%08x\n", i, out_words[i]);
+      return 1;
+    }
   }
   std::printf("Bit-exact Verification: All 64 output elements match expected 0x5A5A5A5A.\n");
 
   // 7. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
-  assert(clean_closure);
+  if (!clean_closure) {
+    std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");
+    return 1;
+  }
   std::printf("Mesa-Free Verification: Confirmed 0 Vulkan/Mesa/RADV libraries loaded in address space.\n");
 
   std::printf("=== All AMD GPU Native Architecture Checks Passed! ===\n");

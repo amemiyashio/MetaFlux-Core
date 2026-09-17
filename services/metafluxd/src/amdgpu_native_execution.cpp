@@ -198,6 +198,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
   }
 
   backend::amdgpu_native::KfdFence fence(*state_->pool);
+  std::shared_ptr<backend::amdgpu_native::KfdBuffer> kernarg_buf;
 
   if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
     if (buffers.size() < 3) {
@@ -231,7 +232,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
 
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(GemmArgs));
-    auto kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
+    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
     if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       return false;
@@ -272,7 +273,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     };
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(FillArgs));
-    auto kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
+    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
     if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       return false;
@@ -310,7 +311,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     };
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(ElemArgs));
-    auto kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
+    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
     if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       return false;

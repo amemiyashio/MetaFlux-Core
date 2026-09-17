@@ -106,8 +106,8 @@ std::uint64_t KfdQueue::submit_barrier(KfdFence* completion_fence) {
   AqlBarrierPacket packet {};
   std::uint16_t header = (AQL_PACKET_TYPE_BARRIER_AND & AQL_HEADER_TYPE_MASK) |
                          AQL_HEADER_BARRIER_BIT |
-                         AQL_HEADER_SCACQUIRE_AGENT |
-                         AQL_HEADER_SCRELEASE_AGENT;
+                         AQL_HEADER_SCACQUIRE_SYSTEM |
+                         AQL_HEADER_SCRELEASE_SYSTEM;
 
   packet.completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
 
@@ -122,7 +122,7 @@ std::uint64_t KfdQueue::submit_barrier(KfdFence* completion_fence) {
   // Zero-syscall hot-path: direct 64-bit MMIO doorbell write
   hsa_signal_store_screlease(impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(index));
 
-  return index;
+  return index + 1;
 }
 
 std::uint64_t KfdQueue::submit_kernel(
@@ -140,8 +140,8 @@ std::uint64_t KfdQueue::submit_kernel(
   AqlKernelDispatchPacket packet {};
   std::uint16_t header = (AQL_PACKET_TYPE_KERNEL_DISPATCH & AQL_HEADER_TYPE_MASK) |
                          AQL_HEADER_BARRIER_BIT |
-                         AQL_HEADER_SCACQUIRE_AGENT |
-                         AQL_HEADER_SCRELEASE_AGENT;
+                         AQL_HEADER_SCACQUIRE_SYSTEM |
+                         AQL_HEADER_SCRELEASE_SYSTEM;
 
   std::uint16_t dimensions = 1;
   if (grid_z > 1) dimensions = 3;
@@ -170,7 +170,7 @@ std::uint64_t KfdQueue::submit_kernel(
   // Zero-syscall hot-path: direct 64-bit MMIO doorbell write
   hsa_signal_store_screlease(impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(index));
 
-  return index;
+  return index + 1;
 }
 
 std::uint64_t KfdQueue::submit_kernel(

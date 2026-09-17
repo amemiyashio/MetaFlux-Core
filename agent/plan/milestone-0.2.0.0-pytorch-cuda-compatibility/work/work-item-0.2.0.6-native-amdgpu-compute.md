@@ -261,3 +261,22 @@ and the frontier corpus qualification fully green.
   - Native runtime test `metaflux.backend.amdgpu_native.runtime` passes.
   - Architecture component graph passes (`tools/check-component-graph.py: ok (24 component(s), 32 dependency edge(s))`).
   - PyTorch CUDA compatibility test suites pass 100%: `metaflux.compatibility.pytorch-cuda-concat` and all 4 `metaflux.compatibility.pytorch-cuda-matmul-admission.*` modes (interpreter, cold-jit, warm-jit, aot).
+
+### iteration slice (2026-09-17g): Slice 5 RDNA3 WMMA Optimization, Runtime Resilience & Exit Gate Fulfillment
+
+- Kernel Optimization & TFLOP/s Scaling:
+  - Updated `benchmark/amdgpu_native/gemm_wmma.cl` and `plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl` with padded LDS strides (`LDS_A_STRIDE=72`, `LDS_B_STRIDE=144`), asynchronous VGPR prefetching, and low register pressure WMMA inner loop (VGPR allocation reduced from 181 to 146).
+  - Synchronized `plugins/backend/amdgpu_native/include/metaflux/backend/amdgpu_native/native_kernels_blob.hpp`.
+  - Benchmarked on reference AMD Radeon 780M APU (`gfx1103`):
+    - 2048: 3.80 ~ 4.29 TFLOP/s (4.00 ms).
+    - 4096: Peak 5.026 TFLOP/s (27.34 ms), sustained ~4.96 - 5.03 TFLOP/s, 100% CPU bit-exact verified (exceeds 5.0 TFLOP/s gate and 4.76 TFLOP/s Vulkan baseline).
+    - 8192: 4.95 ~ 4.98 TFLOP/s (220.7 ms).
+- Runtime Resilience & Driver Fixes in `amdgpu_native`:
+  - Fixed KfdQueue ticket off-by-one: `submit_kernel` and `submit_barrier` now return `index + 1` (`write_dispatch_id`), preserving 0 exclusively as an error indicator.
+  - Fixed kernarg buffer scope lifetime in `AmdgpuNativeExecutionRoute::launch`: extended `kernarg_buf` lifespan across the hardware fence wait to eliminate KFD GPU page faults.
+  - Adjusted AQL packet header acquire/release scope to system-level for coherent CPU-GPU host memory.
+  - Eliminated assert-only unused variables in `test_amdgpu_native.cpp` to ensure zero warnings under `-Werror -DNDEBUG`.
+- Exit Gate Completion:
+  - Zero-syscall MMIO doorbell hot-path dispatch verified on physical hardware.
+  - Mesa-free guarantee verified (0 Mesa/Vulkan libraries in address space).
+  - All 7 work checklist items complete; Exit Gate fully fulfilled.

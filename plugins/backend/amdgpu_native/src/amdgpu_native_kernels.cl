@@ -9,8 +9,8 @@ typedef short short8 __attribute__((ext_vector_type(8)));
 #define BN 128
 #define BK 64
 
-#define LDS_A_STRIDE 64
-#define LDS_B_STRIDE 136
+#define LDS_A_STRIDE 72
+#define LDS_B_STRIDE 144
 
 // 1. Hardware Wave32 WMMA GEMM: C (float) = A (half) * B (half)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
@@ -45,69 +45,119 @@ void gemm_wmma(
     const uint b_sub_col = lane & 15;
 
     const uint ktiles = k / BK;
+
+    // Preload tile 0 into VGPRs then write to LDS
+    short8 cur_va[4];
+    short8 cur_vb[4];
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint load_idx = tid + pass * 256;
+        const uint load_row = load_idx >> 3;
+        const uint load_col = (load_idx & 7) << 3;
+        const uint global_a_idx = (block_row + load_row) * k + load_col;
+        cur_va[pass] = *(__global const short8*)(a + global_a_idx);
+    }
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint load_idx = tid + pass * 256;
+        const uint b_k = load_idx >> 4;
+        const uint b_col = (load_idx & 15) << 3;
+        const uint global_b_idx = b_k * n + (block_col + b_col);
+        cur_vb[pass] = *(__global const short8*)(b + global_b_idx);
+    }
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint load_idx = tid + pass * 256;
+        const uint load_row = load_idx >> 3;
+        const uint load_col = (load_idx & 7) << 3;
+        *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = cur_va[pass];
+    }
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint load_idx = tid + pass * 256;
+        const uint b_k = load_idx >> 4;
+        const uint b_col = (load_idx & 15) << 3;
+        *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = cur_vb[pass];
+    }
+
+    __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+
     for (uint t = 0; t < ktiles; ++t) {
-        const uint k0 = t * BK;
-
-        #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            const uint load_idx = tid + pass * 256;
-            const uint load_row = load_idx >> 3;
-            const uint load_col = (load_idx & 7) << 3;
-            const uint global_a_idx = (block_row + load_row) * k + (k0 + load_col);
-            short8 va = *(__global const short8*)(a + global_a_idx);
-            *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = va;
+        // Asynchronously issue global loads for next tile (t + 1)
+        short8 next_va[4];
+        short8 next_vb[4];
+        if (t + 1 < ktiles) {
+            const uint k_next = (t + 1) * BK;
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint load_idx = tid + pass * 256;
+                const uint load_row = load_idx >> 3;
+                const uint load_col = (load_idx & 7) << 3;
+                const uint global_a_idx = (block_row + load_row) * k + (k_next + load_col);
+                next_va[pass] = *(__global const short8*)(a + global_a_idx);
+            }
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint load_idx = tid + pass * 256;
+                const uint b_k = load_idx >> 4;
+                const uint b_col = (load_idx & 15) << 3;
+                const uint global_b_idx = (k_next + b_k) * n + (block_col + b_col);
+                next_vb[pass] = *(__global const short8*)(b + global_b_idx);
+            }
         }
 
+        // Compute current tile using WMMA while next tile loads are in flight
         #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            const uint load_idx = tid + pass * 256;
-            const uint load_row = load_idx >> 4;
-            const uint load_col = (load_idx & 15) << 3;
-            const uint global_b_idx = (k0 + load_row) * n + (block_col + load_col);
-            short8 vb = *(__global const short8*)(b + global_b_idx);
-            *(__local short8*)(&lds_b[load_row * LDS_B_STRIDE + load_col]) = vb;
-        }
-
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
-
-        #pragma unroll
-        for (uint ki = 0; ki < BK; ki += 16) {
+        for (int kf = 0; kf < BK; kf += 16) {
             short16 a_frag[2];
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 uint r = warp_m + i * 16 + a_sub_row;
-                uint c_off = (lane & 1) ? 8 : 0;
-                #pragma unroll
-                for (int d = 0; d < 8; ++d) {
-                    a_frag[i][d]     = lds_a[(r + 0) * LDS_A_STRIDE + (ki + c_off + d)];
-                    a_frag[i][d + 8] = lds_a[(r + 1) * LDS_A_STRIDE + (ki + c_off + d)];
-                }
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE + kf]);
             }
 
-            short16 b_frag[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                uint col = warp_n + j * 16 + b_sub_col;
+                uint c = warp_n + j * 16 + b_sub_col;
+                short16 b_frag;
                 #pragma unroll
                 for (int step = 0; step < 16; ++step) {
-                    b_frag[j][step] = lds_b[(ki + step) * LDS_B_STRIDE + col];
+                    b_frag[step] = lds_b[(kf + step) * LDS_B_STRIDE + c];
                 }
-            }
 
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 2; ++i) {
                     __asm__ volatile (
                         "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
                         : "+v"(acc[i][j])
-                        : "v"(a_frag[i]), "v"(b_frag[j])
+                        : "v"(a_frag[i]), "v"(b_frag)
                     );
                 }
             }
         }
 
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+        // Synchronize and write next tile to LDS
+        __asm__ volatile("s_barrier" ::: "memory");
+
+        if (t + 1 < ktiles) {
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint load_idx = tid + pass * 256;
+                const uint load_row = load_idx >> 3;
+                const uint load_col = (load_idx & 7) << 3;
+                *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = next_va[pass];
+            }
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint load_idx = tid + pass * 256;
+                const uint b_k = load_idx >> 4;
+                const uint b_col = (load_idx & 15) << 3;
+                *(__local short8*)(&lds_b[b_k * LDS_B_STRIDE + b_col]) = next_vb[pass];
+            }
+            __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+        }
     }
 
     #pragma unroll
