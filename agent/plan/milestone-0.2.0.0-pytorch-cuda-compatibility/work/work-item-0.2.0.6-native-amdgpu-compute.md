@@ -137,6 +137,27 @@ qualification fully green.
   Mesa-free path on this system remains ROCr (HIP route, proven).
 - The hand-rolled probe package is committed as the working baseline
   for that follow-up (root dynamic-debug session or a debug kernel).
+
+### iteration slice (2026-09-17b): KFD queue creation milestone (C prototype)
+
+- The EBADF from the previous slice was a Python ioctl-wrapper artifact:
+  the same call sequence in C (tools/probe/kfd_native_probe.c) allocates
+  and maps all queue memory cleanly. The full probe is now C-only.
+- MILESTONE: CREATE_QUEUE succeeds on the hand-rolled path -- queue 0 is
+  created with the kernel-built MQD. The exact node/queue contract:
+  ALLOC the CWSR object with 0x401000 bytes (mapping span must equal
+  ALIGN(cwsr_size + debug_memory_size)) while ctx_save_restore_size is
+  0x3FE000 (compared as >= cwsr_size), EOP allocation 0x1000 with
+  eop_buffer_size 4096 (the gfx11 node value; mismatches fail -EINVAL),
+  ctl_stack_size 8192, ring 64 KiB, interleaved alloc+map.
+- REMAINING (doorbell/MES consumption): the dispatch packets are in the
+  ring and the write pointer is set, but all four wptr/doorbell unit
+  conventions leave the read pointer at zero; the doorbell page reads
+  0xFFFFFFFF (typical write-only MMIO). Advancing to readback requires
+  MES-firmware-level visibility (root dynamic-debug on
+  amdgpu/amdkfd/kfd_mes paths, or a line-level diff against ROCr's
+  doorbell handling in thunk/rocr). The Python wrapper artifacts from
+  the earlier slice (EBADF) are superseded by this C prototype.
 - Frontier corpus qualification green on this tree: ctest
   metaflux.compatibility.pytorch-cuda-cpu-frontier plus the
   compiled-subset cold-jit, warm-jit, and aot variants all pass (5/5,
