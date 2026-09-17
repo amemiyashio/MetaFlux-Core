@@ -603,3 +603,33 @@ and the frontier corpus qualification fully green.
   small-K shape lever stays closed. Recorded with the harness wiring
   kept for future re-measurement should the f32 atomic add ever work
   (e.g. a firmware/driver update).
+
+### takeover slice (2026-09-18i): thermal margin quantified — the 6.05 vs 6.85 gap is DPM downclock oscillation, lock experiment blocked at the privilege boundary
+
+- Read-only sysfs telemetry during sustained 8192^3 runs:
+  power_dpm_force_performance_level=auto, SCLK DPM levels
+  {0:800MHz, 1:1100MHz, 2:2600MHz}, MCLK 937MHz (DDR5-5600). Duty
+  cycle sampling at 0.5s granularity: **89% at L2 (2600 MHz), 11% at
+  L0 (800 MHz)** — the GPU never holds the top level; power swings
+  35-58 W while temperature stays 62-70 C, i.e. package-power-cap
+  driven oscillation, not thermal throttling.
+- The 6.05/6.85 = 0.883 cool-machine ratio matches the 89% full-clock
+  duty almost exactly: the cool-machine 6.85 transient is full-clock
+  operation, and the sustained 6.05 band pays for the ~11% dips.
+  Locking performance level to high is therefore expected to recover
+  roughly 6.3-6.85 sustained — still short of 8 (the DRAM wall at
+  89.6 GB/s theory / ~78 GB/s sustainable is untouched).
+- The lock experiment is blocked at the host-privilege boundary:
+  power_dpm_force_performance_level needs a root sysfs write;
+  host_privilege.py check passes (sudoers + both root helpers
+  installed) but neither helper's bounded action set includes sysfs
+  performance-level writes and widening the command set is outside
+  the skill contract. Provisioning a new bounded helper requires a
+  one-time interactive sudo credential, which only the host operator
+  can supply.
+- Pending user decision, both branches evidenced: (a) explicit Epoch
+  request to seal 5.72-6.07 sustained (6.2-6.36 non-square, 6.85
+  cool transient) as the gfx1103 shipping band and close this phase;
+  or (b) one interactive provisioning session for a bounded sysfs
+  write helper, after which the lock experiment runs (write high,
+  re-benchmark, restore auto).
