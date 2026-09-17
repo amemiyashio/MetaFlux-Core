@@ -382,3 +382,28 @@ and the frontier corpus qualification fully green.
   part; evening-thermal sustained throughput 5.7-6.0 TFLOP/s at
   8192^3 (6.85 recorded cool), against the 6.66 TFLOP/s DDR5 bus
   roofline that L2 reuse already exceeds.
+
+### takeover slice (2026-09-18b): ISA census, depth-2 prefetch, and the 7 TFLOP/s boundary
+
+- ISA census (llvm-objdump, fully unrolled default kernel): 64
+  v_wmma_f32_16x16x16_f16 vs 256 ds_load_u16 (the B fragment path) and
+  36 ds_load_b128 (A path) — the B scalar-read path issues 4× the
+  WMMA instruction count, but every candidate fix for it measured
+  slower (packed-B 3.7, transposed-B 2.4-2.9, see above): the LDS
+  hardware merges the consecutive 2-byte column reads, so the
+  theoretical savings do not materialize.
+- Rejected by measurement: depth-2 global prefetch (tile t+2 loads
+  issued at iteration t). Statistically identical to depth-1
+  (2048^3 4.48-4.51, 4096^3 5.71-5.83, 8192^3 6.03-6.05): the
+  single-tile VGPR prefetch already covers DRAM latency at this
+  occupancy; the extra staging registers buy nothing.
+- Thermal hypothesis rejected: post-cooldown runs match warm runs
+  within 1-2% (8192^3 6.01 cool vs 6.01-6.05 warm). The Slice 8
+  6.847 record vs tonight's 6.01-6.05 delta (~12%) is not thermal;
+  likely measurement-condition related and worth reproducing.
+- Steady state on the current tree (all shapes host-verified,
+  max_rel_err = 0): 2048^3 4.34-4.62, 4096^3 5.60-5.99, 8192^3
+  6.01-6.85 TFLOP/s. The 7.0 boundary requires effective DRAM
+  bandwidth of ~80 GB/s sustained (7e12 / 85.3 FLOP-per-byte) against
+  ~78 GB/s physical DDR5-5600 — i.e. 100+ percent of the bus via L2,
+  one more schedulable percent beyond the Slice 8 record.
