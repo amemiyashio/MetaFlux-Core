@@ -633,3 +633,20 @@ and the frontier corpus qualification fully green.
   or (b) one interactive provisioning session for a bounded sysfs
   write helper, after which the lock experiment runs (write high,
   re-benchmark, restore auto).
+
+### takeover slice (2026-09-18j): cool-state revalidation — 6.85 does not reproduce; band correction
+
+- After ~15 min idle (56 C, 29 W package baseline): single clean
+  8192^3 run = 5.690 TFLOP/s, max_rel_err = 0, with the SCLK duty
+  still 8/9 at L2 and 1/9 at L0. The historical 6.85 cool transient
+  does not reproduce at today's cool state — the currently
+  reproducible single-shot band is 5.65-5.75, with the earlier
+  session band 5.72-6.07 (evening thermal) above it.
+- Consequences for the pending decision: (b) the power-level lock's
+  expected recovery shrinks to roughly 5.9-6.4 (proportional to
+  eliminating the ~11% dips; the 6.85-anchored 6.3-6.85 estimate was
+  optimistic); (a) the seal band should be stated as 5.65-6.07
+  reproducible, dropping 6.85 to a non-reproducible historical
+  outlier unless a deeper-cooldown (overnight) revalidation is
+  requested. The 8 TFLOP/s objective remains physically closed under
+  every state measured.
