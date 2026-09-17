@@ -448,3 +448,30 @@ and the frontier corpus qualification fully green.
   verified clean). The earlier 8.401 sample is formally retracted.
 - llm mode landed in the benchmark (m/n/k generalized, per-shape
   dispatch), giving the runtime non-square LLM layer coverage.
+
+### stage seal (2026-09-18): WMMA performance squeeze — measured ceiling and pending target decision
+
+- REPRODUCED STEADY STATE (cool, triple-run, all bit-exact
+  max_rel_err = 0): 8192^3 = 6.047 / 6.059 / 6.065 TFLOP/s
+  (+-0.15 percent). The Slice 8 6.847 sample did not reproduce
+  across six+ measurements (5.7-6.05 band) and is recorded as a
+  historical best-case, not the operating point.
+- MEASURED CEILING: ~6.0-6.4 TFLOP/s across shapes (highest single:
+  MLP down 4096x4096x11008 = 6.36). Ten squeeze variants measured
+  and rejected; the 128x256x64 kernel with adaptive 8-wide L2
+  stripes is the local optimum.
+- PHYSICAL BOUNDARY: 8 TFLOP/s at 8192^3 requires ~94 GB/s
+  sustained effective DRAM bandwidth vs ~78 GB/s physical
+  DDR5-5600 (7 TFLOP/s needs ~80, i.e. 103 percent of bus via L2).
+  The 8-10+ target is unreachable at square 8192^3 on this memory
+  system; 256x256 tiles are additionally blocked by the acc-VGPR
+  co-residency wall (128 registers/lane forces half-resident
+  serialization, measured 4.7-5.0).
+- TARGET REVISION DECISION PENDING USER INPUT. Options on the
+  table: (a) seal 6.05 (cool 6.85 historical) as the APU limit;
+  (b) shift the performance benchmark to cache-friendly LLM shapes
+  (llm mode landed; per-shape autotune is the follow-up); (c)
+  authorize a persistent-kernel whole-GPU-resident architecture
+  targeting the 11.6 TFLOP/s compute roofline (large engineering
+  effort). Mesa upstream issue: user directed it not be filed; the
+  package remains internal at docs/reports/.
