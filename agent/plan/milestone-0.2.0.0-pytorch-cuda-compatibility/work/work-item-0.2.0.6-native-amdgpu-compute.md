@@ -689,3 +689,31 @@ and the frontier corpus qualification fully green.
   arrival beyond ~8 TFLOP/s on the traffic model. 6.6 at 8192^3 and
   7.1 at MLP down are the new measured state; further geometry/
   pipelining iterations are warranted before any seal.
+
+### takeover slice (2026-09-18l): post-breakthrough iteration round — transposed-B, NT, TILE_X 12 all closed; instruction-issue limiter identified
+
+- Instruction economics of the big-tile kernel: per t-iteration per
+  lane, 128 scalar u16 B-fragment LDS reads + ~64 pack ALUs against
+  32 WMMA instructions (~512 cycles) -> ~53% WMMA issue utilization,
+  matching the measured 6.6 TFLOP/s against the ~12 TFLOP/s WMMA
+  rate. The limiter is issue bandwidth, not DRAM (effective ~49 GB/s
+  vs ~78 GB/s sustainable).
+- Transposed-B experiment (lds_bt[column][k], stride 42 for
+  conflict-free 16-lane b128 fragment loads, packing done by the
+  load): fragment loads collapse from 128 scalars + packs to 16
+  vectors, but the staging side must scatter (16 scalar stores per
+  thread per tile vs 4 b128), which lands on the critical path
+  between barriers. Measured 5.140 vs 6.538 same-window - dominated,
+  closed. The scatter-store loss exceeds the load-side win at BK=32.
+- Non-temporal A staging (__builtin_nontemporal_load): no effect
+  (6.521 vs 6.513) - either a no-op at this target or nil L2 impact.
+- TILE_X=12: 6.578, within noise of TILE_X=8 (band re-confirmed
+  6.56-6.61). Packed-B at big-tile remains rejected (2.5 class, own
+  structural issue; its TILE_X=16 stripe also L2-thrashes).
+- Standing state: champion big-tile (256,256,32) TX=8 at 6.53-6.61
+  (8192^3) and 7.10 (MLP down), bit-exact, shipped with adaptive
+  dispatch; the remaining gap to 8 needs a structurally different
+  pipelining scheme (LDS double-buffer does not fit: 74.7 KiB
+  required vs 64 KiB; B-only ping-pong still serializes on the
+  cross-thread barrier). Overnight cold measurement
+  (automation-a3e2ac15) will set the thermal ceiling reference.
