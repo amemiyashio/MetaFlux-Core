@@ -19,6 +19,11 @@ option(
   "Build metaflux_vulkan_backend as the packaged shared backend library"
   OFF
 )
+option(
+  METAFLUX_BUILD_AMDGPU_NATIVE_BACKEND
+  "Build the native Mesa-free AMD GPU KFD backend runtime"
+  ON
+)
 option(METAFLUX_BUILD_TESTS "Build MetaFlux tests when BUILD_TESTING is enabled" ON)
 option(METAFLUX_BUILD_BENCHMARKS "Build MetaFlux performance benchmarks" OFF)
 

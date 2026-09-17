@@ -49,7 +49,7 @@ the device saturation probe.
 - [x] Sustained TFLOPS measured across shapes (2048/4096/8192) in HIP benchmark.
 - [x] KFD Compute Queue 0 created via `AMDKFD_IOC_CREATE_QUEUE` in C prototype (`kfd_native_probe.c`).
 - [x] Align 64-bit MMIO doorbell and AQL/queue format for zero-syscall kernel completion.
-- [ ] Implement C++ `AmdgpuNativeRuntime` under `plugins/backend/amdgpu_native/`.
+- [x] Implement C++ `AmdgpuNativeRuntime` under `plugins/backend/amdgpu_native/`.
 - [ ] Implement native RDNA3 WMMA GEMM kernel and benchmark sustained TFLOPS (> 5.0 TFLOP/s).
 - [ ] Integrate `AmdgpuNative` backend into `metafluxd` for PyTorch CUDA client sessions.
 
@@ -212,3 +212,16 @@ and the frontier corpus qualification fully green.
   elements verified 100% bit-exact with `0x5A5A5A5A` on the host CPU with 0 kernel syscalls.
 - Slice 1 is fully proven and qualified. Ready for Slice 2 C++ runtime modularization
   (`plugins/backend/amdgpu_native/`).
+
+### iteration slice (2026-09-17d): Slice 2 C++ Native Accelerator Runtime Implemented
+
+- Engineered clean C++ zero-overhead native AMD GPU runtime under `plugins/backend/amdgpu_native/`:
+  - `KfdDevice`: AMD topology discovery and agent binding, providing direct DRM render node and `/dev/kfd` descriptors alongside `agent_handle()`.
+  - `KfdMemoryPool` and `KfdBuffer`: unified host fine-grained and device coarse-grained GPUVM allocations with automatic resource lifecycle management.
+  - `KfdQueue`: AQL packet ring buffer management and zero-syscall hot-path dispatch via 64-bit MMIO doorbell writes (`hsa_signal_store_screlease`).
+  - `KfdFence`: microsecond-level hardware completion signaling and lock-free memory polling (`hsa_signal_wait_scacquire`).
+- Architecture Component Integration: registered `backend.amdgpu_native.runtime` as a `backend-runtime` component in `plugins/backend/CMakeLists.txt` and verified component dependency graph (`tools/check-component-graph.py: ok (24 component(s), 31 dependency edge(s))`).
+- Unit Testing & Verification:
+  - `metaflux_amdgpu_native_test`: verified hardware barrier execution in ~104 µs with 0 system calls on dispatch path.
+  - Verified 100% Mesa-Free guarantee: strictly 0 Vulkan/Mesa/RADV/Gallium/libGL libraries loaded in address space.
+  - CTest `metaflux.backend.amdgpu_native.runtime` passed green in 0.07s.

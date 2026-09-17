@@ -46,10 +46,13 @@ in
       # rows; the shell declares METAFLUX_NVIDIA_HEADER_DIR so the default
       # dev build never silently drops those qualification tests.
       toolPackages.provider-headers
+      toolPackages.rocm-tools
     ];
     extraShellHook = ''
       : "''${METAFLUX_NVIDIA_HEADER_DIR:=${toolPackages.provider-headers}/families/R610/include}"
       export METAFLUX_NVIDIA_HEADER_DIR
+      export ROCM_PATH="${toolPackages.rocm-tools}"
+      export CMAKE_PREFIX_PATH="${toolPackages.rocm-tools}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
     '';
   };
 
