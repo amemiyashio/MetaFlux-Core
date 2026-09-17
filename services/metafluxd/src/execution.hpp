@@ -20,6 +20,14 @@
 
 namespace metaflux::service {
 
+enum class BackendKind : std::uint32_t {
+  Cpu = 1,
+  Vulkan = 2,
+  AmdgpuNative = 3,
+};
+
+[[nodiscard]] std::string_view backend_kind_name(BackendKind kind) noexcept;
+
 enum class CpuExecutionMode : std::uint32_t {
   Interpreter,
   ColdJit,

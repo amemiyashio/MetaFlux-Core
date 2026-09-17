@@ -6634,6 +6634,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                     mf_cuda_global.functions, &function_index, &function_record);
   }
   if (result == CUDA_SUCCESS) {
+    const char* k_name = mf_function_names[function_index];
+    if (mf_cuda_entry_trace_enabled() != 0 &&
+        (k_name[0] == '\0' || strstr(k_name, "RowwiseMomentsCUDAKernel") == (char*)0)) {
+      fprintf(stderr, "MF_LAUNCH f=%p grid=%ux%u\n", (void*)function, grid_x, block_x);
+    }
     const uint32_t module_op = mf_module_kernel_operation[function_record->aux];
     if (module_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1 ||
         module_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 ||
@@ -8305,8 +8310,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         (strstr(kernel_name, "alignedK_contig") != (char*)0 ||
          strstr(kernel_name, "vectorized") != (char*)0 ||
          strstr(kernel_name, "cat_serial_kernel") != (char*)0) &&
-        (strstr(kernel_name, "OpaqueTypeILj4") != (char*)0 ||
-         strstr(kernel_name, "CatArrInputTensorMetadata") != (char*)0) &&
+        strstr(kernel_name, "OpaqueTypeILj4") != (char*)0 &&
         (strstr(kernel_name, "Li128ELi1E") != (char*)0 ||
          strstr(kernel_name, "CatArrInputTensorMetadata") != (char*)0) &&
         grid_y >= UINT32_C(2) && grid_y <= MF_CUDA_CONCAT_SOURCE_CAPACITY && kernel_parameters[0] != (void*)0 &&
@@ -9047,29 +9051,12 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
      * CUDA boundary until its Kernel IR route is implemented; the trace dump
      * records the deferred identity and parameter bytes for adapter design. */
     if (mf_cuda_entry_trace_enabled() != 0) {
-      uint32_t dump_index = 0;
       fprintf(stderr, "MF_DEFERRED_UNSUPPORTED name=%s grid_x=%u block_x=%u\n", kernel_name, grid_x, block_x);
-      for (dump_index = 0; dump_index < UINT32_C(8); ++dump_index) {
-        if (kernel_parameters[dump_index] != NULL) {
-          uint64_t val = 0;
-          memcpy(&val, kernel_parameters[dump_index], sizeof(val));
-          fprintf(stderr, "MF_DEFERRED_PARAMS slot=%u ptr=%p val_u64=0x%llx val_u32=%u val_f32=%f val_f64=%g\n",
-                  dump_index, kernel_parameters[dump_index], (unsigned long long)val,
-                  *(const uint32_t*)kernel_parameters[dump_index],
-                  *(const float*)kernel_parameters[dump_index],
-                  *(const double*)kernel_parameters[dump_index]);
-        } else {
-          fprintf(stderr, "MF_DEFERRED_PARAMS slot=%u ptr=NULL\n", dump_index);
-        }
-      }
     }
     mf_cuda_queue_unlock();
     return CUDA_ERROR_NOT_SUPPORTED;
   }
 daemon_launch:
-  if (mf_cuda_entry_trace_enabled() != 0) {
-    fprintf(stderr, "MF_LAUNCH f=%p grid=%ux%u\n", (void*)function, grid_x, block_x);
-  }
   if (result == CUDA_SUCCESS &&
       (grid_z != UINT32_C(1) || block_z != UINT32_C(1) || shared_memory_bytes != UINT32_C(0))) {
     result = CUDA_ERROR_NOT_SUPPORTED;

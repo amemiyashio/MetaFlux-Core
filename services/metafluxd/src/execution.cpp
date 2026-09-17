@@ -187,6 +187,18 @@ compile_error(backend::cpu::compiler::CompileError error) noexcept {
 
 } // namespace
 
+std::string_view backend_kind_name(BackendKind kind) noexcept {
+  switch (kind) {
+  case BackendKind::Cpu:
+    return "cpu";
+  case BackendKind::Vulkan:
+    return "vulkan";
+  case BackendKind::AmdgpuNative:
+    return "amdgpu_native";
+  }
+  return "unknown";
+}
+
 std::string_view cpu_execution_mode_name(CpuExecutionMode mode) noexcept {
   switch (mode) {
   case CpuExecutionMode::Interpreter:

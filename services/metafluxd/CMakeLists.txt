@@ -21,6 +21,7 @@ add_executable(
   src/main.cpp
   src/server.cpp
   src/vulkan_execution.cpp
+  src/amdgpu_native_execution.cpp
 )
 target_compile_definitions(
   metafluxd
@@ -46,6 +47,18 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
             "${METAFLUX_VULKAN_SDK_DIR}/include"
   )
   target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=1)
+endif()
+
+option(
+  METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
+  "Route daemon kernels to a native AMD GPU compute device over /dev/kfd"
+  ON
+)
+if(METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION)
+  if(TARGET MetaFlux::AmdgpuNativeBackend)
+    target_link_libraries(metafluxd PRIVATE MetaFlux::AmdgpuNativeBackend)
+    target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION=1)
+  endif()
 endif()
 
 target_link_libraries(

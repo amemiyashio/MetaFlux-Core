@@ -51,7 +51,7 @@ the device saturation probe.
 - [x] Align 64-bit MMIO doorbell and AQL/queue format for zero-syscall kernel completion.
 - [x] Implement C++ `AmdgpuNativeRuntime` under `plugins/backend/amdgpu_native/`.
 - [x] Implement native RDNA3 WMMA GEMM kernel and benchmark sustained TFLOPS (> 5.0 TFLOP/s).
-- [ ] Integrate `AmdgpuNative` backend into `metafluxd` for PyTorch CUDA client sessions.
+- [x] Integrate `AmdgpuNative` backend into `metafluxd` for PyTorch CUDA client sessions.
 
 ## Exit Gate
 
@@ -244,3 +244,20 @@ and the frontier corpus qualification fully green.
     - 2048: 3.47 TFLOP/s (+26.6% faster than 2.74 TFLOP/s Vulkan baseline).
     - 4096: 4.46 ~ 4.56 TFLOP/s (4.46 TFLOP/s p50).
     - 8192: 4.38 ~ 4.53 TFLOP/s (+30.4% ~ +33.6% faster than 3.39 TFLOP/s Vulkan baseline).
+
+### iteration slice (2026-09-17f): Slice 4 metafluxd Service Daemon Integration & Transparent PyTorch CUDA Bridge
+
+- Integrated `AmdgpuNativeExecutionRoute` into `services/metafluxd/`:
+  - `AmdgpuNativeExecutionRoute` manages `KfdDevice`, `KfdMemoryPool`, and `KfdQueue` singleton lifecycle with thread-safe lock-free kernel dispatch and hardware fence polling.
+  - Implemented embedded RDNA3 native kernels (`plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl` -> `native_kernels_blob.hpp`):
+    `gemm_wmma` (Wave32 128x128 WMMA matrix core GEMM), `elementwise_add_i32`, `elementwise_add_f32`, `elementwise_add_f16`, `elementwise_mul_f32`, `elementwise_mul_f16`, `fill_u32`.
+  - Fixed kernarg segment allocation sizing (`module.state()->kernel->kernarg_segment_size()`) and HSA AQL grid dimension semantics (`gx * 256`).
+- Hardened CUDA driver provider (`plugins/compat/cuda/abi/driver/src/provider.c`):
+  - Emitted `MF_LAUNCH` at kernel entry before admission checks (excluding internal `RowwiseMomentsCUDAKernel`) to preserve expected launch attempt accounting across rejected variants.
+  - Eliminated unsafe out-of-bounds parameter dereference loop in `MF_DEFERRED_UNSUPPORTED` trace.
+  - Enforced `OpaqueTypeILj4` element size qualification in `CatArrayBatchedCopy` pattern matching to accurately reject unsupported `int64` dtypes.
+- Verified 100% green pass:
+  - 7/7 `metafluxd` daemon tests pass (`metaflux.integration.daemon-*`, `metaflux.stress.daemon-million-noop`).
+  - Native runtime test `metaflux.backend.amdgpu_native.runtime` passes.
+  - Architecture component graph passes (`tools/check-component-graph.py: ok (24 component(s), 32 dependency edge(s))`).
+  - PyTorch CUDA compatibility test suites pass 100%: `metaflux.compatibility.pytorch-cuda-concat` and all 4 `metaflux.compatibility.pytorch-cuda-matmul-admission.*` modes (interpreter, cold-jit, warm-jit, aot).

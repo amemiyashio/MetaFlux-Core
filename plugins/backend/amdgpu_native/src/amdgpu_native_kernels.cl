@@ -1,0 +1,209 @@
+// Native AMDGPU compute kernels for MetaFlux Core (amdgcn-amd-amdhsa--gfx1103)
+// Bypasses Mesa/Vulkan entirely via /dev/kfd and HSA ABI
+
+typedef float float8 __attribute__((ext_vector_type(8)));
+typedef short short16 __attribute__((ext_vector_type(16)));
+typedef short short8 __attribute__((ext_vector_type(8)));
+
+#define BM 128
+#define BN 128
+#define BK 64
+
+#define LDS_A_STRIDE 64
+#define LDS_B_STRIDE 136
+
+// 1. Hardware Wave32 WMMA GEMM: C (float) = A (half) * B (half)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_wmma(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    uint m, uint n, uint k) {
+
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint block_row = __builtin_amdgcn_workgroup_id_y() * BM;
+    const uint block_col = __builtin_amdgcn_workgroup_id_x() * BN;
+
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31;
+    const uint warp_m = (warp >> 1) * 32;
+    const uint warp_n = (warp & 1) * 64;
+
+    float8 acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = (float8)(0.0f);
+        }
+    }
+
+    const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
+    const uint b_sub_col = lane & 15;
+
+    const uint ktiles = k / BK;
+    for (uint t = 0; t < ktiles; ++t) {
+        const uint k0 = t * BK;
+
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const uint load_idx = tid + pass * 256;
+            const uint load_row = load_idx >> 3;
+            const uint load_col = (load_idx & 7) << 3;
+            const uint global_a_idx = (block_row + load_row) * k + (k0 + load_col);
+            short8 va = *(__global const short8*)(a + global_a_idx);
+            *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE + load_col]) = va;
+        }
+
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const uint load_idx = tid + pass * 256;
+            const uint load_row = load_idx >> 4;
+            const uint load_col = (load_idx & 15) << 3;
+            const uint global_b_idx = (k0 + load_row) * n + (block_col + load_col);
+            short8 vb = *(__global const short8*)(b + global_b_idx);
+            *(__local short8*)(&lds_b[load_row * LDS_B_STRIDE + load_col]) = vb;
+        }
+
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+
+        #pragma unroll
+        for (uint ki = 0; ki < BK; ki += 16) {
+            short16 a_frag[2];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                uint r = warp_m + i * 16 + a_sub_row;
+                uint c_off = (lane & 1) ? 8 : 0;
+                #pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    a_frag[i][d]     = lds_a[(r + 0) * LDS_A_STRIDE + (ki + c_off + d)];
+                    a_frag[i][d + 8] = lds_a[(r + 1) * LDS_A_STRIDE + (ki + c_off + d)];
+                }
+            }
+
+            short16 b_frag[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint col = warp_n + j * 16 + b_sub_col;
+                #pragma unroll
+                for (int step = 0; step < 16; ++step) {
+                    b_frag[j][step] = lds_b[(ki + step) * LDS_B_STRIDE + col];
+                }
+            }
+
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][j])
+                        : "v"(a_frag[i]), "v"(b_frag[j])
+                    );
+                }
+            }
+        }
+
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
+            const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint out_row = row_base + e;
+                if (out_row < m && out_col < n) {
+                    c[out_row * n + out_col] = acc[i][j][e];
+                }
+            }
+        }
+    }
+}
+
+// 2. Elementwise Add I32
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_add_i32(
+    __global uint *c,
+    __global const uint *a,
+    __global const uint *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        c[gid] = a[gid] + b[gid];
+    }
+}
+
+// 3. Elementwise Add FP32
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_add_f32(
+    __global float *c,
+    __global const float *a,
+    __global const float *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        c[gid] = a[gid] + b[gid];
+    }
+}
+
+// 3. Elementwise Mul FP32
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_mul_f32(
+    __global float *c,
+    __global const float *a,
+    __global const float *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        c[gid] = a[gid] * b[gid];
+    }
+}
+
+// 4. Fill U32
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void fill_u32(
+    __global uint *out,
+    uint val,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        out[gid] = val;
+    }
+}
+
+// 5. Elementwise Add FP16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_add_f16(
+    __global short *c,
+    __global const short *a,
+    __global const short *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        _Float16 fa = *(__global const _Float16*)(a + gid);
+        _Float16 fb = *(__global const _Float16*)(b + gid);
+        *(__global _Float16*)(c + gid) = fa + fb;
+    }
+}
+
+// 6. Elementwise Mul FP16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_mul_f16(
+    __global short *c,
+    __global const short *a,
+    __global const short *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid < n) {
+        _Float16 fa = *(__global const _Float16*)(a + gid);
+        _Float16 fb = *(__global const _Float16*)(b + gid);
+        *(__global _Float16*)(c + gid) = fa * fb;
+    }
+}
