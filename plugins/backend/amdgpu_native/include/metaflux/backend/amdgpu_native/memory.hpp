@@ -58,6 +58,7 @@ public:
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_shared_host(std::size_t size);
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_gpu_local(std::size_t size);
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_executable(std::size_t size);
+  [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_kernarg(std::size_t size);
 
 private:
   struct Impl;

@@ -1,4 +1,5 @@
 #include "metaflux/backend/amdgpu_native/queue.hpp"
+#include "metaflux/backend/amdgpu_native/kernel.hpp"
 
 #include <hsa/hsa.h>
 #include <hsa/amd_hsa_queue.h>
@@ -129,7 +130,8 @@ std::uint64_t KfdQueue::submit_kernel(
     std::uint64_t kernarg_address,
     std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
     std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
-    KfdFence* completion_fence) {
+    KfdFence* completion_fence,
+    std::uint32_t group_segment_size) {
   if (!is_valid() || kernel_object == 0) return 0;
 
   std::uint64_t index = hsa_queue_add_write_index_screlease(impl_->hsa_queue, 1);
@@ -152,6 +154,7 @@ std::uint64_t KfdQueue::submit_kernel(
   packet.grid_size_x = grid_x;
   packet.grid_size_y = grid_y;
   packet.grid_size_z = grid_z;
+  packet.group_segment_size = group_segment_size;
   packet.kernel_object = kernel_object;
   packet.kernarg_address = kernarg_address;
   packet.completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
@@ -168,6 +171,22 @@ std::uint64_t KfdQueue::submit_kernel(
   hsa_signal_store_screlease(impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(index));
 
   return index;
+}
+
+std::uint64_t KfdQueue::submit_kernel(
+    const KfdKernel& kernel,
+    std::uint64_t kernarg_address,
+    std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
+    std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
+    KfdFence* completion_fence) {
+  if (!kernel.is_valid()) return 0;
+  return submit_kernel(
+      kernel.kernel_object(),
+      kernarg_address,
+      grid_x, grid_y, grid_z,
+      block_x, block_y, block_z,
+      completion_fence,
+      kernel.group_segment_size());
 }
 
 } // namespace metaflux::backend::amdgpu_native

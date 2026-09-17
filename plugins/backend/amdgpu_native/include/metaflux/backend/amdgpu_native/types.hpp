@@ -20,6 +20,8 @@ enum class AmdgpuStatus : std::int32_t {
   ErrorInvalidArg = 9,
   ErrorTimeout = 10,
   ErrorHardwareFault = 11,
+  ErrorKernelLoad = 12,
+  ErrorKernelNotFound = 13,
 };
 
 [[nodiscard]] inline const char* status_string(AmdgpuStatus status) noexcept {
@@ -36,6 +38,8 @@ enum class AmdgpuStatus : std::int32_t {
     case AmdgpuStatus::ErrorInvalidArg: return "Invalid argument provided";
     case AmdgpuStatus::ErrorTimeout: return "Operation timed out";
     case AmdgpuStatus::ErrorHardwareFault: return "Hardware execution reported fault";
+    case AmdgpuStatus::ErrorKernelLoad: return "Failed to load HSA kernel code object";
+    case AmdgpuStatus::ErrorKernelNotFound: return "Kernel symbol not found in code object";
   }
   return "Unknown error";
 }

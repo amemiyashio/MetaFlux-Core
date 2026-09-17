@@ -22,6 +22,7 @@ add_library(
   src/memory.cpp
   src/fence.cpp
   src/queue.cpp
+  src/kernel.cpp
 )
 add_library(MetaFlux::AmdgpuNativeBackend ALIAS metaflux_amdgpu_native_backend)
 

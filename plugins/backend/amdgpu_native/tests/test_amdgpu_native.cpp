@@ -1,8 +1,10 @@
 #include "metaflux/backend/amdgpu_native/device.hpp"
 #include "metaflux/backend/amdgpu_native/fence.hpp"
+#include "metaflux/backend/amdgpu_native/kernel.hpp"
 #include "metaflux/backend/amdgpu_native/memory.hpp"
 #include "metaflux/backend/amdgpu_native/queue.hpp"
 #include "metaflux/backend/amdgpu_native/types.hpp"
+#include "test_kernel_fixture.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -132,7 +134,48 @@ int main() {
               static_cast<unsigned long long>(fence.elapsed_nanoseconds()));
   assert(queue.write_dispatch_id() >= 1);
 
-  // 6. Zero Mesa / Zero Vulkan Guarantee Check
+  // 6. Native GFX1103 Code Object & KfdKernel Loading and Execution
+  KfdKernel kernel;
+  status = kernel.load_from_memory(
+      device, g_test_fill_kernel_hsaco, sizeof(g_test_fill_kernel_hsaco), "fill_kernel");
+  assert(status == AmdgpuStatus::Success);
+  assert(kernel.is_valid());
+  assert(kernel.kernel_object() != 0);
+  std::printf("KfdKernel loaded successfully: symbol=%s, kernel_object=0x%llx\n",
+              kernel.symbol_name().c_str(),
+              static_cast<unsigned long long>(kernel.kernel_object()));
+
+  // Allocate output buffer (64 uints = 256 bytes) and kernarg buffer
+  auto out_buf = pool.allocate_shared_host(64 * sizeof(std::uint32_t));
+  assert(out_buf != nullptr);
+  std::memset(out_buf->cpu_ptr(), 0, 64 * sizeof(std::uint32_t));
+
+  auto kernarg_buf = pool.allocate_kernarg(sizeof(std::uint64_t));
+  assert(kernarg_buf != nullptr);
+  auto out_va = out_buf->gpu_va();
+  std::memcpy(kernarg_buf->cpu_ptr(), &out_va, sizeof(out_va));
+
+  // Reset fence and dispatch kernel
+  fence.reset(1);
+  std::uint64_t kernel_dispatch_id = queue.submit_kernel(
+      kernel, kernarg_buf->gpu_va(), 64, 1, 1, 64, 1, 1, &fence);
+  assert(kernel_dispatch_id > 0);
+  std::printf("Dispatched native kernel via 0-syscall MMIO doorbell write: dispatch_id=%llu\n",
+              static_cast<unsigned long long>(kernel_dispatch_id));
+
+  completed = fence.wait_equal(0, std::chrono::milliseconds(500));
+  assert(completed);
+  std::printf("Hardware executed native kernel in %llu ns\n",
+              static_cast<unsigned long long>(fence.elapsed_nanoseconds()));
+
+  // Verify bit-exact output
+  auto* out_words = static_cast<const std::uint32_t*>(out_buf->cpu_ptr());
+  for (std::size_t i = 0; i < 64; ++i) {
+    assert(out_words[i] == 0x5A5A5A5AU);
+  }
+  std::printf("Bit-exact Verification: All 64 output elements match expected 0x5A5A5A5A.\n");
+
+  // 7. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   assert(clean_closure);
   std::printf("Mesa-Free Verification: Confirmed 0 Vulkan/Mesa/RADV libraries loaded in address space.\n");

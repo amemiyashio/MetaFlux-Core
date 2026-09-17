@@ -100,6 +100,7 @@ struct KfdMemoryPool::Impl {
   hsa_agent_t gpu_agent{0};
   hsa_region_t host_region{0};
   hsa_region_t gpu_region{0};
+  hsa_region_t kernarg_region{0};
   std::uint32_t gpu_id = 0;
   std::mutex mutex;
 };
@@ -118,7 +119,7 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
   impl_->gpu_agent = hsa_agent_t{device.agent_handle()};
   impl_->gpu_id = device.info().gpu_id;
 
-  // Discover host (fine-grained) and gpu (coarse-grained) memory regions
+  // Discover host (fine-grained), gpu (coarse-grained), and kernarg memory regions
   hsa_agent_iterate_regions(impl_->gpu_agent, [](hsa_region_t region, void* data) -> hsa_status_t {
     auto* self = static_cast<KfdMemoryPool::Impl*>(data);
     hsa_region_segment_t segment;
@@ -129,6 +130,9 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
     hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &flags);
 
     if (alloc_allowed && segment == HSA_REGION_SEGMENT_GLOBAL) {
+      if ((flags & HSA_REGION_GLOBAL_FLAG_KERNARG) && self->kernarg_region.handle == 0) {
+        self->kernarg_region = region;
+      }
       if (flags & HSA_REGION_GLOBAL_FLAG_FINE_GRAINED) {
         if (self->host_region.handle == 0) {
           self->host_region = region;
@@ -162,6 +166,7 @@ void KfdMemoryPool::shutdown() noexcept {
     impl_->gpu_agent = {0};
     impl_->host_region = {0};
     impl_->gpu_region = {0};
+    impl_->kernarg_region = {0};
     impl_->gpu_id = 0;
   }
 }
@@ -199,6 +204,21 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_gpu_local(std::size_t size) {
 
 std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_executable(std::size_t size) {
   return allocate_buffer(size, 0, true);
+}
+
+std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
+  if (size == 0) return nullptr;
+  hsa_region_t target_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
+  if (target_region.handle == 0) return nullptr;
+
+  void* ptr = nullptr;
+  hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
+  if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
+    return nullptr;
+  }
+
+  auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+  return std::make_shared<KfdBuffer>(1, gpu_va, ptr, size, 0, -1, impl_->gpu_id);
 }
 
 } // namespace metaflux::backend::amdgpu_native
