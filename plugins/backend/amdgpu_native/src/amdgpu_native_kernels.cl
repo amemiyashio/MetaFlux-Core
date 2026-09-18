@@ -485,27 +485,43 @@ void gemm_wmma_256_core(
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+    if (epilogue_mode == 0) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
-            __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
-            const float b_val = (bias != 0 && epilogue_mode != 0) ? bias[out_col] : 0.0f;
-            const ulong n_step = (ulong)n;
+        for (int i = 0; i < 4; ++i) {
+            const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
             #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                float val = acc[i][j][e] + b_val;
-                if (epilogue_mode == 2) {
-                    val = relu_f32(val);
-                } else if (epilogue_mode == 3) {
-                    val = silu_f32(val);
-                } else if (epilogue_mode == 4) {
-                    val = gelu_f32(val);
+            for (int j = 0; j < 4; ++j) {
+                const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
+                __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
                 }
-                *c_ptr = val;
-                c_ptr += n_step;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
+                __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+                const float b_val = (bias != 0) ? bias[out_col] : 0.0f;
+                const ulong n_step = (ulong)n;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float val = acc[i][j][e] + b_val;
+                    if (epilogue_mode == 2) {
+                        val = relu_f32(val);
+                    } else if (epilogue_mode == 3) {
+                        val = silu_f32(val);
+                    } else if (epilogue_mode == 4) {
+                        val = gelu_f32(val);
+                    }
+                    *c_ptr = val;
+                    c_ptr += n_step;
+                }
             }
         }
     }
@@ -1359,6 +1375,7 @@ void gemv_w4a16_split_k(
     const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
 
     __local _Float16 lds_a[1024];
+    __local float lds_group_sum_a[8];
 
     float acc = 0.0f;
 
@@ -1368,15 +1385,34 @@ void gemv_w4a16_split_k(
         const uint chunk_len = chunk_end - chunk_start;
 
         const uint a_base_idx = chunk_start + tid * 4U;
+        float my_a_sum = 0.0f;
         if (a_base_idx + 3U < chunk_end) {
             *(__local short4*)(&lds_a[tid * 4U]) = *(__global const short4*)(a + a_base_idx);
+            my_a_sum = (float)lds_a[tid * 4U] + (float)lds_a[tid * 4U + 1] + (float)lds_a[tid * 4U + 2] + (float)lds_a[tid * 4U + 3];
         } else {
             #pragma unroll
             for (uint p = 0; p < 4U; ++p) {
                 uint a_idx = a_base_idx + p;
-                lds_a[tid * 4U + p] = (a_idx < chunk_end) ? *(__global const _Float16*)(a + a_idx) : 0.0f;
+                if (a_idx < chunk_end) {
+                    _Float16 val = *(__global const _Float16*)(a + a_idx);
+                    lds_a[tid * 4U + p] = val;
+                    my_a_sum += (float)val;
+                } else {
+                    lds_a[tid * 4U + p] = 0.0f;
+                }
             }
         }
+
+        const uint lane = tid & 31U;
+        const uint warp = tid >> 5U;
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            my_a_sum += as_float(__builtin_amdgcn_ds_bpermute((lane ^ (uint)mask) << 2, as_int(my_a_sum)));
+        }
+        if (lane == 0U) {
+            lds_group_sum_a[warp] = my_a_sum;
+        }
+
         __builtin_amdgcn_s_barrier();
 
         if (col < n) {
@@ -1384,14 +1420,15 @@ void gemv_w4a16_split_k(
                 const uint g_end = (g_start + group_size < chunk_end) ? (g_start + group_size) : chunk_end;
                 const uint g_len = g_end - g_start;
                 const uint g_words = (g_len + 7U) / 8U;
+                const uint g_idx = (g_start - chunk_start) / group_size;
 
                 const ulong s_idx = (group_size > 0U) ?
                     ((ulong)(g_start / group_size) * (ulong)n + (ulong)col) : (ulong)col;
                 float sc = (scales != 0) ? (float)(*(__global const _Float16*)(scales + s_idx)) : 1.0f;
                 float z = (zeros != 0) ? (float)(*(__global const _Float16*)(zeros + s_idx)) : 8.0f;
+                float g_sum_a = (g_idx < 8U) ? lds_group_sum_a[g_idx] : 0.0f;
 
                 float g_acc = 0.0f;
-                float g_asum = 0.0f;
 
                 #pragma unroll 4
                 for (uint gw = 0; gw < g_words; ++gw) {
@@ -1400,17 +1437,24 @@ void gemv_w4a16_split_k(
                     const uint packed_val = b_packed[b_idx];
                     const uint elem_base = cur_k - chunk_start;
 
-                    #pragma unroll 8
-                    for (uint bit = 0; bit < 8U; ++bit) {
-                        if ((cur_k + bit) < k && (elem_base + bit) < chunk_len) {
+                    if (cur_k + 7U < k && elem_base + 7U < chunk_len) {
+                        #pragma unroll 8
+                        for (uint bit = 0; bit < 8U; ++bit) {
                             uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
                             float a_val = (float)lds_a[elem_base + bit];
                             g_acc += a_val * (float)nibble;
-                            g_asum += a_val;
+                        }
+                    } else {
+                        for (uint bit = 0; bit < 8U; ++bit) {
+                            if ((cur_k + bit) < k && (elem_base + bit) < chunk_len) {
+                                uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
+                                float a_val = (float)lds_a[elem_base + bit];
+                                g_acc += a_val * (float)nibble;
+                            }
                         }
                     }
                 }
-                acc += (g_acc - z * g_asum) * sc;
+                acc += (g_acc - z * g_sum_a) * sc;
             }
         }
         __builtin_amdgcn_s_barrier();
@@ -1483,17 +1527,24 @@ void gemv_w8a16_split_k(
 
                     char4 sbytes = as_char4(packed_val);
 
-                    if (gw * 4U + 0U < g_len && cur_k + 0U < k) {
+                    if (cur_k + 3U < k && elem_base + 3U < chunk_len) {
                         g_acc += (float)lds_a[elem_base + 0U] * (float)sbytes.x;
-                    }
-                    if (gw * 4U + 1U < g_len && cur_k + 1U < k) {
                         g_acc += (float)lds_a[elem_base + 1U] * (float)sbytes.y;
-                    }
-                    if (gw * 4U + 2U < g_len && cur_k + 2U < k) {
                         g_acc += (float)lds_a[elem_base + 2U] * (float)sbytes.z;
-                    }
-                    if (gw * 4U + 3U < g_len && cur_k + 3U < k) {
                         g_acc += (float)lds_a[elem_base + 3U] * (float)sbytes.w;
+                    } else {
+                        if (gw * 4U + 0U < g_len && cur_k + 0U < k) {
+                            g_acc += (float)lds_a[elem_base + 0U] * (float)sbytes.x;
+                        }
+                        if (gw * 4U + 1U < g_len && cur_k + 1U < k) {
+                            g_acc += (float)lds_a[elem_base + 1U] * (float)sbytes.y;
+                        }
+                        if (gw * 4U + 2U < g_len && cur_k + 2U < k) {
+                            g_acc += (float)lds_a[elem_base + 2U] * (float)sbytes.z;
+                        }
+                        if (gw * 4U + 3U < g_len && cur_k + 3U < k) {
+                            g_acc += (float)lds_a[elem_base + 3U] * (float)sbytes.w;
+                        }
                     }
                 }
                 acc += g_acc * sc;
