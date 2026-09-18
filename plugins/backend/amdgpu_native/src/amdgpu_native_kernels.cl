@@ -1374,35 +1374,35 @@ void gemv_w4a16_split_k(
         __builtin_amdgcn_s_barrier();
 
         if (col < n) {
-            const uint words_in_chunk = (chunk_len + 7U) / 8U;
-            #pragma unroll 4
-            for (uint w = 0; w < words_in_chunk; ++w) {
-                const uint cur_k = chunk_start + w * 8U;
-                const ulong b_idx = (ulong)(cur_k / 8U) * (ulong)n + (ulong)col;
-                const uint packed_val = b_packed[b_idx];
+            for (uint g_start = chunk_start; g_start < chunk_end; g_start += group_size) {
+                const uint g_end = (g_start + group_size < chunk_end) ? (g_start + group_size) : chunk_end;
+                const uint g_len = g_end - g_start;
+                const uint g_words = (g_len + 7U) / 8U;
 
-                float sc = 1.0f;
-                if (scales != 0) {
-                    const ulong s_idx = (group_size > 0U) ?
-                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
-                    sc = (float)(*(__global const _Float16*)(scales + s_idx));
-                }
-                float z = 8.0f;
-                if (zeros != 0) {
-                    const ulong z_idx = (group_size > 0U) ?
-                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
-                    z = (float)(*(__global const _Float16*)(zeros + z_idx));
-                }
+                const ulong s_idx = (group_size > 0U) ?
+                    ((ulong)(g_start / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                float sc = (scales != 0) ? (float)(*(__global const _Float16*)(scales + s_idx)) : 1.0f;
+                float z = (zeros != 0) ? (float)(*(__global const _Float16*)(zeros + s_idx)) : 8.0f;
 
-                #pragma unroll
-                for (uint bit = 0; bit < 8U; ++bit) {
-                    const uint elem_k = w * 8U + bit;
-                    if (elem_k < chunk_len && (cur_k + bit) < k) {
-                        uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
-                        float w_val = ((float)nibble - z) * sc;
-                        acc += (float)lds_a[elem_k] * w_val;
+                float g_acc = 0.0f;
+
+                #pragma unroll 4
+                for (uint gw = 0; gw < g_words; ++gw) {
+                    const uint cur_k = g_start + gw * 8U;
+                    const ulong b_idx = (ulong)(cur_k / 8U) * (ulong)n + (ulong)col;
+                    const uint packed_val = b_packed[b_idx];
+                    const uint elem_base = cur_k - chunk_start;
+
+                    #pragma unroll 8
+                    for (uint bit = 0; bit < 8U; ++bit) {
+                        if ((cur_k + bit) < k && (elem_base + bit) < chunk_len) {
+                            uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
+                            float a_val = (float)lds_a[elem_base + bit];
+                            g_acc += a_val * ((float)nibble - z);
+                        }
                     }
                 }
+                acc += g_acc * sc;
             }
         }
         __builtin_amdgcn_s_barrier();
@@ -1454,34 +1454,40 @@ void gemv_w8a16_split_k(
         __builtin_amdgcn_s_barrier();
 
         if (col < n) {
-            const uint words_in_chunk = (chunk_len + 3U) / 4U;
-            #pragma unroll 4
-            for (uint w = 0; w < words_in_chunk; ++w) {
-                const uint cur_k = chunk_start + w * 4U;
-                const ulong b_idx = (ulong)(cur_k / 4U) * (ulong)n + (ulong)col;
-                const uint packed_val = b_packed[b_idx];
+            for (uint g_start = chunk_start; g_start < chunk_end; g_start += group_size) {
+                const uint g_end = (g_start + group_size < chunk_end) ? (g_start + group_size) : chunk_end;
+                const uint g_len = g_end - g_start;
+                const uint g_words = (g_len + 3U) / 4U;
 
-                float sc = 1.0f;
-                if (scales != 0) {
-                    const ulong s_idx = (group_size > 0U) ?
-                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
-                    sc = (float)(*(__global const _Float16*)(scales + s_idx));
-                }
+                const ulong s_idx = (group_size > 0U) ?
+                    ((ulong)(g_start / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                float sc = (scales != 0) ? (float)(*(__global const _Float16*)(scales + s_idx)) : 1.0f;
 
-                char4 sbytes = as_char4(packed_val);
+                float g_acc = 0.0f;
 
-                if (w * 4U + 0U < chunk_len && cur_k + 0U < k) {
-                    acc += (float)lds_a[w * 4U + 0U] * ((float)sbytes.x * sc);
+                #pragma unroll 4
+                for (uint gw = 0; gw < g_words; ++gw) {
+                    const uint cur_k = g_start + gw * 4U;
+                    const ulong b_idx = (ulong)(cur_k / 4U) * (ulong)n + (ulong)col;
+                    const uint packed_val = b_packed[b_idx];
+                    const uint elem_base = cur_k - chunk_start;
+
+                    char4 sbytes = as_char4(packed_val);
+
+                    if (gw * 4U + 0U < g_len && cur_k + 0U < k) {
+                        g_acc += (float)lds_a[elem_base + 0U] * (float)sbytes.x;
+                    }
+                    if (gw * 4U + 1U < g_len && cur_k + 1U < k) {
+                        g_acc += (float)lds_a[elem_base + 1U] * (float)sbytes.y;
+                    }
+                    if (gw * 4U + 2U < g_len && cur_k + 2U < k) {
+                        g_acc += (float)lds_a[elem_base + 2U] * (float)sbytes.z;
+                    }
+                    if (gw * 4U + 3U < g_len && cur_k + 3U < k) {
+                        g_acc += (float)lds_a[elem_base + 3U] * (float)sbytes.w;
+                    }
                 }
-                if (w * 4U + 1U < chunk_len && cur_k + 1U < k) {
-                    acc += (float)lds_a[w * 4U + 1U] * ((float)sbytes.y * sc);
-                }
-                if (w * 4U + 2U < chunk_len && cur_k + 2U < k) {
-                    acc += (float)lds_a[w * 4U + 2U] * ((float)sbytes.z * sc);
-                }
-                if (w * 4U + 3U < chunk_len && cur_k + 3U < k) {
-                    acc += (float)lds_a[w * 4U + 3U] * ((float)sbytes.w * sc);
-                }
+                acc += g_acc * sc;
             }
         }
         __builtin_amdgcn_s_barrier();
