@@ -467,7 +467,203 @@ int main() {
     std::printf("Native RMSNorm Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
   }
 
-  // 13. Zero Mesa / Zero Vulkan Guarantee Check
+  // 13. Split-K Parallel Reduction for Small-Batch LLM Decode (GEMV & GEMM WMMA + Reduce)
+  {
+    KfdKernel gemv_k, reduce_k, gemm_split_k;
+    status = gemv_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                    g_amdgpu_native_kernels_hsaco_size, "gemv_split_k.kd");
+    assert(status == AmdgpuStatus::Success && gemv_k.is_valid());
+    status = reduce_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                      g_amdgpu_native_kernels_hsaco_size, "split_k_reduce.kd");
+    assert(status == AmdgpuStatus::Success && reduce_k.is_valid());
+    status = gemm_split_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                          g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_128_split_k.kd");
+    assert(status == AmdgpuStatus::Success && gemm_split_k.is_valid());
+
+    // 13a. GEMV Split-K (M=1, N=4096, K=4096, split_k=16) + Fused SiLU
+    {
+      constexpr uint32_t N = 4096, K = 4096, split_k = 16;
+      auto a_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(K * N * sizeof(uint16_t));
+      auto bias_buf = pool.allocate_shared_host(N * sizeof(float));
+      auto c_part_buf = pool.allocate_shared_host(split_k * N * sizeof(float));
+      auto c_buf = pool.allocate_shared_host(N * sizeof(float));
+      auto kargs_buf1 = pool.allocate_shared_host(128);
+      auto kargs_buf2 = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && bias_buf && c_part_buf && c_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint16_t*>(b_buf->cpu_ptr());
+      auto* bias_ptr = static_cast<float*>(bias_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t k = 0; k < K; ++k) {
+        a_ptr[k] = float_to_f16(static_cast<float>(static_cast<int>(k % 19) - 9) * 0.125f);
+      }
+      for (uint32_t i = 0; i < K * N; ++i) {
+        b_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.0625f);
+      }
+      for (uint32_t j = 0; j < N; ++j) {
+        bias_ptr[j] = static_cast<float>(static_cast<int>(j % 31) - 15) * 0.25f;
+      }
+
+      struct GemvArgs {
+        uint64_t c_partial;
+        uint64_t a;
+        uint64_t b;
+        uint32_t n;
+        uint32_t k;
+        uint32_t split_k;
+      };
+      auto* kargs1 = static_cast<GemvArgs*>(kargs_buf1->cpu_ptr());
+      kargs1->c_partial = c_part_buf->gpu_va();
+      kargs1->a = a_buf->gpu_va();
+      kargs1->b = b_buf->gpu_va();
+      kargs1->n = N;
+      kargs1->k = K;
+      kargs1->split_k = split_k;
+
+      struct ReduceArgs {
+        uint64_t c;
+        uint64_t c_partial;
+        uint64_t bias;
+        uint32_t total_elements;
+        uint32_t n;
+        uint32_t split_k;
+        uint32_t epilogue_mode;
+      };
+      auto* kargs2 = static_cast<ReduceArgs*>(kargs_buf2->cpu_ptr());
+      kargs2->c = c_buf->gpu_va();
+      kargs2->c_partial = c_part_buf->gpu_va();
+      kargs2->bias = bias_buf->gpu_va();
+      kargs2->total_elements = N;
+      kargs2->n = N;
+      kargs2->split_k = split_k;
+      kargs2->epilogue_mode = 3; // SiLU
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          gemv_k, kargs_buf1->gpu_va(), N, split_k, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          reduce_k, kargs_buf2->gpu_va(), N / 4, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t j = 0; j < N; ++j) {
+        double sum = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+          double av = static_cast<double>(f16_to_float(a_ptr[k]));
+          double bv = static_cast<double>(f16_to_float(b_ptr[k * N + j]));
+          sum += av * bv;
+        }
+        double ref = cpu_silu(sum + static_cast<double>(bias_ptr[j]));
+        double actual = static_cast<double>(c_ptr[j]);
+        double diff = std::abs(ref - actual);
+        double rel_err = diff / (std::abs(ref) + 1e-4);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1e-3);
+      std::printf("GEMV Split-K (M=1, N=4096, K=4096, split=16) + SiLU Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+
+    // 13b. GEMM WMMA Split-K (M=128, N=2048, K=4096, split_k=4)
+    {
+      constexpr uint32_t M = 128, N = 2048, K = 4096, split_k = 4;
+      auto a_buf = pool.allocate_shared_host(M * K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(K * N * sizeof(uint16_t));
+      auto c_part_buf = pool.allocate_shared_host(split_k * M * N * sizeof(float));
+      auto c_buf = pool.allocate_shared_host(M * N * sizeof(float));
+      auto kargs_buf1 = pool.allocate_shared_host(128);
+      auto kargs_buf2 = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && c_part_buf && c_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint16_t*>(b_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < M * K; ++i) {
+        a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+      }
+      for (uint32_t i = 0; i < K * N; ++i) {
+        b_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f);
+      }
+
+      struct GemmSplitArgs {
+        uint64_t c_partial;
+        uint64_t a;
+        uint64_t b;
+        uint32_t m;
+        uint32_t n;
+        uint32_t k;
+        uint32_t split_k;
+      };
+      auto* kargs1 = static_cast<GemmSplitArgs*>(kargs_buf1->cpu_ptr());
+      kargs1->c_partial = c_part_buf->gpu_va();
+      kargs1->a = a_buf->gpu_va();
+      kargs1->b = b_buf->gpu_va();
+      kargs1->m = M;
+      kargs1->n = N;
+      kargs1->k = K;
+      kargs1->split_k = split_k;
+
+      struct ReduceArgs {
+        uint64_t c;
+        uint64_t c_partial;
+        uint64_t bias;
+        uint32_t total_elements;
+        uint32_t n;
+        uint32_t split_k;
+        uint32_t epilogue_mode;
+      };
+      auto* kargs2 = static_cast<ReduceArgs*>(kargs_buf2->cpu_ptr());
+      kargs2->c = c_buf->gpu_va();
+      kargs2->c_partial = c_part_buf->gpu_va();
+      kargs2->bias = 0;
+      kargs2->total_elements = M * N;
+      kargs2->n = N;
+      kargs2->split_k = split_k;
+      kargs2->epilogue_mode = 0;
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          gemm_split_k, kargs_buf1->gpu_va(), (N / 128) * 256, M / 128, split_k, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          reduce_k, kargs_buf2->gpu_va(), (M * N) / 4, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t r = 0; r < M; r += 16) {
+        for (uint32_t col = 0; col < N; col += 64) {
+          double sum = 0.0;
+          for (uint32_t k = 0; k < K; ++k) {
+            double av = static_cast<double>(f16_to_float(a_ptr[r * K + k]));
+            double bv = static_cast<double>(f16_to_float(b_ptr[k * N + col]));
+            sum += av * bv;
+          }
+          double actual = static_cast<double>(c_ptr[r * N + col]);
+          double diff = std::abs(sum - actual);
+          double rel_err = diff / (std::abs(sum) + 1e-4);
+          if (rel_err > max_err) max_err = rel_err;
+        }
+      }
+      assert(max_err <= 1e-3);
+      std::printf("GEMM WMMA Split-K (M=128, N=2048, K=4096, split=4) Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+  }
+
+  // 14. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

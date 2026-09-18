@@ -682,6 +682,7 @@ void gemm_wmma_128_core(
     __global const float *bias,
     uint m, uint n, uint k,
     const uint epilogue_mode,
+    const uint split_k,
     __local short* lds_a,
     __local short* lds_b) {
 
@@ -735,7 +736,11 @@ void gemm_wmma_128_core(
     const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
     const uint b_sub_col = lane & 15;
 
-    const uint ktiles = k / BK128;
+    const uint split_idx = (split_k > 1U) ? __builtin_amdgcn_workgroup_id_z() : 0U;
+    const uint k_per_split = (split_k > 1U) ? (((k + split_k - 1U) / split_k + 31U) & ~31U) : k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+    const uint ktiles = (k_end > k_start) ? ((k_end - k_start) / BK128) : 0U;
 
     const uint lds_b_base = (uint)(uintptr_t)&lds_b[warp_n + b_sub_col];
 
@@ -763,7 +768,7 @@ void gemm_wmma_128_core(
         const uint load_idx = tid + pass * 256;
         const uint load_row = load_idx / (BK128 / 8);
         const uint load_col = (load_idx % (BK128 / 8)) << 3;
-        const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)load_col;
+        const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(k_start + load_col);
         a_ptr[pass] = (__global const short8*)(a + global_a_idx);
     }
 
@@ -773,7 +778,7 @@ void gemm_wmma_128_core(
         const uint load_idx = tid + pass * 256;
         const uint b_k = load_idx / (BN128 / 8);
         const uint b_col = (load_idx % (BN128 / 8)) << 3;
-        const ulong global_b_idx = (ulong)b_k * (ulong)n + (ulong)(block_col + b_col);
+        const ulong global_b_idx = (ulong)(k_start + b_k) * (ulong)n + (ulong)(block_col + b_col);
         b_ptr[pass] = (__global const short8*)(b + global_b_idx);
     }
 
@@ -982,10 +987,11 @@ void gemm_wmma_128_core(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+        __global float* c_base = (split_k > 1U) ? (c + (ulong)split_idx * ((ulong)m * (ulong)n)) : c;
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
-            __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+            __global float* c_ptr = c_base + (ulong)row_base * (ulong)n + (ulong)out_col;
             const float b_val = (bias != 0 && epilogue_mode != 0) ? bias[out_col] : 0.0f;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -1011,7 +1017,7 @@ void gemm_wmma_128(
     uint m, uint n, uint k) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_128_core(c, a, b, 0, m, n, k, 0, lds_a, lds_b);
+    gemm_wmma_128_core(c, a, b, 0, m, n, k, 0, 1U, lds_a, lds_b);
 }
 
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
@@ -1023,7 +1029,7 @@ void gemm_wmma_128_bias(
     uint m, uint n, uint k) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_128_core(c, a, b, bias, m, n, k, 1, lds_a, lds_b);
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 1, 1U, lds_a, lds_b);
 }
 
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
@@ -1035,7 +1041,7 @@ void gemm_wmma_128_bias_relu(
     uint m, uint n, uint k) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_128_core(c, a, b, bias, m, n, k, 2, lds_a, lds_b);
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 2, 1U, lds_a, lds_b);
 }
 
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
@@ -1047,7 +1053,7 @@ void gemm_wmma_128_bias_silu(
     uint m, uint n, uint k) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_128_core(c, a, b, bias, m, n, k, 3, lds_a, lds_b);
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 3, 1U, lds_a, lds_b);
 }
 
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
@@ -1059,7 +1065,7 @@ void gemm_wmma_128_bias_gelu(
     uint m, uint n, uint k) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_128_core(c, a, b, bias, m, n, k, 4, lds_a, lds_b);
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 4, 1U, lds_a, lds_b);
 }
 
 
@@ -1102,5 +1108,145 @@ void rmsnorm_f32(
             val *= gamma[i];
         }
         row_y[i] = val;
+    }
+}
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const short *b,
+    uint m, uint n, uint k,
+    uint split_k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c_partial, a, b, 0, m, n, k, 0, split_k, lds_a, lds_b);
+}
+
+// Split-K GEMV for M=1 decode phase
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const short *b,
+    uint n,
+    uint k,
+    uint split_k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    __local _Float16 lds_a[1024];
+
+    float acc = 0.0f;
+
+    for (uint chunk_start = k_start; chunk_start < k_end; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k_end) ? next_chunk : k_end;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            #pragma unroll 4
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                _Float16 b_val = *(__global const _Float16*)(b + (ulong)(chunk_start + i) * (ulong)n + col);
+                acc += (float)a_val * (float)b_val;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        c_partial[(ulong)split_idx * (ulong)n + (ulong)col] = acc;
+    }
+}
+
+// Split-K Vectorized Reduction Kernel with Epilogue Fusion
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void split_k_reduce(
+    __global float *c,
+    __global const float *c_partial,
+    __global const float *bias,
+    uint total_elements,
+    uint n,
+    uint split_k,
+    uint epilogue_mode) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + tid) * 4U;
+
+    if (gid + 3U < total_elements) {
+        float4 sum = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll 4
+        for (uint s = 0; s < split_k; ++s) {
+            ulong off = (ulong)s * (ulong)total_elements + (ulong)gid;
+            sum += *(__global const float4*)(c_partial + off);
+        }
+
+        if (bias != 0 && epilogue_mode != 0) {
+            uint col = gid % n;
+            float4 b_val;
+            if (col + 3U < n) {
+                b_val = *(__global const float4*)(bias + col);
+            } else {
+                b_val.x = bias[col];
+                b_val.y = (col + 1U < n) ? bias[col + 1U] : 0.0f;
+                b_val.z = (col + 2U < n) ? bias[col + 2U] : 0.0f;
+                b_val.w = (col + 3U < n) ? bias[col + 3U] : 0.0f;
+            }
+            sum += b_val;
+        }
+
+        if (epilogue_mode == 2) {
+            sum.x = relu_f32(sum.x);
+            sum.y = relu_f32(sum.y);
+            sum.z = relu_f32(sum.z);
+            sum.w = relu_f32(sum.w);
+        } else if (epilogue_mode == 3) {
+            sum.x = silu_f32(sum.x);
+            sum.y = silu_f32(sum.y);
+            sum.z = silu_f32(sum.z);
+            sum.w = silu_f32(sum.w);
+        } else if (epilogue_mode == 4) {
+            sum.x = gelu_f32(sum.x);
+            sum.y = gelu_f32(sum.y);
+            sum.z = gelu_f32(sum.z);
+            sum.w = gelu_f32(sum.w);
+        }
+
+        *(__global float4*)(c + gid) = sum;
+    } else {
+        for (uint i = gid; i < total_elements && i < gid + 4U; ++i) {
+            float sum = 0.0f;
+            for (uint s = 0; s < split_k; ++s) {
+                sum += c_partial[(ulong)s * (ulong)total_elements + (ulong)i];
+            }
+            if (bias != 0 && epilogue_mode != 0) {
+                sum += bias[i % n];
+            }
+            if (epilogue_mode == 2) {
+                sum = relu_f32(sum);
+            } else if (epilogue_mode == 3) {
+                sum = silu_f32(sum);
+            } else if (epilogue_mode == 4) {
+                sum = gelu_f32(sum);
+            }
+            c[i] = sum;
+        }
     }
 }

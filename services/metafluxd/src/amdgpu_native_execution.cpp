@@ -39,6 +39,9 @@ struct AmdgpuNativeKernelModule::State final {
     GemmWmmaBiasSilu,
     GemmWmmaBiasGelu,
     RmsNormF32,
+    GemvSplitK,
+    GemmWmmaSplitK,
+    SplitKReduce,
     ElementwiseAddI32,
     ElementwiseAddF32,
     ElementwiseAddF16,
@@ -190,6 +193,16 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
              kernel.name == "rmsnorm_f32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32;
     symbol = "rmsnorm_f32.kd";
+  } else if (kernel.name.find("gemv_split_k") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemvSplitK;
+    symbol = "gemv_split_k.kd";
+  } else if (kernel.name.find("gemm_wmma_128_split_k") != std::string::npos ||
+             kernel.name.find("gemm_split_k") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaSplitK;
+    symbol = "gemm_wmma_128_split_k.kd";
+  } else if (kernel.name.find("split_k_reduce") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::SplitKReduce;
+    symbol = "split_k_reduce.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_I32_V1 ||
              kernel.name == "elementwise_add_i32" ||
              kernel.name.find("positive_add_copy") != std::string::npos) {
@@ -512,6 +525,150 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: RMSNorm queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemvSplitK) {
+    if (buffers.size() < 3) {
+      diagnostic = "amdgpu_native launch: GEMV Split-K requires at least 3 buffers";
+      return false;
+    }
+    struct GemvArgs {
+      std::uint64_t c_partial;
+      std::uint64_t a;
+      std::uint64_t b;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t split_k;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemvArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t N = grid_x > 0 ? grid_x : 4096U;
+    std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+    std::uint32_t split_k = grid_z > 0 ? grid_z : 16U;
+
+    auto* kargs = static_cast<GemvArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->c_partial = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->b = effective_gpu_vas[2];
+    kargs->n = N;
+    kargs->k = K;
+    kargs->split_k = split_k;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        N, split_k, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: GEMV Split-K queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaSplitK) {
+    if (buffers.size() < 3) {
+      diagnostic = "amdgpu_native launch: GEMM Split-K requires at least 3 buffers";
+      return false;
+    }
+    struct GemmSplitArgs {
+      std::uint64_t c_partial;
+      std::uint64_t a;
+      std::uint64_t b;
+      std::uint32_t m;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t split_k;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemmSplitArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t M = grid_y > 0 ? grid_y : 128U;
+    std::uint32_t N = grid_x > 0 ? grid_x : 4096U;
+    std::uint32_t K = element_count > 0 ? element_count : 4096U;
+    std::uint32_t split_k = grid_z > 0 ? grid_z : 4U;
+
+    auto* kargs = static_cast<GemmSplitArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->c_partial = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->b = effective_gpu_vas[2];
+    kargs->m = M;
+    kargs->n = N;
+    kargs->k = K;
+    kargs->split_k = split_k;
+
+    const std::uint32_t gx = ((N + 127U) / 128U) * 256U;
+    const std::uint32_t gy = (M + 127U) / 128U;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, gy, split_k,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: GEMM Split-K queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::SplitKReduce) {
+    if (buffers.size() < 2) {
+      diagnostic = "amdgpu_native launch: Split-K Reduce requires at least 2 buffers";
+      return false;
+    }
+    struct ReduceArgs {
+      std::uint64_t c;
+      std::uint64_t c_partial;
+      std::uint64_t bias;
+      std::uint32_t total_elements;
+      std::uint32_t n;
+      std::uint32_t split_k;
+      std::uint32_t epilogue_mode;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(ReduceArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t total_elements = grid_x > 0 ? grid_x : 4096U;
+    std::uint32_t N = grid_y > 0 ? grid_y : total_elements;
+    std::uint32_t split_k = grid_z > 0 ? grid_z : 16U;
+    std::uint32_t epilogue_mode = element_count;
+
+    auto* kargs = static_cast<ReduceArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->c = effective_gpu_vas[0];
+    kargs->c_partial = effective_gpu_vas[1];
+    kargs->bias = buffers.size() >= 3 ? effective_gpu_vas[2] : 0U;
+    kargs->total_elements = total_elements;
+    kargs->n = N;
+    kargs->split_k = split_k;
+    kargs->epilogue_mode = epilogue_mode;
+
+    const std::uint32_t num_threads = (total_elements + 3U) / 4U;
+    const std::uint32_t gx = ((num_threads + 255U) / 256U) * 256U;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: Split-K Reduce queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {
