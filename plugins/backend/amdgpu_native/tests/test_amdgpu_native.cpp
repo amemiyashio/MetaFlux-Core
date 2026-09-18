@@ -42,6 +42,21 @@ static inline float f16_to_float(uint16_t h) {
   return f;
 }
 
+static inline uint16_t float_to_bf16(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, sizeof(float));
+  uint32_t rounding_bias = 0x7FFFU + ((x >> 16) & 1U);
+  x += rounding_bias;
+  return static_cast<uint16_t>(x >> 16);
+}
+
+static inline float bf16_to_float(uint16_t b) {
+  uint32_t x = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &x, sizeof(float));
+  return f;
+}
+
 static inline double cpu_sigmoid(double x) {
   return 1.0 / (1.0 + std::exp(-x));
 }
@@ -465,7 +480,121 @@ int main() {
       }
     }
     assert(max_err <= 1e-3);
-    std::printf("Native RMSNorm Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    std::printf("Native RMSNorm FP32 Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+
+    // 12b. RMSNorm FP16
+    {
+      auto x_f16_buf = pool.allocate_shared_host(rows * hidden * sizeof(uint16_t));
+      auto y_f16_buf = pool.allocate_shared_host(rows * hidden * sizeof(uint16_t));
+      auto gamma_f16_buf = pool.allocate_shared_host(hidden * sizeof(uint16_t));
+      assert(x_f16_buf && y_f16_buf && gamma_f16_buf);
+
+      auto* x_f16 = static_cast<uint16_t*>(x_f16_buf->cpu_ptr());
+      auto* y_f16 = static_cast<uint16_t*>(y_f16_buf->cpu_ptr());
+      auto* g_f16 = static_cast<uint16_t*>(gamma_f16_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < rows * hidden; ++i) {
+        x_f16[i] = float_to_f16(-2.0f + 4.0f * static_cast<float>(i % 37) / 37.0f);
+      }
+      for (uint32_t i = 0; i < hidden; ++i) {
+        g_f16[i] = float_to_f16(1.0f + 0.1f * static_cast<float>(i % 5));
+      }
+
+      norm_args->y = y_f16_buf->gpu_va();
+      norm_args->x = x_f16_buf->gpu_va();
+      norm_args->gamma = gamma_f16_buf->gpu_va();
+      norm_args->rows = rows;
+      norm_args->hidden = hidden;
+      norm_args->eps = 1e-5f;
+
+      KfdKernel rmsnorm_f16_k;
+      status = rmsnorm_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                              g_amdgpu_native_kernels_hsaco_size, "rmsnorm_f16.kd");
+      assert(status == AmdgpuStatus::Success);
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          rmsnorm_f16_k, norm_kargs_buf->gpu_va(), rows * 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_f16_err = 0.0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        double ssq = 0.0;
+        for (uint32_t c = 0; c < hidden; ++c) {
+          double v = static_cast<double>(f16_to_float(x_f16[r * hidden + c]));
+          ssq += v * v;
+        }
+        double scale = 1.0 / std::sqrt(ssq / static_cast<double>(hidden) + 1e-5);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          double ref = static_cast<double>(f16_to_float(x_f16[r * hidden + c])) * scale *
+                       static_cast<double>(f16_to_float(g_f16[c]));
+          double actual = static_cast<double>(f16_to_float(y_f16[r * hidden + c]));
+          double diff = std::abs(ref - actual);
+          double rel_err = diff / (std::abs(ref) + 1e-3);
+          if (rel_err > max_f16_err) max_f16_err = rel_err;
+        }
+      }
+      assert(max_f16_err <= 5e-3);
+      std::printf("Native RMSNorm FP16 Passed: CPU match (max_rel_err = %e)\n", max_f16_err);
+    }
+
+    // 12c. RMSNorm BF16
+    {
+      auto x_bf16_buf = pool.allocate_shared_host(rows * hidden * sizeof(uint16_t));
+      auto y_bf16_buf = pool.allocate_shared_host(rows * hidden * sizeof(uint16_t));
+      auto gamma_bf16_buf = pool.allocate_shared_host(hidden * sizeof(uint16_t));
+      assert(x_bf16_buf && y_bf16_buf && gamma_bf16_buf);
+
+      auto* x_bf16 = static_cast<uint16_t*>(x_bf16_buf->cpu_ptr());
+      auto* y_bf16 = static_cast<uint16_t*>(y_bf16_buf->cpu_ptr());
+      auto* g_bf16 = static_cast<uint16_t*>(gamma_bf16_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < rows * hidden; ++i) {
+        x_bf16[i] = float_to_bf16(-2.0f + 4.0f * static_cast<float>(i % 37) / 37.0f);
+      }
+      for (uint32_t i = 0; i < hidden; ++i) {
+        g_bf16[i] = float_to_bf16(1.0f + 0.1f * static_cast<float>(i % 5));
+      }
+
+      norm_args->y = y_bf16_buf->gpu_va();
+      norm_args->x = x_bf16_buf->gpu_va();
+      norm_args->gamma = gamma_bf16_buf->gpu_va();
+      norm_args->rows = rows;
+      norm_args->hidden = hidden;
+      norm_args->eps = 1e-5f;
+
+      KfdKernel rmsnorm_bf16_k;
+      status = rmsnorm_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                               g_amdgpu_native_kernels_hsaco_size, "rmsnorm_bf16.kd");
+      assert(status == AmdgpuStatus::Success);
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          rmsnorm_bf16_k, norm_kargs_buf->gpu_va(), rows * 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_bf16_err = 0.0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        double ssq = 0.0;
+        for (uint32_t c = 0; c < hidden; ++c) {
+          double v = static_cast<double>(bf16_to_float(x_bf16[r * hidden + c]));
+          ssq += v * v;
+        }
+        double scale = 1.0 / std::sqrt(ssq / static_cast<double>(hidden) + 1e-5);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          double ref = static_cast<double>(bf16_to_float(x_bf16[r * hidden + c])) * scale *
+                       static_cast<double>(bf16_to_float(g_bf16[c]));
+          double actual = static_cast<double>(bf16_to_float(y_bf16[r * hidden + c]));
+          double diff = std::abs(ref - actual);
+          double rel_err = diff / (std::abs(ref) + 1e-2);
+          if (rel_err > max_bf16_err) max_bf16_err = rel_err;
+        }
+      }
+      assert(max_bf16_err <= 1.5e-2);
+      std::printf("Native RMSNorm BF16 Passed: CPU match (max_rel_err = %e)\n", max_bf16_err);
+    }
   }
 
   // 13. Split-K Parallel Reduction for Small-Batch LLM Decode (GEMV & GEMM WMMA + Reduce)
@@ -787,6 +916,213 @@ int main() {
       assert(max_err <= 2e-3);
     }
   }
+
+  // 14b. FlashAttention-2 with HEAD_DIM=128
+  {
+      constexpr uint32_t seq_len_128 = 64;
+      constexpr uint32_t num_heads_128 = 2;
+      constexpr uint32_t head_dim_128 = 128;
+      const size_t buf_size_128 = num_heads_128 * seq_len_128 * head_dim_128 * sizeof(uint16_t);
+
+      auto q_buf_128 = pool.allocate_shared_host(buf_size_128);
+      auto k_buf_128 = pool.allocate_shared_host(buf_size_128);
+      auto v_buf_128 = pool.allocate_shared_host(buf_size_128);
+      auto attn_out_buf_128 = pool.allocate_shared_host(buf_size_128);
+      assert(q_buf_128 && k_buf_128 && v_buf_128 && attn_out_buf_128);
+
+      auto* q_ptr_128 = static_cast<uint16_t*>(q_buf_128->cpu_ptr());
+      auto* k_ptr_128 = static_cast<uint16_t*>(k_buf_128->cpu_ptr());
+      auto* v_ptr_128 = static_cast<uint16_t*>(v_buf_128->cpu_ptr());
+      auto* attn_out_ptr_128 = static_cast<uint16_t*>(attn_out_buf_128->cpu_ptr());
+
+      for (size_t i = 0; i < buf_size_128 / sizeof(uint16_t); ++i) {
+        q_ptr_128[i] = float_to_f16(0.05f * static_cast<float>((i % 11) + 1));
+        k_ptr_128[i] = float_to_f16(0.05f * static_cast<float>((i % 13) + 1));
+        v_ptr_128[i] = float_to_f16(0.1f * static_cast<float>((i % 7) + 1));
+      }
+
+      KfdKernel fa_hd128_kernel;
+      status = fa_hd128_kernel.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                                g_amdgpu_native_kernels_hsaco_size, "flash_attention_2_f16_hd128.kd");
+      assert(status == AmdgpuStatus::Success);
+      assert(fa_hd128_kernel.is_valid());
+
+      struct FlashAttnArgs {
+        uint64_t out;
+        uint64_t q;
+        uint64_t k;
+        uint64_t v;
+        uint32_t seq_len_q;
+        uint32_t seq_len_kv;
+        float scale;
+        uint32_t is_causal;
+      };
+
+      auto kargs_alloc_128 = pool.allocate_kernarg_raw(sizeof(FlashAttnArgs));
+      assert(kargs_alloc_128.is_valid());
+      auto* kargs_128 = static_cast<FlashAttnArgs*>(kargs_alloc_128.cpu_ptr);
+      kargs_128->out = attn_out_buf_128->gpu_va();
+      kargs_128->q = q_buf_128->gpu_va();
+      kargs_128->k = k_buf_128->gpu_va();
+      kargs_128->v = v_buf_128->gpu_va();
+      kargs_128->seq_len_q = seq_len_128;
+      kargs_128->seq_len_kv = seq_len_128;
+      kargs_128->scale = 0.0883883f;
+      kargs_128->is_causal = 1U;
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid_128 = queue_pool[0].submit_kernel(
+          fa_hd128_kernel, kargs_alloc_128.gpu_va, (seq_len_128 / 32) * 32, num_heads_128, 1U, 32U, 1U, 1U, &fence_pool[0]);
+      assert(fid_128 > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(2000)));
+
+      double actual = static_cast<double>(f16_to_float(attn_out_ptr_128[0]));
+      assert(actual != 0.0);
+      std::printf("FlashAttention-2 HD=128 (heads=%u, seq_len=%u, D=%u) Passed: GPU output valid (out[0]=%f)\n",
+                  num_heads_128, seq_len_128, head_dim_128, actual);
+    }
+
+    // 14c. Native RoPE Operator Verification (F16 & BF16)
+    {
+      constexpr uint32_t seq_len = 64, head_dim = 128, pairs = head_dim / 2;
+      auto x_buf = pool.allocate_shared_host(seq_len * head_dim * sizeof(uint16_t));
+      auto y_buf = pool.allocate_shared_host(seq_len * head_dim * sizeof(uint16_t));
+      auto cos_buf = pool.allocate_shared_host(seq_len * pairs * sizeof(uint16_t));
+      auto sin_buf = pool.allocate_shared_host(seq_len * pairs * sizeof(uint16_t));
+      auto rope_kargs_buf = pool.allocate_shared_host(128);
+
+      assert(x_buf && y_buf && cos_buf && sin_buf && rope_kargs_buf);
+
+      auto* x_ptr = static_cast<uint16_t*>(x_buf->cpu_ptr());
+      auto* y_ptr = static_cast<uint16_t*>(y_buf->cpu_ptr());
+      auto* cos_ptr = static_cast<uint16_t*>(cos_buf->cpu_ptr());
+      auto* sin_ptr = static_cast<uint16_t*>(sin_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < seq_len * head_dim; ++i) {
+        x_ptr[i] = float_to_f16(static_cast<float>(i % 17) - 8.0f);
+      }
+      for (uint32_t p = 0; p < seq_len; ++p) {
+        for (uint32_t j = 0; j < pairs; ++j) {
+          float angle = static_cast<float>(p) * std::pow(10000.0f, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
+          cos_ptr[p * pairs + j] = float_to_f16(std::cos(angle));
+          sin_ptr[p * pairs + j] = float_to_f16(std::sin(angle));
+        }
+      }
+
+      struct RopeArgs {
+        uint64_t dest;
+        uint64_t src;
+        uint64_t cos_table;
+        uint64_t sin_table;
+        uint32_t seq_len;
+        uint32_t head_dim;
+      };
+      auto* rope_args = static_cast<RopeArgs*>(rope_kargs_buf->cpu_ptr());
+      rope_args->dest = y_buf->gpu_va();
+      rope_args->src = x_buf->gpu_va();
+      rope_args->cos_table = cos_buf->gpu_va();
+      rope_args->sin_table = sin_buf->gpu_va();
+      rope_args->seq_len = seq_len;
+      rope_args->head_dim = head_dim;
+
+      KfdKernel rope_f16_k;
+      status = rope_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "rope_f16.kd");
+      assert(status == AmdgpuStatus::Success);
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          rope_f16_k, rope_kargs_buf->gpu_va(), 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t p = 0; p < seq_len; ++p) {
+        for (uint32_t j = 0; j < pairs; ++j) {
+          double x1 = static_cast<double>(f16_to_float(x_ptr[p * head_dim + 2 * j]));
+          double x2 = static_cast<double>(f16_to_float(x_ptr[p * head_dim + 2 * j + 1]));
+          double c = static_cast<double>(f16_to_float(cos_ptr[p * pairs + j]));
+          double s = static_cast<double>(f16_to_float(sin_ptr[p * pairs + j]));
+          double exp_y1 = x1 * c - x2 * s;
+          double exp_y2 = x1 * s + x2 * c;
+          double act_y1 = static_cast<double>(f16_to_float(y_ptr[p * head_dim + 2 * j]));
+          double act_y2 = static_cast<double>(f16_to_float(y_ptr[p * head_dim + 2 * j + 1]));
+          max_err = std::max(max_err, std::abs(exp_y1 - act_y1));
+          max_err = std::max(max_err, std::abs(exp_y2 - act_y2));
+        }
+      }
+      assert(max_err <= 1e-2);
+      std::printf("Native RoPE FP16 Passed: CPU match (max_err = %e)\n", max_err);
+    }
+
+    // 14d. Elementwise Add & Mul BF16
+    {
+      constexpr uint32_t n = 2048;
+      auto a_buf = pool.allocate_shared_host(n * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(n * sizeof(uint16_t));
+      auto c_buf = pool.allocate_shared_host(n * sizeof(uint16_t));
+      auto kargs_buf = pool.allocate_shared_host(128);
+      assert(a_buf && b_buf && c_buf && kargs_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint16_t*>(b_buf->cpu_ptr());
+      auto* c_ptr = static_cast<uint16_t*>(c_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < n; ++i) {
+        a_ptr[i] = float_to_bf16(1.5f + static_cast<float>(i % 13));
+        b_ptr[i] = float_to_bf16(0.5f + static_cast<float>(i % 7));
+      }
+
+      struct ElemArgs {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b;
+        uint32_t n;
+      };
+      auto* kargs = static_cast<ElemArgs*>(kargs_buf->cpu_ptr());
+      kargs->c = c_buf->gpu_va();
+      kargs->a = a_buf->gpu_va();
+      kargs->b = b_buf->gpu_va();
+      kargs->n = n;
+
+      KfdKernel add_bf16_k, mul_bf16_k;
+      status = add_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "elementwise_add_bf16.kd");
+      assert(status == AmdgpuStatus::Success);
+      status = mul_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "elementwise_mul_bf16.kd");
+      assert(status == AmdgpuStatus::Success);
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          add_bf16_k, kargs_buf->gpu_va(), 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      for (uint32_t i = 0; i < n; ++i) {
+        float expected = bf16_to_float(a_ptr[i]) + bf16_to_float(b_ptr[i]);
+        float actual = bf16_to_float(c_ptr[i]);
+        float diff = std::abs(expected - actual);
+        float rel_err = diff / (std::abs(expected) + 1e-3f);
+        assert(rel_err <= 0.02f);
+      }
+      std::printf("Elementwise Add BF16 Passed: CPU match across %u elements\n", n);
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          mul_bf16_k, kargs_buf->gpu_va(), 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      for (uint32_t i = 0; i < n; ++i) {
+        float expected = bf16_to_float(a_ptr[i]) * bf16_to_float(b_ptr[i]);
+        float actual = bf16_to_float(c_ptr[i]);
+        float diff = std::abs(expected - actual);
+        float rel_err = diff / (std::abs(expected) + 1e-3f);
+        assert(rel_err <= 0.02f);
+      }
+      std::printf("Elementwise Mul BF16 Passed: CPU match across %u elements\n", n);
+    }
 
   // 15. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();

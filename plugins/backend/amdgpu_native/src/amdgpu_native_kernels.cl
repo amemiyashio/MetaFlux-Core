@@ -44,6 +44,18 @@ static inline float gelu_f32(float x) {
     return x * fast_sigmoid(1.702f * x);
 }
 
+static inline float bf16_to_f32(ushort h) {
+    uint u = (uint)h << 16;
+    return as_float(u);
+}
+
+static inline ushort f32_to_bf16(float f) {
+    uint u = as_uint(f);
+    uint rounding_bias = 0x7FFFU + ((u >> 16) & 1U);
+    u += rounding_bias;
+    return (ushort)(u >> 16);
+}
+
 
 static inline __attribute__((always_inline))
 void gemm_wmma_256_core(
@@ -665,6 +677,62 @@ void elementwise_mul_f16(
     }
 }
 
+// 7a. Elementwise Add BF16 (128-bit burst: 8 x ushort per workitem)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_add_bf16(
+    __global ushort *c,
+    __global const ushort *a,
+    __global const ushort *b,
+    uint n) {
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 8U;
+    if (gid + 7U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        ushort8 ha = *(__global const ushort8*)(a + gid);
+        ushort8 hb = *(__global const ushort8*)(b + gid);
+        ushort8 hc;
+        hc.s0 = f32_to_bf16(bf16_to_f32(ha.s0) + bf16_to_f32(hb.s0));
+        hc.s1 = f32_to_bf16(bf16_to_f32(ha.s1) + bf16_to_f32(hb.s1));
+        hc.s2 = f32_to_bf16(bf16_to_f32(ha.s2) + bf16_to_f32(hb.s2));
+        hc.s3 = f32_to_bf16(bf16_to_f32(ha.s3) + bf16_to_f32(hb.s3));
+        hc.s4 = f32_to_bf16(bf16_to_f32(ha.s4) + bf16_to_f32(hb.s4));
+        hc.s5 = f32_to_bf16(bf16_to_f32(ha.s5) + bf16_to_f32(hb.s5));
+        hc.s6 = f32_to_bf16(bf16_to_f32(ha.s6) + bf16_to_f32(hb.s6));
+        hc.s7 = f32_to_bf16(bf16_to_f32(ha.s7) + bf16_to_f32(hb.s7));
+        *(__global ushort8*)(c + gid) = hc;
+    } else {
+        for (uint i = gid; i < n && i < gid + 8U; ++i) {
+            c[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+        }
+    }
+}
+
+// 7b. Elementwise Mul BF16 (128-bit burst: 8 x ushort per workitem)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void elementwise_mul_bf16(
+    __global ushort *c,
+    __global const ushort *a,
+    __global const ushort *b,
+    uint n) {
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 8U;
+    if (gid + 7U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        ushort8 ha = *(__global const ushort8*)(a + gid);
+        ushort8 hb = *(__global const ushort8*)(b + gid);
+        ushort8 hc;
+        hc.s0 = f32_to_bf16(bf16_to_f32(ha.s0) * bf16_to_f32(hb.s0));
+        hc.s1 = f32_to_bf16(bf16_to_f32(ha.s1) * bf16_to_f32(hb.s1));
+        hc.s2 = f32_to_bf16(bf16_to_f32(ha.s2) * bf16_to_f32(hb.s2));
+        hc.s3 = f32_to_bf16(bf16_to_f32(ha.s3) * bf16_to_f32(hb.s3));
+        hc.s4 = f32_to_bf16(bf16_to_f32(ha.s4) * bf16_to_f32(hb.s4));
+        hc.s5 = f32_to_bf16(bf16_to_f32(ha.s5) * bf16_to_f32(hb.s5));
+        hc.s6 = f32_to_bf16(bf16_to_f32(ha.s6) * bf16_to_f32(hb.s6));
+        hc.s7 = f32_to_bf16(bf16_to_f32(ha.s7) * bf16_to_f32(hb.s7));
+        *(__global ushort8*)(c + gid) = hc;
+    } else {
+        for (uint i = gid; i < n && i < gid + 8U; ++i) {
+            c[i] = f32_to_bf16(bf16_to_f32(a[i]) * bf16_to_f32(b[i]));
+        }
+    }
+}
+
 // 8. Adaptive High-Occupancy 128x128x32 WMMA GEMM Kernel (Wave32, 256 threads)
 #define BM128 128
 #define BN128 128
@@ -1110,6 +1178,92 @@ void rmsnorm_f32(
         row_y[i] = val;
     }
 }
+
+// 9b. Native RMSNorm FP16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_f16(
+    __global short* y,
+    __global const short* x,
+    __global const short* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float partial[256];
+    uint row = __builtin_amdgcn_workgroup_id_x();
+    uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const _Float16* row_x = (__global const _Float16*)(x + (ulong)row * (ulong)hidden);
+    __global _Float16* row_y = (__global _Float16*)(y + (ulong)row * (ulong)hidden);
+    __global const _Float16* g = (__global const _Float16*)gamma;
+
+    float ssq = 0.0f;
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = (float)row_x[i];
+        ssq += val * val;
+    }
+    partial[tid] = ssq;
+    __builtin_amdgcn_s_barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    float mean_ssq = partial[0] / (float)hidden;
+    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
+
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = (float)row_x[i] * scale;
+        if (gamma != 0) {
+            val *= (float)g[i];
+        }
+        row_y[i] = (_Float16)val;
+    }
+}
+
+// 9c. Native RMSNorm BF16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_bf16(
+    __global ushort* y,
+    __global const ushort* x,
+    __global const ushort* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float partial[256];
+    uint row = __builtin_amdgcn_workgroup_id_x();
+    uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const ushort* row_x = x + (ulong)row * (ulong)hidden;
+    __global ushort* row_y = y + (ulong)row * (ulong)hidden;
+
+    float ssq = 0.0f;
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = bf16_to_f32(row_x[i]);
+        ssq += val * val;
+    }
+    partial[tid] = ssq;
+    __builtin_amdgcn_s_barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    float mean_ssq = partial[0] / (float)hidden;
+    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
+
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = bf16_to_f32(row_x[i]) * scale;
+        if (gamma != 0) {
+            val *= bf16_to_f32(gamma[i]);
+        }
+        row_y[i] = f32_to_bf16(val);
+    }
+}
+
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
 void gemm_wmma_128_split_k(
     __global float *c_partial,
@@ -1161,10 +1315,12 @@ void gemv_split_k(
         __builtin_amdgcn_s_barrier();
 
         if (col < n) {
-            #pragma unroll 4
+            __global const _Float16 *b_ptr = (__global const _Float16*)b + (ulong)chunk_start * (ulong)n + col;
+            #pragma unroll 8
             for (uint i = 0; i < chunk_len; ++i) {
                 _Float16 a_val = lds_a[i];
-                _Float16 b_val = *(__global const _Float16*)(b + (ulong)(chunk_start + i) * (ulong)n + col);
+                _Float16 b_val = *b_ptr;
+                b_ptr += n;
                 acc += (float)a_val * (float)b_val;
             }
         }
@@ -1401,5 +1557,231 @@ void flash_attention_2_f16(
             float final_val = acc_o[d] * inv_l;
             *(__global _Float16*)(out + head_offset_q + (ulong)global_row * HEAD_DIM + d) = (_Float16)final_val;
         }
+    }
+}
+
+#define HD128 128
+
+// FlashAttention-2 / SDPA Kernel for RDNA3 with HEAD_DIM=128 (Wave32, 32 threads, 1 wave)
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 32)))
+void flash_attention_2_f16_hd128(
+    __global short *out,
+    __global const short *q,
+    __global const short *k,
+    __global const short *v,
+    uint seq_len_q,
+    uint seq_len_kv,
+    float scale,
+    uint is_causal) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint q_block = __builtin_amdgcn_workgroup_id_x();
+    const uint head_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint q_start = q_block * BR;
+    if (q_start >= seq_len_q) return;
+
+    __local _Float16 lds_q[BR * HD128];
+    __local _Float16 lds_k[BC * HD128];
+    __local _Float16 lds_v[BC * HD128];
+
+    const ulong head_offset_q = (ulong)head_idx * (ulong)seq_len_q * (ulong)HD128;
+    const ulong head_offset_kv = (ulong)head_idx * (ulong)seq_len_kv * (ulong)HD128;
+
+    #pragma unroll
+    for (uint i = 0; i < 128U; ++i) {
+        uint q_elem = tid * 128U + i;
+        uint r = q_elem / HD128;
+        uint d = q_elem % HD128;
+        uint global_r = q_start + r;
+        if (global_r < seq_len_q) {
+            lds_q[q_elem] = *(__global const _Float16*)(q + head_offset_q + (ulong)global_r * HD128 + d);
+        } else {
+            lds_q[q_elem] = 0.0f;
+        }
+    }
+    __builtin_amdgcn_s_barrier();
+
+    float acc_o[HD128];
+    #pragma unroll
+    for (int d = 0; d < HD128; ++d) {
+        acc_o[d] = 0.0f;
+    }
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+
+    const uint num_kv_blocks = (seq_len_kv + BC - 1U) / BC;
+
+    for (uint kv_b = 0; kv_b < num_kv_blocks; ++kv_b) {
+        const uint kv_start = kv_b * BC;
+        if (is_causal && kv_start > q_start + BR - 1U) {
+            break;
+        }
+
+        #pragma unroll
+        for (uint i = 0; i < 128U; ++i) {
+            uint kv_elem = tid * 128U + i;
+            uint r = kv_elem / HD128;
+            uint d = kv_elem % HD128;
+            uint global_r = kv_start + r;
+            if (global_r < seq_len_kv) {
+                lds_k[kv_elem] = *(__global const _Float16*)(k + head_offset_kv + (ulong)global_r * HD128 + d);
+                lds_v[kv_elem] = *(__global const _Float16*)(v + head_offset_kv + (ulong)global_r * HD128 + d);
+            } else {
+                lds_k[kv_elem] = 0.0f;
+                lds_v[kv_elem] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        float s_row[BC];
+        #pragma unroll
+        for (uint c = 0; c < BC; ++c) {
+            if (is_causal && (kv_start + c > q_start + tid)) {
+                s_row[c] = -1e30f;
+                continue;
+            }
+            if (kv_start + c >= seq_len_kv) {
+                s_row[c] = -1e30f;
+                continue;
+            }
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint d = 0; d < HD128; ++d) {
+                dot += (float)lds_q[tid * HD128 + d] * (float)lds_k[c * HD128 + d];
+            }
+            s_row[c] = dot * scale;
+        }
+
+        float m_block = -1e30f;
+        #pragma unroll
+        for (uint c = 0; c < BC; ++c) {
+            if (s_row[c] > m_block) m_block = s_row[c];
+        }
+
+        float m_curr = m_prev > m_block ? m_prev : m_block;
+        float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
+        float l_curr = l_prev * alpha;
+
+        #pragma unroll
+        for (int d = 0; d < HD128; ++d) {
+            acc_o[d] *= alpha;
+        }
+
+        float p_row[BC];
+        #pragma unroll
+        for (uint c = 0; c < BC; ++c) {
+            float p = (s_row[c] <= -1e20f) ? 0.0f : fast_exp(s_row[c] - m_curr);
+            p_row[c] = p;
+            l_curr += p;
+        }
+
+        #pragma unroll
+        for (uint c = 0; c < BC; ++c) {
+            float p = p_row[c];
+            if (p > 0.0f) {
+                #pragma unroll
+                for (int d = 0; d < HD128; ++d) {
+                    acc_o[d] += p * (float)lds_v[c * HD128 + d];
+                }
+            }
+        }
+
+        m_prev = m_curr;
+        l_prev = l_curr;
+
+        __builtin_amdgcn_s_barrier();
+    }
+
+    const uint global_row = q_start + tid;
+    if (global_row < seq_len_q) {
+        float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
+        #pragma unroll
+        for (int d = 0; d < HD128; ++d) {
+            float final_val = acc_o[d] * inv_l;
+            *(__global _Float16*)(out + head_offset_q + (ulong)global_row * HD128 + d) = (_Float16)final_val;
+        }
+    }
+}
+
+// 10. Rotary Position Embedding (RoPE)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_f32(
+    __global float* destination,
+    __global const float* source,
+    __global const float* cos_table,
+    __global const float* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const float* row = source + (ulong)position * (ulong)head_dim;
+    __global float* out_row = destination + (ulong)position * (ulong)head_dim;
+    __global const float* cos_row = cos_table + (ulong)position * (ulong)pairs;
+    __global const float* sin_row = sin_table + (ulong)position * (ulong)pairs;
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = row[2U * j];
+        float x2 = row[2U * j + 1U];
+        float c = cos_row[j];
+        float s = sin_row[j];
+        out_row[2U * j] = x1 * c - x2 * s;
+        out_row[2U * j + 1U] = x1 * s + x2 * c;
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_f16(
+    __global short* destination,
+    __global const short* source,
+    __global const short* cos_table,
+    __global const short* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const _Float16* row = (__global const _Float16*)(source + (ulong)position * (ulong)head_dim);
+    __global _Float16* out_row = (__global _Float16*)(destination + (ulong)position * (ulong)head_dim);
+    __global const _Float16* cos_row = (__global const _Float16*)(cos_table + (ulong)position * (ulong)pairs);
+    __global const _Float16* sin_row = (__global const _Float16*)(sin_table + (ulong)position * (ulong)pairs);
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = (float)row[2U * j];
+        float x2 = (float)row[2U * j + 1U];
+        float c = (float)cos_row[j];
+        float s = (float)sin_row[j];
+        out_row[2U * j] = (_Float16)(x1 * c - x2 * s);
+        out_row[2U * j + 1U] = (_Float16)(x1 * s + x2 * c);
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_bf16(
+    __global ushort* destination,
+    __global const ushort* source,
+    __global const ushort* cos_table,
+    __global const ushort* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const ushort* row = source + (ulong)position * (ulong)head_dim;
+    __global ushort* out_row = destination + (ulong)position * (ulong)head_dim;
+    __global const ushort* cos_row = cos_table + (ulong)position * (ulong)pairs;
+    __global const ushort* sin_row = sin_table + (ulong)position * (ulong)pairs;
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = bf16_to_f32(row[2U * j]);
+        float x2 = bf16_to_f32(row[2U * j + 1U]);
+        float c = bf16_to_f32(cos_row[j]);
+        float s = bf16_to_f32(sin_row[j]);
+        out_row[2U * j] = f32_to_bf16(x1 * c - x2 * s);
+        out_row[2U * j + 1U] = f32_to_bf16(x1 * s + x2 * c);
     }
 }

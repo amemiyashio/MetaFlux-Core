@@ -39,15 +39,23 @@ struct AmdgpuNativeKernelModule::State final {
     GemmWmmaBiasSilu,
     GemmWmmaBiasGelu,
     RmsNormF32,
+    RmsNormF16,
+    RmsNormBf16,
     GemvSplitK,
     GemmWmmaSplitK,
     SplitKReduce,
     ElementwiseAddI32,
     ElementwiseAddF32,
     ElementwiseAddF16,
+    ElementwiseAddBf16,
     ElementwiseMulF32,
     ElementwiseMulF16,
+    ElementwiseMulBf16,
+    RopeF32,
+    RopeF16,
+    RopeBf16,
     FlashAttention2F16,
+    FlashAttention2F16Hd128,
     FillU32,
   } kind = OperationKind::Unknown;
 };
@@ -194,6 +202,26 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
              kernel.name == "rmsnorm_f32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32;
     symbol = "rmsnorm_f32.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F16_V1 ||
+             kernel.name == "rmsnorm_f16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RmsNormF16;
+    symbol = "rmsnorm_f16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_BF16_V1 ||
+             kernel.name == "rmsnorm_bf16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RmsNormBf16;
+    symbol = "rmsnorm_bf16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F32_V1 ||
+             kernel.name == "rope_f32" || kernel.name == "rope") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RopeF32;
+    symbol = "rope_f32.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F16_V1 ||
+             kernel.name == "rope_f16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RopeF16;
+    symbol = "rope_f16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_BF16_V1 ||
+             kernel.name == "rope_bf16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RopeBf16;
+    symbol = "rope_bf16.kd";
   } else if (kernel.name.find("gemv_split_k") != std::string::npos) {
     kind = AmdgpuNativeKernelModule::State::OperationKind::GemvSplitK;
     symbol = "gemv_split_k.kd";
@@ -214,24 +242,35 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
     kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddF32;
     symbol = "elementwise_add_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1 ||
-             kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 ||
              kernel.name == "elementwise_add_f16") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddF16;
     symbol = "elementwise_add_f16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 ||
+             kernel.name == "elementwise_add_bf16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddBf16;
+    symbol = "elementwise_add_bf16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F32_V1 ||
              kernel.name == "elementwise_mul_f32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF32;
     symbol = "elementwise_mul_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F16_V1 ||
-             kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_BF16_V1 ||
              kernel.name == "elementwise_mul_f16") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF16;
     symbol = "elementwise_mul_f16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_BF16_V1 ||
+             kernel.name == "elementwise_mul_bf16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulBf16;
+    symbol = "elementwise_mul_bf16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1 ||
              kernel.name.find("flash_attention") != std::string::npos ||
              kernel.name.find("sdpa") != std::string::npos) {
-    kind = AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16;
-    symbol = "flash_attention_2_f16.kd";
+    if (kernel.name.find("128") != std::string::npos) {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16Hd128;
+      symbol = "flash_attention_2_f16_hd128.kd";
+    } else {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16;
+      symbol = "flash_attention_2_f16.kd";
+    }
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_FILL_I32_V1 ||
              kernel.name == "fill_u32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::FillU32;
@@ -487,7 +526,9 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       diagnostic = "amdgpu_native launch: GEMM queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32) {
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RmsNormF16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RmsNormBf16) {
     if (buffers.size() < 2) {
       diagnostic = "amdgpu_native launch: RMSNorm requires at least 2 buffer arguments";
       return false;
@@ -677,7 +718,8 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       diagnostic = "amdgpu_native launch: Split-K Reduce queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16) {
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16Hd128) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_native launch: FlashAttention-2 requires at least 4 buffer arguments";
       return false;
@@ -729,6 +771,52 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: FlashAttention-2 queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RopeF32 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RopeF16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RopeBf16) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: RoPE requires at least 4 buffer arguments";
+      return false;
+    }
+    struct RopeArgs {
+      std::uint64_t destination;
+      std::uint64_t source;
+      std::uint64_t cos_table;
+      std::uint64_t sin_table;
+      std::uint32_t seq_len;
+      std::uint32_t head_dim;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(RopeArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t seq_len = grid_x > 0 ? grid_x : 1U;
+    std::uint32_t head_dim = grid_y > 0 ? grid_y : (element_count > 0 ? element_count : 64U);
+
+    auto* kargs = static_cast<RopeArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->destination = effective_gpu_vas[0];
+    kargs->source = effective_gpu_vas[1];
+    kargs->cos_table = effective_gpu_vas[2];
+    kargs->sin_table = effective_gpu_vas[3];
+    kargs->seq_len = seq_len;
+    kargs->head_dim = head_dim;
+
+    const std::uint32_t gx = ((seq_len + 255U) / 256U) * 256U;
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: RoPE queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {
@@ -788,7 +876,12 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       return false;
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
-    const auto count = element_count > 0 ? element_count : static_cast<std::uint32_t>(buffers[0].size_bytes / sizeof(float));
+    const bool is_half = (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddF16 ||
+                          module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddBf16 ||
+                          module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF16 ||
+                          module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulBf16);
+    const auto elem_size = is_half ? sizeof(std::uint16_t) : sizeof(float);
+    const auto count = element_count > 0 ? element_count : static_cast<std::uint32_t>(buffers[0].size_bytes / elem_size);
     auto* kargs = static_cast<ElemArgs*>(kernarg_alloc.cpu_ptr);
     kargs->c = effective_gpu_vas[0];
     kargs->a = effective_gpu_vas[1];
@@ -796,10 +889,8 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->n = count;
 
     // 128-bit vectorization:
-    // FP16: 8 elements per workitem (2048 per workgroup)
+    // FP16 / BF16: 8 elements per workitem (2048 per workgroup)
     // FP32 / I32: 4 elements per workitem (1024 per workgroup)
-    const bool is_half = (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddF16 ||
-                          module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF16);
     const std::uint32_t elements_per_wg = is_half ? 2048U : 1024U;
     const std::uint32_t num_wgs = (count + elements_per_wg - 1U) / elements_per_wg;
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
