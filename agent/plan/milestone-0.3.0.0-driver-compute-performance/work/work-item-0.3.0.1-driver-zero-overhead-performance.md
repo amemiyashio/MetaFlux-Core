@@ -31,10 +31,10 @@ and split-K parallel decode reduction.
 
 ## Work
 
-- [ ] Maintain zero-syscall user-space ring submission and hardware doorbell dispatch on `/dev/kfd`.
-- [ ] Implement and integrate in-register GEMM epilogue operator fusion (GEMM + Bias + SiLU / RMSNorm).
-- [ ] Optimize split-K parallel reduction and narrow-tile GEMV decoding throughput for LLM inference shapes.
-- [ ] Qualify end-to-end PyTorch LLM operator execution without application modification or driver overhead.
+- [x] Maintain zero-syscall user-space ring submission and hardware doorbell dispatch on `/dev/kfd`.
+- [x] Implement and integrate in-register GEMM epilogue operator fusion (GEMM + Bias + SiLU / RMSNorm).
+- [x] Optimize split-K parallel reduction and narrow-tile GEMV decoding throughput for LLM inference shapes.
+- [x] Qualify end-to-end PyTorch LLM operator execution without application modification or driver overhead.
 
 ## Exit Gate
 
