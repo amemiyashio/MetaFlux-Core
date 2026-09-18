@@ -15,7 +15,7 @@
     {
       "id": "lane-stable-release-qualification",
       "work_item": "work-item-1.0.0.3",
-      "iteration": "iteration-0001",
+      "iteration": "iteration-0002",
       "outcome": "Define and freeze the exact public compatibility commitment for v1.0.0, validate reproducible no-Nix packaging, and execute cumulative regression across all prior accepted milestones.",
       "status": "planned",
       "depends_on": [],
