@@ -67,6 +67,13 @@ public:
                             std::uint32_t block_x, std::uint32_t block_y, std::uint32_t block_z,
                             std::string& diagnostic);
 
+  // Launches macro-pipelined SwiGLU FFN block (Gate+Up -> SiLU -> Down) with multi-packet doorbell coalescing
+  [[nodiscard]] bool launch_swiglu_pipeline(AmdgpuNativeKernelModule& swiglu_module,
+                                            AmdgpuNativeKernelModule& down_module,
+                                            std::span<const AmdgpuNativeLaunchBuffer> buffers,
+                                            std::uint32_t n, std::uint32_t k,
+                                            std::string& diagnostic);
+
 private:
   struct State;
   std::unique_ptr<State> state_;

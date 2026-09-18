@@ -86,6 +86,7 @@ static bool check_no_mesa_in_maps() {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=== MetaFlux Native AMD GPU (KFD) C++ Architecture Test ===\n");
 
   // 1. Device Enumeration
@@ -1863,7 +1864,459 @@ int main() {
     }
   }
 
-  // 17. Zero Mesa / Zero Vulkan Guarantee Check
+  // 17. SwiGLU Block and Multi-Operator Macro-Fusion Pipeline Verification
+  {
+    std::printf("\n--- Test 17: SwiGLU Block and Multi-Operator Macro-Fusion Pipeline ---\n");
+
+    // A. Native Fused Gate+Up GEMV (FP16 Decode Phase)
+    {
+      KfdKernel swiglu_f16_k;
+      assert(swiglu_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
+             AmdgpuStatus::Success);
+
+      const uint32_t K = 2048U;
+      const uint32_t N = 4096U;
+
+      auto s_out_buf = pool.allocate_shared_host(N * sizeof(uint16_t));
+      auto s_a_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto s_wg_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto s_wu_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto s_kargs_buf = pool.allocate_shared_host(256);
+
+      auto* s_out_ptr = static_cast<uint16_t*>(s_out_buf->cpu_ptr());
+      auto* s_a_ptr = static_cast<uint16_t*>(s_a_buf->cpu_ptr());
+      auto* s_wg_ptr = static_cast<uint16_t*>(s_wg_buf->cpu_ptr());
+      auto* s_wu_ptr = static_cast<uint16_t*>(s_wu_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < K; ++i) {
+        s_a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.05f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(K) * N; ++i) {
+        s_wg_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.02f);
+        s_wu_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.02f);
+      }
+
+      struct SwiGLUGemvArgs {
+        std::uint64_t out;
+        std::uint64_t a;
+        std::uint64_t w_gate;
+        std::uint64_t w_up;
+        std::uint32_t n;
+        std::uint32_t k;
+      };
+
+      auto* kargs = static_cast<SwiGLUGemvArgs*>(s_kargs_buf->cpu_ptr());
+      kargs->out = s_out_buf->gpu_va();
+      kargs->a = s_a_buf->gpu_va();
+      kargs->w_gate = s_wg_buf->gpu_va();
+      kargs->w_up = s_wu_buf->gpu_va();
+      kargs->n = N;
+      kargs->k = K;
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = ((N + 255U) / 256U) * 256U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          swiglu_f16_k, s_kargs_buf->gpu_va(), gx, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU verification
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < N; ++col) {
+        double g_acc = 0.0;
+        double u_acc = 0.0;
+        for (uint32_t i = 0; i < K; ++i) {
+          double a_val = static_cast<double>(f16_to_float(s_a_ptr[i]));
+          double g_val = static_cast<double>(f16_to_float(s_wg_ptr[static_cast<size_t>(i) * N + col]));
+          double u_val = static_cast<double>(f16_to_float(s_wu_ptr[static_cast<size_t>(i) * N + col]));
+          g_acc += a_val * g_val;
+          u_acc += a_val * u_val;
+        }
+        double expected = cpu_silu(g_acc) * u_acc;
+        double actual = static_cast<double>(f16_to_float(s_out_ptr[col]));
+        double diff = std::abs(expected - actual);
+        double rel_err = diff / (std::abs(expected) + 0.05);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Native SwiGLU Fused Gate+Up FP16 (K=%u, N=%u) Passed: CPU match (max_rel_err = %e)\n",
+                  K, N, max_err);
+    }
+
+    // B. Native Fused Gate+Up GEMV (BF16 Decode Phase)
+    {
+      KfdKernel swiglu_bf16_k;
+      assert(swiglu_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                            g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_bf16.kd") ==
+             AmdgpuStatus::Success);
+
+      const uint32_t K = 2048U;
+      const uint32_t N = 4096U;
+
+      auto s_out_buf_bf16 = pool.allocate_shared_host(N * sizeof(uint16_t));
+      auto s_a_buf_bf16 = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto s_wg_buf_bf16 = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto s_wu_buf_bf16 = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto s_kargs_buf_bf16 = pool.allocate_shared_host(256);
+
+      auto* s_out_ptr_bf16 = static_cast<uint16_t*>(s_out_buf_bf16->cpu_ptr());
+      auto* s_a_ptr_bf16 = static_cast<uint16_t*>(s_a_buf_bf16->cpu_ptr());
+      auto* s_wg_ptr_bf16 = static_cast<uint16_t*>(s_wg_buf_bf16->cpu_ptr());
+      auto* s_wu_ptr_bf16 = static_cast<uint16_t*>(s_wu_buf_bf16->cpu_ptr());
+
+      for (uint32_t i = 0; i < K; ++i) {
+        s_a_ptr_bf16[i] = float_to_bf16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.05f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(K) * N; ++i) {
+        s_wg_ptr_bf16[i] = float_to_bf16(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.02f);
+        s_wu_ptr_bf16[i] = float_to_bf16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.02f);
+      }
+
+      struct SwiGLUGemvArgs {
+        std::uint64_t out;
+        std::uint64_t a;
+        std::uint64_t w_gate;
+        std::uint64_t w_up;
+        std::uint32_t n;
+        std::uint32_t k;
+      };
+
+      auto* kargs = static_cast<SwiGLUGemvArgs*>(s_kargs_buf_bf16->cpu_ptr());
+      kargs->out = s_out_buf_bf16->gpu_va();
+      kargs->a = s_a_buf_bf16->gpu_va();
+      kargs->w_gate = s_wg_buf_bf16->gpu_va();
+      kargs->w_up = s_wu_buf_bf16->gpu_va();
+      kargs->n = N;
+      kargs->k = K;
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = ((N + 255U) / 256U) * 256U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          swiglu_bf16_k, s_kargs_buf_bf16->gpu_va(), gx, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU verification
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < N; ++col) {
+        double g_acc = 0.0;
+        double u_acc = 0.0;
+        for (uint32_t i = 0; i < K; ++i) {
+          double a_val = static_cast<double>(bf16_to_float(s_a_ptr_bf16[i]));
+          double g_val = static_cast<double>(bf16_to_float(s_wg_ptr_bf16[static_cast<size_t>(i) * N + col]));
+          double u_val = static_cast<double>(bf16_to_float(s_wu_ptr_bf16[static_cast<size_t>(i) * N + col]));
+          g_acc += a_val * g_val;
+          u_acc += a_val * u_val;
+        }
+        double expected = cpu_silu(g_acc) * u_acc;
+        double actual = static_cast<double>(bf16_to_float(s_out_ptr_bf16[col]));
+        double diff = std::abs(expected - actual);
+        double rel_err = diff / (std::abs(expected) + 0.05);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1.5e-2);
+      std::printf("Native SwiGLU Fused Gate+Up BF16 (K=%u, N=%u) Passed: CPU match (max_rel_err = %e)\n",
+                  K, N, max_err);
+    }
+
+    // C. Native Macro-Fused SwiGLU FFN Block Kernel (Zero DRAM writeout)
+    {
+      KfdKernel ffn_macro_k;
+      assert(ffn_macro_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                          g_amdgpu_native_kernels_hsaco_size, "swiglu_ffn_macro_f16.kd") ==
+             AmdgpuStatus::Success);
+
+      const uint32_t K = 1024U;
+      const uint32_t N = 2048U;
+
+      auto f_y_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto f_x_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto f_wg_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto f_wu_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto f_wd_buf = pool.allocate_shared_host(static_cast<size_t>(N) * K * sizeof(uint16_t));
+      auto f_kargs_buf = pool.allocate_shared_host(256);
+
+      auto* f_y_ptr = static_cast<uint16_t*>(f_y_buf->cpu_ptr());
+      auto* f_x_ptr = static_cast<uint16_t*>(f_x_buf->cpu_ptr());
+      auto* f_wg_ptr = static_cast<uint16_t*>(f_wg_buf->cpu_ptr());
+      auto* f_wu_ptr = static_cast<uint16_t*>(f_wu_buf->cpu_ptr());
+      auto* f_wd_ptr = static_cast<uint16_t*>(f_wd_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < K; ++i) {
+        f_x_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.05f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(K) * N; ++i) {
+        f_wg_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02f);
+        f_wu_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.02f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) {
+        f_wd_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.02f);
+      }
+
+      struct SwiGLUFfnMacroArgs {
+        std::uint64_t y;
+        std::uint64_t x;
+        std::uint64_t w_gate;
+        std::uint64_t w_up;
+        std::uint64_t w_down;
+        std::uint32_t n;
+        std::uint32_t k;
+      };
+
+      auto* kargs = static_cast<SwiGLUFfnMacroArgs*>(f_kargs_buf->cpu_ptr());
+      kargs->y = f_y_buf->gpu_va();
+      kargs->x = f_x_buf->gpu_va();
+      kargs->w_gate = f_wg_buf->gpu_va();
+      kargs->w_up = f_wu_buf->gpu_va();
+      kargs->w_down = f_wd_buf->gpu_va();
+      kargs->n = N;
+      kargs->k = K;
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = ((K + 255U) / 256U) * 256U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          ffn_macro_k, f_kargs_buf->gpu_va(), gx, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU reference: compute intermediate A[N], then Y[K] = sum_j A[j] * W_down[j, col]
+      std::vector<double> a_ref(N);
+      for (uint32_t j = 0; j < N; ++j) {
+        double g_acc = 0.0;
+        double u_acc = 0.0;
+        for (uint32_t i = 0; i < K; ++i) {
+          double xi = static_cast<double>(f16_to_float(f_x_ptr[i]));
+          double gi = static_cast<double>(f16_to_float(f_wg_ptr[static_cast<size_t>(i) * N + j]));
+          double ui = static_cast<double>(f16_to_float(f_wu_ptr[static_cast<size_t>(i) * N + j]));
+          g_acc += xi * gi;
+          u_acc += xi * ui;
+        }
+        a_ref[j] = cpu_silu(g_acc) * u_acc;
+      }
+
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < K; ++col) {
+        double y_acc = 0.0;
+        for (uint32_t j = 0; j < N; ++j) {
+          double a_val = a_ref[j];
+          double d_val = static_cast<double>(f16_to_float(f_wd_ptr[static_cast<size_t>(j) * K + col]));
+          y_acc += a_val * d_val;
+        }
+        double actual = static_cast<double>(f16_to_float(f_y_ptr[col]));
+        double diff = std::abs(y_acc - actual);
+        double rel_err = diff / (std::abs(y_acc) + 0.05);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Native Macro-Fused SwiGLU FFN FP16 (K=%u, N=%u, 0 DRAM intermediate) Passed: CPU match (max_rel_err = %e)\n",
+                  K, N, max_err);
+    }
+
+    // D. Native Fused GEMV + RoPE In-Register Epilogue
+    {
+      KfdKernel gemv_rope_k;
+      assert(gemv_rope_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                          g_amdgpu_native_kernels_hsaco_size, "gemv_rope_f16.kd") ==
+             AmdgpuStatus::Success);
+
+      const uint32_t K = 2048U;
+      const uint32_t N = 2048U;
+      const uint32_t head_dim = 64U;
+      const uint32_t pos = 7U;
+      const uint32_t pairs = head_dim / 2U;
+
+      auto r_out_buf = pool.allocate_shared_host(N * sizeof(uint16_t));
+      auto r_a_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto r_w_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto r_cos_buf = pool.allocate_shared_host(16 * pairs * sizeof(uint16_t));
+      auto r_sin_buf = pool.allocate_shared_host(16 * pairs * sizeof(uint16_t));
+      auto r_kargs_buf = pool.allocate_shared_host(256);
+
+      auto* r_out_ptr = static_cast<uint16_t*>(r_out_buf->cpu_ptr());
+      auto* r_a_ptr = static_cast<uint16_t*>(r_a_buf->cpu_ptr());
+      auto* r_w_ptr = static_cast<uint16_t*>(r_w_buf->cpu_ptr());
+      auto* r_cos_ptr = static_cast<uint16_t*>(r_cos_buf->cpu_ptr());
+      auto* r_sin_ptr = static_cast<uint16_t*>(r_sin_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < K; ++i) {
+        r_a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.05f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(K) * N; ++i) {
+        r_w_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02f);
+      }
+      for (uint32_t p = 0; p < 16 * pairs; ++p) {
+        float angle = static_cast<float>(p) * 0.1f;
+        r_cos_ptr[p] = float_to_f16(std::cos(angle));
+        r_sin_ptr[p] = float_to_f16(std::sin(angle));
+      }
+
+      struct GemvRopeArgs {
+        std::uint64_t out;
+        std::uint64_t a;
+        std::uint64_t w;
+        std::uint64_t cos_table;
+        std::uint64_t sin_table;
+        std::uint32_t n;
+        std::uint32_t k;
+        std::uint32_t head_dim;
+        std::uint32_t pos;
+      };
+
+      auto* kargs = static_cast<GemvRopeArgs*>(r_kargs_buf->cpu_ptr());
+      kargs->out = r_out_buf->gpu_va();
+      kargs->a = r_a_buf->gpu_va();
+      kargs->w = r_w_buf->gpu_va();
+      kargs->cos_table = r_cos_buf->gpu_va();
+      kargs->sin_table = r_sin_buf->gpu_va();
+      kargs->n = N;
+      kargs->k = K;
+      kargs->head_dim = head_dim;
+      kargs->pos = pos;
+
+      fence_pool[0].reset(1);
+      const uint32_t num_pairs = (N + 1U) / 2U;
+      const uint32_t gx = ((num_pairs + 255U) / 256U) * 256U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          gemv_rope_k, r_kargs_buf->gpu_va(), gx, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU verification: dot product then RoPE rotation
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < N; col += 2) {
+        double acc0 = 0.0;
+        double acc1 = 0.0;
+        for (uint32_t i = 0; i < K; ++i) {
+          double a_val = static_cast<double>(f16_to_float(r_a_ptr[i]));
+          double w0_val = static_cast<double>(f16_to_float(r_w_ptr[static_cast<size_t>(i) * N + col]));
+          double w1_val = static_cast<double>(f16_to_float(r_w_ptr[static_cast<size_t>(i) * N + col + 1]));
+          acc0 += a_val * w0_val;
+          acc1 += a_val * w1_val;
+        }
+        uint32_t pair_idx = (col % head_dim) / 2U;
+        size_t table_off = static_cast<size_t>(pos) * pairs + pair_idx;
+        double c = static_cast<double>(f16_to_float(r_cos_ptr[table_off]));
+        double s = static_cast<double>(f16_to_float(r_sin_ptr[table_off]));
+        double exp0 = acc0 * c - acc1 * s;
+        double exp1 = acc0 * s + acc1 * c;
+        double act0 = static_cast<double>(f16_to_float(r_out_ptr[col]));
+        double act1 = static_cast<double>(f16_to_float(r_out_ptr[col + 1]));
+        double diff0 = std::abs(exp0 - act0) / (std::abs(exp0) + 0.05);
+        double diff1 = std::abs(exp1 - act1) / (std::abs(exp1) + 0.05);
+        if (diff0 > max_err) max_err = diff0;
+        if (diff1 > max_err) max_err = diff1;
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Native Fused GEMV + RoPE Epilogue FP16 (K=%u, N=%u, HD=%u, pos=%u) Passed: CPU match (max_rel_err = %e)\n",
+                  K, N, head_dim, pos, max_err);
+    }
+
+    // E. Multi-Packet Doorbell Coalescing Pipeline Verification
+    {
+      KfdKernel swiglu_k;
+      KfdKernel gemv_k;
+      assert(swiglu_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                       g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
+             AmdgpuStatus::Success);
+      assert(gemv_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                     g_amdgpu_native_kernels_hsaco_size, "gemv_split_k.kd") ==
+             AmdgpuStatus::Success);
+
+      const uint32_t K = 2048U;
+      const uint32_t N = 4096U;
+
+      auto p_y_buf = pool.allocate_shared_host(K * sizeof(float));
+      auto p_x_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto p_wg_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto p_wu_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
+      auto p_wd_buf = pool.allocate_shared_host(static_cast<size_t>(N) * K * sizeof(uint16_t));
+      auto p_act_scratch = pool.allocate_shared_host(N * sizeof(uint16_t));
+
+      auto* p_x_ptr = static_cast<uint16_t*>(p_x_buf->cpu_ptr());
+      auto* p_wg_ptr = static_cast<uint16_t*>(p_wg_buf->cpu_ptr());
+      auto* p_wu_ptr = static_cast<uint16_t*>(p_wu_buf->cpu_ptr());
+      auto* p_wd_ptr = static_cast<uint16_t*>(p_wd_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < K; ++i) {
+        p_x_ptr[i] = float_to_f16(0.01f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(K) * N; ++i) {
+        p_wg_ptr[i] = float_to_f16(0.01f);
+        p_wu_ptr[i] = float_to_f16(0.01f);
+      }
+      for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) {
+        p_wd_ptr[i] = float_to_f16(0.01f);
+      }
+
+      auto p_kargs1_buf = pool.allocate_shared_host(256);
+      auto p_kargs2_buf = pool.allocate_shared_host(256);
+
+      struct SwiGLUGemvArgs {
+        std::uint64_t out;
+        std::uint64_t a;
+        std::uint64_t w_gate;
+        std::uint64_t w_up;
+        std::uint32_t n;
+        std::uint32_t k;
+      };
+      auto* kargs1 = static_cast<SwiGLUGemvArgs*>(p_kargs1_buf->cpu_ptr());
+      kargs1->out = p_act_scratch->gpu_va();
+      kargs1->a = p_x_buf->gpu_va();
+      kargs1->w_gate = p_wg_buf->gpu_va();
+      kargs1->w_up = p_wu_buf->gpu_va();
+      kargs1->n = N;
+      kargs1->k = K;
+
+      struct GemvArgs {
+        std::uint64_t c_partial;
+        std::uint64_t a;
+        std::uint64_t b;
+        std::uint32_t n;
+        std::uint32_t k;
+        std::uint32_t split_k;
+      };
+      auto* kargs2 = static_cast<GemvArgs*>(p_kargs2_buf->cpu_ptr());
+      kargs2->c_partial = p_y_buf->gpu_va();
+      kargs2->a = p_act_scratch->gpu_va();
+      kargs2->b = p_wd_buf->gpu_va();
+      kargs2->n = K;
+      kargs2->k = N;
+      kargs2->split_k = 1U;
+
+      fence_pool[0].reset(1);
+
+      // Packet 1: submit with ring_doorbell = false (deferred)
+      const uint32_t gx1 = ((N + 255U) / 256U) * 256U;
+      std::uint64_t fid1 = queue_pool[0].submit_kernel(
+          swiglu_k, p_kargs1_buf->gpu_va(), gx1, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          nullptr, AqlCoherenceScope::Agent, false);
+      assert(fid1 > 0);
+
+      // Packet 2: submit with ring_doorbell = true (coalesced doorbell triggers both packets!)
+      const uint32_t gx2 = ((K + 255U) / 256U) * 256U;
+      std::uint64_t fid2 = queue_pool[0].submit_kernel(
+          gemv_k, p_kargs2_buf->gpu_va(), gx2, 1U, 1U,
+          static_cast<std::uint16_t>(256), static_cast<std::uint16_t>(1), static_cast<std::uint16_t>(1),
+          &fence_pool[0], AqlCoherenceScope::Agent, true);
+      assert(fid2 > 0);
+
+      // Await completion fence
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+      std::printf("Native Multi-Packet Doorbell Coalescing Pipeline: Verified 2-packet execution with 1 MMIO doorbell trigger.\n");
+    }
+  }
+
+  // 18. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

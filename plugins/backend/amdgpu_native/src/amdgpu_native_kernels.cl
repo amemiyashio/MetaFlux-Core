@@ -2769,3 +2769,248 @@ void paged_attention_gqa_f16_hd128(
         }
     }
 }
+
+// 19. Native SwiGLU Fused Gate+Up GEMV (FP16 Decode Phase: M=1, K=hidden_dim, N=intermediate_dim)
+// Evaluates SiLU(X * W_gate) * (X * W_up) in registers, eliminating G and U from DRAM entirely.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_gemv_f16(
+    __global short *out,
+    __global const short *a,
+    __global const short *w_gate,
+    __global const short *w_up,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local _Float16 lds_a[1024];
+
+    float acc_gate = 0.0f;
+    float acc_up = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            __global const _Float16 *g_ptr = (__global const _Float16*)w_gate + (ulong)chunk_start * (ulong)n + col;
+            __global const _Float16 *u_ptr = (__global const _Float16*)w_up + (ulong)chunk_start * (ulong)n + col;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                _Float16 g_val = *g_ptr;
+                _Float16 u_val = *u_ptr;
+                g_ptr += n;
+                u_ptr += n;
+                acc_gate += (float)a_val * (float)g_val;
+                acc_up += (float)a_val * (float)u_val;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        float silu_g = silu_f32(acc_gate);
+        float res = silu_g * acc_up;
+        *(__global _Float16*)(out + col) = (_Float16)res;
+    }
+}
+
+// 20. Native SwiGLU Fused Gate+Up GEMV (BF16 Decode Phase: M=1, K=hidden_dim, N=intermediate_dim)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_gemv_bf16(
+    __global ushort *out,
+    __global const ushort *a,
+    __global const ushort *w_gate,
+    __global const ushort *w_up,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local float lds_a[1024];
+
+    float acc_gate = 0.0f;
+    float acc_up = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = bf16_to_f32(a[a_idx]);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            __global const ushort *g_ptr = w_gate + (ulong)chunk_start * (ulong)n + col;
+            __global const ushort *u_ptr = w_up + (ulong)chunk_start * (ulong)n + col;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                float a_val = lds_a[i];
+                float g_val = bf16_to_f32(*g_ptr);
+                float u_val = bf16_to_f32(*u_ptr);
+                g_ptr += n;
+                u_ptr += n;
+                acc_gate += a_val * g_val;
+                acc_up += a_val * u_val;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        float silu_g = silu_f32(acc_gate);
+        float res = silu_g * acc_up;
+        out[col] = f32_to_bf16(res);
+    }
+}
+
+// 21. Native Macro-Fused SwiGLU FFN Block Kernel (FP16: X -> SiLU(X*W_gate)*(X*W_up) -> Y = A*W_down)
+// The intermediate activation A is held entirely in on-chip LDS (lds_act), with ZERO bytes written to DRAM!
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_ffn_macro_f16(
+    __global short *y,
+    __global const short *x,
+    __global const short *w_gate,
+    __global const short *w_up,
+    __global const short *w_down,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col_y = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local _Float16 lds_act[2048];
+
+    // Stage 1: Compute intermediate A[0..N-1] into on-chip LDS
+    for (uint act_col = tid; act_col < n && act_col < 2048U; act_col += 256U) {
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+        for (uint i = 0; i < k; ++i) {
+            float xi = (float)(*(__global const _Float16*)(x + i));
+            float gi = (float)(*(__global const _Float16*)(w_gate + (ulong)i * (ulong)n + (ulong)act_col));
+            float ui = (float)(*(__global const _Float16*)(w_up + (ulong)i * (ulong)n + (ulong)act_col));
+            g_acc += xi * gi;
+            u_acc += xi * ui;
+        }
+        float silu_g = silu_f32(g_acc);
+        lds_act[act_col] = (_Float16)(silu_g * u_acc);
+    }
+    __builtin_amdgcn_s_barrier();
+
+    // Stage 2: Down projection directly from on-chip LDS
+    if (col_y < k) {
+        float y_acc = 0.0f;
+        const uint act_len = (n < 2048U) ? n : 2048U;
+        __global const _Float16 *d_ptr = (__global const _Float16*)w_down + col_y;
+        for (uint j = 0; j < act_len; ++j) {
+            float a_val = (float)lds_act[j];
+            float d_val = (float)(*d_ptr);
+            d_ptr += k;
+            y_acc += a_val * d_val;
+        }
+        *(__global _Float16*)(y + col_y) = (_Float16)y_acc;
+    }
+}
+
+// 22. Native Fused GEMV + RoPE Epilogue (FP16 decode phase: M=1, computes Q/K projection and immediately rotates in registers)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_rope_f16(
+    __global short *out,
+    __global const short *a,
+    __global const short *w,
+    __global const short *cos_table,
+    __global const short *sin_table,
+    uint n,
+    uint k,
+    uint head_dim,
+    uint pos) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col_pair = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint col0 = col_pair * 2U;
+    const uint col1 = col0 + 1U;
+
+    __local _Float16 lds_a[1024];
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col1 < n) {
+            __global const _Float16 *w0_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col0;
+            __global const _Float16 *w1_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col1;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                _Float16 w0_val = *w0_ptr;
+                _Float16 w1_val = *w1_ptr;
+                w0_ptr += n;
+                w1_ptr += n;
+                acc0 += (float)a_val * (float)w0_val;
+                acc1 += (float)a_val * (float)w1_val;
+            }
+        } else if (col0 < n) {
+            __global const _Float16 *w0_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col0;
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                acc0 += (float)a_val * (float)(*w0_ptr);
+                w0_ptr += n;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col1 < n && head_dim > 0U) {
+        uint pairs = head_dim / 2U;
+        uint pair_idx = (col0 % head_dim) / 2U;
+        ulong table_offset = (ulong)pos * (ulong)pairs + (ulong)pair_idx;
+        float c = (float)(*(__global const _Float16*)(cos_table + table_offset));
+        float s = (float)(*(__global const _Float16*)(sin_table + table_offset));
+
+        float q0_rot = acc0 * c - acc1 * s;
+        float q1_rot = acc0 * s + acc1 * c;
+
+        *(__global _Float16*)(out + col0) = (_Float16)q0_rot;
+        *(__global _Float16*)(out + col1) = (_Float16)q1_rot;
+    } else if (col0 < n) {
+        *(__global _Float16*)(out + col0) = (_Float16)acc0;
+    }
+}

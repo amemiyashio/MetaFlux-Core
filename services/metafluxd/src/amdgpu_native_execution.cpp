@@ -62,6 +62,10 @@ struct AmdgpuNativeKernelModule::State final {
     FlashAttention2F16Hd128,
     PagedAttentionGqaF16,
     PagedAttentionGqaF16Hd128,
+    SwiGLUGemvF16,
+    SwiGLUGemvBf16,
+    SwiGLUFfnMacroF16,
+    GemvRopeF16,
     FillU32,
   } kind = OperationKind::Unknown;
 };
@@ -301,6 +305,21 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
       kind = AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16;
       symbol = "paged_attention_gqa_f16.kd";
     }
+  } else if (kernel.name.find("swiglu") != std::string::npos) {
+    if (kernel.name.find("bf16") != std::string::npos) {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::SwiGLUGemvBf16;
+      symbol = "swiglu_gemv_bf16.kd";
+    } else if (kernel.name.find("ffn") != std::string::npos ||
+               kernel.name.find("macro") != std::string::npos) {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::SwiGLUFfnMacroF16;
+      symbol = "swiglu_ffn_macro_f16.kd";
+    } else {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::SwiGLUGemvF16;
+      symbol = "swiglu_gemv_f16.kd";
+    }
+  } else if (kernel.name.find("gemv_rope") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemvRopeF16;
+    symbol = "gemv_rope_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_FILL_I32_V1 ||
              kernel.name == "fill_u32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::FillU32;
@@ -1069,6 +1088,150 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       diagnostic = "amdgpu_native launch: RoPE queue submission failed";
       return false;
     }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::SwiGLUGemvF16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::SwiGLUGemvBf16) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: SwiGLU requires 4 buffer arguments (out, a, w_gate, w_up)";
+      return false;
+    }
+    struct SwiGLUGemvArgs {
+      std::uint64_t out;
+      std::uint64_t a;
+      std::uint64_t w_gate;
+      std::uint64_t w_up;
+      std::uint32_t n;
+      std::uint32_t k;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(SwiGLUGemvArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    const std::uint32_t N = grid_x > 0 ? grid_x : 11008U;
+    const std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+
+    auto* kargs = static_cast<SwiGLUGemvArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->out = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->w_gate = effective_gpu_vas[2];
+    kargs->w_up = effective_gpu_vas[3];
+    kargs->n = N;
+    kargs->k = K;
+
+    const std::uint32_t gx = ((N + 255U) / 256U) * 256U;
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: SwiGLU GEMV queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::SwiGLUFfnMacroF16) {
+    if (buffers.size() < 5) {
+      diagnostic = "amdgpu_native launch: SwiGLU FFN Macro requires 5 buffer arguments (y, x, w_gate, w_up, w_down)";
+      return false;
+    }
+    struct SwiGLUFfnMacroArgs {
+      std::uint64_t y;
+      std::uint64_t x;
+      std::uint64_t w_gate;
+      std::uint64_t w_up;
+      std::uint64_t w_down;
+      std::uint32_t n;
+      std::uint32_t k;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(SwiGLUFfnMacroArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    const std::uint32_t N = grid_x > 0 ? grid_x : 2048U;
+    const std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+
+    auto* kargs = static_cast<SwiGLUFfnMacroArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->y = effective_gpu_vas[0];
+    kargs->x = effective_gpu_vas[1];
+    kargs->w_gate = effective_gpu_vas[2];
+    kargs->w_up = effective_gpu_vas[3];
+    kargs->w_down = effective_gpu_vas[4];
+    kargs->n = N;
+    kargs->k = K;
+
+    const std::uint32_t gx = ((K + 255U) / 256U) * 256U;
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: SwiGLU FFN Macro queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemvRopeF16) {
+    if (buffers.size() < 5) {
+      diagnostic = "amdgpu_native launch: Fused GEMV+RoPE requires 5 buffer arguments (out, a, w, cos_table, sin_table)";
+      return false;
+    }
+    struct GemvRopeArgs {
+      std::uint64_t out;
+      std::uint64_t a;
+      std::uint64_t w;
+      std::uint64_t cos_table;
+      std::uint64_t sin_table;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t head_dim;
+      std::uint32_t pos;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemvRopeArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    const std::uint32_t N = grid_x > 0 ? grid_x : 4096U;
+    const std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+    const std::uint32_t head_dim = (element_count >> 16) > 0 ? (element_count >> 16) : 64U;
+    const std::uint32_t pos = element_count & 0xFFFFU;
+
+    auto* kargs = static_cast<GemvRopeArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->out = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->w = effective_gpu_vas[2];
+    kargs->cos_table = effective_gpu_vas[3];
+    kargs->sin_table = effective_gpu_vas[4];
+    kargs->n = N;
+    kargs->k = K;
+    kargs->head_dim = head_dim;
+    kargs->pos = pos;
+
+    const std::uint32_t num_pairs = (N + 1U) / 2U;
+    const std::uint32_t gx = ((num_pairs + 255U) / 256U) * 256U;
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: Fused GEMV+RoPE queue submission failed";
+      return false;
+    }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {
     if (buffers.empty()) {
       diagnostic = "amdgpu_native launch: fill requires at least 1 buffer argument";
@@ -1198,6 +1361,143 @@ std::shared_ptr<AmdgpuNativeExecutionRoute> global_amdgpu_native_execution_route
   return candidate;
 }
 
+bool AmdgpuNativeExecutionRoute::launch_swiglu_pipeline(
+    AmdgpuNativeKernelModule& swiglu_module,
+    AmdgpuNativeKernelModule& down_module,
+    std::span<const AmdgpuNativeLaunchBuffer> buffers,
+    std::uint32_t n, std::uint32_t k,
+    std::string& diagnostic) {
+  if (!ready()) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: route not ready";
+    return false;
+  }
+  if (!swiglu_module.dispatchable() || !down_module.dispatchable()) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: invalid kernel module";
+    return false;
+  }
+  if (buffers.size() < 6) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: requires at least 6 buffer arguments (y, x, w_gate, w_up, w_down, act_scratch)";
+    return false;
+  }
+
+  const std::size_t queue_idx =
+      state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
+  auto& slot = state_->queues[queue_idx];
+  std::lock_guard<std::mutex> lock(slot.mutex);
+
+  std::vector<std::uint64_t> effective_gpu_vas;
+  effective_gpu_vas.reserve(buffers.size());
+  for (const auto& buf : buffers) {
+    std::uint64_t va = buf.gpu_va;
+    if (va == 0 && buf.bytes != nullptr && buf.size_bytes > 0) {
+      std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+      auto it = state_->pinned_cache.find(buf.bytes);
+      if (it != state_->pinned_cache.end()) {
+        va = it->second.gpu_va;
+      } else {
+        void* agent_ptr = nullptr;
+        hsa_agent_t agent{state_->device.agent_handle()};
+        hsa_status_t s = hsa_amd_memory_lock(buf.bytes, buf.size_bytes, &agent, 1, &agent_ptr);
+        if (s == HSA_STATUS_SUCCESS && agent_ptr != nullptr) {
+          va = reinterpret_cast<std::uint64_t>(agent_ptr);
+          state_->pinned_cache[buf.bytes] = PinnedBufferEntry{buf.bytes, buf.size_bytes, va};
+        }
+      }
+    }
+    effective_gpu_vas.push_back(va);
+  }
+
+  // 1. Packet 1: Fused Gate+Up SwiGLU GEMV (x, w_gate, w_up -> act_scratch)
+  struct SwiGLUGemvArgs {
+    std::uint64_t out;
+    std::uint64_t a;
+    std::uint64_t w_gate;
+    std::uint64_t w_up;
+    std::uint32_t n;
+    std::uint32_t k;
+  };
+  const std::size_t karg1_size = std::max<std::size_t>(
+      swiglu_module.state()->kernel->kernarg_segment_size(), sizeof(SwiGLUGemvArgs));
+  auto karg1_alloc = state_->pool->allocate_kernarg_raw(karg1_size);
+  if (!karg1_alloc.is_valid()) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: kernarg 1 allocation failed";
+    return false;
+  }
+  std::memset(karg1_alloc.cpu_ptr, 0, karg1_size);
+  auto* kargs1 = static_cast<SwiGLUGemvArgs*>(karg1_alloc.cpu_ptr);
+  kargs1->out = effective_gpu_vas[5]; // act_scratch
+  kargs1->a = effective_gpu_vas[1];   // x
+  kargs1->w_gate = effective_gpu_vas[2]; // w_gate
+  kargs1->w_up = effective_gpu_vas[3];   // w_up
+  kargs1->n = n;
+  kargs1->k = k;
+
+  // 2. Packet 2: Down GEMV (act_scratch, w_down -> y)
+  struct GemvArgs {
+    std::uint64_t c_partial;
+    std::uint64_t a;
+    std::uint64_t b;
+    std::uint32_t n;
+    std::uint32_t k;
+    std::uint32_t split_k;
+  };
+  const std::size_t karg2_size = std::max<std::size_t>(
+      down_module.state()->kernel->kernarg_segment_size(), sizeof(GemvArgs));
+  auto karg2_alloc = state_->pool->allocate_kernarg_raw(karg2_size);
+  if (!karg2_alloc.is_valid()) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: kernarg 2 allocation failed";
+    return false;
+  }
+  std::memset(karg2_alloc.cpu_ptr, 0, karg2_size);
+  auto* kargs2 = static_cast<GemvArgs*>(karg2_alloc.cpu_ptr);
+  kargs2->c_partial = effective_gpu_vas[0]; // y
+  kargs2->a = effective_gpu_vas[5];         // act_scratch
+  kargs2->b = effective_gpu_vas[4];         // w_down
+  kargs2->n = k;                            // Down GEMV output dimension is K
+  kargs2->k = n;                            // Down GEMV input dimension is N
+  kargs2->split_k = 1U;
+
+  slot.launch_fence->reset(1);
+
+  // Submit Packet 1 with deferred doorbell (ring_doorbell = false)
+  const std::uint32_t gx1 = ((n + 255U) / 256U) * 256U;
+  const auto dispatch_id1 = slot.queue->submit_kernel(
+      *swiglu_module.state()->kernel,
+      karg1_alloc.gpu_va,
+      gx1, 1U, 1U,
+      256U, 1U, 1U,
+      nullptr, // no completion fence on packet 1
+      backend::amdgpu_native::AqlCoherenceScope::Agent,
+      false); // ring_doorbell = false (coalesced!)
+  if (dispatch_id1 == 0) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: packet 1 queue submission failed";
+    return false;
+  }
+
+  // Submit Packet 2 with completion fence and ring doorbell (ring_doorbell = true)
+  const std::uint32_t gx2 = ((k + 255U) / 256U) * 256U;
+  const auto dispatch_id2 = slot.queue->submit_kernel(
+      *down_module.state()->kernel,
+      karg2_alloc.gpu_va,
+      gx2, 1U, 1U,
+      256U, 1U, 1U,
+      slot.launch_fence.get(),
+      backend::amdgpu_native::AqlCoherenceScope::Agent,
+      true); // ring_doorbell = true: single MMIO trigger flushes both packets!
+
+  if (dispatch_id2 == 0) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: queue submission failed";
+    return false;
+  }
+
+  // Active spin-wait on launch fence
+  if (!slot.launch_fence->wait_equal(0, std::chrono::milliseconds(500))) {
+    diagnostic = "amdgpu_native launch_swiglu_pipeline: execution timeout";
+    return false;
+  }
+  return true;
+}
+
 } // namespace metaflux::service
 
 #else // !METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
@@ -1242,6 +1542,21 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
   static_cast<void>(block_x);
   static_cast<void>(block_y);
   static_cast<void>(block_z);
+  diagnostic = "amdgpu_native execution route is not built into this daemon";
+  return false;
+}
+
+bool AmdgpuNativeExecutionRoute::launch_swiglu_pipeline(
+    AmdgpuNativeKernelModule& swiglu_module,
+    AmdgpuNativeKernelModule& down_module,
+    std::span<const AmdgpuNativeLaunchBuffer> buffers,
+    std::uint32_t n, std::uint32_t k,
+    std::string& diagnostic) {
+  static_cast<void>(swiglu_module);
+  static_cast<void>(down_module);
+  static_cast<void>(buffers);
+  static_cast<void>(n);
+  static_cast<void>(k);
   diagnostic = "amdgpu_native execution route is not built into this daemon";
   return false;
 }
