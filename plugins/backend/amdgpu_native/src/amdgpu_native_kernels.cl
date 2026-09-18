@@ -464,83 +464,111 @@ void gemm_wmma(
     }
 }
 
-// 2. Elementwise Add I32
+// 2. Elementwise Add I32 (128-bit burst: 4 x uint per workitem)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_add_i32(
     __global uint *c,
     __global const uint *a,
     __global const uint *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        c[gid] = a[gid] + b[gid];
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        *(__global uint4*)(c + gid) = *(__global const uint4*)(a + gid) + *(__global const uint4*)(b + gid);
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            c[i] = a[i] + b[i];
+        }
     }
 }
 
-// 3. Elementwise Add FP32
+// 3. Elementwise Add FP32 (128-bit burst: 4 x float per workitem)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_add_f32(
     __global float *c,
     __global const float *a,
     __global const float *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        c[gid] = a[gid] + b[gid];
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        *(__global float4*)(c + gid) = *(__global const float4*)(a + gid) + *(__global const float4*)(b + gid);
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            c[i] = a[i] + b[i];
+        }
     }
 }
 
-// 3. Elementwise Mul FP32
+// 4. Elementwise Mul FP32 (128-bit burst: 4 x float per workitem)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_mul_f32(
     __global float *c,
     __global const float *a,
     __global const float *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        c[gid] = a[gid] * b[gid];
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        *(__global float4*)(c + gid) = *(__global const float4*)(a + gid) * *(__global const float4*)(b + gid);
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            c[i] = a[i] * b[i];
+        }
     }
 }
 
-// 4. Fill U32
+// 5. Fill U32 (128-bit burst: 4 x uint per workitem)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void fill_u32(
     __global uint *out,
     uint val,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        out[gid] = val;
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)out & 15) == 0)) {
+        *(__global uint4*)(out + gid) = (uint4)(val, val, val, val);
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            out[i] = val;
+        }
     }
 }
 
-// 5. Elementwise Add FP16
+// 6. Elementwise Add FP16 (128-bit burst: 8 x half per workitem with v_pk_add_f16)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_add_f16(
     __global short *c,
     __global const short *a,
     __global const short *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        _Float16 fa = *(__global const _Float16*)(a + gid);
-        _Float16 fb = *(__global const _Float16*)(b + gid);
-        *(__global _Float16*)(c + gid) = fa + fb;
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 8U;
+    if (gid + 7U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        half8 ha = *(__global const half8*)(a + gid);
+        half8 hb = *(__global const half8*)(b + gid);
+        *(__global half8*)(c + gid) = ha + hb;
+    } else {
+        for (uint i = gid; i < n && i < gid + 8U; ++i) {
+            _Float16 fa = *(__global const _Float16*)(a + i);
+            _Float16 fb = *(__global const _Float16*)(b + i);
+            *(__global _Float16*)(c + i) = fa + fb;
+        }
     }
 }
 
-// 6. Elementwise Mul FP16
+// 7. Elementwise Mul FP16 (128-bit burst: 8 x half per workitem with v_pk_mul_f16)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_mul_f16(
     __global short *c,
     __global const short *a,
     __global const short *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid < n) {
-        _Float16 fa = *(__global const _Float16*)(a + gid);
-        _Float16 fb = *(__global const _Float16*)(b + gid);
-        *(__global _Float16*)(c + gid) = fa * fb;
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 8U;
+    if (gid + 7U < n && (((ulong)a & 15) == 0) && (((ulong)b & 15) == 0) && (((ulong)c & 15) == 0)) {
+        half8 ha = *(__global const half8*)(a + gid);
+        half8 hb = *(__global const half8*)(b + gid);
+        *(__global half8*)(c + gid) = ha * hb;
+    } else {
+        for (uint i = gid; i < n && i < gid + 8U; ++i) {
+            _Float16 fa = *(__global const _Float16*)(a + i);
+            _Float16 fb = *(__global const _Float16*)(b + i);
+            *(__global _Float16*)(c + i) = fa * fb;
+        }
     }
 }

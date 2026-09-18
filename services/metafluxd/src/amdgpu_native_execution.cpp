@@ -345,7 +345,8 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->val = element_count;
     kargs->n = count;
 
-    const std::uint32_t num_wgs = (count + 255U) / 256U;
+    // 128-bit vectorization: 4 x uint per workitem (1024 elements per workgroup)
+    const std::uint32_t num_wgs = (count + 1023U) / 1024U;
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,
@@ -393,7 +394,13 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->b = effective_gpu_vas[2];
     kargs->n = count;
 
-    const std::uint32_t num_wgs = (count + 255U) / 256U;
+    // 128-bit vectorization:
+    // FP16: 8 elements per workitem (2048 per workgroup)
+    // FP32 / I32: 4 elements per workitem (1024 per workgroup)
+    const bool is_half = (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseAddF16 ||
+                          module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF16);
+    const std::uint32_t elements_per_wg = is_half ? 2048U : 1024U;
+    const std::uint32_t num_wgs = (count + elements_per_wg - 1U) / elements_per_wg;
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,

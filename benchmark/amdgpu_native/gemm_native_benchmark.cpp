@@ -80,7 +80,7 @@ bool run_benchmark_for_shape(
     KfdFence& fence,
     const KfdKernel& kernel,
     uint32_t m, uint32_t n, uint32_t k,
-    uint32_t tile_m = 128,
+    uint32_t tile_m = 256,
     uint32_t tile_n = 256,
     uint16_t block_x = 512,
     uint32_t wgs_override = 0) {
@@ -439,25 +439,18 @@ int main(int argc, char** argv) {
    * argv[5] = block_x. When omitted, the dispatch adapts per shape:
    * M <= 2048 uses the small 128x128 variant when present, M >= 4096
    * uses the high-intensity 256x256 variant when present. */
-  uint32_t tile_m = 128, tile_n = 256, block_x = 512;
+  uint32_t tile_m = 256, tile_n = 256, block_x = 512;
   if (argc > 4) {
     tile_m = static_cast<uint32_t>(std::atoi(argv[3]));
     tile_n = static_cast<uint32_t>(std::atoi(argv[4]));
     if (argc > 5) block_x = static_cast<uint32_t>(std::atoi(argv[5]));
   }
   for (const Shape3& shape : shapes) {
-    /* Per-shape kernel selection: the big-tile 256x256x32 geometry wins
-     * whenever the shape divides and the grid provides at least ~128
-     * workgroups; thinner grids favor the 128x256 champion. The default
-     * 2048^3 ctest shape (64 workgroups) therefore stays on the champion.
-     * The experimental hi/small variants remain manual-only through the
-     * argv[3..5] tile override with argv[1] pointed at their hsaco. */
     const bool bigtile_fits = have_bigtile && shape.m % 256 == 0 &&
-                              shape.n % 256 == 0 && shape.k % 32 == 0 &&
-                              (shape.m / 256) * (shape.n / 256) >= 128;
+                              shape.n % 256 == 0 && shape.k % 32 == 0;
     const KfdKernel& selected = bigtile_fits ? kernel_bigtile : kernel;
-    const uint32_t sel_tile_m = bigtile_fits ? 256 : tile_m;
-    const uint32_t sel_tile_n = bigtile_fits ? 256 : tile_n;
+    const uint32_t sel_tile_m = tile_m;
+    const uint32_t sel_tile_n = tile_n;
     if (bigtile_fits) {
       std::printf("  selecting big-tile 256x256x32 kernel\n");
     }
