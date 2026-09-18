@@ -80,11 +80,11 @@ add_custom_command(
     -mcpu=gfx1103
     -nogpulib
     -O3
-    -DBK=32 -DTILE_X_OVERRIDE=8
+    -DBK=32 -DTILE_X_OVERRIDE=32
     "${GEMM_WMMA_BIGTILE_CL}"
     -o "${GEMM_WMMA_BIGTILE_HSACO}"
   DEPENDS "${GEMM_WMMA_BIGTILE_CL}"
-  COMMENT "Compiling native RDNA3 gfx1103 big-tile WMMA GEMM (256x256x32, TILE_X=8) into HSACO"
+  COMMENT "Compiling native RDNA3 gfx1103 big-tile WMMA GEMM (256x256x32, TILE_X=32) into HSACO"
   VERBATIM
 )
 
