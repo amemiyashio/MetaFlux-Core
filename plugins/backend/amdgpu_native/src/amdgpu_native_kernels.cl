@@ -24,15 +24,39 @@ typedef uint uint8 __attribute__((ext_vector_type(8)));
 #define A_PASSES ((BM * BK / 8) / 512)
 #define B_PASSES ((BK * BN / 8) / 512)
 
-__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
-void gemm_wmma(
+
+
+static inline float fast_sigmoid(float x) {
+    float neg_log2e_x = -x * 1.4426950408889634f;
+    float exp_val = __builtin_amdgcn_exp2f(neg_log2e_x);
+    return __builtin_amdgcn_rcpf(1.0f + exp_val);
+}
+
+static inline float silu_f32(float x) {
+    return x * fast_sigmoid(x);
+}
+
+static inline float relu_f32(float x) {
+    return __builtin_fmaxf(x, 0.0f);
+}
+
+static inline float gelu_f32(float x) {
+    return x * fast_sigmoid(1.702f * x);
+}
+
+
+static inline __attribute__((always_inline))
+void gemm_wmma_256_core(
     __global float *c,
     __global const short *a,
     __global const short *b,
-    uint m, uint n, uint k) {
+    __global const float *bias,
+    uint m, uint n, uint k,
+    const uint epilogue_mode,
+    __local short* lds_a,
+    __local short* lds_b) {
 
-    __local short lds_a[BM * LDS_A_STRIDE];
-    __local short lds_b[BK * LDS_B_STRIDE];
+
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
 
@@ -456,12 +480,80 @@ void gemm_wmma(
         for (int j = 0; j < 4; ++j) {
             const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
             __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+            const float b_val = (bias != 0 && epilogue_mode != 0) ? bias[out_col] : 0.0f;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
+                float val = acc[i][j][e] + b_val;
+                if (epilogue_mode == 2) {
+                    val = relu_f32(val);
+                } else if (epilogue_mode == 3) {
+                    val = silu_f32(val);
+                } else if (epilogue_mode == 4) {
+                    val = gelu_f32(val);
+                }
+                c_ptr[(ulong)e * (ulong)n] = val;
             }
         }
     }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
+void gemm_wmma(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+    gemm_wmma_256_core(c, a, b, 0, m, n, k, 0, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
+void gemm_wmma_bias(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+    gemm_wmma_256_core(c, a, b, bias, m, n, k, 1, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
+void gemm_wmma_bias_relu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+    gemm_wmma_256_core(c, a, b, bias, m, n, k, 2, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
+void gemm_wmma_bias_silu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+    gemm_wmma_256_core(c, a, b, bias, m, n, k, 3, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
+void gemm_wmma_bias_gelu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM * LDS_A_STRIDE];
+    __local short lds_b[BK * LDS_B_STRIDE];
+    gemm_wmma_256_core(c, a, b, bias, m, n, k, 4, lds_a, lds_b);
 }
 
 // 2. Elementwise Add I32 (128-bit burst: 4 x uint per workitem)
@@ -582,15 +674,18 @@ void elementwise_mul_f16(
 #define A_PASSES_128 ((BM128 * BK128 / 8) / 256)
 #define B_PASSES_128 ((BK128 * BN128 / 8) / 256)
 
-__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
-void gemm_wmma_128(
+static inline __attribute__((always_inline))
+void gemm_wmma_128_core(
     __global float *c,
     __global const short *a,
     __global const short *b,
-    uint m, uint n, uint k) {
+    __global const float *bias,
+    uint m, uint n, uint k,
+    const uint epilogue_mode,
+    __local short* lds_a,
+    __local short* lds_b) {
 
-    __local short lds_a[BM128 * LDS_A_STRIDE_128];
-    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
 
@@ -891,10 +986,121 @@ void gemm_wmma_128(
         for (int j = 0; j < 2; ++j) {
             const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
             __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+            const float b_val = (bias != 0 && epilogue_mode != 0) ? bias[out_col] : 0.0f;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
+                float val = acc[i][j][e] + b_val;
+                if (epilogue_mode == 2) {
+                    val = relu_f32(val);
+                } else if (epilogue_mode == 3) {
+                    val = silu_f32(val);
+                } else if (epilogue_mode == 4) {
+                    val = gelu_f32(val);
+                }
+                c_ptr[(ulong)e * (ulong)n] = val;
             }
         }
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c, a, b, 0, m, n, k, 0, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128_bias(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 1, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128_bias_relu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 2, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128_bias_silu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 3, lds_a, lds_b);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_128_bias_gelu(
+    __global float *c,
+    __global const short *a,
+    __global const short *b,
+    __global const float *bias,
+    uint m, uint n, uint k) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_128_core(c, a, b, bias, m, n, k, 4, lds_a, lds_b);
+}
+
+
+// 9. Native RMSNorm (Root Mean Square Normalization with optional affine gamma)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_f32(
+    __global float* y,
+    __global const float* x,
+    __global const float* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float partial[256];
+    uint row = __builtin_amdgcn_workgroup_id_x();
+    uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const float* row_x = x + (ulong)row * (ulong)hidden;
+    __global float* row_y = y + (ulong)row * (ulong)hidden;
+
+    float ssq = 0.0f;
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = row_x[i];
+        ssq += val * val;
+    }
+    partial[tid] = ssq;
+    __builtin_amdgcn_s_barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    float mean_ssq = partial[0] / (float)hidden;
+    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
+
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = row_x[i] * scale;
+        if (gamma != 0) {
+            val *= gamma[i];
+        }
+        row_y[i] = val;
     }
 }

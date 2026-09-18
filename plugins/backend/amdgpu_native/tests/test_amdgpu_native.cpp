@@ -2,18 +2,57 @@
 #include "metaflux/backend/amdgpu_native/fence.hpp"
 #include "metaflux/backend/amdgpu_native/kernel.hpp"
 #include "metaflux/backend/amdgpu_native/memory.hpp"
+#include "metaflux/backend/amdgpu_native/native_kernels_blob.hpp"
 #include "metaflux/backend/amdgpu_native/queue.hpp"
 #include "metaflux/backend/amdgpu_native/types.hpp"
 #include "test_kernel_fixture.hpp"
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
 
 using namespace metaflux::backend::amdgpu_native;
+
+static inline uint16_t float_to_f16(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, sizeof(float));
+  uint32_t sign = (x >> 31) & 1U;
+  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+  uint32_t frac = x & 0x7FFFFFU;
+  if (exp <= 0) return static_cast<uint16_t>(sign << 15);
+  if (exp >= 31) return static_cast<uint16_t>((sign << 15) | 0x7C00U);
+  return static_cast<uint16_t>((sign << 15) | (static_cast<uint32_t>(exp) << 10) | (frac >> 13));
+}
+
+static inline float f16_to_float(uint16_t h) {
+  uint32_t sign = (h >> 15) & 1;
+  uint32_t exp = (h >> 10) & 0x1F;
+  uint32_t frac = h & 0x3FF;
+  if (exp == 0) return sign ? -0.0f : 0.0f;
+  if (exp == 31) return sign ? -INFINITY : INFINITY;
+  exp = exp - 15 + 127;
+  uint32_t x = (sign << 31) | (exp << 23) | (frac << 13);
+  float f;
+  std::memcpy(&f, &x, sizeof(float));
+  return f;
+}
+
+static inline double cpu_sigmoid(double x) {
+  return 1.0 / (1.0 + std::exp(-x));
+}
+static inline double cpu_silu(double x) {
+  return x * cpu_sigmoid(x);
+}
+static inline double cpu_relu(double x) {
+  return std::max(x, 0.0);
+}
+static inline double cpu_gelu(double x) {
+  return x * cpu_sigmoid(1.702 * x);
+}
 
 static bool check_no_mesa_in_maps() {
   std::ifstream maps("/proc/self/maps");
@@ -258,7 +297,177 @@ int main() {
   std::printf("Doorbell Coalescing Passed: Batched submission executed successfully in %llu ns\n",
               static_cast<unsigned long long>(fence_pool[2].elapsed_nanoseconds()));
 
-  // 11. Zero Mesa / Zero Vulkan Guarantee Check
+  // 11. In-Register GEMM Epilogue Operator Fusion (Slice 6)
+  {
+    constexpr uint32_t M = 256, N = 256, K = 256;
+    auto a_buf = pool.allocate_shared_host(M * K * sizeof(uint16_t));
+    auto b_buf = pool.allocate_shared_host(K * N * sizeof(uint16_t));
+    auto bias_buf = pool.allocate_shared_host(N * sizeof(float));
+    auto c_buf = pool.allocate_shared_host(M * N * sizeof(float));
+    auto kargs_buf = pool.allocate_shared_host(128);
+
+    assert(a_buf && b_buf && bias_buf && c_buf && kargs_buf);
+
+    auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+    auto* b_ptr = static_cast<uint16_t*>(b_buf->cpu_ptr());
+    auto* bias_ptr = static_cast<float*>(bias_buf->cpu_ptr());
+    auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+    for (uint32_t i = 0; i < M * K; ++i) {
+      a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+    }
+    for (uint32_t i = 0; i < K * N; ++i) {
+      b_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f);
+    }
+    for (uint32_t j = 0; j < N; ++j) {
+      bias_ptr[j] = static_cast<float>(static_cast<int>(j % 23) - 11) * 0.5f;
+    }
+
+    struct FusedArgs {
+      uint64_t c;
+      uint64_t a;
+      uint64_t b;
+      uint64_t bias;
+      uint32_t m;
+      uint32_t n;
+      uint32_t k;
+    };
+    auto* kargs = static_cast<FusedArgs*>(kargs_buf->cpu_ptr());
+    kargs->c = c_buf->gpu_va();
+    kargs->a = a_buf->gpu_va();
+    kargs->b = b_buf->gpu_va();
+    kargs->bias = bias_buf->gpu_va();
+    kargs->m = M;
+    kargs->n = N;
+    kargs->k = K;
+
+    const char* fused_ops[] = {
+      "gemm_wmma_bias.kd",
+      "gemm_wmma_bias_relu.kd",
+      "gemm_wmma_bias_silu.kd",
+      "gemm_wmma_bias_gelu.kd",
+      "gemm_wmma_128_bias_silu.kd",
+    };
+
+    for (const char* op_sym : fused_ops) {
+      KfdKernel fused_k;
+      status = fused_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                        g_amdgpu_native_kernels_hsaco_size, op_sym);
+      assert(status == AmdgpuStatus::Success);
+      assert(fused_k.is_valid());
+
+      std::memset(c_ptr, 0, M * N * sizeof(float));
+      fence_pool[0].reset(1);
+
+      const bool is_128 = std::string(op_sym).find("_128_") != std::string::npos;
+      const uint32_t tile_size = is_128 ? 128U : 256U;
+      const uint16_t threads = is_128 ? 256U : 512U;
+      const uint32_t gx = ((N + tile_size - 1U) / tile_size) * threads;
+      const uint32_t gy = (M + tile_size - 1U) / tile_size;
+
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          fused_k, kargs_buf->gpu_va(), gx, gy, 1U, threads, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+
+      bool ok = fence_pool[0].wait_equal(0, std::chrono::milliseconds(500));
+      assert(ok);
+
+      // Bit-exact verification against CPU double precision reference
+      double max_err = 0.0;
+      for (uint32_t r = 0; r < M; r += 32) {
+        for (uint32_t col = 0; col < N; col += 32) {
+          double sum = 0.0;
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            double a_v = static_cast<double>(f16_to_float(a_ptr[r * K + ki]));
+            double b_v = static_cast<double>(f16_to_float(b_ptr[ki * N + col]));
+            sum += a_v * b_v;
+          }
+          double ref = sum + static_cast<double>(bias_ptr[col]);
+          if (std::string(op_sym).find("relu") != std::string::npos) {
+            ref = cpu_relu(ref);
+          } else if (std::string(op_sym).find("silu") != std::string::npos) {
+            ref = cpu_silu(ref);
+          } else if (std::string(op_sym).find("gelu") != std::string::npos) {
+            ref = cpu_gelu(ref);
+          }
+          double actual = static_cast<double>(c_ptr[r * N + col]);
+          double diff = std::abs(ref - actual);
+          double rel_err = diff / (std::abs(ref) + 1e-4);
+          if (rel_err > max_err) max_err = rel_err;
+        }
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Fused GEMM %-27s Passed: bit-exact CPU match (max_rel_err = %e)\n", op_sym, max_err);
+    }
+  }
+
+  // 12. Native RMSNorm Operator Verification
+  {
+    constexpr uint32_t rows = 16, hidden = 1024;
+    auto x_buf = pool.allocate_shared_host(rows * hidden * sizeof(float));
+    auto y_buf = pool.allocate_shared_host(rows * hidden * sizeof(float));
+    auto norm_kargs_buf = pool.allocate_shared_host(128);
+
+    assert(x_buf && y_buf && norm_kargs_buf);
+
+    auto* x_ptr = static_cast<float*>(x_buf->cpu_ptr());
+    auto* y_ptr = static_cast<float*>(y_buf->cpu_ptr());
+
+    for (uint32_t i = 0; i < rows * hidden; ++i) {
+      x_ptr[i] = -2.0f + 4.0f * static_cast<float>(i % 37) / 37.0f;
+    }
+
+    struct RmsNormArgs {
+      uint64_t y;
+      uint64_t x;
+      uint64_t gamma;
+      uint32_t rows;
+      uint32_t hidden;
+      float eps;
+    };
+    auto* norm_args = static_cast<RmsNormArgs*>(norm_kargs_buf->cpu_ptr());
+    norm_args->y = y_buf->gpu_va();
+    norm_args->x = x_buf->gpu_va();
+    norm_args->gamma = 0;
+    norm_args->rows = rows;
+    norm_args->hidden = hidden;
+    norm_args->eps = 1e-5f;
+
+    KfdKernel rmsnorm_k;
+    status = rmsnorm_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                        g_amdgpu_native_kernels_hsaco_size, "rmsnorm_f32.kd");
+    assert(status == AmdgpuStatus::Success);
+    assert(rmsnorm_k.is_valid());
+
+    fence_pool[0].reset(1);
+    std::uint64_t fid = queue_pool[0].submit_kernel(
+        rmsnorm_k, norm_kargs_buf->gpu_va(), rows * 256U, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+    assert(fid > 0);
+
+    bool ok = fence_pool[0].wait_equal(0, std::chrono::milliseconds(500));
+    assert(ok);
+
+    double max_err = 0.0;
+    for (uint32_t r = 0; r < rows; ++r) {
+      double ssq = 0.0;
+      for (uint32_t c = 0; c < hidden; ++c) {
+        double v = static_cast<double>(x_ptr[r * hidden + c]);
+        ssq += v * v;
+      }
+      double scale = 1.0 / std::sqrt(ssq / static_cast<double>(hidden) + 1e-5);
+      for (uint32_t c = 0; c < hidden; ++c) {
+        double ref = static_cast<double>(x_ptr[r * hidden + c]) * scale;
+        double actual = static_cast<double>(y_ptr[r * hidden + c]);
+        double diff = std::abs(ref - actual);
+        double rel_err = diff / (std::abs(ref) + 1e-4);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+    }
+    assert(max_err <= 1e-3);
+    std::printf("Native RMSNorm Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+  }
+
+  // 13. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

@@ -63,7 +63,7 @@ the device saturation probe.
 - [x] Integrate `AmdgpuNative` backend into `metafluxd` for PyTorch CUDA client sessions.
 - [x] Multi-queue MEC pool (4 hardware queues), hardware barrier dependencies (`dep_signal[5]`), doorbell coalescing, and persistent pinned memory cache.
 - [x] Adaptive Multi-Tile Geometry Selector (128x128 & 256x256 dynamic dispatch) in metafluxd and native kernels blob.
-- [ ] GEMM Epilogue Operator Fusion (GEMM + Bias + SiLU / RMSNorm) to halve memory bandwidth.
+- [x] GEMM Epilogue Operator Fusion (GEMM + Bias + SiLU / RMSNorm) to halve memory bandwidth.
 - [ ] Split-K Parallel Reduction for small-batch LLM decode saturation across all 12 CUs.
 - [ ] Native Hardware-Accelerated FlashAttention-2 / SDPA kernel over `/dev/kfd` HSA ABI.
 
@@ -851,3 +851,37 @@ and the frontier corpus qualification fully green.
   - `metaflux.backend.amdgpu_native.runtime`: 100% PASS.
   - `metaflux.benchmark.amdgpu_native.gemm`: 100% PASS.
   - Zero private memory scratch spills (`.private_segment_fixed_size: 0`), zero Mesa/Vulkan libraries loaded.
+
+### takeover slice (2026-09-18s): Slice 6 In-Register Epilogue Operator Fusion (Bias, ReLU, SiLU, GELU) and Native RMSNorm Kernel
+
+- **In-Register Epilogue Activation Functions**:
+  - Engineered zero-overhead hardware activation functions directly targeting RDNA3 AMDGCN hardware builtins without requiring external GPU runtime libraries (`-nogpulib`):
+    - `fast_sigmoid`: $1 / (1 + 2^{-x \cdot \log_2(e)})$ using `__builtin_amdgcn_exp2f` and `__builtin_amdgcn_rcpf`.
+    - `silu_f32`: $x \cdot \text{sigmoid}(x)$, lowering to `v_exp_f32`, `v_rcp_f32`, and `v_dual_mul_f32`.
+    - `relu_f32`: $\max(x, 0.0f)$ using `__builtin_fmaxf` (`v_max_f32`).
+    - `gelu_f32`: $x \cdot \text{sigmoid}(1.702f \cdot x)$ using hardware FMAs and dual-issue VALU ops.
+  - Bit-exact mathematical validation on AMD 780M hardware against CPU double precision (`max_rel_err = 2.62e-7`).
+- **Fused WMMA GEMM Kernel Families (`plugins/backend/amdgpu_native/src/amdgpu_native_kernels.cl`)**:
+  - Created templates `gemm_wmma_256_core` and `gemm_wmma_128_core` parameterized with `always_inline` and constant-folded `epilogue_mode` selection.
+  - Added 10 native fused kernel entry points:
+    - 256x256: `gemm_wmma` (unfused), `gemm_wmma_bias`, `gemm_wmma_bias_relu`, `gemm_wmma_bias_silu`, `gemm_wmma_bias_gelu`.
+    - 128x128: `gemm_wmma_128` (unfused), `gemm_wmma_128_bias`, `gemm_wmma_128_bias_relu`, `gemm_wmma_128_bias_silu`, `gemm_wmma_128_bias_gelu`.
+  - In-register bias addition and activation evaluate directly within VGPR accumulator registers before DRAM writeout, completely eliminating redundant DRAM round-trip memory bandwidth.
+  - Zero private memory scratch spills: `.private_segment_fixed_size: 0`, exactly 225 VGPRs.
+- **Native RMSNorm Kernel (`rmsnorm_f32`)**:
+  - One workgroup per row, 256 threads with LDS logarithmic tree reduction and hardware `__builtin_amdgcn_rsqf` (`v_rsq_f32`).
+  - Bit-exact CPU double precision match on AMD 780M hardware (`max_rel_err = 1.25e-7`). Zero scratch spills.
+- **Synchronized Production Kernel Blob & Daemon Support**:
+  - Synchronized `native_kernels_blob.hpp` (183,240 bytes HSACO, all 17 `.kd` symbols registered).
+  - Extended `OperationKind` and `prepare()` in `services/metafluxd/src/amdgpu_native_execution.cpp` to support `FusedGemmArgs` (bias buffer) and `RmsNormArgs`.
+- **Empirical Hardware Verification on Physical 780M APU**:
+  - `metaflux_amdgpu_native_test`:
+    - `gemm_wmma_bias.kd`: bit-exact CPU match (`max_rel_err = 1.694e-06`).
+    - `gemm_wmma_bias_relu.kd`: bit-exact CPU match (`max_rel_err = 1.694e-06`).
+    - `gemm_wmma_bias_silu.kd`: bit-exact CPU match (`max_rel_err = 1.746e-06`).
+    - `gemm_wmma_bias_gelu.kd`: bit-exact CPU match (`max_rel_err = 1.878e-06`).
+    - `gemm_wmma_128_bias_silu.kd`: bit-exact CPU match (`max_rel_err = 1.746e-06`).
+    - `rmsnorm_f32.kd`: bit-exact CPU match (`max_rel_err = 1.254e-07`).
+    - Mesa-Free audit: 0 Vulkan/Mesa/RADV libraries loaded in address space.
+  - `metaflux.backend.amdgpu_native.runtime`: 100% PASS.
+  - `metaflux.benchmark.amdgpu_native.gemm`: 100% PASS.

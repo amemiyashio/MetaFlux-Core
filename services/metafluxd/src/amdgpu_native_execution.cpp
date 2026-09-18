@@ -34,6 +34,11 @@ struct AmdgpuNativeKernelModule::State final {
   enum class OperationKind {
     Unknown,
     GemmWmma,
+    GemmWmmaBias,
+    GemmWmmaBiasRelu,
+    GemmWmmaBiasSilu,
+    GemmWmmaBiasGelu,
+    RmsNormF32,
     ElementwiseAddI32,
     ElementwiseAddF32,
     ElementwiseAddF16,
@@ -153,12 +158,38 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
   AmdgpuNativeKernelModule::State::OperationKind kind =
       AmdgpuNativeKernelModule::State::OperationKind::Unknown;
   const char* symbol = nullptr;
+  const char* symbol_128 = nullptr;
 
-  if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
-      kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 ||
-      kernel.name.find("gemm_wmma") != std::string::npos) {
+  if (kernel.name.find("bias_silu") != std::string::npos ||
+      (kernel.name.find("silu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasSilu;
+    symbol = "gemm_wmma_bias_silu.kd";
+    symbol_128 = "gemm_wmma_128_bias_silu.kd";
+  } else if (kernel.name.find("bias_relu") != std::string::npos ||
+             (kernel.name.find("relu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasRelu;
+    symbol = "gemm_wmma_bias_relu.kd";
+    symbol_128 = "gemm_wmma_128_bias_relu.kd";
+  } else if (kernel.name.find("bias_gelu") != std::string::npos ||
+             (kernel.name.find("gelu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasGelu;
+    symbol = "gemm_wmma_bias_gelu.kd";
+    symbol_128 = "gemm_wmma_128_bias_gelu.kd";
+  } else if (kernel.name.find("bias") != std::string::npos ||
+             kernel.name == "linear-bias-f16" || kernel.name == "linear-bias-bf16") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBias;
+    symbol = "gemm_wmma_bias.kd";
+    symbol_128 = "gemm_wmma_128_bias.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
+             kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 ||
+             kernel.name.find("gemm_wmma") != std::string::npos) {
     kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmma;
     symbol = "gemm_wmma.kd";
+    symbol_128 = "gemm_wmma_128.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1 ||
+             kernel.name == "rmsnorm_f32") {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32;
+    symbol = "rmsnorm_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_I32_V1 ||
              kernel.name == "elementwise_add_i32" ||
              kernel.name.find("positive_add_copy") != std::string::npos) {
@@ -203,13 +234,13 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
     return nullptr;
   }
 
-  if (kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
+  if (symbol_128 != nullptr) {
     module->state()->kernel_128 = std::make_unique<backend::amdgpu_native::KfdKernel>();
     const auto status_128 = module->state()->kernel_128->load_from_memory(
         state_->device,
         g_amdgpu_native_kernels_hsaco,
         g_amdgpu_native_kernels_hsaco_size,
-        "gemm_wmma_128.kd");
+        symbol_128);
     if (status_128 != backend::amdgpu_native::AmdgpuStatus::Success) {
       module->state()->kernel_128.reset();
     }
@@ -335,8 +366,19 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
 
   backend::amdgpu_native::KernargAllocation kernarg_alloc{};
 
-  if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
-    if (buffers.size() < 3) {
+  const auto kind = module.state()->kind;
+  const bool is_gemm = (kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma ||
+                         kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBias ||
+                         kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+                         kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+                         kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaBiasGelu);
+  const bool is_fused_gemm = is_gemm && (kind != AmdgpuNativeKernelModule::State::OperationKind::GemmWmma);
+
+  if (is_gemm) {
+    if (is_fused_gemm && buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: Fused GEMM requires at least 4 buffer arguments";
+      return false;
+    } else if (!is_fused_gemm && buffers.size() < 3) {
       diagnostic = "amdgpu_native launch: GEMM requires at least 3 buffer arguments";
       return false;
     }
@@ -344,6 +386,15 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       std::uint64_t c;
       std::uint64_t a;
       std::uint64_t b;
+      std::uint32_t m;
+      std::uint32_t n;
+      std::uint32_t k;
+    };
+    struct FusedGemmArgs {
+      std::uint64_t c;
+      std::uint64_t a;
+      std::uint64_t b;
+      std::uint64_t bias;
       std::uint32_t m;
       std::uint32_t n;
       std::uint32_t k;
@@ -374,7 +425,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         use_tile_128 ? *module.state()->kernel_128 : *module.state()->kernel;
 
     const std::size_t kernarg_size = std::max<std::size_t>(
-        exec_kernel.kernarg_segment_size(), sizeof(GemmArgs));
+        exec_kernel.kernarg_segment_size(), is_fused_gemm ? sizeof(FusedGemmArgs) : sizeof(GemmArgs));
     kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
     if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
@@ -382,13 +433,24 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
 
-    auto* kargs = static_cast<GemmArgs*>(kernarg_alloc.cpu_ptr);
-    kargs->c = effective_gpu_vas[0];
-    kargs->a = effective_gpu_vas[1];
-    kargs->b = effective_gpu_vas[2];
-    kargs->m = M;
-    kargs->n = N;
-    kargs->k = K;
+    if (is_fused_gemm) {
+      auto* kargs = static_cast<FusedGemmArgs*>(kernarg_alloc.cpu_ptr);
+      kargs->c = effective_gpu_vas[0];
+      kargs->a = effective_gpu_vas[1];
+      kargs->b = effective_gpu_vas[2];
+      kargs->bias = effective_gpu_vas[3];
+      kargs->m = M;
+      kargs->n = N;
+      kargs->k = K;
+    } else {
+      auto* kargs = static_cast<GemmArgs*>(kernarg_alloc.cpu_ptr);
+      kargs->c = effective_gpu_vas[0];
+      kargs->a = effective_gpu_vas[1];
+      kargs->b = effective_gpu_vas[2];
+      kargs->m = M;
+      kargs->n = N;
+      kargs->k = K;
+    }
 
     const std::uint32_t tile_size = use_tile_128 ? 128U : 256U;
     const std::uint16_t block_threads = use_tile_128 ? 256U : 512U;
@@ -404,6 +466,52 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
 
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: GEMM queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RmsNormF32) {
+    if (buffers.size() < 2) {
+      diagnostic = "amdgpu_native launch: RMSNorm requires at least 2 buffer arguments";
+      return false;
+    }
+    struct RmsNormArgs {
+      std::uint64_t y;
+      std::uint64_t x;
+      std::uint64_t gamma;
+      std::uint32_t rows;
+      std::uint32_t hidden;
+      float eps;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(RmsNormArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t rows = grid_y > 0 ? grid_y : 1U;
+    std::uint32_t hidden = grid_x > 0 ? grid_x : 4096U;
+    if (element_count > 0 && rows == 1U) {
+      hidden = element_count;
+    }
+
+    auto* kargs = static_cast<RmsNormArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->y = effective_gpu_vas[0];
+    kargs->x = effective_gpu_vas[1];
+    kargs->gamma = buffers.size() >= 3 ? effective_gpu_vas[2] : 0U;
+    kargs->rows = rows;
+    kargs->hidden = hidden;
+    kargs->eps = 1e-5f;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        rows * 256U, 1U, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: RMSNorm queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {
