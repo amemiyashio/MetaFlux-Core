@@ -100,7 +100,9 @@ void KfdQueue::shutdown() noexcept {
 std::uint64_t KfdQueue::submit_barrier(KfdFence* completion_fence) {
   if (!is_valid()) return 0;
 
-  std::uint64_t index = hsa_queue_add_write_index_screlease(impl_->hsa_queue, 1);
+  // Direct lock-free atomic release increment on hardware queue descriptor
+  const std::uint64_t index = __atomic_fetch_add(
+      &impl_->queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
   AqlBarrierPacket packet {};
@@ -135,7 +137,9 @@ std::uint64_t KfdQueue::submit_kernel(
     AqlCoherenceScope coherence) {
   if (!is_valid() || kernel_object == 0) return 0;
 
-  std::uint64_t index = hsa_queue_add_write_index_screlease(impl_->hsa_queue, 1);
+  // Direct lock-free atomic release increment on hardware queue descriptor
+  const std::uint64_t index = __atomic_fetch_add(
+      &impl_->queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
   const std::uint16_t acquire = (coherence == AqlCoherenceScope::Agent)

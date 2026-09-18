@@ -39,6 +39,16 @@ private:
   std::uint32_t gpu_id_ = 0;
 };
 
+struct KernargAllocation final {
+  void* cpu_ptr = nullptr;
+  std::uint64_t gpu_va = 0;
+  std::size_t size = 0;
+
+  [[nodiscard]] constexpr bool is_valid() const noexcept {
+    return cpu_ptr != nullptr && gpu_va != 0;
+  }
+};
+
 class KfdMemoryPool final {
 public:
   KfdMemoryPool();
@@ -59,6 +69,7 @@ public:
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_gpu_local(std::size_t size);
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_executable(std::size_t size);
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_kernarg(std::size_t size);
+  [[nodiscard]] KernargAllocation allocate_kernarg_raw(std::size_t size) noexcept;
 
 private:
   struct Impl;

@@ -226,8 +226,8 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_executable(std::size_t size) 
   return allocate_buffer(size, 0, true);
 }
 
-std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
-  if (size == 0) return nullptr;
+KernargAllocation KfdMemoryPool::allocate_kernarg_raw(std::size_t size) noexcept {
+  if (size == 0 || !impl_) return {};
 
   constexpr std::size_t ALIGNMENT = 64;
   const std::size_t aligned_size = (size + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1);
@@ -246,8 +246,34 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
     }
     void* cpu_ptr = static_cast<char*>(impl_->kernarg_ring_base) + offset;
     std::uint64_t gpu_va = impl_->kernarg_ring_gpu_va + offset;
+    return {cpu_ptr, gpu_va, size};
+  }
+
+  // Fallback for oversized kernargs (> 1 MB)
+  hsa_region_t target_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
+  if (target_region.handle == 0) return {};
+
+  void* ptr = nullptr;
+  hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
+  if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
+    return {};
+  }
+
+  auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+  return {ptr, gpu_va, size};
+}
+
+std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
+  if (size == 0) return nullptr;
+
+  constexpr std::size_t ALIGNMENT = 64;
+  const std::size_t aligned_size = (size + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1);
+
+  if (impl_->kernarg_ring_base != nullptr && aligned_size <= Impl::KERNARG_RING_SIZE) {
+    auto raw = allocate_kernarg_raw(size);
+    if (!raw.is_valid()) return nullptr;
     // kfd_fd = -2 signifies pool-owned ring slice (zero free overhead)
-    return std::make_shared<KfdBuffer>(1, gpu_va, cpu_ptr, size, 0, -2, impl_->gpu_id);
+    return std::make_shared<KfdBuffer>(1, raw.gpu_va, raw.cpu_ptr, size, 0, -2, impl_->gpu_id);
   }
 
   // Fallback for oversized kernargs (> 1 MB)

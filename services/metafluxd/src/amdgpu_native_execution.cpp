@@ -244,7 +244,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
   }
   state_->launch_fence->reset(1);
 
-  std::shared_ptr<backend::amdgpu_native::KfdBuffer> kernarg_buf;
+  backend::amdgpu_native::KernargAllocation kernarg_alloc{};
 
   if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
     if (buffers.size() < 3) {
@@ -263,14 +263,13 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       std::uint32_t k;
     };
 
-    std::uint32_t M = 0U;
-    std::uint32_t N = 0U;
-    std::uint32_t K = 0U;
-    if (buffers[0].size_bytes > 0) {
-      const auto total = static_cast<std::uint32_t>(buffers[0].size_bytes / sizeof(float));
-      const auto dim = static_cast<std::uint32_t>(std::sqrt(total));
-      if (dim * dim == total) {
-        M = N = K = dim;
+    std::uint32_t M = 0;
+    std::uint32_t N = 0;
+    std::uint32_t K = 0;
+    if (element_count > 0) {
+      const auto side = static_cast<std::uint32_t>(std::sqrt(element_count));
+      if (side * side == element_count) {
+        M = side; N = side; K = side;
       }
     }
     if (M == 0U) {
@@ -281,17 +280,17 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
 
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(GemmArgs));
-    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
-    if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       for (void* p : locked_pointers) {
         hsa_amd_memory_unlock(p);
       }
       return false;
     }
-    std::memset(kernarg_buf->cpu_ptr(), 0, kernarg_size);
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
 
-    auto* kargs = static_cast<GemmArgs*>(kernarg_buf->cpu_ptr());
+    auto* kargs = static_cast<GemmArgs*>(kernarg_alloc.cpu_ptr);
     kargs->c = effective_gpu_vas[0];
     kargs->a = effective_gpu_vas[1];
     kargs->b = effective_gpu_vas[2];
@@ -304,7 +303,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
 
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,
-        kernarg_buf->gpu_va(),
+        kernarg_alloc.gpu_va,
         gx * 512U, gy, 1U,
         512U, 1U, 1U,
         state_->launch_fence.get());
@@ -331,17 +330,17 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     };
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(FillArgs));
-    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
-    if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       for (void* p : locked_pointers) {
         hsa_amd_memory_unlock(p);
       }
       return false;
     }
-    std::memset(kernarg_buf->cpu_ptr(), 0, kernarg_size);
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
     const auto count = static_cast<std::uint32_t>(buffers[0].size_bytes / sizeof(std::uint32_t));
-    auto* kargs = static_cast<FillArgs*>(kernarg_buf->cpu_ptr());
+    auto* kargs = static_cast<FillArgs*>(kernarg_alloc.cpu_ptr);
     kargs->out = effective_gpu_vas[0];
     kargs->val = element_count;
     kargs->n = count;
@@ -350,7 +349,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,
-        kernarg_buf->gpu_va(),
+        kernarg_alloc.gpu_va,
         gx, 1U, 1U,
         256U, 1U, 1U,
         state_->launch_fence.get());
@@ -378,17 +377,17 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     };
     const std::size_t kernarg_size = std::max<std::size_t>(
         module.state()->kernel->kernarg_segment_size(), sizeof(ElemArgs));
-    kernarg_buf = state_->pool->allocate_kernarg(kernarg_size);
-    if (kernarg_buf == nullptr || !kernarg_buf->is_valid()) {
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
       for (void* p : locked_pointers) {
         hsa_amd_memory_unlock(p);
       }
       return false;
     }
-    std::memset(kernarg_buf->cpu_ptr(), 0, kernarg_size);
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
     const auto count = element_count > 0 ? element_count : static_cast<std::uint32_t>(buffers[0].size_bytes / sizeof(float));
-    auto* kargs = static_cast<ElemArgs*>(kernarg_buf->cpu_ptr());
+    auto* kargs = static_cast<ElemArgs*>(kernarg_alloc.cpu_ptr);
     kargs->c = effective_gpu_vas[0];
     kargs->a = effective_gpu_vas[1];
     kargs->b = effective_gpu_vas[2];
@@ -398,7 +397,7 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
     const auto dispatch_id = state_->queue->submit_kernel(
         *module.state()->kernel,
-        kernarg_buf->gpu_va(),
+        kernarg_alloc.gpu_va,
         gx, 1U, 1U,
         256U, 1U, 1U,
         state_->launch_fence.get());
