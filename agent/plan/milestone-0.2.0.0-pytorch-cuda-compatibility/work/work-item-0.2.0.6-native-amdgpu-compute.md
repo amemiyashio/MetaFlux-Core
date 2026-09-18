@@ -742,3 +742,20 @@ and the frontier corpus qualification fully green.
   requires mechanisms outside the WMMA tiling family (e.g.
   persistent scheduling with >64 KiB effective LDS, or different
   dataflows), all of which have been measured dominated this session.
+
+### takeover slice (2026-09-18n): B-only ping-pong measured neutral — barrier-path exposure is not the limiter
+
+- Implemented the B-exclusive ping-pong on the big-tile kernel:
+  lds_b[2] double-buffer (33.8 KiB) + single A buffer (20.5 KiB),
+  total 54.3 KiB within the 64 KiB LDS budget. The next tile's B
+  stores now issue into the idle buffer before the first barrier
+  (overlapping WMMA tail issue); only the A stores remain exposed
+  between the barriers. vgpr 209, no spills, bit-exact.
+- Result 8192^3: 6.483 vs 6.536 baseline same-window - neutral within
+  run noise. The LDS-write exposure between barriers was not a real
+  serialization point (LDS stores dual-issue with WMMA on other
+  pipes); the limiter remains raw instruction issue bandwidth for
+  the B scalar-load path. Ping-pong closed.
+- Standing frontier unchanged: big-tile (256,256,32) TX=8,
+  6.56-6.61 (8192^3) / 7.10 (MLP down), bit-exact, productized.
+  Awaiting the overnight cold measurement for the thermal ceiling.
