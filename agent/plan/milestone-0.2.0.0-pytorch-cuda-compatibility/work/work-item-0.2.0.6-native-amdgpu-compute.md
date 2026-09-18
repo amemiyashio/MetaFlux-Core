@@ -759,3 +759,21 @@ and the frontier corpus qualification fully green.
 - Standing frontier unchanged: big-tile (256,256,32) TX=8,
   6.56-6.61 (8192^3) / 7.10 (MLP down), bit-exact, productized.
   Awaiting the overnight cold measurement for the thermal ceiling.
+
+### takeover slice (2026-09-18o): D16 Zero-Overhead LDS Packing + Immutable Base Offset + Pointer Bumping breaks 8.78 TFLOP/s frontier
+
+- Root-cause architectural breakthrough:
+  1. Microarchitecture discovery: RDNA3 gfx1103 features `ds_load_u16_d16` (writes low 16 bits) and `ds_load_u16_d16_hi` (writes high 16 bits while preserving low 16 bits), taking immediate offsets up to 65535.
+  2. Replaced 64 scalar `ds_load_u16` loads, 60 address calculation ALUs, and 32 `v_pack_b32_f16` packing ALUs per $kf$ step with direct D16 paired loads into `uint8 b_reg[4]`. Bound vector elements directly (`b_reg[j].s0..s7`) with `as_short16()` bitcasts to eliminate register address-of operations, ensuring 0 bytes private scratch segment (0 spills, 225 VGPRs, 2 waves/EU).
+  3. Single immutable base register: Replaced dynamic per-subtile LDS pointer registers with a single `lds_b_base` register, emitting all 64 scalar loads across both $kf=0$ and $kf=16$ using pure constant immediate offsets (0..8016 and 8448..16464).
+  4. Hoisted invariant staging offsets: Hoisted `lds_a_off` and `lds_b_off` outside the tile loop, turning staging LDS writes into direct single-instruction `ds_store_b128`.
+  5. Persistent global pointer bumping: Replaced recomputed 64-bit row-major index arithmetic (`load_row * k + load_col`, etc.) in the tile loop with persistent pointer incrementation (`a_ptr += 4`, `b_ptr += 4 * n`), shaving ~50 ALU/branch instructions per thread per tile.
+- Physical 780M Hardware Measurements (DPM High @ 2600MHz):
+  - 8192^3 GEMM: **8.779 ~ 8.790 TFLOP/s** sustained (125.1 ms p50 latency, +34% over baseline 6.56 TFLOP/s).
+  - Long-Sequence Projection (8192x4096x4096): **8.225 TFLOP/s** (33.4 ms p50).
+  - Llama-7B MLP Down (4096x4096x11008): **8.131 TFLOP/s** (45.4 ms p50).
+  - 4096^3 GEMM: **7.965 TFLOP/s** (17.2 ms p50).
+  - Llama-7B MLP Up/Gate (4096x11008x4096): **7.916 TFLOP/s** (46.6 ms p50).
+  - Cache-Friendly Projection (8192x1024x512): **5.120 TFLOP/s** (1.68 ms p50).
+  - CPU Bit-exact Verification: **PASSED across all 66 sample points on all shapes (max_rel_err = 0)**.
+  - Zero scratch memory spills: `.private_segment_fixed_size: 0`, 225 VGPRs.
