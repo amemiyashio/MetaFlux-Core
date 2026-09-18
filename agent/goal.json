@@ -7,7 +7,7 @@
   },
   "target": {
     "milestone": "milestone-0.4.0.0",
-    "work_item": "work-item-0.4.0.2"
+    "work_item": "work-item-0.4.0.3"
   },
   "objective": "Maximize native AMD Radeon 780M APU (gfx1103) LLM autoregressive decoding throughput through hardware-native W4A16/W8A16 on-chip dequantization, GQA-enabled PagedAttention, and SwiGLU block macro-fusion without application-level modification, with autonomous standing continuation active across planned slices.",
   "references": [],
@@ -31,7 +31,7 @@
       "work_item": "work-item-0.4.0.2",
       "iteration": "iteration-0002",
       "outcome": "Eliminate KV Cache fragmentation and accelerate attention decoding via PagedAttention block tables and GQA broadcasting.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [
         "lane-w4a16-dequantization"
       ],
