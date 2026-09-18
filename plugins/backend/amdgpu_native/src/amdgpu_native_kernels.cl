@@ -1332,6 +1332,709 @@ void gemv_split_k(
     }
 }
 
+// 14. Split-K W4A16 GEMV with On-Chip Bitwise Dequantization (M=1 decode phase)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    __global const short *zeros,
+    uint n,
+    uint k,
+    uint split_k,
+    uint group_size) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    __local _Float16 lds_a[1024];
+
+    float acc = 0.0f;
+
+    for (uint chunk_start = k_start; chunk_start < k_end; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k_end) ? next_chunk : k_end;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            const uint words_in_chunk = (chunk_len + 7U) / 8U;
+            #pragma unroll 4
+            for (uint w = 0; w < words_in_chunk; ++w) {
+                const uint cur_k = chunk_start + w * 8U;
+                const ulong b_idx = (ulong)(cur_k / 8U) * (ulong)n + (ulong)col;
+                const uint packed_val = b_packed[b_idx];
+
+                float sc = 1.0f;
+                if (scales != 0) {
+                    const ulong s_idx = (group_size > 0U) ?
+                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                    sc = (float)(*(__global const _Float16*)(scales + s_idx));
+                }
+                float z = 8.0f;
+                if (zeros != 0) {
+                    const ulong z_idx = (group_size > 0U) ?
+                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                    z = (float)(*(__global const _Float16*)(zeros + z_idx));
+                }
+
+                #pragma unroll
+                for (uint bit = 0; bit < 8U; ++bit) {
+                    const uint elem_k = w * 8U + bit;
+                    if (elem_k < chunk_len && (cur_k + bit) < k) {
+                        uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
+                        float w_val = ((float)nibble - z) * sc;
+                        acc += (float)lds_a[elem_k] * w_val;
+                    }
+                }
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        c_partial[(ulong)split_idx * (ulong)n + (ulong)col] = acc;
+    }
+}
+
+// 15. Split-K W8A16 GEMV with On-Chip Bitwise Dequantization (M=1 decode phase)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w8a16_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint n,
+    uint k,
+    uint split_k,
+    uint group_size) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    __local _Float16 lds_a[1024];
+
+    float acc = 0.0f;
+
+    for (uint chunk_start = k_start; chunk_start < k_end; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k_end) ? next_chunk : k_end;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            const uint words_in_chunk = (chunk_len + 3U) / 4U;
+            #pragma unroll 4
+            for (uint w = 0; w < words_in_chunk; ++w) {
+                const uint cur_k = chunk_start + w * 4U;
+                const ulong b_idx = (ulong)(cur_k / 4U) * (ulong)n + (ulong)col;
+                const uint packed_val = b_packed[b_idx];
+
+                float sc = 1.0f;
+                if (scales != 0) {
+                    const ulong s_idx = (group_size > 0U) ?
+                        ((ulong)(cur_k / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                    sc = (float)(*(__global const _Float16*)(scales + s_idx));
+                }
+
+                char4 sbytes = as_char4(packed_val);
+
+                if (w * 4U + 0U < chunk_len && cur_k + 0U < k) {
+                    acc += (float)lds_a[w * 4U + 0U] * ((float)sbytes.x * sc);
+                }
+                if (w * 4U + 1U < chunk_len && cur_k + 1U < k) {
+                    acc += (float)lds_a[w * 4U + 1U] * ((float)sbytes.y * sc);
+                }
+                if (w * 4U + 2U < chunk_len && cur_k + 2U < k) {
+                    acc += (float)lds_a[w * 4U + 2U] * ((float)sbytes.z * sc);
+                }
+                if (w * 4U + 3U < chunk_len && cur_k + 3U < k) {
+                    acc += (float)lds_a[w * 4U + 3U] * ((float)sbytes.w * sc);
+                }
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        c_partial[(ulong)split_idx * (ulong)n + (ulong)col] = acc;
+    }
+}
+
+// 16. Native RDNA3 WMMA W4A16 GEMM with On-Chip Dequantization (128x128 tile)
+static inline __attribute__((always_inline))
+void gemm_wmma_w4a16_128_core(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size,
+    __local short* lds_a,
+    __local short* lds_b) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
+    const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
+    const uint num_wg_x = n / BN128;
+    const uint num_wg_y = m / BM128;
+
+    const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
+    const uint TILE_X = (num_wg_x < 16u) ? num_wg_x : 16u;
+    const uint full_stripes = num_wg_x / TILE_X;
+    const uint rem_x = num_wg_x - full_stripes * TILE_X;
+    const uint full_slots = full_stripes * TILE_X * num_wg_y;
+    uint stripe_idx;
+    uint x_off;
+    uint swizzled_y;
+    if (linear_wg < full_slots) {
+        stripe_idx = linear_wg / (TILE_X * num_wg_y);
+        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
+        x_off = in_stripe % TILE_X;
+        swizzled_y = in_stripe / TILE_X;
+    } else {
+        stripe_idx = full_stripes;
+        const uint lin2 = linear_wg - full_slots;
+        x_off = lin2 % rem_x;
+        swizzled_y = lin2 / rem_x;
+    }
+    const uint swizzled_x = stripe_idx * TILE_X + x_off;
+
+    const uint block_row = swizzled_y * BM128;
+    const uint block_col = swizzled_x * BN128;
+
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31;
+    const uint warp_m = (warp >> 2) * 64;
+    const uint warp_n = (warp & 3) * 32;
+
+    float8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            acc[i][j] = (float8)(0.0f);
+        }
+    }
+
+    const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
+    const uint b_sub_col = lane & 15;
+    const uint ktiles = k / BK128;
+    const uint lds_b_base = (uint)(uintptr_t)&lds_b[warp_n + b_sub_col];
+
+    for (uint t = 0; t < ktiles; ++t) {
+        #pragma unroll
+        for (int pass = 0; pass < A_PASSES_128; ++pass) {
+            const uint load_idx = tid + pass * 256;
+            const uint load_row = load_idx / (BK128 / 8);
+            const uint load_col = (load_idx % (BK128 / 8)) << 3;
+            const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(t * BK128 + load_col);
+            *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE_128 + load_col]) = *(__global const short8*)(a + global_a_idx);
+        }
+
+        {
+            const uint sub_col = tid % 128;
+            const uint cur_col = block_col + sub_col;
+            float sc0 = 1.0f;
+            if (scales != 0) {
+                ulong s_idx = (group_size > 0U) ?
+                    ((ulong)((t * BK128) / group_size) * (ulong)n + (ulong)cur_col) : (ulong)cur_col;
+                sc0 = (float)(*(__global const _Float16*)(scales + s_idx));
+            }
+
+            const uint sub_k0 = (tid / 128) * 8;
+            const uint cur_k0 = t * BK128 + sub_k0;
+            const uint val0 = b_packed[(ulong)(cur_k0 / 8U) * (ulong)n + (ulong)cur_col];
+            #pragma unroll
+            for (uint bit = 0; bit < 8U; ++bit) {
+                uint nib = (val0 >> (bit * 4U)) & 0x0FU;
+                float wv = ((float)nib - 8.0f) * sc0;
+                lds_b[(sub_k0 + bit) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)wv);
+            }
+
+            const uint sub_k1 = (tid / 128 + 2) * 8;
+            const uint cur_k1 = t * BK128 + sub_k1;
+            const uint val1 = b_packed[(ulong)(cur_k1 / 8U) * (ulong)n + (ulong)cur_col];
+            #pragma unroll
+            for (uint bit = 0; bit < 8U; ++bit) {
+                uint nib = (val1 >> (bit * 4U)) & 0x0FU;
+                float wv = ((float)nib - 8.0f) * sc0;
+                lds_b[(sub_k1 + bit) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)wv);
+            }
+        }
+
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+
+        // kf = 0
+        {
+            short16 a_frag[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint r = warp_m + i * 16 + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0]);
+            }
+            uint8 b_reg[2];
+            __asm__ volatile (
+                "ds_load_u16_d16 %0, %16 offset:0\n"
+                "ds_load_u16_d16 %1, %16 offset:544\n"
+                "ds_load_u16_d16 %2, %16 offset:1088\n"
+                "ds_load_u16_d16 %3, %16 offset:1632\n"
+                "ds_load_u16_d16 %4, %16 offset:2176\n"
+                "ds_load_u16_d16 %5, %16 offset:2720\n"
+                "ds_load_u16_d16 %6, %16 offset:3264\n"
+                "ds_load_u16_d16 %7, %16 offset:3808\n"
+                "ds_load_u16_d16 %8, %16 offset:32\n"
+                "ds_load_u16_d16 %9, %16 offset:576\n"
+                "ds_load_u16_d16 %10, %16 offset:1120\n"
+                "ds_load_u16_d16 %11, %16 offset:1664\n"
+                "ds_load_u16_d16 %12, %16 offset:2208\n"
+                "ds_load_u16_d16 %13, %16 offset:2752\n"
+                "ds_load_u16_d16 %14, %16 offset:3296\n"
+                "ds_load_u16_d16 %15, %16 offset:3840\n"
+                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            __asm__ volatile (
+                "ds_load_u16_d16_hi %0, %16 offset:272\n"
+                "ds_load_u16_d16_hi %1, %16 offset:816\n"
+                "ds_load_u16_d16_hi %2, %16 offset:1360\n"
+                "ds_load_u16_d16_hi %3, %16 offset:1904\n"
+                "ds_load_u16_d16_hi %4, %16 offset:2448\n"
+                "ds_load_u16_d16_hi %5, %16 offset:2992\n"
+                "ds_load_u16_d16_hi %6, %16 offset:3536\n"
+                "ds_load_u16_d16_hi %7, %16 offset:4080\n"
+                "ds_load_u16_d16_hi %8, %16 offset:304\n"
+                "ds_load_u16_d16_hi %9, %16 offset:848\n"
+                "ds_load_u16_d16_hi %10, %16 offset:1392\n"
+                "ds_load_u16_d16_hi %11, %16 offset:1936\n"
+                "ds_load_u16_d16_hi %12, %16 offset:2480\n"
+                "ds_load_u16_d16_hi %13, %16 offset:3024\n"
+                "ds_load_u16_d16_hi %14, %16 offset:3568\n"
+                "ds_load_u16_d16_hi %15, %16 offset:4112\n"
+                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
+                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
+                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
+                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                short16 b_frag = as_short16(b_reg[j]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][j])
+                        : "v"(a_frag[i]), "v"(b_frag)
+                    );
+                }
+            }
+        }
+
+        // kf = 16
+        {
+            short16 a_frag[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint r = warp_m + i * 16 + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16]);
+            }
+            uint8 b_reg[2];
+            __asm__ volatile (
+                "ds_load_u16_d16 %0, %16 offset:4352\n"
+                "ds_load_u16_d16 %1, %16 offset:4896\n"
+                "ds_load_u16_d16 %2, %16 offset:5440\n"
+                "ds_load_u16_d16 %3, %16 offset:5984\n"
+                "ds_load_u16_d16 %4, %16 offset:6528\n"
+                "ds_load_u16_d16 %5, %16 offset:7072\n"
+                "ds_load_u16_d16 %6, %16 offset:7616\n"
+                "ds_load_u16_d16 %7, %16 offset:8160\n"
+                "ds_load_u16_d16 %8, %16 offset:4384\n"
+                "ds_load_u16_d16 %9, %16 offset:4928\n"
+                "ds_load_u16_d16 %10, %16 offset:5472\n"
+                "ds_load_u16_d16 %11, %16 offset:6016\n"
+                "ds_load_u16_d16 %12, %16 offset:6560\n"
+                "ds_load_u16_d16 %13, %16 offset:7104\n"
+                "ds_load_u16_d16 %14, %16 offset:7648\n"
+                "ds_load_u16_d16 %15, %16 offset:8192\n"
+                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            __asm__ volatile (
+                "ds_load_u16_d16_hi %0, %16 offset:4624\n"
+                "ds_load_u16_d16_hi %1, %16 offset:5168\n"
+                "ds_load_u16_d16_hi %2, %16 offset:5712\n"
+                "ds_load_u16_d16_hi %3, %16 offset:6256\n"
+                "ds_load_u16_d16_hi %4, %16 offset:6800\n"
+                "ds_load_u16_d16_hi %5, %16 offset:7344\n"
+                "ds_load_u16_d16_hi %6, %16 offset:7888\n"
+                "ds_load_u16_d16_hi %7, %16 offset:8432\n"
+                "ds_load_u16_d16_hi %8, %16 offset:4656\n"
+                "ds_load_u16_d16_hi %9, %16 offset:5200\n"
+                "ds_load_u16_d16_hi %10, %16 offset:5744\n"
+                "ds_load_u16_d16_hi %11, %16 offset:6288\n"
+                "ds_load_u16_d16_hi %12, %16 offset:6832\n"
+                "ds_load_u16_d16_hi %13, %16 offset:7376\n"
+                "ds_load_u16_d16_hi %14, %16 offset:7920\n"
+                "ds_load_u16_d16_hi %15, %16 offset:8464\n"
+                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
+                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
+                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
+                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                short16 b_frag = as_short16(b_reg[j]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][j])
+                        : "v"(a_frag[i]), "v"(b_frag)
+                    );
+                }
+            }
+        }
+        __asm__ volatile("s_barrier" ::: "memory");
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
+            if (row_base < m && out_col < n) {
+                __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (row_base + e < m) {
+                        c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_w4a16(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_w4a16_128_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b);
+}
+
+// 17. Native RDNA3 WMMA W8A16 GEMM with On-Chip Dequantization (128x128 tile)
+static inline __attribute__((always_inline))
+void gemm_wmma_w8a16_128_core(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size,
+    __local short* lds_a,
+    __local short* lds_b) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
+    const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
+    const uint num_wg_x = n / BN128;
+    const uint num_wg_y = m / BM128;
+
+    const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
+    const uint TILE_X = (num_wg_x < 16u) ? num_wg_x : 16u;
+    const uint full_stripes = num_wg_x / TILE_X;
+    const uint rem_x = num_wg_x - full_stripes * TILE_X;
+    const uint full_slots = full_stripes * TILE_X * num_wg_y;
+    uint stripe_idx;
+    uint x_off;
+    uint swizzled_y;
+    if (linear_wg < full_slots) {
+        stripe_idx = linear_wg / (TILE_X * num_wg_y);
+        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
+        x_off = in_stripe % TILE_X;
+        swizzled_y = in_stripe / TILE_X;
+    } else {
+        stripe_idx = full_stripes;
+        const uint lin2 = linear_wg - full_slots;
+        x_off = lin2 % rem_x;
+        swizzled_y = lin2 / rem_x;
+    }
+    const uint swizzled_x = stripe_idx * TILE_X + x_off;
+
+    const uint block_row = swizzled_y * BM128;
+    const uint block_col = swizzled_x * BN128;
+
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31;
+    const uint warp_m = (warp >> 2) * 64;
+    const uint warp_n = (warp & 3) * 32;
+
+    float8 acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            acc[i][j] = (float8)(0.0f);
+        }
+    }
+
+    const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
+    const uint b_sub_col = lane & 15;
+    const uint ktiles = k / BK128;
+    const uint lds_b_base = (uint)(uintptr_t)&lds_b[warp_n + b_sub_col];
+
+    for (uint t = 0; t < ktiles; ++t) {
+        #pragma unroll
+        for (int pass = 0; pass < A_PASSES_128; ++pass) {
+            const uint load_idx = tid + pass * 256;
+            const uint load_row = load_idx / (BK128 / 8);
+            const uint load_col = (load_idx % (BK128 / 8)) << 3;
+            const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(t * BK128 + load_col);
+            *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE_128 + load_col]) = *(__global const short8*)(a + global_a_idx);
+        }
+
+        {
+            const uint sub_col = tid % 128;
+            const uint cur_col = block_col + sub_col;
+            float sc = 1.0f;
+            if (scales != 0) {
+                ulong s_idx = (group_size > 0U) ?
+                    ((ulong)((t * BK128) / group_size) * (ulong)n + (ulong)cur_col) : (ulong)cur_col;
+                sc = (float)(*(__global const _Float16*)(scales + s_idx));
+            }
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint sub_k = (p * 2 + tid / 128) * 4;
+                const uint cur_k = t * BK128 + sub_k;
+                const uint val = b_packed[(ulong)(cur_k / 4U) * (ulong)n + (ulong)cur_col];
+                char4 sb = as_char4(val);
+                lds_b[(sub_k + 0) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)((float)sb.x * sc));
+                lds_b[(sub_k + 1) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)((float)sb.y * sc));
+                lds_b[(sub_k + 2) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)((float)sb.z * sc));
+                lds_b[(sub_k + 3) * LDS_B_STRIDE_128 + sub_col] = as_short((_Float16)((float)sb.w * sc));
+            }
+        }
+
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+
+        // kf = 0
+        {
+            short16 a_frag[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint r = warp_m + i * 16 + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0]);
+            }
+            uint8 b_reg[2];
+            __asm__ volatile (
+                "ds_load_u16_d16 %0, %16 offset:0\n"
+                "ds_load_u16_d16 %1, %16 offset:544\n"
+                "ds_load_u16_d16 %2, %16 offset:1088\n"
+                "ds_load_u16_d16 %3, %16 offset:1632\n"
+                "ds_load_u16_d16 %4, %16 offset:2176\n"
+                "ds_load_u16_d16 %5, %16 offset:2720\n"
+                "ds_load_u16_d16 %6, %16 offset:3264\n"
+                "ds_load_u16_d16 %7, %16 offset:3808\n"
+                "ds_load_u16_d16 %8, %16 offset:32\n"
+                "ds_load_u16_d16 %9, %16 offset:576\n"
+                "ds_load_u16_d16 %10, %16 offset:1120\n"
+                "ds_load_u16_d16 %11, %16 offset:1664\n"
+                "ds_load_u16_d16 %12, %16 offset:2208\n"
+                "ds_load_u16_d16 %13, %16 offset:2752\n"
+                "ds_load_u16_d16 %14, %16 offset:3296\n"
+                "ds_load_u16_d16 %15, %16 offset:3840\n"
+                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            __asm__ volatile (
+                "ds_load_u16_d16_hi %0, %16 offset:272\n"
+                "ds_load_u16_d16_hi %1, %16 offset:816\n"
+                "ds_load_u16_d16_hi %2, %16 offset:1360\n"
+                "ds_load_u16_d16_hi %3, %16 offset:1904\n"
+                "ds_load_u16_d16_hi %4, %16 offset:2448\n"
+                "ds_load_u16_d16_hi %5, %16 offset:2992\n"
+                "ds_load_u16_d16_hi %6, %16 offset:3536\n"
+                "ds_load_u16_d16_hi %7, %16 offset:4080\n"
+                "ds_load_u16_d16_hi %8, %16 offset:304\n"
+                "ds_load_u16_d16_hi %9, %16 offset:848\n"
+                "ds_load_u16_d16_hi %10, %16 offset:1392\n"
+                "ds_load_u16_d16_hi %11, %16 offset:1936\n"
+                "ds_load_u16_d16_hi %12, %16 offset:2480\n"
+                "ds_load_u16_d16_hi %13, %16 offset:3024\n"
+                "ds_load_u16_d16_hi %14, %16 offset:3568\n"
+                "ds_load_u16_d16_hi %15, %16 offset:4112\n"
+                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
+                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
+                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
+                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                short16 b_frag = as_short16(b_reg[j]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][j])
+                        : "v"(a_frag[i]), "v"(b_frag)
+                    );
+                }
+            }
+        }
+
+        // kf = 16
+        {
+            short16 a_frag[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint r = warp_m + i * 16 + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16]);
+            }
+            uint8 b_reg[2];
+            __asm__ volatile (
+                "ds_load_u16_d16 %0, %16 offset:4352\n"
+                "ds_load_u16_d16 %1, %16 offset:4896\n"
+                "ds_load_u16_d16 %2, %16 offset:5440\n"
+                "ds_load_u16_d16 %3, %16 offset:5984\n"
+                "ds_load_u16_d16 %4, %16 offset:6528\n"
+                "ds_load_u16_d16 %5, %16 offset:7072\n"
+                "ds_load_u16_d16 %6, %16 offset:7616\n"
+                "ds_load_u16_d16 %7, %16 offset:8160\n"
+                "ds_load_u16_d16 %8, %16 offset:4384\n"
+                "ds_load_u16_d16 %9, %16 offset:4928\n"
+                "ds_load_u16_d16 %10, %16 offset:5472\n"
+                "ds_load_u16_d16 %11, %16 offset:6016\n"
+                "ds_load_u16_d16 %12, %16 offset:6560\n"
+                "ds_load_u16_d16 %13, %16 offset:7104\n"
+                "ds_load_u16_d16 %14, %16 offset:7648\n"
+                "ds_load_u16_d16 %15, %16 offset:8192\n"
+                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            __asm__ volatile (
+                "ds_load_u16_d16_hi %0, %16 offset:4624\n"
+                "ds_load_u16_d16_hi %1, %16 offset:5168\n"
+                "ds_load_u16_d16_hi %2, %16 offset:5712\n"
+                "ds_load_u16_d16_hi %3, %16 offset:6256\n"
+                "ds_load_u16_d16_hi %4, %16 offset:6800\n"
+                "ds_load_u16_d16_hi %5, %16 offset:7344\n"
+                "ds_load_u16_d16_hi %6, %16 offset:7888\n"
+                "ds_load_u16_d16_hi %7, %16 offset:8432\n"
+                "ds_load_u16_d16_hi %8, %16 offset:4656\n"
+                "ds_load_u16_d16_hi %9, %16 offset:5200\n"
+                "ds_load_u16_d16_hi %10, %16 offset:5744\n"
+                "ds_load_u16_d16_hi %11, %16 offset:6288\n"
+                "ds_load_u16_d16_hi %12, %16 offset:6832\n"
+                "ds_load_u16_d16_hi %13, %16 offset:7376\n"
+                "ds_load_u16_d16_hi %14, %16 offset:7920\n"
+                "ds_load_u16_d16_hi %15, %16 offset:8464\n"
+                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
+                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
+                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
+                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
+                : "v"(lds_b_base)
+            );
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                short16 b_frag = as_short16(b_reg[j]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][j])
+                        : "v"(a_frag[i]), "v"(b_frag)
+                    );
+                }
+            }
+        }
+        __asm__ volatile("s_barrier" ::: "memory");
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
+            if (row_base < m && out_col < n) {
+                __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (row_base + e < m) {
+                        c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_w8a16(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size) {
+    __local short lds_a[BM128 * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_w8a16_128_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b);
+}
+
 // Split-K Vectorized Reduction Kernel with Epilogue Fusion
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void split_k_reduce(

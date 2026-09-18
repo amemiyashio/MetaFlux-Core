@@ -42,6 +42,10 @@ struct AmdgpuNativeKernelModule::State final {
     RmsNormF16,
     RmsNormBf16,
     GemvSplitK,
+    GemvW4A16SplitK,
+    GemvW8A16SplitK,
+    GemmWmmaW4A16,
+    GemmWmmaW8A16,
     GemmWmmaSplitK,
     SplitKReduce,
     ElementwiseAddI32,
@@ -222,6 +226,22 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
              kernel.name == "rope_bf16") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::RopeBf16;
     symbol = "rope_bf16.kd";
+  } else if (kernel.name.find("gemv_w4a16") != std::string::npos ||
+             kernel.name.find("gemv_int4") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemvW4A16SplitK;
+    symbol = "gemv_w4a16_split_k.kd";
+  } else if (kernel.name.find("gemv_w8a16") != std::string::npos ||
+             kernel.name.find("gemv_int8") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemvW8A16SplitK;
+    symbol = "gemv_w8a16_split_k.kd";
+  } else if (kernel.name.find("gemm_wmma_w4a16") != std::string::npos ||
+             kernel.name.find("gemm_w4a16") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaW4A16;
+    symbol = "gemm_wmma_w4a16.kd";
+  } else if (kernel.name.find("gemm_wmma_w8a16") != std::string::npos ||
+             kernel.name.find("gemm_w8a16") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaW8A16;
+    symbol = "gemm_wmma_w8a16.kd";
   } else if (kernel.name.find("gemv_split_k") != std::string::npos) {
     kind = AmdgpuNativeKernelModule::State::OperationKind::GemvSplitK;
     symbol = "gemv_split_k.kd";
@@ -616,6 +636,159 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: GEMV Split-K queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemvW4A16SplitK) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: GEMV W4A16 Split-K requires at least 4 buffers (c_partial, a, b_packed, scales)";
+      return false;
+    }
+    struct GemvW4A16Args {
+      std::uint64_t c_partial;
+      std::uint64_t a;
+      std::uint64_t b_packed;
+      std::uint64_t scales;
+      std::uint64_t zeros;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t split_k;
+      std::uint32_t group_size;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemvW4A16Args));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t N = grid_x > 0 ? grid_x : 4096U;
+    std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+    std::uint32_t split_k = grid_z > 0 ? grid_z : 16U;
+    std::uint32_t group_size = element_count > 0 ? element_count : 128U;
+
+    auto* kargs = static_cast<GemvW4A16Args*>(kernarg_alloc.cpu_ptr);
+    kargs->c_partial = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->b_packed = effective_gpu_vas[2];
+    kargs->scales = effective_gpu_vas[3];
+    kargs->zeros = buffers.size() >= 5 ? effective_gpu_vas[4] : 0U;
+    kargs->n = N;
+    kargs->k = K;
+    kargs->split_k = split_k;
+    kargs->group_size = group_size;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        N, split_k, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: GEMV W4A16 Split-K queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemvW8A16SplitK) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: GEMV W8A16 Split-K requires at least 4 buffers (c_partial, a, b_packed, scales)";
+      return false;
+    }
+    struct GemvW8A16Args {
+      std::uint64_t c_partial;
+      std::uint64_t a;
+      std::uint64_t b_packed;
+      std::uint64_t scales;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t split_k;
+      std::uint32_t group_size;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemvW8A16Args));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t N = grid_x > 0 ? grid_x : 4096U;
+    std::uint32_t K = grid_y > 0 ? grid_y : 4096U;
+    std::uint32_t split_k = grid_z > 0 ? grid_z : 16U;
+    std::uint32_t group_size = element_count > 0 ? element_count : 128U;
+
+    auto* kargs = static_cast<GemvW8A16Args*>(kernarg_alloc.cpu_ptr);
+    kargs->c_partial = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->b_packed = effective_gpu_vas[2];
+    kargs->scales = effective_gpu_vas[3];
+    kargs->n = N;
+    kargs->k = K;
+    kargs->split_k = split_k;
+    kargs->group_size = group_size;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        N, split_k, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: GEMV W8A16 Split-K queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaW4A16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaW8A16) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: WMMA Quantized GEMM requires at least 4 buffers (c, a, b_packed, scales)";
+      return false;
+    }
+    struct GemmWmmaQuantArgs {
+      std::uint64_t c;
+      std::uint64_t a;
+      std::uint64_t b_packed;
+      std::uint64_t scales;
+      std::uint32_t m;
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t group_size;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(GemmWmmaQuantArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    std::uint32_t M = grid_y > 0 ? grid_y : 128U;
+    std::uint32_t N = grid_x > 0 ? grid_x : 128U;
+    std::uint32_t K = grid_z > 0 ? grid_z : 128U;
+    std::uint32_t group_size = element_count > 0 ? element_count : 0U;
+
+    auto* kargs = static_cast<GemmWmmaQuantArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->c = effective_gpu_vas[0];
+    kargs->a = effective_gpu_vas[1];
+    kargs->b_packed = effective_gpu_vas[2];
+    kargs->scales = effective_gpu_vas[3];
+    kargs->m = M;
+    kargs->n = N;
+    kargs->k = K;
+    kargs->group_size = group_size;
+
+    const std::uint32_t gx = ((N + 127U) / 128U) * 256U;
+    const std::uint32_t gy = (M + 127U) / 128U;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, gy, 1U,
+        256U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: WMMA Quantized GEMM queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmmaSplitK) {

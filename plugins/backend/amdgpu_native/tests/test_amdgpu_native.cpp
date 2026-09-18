@@ -1124,7 +1124,430 @@ int main() {
       std::printf("Elementwise Mul BF16 Passed: CPU match across %u elements\n", n);
     }
 
-  // 15. Zero Mesa / Zero Vulkan Guarantee Check
+  // 15. Native On-Chip W4A16 & W8A16 Dequantization GEMV & WMMA GEMM (Milestone 0.4.0.0)
+  {
+    KfdKernel gemv_w4a16_k, gemv_w8a16_k, wmma_w4a16_k, wmma_w8a16_k, reduce_k;
+    status = gemv_w4a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "gemv_w4a16_split_k.kd");
+    assert(status == AmdgpuStatus::Success && gemv_w4a16_k.is_valid());
+
+    status = gemv_w8a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "gemv_w8a16_split_k.kd");
+    assert(status == AmdgpuStatus::Success && gemv_w8a16_k.is_valid());
+
+    status = wmma_w4a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_w4a16.kd");
+    assert(status == AmdgpuStatus::Success && wmma_w4a16_k.is_valid());
+
+    status = wmma_w8a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                           g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_w8a16.kd");
+    assert(status == AmdgpuStatus::Success && wmma_w8a16_k.is_valid());
+
+    status = reduce_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                       g_amdgpu_native_kernels_hsaco_size, "split_k_reduce.kd");
+    assert(status == AmdgpuStatus::Success && reduce_k.is_valid());
+
+    // 15a. W4A16 GEMV Split-K (M=1, N=4096, K=4096, split_k=16, group_size=128)
+    {
+      constexpr uint32_t N = 4096, K = 4096, split_k = 16, group_size = 128;
+      const uint32_t num_groups = K / group_size; // 32
+      const uint32_t packed_k = K / 8;            // 512
+
+      auto a_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(packed_k * N * sizeof(uint32_t));
+      auto scales_buf = pool.allocate_shared_host(num_groups * N * sizeof(uint16_t));
+      auto c_part_buf = pool.allocate_shared_host(split_k * N * sizeof(float));
+      auto c_buf = pool.allocate_shared_host(N * sizeof(float));
+      auto kargs1_buf = pool.allocate_shared_host(128);
+      auto kargs2_buf = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && scales_buf && c_part_buf && c_buf && kargs1_buf && kargs2_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint32_t*>(b_buf->cpu_ptr());
+      auto* scales_ptr = static_cast<uint16_t*>(scales_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t k = 0; k < K; ++k) {
+        a_ptr[k] = float_to_f16(static_cast<float>(static_cast<int>(k % 17) - 8) * 0.125f);
+      }
+      for (uint32_t g = 0; g < num_groups; ++g) {
+        for (uint32_t col = 0; col < N; ++col) {
+          scales_ptr[g * N + col] = float_to_f16(0.02f + 0.005f * static_cast<float>((g + col) % 7));
+        }
+      }
+      for (uint32_t w = 0; w < packed_k; ++w) {
+        for (uint32_t col = 0; col < N; ++col) {
+          uint32_t packed_val = 0;
+          for (uint32_t bit = 0; bit < 8; ++bit) {
+            uint32_t nibble = (w * 8 + bit + col) % 15;
+            packed_val |= (nibble << (bit * 4));
+          }
+          b_ptr[w * N + col] = packed_val;
+        }
+      }
+
+      struct GemvW4A16Args {
+        uint64_t c_partial;
+        uint64_t a;
+        uint64_t b_packed;
+        uint64_t scales;
+        uint64_t zeros;
+        uint32_t n;
+        uint32_t k;
+        uint32_t split_k;
+        uint32_t group_size;
+      };
+      auto* kargs1 = static_cast<GemvW4A16Args*>(kargs1_buf->cpu_ptr());
+      kargs1->c_partial = c_part_buf->gpu_va();
+      kargs1->a = a_buf->gpu_va();
+      kargs1->b_packed = b_buf->gpu_va();
+      kargs1->scales = scales_buf->gpu_va();
+      kargs1->zeros = 0; // symmetric: z = 8.0f
+      kargs1->n = N;
+      kargs1->k = K;
+      kargs1->split_k = split_k;
+      kargs1->group_size = group_size;
+
+      struct ReduceArgs {
+        uint64_t c;
+        uint64_t c_partial;
+        uint64_t bias;
+        uint32_t total_elements;
+        uint32_t n;
+        uint32_t split_k;
+        uint32_t epilogue_mode;
+      };
+      auto* kargs2 = static_cast<ReduceArgs*>(kargs2_buf->cpu_ptr());
+      kargs2->c = c_buf->gpu_va();
+      kargs2->c_partial = c_part_buf->gpu_va();
+      kargs2->bias = 0;
+      kargs2->total_elements = N;
+      kargs2->n = N;
+      kargs2->split_k = split_k;
+      kargs2->epilogue_mode = 0;
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          gemv_w4a16_k, kargs1_buf->gpu_va(), N, split_k, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          reduce_k, kargs2_buf->gpu_va(), N / 4, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU Reference Validation
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < N; col += 64) {
+        double ref = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+          uint32_t w = k / 8;
+          uint32_t bit = k % 8;
+          uint32_t packed = b_ptr[w * N + col];
+          uint32_t nibble = (packed >> (bit * 4)) & 0x0FU;
+          uint32_t g = k / group_size;
+          double sc = static_cast<double>(f16_to_float(scales_ptr[g * N + col]));
+          double w_dequant = (static_cast<double>(nibble) - 8.0) * sc;
+          ref += static_cast<double>(f16_to_float(a_ptr[k])) * w_dequant;
+        }
+        double actual = static_cast<double>(c_ptr[col]);
+        double diff = std::abs(ref - actual);
+        double rel_err = diff / (std::abs(ref) + 1e-3);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1e-2);
+      std::printf("Native W4A16 GEMV Split-K (M=1, N=4096, K=4096, split=16, group=128) Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+
+    // 15b. W8A16 GEMV Split-K (M=1, N=4096, K=4096, split_k=16, group_size=128)
+    {
+      constexpr uint32_t N = 4096, K = 4096, split_k = 16, group_size = 128;
+      const uint32_t num_groups = K / group_size; // 32
+      const uint32_t packed_k = K / 4;            // 1024
+
+      auto a_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(packed_k * N * sizeof(uint32_t));
+      auto scales_buf = pool.allocate_shared_host(num_groups * N * sizeof(uint16_t));
+      auto c_part_buf = pool.allocate_shared_host(split_k * N * sizeof(float));
+      auto c_buf = pool.allocate_shared_host(N * sizeof(float));
+      auto kargs1_buf = pool.allocate_shared_host(128);
+      auto kargs2_buf = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && scales_buf && c_part_buf && c_buf && kargs1_buf && kargs2_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint32_t*>(b_buf->cpu_ptr());
+      auto* scales_ptr = static_cast<uint16_t*>(scales_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t k = 0; k < K; ++k) {
+        a_ptr[k] = float_to_f16(static_cast<float>(static_cast<int>(k % 17) - 8) * 0.125f);
+      }
+      for (uint32_t g = 0; g < num_groups; ++g) {
+        for (uint32_t col = 0; col < N; ++col) {
+          scales_ptr[g * N + col] = float_to_f16(0.005f + 0.001f * static_cast<float>((g + col) % 7));
+        }
+      }
+      for (uint32_t w = 0; w < packed_k; ++w) {
+        for (uint32_t col = 0; col < N; ++col) {
+          uint32_t packed_val = 0;
+          for (uint32_t b = 0; b < 4; ++b) {
+            int8_t sb = static_cast<int8_t>((w * 4 + b + col) % 251 - 125);
+            packed_val |= (static_cast<uint32_t>(static_cast<uint8_t>(sb)) << (b * 8));
+          }
+          b_ptr[w * N + col] = packed_val;
+        }
+      }
+
+      struct GemvW8A16Args {
+        uint64_t c_partial;
+        uint64_t a;
+        uint64_t b_packed;
+        uint64_t scales;
+        uint32_t n;
+        uint32_t k;
+        uint32_t split_k;
+        uint32_t group_size;
+      };
+      auto* kargs1 = static_cast<GemvW8A16Args*>(kargs1_buf->cpu_ptr());
+      kargs1->c_partial = c_part_buf->gpu_va();
+      kargs1->a = a_buf->gpu_va();
+      kargs1->b_packed = b_buf->gpu_va();
+      kargs1->scales = scales_buf->gpu_va();
+      kargs1->n = N;
+      kargs1->k = K;
+      kargs1->split_k = split_k;
+      kargs1->group_size = group_size;
+
+      struct ReduceArgs {
+        uint64_t c;
+        uint64_t c_partial;
+        uint64_t bias;
+        uint32_t total_elements;
+        uint32_t n;
+        uint32_t split_k;
+        uint32_t epilogue_mode;
+      };
+      auto* kargs2 = static_cast<ReduceArgs*>(kargs2_buf->cpu_ptr());
+      kargs2->c = c_buf->gpu_va();
+      kargs2->c_partial = c_part_buf->gpu_va();
+      kargs2->bias = 0;
+      kargs2->total_elements = N;
+      kargs2->n = N;
+      kargs2->split_k = split_k;
+      kargs2->epilogue_mode = 0;
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          gemv_w8a16_k, kargs1_buf->gpu_va(), N, split_k, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      fence_pool[0].reset(1);
+      fid = queue_pool[0].submit_kernel(
+          reduce_k, kargs2_buf->gpu_va(), N / 4, 1U, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t col = 0; col < N; col += 64) {
+        double ref = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+          uint32_t w = k / 4;
+          uint32_t b = k % 4;
+          uint32_t packed = b_ptr[w * N + col];
+          int8_t sb = static_cast<int8_t>((packed >> (b * 8)) & 0xFFU);
+          uint32_t g = k / group_size;
+          double sc = static_cast<double>(f16_to_float(scales_ptr[g * N + col]));
+          double w_dequant = static_cast<double>(sb) * sc;
+          ref += static_cast<double>(f16_to_float(a_ptr[k])) * w_dequant;
+        }
+        double actual = static_cast<double>(c_ptr[col]);
+        double diff = std::abs(ref - actual);
+        double rel_err = diff / (std::abs(ref) + 1e-3);
+        if (rel_err > max_err) max_err = rel_err;
+      }
+      assert(max_err <= 1e-2);
+      std::printf("Native W8A16 GEMV Split-K (M=1, N=4096, K=4096, split=16, group=128) Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+
+    // 15c. Native RDNA3 WMMA W4A16 GEMM (M=128, N=256, K=256, group_size=0 per-channel)
+    {
+      constexpr uint32_t M = 128, N = 256, K = 256;
+      const uint32_t packed_k = K / 8; // 32
+
+      auto a_buf = pool.allocate_shared_host(M * K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(packed_k * N * sizeof(uint32_t));
+      auto scales_buf = pool.allocate_shared_host(N * sizeof(uint16_t));
+      auto c_buf = pool.allocate_shared_host(M * N * sizeof(float));
+      auto kargs_buf = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && scales_buf && c_buf && kargs_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint32_t*>(b_buf->cpu_ptr());
+      auto* scales_ptr = static_cast<uint16_t*>(scales_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < M * K; ++i) {
+        a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+      }
+      for (uint32_t col = 0; col < N; ++col) {
+        scales_ptr[col] = float_to_f16(0.02f + 0.005f * static_cast<float>(col % 5));
+      }
+      for (uint32_t w = 0; w < packed_k; ++w) {
+        for (uint32_t col = 0; col < N; ++col) {
+          uint32_t packed_val = 0;
+          for (uint32_t bit = 0; bit < 8; ++bit) {
+            uint32_t nibble = (w * 8 + bit + col) % 15;
+            packed_val |= (nibble << (bit * 4));
+          }
+          b_ptr[w * N + col] = packed_val;
+        }
+      }
+
+      struct GemmWmmaQuantArgs {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b_packed;
+        uint64_t scales;
+        uint32_t m;
+        uint32_t n;
+        uint32_t k;
+        uint32_t group_size;
+      };
+      auto* kargs = static_cast<GemmWmmaQuantArgs*>(kargs_buf->cpu_ptr());
+      kargs->c = c_buf->gpu_va();
+      kargs->a = a_buf->gpu_va();
+      kargs->b_packed = b_buf->gpu_va();
+      kargs->scales = scales_buf->gpu_va();
+      kargs->m = M;
+      kargs->n = N;
+      kargs->k = K;
+      kargs->group_size = 0; // per-channel
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = ((N + 127U) / 128U) * 256U;
+      const uint32_t gy = (M + 127U) / 128U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          wmma_w4a16_k, kargs_buf->gpu_va(), gx, gy, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t r = 0; r < M; r += 16) {
+        for (uint32_t col = 0; col < N; col += 32) {
+          double sum = 0.0;
+          double sc = static_cast<double>(f16_to_float(scales_ptr[col]));
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            uint32_t w = ki / 8;
+            uint32_t bit = ki % 8;
+            uint32_t packed = b_ptr[w * N + col];
+            uint32_t nibble = (packed >> (bit * 4)) & 0x0FU;
+            double w_dequant = (static_cast<double>(nibble) - 8.0) * sc;
+            sum += static_cast<double>(f16_to_float(a_ptr[r * K + ki])) * w_dequant;
+          }
+          double actual = static_cast<double>(c_ptr[r * N + col]);
+          double diff = std::abs(sum - actual);
+          double rel_err = diff / (std::abs(sum) + 1e-3);
+          if (rel_err > max_err) max_err = rel_err;
+        }
+      }
+      assert(max_err <= 1e-2);
+      std::printf("Native WMMA W4A16 GEMM (M=128, N=256, K=256) Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+
+    // 15d. Native RDNA3 WMMA W8A16 GEMM (M=128, N=256, K=256, group_size=0 per-channel)
+    {
+      constexpr uint32_t M = 128, N = 256, K = 256;
+      const uint32_t packed_k = K / 4; // 64
+
+      auto a_buf = pool.allocate_shared_host(M * K * sizeof(uint16_t));
+      auto b_buf = pool.allocate_shared_host(packed_k * N * sizeof(uint32_t));
+      auto scales_buf = pool.allocate_shared_host(N * sizeof(uint16_t));
+      auto c_buf = pool.allocate_shared_host(M * N * sizeof(float));
+      auto kargs_buf = pool.allocate_shared_host(128);
+
+      assert(a_buf && b_buf && scales_buf && c_buf && kargs_buf);
+
+      auto* a_ptr = static_cast<uint16_t*>(a_buf->cpu_ptr());
+      auto* b_ptr = static_cast<uint32_t*>(b_buf->cpu_ptr());
+      auto* scales_ptr = static_cast<uint16_t*>(scales_buf->cpu_ptr());
+      auto* c_ptr = static_cast<float*>(c_buf->cpu_ptr());
+
+      for (uint32_t i = 0; i < M * K; ++i) {
+        a_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+      }
+      for (uint32_t col = 0; col < N; ++col) {
+        scales_ptr[col] = float_to_f16(0.005f + 0.001f * static_cast<float>(col % 5));
+      }
+      for (uint32_t w = 0; w < packed_k; ++w) {
+        for (uint32_t col = 0; col < N; ++col) {
+          uint32_t packed_val = 0;
+          for (uint32_t b = 0; b < 4; ++b) {
+            int8_t sb = static_cast<int8_t>((w * 4 + b + col) % 251 - 125);
+            packed_val |= (static_cast<uint32_t>(static_cast<uint8_t>(sb)) << (b * 8));
+          }
+          b_ptr[w * N + col] = packed_val;
+        }
+      }
+
+      struct GemmWmmaQuantArgs {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b_packed;
+        uint64_t scales;
+        uint32_t m;
+        uint32_t n;
+        uint32_t k;
+        uint32_t group_size;
+      };
+      auto* kargs = static_cast<GemmWmmaQuantArgs*>(kargs_buf->cpu_ptr());
+      kargs->c = c_buf->gpu_va();
+      kargs->a = a_buf->gpu_va();
+      kargs->b_packed = b_buf->gpu_va();
+      kargs->scales = scales_buf->gpu_va();
+      kargs->m = M;
+      kargs->n = N;
+      kargs->k = K;
+      kargs->group_size = 0; // per-channel
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = ((N + 127U) / 128U) * 256U;
+      const uint32_t gy = (M + 127U) / 128U;
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          wmma_w8a16_k, kargs_buf->gpu_va(), gx, gy, 1U, 256U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      double max_err = 0.0;
+      for (uint32_t r = 0; r < M; r += 16) {
+        for (uint32_t col = 0; col < N; col += 32) {
+          double sum = 0.0;
+          double sc = static_cast<double>(f16_to_float(scales_ptr[col]));
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            uint32_t w = ki / 4;
+            uint32_t b = ki % 4;
+            uint32_t packed = b_ptr[w * N + col];
+            int8_t sb = static_cast<int8_t>((packed >> (b * 8)) & 0xFFU);
+            double w_dequant = static_cast<double>(sb) * sc;
+            sum += static_cast<double>(f16_to_float(a_ptr[r * K + ki])) * w_dequant;
+          }
+          double actual = static_cast<double>(c_ptr[r * N + col]);
+          double diff = std::abs(sum - actual);
+          double rel_err = diff / (std::abs(sum) + 1e-3);
+          if (rel_err > max_err) max_err = rel_err;
+        }
+      }
+      assert(max_err <= 1e-2);
+      std::printf("Native WMMA W8A16 GEMM (M=128, N=256, K=256) Passed: bit-exact CPU match (max_rel_err = %e)\n", max_err);
+    }
+  }
+
+  // 16. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

@@ -31,10 +31,10 @@ application-level modification.
 
 ## Work
 
-- [ ] Implement OpenCL/HSACO W4A16 and W8A16 on-chip dequantization WMMA/GEMV kernels.
-- [ ] Optimize bit-unpacking and group-scaling pipelines for RDNA3 dual-issue SIMD.
-- [ ] Integrate W4A16/W8A16 dispatch into the native AMDGPU execution route in `metafluxd`.
-- [ ] Validate bit-exact and within-tolerance numerical accuracy and decode throughput on physical 780M hardware.
+- [x] Implement OpenCL/HSACO W4A16 and W8A16 on-chip dequantization WMMA/GEMV kernels.
+- [x] Optimize bit-unpacking and group-scaling pipelines for RDNA3 dual-issue SIMD.
+- [x] Integrate W4A16/W8A16 dispatch into the native AMDGPU execution route in `metafluxd`.
+- [x] Validate bit-exact and within-tolerance numerical accuracy and decode throughput on physical 780M hardware.
 
 ## Exit Gate
 
