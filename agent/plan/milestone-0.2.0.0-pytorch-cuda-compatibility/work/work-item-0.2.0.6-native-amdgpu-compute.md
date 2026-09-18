@@ -777,3 +777,22 @@ and the frontier corpus qualification fully green.
   - Cache-Friendly Projection (8192x1024x512): **5.120 TFLOP/s** (1.68 ms p50).
   - CPU Bit-exact Verification: **PASSED across all 66 sample points on all shapes (max_rel_err = 0)**.
   - Zero scratch memory spills: `.private_segment_fixed_size: 0`, 225 VGPRs.
+
+### takeover slice (2026-09-18p): Zero-Overhead Raw Ring Kernarg Allocator, In-Place AQL Dispatch, and 128-Bit Burst Vectorization
+
+- **Zero-Copy Host GPUVA Execution**:
+  - Bound direct GPUVA pointers (`effective_gpu_vas`) in `metafluxd` (`AmdgpuNativeExecutionRoute`), querying `hsa_amd_pointer_info` for resident allocations or in-place pinning via `hsa_amd_memory_lock`.
+  - Completely eliminated `std::memcpy` on both input and output paths for resident zero-copy buffers.
+- **Zero-Overhead Raw Ring Kernarg Allocation**:
+  - Implemented `KernargAllocation allocate_kernarg_raw(size_t)` in `KfdMemoryPool`, returning `{void* cpu_ptr, uint64_t gpu_va}` directly from the 1MB pre-allocated host-coherent ring buffer without heap allocations or `std::shared_ptr` atomic refcounting on the dispatch hot path.
+- **Direct Atomic Dispatch & Lock-Free Polling**:
+  - Replaced `hsa_queue_add_write_index_screlease` in `KfdQueue` with direct atomic release increment on hardware queue descriptor offset 0x38 (`__atomic_fetch_add(&impl_->queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE)`).
+  - Replaced PLT function calls in `KfdFence::read_value`, `reset`, and the 4000-iteration spin loop with direct inline `__atomic_load_n` and `__atomic_store_n` on `signal_ptr_->value`.
+  - Measured asynchronous dispatch overhead: **602.0 ns per dispatch** (1.66 million dispatches/sec); round-trip hardware execution p50: **17.81 us** (47,842 dispatches/sec).
+- **128-bit Vectorized Burst Memory Pipelines**:
+  - Replaced scalar elementwise operations in `amdgpu_native_kernels.cl` with 128-bit burst memory pipelines (`global_load_b128`, `global_store_b128`).
+  - Activated dual-issue packed FP16 SIMD (`v_pk_add_f16`, `v_pk_mul_f16`) for half-precision operators, processing 8 elements per workitem and 2048 elements per workgroup.
+  - Recompiled production code object blob into `native_kernels_blob.hpp` (33,864 bytes).
+- **Empirical Verification**:
+  - `metaflux.benchmark.amdgpu_native.gemm`: 2048^3 GEMM p50 latency reduced to **3.608 ms** (**4.761 TFLOP/s**), max_rel_err = 0.
+  - Full test suite: 100% passed across all unit, daemon integration, stress, and PyTorch matmul admission tests.
