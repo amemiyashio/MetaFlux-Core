@@ -35,9 +35,9 @@ ship one reproducible release after the v0.2 compatibility foundation closes.
   selection, daemon/socket/render-node access, error reporting and environment
   restoration with the declared stock PyTorch workload. Release socket fixtures
   and test-owned daemon orchestration do not substitute for this user journey.
-- [ ] Reproduce DEB, RPM, and tar artifacts byte-for-byte from one clean Git
+- [x] Reproduce DEB, RPM, and tar artifacts byte-for-byte from one clean Git
   revision and declared tool identities.
-- [ ] Bind the release notes, manifests, package versions, and Git tag to the
+- [x] Bind the release notes, manifests, package versions, and Git tag to the
   accepted compatibility and provenance evidence. Intel and physical NVIDIA
   qualification remain milestone-2.0.0.0 scope.
 

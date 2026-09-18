@@ -85,4 +85,5 @@ The default emits one DEB, RPM, and deterministic gzip-compressed tar archive.
 Use repeated `--format deb`, `--format rpm`, or `--format tar` for a subset.
 The provider-only package uses `--kind provider` and does not require the
 generic target inputs. Set `SOURCE_DATE_EPOCH` or `--source-date-epoch` to
-rebuild byte-identical artifacts.
+rebuild byte-identical artifacts. See [RELEASE-NOTES-v1.0.0.md](RELEASE-NOTES-v1.0.0.md)
+for the frozen public compatibility commitment and release manifests.

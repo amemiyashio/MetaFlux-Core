@@ -115,3 +115,18 @@ set_tests_properties(
     LABELS "release;packaging"
     SKIP_RETURN_CODE 77
 )
+
+# Reproducible packaging gate: validates byte-for-byte reproducibility of DEB,
+# RPM, and TAR package artifacts from a clean Git revision and declared tools.
+add_test(
+  NAME metaflux.release.reproducible-packaging
+  COMMAND
+    "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/release/test_reproducible_packaging.py"
+)
+set_tests_properties(
+  metaflux.release.reproducible-packaging
+  PROPERTIES
+    LABELS "release;packaging;reproducibility"
+    SKIP_RETURN_CODE 77
+)
