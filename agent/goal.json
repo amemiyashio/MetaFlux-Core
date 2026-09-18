@@ -1,29 +1,59 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0041",
+  "epoch": "epoch-0042",
   "batch": {
     "id": "batch-0001",
-    "status": "integrated"
+    "status": "open"
   },
   "target": {
-    "milestone": "milestone-0.3.0.0",
-    "work_item": "work-item-0.3.0.1"
+    "milestone": "milestone-0.4.0.0",
+    "work_item": "work-item-0.4.0.1"
   },
-  "objective": "Deliver zero driver-level overhead and maximize PyTorch CUDA compute throughput on native AMD hardware (AMD Radeon 780M APU, gfx1103): direct Linux /dev/kfd HSA user-space ring buffer submission, sub-microsecond MMIO doorbell dispatch, in-register GEMM epilogue fusion (GEMM + Bias + SiLU / RMSNorm), split-K parallel reduction for small-batch LLM decoding, and native RDNA3 WMMA matrix core optimization, with autonomous standing continuation active across planned slices.",
+  "objective": "Maximize native AMD Radeon 780M APU (gfx1103) LLM autoregressive decoding throughput through hardware-native W4A16/W8A16 on-chip dequantization, GQA-enabled PagedAttention, and SwiGLU block macro-fusion without application-level modification, with autonomous standing continuation active across planned slices.",
   "references": [],
   "lanes": [
     {
-      "id": "lane-driver-compute-performance",
-      "work_item": "work-item-0.3.0.1",
-      "iteration": "iteration-0002",
-      "outcome": "Maximize native AMD 780M compute throughput across PyTorch LLM operator workloads via zero-overhead user-space queue submission, kernel epilogue fusion, and split-K GEMV decode acceleration.",
-      "status": "integrated",
+      "id": "lane-w4a16-dequantization",
+      "work_item": "work-item-0.4.0.1",
+      "iteration": "iteration-0001",
+      "outcome": "Accelerate native AMD 780M narrow-batch LLM decoding throughput via hardware-native W4A16 and W8A16 on-chip dequantization GEMV/GEMM execution.",
+      "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "Sustain zero-syscall user-space ring submission and hardware doorbell dispatch with sub-microsecond latency on physical AMD Radeon 780M APU (/dev/kfd).",
-        "Implement in-register GEMM epilogue operator fusion (GEMM + Bias + SiLU / RMSNorm) to eliminate redundant DRAM round-trip memory traffic.",
-        "Optimize split-K parallel reduction for small-batch LLM decoding (GEMV) to saturate all 12 Compute Units and improve single-token decode latency.",
-        "Verify bit-exact numerical correctness against CPU and PyTorch reference outputs across Float32, Float16, and BFloat16 precision modes."
+        "Implement W4A16 and W8A16 bitwise dequantization WMMA/GEMV kernels on physical AMD Radeon 780M APU (/dev/kfd).",
+        "Sustain sub-microsecond zero-syscall launch latency on KFD HSA user-space queues for dequantized kernel dispatches.",
+        "Achieve > 3x memory-bandwidth scaling over FP16 during narrow-batch single-token decoding.",
+        "Verify numerical correctness against CPU and PyTorch reference models across FP16, INT8, and INT4 formats."
+      ]
+    },
+    {
+      "id": "lane-paged-attention-gqa",
+      "work_item": "work-item-0.4.0.2",
+      "iteration": "iteration-0002",
+      "outcome": "Eliminate KV Cache fragmentation and accelerate attention decoding via PagedAttention block tables and GQA broadcasting.",
+      "status": "planned",
+      "depends_on": [
+        "lane-w4a16-dequantization"
+      ],
+      "acceptance": [
+        "Implement PagedAttention decoding kernel with discrete physical block-table indexing on /dev/kfd.",
+        "Implement GQA shared LDS tile broadcasting for asymmetric Q/KV head ratios.",
+        "Verify numerical parity against dense FlashAttention-2 outputs."
+      ]
+    },
+    {
+      "id": "lane-swiglu-macro-fusion",
+      "work_item": "work-item-0.4.0.3",
+      "iteration": "iteration-0003",
+      "outcome": "Eliminate intermediate activation DRAM roundtrips via in-register/LDS SwiGLU macro-fusion and multi-packet doorbell coalescing.",
+      "status": "planned",
+      "depends_on": [
+        "lane-paged-attention-gqa"
+      ],
+      "acceptance": [
+        "Fuse Gate and Up GEMM evaluations with elementwise SiLU multiplication in on-chip LDS/registers.",
+        "Stream intermediate activation directly into Down projection without intermediate DRAM writeout.",
+        "Verify 100% green test regression across the full verification suite."
       ]
     }
   ]

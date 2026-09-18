@@ -2,7 +2,7 @@
 id: milestone-0.3.0.0
 delivery: 0.3.0.0
 release: v0.3.0
-status: Active
+status: Complete
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.2.0.0]
 areas: [compat.cuda, backend.amdgpu_native, driver, performance]
@@ -36,7 +36,7 @@ Excluded:
 
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
-| [work-item-0.3.0.1](work/work-item-0.3.0.1-driver-zero-overhead-performance.md) | Active | Native 780M zero-overhead driver execution and PyTorch LLM operator performance |
+| [work-item-0.3.0.1](work/work-item-0.3.0.1-driver-zero-overhead-performance.md) | Complete | Native 780M zero-overhead driver execution and PyTorch LLM operator performance |
 
 ## Definition of Done
 
