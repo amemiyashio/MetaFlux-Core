@@ -15,7 +15,7 @@
     {
       "id": "lane-driver-compute-performance",
       "work_item": "work-item-0.3.0.1",
-      "iteration": "iteration-0001",
+      "iteration": "iteration-0002",
       "outcome": "Maximize native AMD 780M compute throughput across PyTorch LLM operator workloads via zero-overhead user-space queue submission, kernel epilogue fusion, and split-K GEMV decode acceleration.",
       "status": "planned",
       "depends_on": [],
