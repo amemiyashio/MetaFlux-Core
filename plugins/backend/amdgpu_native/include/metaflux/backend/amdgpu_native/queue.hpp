@@ -34,7 +34,12 @@ public:
 
 
   // Zero-syscall hot-path dispatch via direct MMIO doorbell write
-  [[nodiscard]] std::uint64_t submit_barrier(KfdFence* completion_fence = nullptr);
+  [[nodiscard]] std::uint64_t submit_barrier(
+      KfdFence* completion_fence = nullptr,
+      const KfdFence* const* dep_fences = nullptr,
+      std::size_t num_dep_fences = 0,
+      AqlCoherenceScope coherence = AqlCoherenceScope::System,
+      bool ring_doorbell = true);
 
   [[nodiscard]] std::uint64_t submit_kernel(
       std::uint64_t kernel_object,
@@ -43,7 +48,8 @@ public:
       std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
       KfdFence* completion_fence = nullptr,
       std::uint32_t group_segment_size = 0,
-      AqlCoherenceScope coherence = AqlCoherenceScope::System);
+      AqlCoherenceScope coherence = AqlCoherenceScope::System,
+      bool ring_doorbell = true);
 
   [[nodiscard]] std::uint64_t submit_kernel(
       const class KfdKernel& kernel,
@@ -51,7 +57,10 @@ public:
       std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
       std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
       KfdFence* completion_fence = nullptr,
-      AqlCoherenceScope coherence = AqlCoherenceScope::System);
+      AqlCoherenceScope coherence = AqlCoherenceScope::System,
+      bool ring_doorbell = true);
+
+  void flush_doorbell() noexcept;
 
 private:
   struct Impl;

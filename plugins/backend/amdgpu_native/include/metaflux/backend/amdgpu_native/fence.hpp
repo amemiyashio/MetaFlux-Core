@@ -31,6 +31,11 @@ public:
   void mark_dispatch_time() noexcept;
   [[nodiscard]] std::uint64_t elapsed_nanoseconds() const noexcept;
 
+  // Direct CP hardware timestamp telemetry in GPU clock cycles
+  [[nodiscard]] std::uint64_t hardware_start_ts() const noexcept;
+  [[nodiscard]] std::uint64_t hardware_end_ts() const noexcept;
+  [[nodiscard]] std::uint64_t hardware_duration_cycles() const noexcept;
+
 private:
   std::shared_ptr<KfdBuffer> buffer_;
   AmdSignal* signal_ptr_ = nullptr;

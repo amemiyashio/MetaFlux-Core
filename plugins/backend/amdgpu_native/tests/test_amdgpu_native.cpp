@@ -204,7 +204,61 @@ int main() {
   }
   std::printf("Bit-exact Verification: All 64 output elements match expected 0x5A5A5A5A.\n");
 
-  // 7. Zero Mesa / Zero Vulkan Guarantee Check
+  // 7. Hardware Timestamp Telemetry Verification
+  std::printf("Hardware Timestamps: start_ts=%llu, end_ts=%llu, duration_cycles=%llu\n",
+              static_cast<unsigned long long>(fence.hardware_start_ts()),
+              static_cast<unsigned long long>(fence.hardware_end_ts()),
+              static_cast<unsigned long long>(fence.hardware_duration_cycles()));
+
+  // 8. Multi-Queue Hardware Concurrency (MEC 4-Queue Pool)
+  constexpr std::size_t NUM_TEST_QUEUES = 4;
+  std::vector<KfdQueue> queue_pool(NUM_TEST_QUEUES);
+  std::vector<KfdFence> fence_pool;
+  fence_pool.reserve(NUM_TEST_QUEUES);
+  for (std::size_t i = 0; i < NUM_TEST_QUEUES; ++i) {
+    status = queue_pool[i].initialize(device, pool, 1024);
+    assert(status == AmdgpuStatus::Success);
+    assert(queue_pool[i].is_valid());
+    fence_pool.emplace_back(pool);
+  }
+  std::printf("Successfully initialized %zu concurrent hardware queues (MEC pool)\n", NUM_TEST_QUEUES);
+
+  // 9. Hardware-Level Barrier Dependency Synchronization (dep_signals)
+  // Dispatch kernel on Queue 0
+  fence_pool[0].reset(1);
+  std::uint64_t q0_dispatch_id = queue_pool[0].submit_kernel(
+      kernel, kernarg_buf->gpu_va(), 64, 1, 1, 64, 1, 1, &fence_pool[0]);
+  assert(q0_dispatch_id > 0);
+
+  // Submit hardware barrier on Queue 1 waiting for Queue 0's fence
+  fence_pool[1].reset(1);
+  const KfdFence* dep_ptrs[] = {&fence_pool[0]};
+  std::uint64_t barrier_dispatch_id = queue_pool[1].submit_barrier(
+      &fence_pool[1], dep_ptrs, 1, AqlCoherenceScope::System, true);
+  assert(barrier_dispatch_id > 0);
+
+  bool dep_ok = fence_pool[1].wait_equal(0, std::chrono::milliseconds(500));
+  assert(dep_ok);
+  assert(fence_pool[0].read_value() == 0);
+  std::printf("Hardware Barrier Dependency Passed: CP synced Queue 1 with Queue 0 in %llu ns\n",
+              static_cast<unsigned long long>(fence_pool[1].elapsed_nanoseconds()));
+
+  // 10. Doorbell Coalescing / Batched Packet Submission
+  fence_pool[2].reset(1);
+  // Submit with ring_doorbell = false
+  std::uint64_t batched_id = queue_pool[2].submit_kernel(
+      kernel, kernarg_buf->gpu_va(), 64, 1, 1, 64, 1, 1,
+      &fence_pool[2], AqlCoherenceScope::System, false);
+  assert(batched_id > 0);
+
+  // Flush doorbell to trigger execution
+  queue_pool[2].flush_doorbell();
+  bool batched_ok = fence_pool[2].wait_equal(0, std::chrono::milliseconds(500));
+  assert(batched_ok);
+  std::printf("Doorbell Coalescing Passed: Batched submission executed successfully in %llu ns\n",
+              static_cast<unsigned long long>(fence_pool[2].elapsed_nanoseconds()));
+
+  // 11. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

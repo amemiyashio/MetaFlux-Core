@@ -1,11 +1,14 @@
 #include "amdgpu_native_execution.hpp"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
@@ -39,13 +42,31 @@ struct AmdgpuNativeKernelModule::State final {
   } kind = OperationKind::Unknown;
 };
 
-struct AmdgpuNativeExecutionRoute::State final {
-  backend::amdgpu_native::KfdDevice device;
-  std::unique_ptr<backend::amdgpu_native::KfdMemoryPool> pool;
+struct PinnedBufferEntry final {
+  void* host_ptr = nullptr;
+  std::size_t size_bytes = 0;
+  std::uint64_t gpu_va = 0;
+};
+
+struct QueueSlot final {
   std::unique_ptr<backend::amdgpu_native::KfdQueue> queue;
   std::unique_ptr<backend::amdgpu_native::KfdFence> launch_fence;
-  std::mutex launch_mutex;
   std::vector<std::shared_ptr<backend::amdgpu_native::KfdBuffer>> staging_buffers;
+  std::mutex mutex;
+};
+
+struct AmdgpuNativeExecutionRoute::State final {
+  static constexpr std::size_t QUEUE_POOL_SIZE = 4;
+  static constexpr std::size_t MAX_PINNED_CACHE_ENTRIES = 64;
+
+  backend::amdgpu_native::KfdDevice device;
+  std::unique_ptr<backend::amdgpu_native::KfdMemoryPool> pool;
+  std::array<QueueSlot, QUEUE_POOL_SIZE> queues;
+  std::atomic<std::size_t> round_robin_counter{0};
+
+  std::mutex pinned_cache_mutex;
+  std::unordered_map<void*, PinnedBufferEntry> pinned_cache;
+
   bool initialized = false;
 };
 
@@ -74,21 +95,39 @@ AmdgpuNativeExecutionRoute::AmdgpuNativeExecutionRoute() : state_(std::make_uniq
   if (state_->pool->initialize(state_->device) != backend::amdgpu_native::AmdgpuStatus::Success) {
     return;
   }
-  state_->queue = std::make_unique<backend::amdgpu_native::KfdQueue>();
-  if (state_->queue->initialize(state_->device, *state_->pool) != backend::amdgpu_native::AmdgpuStatus::Success) {
-    return;
+
+  for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+    state_->queues[i].queue = std::make_unique<backend::amdgpu_native::KfdQueue>();
+    if (state_->queues[i].queue->initialize(state_->device, *state_->pool) !=
+        backend::amdgpu_native::AmdgpuStatus::Success) {
+      return;
+    }
+    state_->queues[i].launch_fence =
+        std::make_unique<backend::amdgpu_native::KfdFence>(*state_->pool);
   }
-  state_->launch_fence = std::make_unique<backend::amdgpu_native::KfdFence>(*state_->pool);
   state_->initialized = true;
 }
 
 AmdgpuNativeExecutionRoute::~AmdgpuNativeExecutionRoute() {
   if (state_ != nullptr) {
-    state_->launch_fence.reset();
-    state_->staging_buffers.clear();
-    if (state_->queue) {
-      state_->queue->shutdown();
+    {
+      std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+      for (auto& [ptr, entry] : state_->pinned_cache) {
+        if (entry.host_ptr != nullptr) {
+          hsa_amd_memory_unlock(entry.host_ptr);
+        }
+      }
+      state_->pinned_cache.clear();
     }
+
+    for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+      state_->queues[i].launch_fence.reset();
+      state_->queues[i].staging_buffers.clear();
+      if (state_->queues[i].queue) {
+        state_->queues[i].queue->shutdown();
+      }
+    }
+
     if (state_->pool) {
       state_->pool->shutdown();
     }
@@ -98,7 +137,7 @@ AmdgpuNativeExecutionRoute::~AmdgpuNativeExecutionRoute() {
 
 bool AmdgpuNativeExecutionRoute::ready() const noexcept {
   return state_ != nullptr && state_->initialized && state_->device.is_valid() &&
-         state_->queue != nullptr && state_->queue->is_valid();
+         state_->queues[0].queue != nullptr && state_->queues[0].queue->is_valid();
 }
 
 std::unique_ptr<AmdgpuNativeKernelModule>
@@ -184,14 +223,29 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     return false;
   }
 
-  std::lock_guard<std::mutex> lock(state_->launch_mutex);
+  // 1. Acquire an available hardware queue slot (try_lock to avoid contention, fallback to round-robin)
+  std::size_t chosen_idx = 0;
+  std::unique_lock<std::mutex> slot_lock;
+  for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
+    const std::size_t idx =
+        (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+    if (state_->queues[idx].mutex.try_lock()) {
+      slot_lock = std::unique_lock<std::mutex>(state_->queues[idx].mutex, std::adopt_lock);
+      chosen_idx = idx;
+      break;
+    }
+  }
+  if (!slot_lock.owns_lock()) {
+    chosen_idx =
+        (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+    slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
+  }
+  auto& slot = state_->queues[chosen_idx];
 
-  // Track locked host pointers that must be unlocked post-launch
-  std::vector<void*> locked_pointers;
   std::vector<std::uint64_t> effective_gpu_vas(buffers.size(), 0U);
 
-  if (state_->staging_buffers.size() < buffers.size()) {
-    state_->staging_buffers.resize(buffers.size());
+  if (slot.staging_buffers.size() < buffers.size()) {
+    slot.staging_buffers.resize(buffers.size());
   }
 
   for (std::size_t i = 0; i < buffers.size(); ++i) {
@@ -201,7 +255,23 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     }
 
     if (buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
-      // Check if memory is already registered/allocated in HSA
+      // Step A: Check pinned memory cache (zero-syscall hot path for reused host pointers)
+      {
+        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        auto it = state_->pinned_cache.find(buffers[i].bytes);
+        if (it != state_->pinned_cache.end()) {
+          if (it->second.size_bytes >= buffers[i].size_bytes) {
+            effective_gpu_vas[i] = it->second.gpu_va;
+            continue;
+          } else {
+            // Buffer expanded: unpin previous registration and re-pin below
+            hsa_amd_memory_unlock(it->second.host_ptr);
+            state_->pinned_cache.erase(it);
+          }
+        }
+      }
+
+      // Step B: Check if pointer is already registered in HSA runtime
       hsa_amd_pointer_info_t ptr_info{};
       ptr_info.size = sizeof(ptr_info);
       if (hsa_amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) == HSA_STATUS_SUCCESS &&
@@ -210,48 +280,51 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         continue;
       }
 
-      // Zero-copy direct host memory pinning into GPU page tables
+      // Step C: Pin host memory into GPUVM page tables and persist in cache
       hsa_agent_t agent{state_->device.agent_handle()};
       void* locked_gpu_ptr = nullptr;
       if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
           locked_gpu_ptr != nullptr) {
-        effective_gpu_vas[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
-        locked_pointers.push_back(buffers[i].bytes);
+        const auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
+        effective_gpu_vas[i] = gpu_va;
+
+        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        if (state_->pinned_cache.size() >= State::MAX_PINNED_CACHE_ENTRIES) {
+          auto evict_it = state_->pinned_cache.begin();
+          hsa_amd_memory_unlock(evict_it->second.host_ptr);
+          state_->pinned_cache.erase(evict_it);
+        }
+        state_->pinned_cache[buffers[i].bytes] = PinnedBufferEntry{
+            buffers[i].bytes, buffers[i].size_bytes, gpu_va};
         continue;
       }
     }
 
     // Fallback: staging buffer
     const std::size_t req_bytes = buffers[i].size_bytes > 0 ? buffers[i].size_bytes : 64U;
-    if (state_->staging_buffers[i] == nullptr || state_->staging_buffers[i]->size() < req_bytes) {
-      state_->staging_buffers[i] = state_->pool->allocate_shared_host(req_bytes);
-      if (state_->staging_buffers[i] == nullptr || !state_->staging_buffers[i]->is_valid()) {
+    if (slot.staging_buffers[i] == nullptr || slot.staging_buffers[i]->size() < req_bytes) {
+      slot.staging_buffers[i] = state_->pool->allocate_shared_host(req_bytes);
+      if (slot.staging_buffers[i] == nullptr || !slot.staging_buffers[i]->is_valid()) {
         diagnostic = "amdgpu_native launch: device memory allocation failed";
-        for (void* p : locked_pointers) {
-          hsa_amd_memory_unlock(p);
-        }
         return false;
       }
     }
     if (buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
-      std::memcpy(state_->staging_buffers[i]->cpu_ptr(), buffers[i].bytes, buffers[i].size_bytes);
+      std::memcpy(slot.staging_buffers[i]->cpu_ptr(), buffers[i].bytes, buffers[i].size_bytes);
     }
-    effective_gpu_vas[i] = state_->staging_buffers[i]->gpu_va();
+    effective_gpu_vas[i] = slot.staging_buffers[i]->gpu_va();
   }
 
-  if (!state_->launch_fence) {
-    state_->launch_fence = std::make_unique<backend::amdgpu_native::KfdFence>(*state_->pool);
+  if (!slot.launch_fence) {
+    slot.launch_fence = std::make_unique<backend::amdgpu_native::KfdFence>(*state_->pool);
   }
-  state_->launch_fence->reset(1);
+  slot.launch_fence->reset(1);
 
   backend::amdgpu_native::KernargAllocation kernarg_alloc{};
 
   if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
     if (buffers.size() < 3) {
       diagnostic = "amdgpu_native launch: GEMM requires at least 3 buffer arguments";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     struct GemmArgs {
@@ -283,9 +356,6 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
     if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
@@ -301,26 +371,20 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     const std::uint32_t gx = (N + 255U) / 256U;
     const std::uint32_t gy = (M + 255U) / 256U;
 
-    const auto dispatch_id = state_->queue->submit_kernel(
+    const auto dispatch_id = slot.queue->submit_kernel(
         *module.state()->kernel,
         kernarg_alloc.gpu_va,
         gx * 512U, gy, 1U,
         512U, 1U, 1U,
-        state_->launch_fence.get());
+        slot.launch_fence.get());
 
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: GEMM queue submission failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {
     if (buffers.empty()) {
       diagnostic = "amdgpu_native launch: fill requires at least 1 buffer argument";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     struct FillArgs {
@@ -333,9 +397,6 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
     if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
@@ -348,26 +409,20 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     // 128-bit vectorization: 4 x uint per workitem (1024 elements per workgroup)
     const std::uint32_t num_wgs = (count + 1023U) / 1024U;
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
-    const auto dispatch_id = state_->queue->submit_kernel(
+    const auto dispatch_id = slot.queue->submit_kernel(
         *module.state()->kernel,
         kernarg_alloc.gpu_va,
         gx, 1U, 1U,
         256U, 1U, 1U,
-        state_->launch_fence.get());
+        slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: fill queue submission failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
   } else {
     // Generic elementwise Add / Mul
     if (buffers.size() < 3) {
       diagnostic = "amdgpu_native launch: elementwise op requires at least 3 buffer arguments";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     struct ElemArgs {
@@ -381,9 +436,6 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
     if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
@@ -402,28 +454,20 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     const std::uint32_t elements_per_wg = is_half ? 2048U : 1024U;
     const std::uint32_t num_wgs = (count + elements_per_wg - 1U) / elements_per_wg;
     const std::uint32_t gx = (num_wgs > 0 ? num_wgs : 1U) * 256U;
-    const auto dispatch_id = state_->queue->submit_kernel(
+    const auto dispatch_id = slot.queue->submit_kernel(
         *module.state()->kernel,
         kernarg_alloc.gpu_va,
         gx, 1U, 1U,
         256U, 1U, 1U,
-        state_->launch_fence.get());
+        slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: elementwise queue submission failed";
-      for (void* p : locked_pointers) {
-        hsa_amd_memory_unlock(p);
-      }
       return false;
     }
   }
 
   // Hot-path hardware completion wait via lock-free signal polling
-  const bool wait_ok = state_->launch_fence->wait_equal(0, std::chrono::seconds(5));
-
-  for (void* p : locked_pointers) {
-    hsa_amd_memory_unlock(p);
-  }
-
+  const bool wait_ok = slot.launch_fence->wait_equal(0, std::chrono::seconds(5));
   if (!wait_ok) {
     diagnostic = "amdgpu_native launch: fence wait timed out";
     return false;
@@ -432,8 +476,8 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
   // Zero-copy copy-back: ONLY copy if fallback staging buffer was used
   for (std::size_t i = 0; i < buffers.size(); ++i) {
     if (buffers[i].writable && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
-      if (state_->staging_buffers[i] != nullptr && effective_gpu_vas[i] == state_->staging_buffers[i]->gpu_va()) {
-        std::memcpy(buffers[i].bytes, state_->staging_buffers[i]->cpu_ptr(), buffers[i].size_bytes);
+      if (slot.staging_buffers[i] != nullptr && effective_gpu_vas[i] == slot.staging_buffers[i]->gpu_va()) {
+        std::memcpy(buffers[i].bytes, slot.staging_buffers[i]->cpu_ptr(), buffers[i].size_bytes);
       }
     }
   }

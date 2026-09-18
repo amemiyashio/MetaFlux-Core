@@ -111,4 +111,17 @@ bool KfdFence::wait_equal(std::int64_t expected_value, std::chrono::nanoseconds 
   return false;
 }
 
+std::uint64_t KfdFence::hardware_start_ts() const noexcept {
+  return signal_ptr_ ? signal_ptr_->start_ts : 0;
+}
+
+std::uint64_t KfdFence::hardware_end_ts() const noexcept {
+  return signal_ptr_ ? signal_ptr_->end_ts : 0;
+}
+
+std::uint64_t KfdFence::hardware_duration_cycles() const noexcept {
+  if (!signal_ptr_ || signal_ptr_->end_ts < signal_ptr_->start_ts) return 0;
+  return signal_ptr_->end_ts - signal_ptr_->start_ts;
+}
+
 } // namespace metaflux::backend::amdgpu_native
