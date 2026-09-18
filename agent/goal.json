@@ -1,29 +1,29 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0040",
+  "epoch": "epoch-0041",
   "batch": {
     "id": "batch-0001",
     "status": "open"
   },
   "target": {
-    "milestone": "milestone-1.0.0.0",
-    "work_item": "work-item-1.0.0.3"
+    "milestone": "milestone-0.3.0.0",
+    "work_item": "work-item-0.3.0.1"
   },
-  "objective": "Qualify the stable compatibility release (v1.0.0): freeze the public compatibility surface and upgrade policies, validate reproducible non-Nix packaging and cumulative regression across all milestone-0.1.x and milestone-0.2.x capabilities, and ensure deterministic process-level activation on reference AMD hardware, with autonomous standing continuation active across planned slices.",
+  "objective": "Deliver zero driver-level overhead and maximize PyTorch CUDA compute throughput on native AMD hardware (AMD Radeon 780M APU, gfx1103): direct Linux /dev/kfd HSA user-space ring buffer submission, sub-microsecond MMIO doorbell dispatch, in-register GEMM epilogue fusion (GEMM + Bias + SiLU / RMSNorm), split-K parallel reduction for small-batch LLM decoding, and native RDNA3 WMMA matrix core optimization, with autonomous standing continuation active across planned slices.",
   "references": [],
   "lanes": [
     {
-      "id": "lane-stable-release-qualification",
-      "work_item": "work-item-1.0.0.3",
-      "iteration": "iteration-0005",
-      "outcome": "Define and freeze the exact public compatibility commitment for v1.0.0, validate reproducible no-Nix packaging, and execute cumulative regression across all prior accepted milestones.",
+      "id": "lane-driver-compute-performance",
+      "work_item": "work-item-0.3.0.1",
+      "iteration": "iteration-0001",
+      "outcome": "Maximize native AMD 780M compute throughput across PyTorch LLM operator workloads via zero-overhead user-space queue submission, kernel epilogue fusion, and split-K GEMV decode acceleration.",
       "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "Close and publish the exact stable public API, ABI, CLI, configuration, package, and persisted-state surface plus its upgrade and deprecation policy.",
-        "Bind every PyTorch claim to exact client and workload/input identities, inference/training modes, dtype/shape/layout, correctness oracle, and measured resource/performance criteria.",
-        "Close released device identity/VID/DID, supported kernel/distribution matrix, namespace alias, module-signing, and Secure Boot packaging workflow.",
-        "Execute cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression suites and reproducible package generation."
+        "Sustain zero-syscall user-space ring submission and hardware doorbell dispatch with sub-microsecond latency on physical AMD Radeon 780M APU (/dev/kfd).",
+        "Implement in-register GEMM epilogue operator fusion (GEMM + Bias + SiLU / RMSNorm) to eliminate redundant DRAM round-trip memory traffic.",
+        "Optimize split-K parallel reduction for small-batch LLM decoding (GEMV) to saturate all 12 Compute Units and improve single-token decode latency.",
+        "Verify bit-exact numerical correctness against CPU and PyTorch reference outputs across Float32, Float16, and BFloat16 precision modes."
       ]
     }
   ]

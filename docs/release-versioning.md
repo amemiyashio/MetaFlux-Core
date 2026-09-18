@@ -28,29 +28,33 @@ The approved delivery line is:
 | [milestone-0.1.2.0](../agent/plan/milestone-0.1.2.0-vpci-lifecycle/plan.md) | `v0.1.2` | `0.1.2.0` | Lifecycle and experimental vPCI presentation |
 | [milestone-0.1.3.0](../agent/plan/milestone-0.1.3.0-vulkan-backend/plan.md) | `v0.1.3` | `0.1.3.0` | Vulkan execution backend |
 | [milestone-0.2.0.0](../agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md) | `v0.2.0` | `0.2.0.0` | PyTorch CUDA transparent compatibility foundation |
-| (unallocated) | `v0.3.0` | `0.3.0.0` | Reserved native NixOS VM/package support-expansion slot |
-| [milestone-1.0.0.0](../agent/plan/milestone-1.0.0.0-stable-qualification/plan.md) | `v1.0.0` | `1.0.0.0` | Stable compatibility contract and reproducible v1.0.0 release |
+| [milestone-0.3.0.0](../agent/plan/milestone-0.3.0.0-driver-compute-performance/plan.md) | `v0.3.0` | `0.3.0.0` | Native AMD 780M zero-overhead driver and PyTorch operator performance |
+| (unallocated) | `v0.4.0` | `0.4.0.0` | Reserved support-expansion slot |
+| [milestone-1.0.0.0](../agent/plan/milestone-1.0.0.0-stable-qualification/plan.md) | `v1.0.0` | `1.0.0.0` | Stable compatibility contract and reproducible release (Deferred indefinitely pending explicit user sign-off) |
 | [milestone-2.0.0.0](../agent/plan/milestone-2.0.0.0-physical-hardware-qualification/plan.md) | `v2.0.0` | `2.0.0.0` | Intel and physical dual-driver qualification |
 
-`v0.3.0` remains an unallocated support-expansion line for native NixOS
-VM/package qualification. No milestone record is allocated until that plan is approved;
-its milestone scope would compact to `milestone-0.3.0.0`. The `v0.2.0` slot is
-allocated to milestone-0.2.0.0 (PyTorch CUDA transparent compatibility foundation), moving
-the original decision-0012 NixOS reservation by plan allocation.
+The `v0.3.0` slot is allocated to milestone-0.3.0.0 (Native AMD 780M Zero-Overhead Driver & PyTorch Operator Performance). The unallocated support-expansion line for native NixOS VM/package qualification moves to `v0.4.0`.
 
 decision-0040 assigns Intel x86_64 support qualification and physical NVIDIA
 binding-performance qualification to milestone-2.0.0.0 / `v2.0.0`, superseding
 decision-0027's `v1.0.0` destination. decision-0027 had previously superseded
 decision-0023's `v0.2.0` Intel destination. Neither allocation changes
 decision-0024's SemVer and delivery-identity rules. decision-0012's generic
-release matrix remains authoritative, while later plan allocation moved its
-native NixOS expansion from `v0.2.0` to the unallocated `v0.3.0` slot.
+release matrix remains authoritative.
 
-The `v0.1.x` releases form the initial-development line. A later milestone may
-add default-off or experimental capability while preserving the established
-compatibility path. A stable public API/ABI break or a required support-matrix
-expansion advances the product minor version. An unallocated future version is
-not a roadmap promise.
+The `0.x` releases form the initial-development and cumulative expansion line.
+A later milestone may add default-off or experimental capability while
+preserving the established compatibility path. A stable public API/ABI break or a
+required support-matrix expansion advances the product minor version under `0.x`.
+An unallocated future version is not a roadmap promise.
+
+## 0.x Cumulative Release Progression and Explicit User Gate (decision-0073)
+
+Under decision-0073:
+1. **Strict 0.x Progression**: All active MetaFlux releases progress cumulatively under the `0.x` series (`v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`...). Version increments reflect incremental milestone capability delivery.
+2. **Indefinite Deferral of 1.0**: The `v1.0.0` release is deferred indefinitely and must never be entered or scheduled automatically.
+3. **Explicit User Release Gate**: Entry into `v1.0.0` requires an exhaustive cumulative readiness and task completion check across all repository capabilities, followed by an explicit, mandatory personal confirmation and sign-off from the user.
+4. **Prioritized Hardware Focus**: Engineering focus remains anchored on the native AMD Radeon 780M APU (`gfx1103`), Linux `/dev/kfd` HSA zero-overhead user-space queue submission, and optimizing PyTorch CUDA LLM operator compute.
 
 ## Delivery Coordinates
 

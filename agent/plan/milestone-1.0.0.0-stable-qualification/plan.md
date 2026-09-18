@@ -2,7 +2,7 @@
 id: milestone-1.0.0.0
 delivery: 1.0.0.0
 release: v1.0.0
-status: Active
+status: Queued
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.2.0.0]
 areas: [release]
