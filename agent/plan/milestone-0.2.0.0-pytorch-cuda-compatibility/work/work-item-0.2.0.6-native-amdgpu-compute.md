@@ -2,10 +2,10 @@
 id: work-item-0.2.0.6
 delivery: 0.2.0.6
 milestone: milestone-0.2.0.0
-status: Active
+status: Complete
 area: compatibility
 depends_on: [work-item-0.2.0.5]
-updated: 2026-09-17
+updated: 2026-09-18
 ---
 
 # Native AMD RDNA3 Zero-Overhead KFD Accelerator (No Mesa)
