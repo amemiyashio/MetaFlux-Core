@@ -681,9 +681,8 @@ int main() {
     auto k_buf = pool.allocate_shared_host(buf_size);
     auto v_buf = pool.allocate_shared_host(buf_size);
     auto attn_out_buf = pool.allocate_shared_host(buf_size);
-    auto kargs_buf = pool.allocate_shared_host(128);
 
-    assert(q_buf && k_buf && v_buf && attn_out_buf && kargs_buf);
+    assert(q_buf && k_buf && v_buf && attn_out_buf);
 
     auto* q_ptr = static_cast<uint16_t*>(q_buf->cpu_ptr());
     auto* k_ptr = static_cast<uint16_t*>(k_buf->cpu_ptr());
@@ -712,7 +711,9 @@ int main() {
     for (uint32_t is_causal : {0U, 1U}) {
       std::memset(attn_out_ptr, 0, buf_size);
 
-      auto* kargs = static_cast<FlashAttnArgs*>(kargs_buf->cpu_ptr());
+      auto kargs_alloc = pool.allocate_kernarg_raw(sizeof(FlashAttnArgs));
+      assert(kargs_alloc.is_valid());
+      auto* kargs = static_cast<FlashAttnArgs*>(kargs_alloc.cpu_ptr);
       kargs->out = attn_out_buf->gpu_va();
       kargs->q = q_buf->gpu_va();
       kargs->k = k_buf->gpu_va();
@@ -722,11 +723,13 @@ int main() {
       kargs->scale = scale;
       kargs->is_causal = is_causal;
 
+      __builtin_ia32_sfence();
       fence_pool[0].reset(1);
       std::uint64_t fid = queue_pool[0].submit_kernel(
-          fa_kernel, kargs_buf->gpu_va(), (seq_len / 32) * 128, num_heads, 1U, 128U, 1U, 1U, &fence_pool[0]);
+          fa_kernel, kargs_alloc.gpu_va, (seq_len / 32) * 32, num_heads, 1U, 32U, 1U, 1U, &fence_pool[0]);
       assert(fid > 0);
-      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(2000)));
+      __builtin_ia32_lfence();
 
       // Reference CPU verification
       double max_err = 0.0;

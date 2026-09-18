@@ -718,14 +718,14 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->is_causal = is_causal;
 
     const std::uint32_t num_q_blocks = (seq_len_q + 31U) / 32U;
-    const std::uint32_t gx = num_q_blocks * 128U;
+    const std::uint32_t gx = num_q_blocks * 32U;
     const std::uint32_t gy = num_heads;
 
     const auto dispatch_id = slot.queue->submit_kernel(
         *module.state()->kernel,
         kernarg_alloc.gpu_va,
         gx, gy, 1U,
-        128U, 1U, 1U,
+        32U, 1U, 1U,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: FlashAttention-2 queue submission failed";

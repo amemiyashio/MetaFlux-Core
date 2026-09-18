@@ -1258,9 +1258,10 @@ static inline float fast_exp(float x) {
     return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
 }
 
-// FlashAttention-2 / SDPA Kernel for RDNA3 (Wave32, 128 threads)
+// FlashAttention-2 / SDPA Kernel for RDNA3 (Wave32, 32 threads, 1 wave)
 // Each workgroup handles one BR x HEAD_DIM tile of Query for one head.
-__kernel __attribute__((amdgpu_flat_work_group_size(128, 128)))
+// Each thread handles exactly one query row independently, eliminating cross-lane hazards.
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void flash_attention_2_f16(
     __global short *out,
     __global const short *q,
@@ -1272,7 +1273,6 @@ void flash_attention_2_f16(
     uint is_causal) {
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
-    const uint lane = tid & 31U;
     const uint q_block = __builtin_amdgcn_workgroup_id_x();
     const uint head_idx = __builtin_amdgcn_workgroup_id_y();
 
@@ -1286,9 +1286,10 @@ void flash_attention_2_f16(
     const ulong head_offset_q = (ulong)head_idx * (ulong)seq_len_q * (ulong)HEAD_DIM;
     const ulong head_offset_kv = (ulong)head_idx * (ulong)seq_len_kv * (ulong)HEAD_DIM;
 
+    // 32 threads collectively load 2048 elements of Q tile (64 elements per thread)
     #pragma unroll
-    for (uint i = 0; i < 16U; ++i) {
-        uint q_elem = tid * 16U + i;
+    for (uint i = 0; i < 64U; ++i) {
+        uint q_elem = tid * 64U + i;
         uint r = q_elem / HEAD_DIM;
         uint d = q_elem % HEAD_DIM;
         uint global_r = q_start + r;
@@ -1300,13 +1301,9 @@ void flash_attention_2_f16(
     }
     __builtin_amdgcn_s_barrier();
 
-    const uint my_row = tid >> 2;
-    const uint my_d_quarter = tid & 3;
-    const uint d_start = my_d_quarter * 16U;
-
-    float acc_o[16];
+    float acc_o[HEAD_DIM];
     #pragma unroll
-    for (int d = 0; d < 16; ++d) {
+    for (int d = 0; d < HEAD_DIM; ++d) {
         acc_o[d] = 0.0f;
     }
     float m_prev = -1e30f;
@@ -1320,9 +1317,10 @@ void flash_attention_2_f16(
             break;
         }
 
+        // 32 threads collectively load 2048 elements of K and V tiles
         #pragma unroll
-        for (uint i = 0; i < 16U; ++i) {
-            uint kv_elem = tid * 16U + i;
+        for (uint i = 0; i < 64U; ++i) {
+            uint kv_elem = tid * 64U + i;
             uint r = kv_elem / HEAD_DIM;
             uint d = kv_elem % HEAD_DIM;
             uint global_r = kv_start + r;
@@ -1339,27 +1337,20 @@ void flash_attention_2_f16(
         float s_row[BC];
         #pragma unroll
         for (uint c = 0; c < BC; ++c) {
-            float p_sum = 0.0f;
-            #pragma unroll
-            for (uint d = 0; d < 16; ++d) {
-                float q_val = (float)lds_q[my_row * HEAD_DIM + d_start + d];
-                float k_val = (float)lds_k[c * HEAD_DIM + d_start + d];
-                p_sum += q_val * k_val;
-            }
-
-            float s0 = p_sum;
-            float s1 = as_float(__builtin_amdgcn_ds_bpermute((lane ^ 1U) << 2, as_int(p_sum)));
-            float s2 = as_float(__builtin_amdgcn_ds_bpermute((lane ^ 2U) << 2, as_int(p_sum)));
-            float s3 = as_float(__builtin_amdgcn_ds_bpermute((lane ^ 3U) << 2, as_int(p_sum)));
-            float sum = (s0 + s1 + s2 + s3) * scale;
-
-            if (is_causal && (kv_start + c > q_start + my_row)) {
-                sum = -1e30f;
+            if (is_causal && (kv_start + c > q_start + tid)) {
+                s_row[c] = -1e30f;
+                continue;
             }
             if (kv_start + c >= seq_len_kv) {
-                sum = -1e30f;
+                s_row[c] = -1e30f;
+                continue;
             }
-            s_row[c] = sum;
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint d = 0; d < HEAD_DIM; ++d) {
+                dot += (float)lds_q[tid * HEAD_DIM + d] * (float)lds_k[c * HEAD_DIM + d];
+            }
+            s_row[c] = dot * scale;
         }
 
         float m_block = -1e30f;
@@ -1369,18 +1360,18 @@ void flash_attention_2_f16(
         }
 
         float m_curr = m_prev > m_block ? m_prev : m_block;
-        float alpha = (m_prev == -1e30f) ? 0.0f : fast_exp(m_prev - m_curr);
+        float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
         float l_curr = l_prev * alpha;
 
         #pragma unroll
-        for (int d = 0; d < 16; ++d) {
+        for (int d = 0; d < HEAD_DIM; ++d) {
             acc_o[d] *= alpha;
         }
 
         float p_row[BC];
         #pragma unroll
         for (uint c = 0; c < BC; ++c) {
-            float p = (s_row[c] == -1e30f) ? 0.0f : fast_exp(s_row[c] - m_curr);
+            float p = (s_row[c] <= -1e20f) ? 0.0f : fast_exp(s_row[c] - m_curr);
             p_row[c] = p;
             l_curr += p;
         }
@@ -1390,9 +1381,8 @@ void flash_attention_2_f16(
             float p = p_row[c];
             if (p > 0.0f) {
                 #pragma unroll
-                for (int d = 0; d < 16; ++d) {
-                    float v_val = (float)lds_v[c * HEAD_DIM + d_start + d];
-                    acc_o[d] += p * v_val;
+                for (int d = 0; d < HEAD_DIM; ++d) {
+                    acc_o[d] += p * (float)lds_v[c * HEAD_DIM + d];
                 }
             }
         }
@@ -1403,14 +1393,13 @@ void flash_attention_2_f16(
         __builtin_amdgcn_s_barrier();
     }
 
-    const uint global_row = q_start + my_row;
+    const uint global_row = q_start + tid;
     if (global_row < seq_len_q) {
         float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
         #pragma unroll
-        for (int d = 0; d < 16; ++d) {
+        for (int d = 0; d < HEAD_DIM; ++d) {
             float final_val = acc_o[d] * inv_l;
-            _Float16 h_val = (_Float16)final_val;
-            *(__global _Float16*)(out + head_offset_q + (ulong)global_row * HEAD_DIM + d_start + d) = h_val;
+            *(__global _Float16*)(out + head_offset_q + (ulong)global_row * HEAD_DIM + d) = (_Float16)final_val;
         }
     }
 }
