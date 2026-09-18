@@ -3,7 +3,7 @@
   "epoch": "epoch-0042",
   "batch": {
     "id": "batch-0001",
-    "status": "open"
+    "status": "integrated"
   },
   "target": {
     "milestone": "milestone-0.4.0.0",
@@ -46,7 +46,7 @@
       "work_item": "work-item-0.4.0.3",
       "iteration": "iteration-0003",
       "outcome": "Eliminate intermediate activation DRAM roundtrips via in-register/LDS SwiGLU macro-fusion and multi-packet doorbell coalescing.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [
         "lane-paged-attention-gqa"
       ],
