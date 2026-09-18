@@ -18,6 +18,7 @@ set(GEMM_WMMA_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma.hsaco")
 set(GEMM_WMMA_HI_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_hi.hsaco")
 set(GEMM_WMMA_PACKED_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_packed.cl")
 set(GEMM_WMMA_SMALL_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_small.hsaco")
+set(GEMM_WMMA_128_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_128.cl")
 set(GEMM_WMMA_BIGTILE_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_bigtile.cl")
 set(GEMM_WMMA_BIGTILE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_bigtile.hsaco")
 
@@ -63,10 +64,9 @@ add_custom_command(
     -mcpu=gfx1103
     -nogpulib
     -O3
-    -DBN=128
-    "${GEMM_WMMA_PACKED_CL}"
+    "${GEMM_WMMA_128_CL}"
     -o "${GEMM_WMMA_SMALL_HSACO}"
-  DEPENDS "${GEMM_WMMA_PACKED_CL}"
+  DEPENDS "${GEMM_WMMA_128_CL}"
   COMMENT "Compiling native RDNA3 gfx1103 small-shape WMMA GEMM (128x128) into HSACO"
   VERBATIM
 )

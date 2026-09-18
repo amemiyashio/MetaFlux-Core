@@ -28,6 +28,7 @@ namespace metaflux::service {
 
 struct AmdgpuNativeKernelModule::State final {
   std::unique_ptr<backend::amdgpu_native::KfdKernel> kernel;
+  std::unique_ptr<backend::amdgpu_native::KfdKernel> kernel_128;
   std::string entry_point;
   std::uint32_t kernel_operation = 0U;
   enum class OperationKind {
@@ -202,6 +203,18 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
     return nullptr;
   }
 
+  if (kind == AmdgpuNativeKernelModule::State::OperationKind::GemmWmma) {
+    module->state()->kernel_128 = std::make_unique<backend::amdgpu_native::KfdKernel>();
+    const auto status_128 = module->state()->kernel_128->load_from_memory(
+        state_->device,
+        g_amdgpu_native_kernels_hsaco,
+        g_amdgpu_native_kernels_hsaco_size,
+        "gemm_wmma_128.kd");
+    if (status_128 != backend::amdgpu_native::AmdgpuStatus::Success) {
+      module->state()->kernel_128.reset();
+    }
+  }
+
   module->state()->entry_point = symbol;
   module->state()->kernel_operation = kernel_operation;
   module->state()->kind = kind;
@@ -351,8 +364,17 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
       K = N;
     }
 
+    // Adaptive Multi-Tile Geometry Selection:
+    // When M <= 1024 or N <= 1024 (or when dimensions are multiples of 128 but not 256),
+    // dispatch the 128x128 tile kernel to provide 4x more workgroups and prevent CU starvation.
+    const bool use_tile_128 = (module.state()->kernel_128 != nullptr) &&
+                              ((M <= 1024U || N <= 1024U) || (M % 256U != 0U || N % 256U != 0U));
+
+    const backend::amdgpu_native::KfdKernel& exec_kernel =
+        use_tile_128 ? *module.state()->kernel_128 : *module.state()->kernel;
+
     const std::size_t kernarg_size = std::max<std::size_t>(
-        module.state()->kernel->kernarg_segment_size(), sizeof(GemmArgs));
+        exec_kernel.kernarg_segment_size(), sizeof(GemmArgs));
     kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
     if (!kernarg_alloc.is_valid()) {
       diagnostic = "amdgpu_native launch: kernarg allocation failed";
@@ -368,14 +390,16 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
     kargs->n = N;
     kargs->k = K;
 
-    const std::uint32_t gx = (N + 255U) / 256U;
-    const std::uint32_t gy = (M + 255U) / 256U;
+    const std::uint32_t tile_size = use_tile_128 ? 128U : 256U;
+    const std::uint16_t block_threads = use_tile_128 ? 256U : 512U;
+    const std::uint32_t gx = (N + tile_size - 1U) / tile_size;
+    const std::uint32_t gy = (M + tile_size - 1U) / tile_size;
 
     const auto dispatch_id = slot.queue->submit_kernel(
-        *module.state()->kernel,
+        exec_kernel,
         kernarg_alloc.gpu_va,
-        gx * 512U, gy, 1U,
-        512U, 1U, 1U,
+        gx * block_threads, gy, 1U,
+        block_threads, 1U, 1U,
         slot.launch_fence.get());
 
     if (dispatch_id == 0) {

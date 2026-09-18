@@ -439,24 +439,46 @@ int main(int argc, char** argv) {
    * argv[5] = block_x. When omitted, the dispatch adapts per shape:
    * M <= 2048 uses the small 128x128 variant when present, M >= 4096
    * uses the high-intensity 256x256 variant when present. */
+  const bool cli_tile_override = (argc > 4);
   uint32_t tile_m = 256, tile_n = 256, block_x = 512;
-  if (argc > 4) {
+  if (cli_tile_override) {
     tile_m = static_cast<uint32_t>(std::atoi(argv[3]));
     tile_n = static_cast<uint32_t>(std::atoi(argv[4]));
     if (argc > 5) block_x = static_cast<uint32_t>(std::atoi(argv[5]));
   }
   for (const Shape3& shape : shapes) {
-    const bool bigtile_fits = have_bigtile && shape.m % 256 == 0 &&
-                              shape.n % 256 == 0 && shape.k % 32 == 0;
-    const KfdKernel& selected = bigtile_fits ? kernel_bigtile : kernel;
-    const uint32_t sel_tile_m = tile_m;
-    const uint32_t sel_tile_n = tile_n;
-    if (bigtile_fits) {
+    bool use_small = false;
+    bool use_bigtile = false;
+
+    if (cli_tile_override) {
+      if (tile_m == 128 && tile_n == 128 && have_small) {
+        use_small = true;
+      } else if (tile_m == 256 && tile_n == 256 && have_bigtile &&
+                 shape.m % 256 == 0 && shape.n % 256 == 0 && shape.k % 32 == 0) {
+        use_bigtile = true;
+      }
+    } else {
+      // Adaptive dispatch: small shapes (M <= 1024 or N <= 1024) use 128x128 when available
+      if ((shape.m <= 1024 || shape.n <= 1024 || shape.m % 256 != 0 || shape.n % 256 != 0) &&
+          have_small && shape.m % 128 == 0 && shape.n % 128 == 0 && shape.k % 32 == 0) {
+        use_small = true;
+      } else if (have_bigtile && shape.m % 256 == 0 && shape.n % 256 == 0 && shape.k % 32 == 0) {
+        use_bigtile = true;
+      }
+    }
+
+    const KfdKernel& selected = use_bigtile ? kernel_bigtile : (use_small ? kernel_small : kernel);
+    const uint32_t sel_tile_m = use_bigtile ? 256 : (use_small ? 128 : tile_m);
+    const uint32_t sel_tile_n = use_bigtile ? 256 : (use_small ? 128 : tile_n);
+    const uint16_t sel_block_x = static_cast<uint16_t>(use_bigtile ? 512 : (use_small ? 256 : block_x));
+
+    if (use_bigtile) {
       std::printf("  selecting big-tile 256x256x32 kernel\n");
+    } else if (use_small) {
+      std::printf("  selecting small-tile 128x128x32 kernel\n");
     }
     if (!run_benchmark_for_shape(pool, queue, fence, selected, shape.m, shape.n,
-                                 shape.k, sel_tile_m, sel_tile_n,
-                                 static_cast<uint16_t>(block_x))) {
+                                 shape.k, sel_tile_m, sel_tile_n, sel_block_x)) {
       std::fprintf(stderr, "Benchmark failed on shape %u\n", shape.m);
       return 1;
     }
