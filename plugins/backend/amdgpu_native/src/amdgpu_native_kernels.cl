@@ -56,6 +56,14 @@ static inline ushort f32_to_bf16(float f) {
     return (ushort)(u >> 16);
 }
 
+static inline uint morton_deinterleave(uint x) {
+    x &= 0x55555555U;
+    x = (x | (x >> 1U)) & 0x33333333U;
+    x = (x | (x >> 2U)) & 0x0F0F0F0FU;
+    x = (x | (x >> 4U)) & 0x00FF00FFU;
+    x = (x | (x >> 8U)) & 0x0000FFFFU;
+    return x;
+}
 
 static inline __attribute__((always_inline))
 void gemm_wmma_256_core(
@@ -78,28 +86,43 @@ void gemm_wmma_256_core(
     const uint num_wg_y = m / BM;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
-#ifndef TILE_X_OVERRIDE
-#define TILE_X_OVERRIDE 32
-#endif
-    const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
-    const uint full_stripes = num_wg_x / TILE_X;
-    const uint rem_x = num_wg_x - full_stripes * TILE_X;
-    const uint full_slots = full_stripes * TILE_X * num_wg_y;
-    uint stripe_idx;
-    uint x_off;
+    uint swizzled_x;
     uint swizzled_y;
-    if (linear_wg < full_slots) {
-        stripe_idx = linear_wg / (TILE_X * num_wg_y);
-        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
-        x_off = in_stripe % TILE_X;
-        swizzled_y = in_stripe / TILE_X;
+    if (num_wg_x == num_wg_y && (num_wg_x & (num_wg_x - 1U)) == 0U) {
+        // Pure recursive Morton Z-order curve: maximizes L2 cache spatial locality across all 12 CUs
+        swizzled_x = morton_deinterleave(linear_wg);
+        swizzled_y = morton_deinterleave(linear_wg >> 1U);
+    } else if ((num_wg_x & 3U) == 0U && (num_wg_y & 3U) == 0U) {
+        // 4x4 Macro-Tile Morton swizzling (128 KiB working set fits entirely in 2 MiB L2 cache)
+        const uint in_macro = linear_wg & 15U;
+        const uint local_x = morton_deinterleave(in_macro);
+        const uint local_y = morton_deinterleave(in_macro >> 1U);
+        const uint macro_id = linear_wg >> 4U;
+        const uint macro_x_dim = num_wg_x >> 2U;
+        const uint macro_x = (macro_id % macro_x_dim) << 2U;
+        const uint macro_y = (macro_id / macro_x_dim) << 2U;
+        swizzled_x = macro_x + local_x;
+        swizzled_y = macro_y + local_y;
     } else {
-        stripe_idx = full_stripes;
-        const uint lin2 = linear_wg - full_slots;
-        x_off = lin2 % rem_x;
-        swizzled_y = lin2 / rem_x;
+        // Adaptive stripe fallback
+        const uint TILE_X = (num_wg_x < 8U) ? num_wg_x : 8U;
+        const uint full_stripes = num_wg_x / TILE_X;
+        const uint rem_x = num_wg_x - full_stripes * TILE_X;
+        const uint full_slots = full_stripes * TILE_X * num_wg_y;
+        uint stripe_idx, x_off;
+        if (linear_wg < full_slots) {
+            stripe_idx = linear_wg / (TILE_X * num_wg_y);
+            const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
+            x_off = in_stripe % TILE_X;
+            swizzled_y = in_stripe / TILE_X;
+        } else {
+            stripe_idx = full_stripes;
+            const uint lin2 = linear_wg - full_slots;
+            x_off = lin2 % rem_x;
+            swizzled_y = lin2 / rem_x;
+        }
+        swizzled_x = stripe_idx * TILE_X + x_off;
     }
-    const uint swizzled_x = stripe_idx * TILE_X + x_off;
 
     const uint block_row = swizzled_y * BM;
     const uint block_col = swizzled_x * BN;
@@ -1438,12 +1461,26 @@ void gemv_w4a16_split_k(
                     const uint elem_base = cur_k - chunk_start;
 
                     if (cur_k + 7U < k && elem_base + 7U < chunk_len) {
-                        #pragma unroll 8
-                        for (uint bit = 0; bit < 8U; ++bit) {
-                            uint nibble = (packed_val >> (bit * 4U)) & 0x0FU;
-                            float a_val = (float)lds_a[elem_base + bit];
-                            g_acc += a_val * (float)nibble;
-                        }
+                        float a0 = (float)lds_a[elem_base + 0U];
+                        float a1 = (float)lds_a[elem_base + 1U];
+                        float a2 = (float)lds_a[elem_base + 2U];
+                        float a3 = (float)lds_a[elem_base + 3U];
+                        float a4 = (float)lds_a[elem_base + 4U];
+                        float a5 = (float)lds_a[elem_base + 5U];
+                        float a6 = (float)lds_a[elem_base + 6U];
+                        float a7 = (float)lds_a[elem_base + 7U];
+
+                        uint n0 = packed_val & 0x0FU;
+                        uint n1 = (packed_val >> 4U) & 0x0FU;
+                        uint n2 = (packed_val >> 8U) & 0x0FU;
+                        uint n3 = (packed_val >> 12U) & 0x0FU;
+                        uint n4 = (packed_val >> 16U) & 0x0FU;
+                        uint n5 = (packed_val >> 20U) & 0x0FU;
+                        uint n6 = (packed_val >> 24U) & 0x0FU;
+                        uint n7 = (packed_val >> 28U) & 0x0FU;
+
+                        g_acc += a0 * (float)n0 + a1 * (float)n1 + a2 * (float)n2 + a3 * (float)n3
+                               + a4 * (float)n4 + a5 * (float)n5 + a6 * (float)n6 + a7 * (float)n7;
                     } else {
                         for (uint bit = 0; bit < 8U; ++bit) {
                             if ((cur_k + bit) < k && (elem_base + bit) < chunk_len) {
@@ -2974,18 +3011,47 @@ void swiglu_ffn_macro_f16(
     const uint col_y = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
 
     __local _Float16 lds_act[2048];
+    __local _Float16 lds_x[1024];
 
-    // Stage 1: Compute intermediate A[0..N-1] into on-chip LDS
+    // Stage 1: Compute intermediate A[0..N-1] into on-chip LDS with staged x vector
     for (uint act_col = tid; act_col < n && act_col < 2048U; act_col += 256U) {
         float g_acc = 0.0f;
         float u_acc = 0.0f;
-        for (uint i = 0; i < k; ++i) {
-            float xi = (float)(*(__global const _Float16*)(x + i));
-            float gi = (float)(*(__global const _Float16*)(w_gate + (ulong)i * (ulong)n + (ulong)act_col));
-            float ui = (float)(*(__global const _Float16*)(w_up + (ulong)i * (ulong)n + (ulong)act_col));
-            g_acc += xi * gi;
-            u_acc += xi * ui;
+
+        for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+            const uint next_chunk = chunk_start + 1024U;
+            const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+            const uint chunk_len = chunk_end - chunk_start;
+
+            // Coalesced burst load of x vector into LDS
+            const uint x_base_idx = chunk_start + tid * 4U;
+            if (x_base_idx + 3U < chunk_end) {
+                *(__local short4*)(&lds_x[tid * 4U]) = *(__global const short4*)(x + x_base_idx);
+            } else {
+                #pragma unroll
+                for (uint p = 0; p < 4U; ++p) {
+                    uint idx = x_base_idx + p;
+                    lds_x[tid * 4U + p] = (idx < chunk_end) ? *(__global const _Float16*)(x + idx) : 0.0f;
+                }
+            }
+            __builtin_amdgcn_s_barrier();
+
+            __global const _Float16 *g_ptr = (__global const _Float16*)w_gate + (ulong)chunk_start * (ulong)n + act_col;
+            __global const _Float16 *u_ptr = (__global const _Float16*)w_up + (ulong)chunk_start * (ulong)n + act_col;
+
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                float xi = (float)lds_x[i];
+                float gi = (float)(*g_ptr);
+                float ui = (float)(*u_ptr);
+                g_ptr += n;
+                u_ptr += n;
+                g_acc += xi * gi;
+                u_acc += xi * ui;
+            }
+            __builtin_amdgcn_s_barrier();
         }
+
         float silu_g = silu_f32(g_acc);
         lds_act[act_col] = (_Float16)(silu_g * u_acc);
     }

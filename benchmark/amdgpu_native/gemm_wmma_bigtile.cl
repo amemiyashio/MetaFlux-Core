@@ -49,6 +49,15 @@ typedef uint uint8 __attribute__((ext_vector_type(8)));
 #define A_PASSES ((BM * BK / 8) / 512)
 #define B_PASSES ((BK * BN / 8) / 512)
 
+static inline uint morton_deinterleave(uint x) {
+    x &= 0x55555555U;
+    x = (x | (x >> 1U)) & 0x33333333U;
+    x = (x | (x >> 2U)) & 0x0F0F0F0FU;
+    x = (x | (x >> 4U)) & 0x00FF00FFU;
+    x = (x | (x >> 8U)) & 0x0000FFFFU;
+    return x;
+}
+
 __kernel __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(2, 2)))
 void gemm_wmma(
     __global float *c,
@@ -67,28 +76,44 @@ void gemm_wmma(
     const uint num_wg_y = m / BM;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
-#ifndef TILE_X_OVERRIDE
-#define TILE_X_OVERRIDE 32
-#endif
-    const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
-    const uint full_stripes = num_wg_x / TILE_X;
-    const uint rem_x = num_wg_x - full_stripes * TILE_X;
-    const uint full_slots = full_stripes * TILE_X * num_wg_y;
-    uint stripe_idx;
-    uint x_off;
+
+    uint swizzled_x;
     uint swizzled_y;
-    if (linear_wg < full_slots) {
-        stripe_idx = linear_wg / (TILE_X * num_wg_y);
-        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
-        x_off = in_stripe % TILE_X;
-        swizzled_y = in_stripe / TILE_X;
+    if (num_wg_x == num_wg_y && (num_wg_x & (num_wg_x - 1U)) == 0U) {
+        // Pure recursive Morton Z-order curve: maximizes L2 cache spatial locality across all 12 CUs
+        swizzled_x = morton_deinterleave(linear_wg);
+        swizzled_y = morton_deinterleave(linear_wg >> 1U);
+    } else if ((num_wg_x & 3U) == 0U && (num_wg_y & 3U) == 0U) {
+        // 4x4 Macro-Tile Morton swizzling (128 KiB working set fits entirely in 2 MiB L2 cache)
+        const uint in_macro = linear_wg & 15U;
+        const uint local_x = morton_deinterleave(in_macro);
+        const uint local_y = morton_deinterleave(in_macro >> 1U);
+        const uint macro_id = linear_wg >> 4U;
+        const uint macro_x_dim = num_wg_x >> 2U;
+        const uint macro_x = (macro_id % macro_x_dim) << 2U;
+        const uint macro_y = (macro_id / macro_x_dim) << 2U;
+        swizzled_x = macro_x + local_x;
+        swizzled_y = macro_y + local_y;
     } else {
-        stripe_idx = full_stripes;
-        const uint lin2 = linear_wg - full_slots;
-        x_off = lin2 % rem_x;
-        swizzled_y = lin2 / rem_x;
+        // Adaptive stripe fallback
+        const uint TILE_X = (num_wg_x < 8U) ? num_wg_x : 8U;
+        const uint full_stripes = num_wg_x / TILE_X;
+        const uint rem_x = num_wg_x - full_stripes * TILE_X;
+        const uint full_slots = full_stripes * TILE_X * num_wg_y;
+        uint stripe_idx, x_off;
+        if (linear_wg < full_slots) {
+            stripe_idx = linear_wg / (TILE_X * num_wg_y);
+            const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
+            x_off = in_stripe % TILE_X;
+            swizzled_y = in_stripe / TILE_X;
+        } else {
+            stripe_idx = full_stripes;
+            const uint lin2 = linear_wg - full_slots;
+            x_off = lin2 % rem_x;
+            swizzled_y = lin2 / rem_x;
+        }
+        swizzled_x = stripe_idx * TILE_X + x_off;
     }
-    const uint swizzled_x = stripe_idx * TILE_X + x_off;
 
     const uint block_row = swizzled_y * BM;
     const uint block_col = swizzled_x * BN;
