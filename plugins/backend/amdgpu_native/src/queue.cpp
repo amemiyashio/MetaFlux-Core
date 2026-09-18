@@ -131,36 +131,44 @@ std::uint64_t KfdQueue::submit_kernel(
     std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
     std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
     KfdFence* completion_fence,
-    std::uint32_t group_segment_size) {
+    std::uint32_t group_segment_size,
+    AqlCoherenceScope coherence) {
   if (!is_valid() || kernel_object == 0) return 0;
 
   std::uint64_t index = hsa_queue_add_write_index_screlease(impl_->hsa_queue, 1);
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
-  AqlKernelDispatchPacket packet {};
-  std::uint16_t header = (AQL_PACKET_TYPE_KERNEL_DISPATCH & AQL_HEADER_TYPE_MASK) |
-                         AQL_HEADER_BARRIER_BIT |
-                         AQL_HEADER_SCACQUIRE_SYSTEM |
-                         AQL_HEADER_SCRELEASE_SYSTEM;
+  const std::uint16_t acquire = (coherence == AqlCoherenceScope::Agent)
+                                    ? AQL_HEADER_SCACQUIRE_AGENT
+                                    : AQL_HEADER_SCACQUIRE_SYSTEM;
+  const std::uint16_t release = (coherence == AqlCoherenceScope::Agent)
+                                    ? AQL_HEADER_SCRELEASE_AGENT
+                                    : AQL_HEADER_SCRELEASE_SYSTEM;
+
+  const std::uint16_t header = (AQL_PACKET_TYPE_KERNEL_DISPATCH & AQL_HEADER_TYPE_MASK) |
+                               AQL_HEADER_BARRIER_BIT | acquire | release;
 
   std::uint16_t dimensions = 1;
   if (grid_z > 1) dimensions = 3;
   else if (grid_y > 1) dimensions = 2;
 
-  packet.setup = dimensions;
-  packet.workgroup_size_x = block_x;
-  packet.workgroup_size_y = block_y;
-  packet.workgroup_size_z = block_z;
-  packet.grid_size_x = grid_x;
-  packet.grid_size_y = grid_y;
-  packet.grid_size_z = grid_z;
-  packet.group_segment_size = group_segment_size;
-  packet.kernel_object = kernel_object;
-  packet.kernarg_address = kernarg_address;
-  packet.completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
-
+  // In-place zero-copy packet setup directly into mapped AQL ring buffer
   auto* dest = &impl_->ring_packets[slot];
-  std::memcpy(dest, &packet, sizeof(packet));
+  dest->setup = dimensions;
+  dest->workgroup_size_x = block_x;
+  dest->workgroup_size_y = block_y;
+  dest->workgroup_size_z = block_z;
+  dest->reserved0 = 0;
+  dest->grid_size_x = grid_x;
+  dest->grid_size_y = grid_y;
+  dest->grid_size_z = grid_z;
+  dest->private_segment_size = 0;
+  dest->group_segment_size = group_segment_size;
+  dest->kernel_object = kernel_object;
+  dest->kernarg_address = kernarg_address;
+  dest->reserved2 = 0;
+  dest->completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
+
   __atomic_store_n(&dest->header, header, __ATOMIC_RELEASE);
 
   if (completion_fence) {
@@ -178,7 +186,8 @@ std::uint64_t KfdQueue::submit_kernel(
     std::uint64_t kernarg_address,
     std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
     std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
-    KfdFence* completion_fence) {
+    KfdFence* completion_fence,
+    AqlCoherenceScope coherence) {
   if (!kernel.is_valid()) return 0;
   return submit_kernel(
       kernel.kernel_object(),
@@ -186,7 +195,8 @@ std::uint64_t KfdQueue::submit_kernel(
       grid_x, grid_y, grid_z,
       block_x, block_y, block_z,
       completion_fence,
-      kernel.group_segment_size());
+      kernel.group_segment_size(),
+      coherence);
 }
 
 } // namespace metaflux::backend::amdgpu_native

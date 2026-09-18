@@ -42,14 +42,16 @@ public:
       std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
       std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
       KfdFence* completion_fence = nullptr,
-      std::uint32_t group_segment_size = 0);
+      std::uint32_t group_segment_size = 0,
+      AqlCoherenceScope coherence = AqlCoherenceScope::System);
 
   [[nodiscard]] std::uint64_t submit_kernel(
       const class KfdKernel& kernel,
       std::uint64_t kernarg_address,
       std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
       std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
-      KfdFence* completion_fence = nullptr);
+      KfdFence* completion_fence = nullptr,
+      AqlCoherenceScope coherence = AqlCoherenceScope::System);
 
 private:
   struct Impl;

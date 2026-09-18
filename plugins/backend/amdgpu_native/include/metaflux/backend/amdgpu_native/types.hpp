@@ -74,6 +74,11 @@ constexpr std::uint16_t AQL_HEADER_SCRELEASE_AGENT = 1U << 11;
 constexpr std::uint16_t AQL_HEADER_SCACQUIRE_SYSTEM = 2U << 9;
 constexpr std::uint16_t AQL_HEADER_SCRELEASE_SYSTEM = 2U << 11;
 
+enum class AqlCoherenceScope : std::uint8_t {
+  System = 0, // Flush and invalidate all caches across host system memory
+  Agent = 1,  // GPU device / APU L2 cache scope (avoids full DRAM flush for chained kernels)
+};
+
 // Standard AMD HSA Queue hardware descriptor structure expected by CP microcode
 struct alignas(64) AmdQueueHw final {
   std::uint32_t type = 0;

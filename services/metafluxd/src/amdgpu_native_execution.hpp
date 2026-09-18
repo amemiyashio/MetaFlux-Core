@@ -39,6 +39,7 @@ struct AmdgpuNativeLaunchBuffer final {
   std::byte* bytes = nullptr;
   std::size_t size_bytes = 0;
   bool writable = false;
+  std::uint64_t gpu_va = 0;
 };
 
 // Process-wide single-adapter AMD GPU native compute route
