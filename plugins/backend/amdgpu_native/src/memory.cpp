@@ -41,7 +41,7 @@ KfdBuffer::~KfdBuffer() {
       struct kfd_ioctl_free_memory_of_gpu_args free_args {};
       free_args.handle = handle_id_;
       ::ioctl(kfd_fd_, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
-    } else if (cpu_ptr_ != nullptr) {
+    } else if (kfd_fd_ == -1 && cpu_ptr_ != nullptr) {
       hsa_memory_free(cpu_ptr_);
       cpu_ptr_ = nullptr;
     }
@@ -77,7 +77,7 @@ KfdBuffer& KfdBuffer::operator=(KfdBuffer&& other) noexcept {
         struct kfd_ioctl_free_memory_of_gpu_args free_args {};
         free_args.handle = handle_id_;
         ::ioctl(kfd_fd_, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
-      } else if (cpu_ptr_ != nullptr) {
+      } else if (kfd_fd_ == -1 && cpu_ptr_ != nullptr) {
         hsa_memory_free(cpu_ptr_);
       }
     }
@@ -97,11 +97,15 @@ KfdBuffer& KfdBuffer::operator=(KfdBuffer&& other) noexcept {
 }
 
 struct KfdMemoryPool::Impl {
+  static constexpr std::size_t KERNARG_RING_SIZE = 1024 * 1024; // 1 MB ring buffer
   hsa_agent_t gpu_agent{0};
   hsa_region_t host_region{0};
   hsa_region_t gpu_region{0};
   hsa_region_t kernarg_region{0};
   std::uint32_t gpu_id = 0;
+  void* kernarg_ring_base = nullptr;
+  std::uint64_t kernarg_ring_gpu_va = 0;
+  std::atomic<std::size_t> kernarg_ring_head{0};
   std::mutex mutex;
 };
 
@@ -158,11 +162,27 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
     return AmdgpuStatus::ErrorAllocMemory;
   }
 
+  // Pre-allocate persistent 1MB host-coherent kernarg ring buffer
+  hsa_region_t k_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
+  if (k_region.handle != 0) {
+    void* ring_ptr = nullptr;
+    if (hsa_memory_allocate(k_region, Impl::KERNARG_RING_SIZE, &ring_ptr) == HSA_STATUS_SUCCESS && ring_ptr) {
+      impl_->kernarg_ring_base = ring_ptr;
+      impl_->kernarg_ring_gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ring_ptr));
+      impl_->kernarg_ring_head.store(0, std::memory_order_relaxed);
+    }
+  }
+
   return AmdgpuStatus::Success;
 }
 
 void KfdMemoryPool::shutdown() noexcept {
   if (impl_) {
+    if (impl_->kernarg_ring_base != nullptr) {
+      hsa_memory_free(impl_->kernarg_ring_base);
+      impl_->kernarg_ring_base = nullptr;
+      impl_->kernarg_ring_gpu_va = 0;
+    }
     impl_->gpu_agent = {0};
     impl_->host_region = {0};
     impl_->gpu_region = {0};
@@ -208,6 +228,29 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_executable(std::size_t size) 
 
 std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
   if (size == 0) return nullptr;
+
+  constexpr std::size_t ALIGNMENT = 64;
+  const std::size_t aligned_size = (size + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1);
+
+  if (impl_->kernarg_ring_base != nullptr && aligned_size <= Impl::KERNARG_RING_SIZE) {
+    std::size_t offset = impl_->kernarg_ring_head.fetch_add(aligned_size, std::memory_order_relaxed);
+    if (offset + aligned_size > Impl::KERNARG_RING_SIZE) {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      offset = impl_->kernarg_ring_head.load(std::memory_order_relaxed);
+      if (offset + aligned_size > Impl::KERNARG_RING_SIZE) {
+        offset = 0;
+        impl_->kernarg_ring_head.store(aligned_size, std::memory_order_relaxed);
+      } else {
+        offset = impl_->kernarg_ring_head.fetch_add(aligned_size, std::memory_order_relaxed);
+      }
+    }
+    void* cpu_ptr = static_cast<char*>(impl_->kernarg_ring_base) + offset;
+    std::uint64_t gpu_va = impl_->kernarg_ring_gpu_va + offset;
+    // kfd_fd = -2 signifies pool-owned ring slice (zero free overhead)
+    return std::make_shared<KfdBuffer>(1, gpu_va, cpu_ptr, size, 0, -2, impl_->gpu_id);
+  }
+
+  // Fallback for oversized kernargs (> 1 MB)
   hsa_region_t target_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
   if (target_region.handle == 0) return nullptr;
 

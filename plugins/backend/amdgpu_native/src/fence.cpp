@@ -77,8 +77,31 @@ bool KfdFence::wait_equal(std::int64_t expected_value, std::chrono::nanoseconds 
   if (!signal_ptr_) return false;
 
   hsa_signal_t sig{reinterpret_cast<std::uint64_t>(signal_ptr_)};
-  auto timeout_count = static_cast<std::uint64_t>(timeout.count());
 
+  // Fast-path 1: Immediate check with zero syscalls or waitcnt overhead
+  if (hsa_signal_load_scacquire(sig) == expected_value) {
+    auto end = std::chrono::steady_clock::now();
+    elapsed_ns_ = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
+    return true;
+  }
+
+  // Fast-path 2: Active spin window using CPU pause for sub-microsecond latency
+  constexpr int MAX_SPIN_ITERS = 4000;
+  for (int spin = 0; spin < MAX_SPIN_ITERS; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#endif
+    if (hsa_signal_load_scacquire(sig) == expected_value) {
+      auto end = std::chrono::steady_clock::now();
+      elapsed_ns_ = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
+      return true;
+    }
+  }
+
+  // Slow-path fallback: Sleep on kernel interrupt for long-running compute
+  auto timeout_count = static_cast<std::uint64_t>(timeout.count());
   hsa_signal_value_t val = hsa_signal_wait_scacquire(
       sig, HSA_SIGNAL_CONDITION_EQ, expected_value, timeout_count, HSA_WAIT_STATE_BLOCKED);
 
