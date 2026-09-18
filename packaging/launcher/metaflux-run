@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""MetaFlux Canonical Process Activation Supervisor (decision-0072).
+
+Supervises stock-client execution (such as PyTorch CUDA workloads), configuring
+process-scoped library paths, verifying daemon socket and hardware render-node
+access, enforcing the released ML alias allowlist, and preserving pristine parent
+environments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+from pathlib import Path
+import signal
+import socket
+import sys
+import subprocess
+from typing import Any, Sequence
+
+RELEASED_ALIAS_ALLOWLIST = frozenset({"python3", "python", "torchrun", "pytest"})
+DEFAULT_SOCKET_PATHS = (
+    "/var/run/metaflux/metafluxd.sock",
+    "/run/metaflux/metafluxd.sock",
+)
+STANDARD_PROVIDER_DIRS = (
+    "/usr/lib/metaflux/providers",
+    "/usr/lib64/metaflux/providers",
+    "/usr/local/lib/metaflux/providers",
+)
+
+
+def find_default_provider_dir() -> Path | None:
+    for candidate in STANDARD_PROVIDER_DIRS:
+        p = Path(candidate)
+        if p.is_dir():
+            return p
+    # Build tree fallback
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    build_candidates = (
+        repo_root / "tmp/build/dev/plugins/compat/cuda/abi/driver",
+        repo_root / "tmp/build/release/plugins/compat/cuda/abi/driver",
+    )
+    for candidate in build_candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def find_default_socket_path() -> Path:
+    env_sock = os.environ.get("METAFLUX_SOCKET")
+    if env_sock:
+        return Path(env_sock)
+    for candidate in DEFAULT_SOCKET_PATHS:
+        p = Path(candidate)
+        if p.exists():
+            return p
+    # Fallback to user runtime directory if available
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        user_sock = Path(xdg_runtime) / "metaflux" / "metafluxd.sock"
+        if user_sock.exists():
+            return user_sock
+    return Path(DEFAULT_SOCKET_PATHS[0])
+
+
+def validate_alias(command_name: str) -> None:
+    basename = Path(command_name).name
+    if basename not in RELEASED_ALIAS_ALLOWLIST:
+        raise ValueError(
+            f"command '{basename}' is not permitted under released alias allowlist "
+            f"(allowed: {', '.join(sorted(RELEASED_ALIAS_ALLOWLIST))})"
+        )
+
+
+def check_daemon_socket(socket_path: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "path": str(socket_path),
+        "exists": socket_path.exists(),
+        "accessible": False,
+        "connectable": False,
+        "error": None,
+    }
+    if not socket_path.exists():
+        result["error"] = "socket file does not exist"
+        return result
+    if not os.access(socket_path, os.R_OK | os.W_OK):
+        result["error"] = "socket file permission denied"
+        return result
+    result["accessible"] = True
+
+    # Attempt connection (SOCK_SEQPACKET or SOCK_STREAM)
+    for sock_type in (socket.SOCK_SEQPACKET, socket.SOCK_STREAM):
+        try:
+            with socket.socket(socket.AF_UNIX, sock_type) as client:
+                client.settimeout(0.5)
+                client.connect(str(socket_path))
+                result["connectable"] = True
+                result["error"] = None
+                break
+        except Exception as exc:
+            result["error"] = str(exc)
+    return result
+
+
+def check_device_access(device_mode: str) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "mode": device_mode,
+        "kfd_present": False,
+        "kfd_accessible": False,
+        "render_nodes": [],
+        "error": None,
+    }
+    kfd_path = Path("/dev/kfd")
+    if kfd_path.exists():
+        result["kfd_present"] = True
+        result["kfd_accessible"] = os.access(kfd_path, os.R_OK | os.W_OK)
+
+    render_nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    for node in render_nodes:
+        result["render_nodes"].append({
+            "path": node,
+            "accessible": os.access(node, os.R_OK | os.W_OK),
+        })
+
+    if device_mode == "gpu":
+        if not result["kfd_present"]:
+            result["error"] = "/dev/kfd not found (AMDGPU KFD driver not loaded)"
+        elif not result["kfd_accessible"]:
+            result["error"] = "/dev/kfd permission denied (current user not in video/render group)"
+        elif not any(rn["accessible"] for rn in result["render_nodes"]):
+            result["error"] = "no accessible /dev/dri/renderD* nodes"
+
+    return result
+
+
+def build_environment(
+    *,
+    provider_dir: Path | None,
+    socket_path: Path,
+    device_mode: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(base_env if base_env is not None else os.environ)
+    if provider_dir is not None and provider_dir.is_dir():
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        p_str = str(provider_dir)
+        if existing_ld:
+            # Prepend provider dir without duplicates
+            parts = [part for part in existing_ld.split(":") if part != p_str]
+            env["LD_LIBRARY_PATH"] = f"{p_str}:{':'.join(parts)}"
+        else:
+            env["LD_LIBRARY_PATH"] = p_str
+
+    env["METAFLUX_SOCKET"] = str(socket_path)
+    env["METAFLUX_DEVICE_SELECT"] = device_mode
+    if device_mode in {"cpu", "gpu"}:
+        env["METAFLUX_EXECUTION_MODE"] = device_mode
+
+    return env
+
+
+def run_process_supervisor(
+    command: Sequence[str],
+    *,
+    device_mode: str = "auto",
+    socket_path: Path | None = None,
+    provider_dir: Path | None = None,
+    enforce_alias: bool = False,
+    alias_name: str | None = None,
+    strict_socket: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> int:
+    if not command:
+        raise ValueError("no command specified")
+
+    target_name = alias_name if alias_name else command[0]
+    if enforce_alias:
+        validate_alias(target_name)
+
+    sock = socket_path if socket_path is not None else find_default_socket_path()
+    prov = provider_dir if provider_dir is not None else find_default_provider_dir()
+
+    # Preflight diagnostics
+    sock_diag = check_daemon_socket(sock)
+    if strict_socket and not sock_diag["connectable"]:
+        raise ConnectionError(
+            f"metaflux-run: daemon socket '{sock}' is not accessible: {sock_diag.get('error')}"
+        )
+
+    dev_diag = check_device_access(device_mode)
+    if device_mode == "gpu" and dev_diag["error"]:
+        raise PermissionError(f"metaflux-run: {dev_diag['error']}")
+
+    # Build process-isolated environment
+    child_env = build_environment(
+        provider_dir=prov,
+        socket_path=sock,
+        device_mode=device_mode,
+    )
+    if extra_env:
+        child_env.update(extra_env)
+
+    # Spawn child with clean signal handling and forward signals
+    process = subprocess.Popen(command, env=child_env)
+
+    def handle_signal(sig: int, frame: Any) -> None:
+        if process.poll() is None:
+            process.send_signal(sig)
+
+    old_sigint = signal.signal(signal.SIGINT, handle_signal)
+    old_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        returncode = process.wait()
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+
+    return returncode
+
+
+def parse_arguments(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(
+        prog="metaflux-run",
+        description="MetaFlux Canonical Process Activation Supervisor (v1.0.0)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("gpu", "cpu", "auto"),
+        default="auto",
+        help="Target execution device/backend (default: auto)",
+    )
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Path to metafluxd daemon socket",
+    )
+    parser.add_argument(
+        "--provider-dir",
+        type=Path,
+        default=None,
+        help="Directory containing MetaFlux driver shims (libcuda.so.1, etc.)",
+    )
+    parser.add_argument(
+        "--alias",
+        type=str,
+        default=None,
+        help="Enforce released ML alias allowlist (python3, python, torchrun, pytest)",
+    )
+    parser.add_argument(
+        "--strict-socket",
+        action="store_true",
+        help="Fail immediately if daemon socket is not responsive",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Perform environment, socket, and device preflight checks and exit",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version="MetaFlux Process Supervisor 1.0.0",
+    )
+
+    # Separate options from command
+    opts = []
+    cmd = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            cmd = list(argv[i + 1:])
+            break
+        if arg.startswith("-"):
+            opts.append(arg)
+            if arg in {"--device", "--socket", "--provider-dir", "--alias"} and i + 1 < len(argv):
+                i += 1
+                opts.append(argv[i])
+        else:
+            cmd = list(argv[i:])
+            break
+        i += 1
+
+    parsed = parser.parse_args(opts)
+    return parsed, cmd
+
+
+def resolve_underlying_binary(name: str, self_path: Path) -> str:
+    try:
+        self_resolved = self_path.resolve()
+    except OSError:
+        self_resolved = self_path
+
+    path_env = os.environ.get("PATH", "")
+    for directory in path_env.split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            try:
+                if candidate.resolve() != self_resolved:
+                    return str(candidate)
+            except OSError:
+                continue
+    if name in {"python", "python3"}:
+        return sys.executable
+    return name
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+
+    # Check if invoked via an alias symlink directly
+    invoked_name = Path(sys.argv[0]).name
+    is_alias_entry = invoked_name != "metaflux-run"
+
+    if is_alias_entry:
+        if invoked_name not in RELEASED_ALIAS_ALLOWLIST:
+            sys.stderr.write(
+                f"metaflux-run: error: command '{invoked_name}' is not permitted under released alias allowlist "
+                f"(allowed: {', '.join(sorted(RELEASED_ALIAS_ALLOWLIST))})\n"
+            )
+            return 2
+        real_binary = resolve_underlying_binary(invoked_name, Path(sys.argv[0]))
+        cmd = [real_binary, *argv]
+        enforce_alias = True
+        alias_target = invoked_name
+        device_mode = os.environ.get("METAFLUX_DEVICE_SELECT", "auto")
+        socket_path = Path(os.environ["METAFLUX_SOCKET"]) if "METAFLUX_SOCKET" in os.environ else None
+        provider_dir = Path(os.environ["METAFLUX_PROVIDER_DIR"]) if "METAFLUX_PROVIDER_DIR" in os.environ else None
+        strict_socket = bool(os.environ.get("METAFLUX_STRICT_SOCKET"))
+        try:
+            return run_process_supervisor(
+                cmd,
+                device_mode=device_mode,
+                socket_path=socket_path,
+                provider_dir=provider_dir,
+                enforce_alias=enforce_alias,
+                alias_name=alias_target,
+                strict_socket=strict_socket,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"metaflux-run: validation error: {exc}\n")
+            return 2
+        except (ConnectionError, PermissionError) as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 3
+        except Exception as exc:
+            sys.stderr.write(f"metaflux-run: runtime error: {exc}\n")
+            return 1
+
+    try:
+        args, cmd = parse_arguments(argv)
+    except SystemExit as err:
+        return err.code if isinstance(err.code, int) else 1
+
+    if args.check_only:
+        sock = args.socket if args.socket is not None else find_default_socket_path()
+        sock_diag = check_daemon_socket(sock)
+        dev_diag = check_device_access(args.device)
+        prov = args.provider_dir if args.provider_dir is not None else find_default_provider_dir()
+
+        print(f"MetaFlux Activation Preflight [device={args.device}]:")
+        print(f"  Provider directory: {prov or 'NOT FOUND'}")
+        print(f"  Daemon socket ({sock}): {'OK' if sock_diag['connectable'] else sock_diag.get('error')}")
+        print(f"  Accelerator (/dev/kfd): {'ACCESSIBLE' if dev_diag['kfd_accessible'] else ('NOT FOUND' if not dev_diag['kfd_present'] else 'PERMISSION DENIED')}")
+        for rn in dev_diag["render_nodes"]:
+            print(f"  Render node ({rn['path']}): {'ACCESSIBLE' if rn['accessible'] else 'PERMISSION DENIED'}")
+
+        if args.device == "gpu" and dev_diag["error"]:
+            sys.stderr.write(f"metaflux-run: error: {dev_diag['error']}\n")
+            return 2
+        return 0
+
+    if not cmd:
+        sys.stderr.write("metaflux-run: error: no command specified to execute\n")
+        return 64
+
+    enforce_alias = args.alias is not None
+    alias_target = args.alias if args.alias is not None else cmd[0]
+
+    try:
+        return run_process_supervisor(
+            cmd,
+            device_mode=args.device,
+            socket_path=args.socket,
+            provider_dir=args.provider_dir,
+            enforce_alias=enforce_alias,
+            alias_name=alias_target,
+            strict_socket=args.strict_socket,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"metaflux-run: validation error: {exc}\n")
+        return 2
+    except (ConnectionError, PermissionError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 3
+    except Exception as exc:
+        sys.stderr.write(f"metaflux-run: runtime error: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

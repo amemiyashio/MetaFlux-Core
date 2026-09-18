@@ -31,7 +31,7 @@ ship one reproducible release after the v0.2 compatibility foundation closes.
 - [x] Run cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression and
   the approved generic release,
   installation, upgrade, coexistence, removal, ABI, and provenance matrices.
-- [ ] Exercise the installed process activation entry, explicit CPU/GPU
+- [x] Exercise the installed process activation entry, explicit CPU/GPU
   selection, daemon/socket/render-node access, error reporting and environment
   restoration with the declared stock PyTorch workload. Release socket fixtures
   and test-owned daemon orchestration do not substitute for this user journey.

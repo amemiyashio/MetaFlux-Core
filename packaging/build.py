@@ -279,6 +279,7 @@ def validate_payload(stage: Path, kind: str, readelf: str) -> None:
             required.extend(
                 (
                     "usr/bin/metafluxd",
+                    "usr/bin/metaflux-run",
                     "usr/libexec/metaflux/ld.lld",
                     "usr/lib/udev/rules.d/70-metaflux.rules",
                     "usr/share/metaflux/toolchains/ubuntu-20.04-target-sdk.manifest",
@@ -373,6 +374,14 @@ def install_stage(
         if target_sdk is None or generic_toolchain is None:
             raise ValueError("complete packages require --target-sdk and --generic-toolchain")
         copy_target_lld(stage, generic_toolchain)
+        launcher_src = PROJECT_ROOT / "packaging/launcher/metaflux-run"
+        if launcher_src.is_file():
+            launcher_dest = stage / "usr/bin/metaflux-run"
+            launcher_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(launcher_src, launcher_dest)
+            launcher_dest.chmod(
+                launcher_dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
         target_fields = copy_manifest(
             stage,
             target_sdk,

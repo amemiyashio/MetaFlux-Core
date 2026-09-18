@@ -87,6 +87,16 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     metaflux.release.matrix-assertions
     PROPERTIES LABELS "release;unit"
   )
+  add_test(
+    NAME metaflux.release.process-activation-launcher
+    COMMAND
+      "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/release/test_process_activation_launcher.py"
+  )
+  set_tests_properties(
+    metaflux.release.process-activation-launcher
+    PROPERTIES LABELS "release;activation;unit"
+  )
 endif()
 
 # Backend-Vulkan package gate: constructs the real metaflux-backend-vulkan
