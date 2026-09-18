@@ -3,7 +3,7 @@
   "epoch": "epoch-0041",
   "batch": {
     "id": "batch-0001",
-    "status": "open"
+    "status": "integrated"
   },
   "target": {
     "milestone": "milestone-0.3.0.0",
@@ -17,7 +17,7 @@
       "work_item": "work-item-0.3.0.1",
       "iteration": "iteration-0002",
       "outcome": "Maximize native AMD 780M compute throughput across PyTorch LLM operator workloads via zero-overhead user-space queue submission, kernel epilogue fusion, and split-K GEMV decode acceleration.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [],
       "acceptance": [
         "Sustain zero-syscall user-space ring submission and hardware doorbell dispatch with sub-microsecond latency on physical AMD Radeon 780M APU (/dev/kfd).",
