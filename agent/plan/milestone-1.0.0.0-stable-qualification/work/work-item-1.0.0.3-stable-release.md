@@ -28,7 +28,7 @@ ship one reproducible release after the v0.2 compatibility foundation closes.
   policies inherited from completed experimental milestones.
 - [x] Prove that unlisted provider internals, third-party version namespaces,
   experimental transports, and private vendor behavior are not implied stable.
-- [ ] Run cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression and
+- [x] Run cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression and
   the approved generic release,
   installation, upgrade, coexistence, removal, ABI, and provenance matrices.
 - [ ] Exercise the installed process activation entry, explicit CPU/GPU
