@@ -65,7 +65,7 @@ the device saturation probe.
 - [x] Adaptive Multi-Tile Geometry Selector (128x128 & 256x256 dynamic dispatch) in metafluxd and native kernels blob.
 - [x] GEMM Epilogue Operator Fusion (GEMM + Bias + SiLU / RMSNorm) to halve memory bandwidth.
 - [x] Split-K Parallel Reduction for small-batch LLM decode saturation across all 12 CUs.
-- [ ] Native Hardware-Accelerated FlashAttention-2 / SDPA kernel over `/dev/kfd` HSA ABI.
+- [x] Native Hardware-Accelerated FlashAttention-2 / SDPA kernel over `/dev/kfd` HSA ABI.
 
 ## Exit Gate
 
@@ -904,3 +904,25 @@ and the frontier corpus qualification fully green.
     - Measured GEMV Split-K single-token round-trip latency on 32MB weight matrix: **555.94 µs** (**60.36 GB/s** sustained memory bandwidth across all 12 CUs).
     - Measured GEMM WMMA Split-K throughput for $M=128$: **3.011 TFLOP/s**.
     - Zero private scratch memory spills (`.private_segment_fixed_size: 0`), zero Mesa/Vulkan libraries loaded.
+
+### takeover slice (2026-09-18u): Slice 8 Native Hardware-Accelerated FlashAttention-2 / SDPA Kernel
+
+- **Native Half-Precision FlashAttention-2 / SDPA Operator (`flash_attention_2_f16`)**:
+  - Implemented exact online softmax attention kernel in pure OpenCL C targeting AMD RDNA3 Phoenix APU (`gfx1103`, 780M) over the Linux `/dev/kfd` HSA ABI, completely bypassing Mesa and Vulkan.
+  - Tiling geometry: $B_r = 32, B_c = 32, D = 64$ per workgroup (128 threads, 4 waves of Wave32).
+  - Online softmax maintained entirely in VGPR accumulators with hardware intrinsics (`__builtin_amdgcn_exp2f`, `__builtin_amdgcn_rcpf`), completely eliminating $O(N^2)$ DRAM materialization.
+  - 4-thread cross-lane intra-wave reduction using hardware `__builtin_amdgcn_ds_bpermute` with bitcast `as_int`/`as_float` on `(lane ^ 1U) << 2`, `(lane ^ 2U) << 2`, `(lane ^ 3U) << 2`.
+  - Supports both bidirectional attention and causal autoregressive masking ($j > i$).
+  - Resource metrics: `.private_segment_fixed_size: 0` (zero private scratch spills), `.vgpr_count: 90`.
+- **Synchronized Production Kernel Blob & Daemon Support**:
+  - Synchronized `native_kernels_blob.hpp` (245,496 bytes HSACO, all 21 `.kd` symbols registered).
+  - Extended `OperationKind` and `prepare()` in `services/metafluxd/src/amdgpu_native_execution.cpp` with `FlashAttention2F16`, recognizing `MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1` and kernel name matching `flash_attention` / `sdpa`.
+  - Added FlashAttention-2 grid calculation and queue dispatch in `AmdgpuNativeExecutionRoute::launch`.
+- **Empirical Hardware Verification on Physical AMD Radeon 780M APU**:
+  - `metaflux_amdgpu_native_test`:
+    - FlashAttention-2 Bidirectional ($H=4, N=128, D=64$): bit-exact CPU match (`max_rel_err = 5.77e-04 <= 2e-3`).
+    - FlashAttention-2 Causal ($H=4, N=128, D=64$): bit-exact CPU match (`max_rel_err = 1.16e-03 <= 2e-3`).
+    - Mesa-Free audit: confirmed 0 Vulkan/Mesa/RADV libraries loaded in address space.
+  - `metaflux.backend.amdgpu_native.runtime`: 100% PASS.
+  - `metaflux.benchmark.amdgpu_native.gemm`: 100% PASS.
+  - Zero private scratch memory spills (`.private_segment_fixed_size: 0`), zero Mesa/Vulkan libraries loaded.

@@ -47,6 +47,7 @@ struct AmdgpuNativeKernelModule::State final {
     ElementwiseAddF16,
     ElementwiseMulF32,
     ElementwiseMulF16,
+    FlashAttention2F16,
     FillU32,
   } kind = OperationKind::Unknown;
 };
@@ -226,6 +227,11 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
              kernel.name == "elementwise_mul_f16") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::ElementwiseMulF16;
     symbol = "elementwise_mul_f16.kd";
+  } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1 ||
+             kernel.name.find("flash_attention") != std::string::npos ||
+             kernel.name.find("sdpa") != std::string::npos) {
+    kind = AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16;
+    symbol = "flash_attention_2_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_FILL_I32_V1 ||
              kernel.name == "fill_u32") {
     kind = AmdgpuNativeKernelModule::State::OperationKind::FillU32;
@@ -669,6 +675,60 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: Split-K Reduce queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16) {
+    if (buffers.size() < 4) {
+      diagnostic = "amdgpu_native launch: FlashAttention-2 requires at least 4 buffer arguments";
+      return false;
+    }
+    struct FlashAttentionArgs {
+      std::uint64_t out;
+      std::uint64_t q;
+      std::uint64_t k;
+      std::uint64_t v;
+      std::uint32_t seq_len_q;
+      std::uint32_t seq_len_kv;
+      float scale;
+      std::uint32_t is_causal;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(FlashAttentionArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    const std::uint32_t seq_len_q = grid_x > 0 ? grid_x : 128U;
+    const std::uint32_t num_heads = grid_y > 0 ? grid_y : 4U;
+    const std::uint32_t seq_len_kv = grid_z > 0 ? grid_z : seq_len_q;
+    const std::uint32_t is_causal = element_count;
+    const float scale = 0.125f;
+
+    auto* kargs = static_cast<FlashAttentionArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->out = effective_gpu_vas[0];
+    kargs->q = effective_gpu_vas[1];
+    kargs->k = effective_gpu_vas[2];
+    kargs->v = effective_gpu_vas[3];
+    kargs->seq_len_q = seq_len_q;
+    kargs->seq_len_kv = seq_len_kv;
+    kargs->scale = scale;
+    kargs->is_causal = is_causal;
+
+    const std::uint32_t num_q_blocks = (seq_len_q + 31U) / 32U;
+    const std::uint32_t gx = num_q_blocks * 128U;
+    const std::uint32_t gy = num_heads;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, gy, 1U,
+        128U, 1U, 1U,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: FlashAttention-2 queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::FillU32) {

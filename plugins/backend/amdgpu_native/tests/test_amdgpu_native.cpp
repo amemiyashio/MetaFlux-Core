@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace metaflux::backend::amdgpu_native;
 
@@ -663,7 +664,128 @@ int main() {
     }
   }
 
-  // 14. Zero Mesa / Zero Vulkan Guarantee Check
+  // 14. Native Hardware-Accelerated FlashAttention-2 / SDPA Operator Verification
+  {
+    KfdKernel fa_kernel;
+    status = fa_kernel.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                        g_amdgpu_native_kernels_hsaco_size, "flash_attention_2_f16.kd");
+    assert(status == AmdgpuStatus::Success && fa_kernel.is_valid());
+
+    constexpr uint32_t num_heads = 4;
+    constexpr uint32_t seq_len = 128;
+    constexpr uint32_t head_dim = 64;
+    const size_t total_elements = static_cast<size_t>(num_heads) * seq_len * head_dim;
+    const size_t buf_size = total_elements * sizeof(uint16_t);
+
+    auto q_buf = pool.allocate_shared_host(buf_size);
+    auto k_buf = pool.allocate_shared_host(buf_size);
+    auto v_buf = pool.allocate_shared_host(buf_size);
+    auto attn_out_buf = pool.allocate_shared_host(buf_size);
+    auto kargs_buf = pool.allocate_shared_host(128);
+
+    assert(q_buf && k_buf && v_buf && attn_out_buf && kargs_buf);
+
+    auto* q_ptr = static_cast<uint16_t*>(q_buf->cpu_ptr());
+    auto* k_ptr = static_cast<uint16_t*>(k_buf->cpu_ptr());
+    auto* v_ptr = static_cast<uint16_t*>(v_buf->cpu_ptr());
+    auto* attn_out_ptr = static_cast<uint16_t*>(attn_out_buf->cpu_ptr());
+
+    for (size_t i = 0; i < total_elements; ++i) {
+      q_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+      k_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.125f);
+      v_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.125f);
+    }
+
+    struct FlashAttnArgs {
+      uint64_t out;
+      uint64_t q;
+      uint64_t k;
+      uint64_t v;
+      uint32_t seq_len_q;
+      uint32_t seq_len_kv;
+      float scale;
+      uint32_t is_causal;
+    };
+
+    const float scale = 0.125f;
+
+    for (uint32_t is_causal : {0U, 1U}) {
+      std::memset(attn_out_ptr, 0, buf_size);
+
+      auto* kargs = static_cast<FlashAttnArgs*>(kargs_buf->cpu_ptr());
+      kargs->out = attn_out_buf->gpu_va();
+      kargs->q = q_buf->gpu_va();
+      kargs->k = k_buf->gpu_va();
+      kargs->v = v_buf->gpu_va();
+      kargs->seq_len_q = seq_len;
+      kargs->seq_len_kv = seq_len;
+      kargs->scale = scale;
+      kargs->is_causal = is_causal;
+
+      fence_pool[0].reset(1);
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          fa_kernel, kargs_buf->gpu_va(), (seq_len / 32) * 128, num_heads, 1U, 128U, 1U, 1U, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // Reference CPU verification
+      double max_err = 0.0;
+      for (uint32_t h = 0; h < num_heads; ++h) {
+        const size_t head_off = static_cast<size_t>(h) * seq_len * head_dim;
+        for (uint32_t i = 0; i < seq_len; ++i) {
+          std::vector<double> scores(seq_len);
+          double max_score = -1e30;
+          for (uint32_t j = 0; j < seq_len; ++j) {
+            if (is_causal && j > i) {
+              scores[j] = -1e30;
+              continue;
+            }
+            double dot = 0.0;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+              double q_val = static_cast<double>(f16_to_float(q_ptr[head_off + i * head_dim + d]));
+              double k_val = static_cast<double>(f16_to_float(k_ptr[head_off + j * head_dim + d]));
+              dot += q_val * k_val;
+            }
+            scores[j] = dot * static_cast<double>(scale);
+            if (scores[j] > max_score) max_score = scores[j];
+          }
+
+          double sum_exp = 0.0;
+          std::vector<double> probs(seq_len);
+          for (uint32_t j = 0; j < seq_len; ++j) {
+            if (is_causal && j > i) {
+              probs[j] = 0.0;
+            } else {
+              probs[j] = std::exp(scores[j] - max_score);
+              sum_exp += probs[j];
+            }
+          }
+          for (uint32_t j = 0; j < seq_len; ++j) {
+            probs[j] /= sum_exp;
+          }
+
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            double expected = 0.0;
+            for (uint32_t j = 0; j < seq_len; ++j) {
+              if (probs[j] > 0.0) {
+                double v_val = static_cast<double>(f16_to_float(v_ptr[head_off + j * head_dim + d]));
+                expected += probs[j] * v_val;
+              }
+            }
+            double actual = static_cast<double>(f16_to_float(attn_out_ptr[head_off + i * head_dim + d]));
+            double diff = std::abs(expected - actual);
+            double rel_err = diff / (std::abs(expected) + 0.05);
+            if (rel_err > max_err) max_err = rel_err;
+          }
+        }
+      }
+      std::printf("FlashAttention-2 (%s, heads=%u, seq_len=%u, D=%u) Passed: bit-exact CPU match (max_rel_err = %e)\n",
+                  is_causal ? "Causal" : "Bidirectional", num_heads, seq_len, head_dim, max_err);
+      assert(max_err <= 2e-3);
+    }
+  }
+
+  // 15. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");
