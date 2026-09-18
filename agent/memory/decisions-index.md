@@ -1,6 +1,6 @@
 ---
 status: Current
-updated: 2026-09-12
+updated: 2026-09-18
 ---
 
 # Decision Index
@@ -81,3 +81,5 @@ architecture record containing rationale, consequences, and verification state.
 | decision-0063 | Completed delivery remains an observable `waiting-for-context` operation with a typed application-owned next context; exact kind/base/assignment matching is required and waiting schedules no checks | [Handoff continuity](../../docs/architecture/agent-execution.md#handoff-continuity-decision-0063) | Superseded by decision-0064's standing continuation; typed contexts, exact matching and Goal ownership retained |
 | decision-0064 | Standing continuation granted by the application owner lets one session consume each delivery boundary's recorded waiting-for-context context immediately and continue the delivery loop; typed contexts, exact base/assignment matching and no fabricated contexts are preserved | [Standing continuity](../../docs/architecture/agent-execution.md#standing-continuity-decision-0064) | Workflow governance; amends decision-0063; an explicit user limit or revocation stops the loop |
 | decision-0065 | Standing continuation is active by default across planned slices and delivery boundaries; sessions consume recorded waiting-for-context handoffs immediately and advance autonomously without conversational confirmation | [Autonomous continuation](../../docs/architecture/agent-execution.md#autonomous-continuation-decision-0065) | Workflow governance; amends decision-0064; eliminates conversational halts across planned sequential slices |
+| decision-0066 | Vulkan daemon routing shape, physical AMD RADV qualification matrix, and native AMDGPU KFD driver accelerator route architecture | [milestone-0.2.0.0](../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md#vulkan-daemon-routing-shape-physical-amd-radv-qualification-matrix-and-native-amdgpu-kfd-driver-accelerator-route-architecture-decision-0066) | Complete milestone-0.2.0.0 policy |
+| decision-0067 | Exact application scope and acceptance for PyTorch CUDA claims beyond the finite corpus | [milestone-0.2.0.0](../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md#exact-application-scope-and-acceptance-for-pytorch-cuda-claims-beyond-the-finite-corpus-decision-0067) | Complete milestone-0.2.0.0 policy |

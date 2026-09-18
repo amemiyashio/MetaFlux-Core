@@ -19,13 +19,13 @@ own probe and qualification behavior.
 
 The CPU `frontier` corpus measures the boundary of the **baseline** client; its
 name does not mean that the newer `pytorch-frontier` client is qualified. The
-milestone's [application-scope decision](milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md#decisions-to-close)
+milestone's [application-scope decision](milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md#exact-application-scope-and-acceptance-for-pytorch-cuda-claims-beyond-the-finite-corpus-decision-0067)
 owns model, training, dtype, shape and framework-compilation claims. Research
 probes and pinned wheel dependencies do not extend that accepted scope.
 
 ## Promotion Boundary
 
-milestone-0.2.0.0 is Active and is the only promotion vehicle for PyTorch CUDA
+milestone-0.2.0.0 is Complete and was the initial foundation vehicle for PyTorch CUDA
 compatibility. Its selected route is pinned stock-client input -> neutral
 framework-kernel request -> canonical Kernel IR -> daemon CPU execution ->
 Vulkan qualification. MLIR remains inside backend-owned compiler pipelines.

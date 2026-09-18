@@ -2,11 +2,11 @@
 id: milestone-1.0.0.0
 delivery: 1.0.0.0
 release: v1.0.0
-status: Queued
+status: Active
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.2.0.0]
 areas: [release]
-updated: 2026-09-10
+updated: 2026-09-18
 ---
 
 # milestone-1.0.0.0: Stable Compatibility Release Qualification
@@ -77,7 +77,7 @@ calls; it does not exclude the accepted PyTorch CUDA route.
 
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
-| [work-item-1.0.0.3](work/work-item-1.0.0.3-stable-release.md) | Queued | Stable compatibility contract and reproducible v1.0.0 release |
+| [work-item-1.0.0.3](work/work-item-1.0.0.3-stable-release.md) | Active | Stable compatibility contract and reproducible v1.0.0 release |
 | milestone-2.0.0.0 work items | Queued | Intel host and physical NVIDIA/dual-driver qualification (decision-0040) |
 
 ## Milestone Acceptance

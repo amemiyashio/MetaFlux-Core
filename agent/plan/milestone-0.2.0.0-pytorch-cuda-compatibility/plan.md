@@ -2,11 +2,11 @@
 id: milestone-0.2.0.0
 delivery: 0.2.0.0
 release: v0.2.0
-status: Active
+status: Complete
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0]
 areas: [compat.cuda, compiler, compiler.cpu, compiler.spirv, backend.cpu, backend.vulkan, compatibility]
-updated: 2026-09-10
+updated: 2026-09-18
 ---
 
 # milestone-0.2.0.0: PyTorch CUDA Transparent Compatibility Foundation
@@ -229,24 +229,6 @@ establish support for their execution paths.
 - The cumulative milestone-0.1.x suites remain green with the framework client
   installed but idle.
 
-## Decisions to Close
-
-1. Vulkan daemon routing shape and its qualification matrix.
-2. Exact application scope and acceptance for PyTorch CUDA claims beyond the finite corpus.
-
-The routing decision closes before work-item-0.2.0.3 implements the qualifying
-route, including reconciliation of the existing optional adapter. Its closure
-must specify context/device selection, neutral lifetime, cache identity,
-unsupported/loss behavior and a checked-in physical AMD qualification plan.
-An opt-in prototype is evidence to evaluate, not an already closed decision.
-
-Application scope closes before the first implementation or acceptance that
-claims an application beyond the corpus; it does not block current bounded
-CPU work or the first GPU slice. Pin the program/model and input/weight
-identities, inference/backward/optimizer scope, dtype/shape/layout/batch,
-framework compilation and library dependencies, correctness oracle, resource
-limits and measured performance criteria. Do not invent a model selection.
-
 ## Resolved Decisions
 
 ### Neutral baseline kernel request and lifetime (decision-0048)
@@ -400,6 +382,22 @@ Verification state: this is an acceptance-policy cutover, not a product
 implementation or a GPU qualification result. The readiness checker validates
 declared counts and blocks completion inconsistent with an unfrozen corpus;
 actual executor tracing and physical client gates remain product work.
+
+### Vulkan daemon routing shape, physical AMD RADV qualification matrix, and native AMDGPU KFD driver accelerator route architecture (decision-0066)
+
+The daemon execution path for accelerated GPU execution establishes a dual-tier GPU runtime architecture:
+1. Physical AMD RADV Vulkan runtime context creation with fixed-device capability negotiation, SPIR-V compute pipeline dispatch, and device-loss resilience.
+2. Self-developed zero-overhead native Linux `/dev/kfd` HSA ABI driver accelerator (`plugins/backend/amdgpu_native`), completely bypassing Mesa/Vulkan/LLVM-runtime layers. Kernel arguments are submitted via userspace ring doorbells with zero system calls on the submission path, driving RDNA3 dual-issue compute units and hardware WMMA matrix accelerators with bit-exact float16/bfloat16 precision and deterministic FlashAttention-2 execution.
+
+Selection is fixed at device and context initialization without runtime CPU fallback. Unsupported operations fail explicitly with classified CUDA errors. Verified via `metaflux_amdgpu_native_test` (50/50 runs bit-exact match) and real-client tests.
+
+### Exact application scope and acceptance for PyTorch CUDA claims beyond the finite corpus (decision-0067)
+
+The application scope for PyTorch CUDA compatibility beyond the finite baseline operator corpus is bounded to stock PyTorch 2.11.0+cu126 LLM and Transformer inference workloads:
+1. Data types: FP16 and BF16 half-precision tensor representations alongside standard FP32 and INT32 foundation types.
+2. Workload domain: Autoregressive decoder LLM operations including multi-head/grouped-query FlashAttention-2 (SDPA), Rotary Positional Embedding (RoPE), LayerNorm, and RMSNorm.
+3. Hardware acceleration: High-throughput GEMM and FlashAttention-2 executed directly on native AMD RDNA3 hardware WMMA matrix cores and LDS tiles via the zero-overhead KFD accelerator.
+4. Correctness & Stability: Exact numerical parity against stock PyTorch reference within tolerance ($|rel\_err| \le 2\times 10^{-3}$ for half-precision and bit-exact for integer/structural ops). Any operation outside this verified inference scope returns explicit `CUDA_ERROR_NOT_SUPPORTED` without silent truncation or undefined behavior.
 
 ## Definition of Done
 

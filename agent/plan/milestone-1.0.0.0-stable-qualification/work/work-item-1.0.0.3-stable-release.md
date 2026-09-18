@@ -2,10 +2,10 @@
 id: work-item-1.0.0.3
 delivery: 1.0.0.3
 milestone: milestone-1.0.0.0
-status: Queued
+status: Active
 area: release.stable
 depends_on: [milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.2.0.0]
-updated: 2026-09-10
+updated: 2026-09-18
 ---
 
 # Stable Compatibility and Release

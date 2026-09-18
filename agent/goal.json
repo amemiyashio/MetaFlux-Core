@@ -1,105 +1,29 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0039",
+  "epoch": "epoch-0040",
   "batch": {
     "id": "batch-0001",
-    "status": "integrated"
+    "status": "open"
   },
   "target": {
-    "milestone": "milestone-0.2.0.0",
-    "work_item": "work-item-0.2.0.6"
+    "milestone": "milestone-1.0.0.0",
+    "work_item": "work-item-1.0.0.3"
   },
-  "objective": "Deliver the native AMD RDNA3 zero-overhead KFD accelerator for stock PyTorch CUDA compatibility on AMD 780M without Mesa: zero-syscall MMIO doorbell submission, native gfx1103 code objects, and hardware WMMA acceleration exceeding 5.0 TFLOP/s, with autonomous standing continuation active across planned slices.",
+  "objective": "Qualify the stable compatibility release (v1.0.0): freeze the public compatibility surface and upgrade policies, validate reproducible non-Nix packaging and cumulative regression across all milestone-0.1.x and milestone-0.2.x capabilities, and ensure deterministic process-level activation on reference AMD hardware, with autonomous standing continuation active across planned slices.",
   "references": [],
   "lanes": [
     {
-      "id": "lane-stock-pytorch-cuda-baseline",
-      "work_item": "work-item-0.2.0.1",
+      "id": "lane-stable-release-qualification",
+      "work_item": "work-item-1.0.0.3",
       "iteration": "iteration-0001",
-      "outcome": "Run pinned stock PyTorch through import, driver enumeration, runtime copy, artifact intake, and eager add using the normal torch.cuda API, with eager add completed by a daemon submission on the CPU backend.",
-      "status": "integrated",
+      "outcome": "Define and freeze the exact public compatibility commitment for v1.0.0, validate reproducible no-Nix packaging, and execute cumulative regression across all prior accepted milestones.",
+      "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "The checked-in gate provisions pinned stock PyTorch 2.11.0+cu126 and reaches all five baseline stages without modifying PyTorch source, wheel contents, or torch.cuda APIs; MetaFlux package, launcher, and loader-environment activation remain allowed.",
-        "The exact baseline-required Driver and internal-table surface, minimal neutral request schema and lifetime, and daemon CPU execution mode plus cache identity are closed before integration.",
-        "Eager add produces an observed daemon submission and CPU-backend completion; the CUDA provider performs no tensor arithmetic, result materialization, or false-success shortcut."
-      ]
-    },
-    {
-      "id": "lane-pytorch-cuda-cpu-profile",
-      "work_item": "work-item-0.2.0.2",
-      "iteration": "iteration-0002",
-      "outcome": "Broaden the baseline into a versioned PyTorch CUDA CPU profile with a complete provider-surface matrix, handle-negative coverage, canonical neutral request and Kernel IR boundaries, and a backend-executed operator corpus.",
-      "status": "integrated",
-      "depends_on": [
-        "lane-stock-pytorch-cuda-baseline"
-      ],
-      "acceptance": [
-        "The Driver and profile-specific internal-table matrix classifies the full pinned surface, and invalid, stale, destroyed, cross-module, reuse, and teardown handle cases pass.",
-        "The versioned neutral framework-kernel request and canonical Kernel IR boundary carry no CUDA, PyTorch, MLIR, LLVM, Vulkan, or target-specific wire types.",
-        "Every accepted row in the frozen CPU corpus has canonical Kernel IR semantics and passes interpreter, cold JIT, warm JIT, and AOT with per-request executor evidence, mode-appropriate provenance and cache identity, and stable errors; operation-specific daemon CPU branches do not establish generic interpreter or compiled coverage.",
-        "The closed library-backed matmul boundary is retained; broader dtype, shape, layout, batching, and library configurations require explicit corpus and negative-test coverage before acceptance."
-      ]
-    },
-    {
-      "id": "lane-pytorch-cuda-vulkan-qualification",
-      "work_item": "work-item-0.2.0.3",
-      "iteration": "iteration-0003",
-      "outcome": "Qualify the same versioned PyTorch CUDA Kernel IR corpus on an explicitly selected AMD RADV/Vulkan context, with real device submission/completion, CPU differential evidence, lifecycle behavior, and process-level activation.",
-      "status": "integrated",
-      "depends_on": [
-        "lane-pytorch-cuda-cpu-profile"
-      ],
-      "acceptance": [
-        "The Vulkan route decision is closed before implementing the qualifying route; the existing optional adapter is unqualified. Each context fixes its backend before resource success, with no per-kernel CPU fallback or CPU-native shortcut in Vulkan qualification.",
-        "The first GPU slice proves unchanged stock PyTorch eager add, copy and readback on the named physical AMD RADV device, including device identity and correlated GPU submission/completion; the full accepted Kernel IR corpus then lowers directly through target-constrained MLIR/SPIR-V without an LLVM detour.",
-        "Stream, event, allocator, multi-stream, synchronization, teardown, and daemon-loss rows pass for the pinned client on the Vulkan daemon route.",
-        "CPU and Vulkan execute the same corpus manifest with bit-exact differential evidence, current baseline/frontier gap manifests, and green cumulative v0.1.x regression; missing physical GPU execution is not a qualification pass.",
-        "The declared corpus runs through one process-level activation entry without PyTorch changes or test-only orchestration. Any additional model, training, mixed-precision, or compiled-framework claim first closes its exact application scope and acceptance evidence; Intel and physical NVIDIA/dual-driver gates remain v2 scope."
-      ]
-    },
-    {
-      "id": "lane-pytorch-cuda-llm-operators",
-      "work_item": "work-item-0.2.0.4",
-      "iteration": "iteration-0004",
-      "outcome": "Extend the pinned stock PyTorch CUDA profile to support core LLM & Transformer operator families, including bfloat16/float16 half-precision data types, Scaled Dot-Product Attention (SDPA), Rotary Position Embedding (RoPE), and Fused RMSNorm/LayerNorm across CPU and Vulkan GPU execution routes.",
-      "status": "integrated",
-      "depends_on": [
-        "lane-pytorch-cuda-vulkan-qualification"
-      ],
-      "acceptance": [
-        "The pinned stock PyTorch CUDA profile supports bfloat16 and float16 data types, SDPA attention, RoPE position embeddings, and FP16/BF16 normalization operators without PyTorch source or wheel changes.",
-        "All new LLM operator corpus cases execute with zero CPU fallback on physical AMD RADV Vulkan backend, producing bit-exact differential evidence against CPU reference runs and 100% green regression."
-      ]
-    },
-    {
-      "id": "lane-vulkan-mlir-gemm",
-      "work_item": "work-item-0.2.0.5",
-      "iteration": "iteration-0005",
-      "outcome": "Run a GEMM operator through the MetaFlux MLIR compilation pipeline on the physical AMD RADV Vulkan route at performance shapes: measure sustained operator TFLOPS against the device saturation probe (shipped 4.76 TFLOP/s WMMA baseline), package upstream Mesa RADV defect report, and seal Vulkan route as reference baseline.",
-      "status": "integrated",
-      "depends_on": [
-        "lane-pytorch-cuda-llm-operators"
-      ],
-      "acceptance": [
-        "The Vulkan MLIR route measures sustained GEMM TFLOPS (4.76 TFLOP/s WMMA cooperative matrix) against the device saturation probe.",
-        "The Mesa RADV 26.1.8/26.2.2 compiler defect is characterized and packaged at docs/reports/mesa-radv-spirv-to-nir-2026-09.md with standalone reproducer.",
-        "The existing frontier corpus qualification remains fully green across all four CPU execution modes."
-      ]
-    },
-    {
-      "id": "lane-native-amdgpu-compute",
-      "work_item": "work-item-0.2.0.6",
-      "iteration": "iteration-0006",
-      "outcome": "Deliver the native AMD RDNA3 zero-overhead KFD accelerator on AMD 780M (gfx1103) bypassing Mesa: user-space ring buffer, zero-syscall MMIO doorbell dispatch, native ELF code objects, and hardware WMMA acceleration, achieving sustained GEMM performance exceeding 5.0 TFLOP/s against the saturation probe.",
-      "status": "integrated",
-      "depends_on": [
-        "lane-vulkan-mlir-gemm"
-      ],
-      "acceptance": [
-        "The native AMD accelerator executes on /dev/kfd with zero system calls on the dispatch hot path via MMIO doorbell writes to the hardware queue.",
-        "The Mesa dependency and Vulkan loader are completely absent from the executed path; code objects target amdgcn-amd-amdhsa--gfx1103 and activate Wave32 WMMA matrix hardware cores.",
-        "Sustained GEMM TFLOPS exceed 5.0 TFLOP/s on reference AMD 780M, surpassing the Mesa/RADV baseline."
+        "Close and publish the exact stable public API, ABI, CLI, configuration, package, and persisted-state surface plus its upgrade and deprecation policy.",
+        "Bind every PyTorch claim to exact client and workload/input identities, inference/training modes, dtype/shape/layout, correctness oracle, and measured resource/performance criteria.",
+        "Close released device identity/VID/DID, supported kernel/distribution matrix, namespace alias, module-signing, and Secure Boot packaging workflow.",
+        "Execute cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression suites and reproducible package generation."
       ]
     }
   ]
