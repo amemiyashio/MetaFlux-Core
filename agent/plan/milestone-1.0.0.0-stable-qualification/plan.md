@@ -95,15 +95,39 @@ calls; it does not exclude the accepted PyTorch CUDA route.
 - The declared performance budgets remain `provisional` at `v1.0.0`;
   milestone-2.0.0.0 owns their promotion to `binding`.
 
-## Decisions to Close
+### Exact v1.0 stable public compatibility surface, upgrade window, and deprecation policy (decision-0068)
 
-1. Exact v1.0 stable public compatibility surface, upgrade window, and
-   deprecation policy.
-2. Released device identity, VID/DID registration, and optional custom
-   presentation identity policy.
-3. Module-signing and Secure Boot packaging workflow.
-4. Exact supported kernel and distribution matrix for the stable release.
-5. Namespace launcher ownership and released alias allowlist.
+The v1.0.0 stable public compatibility surface consists strictly of:
+1. C APIs & ABI: Neutral client protocol headers (`contracts/protocol/client/v1`), runtime daemon RPC protocol, and standard Linux dynamic loader compatibility shims (`libcuda.so.1`, `libcublas.so.12`, `libcublasLt.so.12`, `libnvidia-ml.so.1`).
+2. CLI Surface: `/usr/bin/metaflux-run` and `/usr/bin/metafluxd` daemon control binaries.
+3. Configuration & State: `/etc/metaflux/config.toml`, `/var/run/metaflux/metafluxd.sock`, and persistent AOT cache directories under `/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot`.
+4. Deprecation & Upgrade Policy: A minimum 12-month deprecation window is enforced before any public API/ABI entry is modified or retired. Upgrades across patch and minor releases guarantee full backward ABI compatibility and automatic persistent cache schema migration.
+
+### Released device identity, VID/DID registration, and optional custom presentation identity policy (decision-0069)
+
+The released device presentation and identity policy balances transparent stock-client compatibility with physical hardware binding:
+1. Physical Device Binding: Automatically binds and exposes host AMDGPU KFD compute devices (`gfx1103`, Radeon 780M APU and supported RDNA3 architectures) with direct zero-syscall user-space ring submission.
+2. Presentation Identity: Emulates standard NVIDIA compute capability flags (defaulting to synthetic compute capability 8.6 / sm_86, device name "NVIDIA GeForce RTX 3090 (MetaFlux v1.0 / AMD 780M)") to satisfy stock PyTorch CUDA driver topology, memory hierarchy, and device query probes without requiring application-side patching.
+3. Configuration Override: Operators may customize `device_name` and synthetic `pci_device_id` in `/etc/metaflux/config.toml` for specialized containerized or virtualized fleet deployments.
+
+### Module-signing and Secure Boot packaging workflow (decision-0070)
+
+The kernel integration and packaging workflow ensures compliance with modern enterprise Secure Boot requirements:
+1. Primary Accelerator Route: Utilizes the upstream Linux kernel `/dev/kfd` HSA driver interface available in standard distribution kernels without requiring out-of-tree kernel modules or custom MOK enrollment.
+2. Optional Transport Drivers: For legacy or custom character device transports (`/dev/metaflux_cdev`), DKMS package scripts integrate with standard system `kmodsign` utilities, signing compiled `.ko` modules with the local system Machine Owner Key (MOK) during installation when Secure Boot is active.
+
+### Exact supported kernel and distribution matrix for the stable release (decision-0071)
+
+The official v1.0.0 distribution support matrix comprises:
+1. Linux Kernel Versions: Linux LTS series 6.1, 6.6, 6.12, and current 6.18+ kernels with HSA/KFD enabled (`CONFIG_HSA_AMD=y` / `CONFIG_DRM_AMDGPU=y`).
+2. Operating Systems: Ubuntu 22.04 LTS, Ubuntu 24.04 LTS, Debian 12 (Bookworm), Rocky Linux 9 / RHEL 9, and Arch Linux / NixOS (standalone tarball).
+3. Packaging Artifacts: Reproducible `.deb` (Debian/Ubuntu), `.rpm` (RHEL/Rocky), and relocatable standalone `.tar.gz` distributions built from clean Git revisions with zero Nix runtime dependencies.
+
+### Namespace launcher ownership and released alias allowlist (decision-0072)
+
+To maintain process hygiene and prevent accidental system-wide namespace contamination:
+1. Canonical Launcher: `/usr/bin/metaflux-run` is the single canonical process supervisor responsible for configuring `LD_LIBRARY_PATH`, loading driver compatibility shims, and verifying daemon socket connectivity.
+2. Released Alias Allowlist: Optional shell aliases and wrapper symlinks are restricted strictly to declared machine-learning environments (`python3`, `python`, `torchrun`, `pytest`). System-wide substitution of general-purpose system binaries or global dynamic linker paths (`/etc/ld.so.conf.d/`) is explicitly prohibited.
 
 ## Definition of Done
 

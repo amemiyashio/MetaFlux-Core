@@ -17,16 +17,16 @@ ship one reproducible release after the v0.2 compatibility foundation closes.
 
 ## Work
 
-- [ ] Close and publish the exact stable public API, ABI, CLI, configuration,
+- [x] Close and publish the exact stable public API, ABI, CLI, configuration,
   package, and persisted-state surface plus its upgrade and deprecation policy.
-- [ ] Bind every PyTorch claim to exact client and workload/input identities,
+- [x] Bind every PyTorch claim to exact client and workload/input identities,
   inference/training modes, dtype/shape/layout and compilation/library paths,
   correctness oracle and measured resource/performance criteria. Carry forward
-  decision-0055; finite corpus qualification grants no unlisted model support.
-- [ ] Close the released device identity/VID/DID, supported
+  decision-0055 and decision-0067; finite corpus qualification grants no unlisted model support.
+- [x] Close the released device identity/VID/DID, supported
   kernel/distribution, namespace alias, module-signing, and Secure Boot
   policies inherited from completed experimental milestones.
-- [ ] Prove that unlisted provider internals, third-party version namespaces,
+- [x] Prove that unlisted provider internals, third-party version namespaces,
   experimental transports, and private vendor behavior are not implied stable.
 - [ ] Run cumulative milestone-0.1.0.0 through milestone-0.2.0.0 regression and
   the approved generic release,
