@@ -2488,3 +2488,284 @@ void rope_bf16(
         out_row[2U * j + 1U] = f32_to_bf16(x1 * s + x2 * c);
     }
 }
+
+#ifndef MAX_GQA_RATIO
+#define MAX_GQA_RATIO 16
+#endif
+
+#define LDS_K_STRIDE_64 65
+#define LDS_K_STRIDE_128 129
+
+// PagedAttention Decoding Kernel with Native GQA Head Broadcasting (HEAD_DIM = 64)
+// Workgroup size: (32, gqa_ratio, 1) -> 1 wave in X (32 lanes), G waves in Y.
+// Grid size: (32, num_q_heads, batch_size) -> num_groups_y = num_kv_heads, num_groups_z = batch_size.
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 256)))
+void paged_attention_gqa_f16(
+    __global short *out,                  // [batch_size, num_q_heads, 64]
+    __global const short *q,              // [batch_size, num_q_heads, 64]
+    __global const short *k_cache,        // [num_blocks, num_kv_heads, block_size, 64]
+    __global const short *v_cache,        // [num_blocks, num_kv_heads, block_size, 64]
+    __global const int *block_tables,     // [batch_size, max_num_blocks_per_seq]
+    __global const int *seq_lens,         // [batch_size]
+    uint max_num_blocks_per_seq,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint block_size,
+    float scale) {
+
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint wave_id = __builtin_amdgcn_workitem_id_y();
+    const uint kv_head_idx = __builtin_amdgcn_workgroup_id_y();
+    const uint seq_idx = __builtin_amdgcn_workgroup_id_z();
+
+    const uint gqa_ratio = num_q_heads / num_kv_heads;
+    const uint total_threads = gqa_ratio * 32U;
+    const uint tid = wave_id * 32U + lane;
+    const uint q_head_idx = kv_head_idx * gqa_ratio + wave_id;
+
+    __local _Float16 lds_k[32 * LDS_K_STRIDE_64];
+    __local _Float16 lds_v[32 * LDS_K_STRIDE_64];
+    __local float lds_scores[MAX_GQA_RATIO][32];
+
+    _Float16 q_reg[64];
+    if (q_head_idx < num_q_heads) {
+        ulong q_offset = (ulong)seq_idx * ((ulong)num_q_heads * 64UL) + (ulong)q_head_idx * 64UL;
+        __global const _Float16 *q_ptr = (__global const _Float16*)(q + q_offset);
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) {
+            q_reg[d] = q_ptr[d];
+        }
+    }
+
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+    float acc_o[2];
+    acc_o[0] = 0.0f;
+    acc_o[1] = 0.0f;
+
+    const uint seq_len = (seq_lens != 0) ? (uint)seq_lens[seq_idx] : 0U;
+    const uint num_blocks = (seq_len + block_size - 1U) / block_size;
+
+    for (uint b = 0; b < num_blocks; ++b) {
+        int phys_block = block_tables[(ulong)seq_idx * (ulong)max_num_blocks_per_seq + (ulong)b];
+        if (phys_block >= 0) {
+            ulong kv_head_block_offset = (ulong)phys_block * ((ulong)num_kv_heads * (ulong)block_size * 64UL)
+                                       + (ulong)kv_head_idx * ((ulong)block_size * 64UL);
+            __global const _Float16 *k_block = (__global const _Float16*)(k_cache + kv_head_block_offset);
+            __global const _Float16 *v_block = (__global const _Float16*)(v_cache + kv_head_block_offset);
+            uint total_block_elems = block_size * 64U;
+            for (uint elem = tid; elem < total_block_elems; elem += total_threads) {
+                uint t = elem / 64U;
+                uint d = elem % 64U;
+                lds_k[t * LDS_K_STRIDE_64 + d] = k_block[elem];
+                lds_v[t * LDS_K_STRIDE_64 + d] = v_block[elem];
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (q_head_idx < num_q_heads) {
+            uint block_start_tok = b * block_size;
+            uint tokens_in_block = (block_start_tok < seq_len) ? (seq_len - block_start_tok) : 0U;
+            if (tokens_in_block > block_size) tokens_in_block = block_size;
+
+            float s = -1e30f;
+            if (lane < tokens_in_block) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 64; ++d) {
+                    dot += (float)q_reg[d] * (float)lds_k[lane * LDS_K_STRIDE_64 + d];
+                }
+                s = dot * scale;
+            }
+            lds_scores[wave_id][lane] = s;
+            __asm__ volatile("" ::: "memory");
+
+            float m_block = -1e30f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float val = lds_scores[wave_id][i];
+                if (val > m_block) m_block = val;
+            }
+
+            float m_curr = (m_prev > m_block) ? m_prev : m_block;
+            float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
+            float l_curr = l_prev * alpha;
+
+            float p = (s <= -1e20f) ? 0.0f : fast_exp(s - m_curr);
+            lds_scores[wave_id][lane] = p;
+            __asm__ volatile("" ::: "memory");
+
+            float l_block = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                l_block += lds_scores[wave_id][i];
+            }
+            l_curr += l_block;
+
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint d = lane + (uint)k * 32U;
+                float v_sum = 0.0f;
+                #pragma unroll
+                for (uint t = 0; t < tokens_in_block; ++t) {
+                    float p_t = lds_scores[wave_id][t];
+                    v_sum += p_t * (float)lds_v[t * LDS_K_STRIDE_64 + d];
+                }
+                acc_o[k] = acc_o[k] * alpha + v_sum;
+            }
+
+            m_prev = m_curr;
+            l_prev = l_curr;
+        }
+
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (q_head_idx < num_q_heads) {
+        float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
+        ulong out_offset = (ulong)seq_idx * ((ulong)num_q_heads * 64UL) + (ulong)q_head_idx * 64UL;
+        __global _Float16 *out_ptr = (__global _Float16*)(out + out_offset);
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint d = lane + (uint)k * 32U;
+            out_ptr[d] = (_Float16)(acc_o[k] * inv_l);
+        }
+    }
+}
+
+// PagedAttention Decoding Kernel with Native GQA Head Broadcasting (HEAD_DIM = 128)
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 256)))
+void paged_attention_gqa_f16_hd128(
+    __global short *out,                  // [batch_size, num_q_heads, 128]
+    __global const short *q,              // [batch_size, num_q_heads, 128]
+    __global const short *k_cache,        // [num_blocks, num_kv_heads, block_size, 128]
+    __global const short *v_cache,        // [num_blocks, num_kv_heads, block_size, 128]
+    __global const int *block_tables,     // [batch_size, max_num_blocks_per_seq]
+    __global const int *seq_lens,         // [batch_size]
+    uint max_num_blocks_per_seq,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint block_size,
+    float scale) {
+
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint wave_id = __builtin_amdgcn_workitem_id_y();
+    const uint kv_head_idx = __builtin_amdgcn_workgroup_id_y();
+    const uint seq_idx = __builtin_amdgcn_workgroup_id_z();
+
+    const uint gqa_ratio = num_q_heads / num_kv_heads;
+    const uint total_threads = gqa_ratio * 32U;
+    const uint tid = wave_id * 32U + lane;
+    const uint q_head_idx = kv_head_idx * gqa_ratio + wave_id;
+
+    __local _Float16 lds_k[32 * LDS_K_STRIDE_128];
+    __local _Float16 lds_v[32 * LDS_K_STRIDE_128];
+    __local float lds_scores[MAX_GQA_RATIO][32];
+
+    _Float16 q_reg[128];
+    if (q_head_idx < num_q_heads) {
+        ulong q_offset = (ulong)seq_idx * ((ulong)num_q_heads * 128UL) + (ulong)q_head_idx * 128UL;
+        __global const _Float16 *q_ptr = (__global const _Float16*)(q + q_offset);
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            q_reg[d] = q_ptr[d];
+        }
+    }
+
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+    float acc_o[4];
+    acc_o[0] = 0.0f;
+    acc_o[1] = 0.0f;
+    acc_o[2] = 0.0f;
+    acc_o[3] = 0.0f;
+
+    const uint seq_len = (seq_lens != 0) ? (uint)seq_lens[seq_idx] : 0U;
+    const uint num_blocks = (seq_len + block_size - 1U) / block_size;
+
+    for (uint b = 0; b < num_blocks; ++b) {
+        int phys_block = block_tables[(ulong)seq_idx * (ulong)max_num_blocks_per_seq + (ulong)b];
+        if (phys_block >= 0) {
+            ulong kv_head_block_offset = (ulong)phys_block * ((ulong)num_kv_heads * (ulong)block_size * 128UL)
+                                       + (ulong)kv_head_idx * ((ulong)block_size * 128UL);
+            __global const _Float16 *k_block = (__global const _Float16*)(k_cache + kv_head_block_offset);
+            __global const _Float16 *v_block = (__global const _Float16*)(v_cache + kv_head_block_offset);
+            uint total_block_elems = block_size * 128U;
+            for (uint elem = tid; elem < total_block_elems; elem += total_threads) {
+                uint t = elem / 128U;
+                uint d = elem % 128U;
+                lds_k[t * LDS_K_STRIDE_128 + d] = k_block[elem];
+                lds_v[t * LDS_K_STRIDE_128 + d] = v_block[elem];
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (q_head_idx < num_q_heads) {
+            uint block_start_tok = b * block_size;
+            uint tokens_in_block = (block_start_tok < seq_len) ? (seq_len - block_start_tok) : 0U;
+            if (tokens_in_block > block_size) tokens_in_block = block_size;
+
+            float s = -1e30f;
+            if (lane < tokens_in_block) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 128; ++d) {
+                    dot += (float)q_reg[d] * (float)lds_k[lane * LDS_K_STRIDE_128 + d];
+                }
+                s = dot * scale;
+            }
+            lds_scores[wave_id][lane] = s;
+            __asm__ volatile("" ::: "memory");
+
+            float m_block = -1e30f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float val = lds_scores[wave_id][i];
+                if (val > m_block) m_block = val;
+            }
+
+            float m_curr = (m_prev > m_block) ? m_prev : m_block;
+            float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
+            float l_curr = l_prev * alpha;
+
+            float p = (s <= -1e20f) ? 0.0f : fast_exp(s - m_curr);
+            lds_scores[wave_id][lane] = p;
+            __asm__ volatile("" ::: "memory");
+
+            float l_block = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                l_block += lds_scores[wave_id][i];
+            }
+            l_curr += l_block;
+
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint d = lane + (uint)k * 32U;
+                float v_sum = 0.0f;
+                #pragma unroll
+                for (uint t = 0; t < tokens_in_block; ++t) {
+                    float p_t = lds_scores[wave_id][t];
+                    v_sum += p_t * (float)lds_v[t * LDS_K_STRIDE_128 + d];
+                }
+                acc_o[k] = acc_o[k] * alpha + v_sum;
+            }
+
+            m_prev = m_curr;
+            l_prev = l_curr;
+        }
+
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (q_head_idx < num_q_heads) {
+        float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
+        ulong out_offset = (ulong)seq_idx * ((ulong)num_q_heads * 128UL) + (ulong)q_head_idx * 128UL;
+        __global _Float16 *out_ptr = (__global _Float16*)(out + out_offset);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint d = lane + (uint)k * 32U;
+            out_ptr[d] = (_Float16)(acc_o[k] * inv_l);
+        }
+    }
+}

@@ -30,10 +30,10 @@ and Grouped-Query Attention (GQA) head broadcasting without application-level mo
 
 ## Work
 
-- [ ] Implement OpenCL/HSACO PagedAttention kernel with block-table address translation.
-- [ ] Implement GQA shared LDS tile broadcasting for asymmetric Q/KV head ratios.
-- [ ] Wire PagedAttention dispatch into `services/metafluxd/` native execution route.
-- [ ] Qualify numerical correctness and long-context decode throughput on physical hardware.
+- [x] Implement OpenCL/HSACO PagedAttention kernel with block-table address translation.
+- [x] Implement GQA shared LDS tile broadcasting for asymmetric Q/KV head ratios.
+- [x] Wire PagedAttention dispatch into `services/metafluxd/` native execution route.
+- [x] Qualify numerical correctness and long-context decode throughput on physical hardware.
 
 ## Exit Gate
 

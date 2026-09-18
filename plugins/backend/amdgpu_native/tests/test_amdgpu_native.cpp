@@ -1547,7 +1547,323 @@ int main() {
     }
   }
 
-  // 16. Zero Mesa / Zero Vulkan Guarantee Check
+  // 16. Native PagedAttention Decoding Engine with GQA Head Broadcasting (HD64 and HD128)
+  {
+    KfdKernel pa_hd64_k, pa_hd128_k;
+    status = pa_hd64_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                       g_amdgpu_native_kernels_hsaco_size, "paged_attention_gqa_f16.kd");
+    assert(status == AmdgpuStatus::Success && pa_hd64_k.is_valid());
+    status = pa_hd128_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
+                                        g_amdgpu_native_kernels_hsaco_size, "paged_attention_gqa_f16_hd128.kd");
+    assert(status == AmdgpuStatus::Success && pa_hd128_k.is_valid());
+
+    struct PagedAttentionArgs {
+      uint64_t out;
+      uint64_t q;
+      uint64_t k_cache;
+      uint64_t v_cache;
+      uint64_t block_tables;
+      uint64_t seq_lens;
+      uint32_t max_num_blocks_per_seq;
+      uint32_t num_q_heads;
+      uint32_t num_kv_heads;
+      uint32_t block_size;
+      float scale;
+    };
+
+    // 16a. PagedAttention GQA FP16 (HD64, block_size=16, GQA 8:2 = 4x broadcasting)
+    {
+      constexpr uint32_t batch_size = 2;
+      constexpr uint32_t num_q_heads = 8;
+      constexpr uint32_t num_kv_heads = 2;
+      constexpr uint32_t gqa_ratio = num_q_heads / num_kv_heads; // 4
+      constexpr uint32_t head_dim = 64;
+      constexpr uint32_t block_size = 16;
+      constexpr uint32_t max_blocks = 4;
+      constexpr uint32_t total_pool_blocks = 16;
+      const float scale = 0.125f;
+
+      const uint32_t seq_len_0 = 48; // 3 blocks
+      const uint32_t seq_len_1 = 32; // 2 blocks
+
+      auto pa_out_buf = pool.allocate_shared_host(batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      auto q_buf = pool.allocate_shared_host(batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      auto k_cache_buf = pool.allocate_shared_host(total_pool_blocks * num_kv_heads * block_size * head_dim * sizeof(uint16_t));
+      auto v_cache_buf = pool.allocate_shared_host(total_pool_blocks * num_kv_heads * block_size * head_dim * sizeof(uint16_t));
+      auto block_tables_buf = pool.allocate_shared_host(batch_size * max_blocks * sizeof(int32_t));
+      auto seq_lens_buf = pool.allocate_shared_host(batch_size * sizeof(int32_t));
+      auto kargs_buf = pool.allocate_shared_host(sizeof(PagedAttentionArgs));
+
+      assert(pa_out_buf && q_buf && k_cache_buf && v_cache_buf && block_tables_buf && seq_lens_buf && kargs_buf);
+
+      auto* out_ptr = static_cast<uint16_t*>(pa_out_buf->cpu_ptr());
+      auto* q_ptr = static_cast<uint16_t*>(q_buf->cpu_ptr());
+      auto* k_cache_ptr = static_cast<uint16_t*>(k_cache_buf->cpu_ptr());
+      auto* v_cache_ptr = static_cast<uint16_t*>(v_cache_buf->cpu_ptr());
+      auto* bt_ptr = static_cast<int32_t*>(block_tables_buf->cpu_ptr());
+      auto* sl_ptr = static_cast<int32_t*>(seq_lens_buf->cpu_ptr());
+
+      std::memset(out_ptr, 0, batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      sl_ptr[0] = static_cast<int32_t>(seq_len_0);
+      sl_ptr[1] = static_cast<int32_t>(seq_len_1);
+
+      // Non-contiguous physical block assignments
+      bt_ptr[0 * max_blocks + 0] = 5;
+      bt_ptr[0 * max_blocks + 1] = 2;
+      bt_ptr[0 * max_blocks + 2] = 8;
+      bt_ptr[0 * max_blocks + 3] = -1;
+
+      bt_ptr[1 * max_blocks + 0] = 1;
+      bt_ptr[1 * max_blocks + 1] = 7;
+      bt_ptr[1 * max_blocks + 2] = -1;
+      bt_ptr[1 * max_blocks + 3] = -1;
+
+      for (uint32_t i = 0; i < batch_size * num_q_heads * head_dim; ++i) {
+        q_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f);
+      }
+      for (uint32_t i = 0; i < total_pool_blocks * num_kv_heads * block_size * head_dim; ++i) {
+        k_cache_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.0625f);
+        v_cache_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.0625f);
+      }
+
+      auto* kargs = static_cast<PagedAttentionArgs*>(kargs_buf->cpu_ptr());
+      kargs->out = pa_out_buf->gpu_va();
+      kargs->q = q_buf->gpu_va();
+      kargs->k_cache = k_cache_buf->gpu_va();
+      kargs->v_cache = v_cache_buf->gpu_va();
+      kargs->block_tables = block_tables_buf->gpu_va();
+      kargs->seq_lens = seq_lens_buf->gpu_va();
+      kargs->max_num_blocks_per_seq = max_blocks;
+      kargs->num_q_heads = num_q_heads;
+      kargs->num_kv_heads = num_kv_heads;
+      kargs->block_size = block_size;
+      kargs->scale = scale;
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = 32U;
+      const uint32_t gy = num_kv_heads * gqa_ratio;
+      const uint32_t gz = batch_size;
+      const uint16_t lx = 32U;
+      const uint16_t ly = static_cast<uint16_t>(gqa_ratio);
+      const uint16_t lz = 1U;
+
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          pa_hd64_k, kargs_buf->gpu_va(), gx, gy, gz, lx, ly, lz, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU reference verification
+      double max_err = 0.0;
+      for (uint32_t s = 0; s < batch_size; ++s) {
+        const uint32_t cur_seq_len = (s == 0) ? seq_len_0 : seq_len_1;
+        for (uint32_t h_q = 0; h_q < num_q_heads; ++h_q) {
+          const uint32_t h_kv = h_q / gqa_ratio;
+          std::vector<double> scores(cur_seq_len);
+          double m_score = -1e30;
+
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            uint32_t logical_b = t / block_size;
+            uint32_t tok_in_b = t % block_size;
+            int32_t phys_b = bt_ptr[s * max_blocks + logical_b];
+            assert(phys_b >= 0);
+            size_t k_off = (static_cast<size_t>(phys_b) * num_kv_heads * block_size * head_dim)
+                         + (static_cast<size_t>(h_kv) * block_size * head_dim)
+                         + (static_cast<size_t>(tok_in_b) * head_dim);
+
+            double dot = 0.0;
+            size_t q_off = (static_cast<size_t>(s) * num_q_heads * head_dim)
+                         + (static_cast<size_t>(h_q) * head_dim);
+            for (uint32_t d = 0; d < head_dim; ++d) {
+              double q_val = static_cast<double>(f16_to_float(q_ptr[q_off + d]));
+              double k_val = static_cast<double>(f16_to_float(k_cache_ptr[k_off + d]));
+              dot += q_val * k_val;
+            }
+            scores[t] = dot * static_cast<double>(scale);
+            if (scores[t] > m_score) m_score = scores[t];
+          }
+
+          double sum_exp = 0.0;
+          std::vector<double> probs(cur_seq_len);
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            probs[t] = std::exp(scores[t] - m_score);
+            sum_exp += probs[t];
+          }
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            probs[t] /= sum_exp;
+          }
+
+          size_t out_off = (static_cast<size_t>(s) * num_q_heads * head_dim)
+                         + (static_cast<size_t>(h_q) * head_dim);
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            double expected = 0.0;
+            for (uint32_t t = 0; t < cur_seq_len; ++t) {
+              uint32_t logical_b = t / block_size;
+              uint32_t tok_in_b = t % block_size;
+              int32_t phys_b = bt_ptr[s * max_blocks + logical_b];
+              size_t v_off = (static_cast<size_t>(phys_b) * num_kv_heads * block_size * head_dim)
+                           + (static_cast<size_t>(h_kv) * block_size * head_dim)
+                           + (static_cast<size_t>(tok_in_b) * head_dim);
+              double v_val = static_cast<double>(f16_to_float(v_cache_ptr[v_off + d]));
+              expected += probs[t] * v_val;
+            }
+            double actual = static_cast<double>(f16_to_float(out_ptr[out_off + d]));
+            double diff = std::abs(expected - actual);
+            double rel_err = diff / (std::abs(expected) + 0.05);
+            if (rel_err > max_err) max_err = rel_err;
+          }
+        }
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Native PagedAttention GQA FP16 (HD64, B=2, Q=8, KV=2, block=16) Passed: CPU match (max_rel_err = %e)\n", max_err);
+    }
+
+    // 16b. PagedAttention GQA FP16 (HD128, block_size=32, GQA 8:2 = 4x broadcasting)
+    {
+      constexpr uint32_t batch_size = 2;
+      constexpr uint32_t num_q_heads = 8;
+      constexpr uint32_t num_kv_heads = 2;
+      constexpr uint32_t gqa_ratio = num_q_heads / num_kv_heads;
+      constexpr uint32_t head_dim = 128;
+      constexpr uint32_t block_size = 32;
+      constexpr uint32_t max_blocks = 4;
+      constexpr uint32_t total_pool_blocks = 16;
+      const float scale = 0.0883883476f;
+
+      const uint32_t seq_len_0 = 32; // 1 block
+      const uint32_t seq_len_1 = 64; // 2 blocks
+
+      auto pa_out_buf = pool.allocate_shared_host(batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      auto q_buf = pool.allocate_shared_host(batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      auto k_cache_buf = pool.allocate_shared_host(total_pool_blocks * num_kv_heads * block_size * head_dim * sizeof(uint16_t));
+      auto v_cache_buf = pool.allocate_shared_host(total_pool_blocks * num_kv_heads * block_size * head_dim * sizeof(uint16_t));
+      auto block_tables_buf = pool.allocate_shared_host(batch_size * max_blocks * sizeof(int32_t));
+      auto seq_lens_buf = pool.allocate_shared_host(batch_size * sizeof(int32_t));
+      auto kargs_buf = pool.allocate_shared_host(sizeof(PagedAttentionArgs));
+
+      assert(pa_out_buf && q_buf && k_cache_buf && v_cache_buf && block_tables_buf && seq_lens_buf && kargs_buf);
+
+      auto* out_ptr = static_cast<uint16_t*>(pa_out_buf->cpu_ptr());
+      auto* q_ptr = static_cast<uint16_t*>(q_buf->cpu_ptr());
+      auto* k_cache_ptr = static_cast<uint16_t*>(k_cache_buf->cpu_ptr());
+      auto* v_cache_ptr = static_cast<uint16_t*>(v_cache_buf->cpu_ptr());
+      auto* bt_ptr = static_cast<int32_t*>(block_tables_buf->cpu_ptr());
+      auto* sl_ptr = static_cast<int32_t*>(seq_lens_buf->cpu_ptr());
+
+      std::memset(out_ptr, 0, batch_size * num_q_heads * head_dim * sizeof(uint16_t));
+      sl_ptr[0] = static_cast<int32_t>(seq_len_0);
+      sl_ptr[1] = static_cast<int32_t>(seq_len_1);
+
+      bt_ptr[0 * max_blocks + 0] = 3;
+      bt_ptr[0 * max_blocks + 1] = -1;
+      bt_ptr[0 * max_blocks + 2] = -1;
+      bt_ptr[0 * max_blocks + 3] = -1;
+
+      bt_ptr[1 * max_blocks + 0] = 9;
+      bt_ptr[1 * max_blocks + 1] = 4;
+      bt_ptr[1 * max_blocks + 2] = -1;
+      bt_ptr[1 * max_blocks + 3] = -1;
+
+      for (uint32_t i = 0; i < batch_size * num_q_heads * head_dim; ++i) {
+        q_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.125f);
+      }
+      for (uint32_t i = 0; i < total_pool_blocks * num_kv_heads * block_size * head_dim; ++i) {
+        k_cache_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.0625f);
+        v_cache_ptr[i] = float_to_f16(static_cast<float>(static_cast<int>(i % 23) - 11) * 0.0625f);
+      }
+
+      auto* kargs = static_cast<PagedAttentionArgs*>(kargs_buf->cpu_ptr());
+      kargs->out = pa_out_buf->gpu_va();
+      kargs->q = q_buf->gpu_va();
+      kargs->k_cache = k_cache_buf->gpu_va();
+      kargs->v_cache = v_cache_buf->gpu_va();
+      kargs->block_tables = block_tables_buf->gpu_va();
+      kargs->seq_lens = seq_lens_buf->gpu_va();
+      kargs->max_num_blocks_per_seq = max_blocks;
+      kargs->num_q_heads = num_q_heads;
+      kargs->num_kv_heads = num_kv_heads;
+      kargs->block_size = block_size;
+      kargs->scale = scale;
+
+      fence_pool[0].reset(1);
+      const uint32_t gx = 32U;
+      const uint32_t gy = num_kv_heads * gqa_ratio;
+      const uint32_t gz = batch_size;
+      const uint16_t lx = 32U;
+      const uint16_t ly = static_cast<uint16_t>(gqa_ratio);
+      const uint16_t lz = 1U;
+
+      std::uint64_t fid = queue_pool[0].submit_kernel(
+          pa_hd128_k, kargs_buf->gpu_va(), gx, gy, gz, lx, ly, lz, &fence_pool[0]);
+      assert(fid > 0);
+      assert(fence_pool[0].wait_equal(0, std::chrono::milliseconds(500)));
+
+      // CPU reference verification
+      double max_err = 0.0;
+      for (uint32_t s = 0; s < batch_size; ++s) {
+        const uint32_t cur_seq_len = (s == 0) ? seq_len_0 : seq_len_1;
+        for (uint32_t h_q = 0; h_q < num_q_heads; ++h_q) {
+          const uint32_t h_kv = h_q / gqa_ratio;
+          std::vector<double> scores(cur_seq_len);
+          double m_score = -1e30;
+
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            uint32_t logical_b = t / block_size;
+            uint32_t tok_in_b = t % block_size;
+            int32_t phys_b = bt_ptr[s * max_blocks + logical_b];
+            assert(phys_b >= 0);
+            size_t k_off = (static_cast<size_t>(phys_b) * num_kv_heads * block_size * head_dim)
+                         + (static_cast<size_t>(h_kv) * block_size * head_dim)
+                         + (static_cast<size_t>(tok_in_b) * head_dim);
+
+            double dot = 0.0;
+            size_t q_off = (static_cast<size_t>(s) * num_q_heads * head_dim)
+                         + (static_cast<size_t>(h_q) * head_dim);
+            for (uint32_t d = 0; d < head_dim; ++d) {
+              double q_val = static_cast<double>(f16_to_float(q_ptr[q_off + d]));
+              double k_val = static_cast<double>(f16_to_float(k_cache_ptr[k_off + d]));
+              dot += q_val * k_val;
+            }
+            scores[t] = dot * static_cast<double>(scale);
+            if (scores[t] > m_score) m_score = scores[t];
+          }
+
+          double sum_exp = 0.0;
+          std::vector<double> probs(cur_seq_len);
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            probs[t] = std::exp(scores[t] - m_score);
+            sum_exp += probs[t];
+          }
+          for (uint32_t t = 0; t < cur_seq_len; ++t) {
+            probs[t] /= sum_exp;
+          }
+
+          size_t out_off = (static_cast<size_t>(s) * num_q_heads * head_dim)
+                         + (static_cast<size_t>(h_q) * head_dim);
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            double expected = 0.0;
+            for (uint32_t t = 0; t < cur_seq_len; ++t) {
+              uint32_t logical_b = t / block_size;
+              uint32_t tok_in_b = t % block_size;
+              int32_t phys_b = bt_ptr[s * max_blocks + logical_b];
+              size_t v_off = (static_cast<size_t>(phys_b) * num_kv_heads * block_size * head_dim)
+                           + (static_cast<size_t>(h_kv) * block_size * head_dim)
+                           + (static_cast<size_t>(tok_in_b) * head_dim);
+              double v_val = static_cast<double>(f16_to_float(v_cache_ptr[v_off + d]));
+              expected += probs[t] * v_val;
+            }
+            double actual = static_cast<double>(f16_to_float(out_ptr[out_off + d]));
+            double diff = std::abs(expected - actual);
+            double rel_err = diff / (std::abs(expected) + 0.05);
+            if (rel_err > max_err) max_err = rel_err;
+          }
+        }
+      }
+      assert(max_err <= 1e-3);
+      std::printf("Native PagedAttention GQA FP16 (HD128, B=2, Q=8, KV=2, block=32) Passed: CPU match (max_rel_err = %e)\n", max_err);
+    }
+  }
+
+  // 17. Zero Mesa / Zero Vulkan Guarantee Check
   bool clean_closure = check_no_mesa_in_maps();
   if (!clean_closure) {
     std::fprintf(stderr, "Mesa/Vulkan module detected in process maps!\n");

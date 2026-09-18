@@ -60,6 +60,8 @@ struct AmdgpuNativeKernelModule::State final {
     RopeBf16,
     FlashAttention2F16,
     FlashAttention2F16Hd128,
+    PagedAttentionGqaF16,
+    PagedAttentionGqaF16Hd128,
     FillU32,
   } kind = OperationKind::Unknown;
 };
@@ -290,6 +292,14 @@ AmdgpuNativeExecutionRoute::prepare(const compiler::Kernel& kernel,
     } else {
       kind = AmdgpuNativeKernelModule::State::OperationKind::FlashAttention2F16;
       symbol = "flash_attention_2_f16.kd";
+    }
+  } else if (kernel.name.find("paged_attention") != std::string::npos) {
+    if (kernel.name.find("128") != std::string::npos) {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128;
+      symbol = "paged_attention_gqa_f16_hd128.kd";
+    } else {
+      kind = AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16;
+      symbol = "paged_attention_gqa_f16.kd";
     }
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_FILL_I32_V1 ||
              kernel.name == "fill_u32") {
@@ -944,6 +954,73 @@ bool AmdgpuNativeExecutionRoute::launch(AmdgpuNativeKernelModule& module,
         slot.launch_fence.get());
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_native launch: FlashAttention-2 queue submission failed";
+      return false;
+    }
+  } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16 ||
+             module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128) {
+    if (buffers.size() < 6) {
+      diagnostic = "amdgpu_native launch: PagedAttention requires at least 6 buffer arguments (out, q, k_cache, v_cache, block_tables, seq_lens)";
+      return false;
+    }
+    struct PagedAttentionArgs {
+      std::uint64_t out;
+      std::uint64_t q;
+      std::uint64_t k_cache;
+      std::uint64_t v_cache;
+      std::uint64_t block_tables;
+      std::uint64_t seq_lens;
+      std::uint32_t max_num_blocks_per_seq;
+      std::uint32_t num_q_heads;
+      std::uint32_t num_kv_heads;
+      std::uint32_t block_size;
+      float scale;
+    };
+    const std::size_t kernarg_size = std::max<std::size_t>(
+        module.state()->kernel->kernarg_segment_size(), sizeof(PagedAttentionArgs));
+    kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+    if (!kernarg_alloc.is_valid()) {
+      diagnostic = "amdgpu_native launch: kernarg allocation failed";
+      return false;
+    }
+    std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
+
+    const std::uint32_t num_q_heads = grid_x > 0 ? grid_x : 32U;
+    const std::uint32_t num_kv_heads = grid_y > 0 ? grid_y : 8U;
+    const std::uint32_t batch_size = grid_z > 0 ? grid_z : 1U;
+    const std::uint32_t gqa_ratio = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1U;
+    const std::uint32_t block_size = (element_count >> 16) > 0 ? (element_count >> 16) : 16U;
+    const std::uint32_t max_blocks = (element_count & 0xFFFFU) > 0 ? (element_count & 0xFFFFU) : 64U;
+    const bool is_hd128 = (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128);
+    const float scale = is_hd128 ? 0.0883883476f : 0.125f;
+
+    auto* kargs = static_cast<PagedAttentionArgs*>(kernarg_alloc.cpu_ptr);
+    kargs->out = effective_gpu_vas[0];
+    kargs->q = effective_gpu_vas[1];
+    kargs->k_cache = effective_gpu_vas[2];
+    kargs->v_cache = effective_gpu_vas[3];
+    kargs->block_tables = effective_gpu_vas[4];
+    kargs->seq_lens = effective_gpu_vas[5];
+    kargs->max_num_blocks_per_seq = max_blocks;
+    kargs->num_q_heads = num_q_heads;
+    kargs->num_kv_heads = num_kv_heads;
+    kargs->block_size = block_size;
+    kargs->scale = scale;
+
+    const std::uint16_t lx = 32U;
+    const std::uint16_t ly = static_cast<std::uint16_t>(gqa_ratio);
+    const std::uint16_t lz = 1U;
+    const std::uint32_t gx = 32U;
+    const std::uint32_t gy = num_kv_heads * gqa_ratio;
+    const std::uint32_t gz = batch_size;
+
+    const auto dispatch_id = slot.queue->submit_kernel(
+        *module.state()->kernel,
+        kernarg_alloc.gpu_va,
+        gx, gy, gz,
+        lx, ly, lz,
+        slot.launch_fence.get());
+    if (dispatch_id == 0) {
+      diagnostic = "amdgpu_native launch: PagedAttention queue submission failed";
       return false;
     }
   } else if (module.state()->kind == AmdgpuNativeKernelModule::State::OperationKind::RopeF32 ||
