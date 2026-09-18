@@ -16,6 +16,7 @@
 typedef float float8 __attribute__((ext_vector_type(8)));
 typedef short short16 __attribute__((ext_vector_type(16)));
 typedef short short8 __attribute__((ext_vector_type(8)));
+typedef uint uint8 __attribute__((ext_vector_type(8)));
 
 #ifndef BM
 #define BM 256
@@ -167,21 +168,37 @@ void gemm_wmma(
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE + kf]);
             }
 
+            uint8 b_reg[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint c = warp_n + j * 16 + b_sub_col;
-                short b_raw[16];
-                #pragma unroll
-                for (int step = 0; step < 16; ++step) {
-                    b_raw[step] = lds_b[(kf + step) * LDS_B_STRIDE + c];
-                }
-                uint b_packed[8];
-                #pragma unroll
-                for (int s = 0; s < 8; ++s) {
-                    b_packed[s] = (uint)(ushort)b_raw[2 * s] | ((uint)(ushort)b_raw[2 * s + 1] << 16);
-                }
-                short16 b_frag = *(short16*)b_packed;
+                const uint lds_addr = (uint)(uintptr_t)&lds_b[kf * LDS_B_STRIDE + warp_n + j * 16 + b_sub_col];
+                __asm__ volatile (
+                    "ds_load_u16_d16    %0, %8 offset:0\n"
+                    "ds_load_u16_d16_hi %0, %8 offset:528\n"
+                    "ds_load_u16_d16    %1, %8 offset:1056\n"
+                    "ds_load_u16_d16_hi %1, %8 offset:1584\n"
+                    "ds_load_u16_d16    %2, %8 offset:2112\n"
+                    "ds_load_u16_d16_hi %2, %8 offset:2640\n"
+                    "ds_load_u16_d16    %3, %8 offset:3168\n"
+                    "ds_load_u16_d16_hi %3, %8 offset:3696\n"
+                    "ds_load_u16_d16    %4, %8 offset:4224\n"
+                    "ds_load_u16_d16_hi %4, %8 offset:4752\n"
+                    "ds_load_u16_d16    %5, %8 offset:5280\n"
+                    "ds_load_u16_d16_hi %5, %8 offset:5808\n"
+                    "ds_load_u16_d16    %6, %8 offset:6336\n"
+                    "ds_load_u16_d16_hi %6, %8 offset:6864\n"
+                    "ds_load_u16_d16    %7, %8 offset:7392\n"
+                    "ds_load_u16_d16_hi %7, %8 offset:7920\n"
+                    : "=v"(b_reg[j].s0), "=v"(b_reg[j].s1), "=v"(b_reg[j].s2), "=v"(b_reg[j].s3),
+                      "=v"(b_reg[j].s4), "=v"(b_reg[j].s5), "=v"(b_reg[j].s6), "=v"(b_reg[j].s7)
+                    : "v"(lds_addr)
+                );
+            }
+            __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                short16 b_frag = as_short16(b_reg[j]);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     __asm__ volatile (
