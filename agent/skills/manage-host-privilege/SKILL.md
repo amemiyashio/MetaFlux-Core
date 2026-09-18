@@ -81,10 +81,14 @@ inability to proceed after exhausting both provisioning paths.
    ```
 
    Allowed actions are `check`, `load`, `reload`, `unload`, `logs`,
-   `kmemleak-clear`, `kmemleak-scan`, `kmemleak-read`, and `live`. Module and
+   `kmemleak-clear`, `kmemleak-scan`, `kmemleak-read`, `live`, `dpm-get`,
+   `dpm-set`, `dpm-sclk-set`, `devcoredump-read`, `devcoredump-clear`,
+   `prev-boot-logs`, `gpu-recover`, and `update-helpers`. Module and
    live-test artifacts must resolve under the configured repository root and
-   have their canonical names. The domain workflow retains build, execution,
-   qualification, and evidence ownership.
+   have their canonical names. DPM level accepts only `auto`, `high`, `low`,
+   `manual`, `profile_peak`, and `profile_standard`; sclk index accepts numeric
+   indices. The domain workflow retains build, execution, qualification, and
+   evidence ownership.
 5. If the persistent helpers are absent or need replacement, provision only
    these root-owned objects after validating their repository sources:
 

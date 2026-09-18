@@ -159,10 +159,39 @@ def test_root_helpers_have_closed_command_sets(root: Path) -> None:
         "kmemleak-clear|kmemleak-scan)",
         "kmemleak-read)",
         "live)",
+        "dpm-get)",
+        "dpm-set)",
+        "dpm-sclk-set)",
+        "devcoredump-read)",
+        "devcoredump-clear)",
+        "prev-boot-logs)",
+        "gpu-recover)",
+        "update-helpers)",
     ):
         assert action in driver
     assert "0:600|0:644" in driver
     assert "configuration ownership or mode is invalid" in driver
+
+
+def test_dpm_and_debug_actions(root: Path) -> None:
+    del root
+    assert HOST.driver_command("dpm-get", ())[-1] == "dpm-get"
+    assert HOST.driver_command("dpm-set", ("high",))[-2:] == ("dpm-set", "high")
+    assert HOST.driver_command("dpm-sclk-set", ("2",))[-2:] == ("dpm-sclk-set", "2")
+    assert HOST.driver_command("devcoredump-read", ())[-1] == "devcoredump-read"
+    assert HOST.driver_command("devcoredump-clear", ())[-1] == "devcoredump-clear"
+    assert HOST.driver_command("prev-boot-logs", ())[-1] == "prev-boot-logs"
+    assert HOST.driver_command("gpu-recover", ())[-1] == "gpu-recover"
+    assert HOST.driver_command("update-helpers", ())[-1] == "update-helpers"
+
+    expect_value_error(
+        lambda: HOST.driver_command("dpm-set", ("invalid_level",)),
+        "host-privilege.invalid-dpm-level",
+    )
+    expect_value_error(
+        lambda: HOST.driver_command("dpm-sclk-set", ("invalid_idx",)),
+        "host-privilege.invalid-sclk-index",
+    )
 
 
 def test_no_credential_transport_or_generic_sudo_rule(root: Path) -> None:
@@ -186,6 +215,7 @@ def main() -> int:
         test_driver_module_path_is_project_scoped,
         test_live_path_requires_exact_executable,
         test_driver_actions_reject_extra_or_unknown_arguments,
+        test_dpm_and_debug_actions,
         test_cli_json_error,
         test_root_helpers_have_closed_command_sets,
         test_no_credential_transport_or_generic_sudo_rule,

@@ -26,6 +26,8 @@ PACMAN_HELPER = "/usr/local/libexec/metaflux-pacman-install"
 DRIVER_HELPER = "/usr/local/libexec/metaflux-driver-debug"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 PACKAGE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9@._+-]{0,127}$")
+DPM_LEVELS = {"auto", "high", "low", "manual", "profile_peak", "profile_standard"}
+DPM_SCLK_PATTERN = re.compile(r"^[0-9]{1,2}$")
 DRIVER_ACTION_ARITY = {
     "check": 0,
     "load": 1,
@@ -36,6 +38,14 @@ DRIVER_ACTION_ARITY = {
     "kmemleak-scan": 0,
     "kmemleak-read": 0,
     "live": 1,
+    "dpm-get": 0,
+    "dpm-set": 1,
+    "dpm-sclk-set": 1,
+    "devcoredump-read": 0,
+    "devcoredump-clear": 0,
+    "prev-boot-logs": 0,
+    "gpu-recover": 0,
+    "update-helpers": 0,
 }
 
 
@@ -195,6 +205,28 @@ def driver_command(
             executable=True,
         )
         validated = (str(executable),)
+    elif action == "dpm-set":
+        level = arguments[0]
+        if level not in DPM_LEVELS:
+            raise privilege_error(
+                code="host-privilege.invalid-dpm-level",
+                summary="The requested GPU DPM performance level is invalid.",
+                evidence=(f"level: {level!r}", f"allowed: {sorted(DPM_LEVELS)}"),
+                required_action="Choose one valid performance level from the allowlist.",
+                resume_when="The level argument is in the allowlist.",
+            )
+        validated = (level,)
+    elif action == "dpm-sclk-set":
+        idx = arguments[0]
+        if not DPM_SCLK_PATTERN.fullmatch(idx):
+            raise privilege_error(
+                code="host-privilege.invalid-sclk-index",
+                summary="The requested GPU sclk index must be a numeric integer.",
+                evidence=(f"index: {idx!r}",),
+                required_action="Supply a valid numeric index for pp_dpm_sclk.",
+                resume_when="The sclk index is a numeric integer.",
+            )
+        validated = (idx,)
 
     return (SUDO, "--non-interactive", DRIVER_HELPER, action, *validated)
 

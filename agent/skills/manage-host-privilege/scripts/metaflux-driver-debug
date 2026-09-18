@@ -10,6 +10,12 @@ CAT=/usr/bin/cat
 REALPATH=/usr/bin/realpath
 STAT=/usr/bin/stat
 KMEMLEAK=/sys/kernel/debug/kmemleak
+JOURNALCTL=/usr/bin/journalctl
+CP=/usr/bin/cp
+CHMOD=/usr/bin/chmod
+CHOWN=/usr/bin/chown
+DIRNAME=/usr/bin/dirname
+BASENAME=/usr/bin/basename
 
 fail() {
   printf '%s\n' "metaflux-driver-debug: $*" >&2
@@ -56,6 +62,12 @@ case "$action" in
     [ -x "$CAT" ] || fail "cat is unavailable"
     [ -x "$REALPATH" ] || fail "realpath is unavailable"
     [ -x "$STAT" ] || fail "stat is unavailable"
+    [ -x "$JOURNALCTL" ] || fail "journalctl is unavailable"
+    [ -x "$CP" ] || fail "cp is unavailable"
+    [ -x "$CHMOD" ] || fail "chmod is unavailable"
+    [ -x "$CHOWN" ] || fail "chown is unavailable"
+    [ -x "$DIRNAME" ] || fail "dirname is unavailable"
+    [ -x "$BASENAME" ] || fail "basename is unavailable"
     ;;
   load|reload)
     [ "$#" -eq 1 ] || fail "$action requires one module path"
@@ -92,6 +104,121 @@ case "$action" in
     executable=$(project_file "$1" metaflux_transport_cdev_live_qualification)
     [ -x "$executable" ] || fail "live qualification is not executable"
     exec "$ENV" -i PATH=/usr/bin:/bin "$executable"
+    ;;
+  dpm-get)
+    [ "$#" -eq 0 ] || fail "dpm-get accepts no arguments"
+    found=0
+    for dpm_file in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+      [ -f "$dpm_file" ] || continue
+      found=1
+      card_dir=$("$DIRNAME" "$dpm_file")
+      card_name=$("$BASENAME" "$("$DIRNAME" "$card_dir")")
+      printf '=== GPU [%s] Power DPM State ===\n' "$card_name"
+      printf 'performance_level: %s\n' "$("$CAT" "$dpm_file")"
+      if [ -f "$card_dir/pp_dpm_sclk" ]; then
+        printf 'sclk levels:\n'
+        "$CAT" "$card_dir/pp_dpm_sclk"
+      fi
+      if [ -f "$card_dir/pp_dpm_mclk" ]; then
+        printf 'mclk levels:\n'
+        "$CAT" "$card_dir/pp_dpm_mclk"
+      fi
+      if [ -f "$card_dir/gpu_busy_percent" ]; then
+        printf 'gpu_busy_percent: %s%%\n' "$("$CAT" "$card_dir/gpu_busy_percent")"
+      fi
+    done
+    [ "$found" -eq 1 ] || fail "no DRM card device with power_dpm found"
+    ;;
+  dpm-set)
+    [ "$#" -eq 1 ] || fail "dpm-set requires one level argument"
+    level=$1
+    case "$level" in
+      auto|high|low|manual|profile_peak|profile_standard) ;;
+      *) fail "invalid performance level: must be auto|high|low|manual|profile_peak|profile_standard" ;;
+    esac
+    found=0
+    for dpm_file in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+      [ -f "$dpm_file" ] || continue
+      found=1
+      printf '%s\n' "$level" > "$dpm_file"
+      printf 'set %s to %s\n' "$dpm_file" "$level"
+    done
+    [ "$found" -eq 1 ] || fail "no DRM card device with power_dpm found"
+    ;;
+  dpm-sclk-set)
+    [ "$#" -eq 1 ] || fail "dpm-sclk-set requires one index argument"
+    idx=$1
+    case "$idx" in
+      [0-9]|[0-9][0-9]) ;;
+      *) fail "invalid sclk index: must be numeric" ;;
+    esac
+    found=0
+    for sclk_file in /sys/class/drm/card*/device/pp_dpm_sclk; do
+      [ -f "$sclk_file" ] || continue
+      found=1
+      printf '%s\n' "$idx" > "$sclk_file"
+      printf 'set %s to %s\n' "$sclk_file" "$idx"
+    done
+    [ "$found" -eq 1 ] || fail "no DRM card device with pp_dpm_sclk found"
+    ;;
+  devcoredump-read)
+    [ "$#" -eq 0 ] || fail "devcoredump-read accepts no arguments"
+    found=0
+    for cd_data in /sys/class/devcoredump/devcd*/data; do
+      [ -f "$cd_data" ] || continue
+      found=1
+      printf '=== Device Coredump [%s] ===\n' "$cd_data"
+      "$CAT" "$cd_data"
+    done
+    if [ "$found" -eq 0 ]; then
+      printf 'no device coredump available\n'
+    fi
+    ;;
+  devcoredump-clear)
+    [ "$#" -eq 0 ] || fail "devcoredump-clear accepts no arguments"
+    cleared=0
+    for cd_data in /sys/class/devcoredump/devcd*/data; do
+      [ -f "$cd_data" ] || continue
+      printf '1\n' > "$cd_data" || true
+      printf 'cleared %s\n' "$cd_data"
+      cleared=1
+    done
+    if [ "$cleared" -eq 0 ]; then
+      printf 'no device coredump to clear\n'
+    fi
+    ;;
+  prev-boot-logs)
+    [ "$#" -eq 0 ] || fail "prev-boot-logs accepts no arguments"
+    [ -x "$JOURNALCTL" ] || fail "journalctl is unavailable"
+    exec "$JOURNALCTL" -b -1 -k --no-pager
+    ;;
+  gpu-recover)
+    [ "$#" -eq 0 ] || fail "gpu-recover accepts no arguments"
+    found=0
+    for recover_file in /sys/kernel/debug/dri/*/amdgpu_gpu_recover; do
+      [ -f "$recover_file" ] || continue
+      found=1
+      printf '=== Triggering GPU recovery on [%s] ===\n' "$recover_file"
+      printf '1\n' > "$recover_file" || true
+    done
+    if [ "$found" -eq 0 ]; then
+      fail "amdgpu_gpu_recover debugfs node unavailable"
+    fi
+    ;;
+  update-helpers)
+    [ "$#" -eq 0 ] || fail "update-helpers accepts no arguments"
+    src_dir="$REPOSITORY_ROOT/agent/skills/manage-host-privilege/scripts"
+    src_driver="$src_dir/metaflux-driver-debug"
+    src_pacman="$src_dir/metaflux-pacman-install"
+    [ -f "$src_driver" ] || fail "source driver helper unavailable: $src_driver"
+    [ -f "$src_pacman" ] || fail "source pacman helper unavailable: $src_pacman"
+    "$CP" -f "$src_driver" /usr/local/libexec/metaflux-driver-debug
+    "$CHMOD" 0755 /usr/local/libexec/metaflux-driver-debug
+    "$CHOWN" 0:0 /usr/local/libexec/metaflux-driver-debug
+    "$CP" -f "$src_pacman" /usr/local/libexec/metaflux-pacman-install
+    "$CHMOD" 0755 /usr/local/libexec/metaflux-pacman-install
+    "$CHOWN" 0:0 /usr/local/libexec/metaflux-pacman-install
+    printf 'metaflux root helpers successfully updated from %s\n' "$src_dir"
     ;;
   *)
     fail "unsupported action"

@@ -20,11 +20,15 @@ driver debugging, and later revocation. Repository agents use its Nix-provided
    performs `--sync --needed --noconfirm`. It accepts no package-manager option,
    URL, local package path, or shell fragment.
 2. `metaflux-driver-debug` accepts only `check`, `load`, `reload`, `unload`,
-   `logs`, `kmemleak-clear`, `kmemleak-scan`, `kmemleak-read`, and `live`.
+   `logs`, `kmemleak-clear`, `kmemleak-scan`, `kmemleak-read`, `live`,
+   `dpm-get`, `dpm-set`, `dpm-sclk-set`, `devcoredump-read`, `devcoredump-clear`,
+   `prev-boot-logs`, `gpu-recover`, and `update-helpers`.
    Module actions require a file named `metaflux_core.ko`; `live` requires an
    executable named `metaflux_transport_cdev_live_qualification`. Both must
    resolve under the repository root recorded in the root-owned host
-   configuration.
+   configuration. DPM level accepts an allowlist (`auto`, `high`, `low`,
+   `manual`, `profile_peak`, `profile_standard`) and sclk index accepts numeric
+   indices.
 
 The canonical client, helper, sudoers-template, and regression sources live in
 [$manage-host-privilege](../../agent/skills/manage-host-privilege/SKILL.md) skill.
