@@ -2,7 +2,7 @@
 id: work-item-0.4.0.1
 delivery: 0.4.0.1
 milestone: milestone-0.4.0.0
-status: Active
+status: Complete
 area: performance
 depends_on: []
 updated: 2026-09-18

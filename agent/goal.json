@@ -7,7 +7,7 @@
   },
   "target": {
     "milestone": "milestone-0.4.0.0",
-    "work_item": "work-item-0.4.0.1"
+    "work_item": "work-item-0.4.0.2"
   },
   "objective": "Maximize native AMD Radeon 780M APU (gfx1103) LLM autoregressive decoding throughput through hardware-native W4A16/W8A16 on-chip dequantization, GQA-enabled PagedAttention, and SwiGLU block macro-fusion without application-level modification, with autonomous standing continuation active across planned slices.",
   "references": [],
@@ -17,7 +17,7 @@
       "work_item": "work-item-0.4.0.1",
       "iteration": "iteration-0001",
       "outcome": "Accelerate native AMD 780M narrow-batch LLM decoding throughput via hardware-native W4A16 and W8A16 on-chip dequantization GEMV/GEMM execution.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [],
       "acceptance": [
         "Implement W4A16 and W8A16 bitwise dequantization WMMA/GEMV kernels on physical AMD Radeon 780M APU (/dev/kfd).",
