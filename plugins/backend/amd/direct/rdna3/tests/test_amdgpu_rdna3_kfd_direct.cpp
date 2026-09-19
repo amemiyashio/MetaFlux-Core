@@ -368,8 +368,8 @@ int main() {
 
     for (const char* op_sym : fused_ops) {
       KfdKernel fused_k;
-      status = fused_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                        g_amdgpu_native_kernels_hsaco_size, op_sym);
+      status = fused_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                        g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, op_sym);
       assert(status == AmdgpuStatus::Success);
       assert(fused_k.is_valid());
 
@@ -451,8 +451,8 @@ int main() {
     norm_args->eps = 1e-5f;
 
     KfdKernel rmsnorm_k;
-    status = rmsnorm_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                        g_amdgpu_native_kernels_hsaco_size, "rmsnorm_f32.kd");
+    status = rmsnorm_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                        g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "rmsnorm_f32.kd");
     assert(status == AmdgpuStatus::Success);
     assert(rmsnorm_k.is_valid());
 
@@ -509,8 +509,8 @@ int main() {
       norm_args->eps = 1e-5f;
 
       KfdKernel rmsnorm_f16_k;
-      status = rmsnorm_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                              g_amdgpu_native_kernels_hsaco_size, "rmsnorm_f16.kd");
+      status = rmsnorm_f16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                              g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "rmsnorm_f16.kd");
       assert(status == AmdgpuStatus::Success);
 
       fence_pool[0].reset(1);
@@ -566,8 +566,8 @@ int main() {
       norm_args->eps = 1e-5f;
 
       KfdKernel rmsnorm_bf16_k;
-      status = rmsnorm_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                               g_amdgpu_native_kernels_hsaco_size, "rmsnorm_bf16.kd");
+      status = rmsnorm_bf16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                               g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "rmsnorm_bf16.kd");
       assert(status == AmdgpuStatus::Success);
 
       fence_pool[0].reset(1);
@@ -601,14 +601,14 @@ int main() {
   // 13. Split-K Parallel Reduction for Small-Batch LLM Decode (GEMV & GEMM WMMA + Reduce)
   {
     KfdKernel gemv_k, reduce_k, gemm_split_k;
-    status = gemv_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                    g_amdgpu_native_kernels_hsaco_size, "gemv_split_k.kd");
+    status = gemv_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                    g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemv_split_k.kd");
     assert(status == AmdgpuStatus::Success && gemv_k.is_valid());
-    status = reduce_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                      g_amdgpu_native_kernels_hsaco_size, "split_k_reduce.kd");
+    status = reduce_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                      g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "split_k_reduce.kd");
     assert(status == AmdgpuStatus::Success && reduce_k.is_valid());
-    status = gemm_split_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                          g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_128_split_k.kd");
+    status = gemm_split_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                          g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemm_wmma_128_split_k.kd");
     assert(status == AmdgpuStatus::Success && gemm_split_k.is_valid());
 
     // 13a. GEMV Split-K (M=1, N=4096, K=4096, split_k=16) + Fused SiLU
@@ -797,8 +797,8 @@ int main() {
   // 14. Native Hardware-Accelerated FlashAttention-2 / SDPA Operator Verification
   {
     KfdKernel fa_kernel;
-    status = fa_kernel.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                        g_amdgpu_native_kernels_hsaco_size, "flash_attention_2_f16.kd");
+    status = fa_kernel.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                        g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "flash_attention_2_f16.kd");
     assert(status == AmdgpuStatus::Success && fa_kernel.is_valid());
 
     constexpr uint32_t num_heads = 4;
@@ -943,8 +943,8 @@ int main() {
       }
 
       KfdKernel fa_hd128_kernel;
-      status = fa_hd128_kernel.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                                g_amdgpu_native_kernels_hsaco_size, "flash_attention_2_f16_hd128.kd");
+      status = fa_hd128_kernel.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                                g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "flash_attention_2_f16_hd128.kd");
       assert(status == AmdgpuStatus::Success);
       assert(fa_hd128_kernel.is_valid());
 
@@ -1027,8 +1027,8 @@ int main() {
       rope_args->head_dim = head_dim;
 
       KfdKernel rope_f16_k;
-      status = rope_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "rope_f16.kd");
+      status = rope_f16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "rope_f16.kd");
       assert(status == AmdgpuStatus::Success);
 
       fence_pool[0].reset(1);
@@ -1087,11 +1087,11 @@ int main() {
       kargs->n = n;
 
       KfdKernel add_bf16_k, mul_bf16_k;
-      status = add_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "elementwise_add_bf16.kd");
+      status = add_bf16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "elementwise_add_bf16.kd");
       assert(status == AmdgpuStatus::Success);
-      status = mul_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "elementwise_mul_bf16.kd");
+      status = mul_bf16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "elementwise_mul_bf16.kd");
       assert(status == AmdgpuStatus::Success);
 
       fence_pool[0].reset(1);
@@ -1128,24 +1128,24 @@ int main() {
   // 15. Native On-Chip W4A16 & W8A16 Dequantization GEMV & WMMA GEMM (Milestone 0.4.0.0)
   {
     KfdKernel gemv_w4a16_k, gemv_w8a16_k, wmma_w4a16_k, wmma_w8a16_k, reduce_k;
-    status = gemv_w4a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "gemv_w4a16_split_k.kd");
+    status = gemv_w4a16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemv_w4a16_split_k.kd");
     assert(status == AmdgpuStatus::Success && gemv_w4a16_k.is_valid());
 
-    status = gemv_w8a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "gemv_w8a16_split_k.kd");
+    status = gemv_w8a16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemv_w8a16_split_k.kd");
     assert(status == AmdgpuStatus::Success && gemv_w8a16_k.is_valid());
 
-    status = wmma_w4a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_w4a16.kd");
+    status = wmma_w4a16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemm_wmma_w4a16.kd");
     assert(status == AmdgpuStatus::Success && wmma_w4a16_k.is_valid());
 
-    status = wmma_w8a16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "gemm_wmma_w8a16.kd");
+    status = wmma_w8a16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemm_wmma_w8a16.kd");
     assert(status == AmdgpuStatus::Success && wmma_w8a16_k.is_valid());
 
-    status = reduce_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                       g_amdgpu_native_kernels_hsaco_size, "split_k_reduce.kd");
+    status = reduce_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                       g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "split_k_reduce.kd");
     assert(status == AmdgpuStatus::Success && reduce_k.is_valid());
 
     // 15a. W4A16 GEMV Split-K (M=1, N=4096, K=4096, split_k=16, group_size=128)
@@ -1551,11 +1551,11 @@ int main() {
   // 16. Native PagedAttention Decoding Engine with GQA Head Broadcasting (HD64 and HD128)
   {
     KfdKernel pa_hd64_k, pa_hd128_k;
-    status = pa_hd64_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                       g_amdgpu_native_kernels_hsaco_size, "paged_attention_gqa_f16.kd");
+    status = pa_hd64_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                       g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "paged_attention_gqa_f16.kd");
     assert(status == AmdgpuStatus::Success && pa_hd64_k.is_valid());
-    status = pa_hd128_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                        g_amdgpu_native_kernels_hsaco_size, "paged_attention_gqa_f16_hd128.kd");
+    status = pa_hd128_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                        g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "paged_attention_gqa_f16_hd128.kd");
     assert(status == AmdgpuStatus::Success && pa_hd128_k.is_valid());
 
     struct PagedAttentionArgs {
@@ -1871,8 +1871,8 @@ int main() {
     // A. Native Fused Gate+Up GEMV (FP16 Decode Phase)
     {
       KfdKernel swiglu_f16_k;
-      assert(swiglu_f16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                           g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
+      assert(swiglu_f16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                           g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
              AmdgpuStatus::Success);
 
       const uint32_t K = 2048U;
@@ -1949,8 +1949,8 @@ int main() {
     // B. Native Fused Gate+Up GEMV (BF16 Decode Phase)
     {
       KfdKernel swiglu_bf16_k;
-      assert(swiglu_bf16_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                            g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_bf16.kd") ==
+      assert(swiglu_bf16_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                            g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "swiglu_gemv_bf16.kd") ==
              AmdgpuStatus::Success);
 
       const uint32_t K = 2048U;
@@ -2027,8 +2027,8 @@ int main() {
     // C. Native Macro-Fused SwiGLU FFN Block Kernel (Zero DRAM writeout)
     {
       KfdKernel ffn_macro_k;
-      assert(ffn_macro_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                          g_amdgpu_native_kernels_hsaco_size, "swiglu_ffn_macro_f16.kd") ==
+      assert(ffn_macro_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                          g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "swiglu_ffn_macro_f16.kd") ==
              AmdgpuStatus::Success);
 
       const uint32_t K = 1024U;
@@ -2122,8 +2122,8 @@ int main() {
     // D. Native Fused GEMV + RoPE In-Register Epilogue
     {
       KfdKernel gemv_rope_k;
-      assert(gemv_rope_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                          g_amdgpu_native_kernels_hsaco_size, "gemv_rope_f16.kd") ==
+      assert(gemv_rope_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                          g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemv_rope_f16.kd") ==
              AmdgpuStatus::Success);
 
       const uint32_t K = 2048U;
@@ -2224,11 +2224,11 @@ int main() {
     {
       KfdKernel swiglu_k;
       KfdKernel gemv_k;
-      assert(swiglu_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                       g_amdgpu_native_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
+      assert(swiglu_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                       g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "swiglu_gemv_f16.kd") ==
              AmdgpuStatus::Success);
-      assert(gemv_k.load_from_memory(device, g_amdgpu_native_kernels_hsaco,
-                                     g_amdgpu_native_kernels_hsaco_size, "gemv_split_k.kd") ==
+      assert(gemv_k.load_from_memory(device, g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                                     g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size, "gemv_split_k.kd") ==
              AmdgpuStatus::Success);
 
       const uint32_t K = 2048U;

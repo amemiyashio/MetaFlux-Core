@@ -39383,6 +39383,3 @@ inline constexpr unsigned char g_amdgpu_rdna3_kfd_direct_kernels_hsaco[629984] =
 };
 
 #endif // METAFLUX_BACKEND_AMDGPU_RDNA3_KFD_DIRECT_KERNELS_BLOB_HPP
-
-inline constexpr std::size_t g_amdgpu_native_kernels_hsaco_size = g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size;
-inline constexpr const unsigned char* g_amdgpu_native_kernels_hsaco = g_amdgpu_rdna3_kfd_direct_kernels_hsaco;

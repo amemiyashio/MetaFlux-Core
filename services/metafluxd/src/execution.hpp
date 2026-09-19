@@ -24,7 +24,6 @@ enum class BackendKind : std::uint32_t {
   Cpu = 1,
   Vulkan = 2,
   AmdgpuRdna3KfdDirect = 3,
-  AmdgpuNative = 3,
 };
 
 [[nodiscard]] std::string_view backend_kind_name(BackendKind kind) noexcept;

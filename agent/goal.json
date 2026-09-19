@@ -1,29 +1,59 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0043",
+  "epoch": "epoch-0044",
   "batch": {
     "id": "batch-0001",
     "status": "integrated"
   },
   "target": {
-    "milestone": "milestone-0.4.1.0",
-    "work_item": "work-item-0.4.1.1"
+    "milestone": "milestone-0.4.0.0",
+    "work_item": "work-item-0.4.0.3"
   },
-  "objective": "Restructure AMD GPU backend into plugins/backend/amd/direct/rdna3/ hierarchy as amdgpu_rdna3_kfd_direct to isolate direct/unified/compat execution paradigms and RDNA3 hardware-native acceleration, verified across the full test suite.",
+  "objective": "Maximize native AMD Radeon 780M APU (gfx1103) LLM autoregressive decoding throughput through hardware-native W4A16/W8A16 on-chip dequantization, GQA-enabled PagedAttention, and SwiGLU block macro-fusion via amdgpu_rdna3_kfd_direct without application-level modification, with autonomous standing continuation active across planned slices.",
   "references": [],
   "lanes": [
     {
-      "id": "lane-rdna3-kfd-direct-architecture",
-      "work_item": "work-item-0.4.1.1",
+      "id": "lane-w4a16-dequantization",
+      "work_item": "work-item-0.4.0.1",
       "iteration": "iteration-0001",
-      "outcome": "Restructure AMD backend into plugins/backend/amd/direct/rdna3/ and establish amdgpu_rdna3_kfd_direct component, CMake target, and C++ namespace.",
+      "outcome": "Accelerate native AMD 780M narrow-batch LLM decoding throughput via hardware-native W4A16 and W8A16 on-chip dequantization GEMV/GEMM execution.",
       "status": "integrated",
       "depends_on": [],
       "acceptance": [
-        "Migrate plugins/backend/amdgpu_native/ to plugins/backend/amd/direct/rdna3/.",
-        "Establish metaflux_backend_amdgpu_rdna3_kfd_direct CMake target and metaflux::backend::amdgpu_rdna3_kfd_direct C++ namespace.",
-        "Validate component graph integrity via tools/check-component-graph.py.",
-        "Verify 100% test pass rate across unit tests and hardware benchmarks."
+        "Implement W4A16 and W8A16 bitwise dequantization WMMA/GEMV kernels on physical AMD Radeon 780M APU (/dev/kfd).",
+        "Sustain sub-microsecond zero-syscall launch latency on KFD HSA user-space queues for dequantized kernel dispatches.",
+        "Achieve > 3x memory-bandwidth scaling over FP16 during narrow-batch single-token decoding.",
+        "Verify numerical correctness against CPU and PyTorch reference models across FP16, INT8, and INT4 formats."
+      ]
+    },
+    {
+      "id": "lane-paged-attention-gqa",
+      "work_item": "work-item-0.4.0.2",
+      "iteration": "iteration-0002",
+      "outcome": "Eliminate KV Cache fragmentation and accelerate attention decoding via PagedAttention block tables and GQA broadcasting.",
+      "status": "integrated",
+      "depends_on": [
+        "lane-w4a16-dequantization"
+      ],
+      "acceptance": [
+        "Implement PagedAttention decoding kernel with discrete physical block-table indexing on /dev/kfd.",
+        "Implement GQA shared LDS tile broadcasting for asymmetric Q/KV head ratios.",
+        "Verify numerical parity against dense FlashAttention-2 outputs."
+      ]
+    },
+    {
+      "id": "lane-swiglu-macro-fusion",
+      "work_item": "work-item-0.4.0.3",
+      "iteration": "iteration-0003",
+      "outcome": "Eliminate intermediate activation DRAM roundtrips via in-register/LDS SwiGLU macro-fusion and multi-packet doorbell coalescing.",
+      "status": "integrated",
+      "depends_on": [
+        "lane-paged-attention-gqa"
+      ],
+      "acceptance": [
+        "Fuse Gate and Up GEMM evaluations with elementwise SiLU multiplication in on-chip LDS/registers.",
+        "Stream intermediate activation directly into Down projection without intermediate DRAM writeout.",
+        "Verify 100% green test regression across the full verification suite."
       ]
     }
   ]

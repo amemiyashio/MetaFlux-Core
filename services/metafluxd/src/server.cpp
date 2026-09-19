@@ -1383,9 +1383,9 @@ struct Object final {
   std::unique_ptr<VulkanKernelModule> vulkan_module;
   bool vulkan_preparation_failed = false;
   std::string vulkan_diagnostic;
-  std::unique_ptr<AmdgpuNativeKernelModule> amdgpu_native_module;
-  bool amdgpu_native_preparation_failed = false;
-  std::string amdgpu_native_diagnostic;
+  std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule> amdgpu_rdna3_kfd_direct_module;
+  bool amdgpu_rdna3_kfd_direct_preparation_failed = false;
+  std::string amdgpu_rdna3_kfd_direct_diagnostic;
   uint32_t kernel_operation = 0U;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   mf_backend_memory_v1 cdev_backend_memory = 0U;
@@ -1588,7 +1588,7 @@ private:
   mf_registry_view_id_v1 view_id_{};
   std::shared_ptr<CpuExecutionEngine> execution_;
   std::shared_ptr<VulkanExecutionRoute> vulkan_route_;
-  std::shared_ptr<AmdgpuNativeExecutionRoute> amdgpu_native_route_;
+  std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> amdgpu_rdna3_kfd_direct_route_;
   BackendKind backend_kind_ = BackendKind::Cpu;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   const mf_backend_api_v1* cdev_backend_api_ = nullptr;
@@ -3114,14 +3114,14 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (module->prepared_module == nullptr) {
     return MF_SHARED_MALFORMED;
   }
-#if METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
-  if (amdgpu_native_route_ == nullptr) {
-    amdgpu_native_route_ = global_amdgpu_native_execution_route();
+#if METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+  if (amdgpu_rdna3_kfd_direct_route_ == nullptr) {
+    amdgpu_rdna3_kfd_direct_route_ = global_amdgpu_rdna3_kfd_direct_execution_route();
   }
-  if (amdgpu_native_route_ != nullptr &&
-      module->amdgpu_native_module != nullptr &&
-      module->amdgpu_native_module->dispatchable()) {
-    std::vector<AmdgpuNativeLaunchBuffer> launch_buffers;
+  if (amdgpu_rdna3_kfd_direct_route_ != nullptr &&
+      module->amdgpu_rdna3_kfd_direct_module != nullptr &&
+      module->amdgpu_rdna3_kfd_direct_module->dispatchable()) {
+    std::vector<AmdgpuRdna3KfdDirectLaunchBuffer> launch_buffers;
     launch_buffers.reserve(arguments.size());
     std::vector<std::uint32_t> scalar_storage;
     scalar_storage.reserve(arguments.size());
@@ -3129,28 +3129,28 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     for (const auto& argument : arguments) {
       if (const auto* buffer = std::get_if<backend::cpu::BufferArgument>(&argument)) {
         launch_buffers.push_back(
-            AmdgpuNativeLaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
+            AmdgpuRdna3KfdDirectLaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
                                      buffer->words.size() * sizeof(std::uint32_t), buffer->writable});
       } else if (const auto* scalar = std::get_if<std::uint32_t>(&argument)) {
         element_count = *scalar;
         scalar_storage.push_back(*scalar);
-        launch_buffers.push_back(AmdgpuNativeLaunchBuffer{
+        launch_buffers.push_back(AmdgpuRdna3KfdDirectLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       } else if (const auto* f32_scalar = std::get_if<backend::cpu::Float32Argument>(&argument)) {
         scalar_storage.push_back(f32_scalar->bits);
-        launch_buffers.push_back(AmdgpuNativeLaunchBuffer{
+        launch_buffers.push_back(AmdgpuRdna3KfdDirectLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       }
     }
     std::string native_diagnostic;
-    if (amdgpu_native_route_->launch(*module->amdgpu_native_module, launch_buffers, element_count,
+    if (amdgpu_rdna3_kfd_direct_route_->launch(*module->amdgpu_rdna3_kfd_direct_module, launch_buffers, element_count,
                                      dimensions.grid_x, dimensions.grid_y, 1U,
                                      dimensions.block_x, dimensions.block_y, 1U,
                                      native_diagnostic)) {
       memory_active = true;
       if (trace_execution_) {
         std::fprintf(stderr,
-                     "MF_AMDGPU_NATIVE_EXECUTION pid=%ld session=%llu request=%llu module=%llu "
+                     "MF_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION pid=%ld session=%llu request=%llu module=%llu "
                      "generation=%llu operation=%u status=complete\n",
                      static_cast<long>(credentials_.pid),
                      static_cast<unsigned long long>(process_session_id_),
@@ -3161,7 +3161,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       return MF_SHARED_SUCCESS;
     }
-    std::cerr << "metafluxd: amdgpu_native launch failed diagnostic=" << native_diagnostic << '\n';
+    std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct launch failed diagnostic=" << native_diagnostic << '\n';
   }
 #endif
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
@@ -3340,27 +3340,27 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         module_object->kernel_operation = loaded_artifact->kernel_operation;
       }
     }
-#if METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
-    if (amdgpu_native_route_ == nullptr) {
-      amdgpu_native_route_ = global_amdgpu_native_execution_route();
+#if METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+    if (amdgpu_rdna3_kfd_direct_route_ == nullptr) {
+      amdgpu_rdna3_kfd_direct_route_ = global_amdgpu_rdna3_kfd_direct_execution_route();
     }
-    if (amdgpu_native_route_ != nullptr && module_object != nullptr &&
+    if (amdgpu_rdna3_kfd_direct_route_ != nullptr && module_object != nullptr &&
         resolve(result_id, result_generation, ObjectKind::kModule,
                 module_object) == MF_SHARED_SUCCESS &&
-        module_object->amdgpu_native_module == nullptr &&
-        !module_object->amdgpu_native_preparation_failed) {
+        module_object->amdgpu_rdna3_kfd_direct_module == nullptr &&
+        !module_object->amdgpu_rdna3_kfd_direct_preparation_failed) {
       std::string native_diagnostic;
-      module_object->amdgpu_native_module =
-          amdgpu_native_route_->prepare(*parsed.kernel, module_object->kernel_operation, native_diagnostic);
-      if (module_object->amdgpu_native_module != nullptr) {
-        backend_kind_ = BackendKind::AmdgpuNative;
-        std::cerr << "metafluxd: amdgpu_native route prepared artifact entry="
-                  << module_object->amdgpu_native_module->entry_point() << '\n';
+      module_object->amdgpu_rdna3_kfd_direct_module =
+          amdgpu_rdna3_kfd_direct_route_->prepare(*parsed.kernel, module_object->kernel_operation, native_diagnostic);
+      if (module_object->amdgpu_rdna3_kfd_direct_module != nullptr) {
+        backend_kind_ = BackendKind::AmdgpuRdna3KfdDirect;
+        std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct route prepared artifact entry="
+                  << module_object->amdgpu_rdna3_kfd_direct_module->entry_point() << '\n';
       } else {
-        module_object->amdgpu_native_preparation_failed = true;
-        module_object->amdgpu_native_diagnostic = std::move(native_diagnostic);
-        std::cerr << "metafluxd: amdgpu_native route preparation deferred diagnostic="
-                  << module_object->amdgpu_native_diagnostic << '\n';
+        module_object->amdgpu_rdna3_kfd_direct_preparation_failed = true;
+        module_object->amdgpu_rdna3_kfd_direct_diagnostic = std::move(native_diagnostic);
+        std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct route preparation deferred diagnostic="
+                  << module_object->amdgpu_rdna3_kfd_direct_diagnostic << '\n';
       }
     }
 #endif

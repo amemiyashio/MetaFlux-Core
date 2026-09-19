@@ -81,14 +81,6 @@ private:
   friend std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route();
 };
 
-// Aliases for seamless integration
-using AmdgpuNativeKernelModule = AmdgpuRdna3KfdDirectKernelModule;
-using AmdgpuNativeLaunchBuffer = AmdgpuRdna3KfdDirectLaunchBuffer;
-using AmdgpuNativeExecutionRoute = AmdgpuRdna3KfdDirectExecutionRoute;
-inline std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_native_execution_route() {
-  return global_amdgpu_rdna3_kfd_direct_execution_route();
-}
-
 } // namespace metaflux::service
 
 #endif // METAFLUX_SERVICE_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION_HPP

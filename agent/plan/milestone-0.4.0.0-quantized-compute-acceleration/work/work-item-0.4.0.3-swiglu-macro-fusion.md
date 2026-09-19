@@ -30,7 +30,7 @@ and multi-packet AQL macro-batching without application-level modification.
 
 ## Work
 
-- [x] Implement fused SwiGLU macro-kernel or pipelined on-chip reduction in `amdgpu_native_kernels.cl`.
+- [x] Implement fused SwiGLU macro-kernel or pipelined on-chip reduction in `amdgpu_rdna3_kfd_direct_kernels.cl`.
 - [x] Implement QKV projection + RoPE in-register epilogue fusion.
 - [x] Wire SwiGLU macro-fusion execution in `services/metafluxd/` native execution route.
 - [x] Validate end-to-end multi-layer Transformer block throughput on physical 780M hardware.
