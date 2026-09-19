@@ -347,3 +347,18 @@ activations/output on GTT): K=1024 latency drops 0.841 -> 0.671 ms
 (-20.2 percent) and K=2048 drops 2.807 -> 2.015 ms (-28.2 percent),
 throughput +27/+33 percent, bit-exact verified - cross-workgroup weight
 reuse is exactly what the carveout-only L2 serves in LLM-decode FFN.
+
+### Seventh-pass cautionary record (invalid fast launch)
+
+A tempting "geometry drift" win was hunted down and rejected: launching
+the 128x128 kernel with a 256-tile grid mapping and 512-thread workgroups
+measures 17.2-17.8 TFLOP/s at 8192^3 but is INVALID - the last output
+tile is never written. The official full bit-exact verification fails
+deterministically at [8191,8191] (gpu=0), and an element probe on the
+experimental harness that had "passed" confirmed the same zeros: its
+verification loop had a hole that masked the missing tile. With its
+correct 128-geometry the small kernel is genuinely slower than the
+256x256 pingpong under the operands placement (6.9 vs 10.3+ TFLOP/s).
+The standing FP16 record remains 10.597 TFLOP/s (operands placement,
+pingpong kernel, bit-exact). Lesson recorded: throughput numbers from a
+harness whose verification has ever been weakened are not winners.

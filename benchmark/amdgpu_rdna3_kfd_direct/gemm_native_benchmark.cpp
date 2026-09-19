@@ -112,8 +112,12 @@ bool run_benchmark_for_shape(
                                   : pool.allocate_shared_host(f16_bytes);
   auto buf_b = g_operand_carveout ? pool.allocate_gpu_local(f16_bytes)
                                   : pool.allocate_shared_host(f16_bytes);
+  /* C stays on host GTT whenever the host reads it back for verification:
+   * carveout is GPU-L2 write-back cached, so a CPU read right after a
+   * dispatch can observe stale tail lines (the deterministic last-tile
+   * verification failure). Operands mode proved equal-or-faster anyway. */
   auto buf_c = (g_operand_carveout && g_pool_mode == GemmPoolMode::Carveout)
-                   ? pool.allocate_gpu_local(f32_bytes)
+                   ? pool.allocate_shared_host(f32_bytes)
                    : pool.allocate_shared_host(f32_bytes);
   auto kernarg_buf = pool.allocate_kernarg(sizeof(GemmArgs));
 
@@ -531,7 +535,12 @@ int main(int argc, char** argv) {
         use_bigtile = true;
       }
     } else {
-      // Adaptive dispatch: small shapes (M <= 1024 or N <= 1024) use 128x128 when available
+      // Adaptive dispatch: small shapes (M <= 1024 or N <= 1024) use 128x128
+      // when available. (A tested hypothesis that the optimum flips to the
+      // 128x128 kernel under an L2 operand pool was REFUTED: with its correct
+      // 128-geometry the small kernel measures 6.9 TFLOP/s on the carveout
+      // versus 10.3+ for the 256x256 pingpong, and the seemingly faster
+      // 512-block variant is invalid - see the NOTE at the selection site.)
       if ((shape.m <= 1024 || shape.n <= 1024 || shape.m % 256 != 0 || shape.n % 256 != 0) &&
           have_small && shape.m % 128 == 0 && shape.n % 128 == 0 && shape.k % 32 == 0) {
         use_small = true;
@@ -546,6 +555,11 @@ int main(int argc, char** argv) {
     }
 
     const KfdKernel& selected = use_bk64 ? kernel_bk64 : (use_pingpong ? kernel_pingpong : (use_bigtile ? kernel_bigtile : (use_small ? kernel_small : kernel)));
+    /* NOTE: launching this 128x128 kernel with a 256-tile grid mapping and
+     * 512-thread workgroups measures ~17 TFLOP/s but is INVALID: the last
+     * output tile is never written (deterministic bit-exact failure at
+     * [8191,8191]; an experimental harness's verification hole masked it).
+     * Do not wire that launch in without fixing the tile coverage. */
     const uint32_t sel_tile_m = (use_bk64 || use_pingpong || use_bigtile) ? 256 : (use_small ? 128 : tile_m);
     const uint32_t sel_tile_n = (use_bk64 || use_pingpong || use_bigtile) ? 256 : (use_small ? 128 : tile_n);
     const uint16_t sel_block_x = static_cast<uint16_t>((use_bk64 || use_pingpong || use_bigtile) ? 512 : (use_small ? 256 : block_x));
