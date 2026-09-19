@@ -1099,6 +1099,7 @@ def run_corpus(
                 "METAFLUX_MODE": "managed",
                 "METAFLUX_SOCKET": str(socket_path),
                 "METAFLUX_CPU_EXECUTION_MODE": execution_mode,
+                "METAFLUX_AMDGPU_NATIVE_EXECUTION": "0",
                 "METAFLUX_TRACE_STUBS": "1",
                 "METAFLUX_TRACE_EXECUTION": "1",
                 "LD_LIBRARY_PATH": str(provider_dir)

@@ -22,7 +22,7 @@ import workflow_state as ws
 
 class RuleLoadingTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="metaflux-rule-loading-")
+        self.temp = tempfile.TemporaryDirectory(prefix="metaflux-rule-loading-", ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "repository"
         self.base = fixture.fixture(self.root)

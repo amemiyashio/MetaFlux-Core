@@ -1,0 +1,12 @@
+add_executable(metaflux_backend_amdgpu_rdna3_kfd_direct_test test_amdgpu_rdna3_kfd_direct.cpp)
+target_link_libraries(
+  metaflux_backend_amdgpu_rdna3_kfd_direct_test
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+metaflux_configure_target(metaflux_backend_amdgpu_rdna3_kfd_direct_test CXX)
+
+add_test(NAME metaflux.backend.amdgpu_rdna3_kfd_direct.runtime COMMAND metaflux_backend_amdgpu_rdna3_kfd_direct_test)
+set_tests_properties(
+  metaflux.backend.amdgpu_rdna3_kfd_direct.runtime
+  PROPERTIES LABELS "unit;backend;amdgpu_rdna3_kfd_direct" SKIP_RETURN_CODE 77
+)

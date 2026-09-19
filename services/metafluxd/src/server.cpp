@@ -2,7 +2,7 @@
 
 #include "execution.hpp"
 #include "vulkan_execution.hpp"
-#include "amdgpu_native_execution.hpp"
+#include "amdgpu_rdna3_kfd_direct_execution.hpp"
 
 #include "metaflux/backend/cpu.h"
 #include "metaflux/client/fastpath.h"

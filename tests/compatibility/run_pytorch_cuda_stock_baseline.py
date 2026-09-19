@@ -497,7 +497,11 @@ def run_pinned_baseline(
             socket_path = root / f"metafluxd-{label}.sock"
             run_environment = environment.copy()
             run_environment.update(
-                {"METAFLUX_SOCKET": str(socket_path), "METAFLUX_CPU_EXECUTION_MODE": mode}
+                {
+                    "METAFLUX_SOCKET": str(socket_path),
+                    "METAFLUX_CPU_EXECUTION_MODE": mode,
+                    "METAFLUX_AMDGPU_NATIVE_EXECUTION": "0",
+                }
             )
             daemon = subprocess.Popen(
                 [str(daemon_path), "--socket", str(socket_path)],

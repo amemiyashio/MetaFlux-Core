@@ -21,7 +21,7 @@ add_executable(
   src/main.cpp
   src/server.cpp
   src/vulkan_execution.cpp
-  src/amdgpu_native_execution.cpp
+  src/amdgpu_rdna3_kfd_direct_execution.cpp
 )
 target_compile_definitions(
   metafluxd
@@ -50,14 +50,14 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
 endif()
 
 option(
-  METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION
-  "Route daemon kernels to a native AMD GPU compute device over /dev/kfd"
+  METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+  "Route daemon kernels to an AMD GPU RDNA3 compute device over /dev/kfd direct driver"
   ON
 )
-if(METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION)
-  if(TARGET MetaFlux::AmdgpuNativeBackend)
-    target_link_libraries(metafluxd PRIVATE MetaFlux::AmdgpuNativeBackend)
-    target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_AMDGPU_NATIVE_EXECUTION=1)
+if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION)
+  if(TARGET MetaFlux::AmdgpuRdna3KfdDirectBackend)
+    target_link_libraries(metafluxd PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend)
+    target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION=1)
   endif()
 endif()
 

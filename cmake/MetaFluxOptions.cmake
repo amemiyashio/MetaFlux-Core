@@ -20,8 +20,8 @@ option(
   OFF
 )
 option(
-  METAFLUX_BUILD_AMDGPU_NATIVE_BACKEND
-  "Build the native Mesa-free AMD GPU KFD backend runtime"
+  METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND
+  "Build the native Mesa-free AMD GPU RDNA3 KFD direct backend runtime"
   ON
 )
 option(METAFLUX_BUILD_TESTS "Build MetaFlux tests when BUILD_TESTING is enabled" ON)

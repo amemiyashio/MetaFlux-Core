@@ -4,8 +4,8 @@
  "target": "sm_70",
  "digest_algorithm": "sha256",
  "aggregate_definition": "sha256 of UTF-8 id, NUL, fixture sha256, LF in lexical id order",
- "corpus_sha256": "b81a8a866dc8908afa824b2c557a25066c88154c7cd7acd9588793c1534e8bc1",
- "forms_sha256": "f5a2ee9fd36321101b9dece141b2e9b50d14b6419ba827e1a8d756bcba3a58f4",
+ "corpus_sha256": "a28ea3b5d6451288297399b7e0d552c8ef7cc8108eaa499952aa06cc09432e42",
+ "forms_sha256": "08df6b5e8502823b4395cee475e85b4a05c05baf6b46d054ebd1ab98a7b79f29",
  "fixtures": [
   {
    "id": "edge-2d-specials",
@@ -43,6 +43,18 @@
     "ret"
    ],
    "oracle": "-7 is exact, -16777217 rounds to even -16777216, and INT_MIN remains exact"
+  },
+  {
+   "id": "edge-expf-rounding",
+   "path": "fixtures/edge-expf-rounding.ptx",
+   "classes": [
+    "edge"
+   ],
+   "forms": [
+    "extern-call-expf-f32"
+   ],
+   "oracle": "23 independently rounded 150-digit decimal exponential references embedded in the fixture; finite 2 ULP accuracy and explicit zero/infinity/NaN classification; bit-exact CPU mode agreement",
+   "sha256": "384d76dfd3d787c9bb66ca9d3eb59276ff9ca566a40b6d09ead6cf89b1eec417"
   },
   {
    "id": "edge-fp-rn",
@@ -103,6 +115,42 @@
    "oracle": "0xffffffff + 2 wraps to 1"
   },
   {
+   "id": "exp-f32",
+   "path": "fixtures/exp-f32.ptx",
+   "classes": [
+    "positive"
+   ],
+   "forms": [
+    "extern-call-expf-f32"
+   ],
+   "oracle": "independent exponential golden values; bit-exact across CPU execution modes",
+   "sha256": "450c80c88bd8bf23339733fddb256e6769bbb38e70202dec2aac4321bb3217aa"
+  },
+  {
+   "id": "exp-f64",
+   "path": "fixtures/exp-f64.ptx",
+   "sha256": "c672a133fb53ac123bef4d7b68dfbb0c74c975f51ab1d19a6b2994c2ffcbc469",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-u32",
+    "mov-special-u32",
+    "mad-lo-u32",
+    "setp-ge-u32",
+    "bra-predicate",
+    "mul-wide-u32",
+    "add-u64-global-address",
+    "ld-global-f64",
+    "extern-call-exp-f64",
+    "st-global-f64",
+    "ret"
+   ],
+   "oracle": "independent correctly-rounded binary64 natural exponential references; finite 2 ULP accuracy and explicit zero/infinity/NaN classification; bit-exact CPU mode agreement"
+  },
+  {
    "id": "malformed-barrier-id",
    "path": "fixtures/malformed-barrier-id.ptx",
    "sha256": "7ca5b2b665ecdcb7fba6e12ed4db6daee5bfad1d2daa4c6190ba956e61520144",
@@ -113,6 +161,18 @@
     "bar-sync-0"
    ],
    "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION"
+  },
+  {
+   "id": "malformed-expf-missing-semicolon",
+   "path": "fixtures/malformed-expf-missing-semicolon.ptx",
+   "classes": [
+    "malformed"
+   ],
+   "forms": [
+    "extern-call-expf-f32"
+   ],
+   "stable_diagnostic": "MF_PTX_SYNTAX",
+   "sha256": "a12700cc4a5442774a4b1bb43f63d4c3161d2021ab594040d41dd6dbc581d865"
   },
   {
    "id": "malformed-missing-semicolon",
@@ -163,6 +223,24 @@
    "oracle": "bounded 1D modulo-u32 Add with inactive tail threads"
   },
   {
+   "id": "positive-bf16-forms",
+   "path": "fixtures/positive-bf16-forms.ptx",
+   "sha256": "ead4cc0fd31f49ae67b1269e7d832159b7ce9b04742803b11beb4466e350ccf0",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-global-u16",
+    "cvt-rn-f32-bf16",
+    "cvt-rn-bf16-f32",
+    "st-global-u16",
+    "ret"
+   ],
+   "oracle": "u16 load, BF16 conversion round-trip, and u16 store"
+  },
+  {
    "id": "positive-convert-predicate",
    "path": "fixtures/positive-convert-predicate.ptx",
    "sha256": "c8c18e2309355c2487ea4c4d51b5b5482ad65aa12036c00843ea3ff4b29f927f",
@@ -184,6 +262,33 @@
     "ret"
    ],
    "oracle": "golden conversion bits plus true, false, and negated store guards"
+  },
+  {
+   "id": "positive-float-select",
+   "path": "fixtures/positive-float-select.ptx",
+   "sha256": "148d97e7602d3235abdb99553009d0a9a8177dbb4203f14a275a34e0d0b1a7a6",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-u32",
+    "mov-special-u32",
+    "mad-lo-u32",
+    "mov-immediate-u32",
+    "setp-ge-u32",
+    "bra-predicate",
+    "mul-wide-u32",
+    "add-u64-global-address",
+    "add-u32",
+    "ld-global-f32",
+    "setp-lt-f32",
+    "selp-f32",
+    "st-global-f32",
+    "ret"
+   ],
+   "oracle": "per-thread binary32 maximum of two adjacent loaded values selected with selp.f32"
   },
   {
    "id": "positive-fp-forms",
@@ -235,6 +340,23 @@
    "oracle": "independent modulo-2^32 arithmetic, immediate move, signed comparison/select, and two's-complement abs including INT_MIN"
   },
   {
+   "id": "positive-multiply-hi",
+   "path": "fixtures/positive-multiply-hi.ptx",
+   "sha256": "229c1d2080525f3d9b5a63dc0c850da443f178cd452200c01aa804186b5137b0",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-u32",
+    "mul-hi-u32",
+    "st-global-u32",
+    "ret"
+   ],
+   "oracle": "independent high-32 product bits including 0xffffffff*2, 0xffffffff*0xffffffff, and 0x80000000*2"
+  },
+  {
    "id": "positive-shared-barrier",
    "path": "fixtures/positive-shared-barrier.ptx",
    "sha256": "fdf33304ea4dd6cf521c948d107e7449da7401f195d0dd57aa1b639901cad896",
@@ -263,6 +385,56 @@
    "oracle": "four threads publish 1..4 then read the reversed CTA-shared indices after barrier"
   },
   {
+   "id": "positive-u16-forms",
+   "path": "fixtures/positive-u16-forms.ptx",
+   "sha256": "7ca47e2b9a62cdaba4b61c8ee91fbd141cd7fae090e5a61ccbc19bf847915f28",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-global-u16",
+    "cvt-rn-f32-u16",
+    "cvt-rn-u16-f32",
+    "st-global-u16",
+    "ret"
+   ],
+   "oracle": "u16 load, FP16 conversion round-trip, and u16 store"
+  },
+  {
+   "id": "sigmoid-f64",
+   "path": "fixtures/sigmoid-f64.ptx",
+   "sha256": "915c2747a4080c54271bef4ec46182987f880e6ddecac4e15ba146d069482482",
+   "classes": [
+    "positive",
+    "edge"
+   ],
+   "forms": [
+    "ld-param-u64",
+    "ld-param-f64",
+    "ld-param-u32",
+    "mov-special-u32",
+    "mad-lo-u32",
+    "setp-ge-u32",
+    "bra-predicate",
+    "mul-wide-u32",
+    "add-u64-global-address",
+    "ld-global-f64",
+    "mov-immediate-u32",
+    "cvt-rn-f64-u32",
+    "sub-rn-f64",
+    "extern-call-exp-f64",
+    "add-rn-f64",
+    "div-rn-f64",
+    "mul-rn-f64",
+    "sqrt-rn-f64",
+    "st-global-f64",
+    "ret"
+   ],
+   "oracle": "exact per-operation binary64 composition 1/(1+exp(-x)) with correctly-rounded exponent and IEEE-RNE add and divide"
+  },
+  {
    "id": "unsupported-atomic",
    "path": "fixtures/unsupported-atomic.ptx",
    "sha256": "ce4ce95748eac9ee961c8e7faf89e7d389b5b6dcdfabd5fdf89e501a805a8183",
@@ -272,6 +444,30 @@
    "forms": [],
    "rejected_spelling": "atom.global.add.u32",
    "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION"
+  },
+  {
+   "id": "unsupported-expf-missing-extern",
+   "path": "fixtures/unsupported-expf-missing-extern.ptx",
+   "classes": [
+    "unsupported"
+   ],
+   "forms": [
+    "extern-call-expf-f32"
+   ],
+   "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION",
+   "sha256": "204eca2cbca49a808fe3a3d6cc9a0956dd4c18ccb22392e463fc850a4aad3c62"
+  },
+  {
+   "id": "unsupported-expf-wrong-target",
+   "path": "fixtures/unsupported-expf-wrong-target.ptx",
+   "classes": [
+    "unsupported"
+   ],
+   "forms": [
+    "extern-call-expf-f32"
+   ],
+   "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION",
+   "sha256": "42b11a93e9a44d1786261387ccfdbd33c5ded11cde53ce4e5b4ef658001f4d49"
   },
   {
    "id": "unsupported-ftz",
@@ -324,166 +520,6 @@
    ],
    "rejected_spelling": "mov.u32 %tid.z",
    "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION"
-  },
-  {
-   "id": "exp-f32",
-   "path": "fixtures/exp-f32.ptx",
-   "classes": [
-    "positive"
-   ],
-   "forms": [
-    "extern-call-expf-f32"
-   ],
-   "oracle": "independent exponential golden values; bit-exact across CPU execution modes",
-   "sha256": "450c80c88bd8bf23339733fddb256e6769bbb38e70202dec2aac4321bb3217aa"
-  },
-  {
-   "id": "malformed-expf-missing-semicolon",
-   "path": "fixtures/malformed-expf-missing-semicolon.ptx",
-   "classes": [
-    "malformed"
-   ],
-   "forms": [
-    "extern-call-expf-f32"
-   ],
-   "stable_diagnostic": "MF_PTX_SYNTAX",
-   "sha256": "a12700cc4a5442774a4b1bb43f63d4c3161d2021ab594040d41dd6dbc581d865"
-  },
-  {
-   "id": "unsupported-expf-missing-extern",
-   "path": "fixtures/unsupported-expf-missing-extern.ptx",
-   "classes": [
-    "unsupported"
-   ],
-   "forms": [
-    "extern-call-expf-f32"
-   ],
-   "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION",
-   "sha256": "204eca2cbca49a808fe3a3d6cc9a0956dd4c18ccb22392e463fc850a4aad3c62"
-  },
-  {
-   "id": "unsupported-expf-wrong-target",
-   "path": "fixtures/unsupported-expf-wrong-target.ptx",
-   "classes": [
-    "unsupported"
-   ],
-   "forms": [
-    "extern-call-expf-f32"
-   ],
-   "stable_diagnostic": "MF_PTX_UNSUPPORTED_INSTRUCTION",
-   "sha256": "42b11a93e9a44d1786261387ccfdbd33c5ded11cde53ce4e5b4ef658001f4d49"
-  },
-  {
-   "id": "edge-expf-rounding",
-   "path": "fixtures/edge-expf-rounding.ptx",
-   "classes": [
-    "edge"
-   ],
-   "forms": [
-    "extern-call-expf-f32"
-   ],
-   "oracle": "23 independently rounded 150-digit decimal exponential references embedded in the fixture; finite 2 ULP accuracy and explicit zero/infinity/NaN classification; bit-exact CPU mode agreement",
-   "sha256": "384d76dfd3d787c9bb66ca9d3eb59276ff9ca566a40b6d09ead6cf89b1eec417"
-  },
-  {
-   "id": "positive-float-select",
-   "path": "fixtures/positive-float-select.ptx",
-   "sha256": "148d97e7602d3235abdb99553009d0a9a8177dbb4203f14a275a34e0d0b1a7a6",
-   "classes": [
-    "positive",
-    "edge"
-   ],
-   "forms": [
-    "ld-param-u64",
-    "ld-param-u32",
-    "mov-special-u32",
-    "mad-lo-u32",
-    "mov-immediate-u32",
-    "setp-ge-u32",
-    "bra-predicate",
-    "mul-wide-u32",
-    "add-u64-global-address",
-    "add-u32",
-    "ld-global-f32",
-    "setp-lt-f32",
-    "selp-f32",
-    "st-global-f32",
-    "ret"
-   ],
-   "oracle": "per-thread binary32 maximum of two adjacent loaded values selected with selp.f32"
-  },
-  {
-   "id": "positive-multiply-hi",
-   "path": "fixtures/positive-multiply-hi.ptx",
-   "sha256": "229c1d2080525f3d9b5a63dc0c850da443f178cd452200c01aa804186b5137b0",
-   "classes": [
-    "positive",
-    "edge"
-   ],
-   "forms": [
-    "ld-param-u64",
-    "ld-param-u32",
-    "mul-hi-u32",
-    "st-global-u32",
-    "ret"
-   ],
-   "oracle": "independent high-32 product bits including 0xffffffff*2, 0xffffffff*0xffffffff, and 0x80000000*2"
-  },
-  {
-   "id": "exp-f64",
-   "path": "fixtures/exp-f64.ptx",
-   "sha256": "c672a133fb53ac123bef4d7b68dfbb0c74c975f51ab1d19a6b2994c2ffcbc469",
-   "classes": [
-    "positive",
-    "edge"
-   ],
-   "forms": [
-    "ld-param-u64",
-    "ld-param-u32",
-    "mov-special-u32",
-    "mad-lo-u32",
-    "setp-ge-u32",
-    "bra-predicate",
-    "mul-wide-u32",
-    "add-u64-global-address",
-    "ld-global-f64",
-    "extern-call-exp-f64",
-    "st-global-f64",
-    "ret"
-   ],
-   "oracle": "independent correctly-rounded binary64 natural exponential references; finite 2 ULP accuracy and explicit zero/infinity/NaN classification; bit-exact CPU mode agreement"
-  },
-  {
-   "id": "sigmoid-f64",
-   "path": "fixtures/sigmoid-f64.ptx",
-   "sha256": "915c2747a4080c54271bef4ec46182987f880e6ddecac4e15ba146d069482482",
-   "classes": [
-    "positive",
-    "edge"
-   ],
-   "forms": [
-    "ld-param-u64",
-    "ld-param-f64",
-    "ld-param-u32",
-    "mov-special-u32",
-    "mad-lo-u32",
-    "setp-ge-u32",
-    "bra-predicate",
-    "mul-wide-u32",
-    "add-u64-global-address",
-    "ld-global-f64",
-    "mov-immediate-u32",
-    "cvt-rn-f64-u32",
-    "sub-rn-f64",
-    "extern-call-exp-f64",
-    "add-rn-f64",
-    "div-rn-f64",
-    "mul-rn-f64",
-    "sqrt-rn-f64",
-    "st-global-f64",
-    "ret"
-   ],
-   "oracle": "exact per-operation binary64 composition 1/(1+exp(-x)) with correctly-rounded exponent and IEEE-RNE add and divide"
   }
  ]
 }

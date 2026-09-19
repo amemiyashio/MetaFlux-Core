@@ -23,6 +23,7 @@ namespace metaflux::service {
 enum class BackendKind : std::uint32_t {
   Cpu = 1,
   Vulkan = 2,
+  AmdgpuRdna3KfdDirect = 3,
   AmdgpuNative = 3,
 };
 

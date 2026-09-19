@@ -369,6 +369,15 @@ bool test_u16_forms() {
                 "u16 load, conversion, and store must preserve FP16 bits");
 }
 
+bool test_bf16_forms() {
+  std::vector<std::uint32_t> destination(1U, 0U);
+  std::vector<std::uint32_t> source{0x3f80U};
+  const std::array<Argument, 2> arguments{buffer(destination, true), buffer(source, false)};
+  return execute("positive-bf16-forms.ptx", arguments) &&
+         expect((destination[0] & 0xffffU) == 0x3f80U,
+                "bf16 load, conversion, and store must preserve BF16 bits");
+}
+
 bool test_executed_form_coverage() {
   for (const auto& form : metaflux::compiler::ptx::supported_forms()) {
     if (!expect(executed_kernel_ir.find("OP " + std::string(form.kernel_ir_op)) !=
@@ -388,7 +397,8 @@ int main() {
                  test_fp_environment_rejection() && test_conversion_and_predication() &&
                  test_signed_conversion() && test_2d_special_registers() && test_shared_barrier() &&
                  test_edge_oracles() && test_exp_form() && test_float_select() &&
-                 test_multiply_hi() && test_f64_forms() && test_u16_forms() && test_executed_form_coverage()
+                 test_multiply_hi() && test_f64_forms() && test_u16_forms() && test_bf16_forms() &&
+                 test_executed_form_coverage()
              ? 0
              : 1;
 }

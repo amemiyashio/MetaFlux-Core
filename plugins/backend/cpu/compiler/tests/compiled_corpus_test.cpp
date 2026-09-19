@@ -679,6 +679,15 @@ bool test_u16_forms_compiled(Harness& harness) {
                 "compiled u16 load, conversion, and store must preserve FP16 bits");
 }
 
+bool test_bf16_forms_compiled(Harness& harness) {
+  std::vector<std::uint32_t> destination(1U, 0U);
+  std::vector<std::uint32_t> source{0x3f80U};
+  const std::array<Argument, 2> arguments{buffer(destination, true), buffer(source, false)};
+  return harness.execute_fixture("positive-bf16-forms.ptx", arguments) &&
+         expect((destination[0] & 0xffffU) == 0x3f80U,
+                "compiled bf16 load, conversion, and store must preserve BF16 bits");
+}
+
 bool test_compiled_form_coverage() {
   for (const auto& form : metaflux::compiler::ptx::supported_forms()) {
     if (!expect(
@@ -702,6 +711,7 @@ int main() {
                  test_random_add_copy(harness) && test_exp_compiled(harness) &&
                  test_float_select_compiled(harness) && test_multiply_hi_compiled(harness) &&
                  test_f64_forms_compiled(harness) && test_u16_forms_compiled(harness) &&
+                 test_bf16_forms_compiled(harness) &&
                  test_compiled_form_coverage()
              ? 0
              : 1;

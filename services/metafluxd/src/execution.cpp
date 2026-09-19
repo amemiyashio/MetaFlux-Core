@@ -193,8 +193,8 @@ std::string_view backend_kind_name(BackendKind kind) noexcept {
     return "cpu";
   case BackendKind::Vulkan:
     return "vulkan";
-  case BackendKind::AmdgpuNative:
-    return "amdgpu_native";
+  case BackendKind::AmdgpuRdna3KfdDirect:
+    return "amdgpu_rdna3_kfd_direct";
   }
   return "unknown";
 }

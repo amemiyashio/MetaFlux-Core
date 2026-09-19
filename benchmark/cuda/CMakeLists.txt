@@ -52,8 +52,15 @@ if(TARGET metaflux_cuda_provider AND METAFLUX_NVIDIA_HEADER_DIR)
     bench_cuda_driver_memory_bandwidth
     PRIVATE metaflux_cuda_provider
   )
-  metaflux_configure_target(bench_cuda_driver_memory_bandwidth C)
-  add_test(NAME metaflux.benchmark.cuda.driver-memory COMMAND bench_cuda_driver_memory_bandwidth)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(
+    NAME metaflux.benchmark.cuda.driver-memory
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_cuda_benchmark.py"
+      --daemon $<TARGET_FILE:metafluxd>
+      $<TARGET_FILE:bench_cuda_driver_memory_bandwidth>
+  )
   set_tests_properties(metaflux.benchmark.cuda.driver-memory PROPERTIES LABELS "benchmark;cuda" TIMEOUT 120)
 
   add_executable(
@@ -70,6 +77,13 @@ if(TARGET metaflux_cuda_provider AND METAFLUX_NVIDIA_HEADER_DIR)
     PRIVATE metaflux_cuda_provider
   )
   metaflux_configure_target(bench_cuda_kernel_launch_latency C)
-  add_test(NAME metaflux.benchmark.cuda.kernel-launch COMMAND bench_cuda_kernel_launch_latency)
+  add_test(
+    NAME metaflux.benchmark.cuda.kernel-launch
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/run_cuda_benchmark.py"
+      --daemon $<TARGET_FILE:metafluxd>
+      $<TARGET_FILE:bench_cuda_kernel_launch_latency>
+  )
   set_tests_properties(metaflux.benchmark.cuda.kernel-launch PROPERTIES LABELS "benchmark;cuda" TIMEOUT 120)
 endif()

@@ -238,6 +238,7 @@ def run_sequence(sequence: str, parsed: argparse.Namespace) -> dict[str, Any]:
             "METAFLUX_SOCKET": str(socket_path),
             "METAFLUX_CPU_EXECUTION_MODE": parsed.execution_mode,
             "METAFLUX_COMPILER_CACHE": str(cache_root),
+            "METAFLUX_AMDGPU_NATIVE_EXECUTION": "0",
             "METAFLUX_TRACE_STUBS": "1",
             "METAFLUX_TRACE_EXECUTION": "1",
             "LD_LIBRARY_PATH": str(parsed.provider_dir.resolve()) + (
