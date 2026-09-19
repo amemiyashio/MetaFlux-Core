@@ -27,6 +27,29 @@ set(GEMM_WMMA_PINGPONG_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_pingpong.cl")
 set(GEMM_WMMA_PINGPONG_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_pingpong.hsaco")
 set(GEMM_WMMA_INT8_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_int8.cl")
 set(GEMM_WMMA_INT8_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_int8.hsaco")
+set(GEMM_WMMA_FP16_NT_PERSIST_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_fp16_nt_persist.cl")
+set(GEMM_WMMA_FP16_NT_PERSIST_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_fp16_nt_persist.hsaco")
+set(GEMM_WMMA_FP16_NT_SWIZZLE_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_fp16_nt_swizzle.cl")
+set(GEMM_WMMA_FP16_NT_SWIZZLE_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_fp16_nt_swizzle.hsaco")
+set(GEMM_WMMA_W8A16_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w8a16.cl")
+set(GEMM_WMMA_W8A16_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w8a16.hsaco")
+set(GEMM_WMMA_W4A16_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w4a16.cl")
+set(GEMM_WMMA_W4A16_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w4a16.hsaco")
+set(GEMM_WMMA_W8A8_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w8a8.cl")
+set(GEMM_WMMA_W8A8_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w8a8.hsaco")
+set(GEMM_WMMA_W4A8_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w4a8.cl")
+set(GEMM_WMMA_W4A8_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w4a8.hsaco")
+set(GEMM_WMMA_W4A4_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w4a4.cl")
+set(GEMM_WMMA_W4A4_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w4a4.hsaco")
+set(GEMM_WMMA_W2A8_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w2a8.cl")
+set(GEMM_WMMA_W2A8_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w2a8.hsaco")
+set(GEMM_WMMA_W2A4_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w2a4.cl")
+set(GEMM_WMMA_W2A4_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w2a4.hsaco")
+set(GEMM_WMMA_W4A8_NT_CL "${CMAKE_CURRENT_SOURCE_DIR}/gemm_wmma_w4a8_nt.cl")
+set(GEMM_WMMA_W4A8_NT_HSACO "${CMAKE_CURRENT_BINARY_DIR}/gemm_wmma_w4a8_nt.hsaco")
+set(MEM_BW_DIRECT_STREAM_CL "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_direct_stream.cl")
+set(MEM_BW_DIRECT_STREAM_HSACO "${CMAKE_CURRENT_BINARY_DIR}/mem_bw_direct_stream.hsaco")
+
 
 add_custom_command(
   OUTPUT "${GEMM_WMMA_HSACO}"
@@ -149,11 +172,204 @@ add_custom_command(
   VERBATIM
 )
 
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_FP16_NT_PERSIST_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_FP16_NT_PERSIST_CL}"
+    -o "${GEMM_WMMA_FP16_NT_PERSIST_HSACO}"
+  DEPENDS "${GEMM_WMMA_FP16_NT_PERSIST_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 FP16 NT Persistent L2-resident WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_FP16_NT_SWIZZLE_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_FP16_NT_SWIZZLE_CL}"
+    -o "${GEMM_WMMA_FP16_NT_SWIZZLE_HSACO}"
+  DEPENDS "${GEMM_WMMA_FP16_NT_SWIZZLE_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 FP16 NT 32-Bank XOR Swizzled WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W8A16_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W8A16_CL}"
+    -o "${GEMM_WMMA_W8A16_HSACO}"
+  DEPENDS "${GEMM_WMMA_W8A16_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W8A16 Hybrid WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W4A16_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W4A16_CL}"
+    -o "${GEMM_WMMA_W4A16_HSACO}"
+  DEPENDS "${GEMM_WMMA_W4A16_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W4A16 Hybrid WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W8A8_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W8A8_CL}"
+    -o "${GEMM_WMMA_W8A8_HSACO}"
+  DEPENDS "${GEMM_WMMA_W8A8_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W8A8 Dual Quantized WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W4A8_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W4A8_CL}"
+    -o "${GEMM_WMMA_W4A8_HSACO}"
+  DEPENDS "${GEMM_WMMA_W4A8_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W4A8 Dual Quantized WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W4A4_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W4A4_CL}"
+    -o "${GEMM_WMMA_W4A4_HSACO}"
+  DEPENDS "${GEMM_WMMA_W4A4_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W4A4 Dual Quantized WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W2A8_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W2A8_CL}"
+    -o "${GEMM_WMMA_W2A8_HSACO}"
+  DEPENDS "${GEMM_WMMA_W2A8_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W2A8 Ultra Quantized WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W2A4_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W2A4_CL}"
+    -o "${GEMM_WMMA_W2A4_HSACO}"
+  DEPENDS "${GEMM_WMMA_W2A4_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W2A4 Extreme Quantized WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${GEMM_WMMA_W4A8_NT_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${GEMM_WMMA_W4A8_NT_CL}"
+    -o "${GEMM_WMMA_W4A8_NT_HSACO}"
+  DEPENDS "${GEMM_WMMA_W4A8_NT_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 W4A8-NT Direct Vector WMMA GEMM into HSACO"
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT "${MEM_BW_DIRECT_STREAM_HSACO}"
+  COMMAND
+    ${CMAKE_COMMAND} -E env "NIX_HARDENING_ENABLE="
+    "${METAFLUX_AMDGPU_CLANG}"
+    -target amdgcn-amd-amdhsa
+    -mcpu=gfx1103
+    -nogpulib
+    -O3
+    -cl-std=CL2.0
+    "${MEM_BW_DIRECT_STREAM_CL}"
+    -o "${MEM_BW_DIRECT_STREAM_HSACO}"
+  DEPENDS "${MEM_BW_DIRECT_STREAM_CL}"
+  COMMENT "Compiling native RDNA3 gfx1103 direct memory streaming kernels into HSACO"
+  VERBATIM
+)
+
 add_custom_target(
   metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
   DEPENDS "${GEMM_WMMA_HSACO}" "${GEMM_WMMA_HI_HSACO}" "${GEMM_WMMA_SMALL_HSACO}"
           "${GEMM_WMMA_BIGTILE_HSACO}" "${GEMM_WMMA_BK64_HSACO}" "${GEMM_WMMA_PINGPONG_HSACO}"
-          "${GEMM_WMMA_INT8_HSACO}"
+          "${GEMM_WMMA_INT8_HSACO}" "${GEMM_WMMA_FP16_NT_PERSIST_HSACO}"
+          "${GEMM_WMMA_FP16_NT_SWIZZLE_HSACO}"
+          "${GEMM_WMMA_W8A16_HSACO}" "${GEMM_WMMA_W4A16_HSACO}"
+          "${GEMM_WMMA_W8A8_HSACO}" "${GEMM_WMMA_W4A8_HSACO}"
+          "${GEMM_WMMA_W4A4_HSACO}" "${GEMM_WMMA_W2A8_HSACO}"
+          "${GEMM_WMMA_W2A4_HSACO}" "${GEMM_WMMA_W4A8_NT_HSACO}"
+          "${MEM_BW_DIRECT_STREAM_HSACO}"
 )
 
 add_executable(
@@ -172,6 +388,159 @@ target_link_libraries(
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_gemm_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark
+  w8a16_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark
+  w4a16_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark
+  w8a8_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark
+  w4a8_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark
+  w4a4_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark
+  w2a8_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark
+  w2a4_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark
+  w4a8_nt_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark CXX)
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark
+  mem_bw_native_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark CXX)
 
 add_executable(
   metaflux_amdgpu_rdna3_kfd_direct_multipass_benchmark
@@ -274,7 +643,60 @@ target_link_libraries(
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_pure_sol CXX)
 
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark
+  fp16_nt_native_benchmark.cpp
+)
 
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark CXX)
+
+add_executable(
+  test_cluster_barrier
+  test_cluster_barrier.cpp
+)
+
+target_link_libraries(
+  test_cluster_barrier
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(test_cluster_barrier CXX)
+
+add_executable(
+  cluster_benchmark
+  cluster_benchmark.cpp
+)
+
+target_link_libraries(
+  cluster_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(cluster_benchmark CXX)
+
+
+add_test(
+  NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_fp16_nt_persist
+  COMMAND metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark "${GEMM_WMMA_FP16_NT_PERSIST_HSACO}"
+)
+
+set_tests_properties(
+  metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_fp16_nt_persist
+  PROPERTIES
+    LABELS "benchmark;amdgpu_rdna3_kfd_direct;wmma;fp16_nt"
+    TIMEOUT 180
+    SKIP_RETURN_CODE 77
+)
 
 add_test(
   NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm
@@ -286,5 +708,44 @@ set_tests_properties(
   PROPERTIES
     LABELS "benchmark;amdgpu_rdna3_kfd_direct;wmma"
     TIMEOUT 180
+    SKIP_RETURN_CODE 77
+)
+
+# The gfx1103 KFD path can fault on freshly allocated pages at the first
+# dispatch (driver page-instantiation race; see mem_bw_native_benchmark.cpp).
+# Retrying in a fresh process gets a fresh KFD context and recovers cleanly.
+add_test(
+  NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_l2
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dbinary=$<TARGET_FILE:metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark>"
+    "-Dhsaco=${MEM_BW_DIRECT_STREAM_HSACO}"
+    "-Dsection=l2"
+    "-Dattempts=3"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_retry.cmake"
+)
+
+set_tests_properties(
+  metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_l2
+  PROPERTIES
+    LABELS "benchmark;amdgpu_rdna3_kfd_direct;mem_bw"
+    TIMEOUT 420
+    SKIP_RETURN_CODE 77
+)
+
+add_test(
+  NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_dram
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dbinary=$<TARGET_FILE:metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark>"
+    "-Dhsaco=${MEM_BW_DIRECT_STREAM_HSACO}"
+    "-Dsection=dram"
+    "-Dattempts=3"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_retry.cmake"
+)
+
+set_tests_properties(
+  metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_dram
+  PROPERTIES
+    LABELS "benchmark;amdgpu_rdna3_kfd_direct;mem_bw"
+    TIMEOUT 600
     SKIP_RETURN_CODE 77
 )

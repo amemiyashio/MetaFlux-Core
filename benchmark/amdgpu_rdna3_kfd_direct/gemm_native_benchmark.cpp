@@ -175,7 +175,7 @@ bool run_benchmark_for_shape(
   std::printf("  CPU Bit-exact Verification PASSED! (max_rel_err = %g <= 1e-3)\n", max_rel_err);
 
   // 2. Warmup runs immediately preceding benchmark to ensure GPU DPM clock is locked at 2600 MHz
-  constexpr int WARMUP_RUNS = 2;
+  constexpr int WARMUP_RUNS = 5;
   for (int w = 0; w < WARMUP_RUNS; ++w) {
     if (g_ksplit > 1) std::memset(out_c, 0, f32_bytes);
     fence.reset(1);
@@ -184,11 +184,10 @@ bool run_benchmark_for_shape(
       std::fprintf(stderr, "Warmup kernel execution timed out at run %d\n", w);
       return false;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
 
   // 3. Timed Benchmark Iterations
-  constexpr std::size_t BENCH_RUNS = 10;
+  constexpr std::size_t BENCH_RUNS = 20;
   std::vector<uint64_t> latencies_ns(BENCH_RUNS);
 
   for (std::size_t it = 0; it < BENCH_RUNS; ++it) {
@@ -204,7 +203,6 @@ bool run_benchmark_for_shape(
     }
     latencies_ns[it] = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 
   for (std::size_t it = 0; it < BENCH_RUNS; ++it) {

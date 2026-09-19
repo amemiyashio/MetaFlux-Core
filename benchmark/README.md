@@ -292,3 +292,25 @@ flags. The Mesa-free boundary: the binary links libamdhip64 and ROCr
 amdgcn-amd-amdhsa--gfx1103 through /dev/kfd. libamdhip64's GL-interop
 entries (libOpenGL/libGLX) are loaded but never called by this
 compute-only path.
+
+## Direct KFD Native Suite (`amdgpu_rdna3_kfd_direct/`)
+
+Micro-benchmarks that submit hand-written gfx1103 kernels through the
+production `amdgpu_rdna3_kfd_direct` backend (HSA AQL user queues on
+`/dev/kfd`) with zero ROCm runtime involvement: WMMA GEMM families
+(FP16-NT champion/persist/pingpong/swizzle, pingpong scheduling variants,
+quantized W2A4..W8A16), cluster/WGP cooperative tests, and the memory
+hierarchy suite.
+
+The memory-hierarchy benchmark (`mem_bw_native_benchmark`) is
+correctness-gated (XOR read oracle, write/copy/triad content checks) and
+splits into two fresh-process ctest entries, `mem_bw_l2` and `mem_bw_dram`,
+because the gfx1103 KFD path can fault on freshly allocated pages at the
+first dispatch (driver page-instantiation race) and on rare
+probabilistic VM faults; each entry retries up to three times in a fresh
+process through `mem_bw_retry.cmake`. L2-resident measurement requires
+gpu-local (carveout) buffers: the gfx1103 L2 does not cache fine-grained
+system memory, so the same kernel over GTT measures DRAM speed. Measured
+tiers on the 780M: L2 read ~1.25-1.42 TB/s, L2 triad ~1.0 TB/s (carveout
+resident), DRAM read ~88-94 GB/s topMed (peak ~101), DRAM write/copy/
+triad ~73-82 GB/s.

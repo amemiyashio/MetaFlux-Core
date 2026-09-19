@@ -69,7 +69,7 @@ void gemm_wmma(
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
 
 #ifndef TILE_X_OVERRIDE
-#define TILE_X_OVERRIDE 32
+#define TILE_X_OVERRIDE 16
 #endif
     const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
     const uint full_stripes = num_wg_x / TILE_X;
@@ -111,6 +111,7 @@ void gemm_wmma(
     }
 
     const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
+    const uint a_swiz = (a_sub_row & 2) ? 16 : 0;
     const uint b_sub_col = lane & 15;
 
     const uint ktiles = k / BK;
@@ -126,7 +127,8 @@ void gemm_wmma(
         const uint load_idx = tid + pass * 512;
         const uint load_row = load_idx / (BK / 8);
         const uint load_col = (load_idx % (BK / 8)) << 3;
-        lds_a_off[pass] = load_row * LDS_A_STRIDE + load_col;
+        const uint swizzled_col = load_col ^ ((load_row & 2) ? 16 : 0);
+        lds_a_off[pass] = load_row * LDS_A_STRIDE + swizzled_col;
     }
 
     uint lds_b_off[B_PASSES];
@@ -242,7 +244,7 @@ void gemm_wmma(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + 0]);
+                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + a_swiz]);
             }
 
             uint8 b_reg[4];
@@ -363,7 +365,7 @@ void gemm_wmma(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + 16]);
+                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
             }
 
             uint8 b_reg[4];
@@ -514,7 +516,7 @@ void gemm_wmma(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + 0]);
+                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + a_swiz]);
             }
 
             uint8 b_reg[4];
@@ -635,7 +637,7 @@ void gemm_wmma(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + 16]);
+                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
             }
 
             uint8 b_reg[4];
@@ -771,7 +773,7 @@ void gemm_wmma(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + 0]);
+            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + a_swiz]);
         }
         uint8 b_reg[4];
         __asm__ volatile (
@@ -882,7 +884,7 @@ void gemm_wmma(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + 16]);
+            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
         }
         __asm__ volatile (
             "ds_load_u16_d16 %0, %16 offset:8192\n"
@@ -999,7 +1001,7 @@ void gemm_wmma(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + 0]);
+            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + a_swiz]);
         }
         uint8 b_reg[4];
         __asm__ volatile (
@@ -1110,7 +1112,7 @@ void gemm_wmma(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + 16]);
+            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
         }
         __asm__ volatile (
             "ds_load_u16_d16 %0, %16 offset:8192\n"
