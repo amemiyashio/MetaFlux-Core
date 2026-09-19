@@ -22,6 +22,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
+#include "dpm_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -230,7 +231,7 @@ bool run_placement(
         }
       }
     }
-    std::printf("  CPU reference verification (every output): %s (max_rel_err %g)\n",
+    std::printf("  [Verification] Full CPU-reference online softmax: %s (max_rel_err %g) [CPU time excluded from GPU metrics]\n",
                 ok ? "PASSED" : "FAILED", max_rel);
     if (!ok) return false;
   }
@@ -244,6 +245,7 @@ bool run_placement(
       return false;
     }
   }
+
   std::vector<double> us_samples(static_cast<std::size_t>(bench_runs));
   int faults = 0;
   for (int i = 0; i < bench_runs; ++i) {
@@ -278,6 +280,20 @@ int main(int argc, char** argv) {
   int bench_runs = (argc > 1) ? std::atoi(argv[1]) : 20;
   if (bench_runs <= 0) bench_runs = 20;
 
+  // Placement filter (argv[2]): supports single placement isolation
+  // -1/all = both, 0/host/gtt = host only, 1/carveout/vram = carveout only
+  int place_filter = -1;
+  if (argc > 2) {
+    const std::string p_arg = argv[2];
+    if (p_arg == "host" || p_arg == "gtt" || p_arg == "0") place_filter = 0;
+    else if (p_arg == "carveout" || p_arg == "vram" || p_arg == "1") place_filter = 1;
+    else if (p_arg == "all" || p_arg == "-1") place_filter = -1;
+    else place_filter = std::atoi(p_arg.c_str());
+  }
+
+  StandardDpmGuard dpm;
+  dpm.lock_peak();
+
   KfdDevice device;
   if (device.initialize() != AmdgpuStatus::Success) {
     std::fprintf(stderr, "No usable gfx1103 device; skipping.\n");
@@ -297,13 +313,17 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (!run_placement(device, pool, queue, fence, kernel, "host", false, true, 3, bench_runs))
-    return 1;
-  if (!run_placement(device, pool, queue, fence, kernel, "carveout", true, false, 3, bench_runs))
-    return 1;
+  if (place_filter < 0 || place_filter == 0) {
+    if (!run_placement(device, pool, queue, fence, kernel, "host", false, true, 3, bench_runs))
+      return 1;
+  }
+  if (place_filter < 0 || place_filter == 1) {
+    if (!run_placement(device, pool, queue, fence, kernel, "carveout", true, false, 3, bench_runs))
+      return 1;
+  }
 
   if (g_total_faults > 0)
     std::printf("\nWARNING: %d dispatch fault(s) observed.\n", g_total_faults);
-  std::printf("\nPlacement sweep %s\n", g_total_faults == 0 ? "completed clean" : "completed with faults");
+  std::printf("\nBenchmark %s\n", g_total_faults == 0 ? "completed clean" : "completed with faults");
   return g_total_faults > 0 ? 1 : 0;
 }

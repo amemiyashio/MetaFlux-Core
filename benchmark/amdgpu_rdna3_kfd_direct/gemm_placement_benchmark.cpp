@@ -19,6 +19,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
+#include "dpm_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -202,8 +203,8 @@ bool run_shape_placement(
         max_rel = std::max(max_rel, rel);
       }
     }
-    std::printf("  CPU Bit-exact Verification %s (max_rel_err %g)\n",
-                ok ? "PASSED!" : "FAILED", max_rel);
+    std::printf("  [Verification] CPU Bit-exact Verification %s (max_rel_err %g) [CPU time excluded from GPU metrics]\n",
+                ok ? "PASSED" : "FAILED", max_rel);
     if (!ok) return false;
   }
 
@@ -218,7 +219,7 @@ bool run_shape_placement(
     }
   }
 
-  // 3. Timed runs, p50/p95 like the sibling benchmarks.
+  // 3. Timed runs, p50/p95 (Pure GPU hardware window between submit and fence wait).
   std::vector<double> tf(static_cast<std::size_t>(bench_runs));
   int faults = 0;
   for (int i = 0; i < bench_runs; ++i) {
@@ -238,8 +239,9 @@ bool run_shape_placement(
   const double p95 = v.empty()
         ? 0
         : v[std::min<std::size_t>(static_cast<std::size_t>(static_cast<double>(v.size()) * 0.95), v.size() - 1)];
-  std::printf("  %-9s p50 = %5.2f TFLOP/s (p95: %5.2f) | faults %d/%d\n",
-              placement_name, p50, p95, faults, bench_runs);
+  const double p50_ms = (p50 > 0) ? ((2.0 * m * n * k / (p50 * 1e12)) * 1000.0) : 0.0;
+  std::printf("  %-9s p50 = %5.2f TFLOP/s (p95: %5.2f) | GPU Latency: %6.2f ms | faults %d/%d\n",
+              placement_name, p50, p95, p50_ms, faults, bench_runs);
   return true;
 }
 
@@ -265,8 +267,34 @@ int main(int argc, char** argv) {
   };
   // Shape 0 (smoke) doubles as the fast ctest gate; larger shapes need a
   // healthy, locked DPM state and are selected by count.
-  const int shape_count = (argc > 4) ? std::atoi(argv[4])
-                                     : static_cast<int>(sizeof(shapes) / sizeof(shapes[0]));
+  // Shape selector (argv[4]): supports single shape or sweep count
+  int shape_start = 0;
+  int shape_end = static_cast<int>(sizeof(shapes) / sizeof(shapes[0]));
+  if (argc > 4) {
+    const std::string s_arg = argv[4];
+    if (s_arg == "8192" || s_arg == "extreme" || s_arg == "8k") {
+      shape_start = 2; shape_end = 3;
+    } else if (s_arg == "llama" || s_arg == "mlp" || s_arg == "llama-mlp") {
+      shape_start = 1; shape_end = 2;
+    } else if (s_arg == "4096" || s_arg == "smoke" || s_arg == "4k") {
+      shape_start = 0; shape_end = 1;
+    } else if (s_arg == "all" || s_arg == "-1") {
+      shape_start = 0; shape_end = 3;
+    } else {
+      const int count = std::atoi(s_arg.c_str());
+      if (count == 1) {
+        shape_start = 0; shape_end = 1;  // CTest smoke pass
+      } else if (count == 2) {
+        shape_start = 0; shape_end = 2;
+      } else if (count >= 3) {
+        shape_start = 0; shape_end = 3;
+      }
+    }
+  }
+
+  // Safe session DPM lock: checks state first; never thrashes sysfs if already locked
+  StandardDpmGuard dpm;
+  dpm.lock_peak();
 
   KfdDevice device;
   if (device.initialize() != AmdgpuStatus::Success) {
@@ -300,9 +328,19 @@ int main(int argc, char** argv) {
   }
   const KfdKernel* copy_kernel = copy_kernel_ptr.get();
 
-  // place filter (argv[5]): -1 = sweep all four, 0..3 = one placement only.
-  const int place_filter = (argc > 5) ? std::atoi(argv[5]) : -1;
-  for (int s = 0; s < shape_count; ++s) {
+  // Place filter (argv[5]): supports string name or numeric index
+  int place_filter = -1;
+  if (argc > 5) {
+    const std::string p_arg = argv[5];
+    if (p_arg == "host" || p_arg == "gtt" || p_arg == "0") place_filter = 0;
+    else if (p_arg == "carveout" || p_arg == "vram" || p_arg == "1") place_filter = 1;
+    else if (p_arg == "operands" || p_arg == "2") place_filter = 2;
+    else if (p_arg == "gpu-stage" || p_arg == "3") place_filter = 3;
+    else if (p_arg == "all" || p_arg == "-1") place_filter = -1;
+    else place_filter = std::atoi(p_arg.c_str());
+  }
+
+  for (int s = shape_start; s < shape_end; ++s) {
     const Shape3& shape = shapes[s];
     std::printf("\n--- Shape: %ux%ux%u [%s] ---\n", shape.m, shape.n, shape.k, shape.label);
     if ((place_filter < 0 || place_filter == 0) &&
@@ -329,6 +367,6 @@ int main(int argc, char** argv) {
 
   if (g_total_faults > 0)
     std::printf("\nWARNING: %d dispatch fault(s) observed.\n", g_total_faults);
-  std::printf("\nPlacement sweep %s\n", g_total_faults == 0 ? "completed clean" : "completed with faults");
+  std::printf("\nBenchmark %s\n", g_total_faults == 0 ? "completed clean" : "completed with faults");
   return g_total_faults > 0 ? 1 : 0;
 }

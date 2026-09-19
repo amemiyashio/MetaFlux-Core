@@ -17,6 +17,8 @@
 #include <thread>
 #include <vector>
 
+#include "dpm_guard.hpp"
+
 using namespace metaflux::backend::amdgpu_rdna3_kfd_direct;
 
 namespace {
@@ -96,40 +98,7 @@ std::filesystem::path find_repo_root(const std::filesystem::path& start) {
 
 /* RAII DPM guard: locks profile_peak while the benchmark measures and always
  * restores the automatic profile, including on early failure paths. */
-class DpmGuard {
- public:
-  explicit DpmGuard(std::filesystem::path repo_root) : root_(std::move(repo_root)) {}
-  ~DpmGuard() { invoke("auto"); }
-
-  bool lock_peak() {
-    if (root_.empty()) {
-      std::fprintf(stderr,
-          "WARNING: repository root not found; DPM profile left unlocked "
-          "(numbers may include power-state variance).\n");
-      return false;
-    }
-    const bool ok = invoke("profile_peak");
-    if (!ok) {
-      std::fprintf(stderr,
-          "WARNING: DPM profile_peak lock failed; measuring with automatic "
-          "power management (expect additional variance).\n");
-    }
-    return ok;
-  }
-
- private:
-  bool invoke(const char* profile) const {
-    if (root_.empty()) return false;
-    const std::string script =
-        ("'" + root_.string() +
-         "/agent/skills/manage-host-privilege/scripts/host_privilege.py' driver dpm-set ")
-            .append(profile);
-    const std::string cmd = "python3 -B " + script + " >/dev/null 2>&1";
-    return std::system(cmd.c_str()) == 0;
-  }
-
-  std::filesystem::path root_;
-};
+using DpmGuard = StandardDpmGuard;
 
 int g_total_faults = 0;
 
