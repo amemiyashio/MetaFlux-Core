@@ -5,7 +5,7 @@ release: v0.3.0
 status: Complete
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.2.0.0]
-areas: [compat.cuda, backend.amdgpu_native, driver, performance]
+areas: [compat.cuda, backend.amdgpu_rdna3_kfd_direct, driver, performance]
 updated: 2026-09-18
 ---
 
