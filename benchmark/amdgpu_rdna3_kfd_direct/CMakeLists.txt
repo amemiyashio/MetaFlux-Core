@@ -749,3 +749,36 @@ set_tests_properties(
     TIMEOUT 600
     SKIP_RETURN_CODE 77
 )
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark
+  gemm_placement_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark CXX)
+
+# Correctness-gate entry: full-output CPU verification of the placement
+# harness at a small shape (fast, GPU-light).
+add_test(
+  NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_placement_verify
+  COMMAND metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark
+          "${GEMM_WMMA_PINGPONG_HSACO}" gemm_wmma 15 1
+)
+
+set_tests_properties(
+  metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_placement_verify
+  PROPERTIES
+    LABELS "benchmark;amdgpu_rdna3_kfd_direct;gemm_placement"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 77
+)

@@ -362,3 +362,17 @@ correct 128-geometry the small kernel is genuinely slower than the
 The standing FP16 record remains 10.597 TFLOP/s (operands placement,
 pingpong kernel, bit-exact). Lesson recorded: throughput numbers from a
 harness whose verification has ever been weakened are not winners.
+
+### Placement harness (`gemm_placement_benchmark`)
+
+Committed experimental harness for the placement law, mirroring the
+gemm_native_benchmark protocol: deterministic fill, full bit-exact CPU
+comparison of every C element on the host-pool run (the kernel-identity
+proof), then warmups and p50/p95 timing per placement (host / carveout /
+operands) over the LLM shape list. Carveout placements report throughput
+only - coarse memory is GPU-L2 write-back cached, so immediate CPU reads
+can observe stale lines. Registered as
+`metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_placement_verify`
+(4096^3 smoke sweep, skip code 77); the full four-shape sweep runs the
+same binary with a shape-count argument. Standing measured result on the
+8192^3 FP16 pingpong kernel: host 9.470, operands 10.597 TFLOP/s p50.
