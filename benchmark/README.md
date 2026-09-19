@@ -332,3 +332,18 @@ operand tiles, which is why the mixed mode is the fastest configuration.
 The APU carveout is CPU-mapped, so the correctness gate runs unchanged;
 systems without a CPU-visible carveout fall back to the host pool with a
 warning.
+
+### Sixth-pass records (shape sweep and SwiGLU)
+
+Placement gains grow as the working set shrinks toward L2 capacity: the
+8192^3 pingpong gains +11.9 percent with `MF_GEMM_POOL=operands`, while
+4096^3 gains +23.1 percent (8.27 -> 10.18 TFLOP/s p50) and the
+4096x11008x4096 LLaMA MLP shape gains +16.8 percent. The LDS-swizzled
+pingpong variant edges the plain pingpong under the operands placement
+(10.47-10.53 vs 10.29-10.43 p50 over three rounds) and remains the
+fastest FP16 kernel. The FP16 SwiGLU macro-fusion benchmark gained
+`MF_SAW_POOL=weights` (three weight matrices on the carveout,
+activations/output on GTT): K=1024 latency drops 0.841 -> 0.671 ms
+(-20.2 percent) and K=2048 drops 2.807 -> 2.015 ms (-28.2 percent),
+throughput +27/+33 percent, bit-exact verified - cross-workgroup weight
+reuse is exactly what the carveout-only L2 serves in LLM-decode FFN.

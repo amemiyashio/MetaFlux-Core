@@ -339,17 +339,32 @@ bool run_swiglu_macro_benchmark(
     uint32_t K, uint32_t N) {
   (void)device;
 
+  /* MF_SAW_POOL=weights places the reuse-bearing weight matrices on the
+   * L2-cacheable carveout (same law as MF_GEMM_POOL in the GEMM benchmark);
+   * activations and output stay on host GTT. */
+  static const bool weights_carveout = [] {
+    const char* e = std::getenv("MF_SAW_POOL");
+    return e && std::strcmp(e, "weights") == 0;
+  }();
+  auto mk = [&](bool coarse, size_t sz) {
+    auto b = coarse ? pool.allocate_gpu_local(sz) : pool.allocate_shared_host(sz);
+    if (coarse && !b->cpu_ptr()) return pool.allocate_shared_host(sz);
+    return b;
+  };
+
   auto y_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
   auto x_buf = pool.allocate_shared_host(K * sizeof(uint16_t));
-  auto wg_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
-  auto wu_buf = pool.allocate_shared_host(static_cast<size_t>(K) * N * sizeof(uint16_t));
-  auto wd_buf = pool.allocate_shared_host(static_cast<size_t>(N) * K * sizeof(uint16_t));
+  auto wg_buf = mk(weights_carveout, static_cast<size_t>(K) * N * sizeof(uint16_t));
+  auto wu_buf = mk(weights_carveout, static_cast<size_t>(K) * N * sizeof(uint16_t));
+  auto wd_buf = mk(weights_carveout, static_cast<size_t>(N) * K * sizeof(uint16_t));
   auto kargs_buf = pool.allocate_kernarg(sizeof(SwiGLUFfnMacroArgs));
 
   if (!y_buf || !x_buf || !wg_buf || !wu_buf || !wd_buf || !kargs_buf) {
     std::fprintf(stderr, "Failed to allocate memory for SwiGLU Macro\n");
     return false;
   }
+  std::printf("  SwiGLU weights placement: %s\n",
+              weights_carveout ? "gpu-local carveout (L2-cacheable)" : "shared host GTT");
 
   auto* y_ptr = static_cast<uint16_t*>(y_buf->cpu_ptr());
   auto* x_ptr = static_cast<uint16_t*>(x_buf->cpu_ptr());
