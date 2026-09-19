@@ -423,3 +423,20 @@ read topMed 1268.9 GB/s (peak 1306.5), triad 1011 GB/s at 512 KiB
 resident; 1 MiB triad drops to 111 GB/s as the 3 MiB working set
 overflows the 2 MiB L2 (documented spill boundary). The committed
 wgs=48 configuration remains the measured optimum.
+
+### TILE_X confirmation and recurring-degradation record (eleventh pass)
+
+The compile-time L2 tile-swizzle width of the pingpong kernel was swept
+under the operands placement with the official full bit-exact
+verification at 8192^3: TILE_X 8 = 10.185, 16 (in-tree default) =
+10.597, 32 = 10.563, 64 = 10.417 TFLOP/s p50, all within one healthy
+window. The in-tree default 16 is confirmed optimal - the L2-era cost
+model did not shift this particular tuning point. Separately, the
+recurring degradation pattern is now documented across two boot cycles:
+after sustained heavy dispatch activity the identical binary and config
+drop from 10.597 to ~7.0 TFLOP/s (DPM locked, clocks nominally at
+2600 MHz, 75 C), persisting through cooldown; a reboot restores healthy
+state temporarily. This is platform-level (driver or power delivery),
+beyond user-space mitigation, and all absolute records in this file are
+taken from healthy windows with the verification gates enforcing
+correctness regardless.
