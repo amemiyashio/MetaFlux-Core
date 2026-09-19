@@ -782,3 +782,35 @@ set_tests_properties(
     TIMEOUT 300
     SKIP_RETURN_CODE 77
 )
+
+add_executable(
+  metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark
+  paged_attention_placement_benchmark.cpp
+)
+
+add_dependencies(
+  metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark
+  metaflux_amdgpu_rdna3_kfd_direct_gemm_hsaco
+)
+
+target_link_libraries(
+  metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark
+  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark CXX)
+
+# Single GPU-light entry: full CPU-reference verification on the host run
+# plus the carveout latency comparison.
+add_test(
+  NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.paged_attention_placement
+  COMMAND metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark 12
+)
+
+set_tests_properties(
+  metaflux.benchmark.amdgpu_rdna3_kfd_direct.paged_attention_placement
+  PROPERTIES
+    LABELS "benchmark;amdgpu_rdna3_kfd_direct;paged_attention_placement"
+    TIMEOUT 420
+    SKIP_RETURN_CODE 77
+)

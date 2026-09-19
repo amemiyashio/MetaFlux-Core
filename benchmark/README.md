@@ -376,3 +376,17 @@ can observe stale lines. Registered as
 (4096^3 smoke sweep, skip code 77); the full four-shape sweep runs the
 same binary with a shape-count argument. Standing measured result on the
 8192^3 FP16 pingpong kernel: host 9.470, operands 10.597 TFLOP/s p50.
+
+### PagedAttention placement harness (`paged_attention_placement_benchmark`)
+
+Runs the production FP16 `paged_attention_gqa_f16` kernel from the
+embedded native blob (the daemon's actual code object) over a GQA decode
+configuration (batch 2, 32 Q heads / 8 KV heads, head 64, block 32,
+seq 2048) with the KV cache on the host pool versus the carveout.
+Verification replicates the kernel's online softmax on the CPU and
+compares every output element (relative gate with an absolute floor for
+fp16 quantization noise near zero). KV placement A/B is inconclusive on
+the currently degraded GPU (round-to-round variance 450-660 us swamps
+the effect); re-measure after a healthy-state reboot. The harness itself
+has already proven its worth by catching a real transient output
+corruption in the tail workgroups during degraded-state testing.
