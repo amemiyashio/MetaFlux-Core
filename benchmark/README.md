@@ -322,9 +322,13 @@ gfx1103 L2 caches only the coarse carveout, so GEMM operand buffers in the
 default shared-host (GTT) pool get zero L2 reuse - every cross-workgroup
 B-tile refetch goes to DRAM (~100 GB/s). Allocating operands from the
 gpu-local pool makes that reuse hit L2 (~1.2 TB/s). On the 8192^3 FP16
-pingpong kernel the committed binary measures 10.306 TFLOP/s p50 with
-`MF_GEMM_POOL=carveout` versus 9.470 on GTT (+8.8%, bit-exact verified,
-strictly better in three independent interleaved rounds, +12.7% on the
-FP16-NT champion family). The APU carveout is CPU-mapped, so the
-correctness gate runs unchanged; systems without a CPU-visible carveout
-fall back to the host pool with a warning.
+pingpong kernel the committed binary measures 10.597 TFLOP/s p50 with
+`MF_GEMM_POOL=operands` (A/B carveout, write-only C on GTT) versus 9.470
+on GTT (+11.9%, bit-exact verified, strictly better in three independent
+interleaved rounds, +12.7% on the FP16-NT champion family); the full
+`carveout` mode measures 10.306. Keeping the streaming write-only output
+off the carveout both halves carveout pressure and frees L2 capacity for
+operand tiles, which is why the mixed mode is the fastest configuration.
+The APU carveout is CPU-mapped, so the correctness gate runs unchanged;
+systems without a CPU-visible carveout fall back to the host pool with a
+warning.
