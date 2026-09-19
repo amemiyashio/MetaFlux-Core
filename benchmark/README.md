@@ -440,3 +440,29 @@ state temporarily. This is platform-level (driver or power delivery),
 beyond user-space mitigation, and all absolute records in this file are
 taken from healthy windows with the verification gates enforcing
 correctness regardless.
+
+### Product application: metafluxd operand placement
+
+The placement law now runs in the product path. The metafluxd amdgpu
+execution route dispatches reuse-bearing input operands of the GEMM
+family and the SwiGLU macro fusion from carveout staging (fresh copy per
+launch, so client-side mutation between launches stays correct), while
+outputs and stream-once buffers keep the existing pinned GTT path - the
+measured placement boundary. Gains at the backend level: +8.8-12.5
+percent on 8192^3 GEMM, -20 to -28 percent decode FFN latency. Disable
+with `MF_AMD_OPERAND_PLACEMENT=host`; any carveout allocation failure
+falls back to the host path automatically.
+
+### Pure-GPU staging (`place 3` / gpu-stage)
+
+The placement harness gained a fully GPU-driven data path: A/B remain on
+host GTT as copy sources, and a copy kernel on the same AQL queue streams
+them into the carveout staging pair before every GEMM dispatch (all
+packets carry the AQL barrier bit, so the GEMM starts only after the
+copies complete; no CPU involvement in the data path). Measured
+end-to-end including the staging copies, bit-exact: 4096^3 6.68 -> 9.24
+TFLOP/s p50 (+38 percent net), 8192^3 8.28 -> 9.28 (+12 percent net).
+Run with place filter argv[5] = 3. This is the validated design for the
+product route's staging copies (SDMA async copy is the equivalent
+alternative); note the per-shape CPU reference verification dominates
+the wall time of a full sweep - phase prints make the progress visible.

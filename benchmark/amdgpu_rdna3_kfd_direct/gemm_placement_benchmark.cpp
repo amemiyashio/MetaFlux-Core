@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -75,7 +76,9 @@ int g_total_faults = 0;
 
 bool run_shape_placement(
     KfdDevice& device, KfdMemoryPool& pool, KfdQueue& queue, KfdFence& fence,
-    const KfdKernel& kernel, const char* placement_name,
+    const KfdKernel& kernel, const KfdKernel* copy_kernel,
+    const char* placement_name,
+    int place,
     uint32_t m, uint32_t n, uint32_t k,
     bool ab_coarse, bool c_coarse, bool verify,
     int warmups, int bench_runs) {
@@ -94,6 +97,20 @@ bool run_shape_placement(
     std::fprintf(stderr, "Failed to allocate buffers for %ux%ux%u\n", m, n, k);
     return false;
   }
+  // Pure-GPU staging mode: A/B stay on host GTT (copy source) and a
+  // carveout staging pair is filled by the GPU copy kernel each launch.
+  std::shared_ptr<KfdBuffer> stage_a, stage_b;
+  const bool gpu_stage = (place == 3 && copy_kernel != nullptr);
+  if (gpu_stage) {
+    stage_a = pool.allocate_gpu_local(f16_bytes);
+    stage_b = pool.allocate_gpu_local(f16_bytes);
+    if (!stage_a || !stage_b) {
+      std::fprintf(stderr, "carveout staging unavailable; skipping gpu-stage placement\n");
+      return true;
+    }
+  }
+  auto karg_copy_a = pool.allocate_kernarg(32);
+  auto karg_copy_b = pool.allocate_kernarg(32);
   if ((ab_coarse || c_coarse) &&
       (!buf_a->cpu_ptr() || !buf_b->cpu_ptr() || !buf_c->cpu_ptr())) {
     std::fprintf(stderr, "gpu-local pool is not CPU-mapped on this system; skipping placement\n");
@@ -115,10 +132,16 @@ bool run_shape_placement(
   // Driver page-instantiation settle before the first dispatch.
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
 
+  const uint16_t* gemm_a_ptr = gpu_stage
+      ? reinterpret_cast<const uint16_t*>(stage_a->gpu_va())
+      : reinterpret_cast<const uint16_t*>(buf_a->gpu_va());
+  const uint16_t* gemm_b_ptr = gpu_stage
+      ? reinterpret_cast<const uint16_t*>(stage_b->gpu_va())
+      : reinterpret_cast<const uint16_t*>(buf_b->gpu_va());
   GemmArgs args{};
   args.c = reinterpret_cast<float*>(buf_c->gpu_va());
-  args.a = reinterpret_cast<const uint16_t*>(buf_a->gpu_va());
-  args.b = reinterpret_cast<const uint16_t*>(buf_b->gpu_va());
+  args.a = gemm_a_ptr;
+  args.b = gemm_b_ptr;
   args.m = m;
   args.n = n;
   args.k = k;
@@ -127,9 +150,32 @@ bool run_shape_placement(
   const uint32_t grid_x = (n / 256u) * 512u;
   const uint32_t grid_y = m / 256u;
 
-  // 1. Verification execution + full bit-exact comparison (host runs only).
+  // 1. Verification execution + full bit-exact comparison.
+  auto dispatch_sequence = [&]() {
+    if (gpu_stage) {
+      // Pure-GPU staging: copy kernels stream A/B from GTT into the
+      // carveout pair on the same AQL queue; every packet carries the
+      // barrier bit, so the GEMM starts only after both copies finish.
+      struct CopyArgsK {
+        uint64_t dst;
+        uint64_t src;
+        uint64_t n;
+        uint32_t wgs;
+        uint32_t pad;
+      };
+      const uint64_t n_vecs = f16_bytes / 16;
+      CopyArgsK ca{ stage_a->gpu_va(), buf_a->gpu_va(), n_vecs, 24u, 0u };
+      CopyArgsK cb{ stage_b->gpu_va(), buf_b->gpu_va(), n_vecs, 24u, 0u };
+      std::memcpy(karg_copy_a->cpu_ptr(), &ca, sizeof(ca));
+      (void)queue.submit_kernel(*copy_kernel, karg_copy_a->gpu_va(), 24u * 256u, 1, 1, 256, 1, 1, nullptr);
+      std::memcpy(karg_copy_b->cpu_ptr(), &cb, sizeof(cb));
+      (void)queue.submit_kernel(*copy_kernel, karg_copy_b->gpu_va(), 24u * 256u, 1, 1, 256, 1, 1, nullptr);
+    }
+    (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, 512, 1, 1, &fence);
+  };
+
   fence.reset(1);
-  (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, 512, 1, 1, &fence);
+  dispatch_sequence();
   if (!fence.wait_equal(0, std::chrono::seconds(60))) {
     std::fprintf(stderr, "FAULT: verification dispatch did not complete (%s %ux%ux%u)\n",
                  placement_name, m, n, k);
@@ -164,7 +210,7 @@ bool run_shape_placement(
   // 2. Warmups.
   for (int w = 0; w < warmups; ++w) {
     fence.reset(1);
-    (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, 512, 1, 1, &fence);
+    dispatch_sequence();
     if (!fence.wait_equal(0, std::chrono::seconds(60))) {
       std::fprintf(stderr, "FAULT: warmup %d timed out (%s)\n", w, placement_name);
       ++g_total_faults;
@@ -178,7 +224,7 @@ bool run_shape_placement(
   for (int i = 0; i < bench_runs; ++i) {
     fence.reset(1);
     const auto t0 = std::chrono::steady_clock::now();
-    (void)queue.submit_kernel(kernel, kernarg_buf->gpu_va(), grid_x, grid_y, 1, 512, 1, 1, &fence);
+    dispatch_sequence();
     const bool done = fence.wait_equal(0, std::chrono::seconds(60));
     const auto t1 = std::chrono::steady_clock::now();
     if (!done) { ++faults; ++g_total_faults; tf[static_cast<std::size_t>(i)] = 0; continue; }
@@ -241,20 +287,43 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // Copy kernel for the pure-GPU staging placement (place 3): lives in the
+  // mem_bw code object built into the same directory.
+  auto copy_kernel_ptr = std::make_unique<KfdKernel>();
+  std::filesystem::path mem_bw_path = std::filesystem::path(hsaco).parent_path() /
+                                      "mem_bw_direct_stream.hsaco";
+  if (copy_kernel_ptr->load_from_file(device, mem_bw_path.string(), "mem_stream_copy_b128.kd") !=
+          AmdgpuStatus::Success &&
+      copy_kernel_ptr->load_from_file(device, mem_bw_path.string(), "mem_stream_copy_b128") !=
+          AmdgpuStatus::Success) {
+    copy_kernel_ptr.reset();
+  }
+  const KfdKernel* copy_kernel = copy_kernel_ptr.get();
+
+  // place filter (argv[5]): -1 = sweep all four, 0..3 = one placement only.
+  const int place_filter = (argc > 5) ? std::atoi(argv[5]) : -1;
   for (int s = 0; s < shape_count; ++s) {
     const Shape3& shape = shapes[s];
     std::printf("\n--- Shape: %ux%ux%u [%s] ---\n", shape.m, shape.n, shape.k, shape.label);
-    if (!run_shape_placement(device, pool, queue, fence, kernel, "host",
+    if ((place_filter < 0 || place_filter == 0) &&
+        !run_shape_placement(device, pool, queue, fence, kernel, nullptr, "host", 0,
                              shape.m, shape.n, shape.k,
                              false, false, true, 3, bench_runs))
       return 1;
-    if (!run_shape_placement(device, pool, queue, fence, kernel, "carveout",
+    if ((place_filter < 0 || place_filter == 1) &&
+        !run_shape_placement(device, pool, queue, fence, kernel, nullptr, "carveout", 1,
                              shape.m, shape.n, shape.k,
                              true, true, false, 3, bench_runs))
       return 1;
-    if (!run_shape_placement(device, pool, queue, fence, kernel, "operands",
+    if ((place_filter < 0 || place_filter == 2) &&
+        !run_shape_placement(device, pool, queue, fence, kernel, nullptr, "operands", 2,
                              shape.m, shape.n, shape.k,
                              true, false, false, 3, bench_runs))
+      return 1;
+    if ((place_filter < 0 || place_filter == 3) &&
+        !run_shape_placement(device, pool, queue, fence, kernel, copy_kernel, "gpu-stage", 3,
+                             shape.m, shape.n, shape.k,
+                             false, false, true, 3, bench_runs))
       return 1;
   }
 

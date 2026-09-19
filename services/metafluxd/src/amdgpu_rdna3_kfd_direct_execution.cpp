@@ -80,6 +80,7 @@ struct QueueSlot final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdQueue> queue;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdFence> launch_fence;
   std::vector<std::shared_ptr<backend::amdgpu_rdna3_kfd_direct::KfdBuffer>> staging_buffers;
+  std::vector<bool> staging_local;  // staging_buffers[i] is carveout-backed
   std::mutex mutex;
 };
 
@@ -398,11 +399,60 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   if (slot.staging_buffers.size() < buffers.size()) {
     slot.staging_buffers.resize(buffers.size());
   }
+  if (slot.staging_local.size() < buffers.size()) {
+    slot.staging_local.resize(buffers.size(), false);
+  }
+
+  // L2 operand-placement law (measured on gfx1103: the L2 caches only the
+  // coarse carveout): reuse-bearing GEMM/SwiGLU operands gain +12-28 percent
+  // when they execute from the carveout instead of pinned GTT, while
+  // stream-once buffers (KV cache, GEMV weights, outputs) gain nothing and
+  // stay on the host pool. Input operands here are copied fresh every
+  // launch, so client-side mutation between launches stays correct.
+  const auto launch_kind = module.state()->kind;
+  const bool reuse_operand_ops =
+      (launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
+       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
+       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu ||
+       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUFfnMacroF16);
+  static const bool operand_placement_enabled = [] {
+    const char* e = std::getenv("MF_AMD_OPERAND_PLACEMENT");
+    return e == nullptr || std::string_view(e) != "host";
+  }();
+  constexpr std::size_t kOperandCarveoutCap = 256ULL << 20;
 
   for (std::size_t i = 0; i < buffers.size(); ++i) {
+    if (slot.staging_local.size() < buffers.size()) {
+      slot.staging_local.resize(buffers.size(), false);
+    }
+    slot.staging_local[i] = false;
+
     if (buffers[i].gpu_va != 0U) {
       effective_gpu_vas[i] = buffers[i].gpu_va;
       continue;
+    }
+
+    // L2 placement path: reuse-bearing input operands execute from the
+    // carveout. Fresh copy per launch keeps client mutations correct; on
+    // any carveout failure fall through to the standard pin path.
+    if (operand_placement_enabled && reuse_operand_ops && i >= 1 &&
+        buffers[i].bytes != nullptr && buffers[i].size_bytes > 0 &&
+        buffers[i].size_bytes <= kOperandCarveoutCap) {
+      auto& staged = slot.staging_buffers[i];
+      if (staged == nullptr || !slot.staging_local[i] || staged->size() < buffers[i].size_bytes) {
+        staged = state_->pool->allocate_gpu_local(buffers[i].size_bytes);
+        slot.staging_local[i] = staged != nullptr;
+      }
+      if (staged != nullptr && staged->is_valid() && staged->cpu_ptr() != nullptr) {
+        std::memcpy(staged->cpu_ptr(), buffers[i].bytes, buffers[i].size_bytes);
+        effective_gpu_vas[i] = staged->gpu_va();
+        continue;
+      }
+      staged = nullptr;
+      slot.staging_local[i] = false;
+      // Fall through: standard pin/staging path below.
     }
 
     if (buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
@@ -453,8 +503,10 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
 
     // Fallback: staging buffer
     const std::size_t req_bytes = buffers[i].size_bytes > 0 ? buffers[i].size_bytes : 64U;
-    if (slot.staging_buffers[i] == nullptr || slot.staging_buffers[i]->size() < req_bytes) {
+    if (slot.staging_buffers[i] == nullptr || slot.staging_local[i] ||
+        slot.staging_buffers[i]->size() < req_bytes) {
       slot.staging_buffers[i] = state_->pool->allocate_shared_host(req_bytes);
+      slot.staging_local[i] = false;
       if (slot.staging_buffers[i] == nullptr || !slot.staging_buffers[i]->is_valid()) {
         diagnostic = "amdgpu_rdna3_kfd_direct launch: device memory allocation failed";
         return false;
