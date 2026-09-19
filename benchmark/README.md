@@ -390,3 +390,36 @@ the currently degraded GPU (round-to-round variance 450-660 us swamps
 the effect); re-measure after a healthy-state reboot. The harness itself
 has already proven its worth by catching a real transient output
 corruption in the tail workgroups during degraded-state testing.
+
+### Healthy-state refresh (post-reboot, committed harnesses)
+
+With the GPU restored to healthy state (profile_peak, fp16_nt marker
+6.77 TFLOP/s), the committed harnesses produced the reference tables.
+
+GEMM placement sweep (`gemm_placement_benchmark`, pingpong kernel, 20
+timed runs per placement, full bit-exact gate on every host run):
+
+| Shape | host GTT | carveout | operands |
+| --- | --- | --- | --- |
+| 4096^3 | 6.68 | 9.10 | **9.64** |
+| 4096x11008x4096 | 7.74 | 9.12 | **9.20** |
+| 8192^3 | 8.28 | 9.60 | **9.91** |
+
+Operands placement is strictly best on every shape (+20 to +44 percent
+over host GTT); ordering confirmed identical to the official binary.
+
+PagedAttention KV placement: four interleaved rounds on healthy
+hardware give host GTT equal-or-better latency in every round
+(465/641/613/501 us vs carveout 482/642/635/514 us p50). Deterministic
+conclusion: the KV cache stays on host GTT - each KV element is read
+exactly once per decode call through its workgroup's LDS staging, so
+there is no cross-workgroup reuse for the L2 to serve (the precise
+boundary of the placement law: reuse-bearing operands move to the
+carveout, stream-once buffers stay on GTT, which is what production
+already does).
+
+L2 tier record refreshed on the official mem_bw binary: carveout
+read topMed 1268.9 GB/s (peak 1306.5), triad 1011 GB/s at 512 KiB
+resident; 1 MiB triad drops to 111 GB/s as the 3 MiB working set
+overflows the 2 MiB L2 (documented spill boundary). The committed
+wgs=48 configuration remains the measured optimum.
