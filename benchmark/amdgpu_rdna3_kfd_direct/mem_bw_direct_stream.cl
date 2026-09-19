@@ -16,6 +16,24 @@
  *   is a controller property, not a scheduling artifact).
  * - L2-resident reads scale with more workgroups: 48 WGs beat 24 by ~5%.
  *
+ * Round-2 direct-bandwidth confrontation (all challengers dropped; the
+ * mixed-stream DRAM ceiling is controller-intrinsic at every granularity):
+ * - Register-level read/write phase separation (burst-phase copy B=4/8/16 and
+ *   triad B=8, loads batched into registers before stores) is equivalent to
+ *   the interleaved baseline across three interleaved 50-sample rounds:
+ *   waves de-phase under load, so per-thread batching never lengthens the
+ *   controller-visible direction trains.
+ * - Contiguous per-thread access wider than 16B is pathological on this
+ *   compiler path (32B/thread = -76%; 64B/128B variants fault deterministically).
+ * - A global-barrier MB-scale phase-separated tile copy (DRAM -> carveout
+ *   staging -> DRAM, sense-reversing ISA-atomic barrier) faults at a
+ *   synthetic address (0x7fff00000000) independent of argument layout;
+ *   root cause is a codegen/protocol interaction left as future work.
+ * - Workgroup geometry fully swept: block 256 with 24 WGs (2 per CU) stays
+ *   optimal for every DRAM op; true 512-thread workgroups (compiled with a
+ *   matching flat_work_group_size) and 48/96-WG configurations measure
+ *   equal or worse on read, write, and copy.
+ *
  * Microarchitecture Design:
  * - 128-bit Vector Transactions (uint4_vec / float4_vec = 16 bytes per thread)
  * - True Disjoint Grid-Stride (lane 0..255 load 256 contiguous 128-bit vectors = 4 KiB bursts)
