@@ -30,6 +30,14 @@ public:
                             uint32_t grid_m,
                             uint32_t& out_tile_x,
                             uint32_t& out_tile_y);
+
+  /// Compute mapped (tile_x, tile_y) using a Snake column traversal to maximize
+  /// on-chip L2 cache reuse across adjacent workgroup blocks.
+  static void map_workgroup_snake(uint32_t linear_wg_id,
+                                  uint32_t grid_m,
+                                  uint32_t grid_n,
+                                  uint32_t& out_tile_x,
+                                  uint32_t& out_tile_y);
 };
 
 } // namespace metaflux::operators

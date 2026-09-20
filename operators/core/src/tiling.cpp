@@ -65,4 +65,28 @@ void TilingPlanner::map_workgroup(
   }
 }
 
+void TilingPlanner::map_workgroup_snake(
+    uint32_t linear_wg_id,
+    uint32_t grid_m,
+    uint32_t grid_n,
+    uint32_t& out_tile_x,
+    uint32_t& out_tile_y) {
+  if (grid_m == 0 || grid_n == 0) {
+    out_tile_x = 0;
+    out_tile_y = 0;
+    return;
+  }
+  uint32_t col = linear_wg_id / grid_m;
+  uint32_t row_in_col = linear_wg_id % grid_m;
+  if (col >= grid_n) {
+    col = grid_n - 1;
+  }
+  out_tile_y = col;
+  if ((col & 1U) == 0U) {
+    out_tile_x = row_in_col;
+  } else {
+    out_tile_x = (grid_m - 1U) - row_in_col;
+  }
+}
+
 } // namespace metaflux::operators

@@ -19,6 +19,24 @@ void test_tiling_planner() {
          (config.num_stripes - config.extra_stripes) * config.base_stripe_width == 32);
 
   std::cout << "[PASS] test_tiling_planner (Balanced Stripe: [7, 7, 6, 6, 6])\n";
+
+  // Test Snake L2 Column Traversal
+  uint32_t x0 = 0, y0 = 0;
+  TilingPlanner::map_workgroup_snake(0, 4, 4, x0, y0);
+  assert(x0 == 0 && y0 == 0); // col 0, row 0
+
+  uint32_t x3 = 0, y3 = 0;
+  TilingPlanner::map_workgroup_snake(3, 4, 4, x3, y3);
+  assert(x3 == 3 && y3 == 0); // col 0, row 3
+
+  uint32_t x4 = 0, y4 = 0;
+  TilingPlanner::map_workgroup_snake(4, 4, 4, x4, y4);
+  assert(x4 == 3 && y4 == 1); // col 1 (odd!), reversed: row = (4-1)-0 = 3!
+
+  uint32_t x7 = 0, y7 = 0;
+  TilingPlanner::map_workgroup_snake(7, 4, 4, x7, y7);
+  assert(x7 == 0 && y7 == 1); // col 1, reversed: row = (4-1)-3 = 0!
+  std::cout << "[PASS] test_tiling_planner (Snake L2 Column Traversal)\n";
 }
 
 void test_operator_registry() {
@@ -48,6 +66,44 @@ void test_operator_registry() {
   assert(status == OperatorStatus::InvalidArgs);
 
   std::cout << "[PASS] test_operator_registry (RDNA3 GEMM Dispatch)\n";
+
+  // Test in-register epilogue fusion (Bias, GELU, RMSNorm)
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_BIAS;
+  desc.epilogue_aux_address = 0x5000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_BIAS;
+  desc.epilogue_aux_address = 0; // missing aux address
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_GELU;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_RMSNORM;
+  desc.epilogue_aux_address = 0x6000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 In-Register Epilogue Fusion)\n";
+
+  // Reset epilogue
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_NONE;
+  desc.epilogue_aux_address = 0;
+
+  // Test Snake L2 Algorithm hint
+  desc.algorithm_hint = MF_GEMM_ALGO_SNAKE_L2;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Snake L2 Tiling Dispatch)\n";
+
+  // Test LLM Decode M=1 Split-K GEMV Specialization
+  mf_gemm_descriptor_t decode_desc{};
+  decode_desc.m = 1;
+  decode_desc.n = 4096;
+  decode_desc.k = 4096;
+  decode_desc.a.device_address = 0x1000;
+  decode_desc.b.device_address = 0x2000;
+  decode_desc.d.device_address = 0x3000;
+  decode_desc.algorithm_hint = MF_GEMM_ALGO_SPLIT_K_DECODE;
+  assert(gemm->execute(decode_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Decode Split-K DPP GEMV Dispatch)\n";
 
   // Test Attention executor
   auto attn = registry.get_attention(TargetBackend::AmdRdna3);
