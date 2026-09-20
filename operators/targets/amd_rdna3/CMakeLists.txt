@@ -6,8 +6,11 @@ add_library(metaflux_operator_target_amd_rdna3
   src/quantized_gemm.cpp
   src/fp8_gemm.cpp
   src/direct_lds_dma.cpp
+  src/flash_decoding.cpp
+  src/speculative_verifier.cpp
   src/dequant.cpp
 )
+
 add_library(MetaFlux::OperatorTargetAmdRdna3 ALIAS metaflux_operator_target_amd_rdna3)
 
 set_target_properties(

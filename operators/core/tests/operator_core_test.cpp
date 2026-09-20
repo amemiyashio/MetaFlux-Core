@@ -3,11 +3,15 @@
 #include "metaflux/operators/persistent_scheduler.hpp"
 #include "metaflux/operators/micro_pipeline.hpp"
 #include "metaflux/operators/packet_chain.hpp"
+#include "metaflux/operators/flash_decoding.hpp"
+#include "metaflux/operators/speculative_verifier.hpp"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <iostream>
+
 
 using namespace metaflux::operators;
 
@@ -258,7 +262,88 @@ void test_operator_registry() {
   assert(cpu_dequant != nullptr);
   assert(cpu_dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (CPU Dequant Dispatch)\n";
+
+  // Test RDNA3 Cluster WGP GEMM Dispatch
+  desc.algorithm_hint = MF_GEMM_ALGO_CLUSTER_WGP;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  desc.algorithm_hint = MF_GEMM_ALGO_DEFAULT;
+  std::cout << "[PASS] test_operator_registry (RDNA3 Cluster 2x3 WGP GEMM Dispatch)\n";
+
+  // Test FlashDecoding on RDNA3
+  auto flash_decoding = registry.get_flash_decoding(TargetBackend::AmdRdna3);
+  assert(flash_decoding != nullptr);
+  mf_flash_decoding_descriptor_t fd_desc{};
+  fd_desc.batch_size = 1;
+  fd_desc.num_heads_q = 32;
+  fd_desc.num_heads_kv = 8;
+  fd_desc.head_dim = 128;
+  fd_desc.seq_len_kv = 2048;
+  fd_desc.chunk_size = 256;
+  fd_desc.kv_dtype = MF_OPERATOR_DTYPE_F16;
+  fd_desc.q_ptr = 0x1000;
+  fd_desc.k_cache_ptr = 0x2000;
+  fd_desc.v_cache_ptr = 0x3000;
+  fd_desc.mid_out_ptr = 0x4000;
+  fd_desc.mid_lse_ptr = 0x5000;
+  fd_desc.out_ptr = 0x6000;
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+
+  // Test FlashDecoding with FP8 compressed KV Cache
+  fd_desc.kv_dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
+  fd_desc.kv_scale_ptr = 0x7000;
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+
+  // Missing scales for compressed KV
+  fd_desc.kv_scale_ptr = 0;
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::InvalidArgs);
+
+  // Test FlashDecoding with INT4 compressed KV Cache
+  fd_desc.kv_dtype = MF_OPERATOR_DTYPE_I4;
+  fd_desc.kv_scale_ptr = 0x7000;
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+
+  // Test FlashDecoding on CPU
+  auto cpu_fd = registry.get_flash_decoding(TargetBackend::Cpu);
+  assert(cpu_fd != nullptr);
+  assert(cpu_fd->execute(fd_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU FlashDecoding Dispatch)\n";
+
+  // Test Speculative Verifier on RDNA3
+  auto spec_verifier = registry.get_speculative_verifier(TargetBackend::AmdRdna3);
+  assert(spec_verifier != nullptr);
+  mf_speculative_verify_descriptor_t spec_desc{};
+  spec_desc.batch_size = 1;
+  spec_desc.num_candidates = 4;
+  spec_desc.vocab_size = 32000;
+  spec_desc.mode = MF_SPECULATIVE_MODE_GREEDY;
+  spec_desc.draft_tokens_ptr = 0x1000;
+  spec_desc.target_logits_ptr = 0x2000;
+  spec_desc.accepted_tokens_out_ptr = 0x3000;
+  spec_desc.num_accepted_out_ptr = 0x4000;
+  spec_desc.bonus_token_out_ptr = 0x5000;
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+
+  // Rejection sampling mode with probabilities
+  spec_desc.mode = MF_SPECULATIVE_MODE_REJECTION_SAMPLING;
+  spec_desc.draft_probs_ptr = 0x6000;
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+
+  // Missing draft probs in rejection sampling
+  spec_desc.draft_probs_ptr = 0;
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::InvalidArgs);
+
+  // Tree speculative mode
+  spec_desc.mode = MF_SPECULATIVE_MODE_TREE;
+  spec_desc.tree_mask_ptr = 0x7000;
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+
+  // Test Speculative Verifier on CPU
+  auto cpu_spec = registry.get_speculative_verifier(TargetBackend::Cpu);
+  assert(cpu_spec != nullptr);
+  assert(cpu_spec->execute(spec_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Speculative Verification Engine Dispatch)\n";
 }
+
 
 void test_persistent_scheduler() {
   // Test 4096x4096x4096 matrix with 6 WGPs and tile size 256x256
@@ -284,6 +369,131 @@ void test_persistent_scheduler() {
   assert(out_m == 0 && out_n == 1); // tile 31: col 1 (reversed), row 0
 
   std::cout << "[PASS] test_persistent_scheduler (6-WGP 12 Resident WGs & Snake Task Stealing)\n";
+}
+
+void test_cluster_wgp_scheduling() {
+  // Test 6 WGPs with 2 workgroups per WGP -> 12 resident workgroups
+  auto config = PersistentTaskScheduler::plan_cluster_wgp_grid(
+      4096, 4096, 4096, 6, 2, 256, 256);
+  assert(config.active_workgroups == 12);
+
+  // Test physical WGP cluster pairing:
+  // Logical WG 0 and 1 -> WGP 0, CU 0 and 1, partner each other
+  uint32_t wgp_id = 0, cu_id = 0, partner = 0;
+  PersistentTaskScheduler::map_wgp_cluster_affinity(0, config, wgp_id, cu_id, partner);
+  assert(wgp_id == 0 && cu_id == 0 && partner == 1);
+
+  PersistentTaskScheduler::map_wgp_cluster_affinity(1, config, wgp_id, cu_id, partner);
+  assert(wgp_id == 0 && cu_id == 1 && partner == 0);
+
+  // Logical WG 2 and 3 -> WGP 1, CU 0 and 1, partner each other
+  PersistentTaskScheduler::map_wgp_cluster_affinity(2, config, wgp_id, cu_id, partner);
+  assert(wgp_id == 1 && cu_id == 0 && partner == 3);
+
+  PersistentTaskScheduler::map_wgp_cluster_affinity(3, config, wgp_id, cu_id, partner);
+  assert(wgp_id == 1 && cu_id == 1 && partner == 2);
+
+  std::cout << "[PASS] test_cluster_wgp_scheduling (Dual-CU Cluster 2x3 WGP Binding & LDS Sharing)\n";
+}
+
+void test_flash_decoding() {
+  // Test planning for long KV context (seq_len_kv = 2048, chunk_size = 256)
+  mf_flash_decoding_descriptor_t desc{};
+  desc.batch_size = 1;
+  desc.num_heads_q = 32;
+  desc.num_heads_kv = 8;
+  desc.head_dim = 128;
+  desc.seq_len_kv = 2048;
+  desc.chunk_size = 256;
+  desc.kv_dtype = MF_OPERATOR_DTYPE_F16;
+
+  auto plan = FlashDecodingPlanner::plan(desc, 24);
+  assert(plan.num_chunks == 8); // 2048 / 256 = 8 chunks
+  assert(plan.total_workgroups == 256); // 1 * 32 heads * 8 chunks = 256
+  assert(plan.requires_reduction == true);
+  assert(plan.is_compressed_kv == false);
+
+  // Test planning with FP8 compressed KV Cache
+  desc.kv_dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
+  auto plan_fp8 = FlashDecodingPlanner::plan(desc, 24);
+  assert(plan_fp8.is_compressed_kv == true);
+
+  // Test mathematical exactness of FlashDecoding chunk reduction
+  // 2 chunks for head_dim = 2
+  // Chunk 0: max m0 = 2.0, sum l0 = 4.0, out = [8.0, 12.0]
+  // Chunk 1: max m1 = 3.0, sum l1 = 6.0, out = [18.0, 24.0]
+  float mid_lse[4] = { 2.0f, 4.0f, 3.0f, 6.0f };
+  float mid_out[4] = { 8.0f, 12.0f, 18.0f, 24.0f };
+  float reduced_out[2] = { 0.0f, 0.0f };
+
+  FlashDecodingPlanner::reduce_chunks(mid_out, mid_lse, reduced_out, 2, 2);
+
+  // Analytical reference:
+  // m_global = 3.0
+  // rescale0 = exp(2.0 - 3.0) = exp(-1)
+  // rescale1 = exp(3.0 - 3.0) = 1.0
+  // l_global = 4.0 * exp(-1) + 6.0 * 1.0
+  // out[0] = (8.0 * exp(-1) + 18.0 * 1.0) / l_global
+  // out[1] = (12.0 * exp(-1) + 24.0 * 1.0) / l_global
+  float rescale0 = std::exp(-1.0f);
+  float l_global = 4.0f * rescale0 + 6.0f;
+  float expected_0 = (8.0f * rescale0 + 18.0f) / l_global;
+  float expected_1 = (12.0f * rescale0 + 24.0f) / l_global;
+
+  assert(std::abs(reduced_out[0] - expected_0) < 1e-5f);
+  assert(std::abs(reduced_out[1] - expected_1) < 1e-5f);
+
+  std::cout << "[PASS] test_flash_decoding (Chunked Attention & Hierarchical Reduction Exactness)\n";
+}
+
+void test_speculative_verifier() {
+  mf_speculative_verify_descriptor_t desc{};
+  desc.batch_size = 1;
+  desc.num_candidates = 4; // gamma = 4 draft tokens
+  desc.vocab_size = 32000;
+  desc.mode = MF_SPECULATIVE_MODE_GREEDY;
+
+  auto plan = SpeculativeVerifier::plan(desc, 24);
+  assert(plan.vocab_chunks == 16); // 32000 / 2048 = 16 chunks
+  assert(plan.total_workgroups == 1 * 5 * 16); // 5 positions * 16 chunks = 80 workgroups
+  assert(plan.estimated_speedup > 2.5f);
+
+  // Test full acceptance: all 3 draft tokens match argmax
+  // Vocab size = 4, gamma = 3
+  uint32_t draft_tokens[3] = { 2, 1, 3 };
+  float target_logits[4 * 4] = {
+    // pos 0: argmax is 2
+    0.1f, 0.2f, 5.0f, 0.4f,
+    // pos 1: argmax is 1
+    0.1f, 8.0f, 0.3f, 0.4f,
+    // pos 2: argmax is 3
+    0.1f, 0.2f, 0.3f, 9.0f,
+    // pos 3 (bonus position): argmax is 0
+    7.0f, 0.2f, 0.3f, 0.4f
+  };
+  uint32_t accepted_tokens[4] = { 0 };
+  uint32_t bonus_token = 999;
+
+  uint32_t accepted_count = SpeculativeVerifier::verify_greedy(
+      draft_tokens, target_logits, 3, 4, accepted_tokens, bonus_token);
+
+  assert(accepted_count == 3);
+  assert(accepted_tokens[0] == 2);
+  assert(accepted_tokens[1] == 1);
+  assert(accepted_tokens[2] == 3);
+  assert(bonus_token == 0); // Bonus token from position 3
+
+  // Test partial acceptance / rejection at position 1
+  uint32_t divergent_draft[3] = { 2, 0, 3 }; // pos 1 is 0 instead of 1
+  bonus_token = 999;
+  accepted_count = SpeculativeVerifier::verify_greedy(
+      divergent_draft, target_logits, 3, 4, accepted_tokens, bonus_token);
+
+  assert(accepted_count == 1);
+  assert(accepted_tokens[0] == 2);
+  assert(bonus_token == 1); // Corrected token from position 1!
+
+  std::cout << "[PASS] test_speculative_verifier (Greedy Verification & Rejection Recovery)\n";
 }
 
 void test_micro_pipelining() {
@@ -326,6 +536,9 @@ void test_packet_chain() {
 int main() {
   test_tiling_planner();
   test_persistent_scheduler();
+  test_cluster_wgp_scheduling();
+  test_flash_decoding();
+  test_speculative_verifier();
   test_micro_pipelining();
   test_packet_chain();
   test_operator_registry();

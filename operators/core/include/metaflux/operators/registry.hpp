@@ -50,6 +50,18 @@ public:
   virtual OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, void* stream) = 0;
 };
 
+class FlashDecodingExecutor {
+public:
+  virtual ~FlashDecodingExecutor() = default;
+  virtual OperatorStatus execute(const mf_flash_decoding_descriptor_t& desc, void* stream) = 0;
+};
+
+class SpeculativeVerifierExecutor {
+public:
+  virtual ~SpeculativeVerifierExecutor() = default;
+  virtual OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, void* stream) = 0;
+};
+
 class OperatorRegistry {
 public:
   static OperatorRegistry& instance();
@@ -57,11 +69,15 @@ public:
   void register_gemm(TargetBackend backend, std::shared_ptr<GemmExecutor> executor);
   void register_attention(TargetBackend backend, std::shared_ptr<AttentionExecutor> executor);
   void register_flash_attention(TargetBackend backend, std::shared_ptr<FlashAttentionExecutor> executor);
+  void register_flash_decoding(TargetBackend backend, std::shared_ptr<FlashDecodingExecutor> executor);
+  void register_speculative_verifier(TargetBackend backend, std::shared_ptr<SpeculativeVerifierExecutor> executor);
   void register_dequant(TargetBackend backend, std::shared_ptr<DequantExecutor> executor);
 
   std::shared_ptr<GemmExecutor> get_gemm(TargetBackend backend) const;
   std::shared_ptr<AttentionExecutor> get_attention(TargetBackend backend) const;
   std::shared_ptr<FlashAttentionExecutor> get_flash_attention(TargetBackend backend) const;
+  std::shared_ptr<FlashDecodingExecutor> get_flash_decoding(TargetBackend backend) const;
+  std::shared_ptr<SpeculativeVerifierExecutor> get_speculative_verifier(TargetBackend backend) const;
   std::shared_ptr<DequantExecutor> get_dequant(TargetBackend backend) const;
 
 private:
@@ -69,6 +85,8 @@ private:
   std::unordered_map<uint32_t, std::shared_ptr<GemmExecutor>> gemm_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<AttentionExecutor>> attention_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<FlashAttentionExecutor>> flash_attention_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<FlashDecodingExecutor>> flash_decoding_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<SpeculativeVerifierExecutor>> speculative_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<DequantExecutor>> dequant_executors_;
 };
 

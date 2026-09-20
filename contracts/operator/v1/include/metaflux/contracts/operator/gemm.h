@@ -19,7 +19,9 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_W8A8_INT8_WMMA = 8,
   MF_GEMM_ALGO_FP8_WMMA = 9,
   MF_GEMM_ALGO_DIRECT_LDS_DMA = 10,
+  MF_GEMM_ALGO_CLUSTER_WGP = 11,
 } mf_gemm_algorithm_t;
+
 
 typedef struct mf_gemm_descriptor {
   uint32_t schema_version;

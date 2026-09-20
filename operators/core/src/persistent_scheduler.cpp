@@ -49,4 +49,36 @@ void PersistentTaskScheduler::map_tile_id(
   }
 }
 
+PersistentGridConfig PersistentTaskScheduler::plan_cluster_wgp_grid(
+    uint64_t m, uint64_t n, uint64_t k,
+    uint32_t num_wgp,
+    uint32_t workgroups_per_wgp,
+    uint32_t tile_m,
+    uint32_t tile_n) {
+  auto cfg = plan_persistent_grid(m, n, k, num_wgp, workgroups_per_wgp, tile_m, tile_n);
+  // Ensure active workgroups are an even multiple to enforce complete WGP pairings
+  if (cfg.active_workgroups > 1 && (cfg.active_workgroups % 2 != 0)) {
+    cfg.active_workgroups += 1;
+  }
+  return cfg;
+}
+
+void PersistentTaskScheduler::map_wgp_cluster_affinity(
+    uint32_t logical_wg_id,
+    const PersistentGridConfig& config,
+    uint32_t& physical_wgp_id,
+    uint32_t& cu_in_wgp,
+    uint32_t& partner_wg_id) {
+  uint32_t num_wgp = config.active_workgroups / 2;
+  if (num_wgp == 0) {
+    num_wgp = 1;
+  }
+  physical_wgp_id = (logical_wg_id / 2) % num_wgp;
+  cu_in_wgp = logical_wg_id % 2;
+  partner_wg_id = logical_wg_id ^ 1;
+  if (partner_wg_id >= config.active_workgroups) {
+    partner_wg_id = logical_wg_id;
+  }
+}
+
 } // namespace metaflux::operators

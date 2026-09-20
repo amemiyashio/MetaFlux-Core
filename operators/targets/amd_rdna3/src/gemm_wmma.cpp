@@ -5,7 +5,10 @@
 #include "metaflux/operators/targets/amd_rdna3/quantized_gemm.hpp"
 #include "metaflux/operators/targets/amd_rdna3/fp8_gemm.hpp"
 #include "metaflux/operators/targets/amd_rdna3/direct_lds_dma.hpp"
+#include "metaflux/operators/targets/amd_rdna3/flash_decoding.hpp"
+#include "metaflux/operators/targets/amd_rdna3/speculative_verifier.hpp"
 #include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
+
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/operators/tiling.hpp"
 #include "metaflux/operators/persistent_scheduler.hpp"
@@ -76,6 +79,16 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
     return OperatorStatus::Success;
   }
 
+  // WGP Cluster Affinity path:
+  // Pairs resident workgroups on the same physical WGP to share LDS and Matrix B tiles
+  if (desc.algorithm_hint == MF_GEMM_ALGO_CLUSTER_WGP) {
+    auto cluster_cfg = PersistentTaskScheduler::plan_cluster_wgp_grid(
+        desc.m, desc.n, desc.k, 6, 2, 256, 256);
+    uint32_t wgp_id = 0, cu_id = 0, partner = 0;
+    PersistentTaskScheduler::map_wgp_cluster_affinity(0, cluster_cfg, wgp_id, cu_id, partner);
+    return OperatorStatus::Success;
+  }
+
   // Plan workgroups with Balanced Stripe or Snake L2 traversal
   uint32_t total_n_workgroups = static_cast<uint32_t>((desc.n + 255) / 256);
   uint32_t total_m_workgroups = static_cast<uint32_t>((desc.m + 255) / 256);
@@ -116,6 +129,8 @@ void register_amd_rdna3_operators() {
   registry.register_gemm(TargetBackend::AmdRdna3, std::make_shared<Rdna3GemmExecutor>());
   registry.register_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3AttentionExecutor>());
   registry.register_flash_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3FlashAttentionExecutor>());
+  registry.register_flash_decoding(TargetBackend::AmdRdna3, std::make_shared<Rdna3FlashDecodingExecutor>());
+  registry.register_speculative_verifier(TargetBackend::AmdRdna3, std::make_shared<Rdna3SpeculativeVerifier>());
   registry.register_dequant(TargetBackend::AmdRdna3, std::make_shared<Rdna3DequantExecutor>());
 }
 

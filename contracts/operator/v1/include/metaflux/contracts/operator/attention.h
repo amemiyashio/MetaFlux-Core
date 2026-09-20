@@ -55,6 +55,31 @@ typedef struct mf_flash_attention_descriptor {
   uint64_t out_stride_head;
 } mf_flash_attention_descriptor_t;
 
+typedef struct mf_flash_decoding_descriptor {
+  uint32_t schema_version;
+  uint32_t batch_size;
+  uint32_t num_heads_q;
+  uint32_t num_heads_kv;
+  uint32_t head_dim;
+  uint32_t seq_len_kv;
+  uint32_t chunk_size;
+  float sm_scale;
+
+  uint32_t kv_dtype;
+  uint32_t reserved0;
+
+  uint64_t q_ptr;
+  uint64_t k_cache_ptr;
+  uint64_t v_cache_ptr;
+  uint64_t kv_scale_ptr;
+
+  uint64_t mid_out_ptr;
+  uint64_t mid_lse_ptr;
+  uint64_t out_ptr;
+
+  uint32_t reserved[4];
+} mf_flash_decoding_descriptor_t;
+
 #ifdef __cplusplus
 }
 #endif

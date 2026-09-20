@@ -35,6 +35,23 @@ public:
       const PersistentGridConfig& config,
       uint32_t& out_tile_m,
       uint32_t& out_tile_n);
+
+  /// Plan persistent WGP cluster grid configuration: binds pairs of workgroups to the
+  /// same physical WGP (Dual-CU cluster) sharing 64 KiB LDS and instruction cache.
+  static PersistentGridConfig plan_cluster_wgp_grid(
+      uint64_t m, uint64_t n, uint64_t k,
+      uint32_t num_wgp = 6,
+      uint32_t workgroups_per_wgp = 2,
+      uint32_t tile_m = 256,
+      uint32_t tile_n = 256);
+
+  /// Map logical workgroup ID to physical WGP cluster, CU index within WGP, and partner workgroup
+  static void map_wgp_cluster_affinity(
+      uint32_t logical_wg_id,
+      const PersistentGridConfig& config,
+      uint32_t& physical_wgp_id,
+      uint32_t& cu_in_wgp,
+      uint32_t& partner_wg_id);
 };
 
 } // namespace metaflux::operators

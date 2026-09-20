@@ -4,7 +4,10 @@ add_library(metaflux_operator_core
   src/persistent_scheduler.cpp
   src/micro_pipeline.cpp
   src/packet_chain.cpp
+  src/flash_decoding.cpp
+  src/speculative_verifier.cpp
 )
+
 add_library(MetaFlux::OperatorCore ALIAS metaflux_operator_core)
 
 set_target_properties(
