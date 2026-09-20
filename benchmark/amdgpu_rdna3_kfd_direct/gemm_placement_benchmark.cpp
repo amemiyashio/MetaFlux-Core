@@ -20,6 +20,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
 #include "dpm_guard.hpp"
+#include "../common/power_telemetry.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -220,6 +221,10 @@ bool run_shape_placement(
   }
 
   // 3. Timed runs, p50/p95 (Pure GPU hardware window between submit and fence wait).
+  const auto target_kind = (place == 3)
+      ? metaflux::benchmark::WorkloadTarget::Collaborative
+      : metaflux::benchmark::WorkloadTarget::GpuOnly;
+  metaflux::benchmark::PowerTelemetryScope power_scope(target_kind);
   std::vector<double> tf(static_cast<std::size_t>(bench_runs));
   int faults = 0;
   for (int i = 0; i < bench_runs; ++i) {
@@ -232,6 +237,7 @@ bool run_shape_placement(
     const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     tf[static_cast<std::size_t>(i)] = (2.0 * m * n * k / us) / 1e6;
   }
+  auto power_report = power_scope.stop();
   std::sort(tf.begin(), tf.end());
   std::vector<double> v;
   for (double x : tf) if (x > 0) v.push_back(x);
@@ -242,6 +248,11 @@ bool run_shape_placement(
   const double p50_ms = (p50 > 0) ? ((2.0 * m * n * k / (p50 * 1e12)) * 1000.0) : 0.0;
   std::printf("  %-9s p50 = %5.2f TFLOP/s (p95: %5.2f) | GPU Latency: %6.2f ms | faults %d/%d\n",
               placement_name, p50, p95, p50_ms, faults, bench_runs);
+  if (power_report.available && power_report.sample_count > 0 && power_report.avg_watts > 0.0) {
+    double gflops_w = (p50 * 1000.0) / power_report.avg_watts;
+    std::printf("  %-9s Package Power: %5.1f W (Min: %5.1f W, Max: %5.1f W) | Efficiency: \033[1;32m%5.1f GFLOP/s/W\033[0m\n",
+                placement_name, power_report.avg_watts, power_report.min_watts, power_report.max_watts, gflops_w);
+  }
   return true;
 }
 

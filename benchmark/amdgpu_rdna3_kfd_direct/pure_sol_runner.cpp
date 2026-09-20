@@ -4,6 +4,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
+#include "../common/power_telemetry.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -78,9 +79,9 @@ int main(int argc, char* argv[]) {
   std::printf("====================================================================================\n");
   std::printf("  Workgroups: %u (Total Waves: %u) | In-Register Loop Iterations: %u\n\n",
               num_wgs, num_wgs * 16, iters);
-  std::printf("  %-25s | %-12s | %-12s | %-15s\n",
-              "Precision / Instruction", "p50 Latency", "Min Latency", "Silicon Peak ALU");
-  std::printf("  ------------------------------------------------------------------------------------\n");
+  std::printf("  %-25s | %-12s | %-12s | %-18s | %-22s\n",
+              "Precision / Instruction", "p50 Latency", "Min Latency", "Silicon Peak ALU", "CPU+GPU Power (Eff)");
+  std::printf("  ------------------------------------------------------------------------------------------------------------------\n");
 
   for (const auto& target : targets) {
     KfdKernel kernel;
@@ -94,7 +95,8 @@ int main(int argc, char* argv[]) {
     (void)queue.submit_kernel(kernel, kargs_buf->gpu_va(), gx, 1U, 1U, 512U, 1U, 1U, &fence);
     (void)fence.wait_equal(0, std::chrono::seconds(10));
 
-    // Timed runs
+    // Timed runs with Power Telemetry
+    metaflux::benchmark::PowerTelemetryScope power_scope(metaflux::benchmark::WorkloadTarget::GpuOnly);
     std::vector<double> latencies_ms(RUNS);
     for (std::size_t r = 0; r < RUNS; ++r) {
       fence.reset(1);
@@ -104,6 +106,7 @@ int main(int argc, char* argv[]) {
       auto t1 = std::chrono::steady_clock::now();
       latencies_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
+    auto power_report = power_scope.stop();
 
     std::sort(latencies_ms.begin(), latencies_ms.end());
     double p50_ms = latencies_ms[RUNS / 2];
@@ -118,10 +121,17 @@ int main(int argc, char* argv[]) {
     double sustained_rate = (total_ops / (p50_ms * 1e-3)) / 1e12;
     double peak_rate = (total_ops / (min_ms * 1e-3)) / 1e12;
 
-    std::printf("  %-25s | %8.3f ms  | %8.3f ms  | \033[1;32m%7.3f %-7s\033[0m (peak %7.3f)\n",
-                target.name.c_str(), p50_ms, min_ms, sustained_rate, target.unit.c_str(), peak_rate);
+    if (power_report.available && power_report.sample_count > 0 && power_report.avg_watts > 0.0) {
+      double gflops_w = (sustained_rate * 1000.0) / power_report.avg_watts;
+      std::printf("  %-25s | %8.3f ms  | %8.3f ms  | \033[1;32m%7.3f %-7s\033[0m (peak %7.3f) | %5.1f W (%5.0f GFLOP/s/W)\n",
+                  target.name.c_str(), p50_ms, min_ms, sustained_rate, target.unit.c_str(), peak_rate,
+                  power_report.avg_watts, gflops_w);
+    } else {
+      std::printf("  %-25s | %8.3f ms  | %8.3f ms  | \033[1;32m%7.3f %-7s\033[0m (peak %7.3f) |       --\n",
+                  target.name.c_str(), p50_ms, min_ms, sustained_rate, target.unit.c_str(), peak_rate);
+    }
   }
 
-  std::printf("====================================================================================\n\n");
+  std::printf("==================================================================================================================\n\n");
   return 0;
 }

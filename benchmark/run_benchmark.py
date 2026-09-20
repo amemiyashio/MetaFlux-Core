@@ -27,6 +27,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PRIVILEGE_HELPER = REPO_ROOT / "agent/skills/manage-host-privilege/scripts/host_privilege.py"
 BUILD_DIR = REPO_ROOT / "tmp/build/dev"
 
+# Import unified CPU+GPU power telemetry module
+sys.path.insert(0, str(REPO_ROOT / "benchmark/common"))
+try:
+  from power_telemetry import (
+      WorkloadTarget,
+      PowerTelemetryMonitor,
+      power_telemetry_session,
+  )
+except ImportError:
+  from benchmark.common.power_telemetry import (
+      WorkloadTarget,
+      PowerTelemetryMonitor,
+      power_telemetry_session,
+  )
+
 
 def read_sysfs(path: str) -> str:
   try:
@@ -120,6 +135,11 @@ def cmd_status(_args: argparse.Namespace) -> int:
   print(f"  Power DPM State     : {get_dpm_level()}")
   print(f"  Current SCLK Active : {get_sclk_info()}")
   print(f"  GPU Busy Load       : {get_gpu_busy()}")
+  p_val, p_source = PowerTelemetryMonitor.read_instantaneous_power()
+  if p_val is not None:
+    print(f"  Package Power (PPT) : {p_val:.2f} W ({p_source})")
+  else:
+    print(f"  Package Power (PPT) : Unavailable ({p_source})")
   print(f"  Build Directory     : {BUILD_DIR}")
   print("=" * 68)
   return 0
@@ -158,8 +178,35 @@ def cmd_gemm(args: argparse.Namespace) -> int:
       args.placement,
   ]
 
+  # Target workload classification:
+  # 'gpu-stage' coordinates CPU copy staging + GPU dispatch; other placements are pure GPU.
+  workload = WorkloadTarget.COLLABORATIVE if args.placement == "gpu-stage" else WorkloadTarget.GPU_ONLY
+  if getattr(args, "workload", None) == "cpu":
+    workload = WorkloadTarget.CPU_ONLY
+  elif getattr(args, "workload", None) == "collab":
+    workload = WorkloadTarget.COLLABORATIVE
+
+  flops_per_iter = 0.0
+  if shape_key == "4096":
+    flops_per_iter = 2.0 * (4096.0 ** 3)
+  elif shape_key == "8192":
+    flops_per_iter = 2.0 * (8192.0 ** 3)
+  elif shape_key == "llama":
+    flops_per_iter = 2.0 * 4096.0 * 11008.0 * 4096.0
+  total_flops = flops_per_iter * args.runs
+
+  monitor = None
+  report = None
   with dpm_session(keep_dpm=args.keep_dpm):
+    if not args.no_power:
+      monitor = PowerTelemetryMonitor(workload_target=workload)
+      monitor.start()
     res = subprocess.run(cmd, check=False)
+    if monitor:
+      report = monitor.stop()
+
+  if report:
+    print(report.format_banner(total_flops=total_flops))
 
   print("-" * 68)
   print(f"  Status: {'CLEAN PASS' if res.returncode == 0 else 'FAILED (code ' + str(res.returncode) + ')'}")
@@ -188,8 +235,24 @@ def cmd_attention(args: argparse.Namespace) -> int:
       args.placement,
   ]
 
+  workload = WorkloadTarget.GPU_ONLY
+  if getattr(args, "workload", None) == "cpu":
+    workload = WorkloadTarget.CPU_ONLY
+  elif getattr(args, "workload", None) == "collab":
+    workload = WorkloadTarget.COLLABORATIVE
+
+  monitor = None
+  report = None
   with dpm_session(keep_dpm=args.keep_dpm):
+    if not args.no_power:
+      monitor = PowerTelemetryMonitor(workload_target=workload)
+      monitor.start()
     res = subprocess.run(cmd, check=False)
+    if monitor:
+      report = monitor.stop()
+
+  if report:
+    print(report.format_banner())
 
   print("-" * 68)
   print(f"  Status: {'CLEAN PASS' if res.returncode == 0 else 'FAILED (code ' + str(res.returncode) + ')'}")
@@ -219,8 +282,59 @@ def cmd_mem_bw(args: argparse.Namespace) -> int:
       args.tier,
   ]
 
+  workload = WorkloadTarget.GPU_ONLY
+  if getattr(args, "workload", None) == "cpu":
+    workload = WorkloadTarget.CPU_ONLY
+  elif getattr(args, "workload", None) == "collab":
+    workload = WorkloadTarget.COLLABORATIVE
+
+  monitor = None
+  report = None
   with dpm_session(keep_dpm=args.keep_dpm):
+    if not args.no_power:
+      monitor = PowerTelemetryMonitor(workload_target=workload)
+      monitor.start()
     res = subprocess.run(cmd, check=False)
+    if monitor:
+      report = monitor.stop()
+
+  if report:
+    print(report.format_banner())
+
+  print("-" * 68)
+  print(f"  Status: {'CLEAN PASS' if res.returncode == 0 else 'FAILED (code ' + str(res.returncode) + ')'}")
+  print("=" * 68)
+  return res.returncode
+
+
+def cmd_cpu(args: argparse.Namespace) -> int:
+  bin_name = (
+      f"bench_cpu_{args.bench}_throughput"
+      if args.bench != "dispatch"
+      else "bench_cpu_executor_dispatch_latency"
+  )
+  bin_path = BUILD_DIR / f"benchmark/cpu_backend/{bin_name}"
+  if not bin_path.exists():
+    print(f"[!] CPU benchmark binary missing: {bin_path}. Run ninja first.")
+    return 1
+
+  print_header(f"Single CPU Backend Isolated Benchmark [{args.bench}]")
+  print(f"  Benchmark Target   : CPU Backend {args.bench}")
+  print(f"  Workload Mode      : CPU-Only (Package Power Tracking)")
+  print("-" * 68)
+
+  monitor = None
+  report = None
+  if not args.no_power:
+    monitor = PowerTelemetryMonitor(workload_target=WorkloadTarget.CPU_ONLY)
+    monitor.start()
+
+  res = subprocess.run([str(bin_path)], check=False)
+  if monitor:
+    report = monitor.stop()
+
+  if report:
+    print(report.format_banner())
 
   print("-" * 68)
   print(f"  Status: {'CLEAN PASS' if res.returncode == 0 else 'FAILED (code ' + str(res.returncode) + ')'}")
@@ -245,8 +359,12 @@ def cmd_list(_args: argparse.Namespace) -> int:
      - mem-bw --tier dram                       (DDR5 DRAM physical streaming peak)
      - mem-bw --tier l2                         (2048 KiB on-chip L2 crossbar punch-through)
 
-  Rule: Each benchmark runs as an isolated single test.
-  No mixed executions. No CPU time in compute TFLOP/s / GB/s calculations.
+  4. CPU Backend Execution:
+     - cpu --bench elementwise                  (Vectorized CPU elementwise throughput)
+     - cpu --bench layernorm                    (CPU LayerNorm throughput)
+     - cpu --bench dispatch                     (Zero-overhead CPU dispatch latency)
+
+  All benchmarks record unified CPU+GPU package power telemetry (PPT) in real time.
 """)
   print("=" * 68)
   return 0
@@ -254,10 +372,13 @@ def cmd_list(_args: argparse.Namespace) -> int:
 
 def main() -> int:
   parser = argparse.ArgumentParser(
-      description="MetaFlux Standardized AMD GPU Hardware Benchmark Runner",
+      description="MetaFlux Standardized Hardware Benchmark Runner with Power Telemetry",
       formatter_class=argparse.RawDescriptionHelpFormatter,
   )
   parser.add_argument("--keep-dpm", action="store_true", help="Keep DPM state at profile_peak after completion")
+  parser.add_argument("--no-power", action="store_true", help="Disable real-time CPU+GPU power telemetry sampling")
+  parser.add_argument("--workload", choices=["gpu", "cpu", "collab"], default="gpu",
+                      help="Workload classification for power attribution (default: gpu)")
   subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
   # status
@@ -291,6 +412,12 @@ def main() -> int:
   p_mem.add_argument("--tier", choices=["dram", "l2"], default="dram",
                      help="Memory hierarchy tier (default: dram)")
   p_mem.set_defaults(func=cmd_mem_bw)
+
+  # cpu
+  p_cpu = subparsers.add_parser("cpu", help="Run a single isolated CPU backend benchmark")
+  p_cpu.add_argument("--bench", choices=["elementwise", "layernorm", "dispatch"], default="elementwise",
+                     help="CPU benchmark target (default: elementwise)")
+  p_cpu.set_defaults(func=cmd_cpu)
 
   args = parser.parse_args()
   return args.func(args)
