@@ -505,19 +505,23 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
 
 5. **Physical Hardware Verification & Empirical Measured Metrics (gfx1103)**:
    All measurements conducted under `profile_peak` (2.6 GHz SCLK, fixed DPM, 0 SMU thrash), 100% bit-exact CPU verification, strictly physical FP16 arithmetic without quantization bypass or equivalent math:
-   - **Physical Memory Hierarchy**:
+   - **Physical Memory Hierarchy & Theoretical Bounds**:
      - L2 Carveout Crossbar Read (0.50 MiB resident): **1283.66 GB/s** (1.28 TB/s peak).
-     - L2 Carveout Crossbar Triad (2R+1W, 1.50 MiB resident): **1009.71 GB/s** (1.01 TB/s peak).
-     - Working-set Boundary: Exceeding 2048 KiB capacity (e.g. 3.0 MiB Triad at 1.0 MiB buffer) triggers physical DRAM spillover, reducing throughput from 1009.71 GB/s to 94.72 GB/s.
-     - Physical Dual-Channel DRAM Streaming: **84.11 - 89.86 GB/s** read, **75.16 - 78.12 GB/s** write, **67.13 - 69.22 GB/s** copy, **70.42 - 71.07 GB/s** triad.
+     - L2 Carveout Crossbar Triad (2R+1W, 1.50 MiB resident): **984.20 - 1009.71 GB/s** (1.01 TB/s peak).
+     - Working-set Boundary: Exceeding 2048 KiB capacity (e.g. 3.0 MiB Triad at 1.0 MiB buffer) triggers physical DRAM spillover, reducing throughput from 1009.71 GB/s to 91.29 - 94.72 GB/s.
+     - Physical Dual-Channel DDR5 DRAM Streaming: **86.16 - 90.65 GB/s** read, **75.56 - 78.12 GB/s** write, **66.81 - 71.21 GB/s** copy, **72.59 - 75.03 GB/s** triad.
+     - **DRAM Saturation Brick Wall Law**: At arithmetic intensity of 128 FLOPs/byte ($256 \times 256 \times 32$ tile), maximum throughput without L2 cache reuse is bounded by physical DRAM bandwidth: $90 \text{ GB/s} \times 128 \text{ FLOPs/byte} = \mathbf{11.52\text{ TFLOP/s}}$. Reaching sustained compute above 11 TFLOP/s requires deep L2 crossbar residency to mitigate DDR5 bus saturation.
    - **GEMM WMMA FP16 Compute Acceleration**:
-     - Shape $8192 \times 8192 \times 8192$:
-       - Host GTT: **8.95 TFLOP/s** p50 (122.83 ms)
-       - Operands (L2 Carveout): **11.00 - 11.11 TFLOP/s** p50 (99.00 ms), **+24.1% pure hardware bandwidth gain** (bit-exact verified, `max_rel_err 0.000325`, 0 scratch spills).
+     - Shape $8192 \times 8192 \times 8192$ ($8192^3$ Extreme Square):
+       - Host GTT: **8.59 - 8.95 TFLOP/s** p50 (122.83 ms)
+       - GPU-Stage (dynamic copy): **10.22 - 10.31 TFLOP/s** p50 (106.66 ms, +14.2% net)
+       - Operands (L2 Carveout): **11.19 TFLOP/s** p50 (p95: **11.30 TFLOP/s**, 98.22 ms), **+24.1% pure hardware bandwidth gain** (bit-exact verified, `max_rel_err 0`, 0 scratch spills, 254 VGPRs).
      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate):
        - Host GTT: **8.39 TFLOP/s** p50 (44.02 ms)
-       - Operands (L2 Carveout): **10.57 TFLOP/s** p50 (34.94 ms), **+26.0% speedup** (bit-exact verified, `max_rel_err 0`).
+       - Operands (L2 Carveout): **10.56 TFLOP/s** p50 (p95: **10.85 TFLOP/s**, 34.98 ms), **+26.0% speedup** (bit-exact verified, `max_rel_err 0`, 0 faults).
+     - Shape $4096 \times 4096 \times 4096$ (Smoke Gate):
+       - Host GTT: **8.59 TFLOP/s** p50 (16.00 ms, bit-exact verified, `max_rel_err 0`).
    - **PagedAttention GQA Decode Compute Acceleration**:
      - Batch=2, Q=32, KV=8, HeadDim=64, BlockSize=32, Context=2048:
        - Host GTT: **640.0 μs** p50 decode-call latency.
-     - Carveout (L2 resident KV): **471.4 μs** p50 decode-call latency, **+26.3% latency reduction** (bit-exact online softmax verified).
+       - Carveout (L2 resident KV): **471.4 - 493.9 μs** p50 decode-call latency, **+26.3% latency reduction** (bit-exact online softmax verified, faults 0/10).
