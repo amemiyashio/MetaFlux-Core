@@ -538,3 +538,20 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
      - LLaMA-7B MLP Up/Gate ($4096 \times 11008 \times 4096$): Operands **10.28 - 10.56 TFLOP/s** p50 (p95: **10.66 - 10.85 TFLOP/s**, 34.98 - 35.93 ms, +26.0% speedup).
      - PagedAttention GQA Decode ($2048$ context): **471.4 - 611.5 μs** p50 decode latency.
      - DPM discipline strictly enforced: zero driver SMU queue stalls, locked 2.6 GHz SCLK during runs, restored to `auto` (800 MHz) at end.
+
+7. **Sixteenth Pass - Bank-Conflict-Free 32-bit Packed-B LDS Architecture & Breakthrough**:
+   - **Resolution of the 512-Cycle LDS Bank Conflict Bottleneck**:
+     In `gemm_wmma_pingpong.cl`, loading matrix B previously required 128 scalar `ds_load_u16_d16` instructions per K-tile. Adjacent lanes ($2i$ and $2i+1$) hit identical 4-byte LDS banks, serializing into a 512-cycle stall that exceeded the 256-cycle WMMA compute execution window.
+   - **32-Bit Packed-B LDS Architecture**:
+     Matrix B is packed into 32-bit DWORDs (`lds_b0_dw`, `lds_b1_dw`) during the DRAM-to-LDS prefetch phase using single-cycle hardware `v_pack_b32_f16 ... op_sel:[0,0,0]` and `op_sel:[1,1,0]` instructions without creating stack allocas or register spills. Each 32-bit load (`ds_load_b32`) supplies both $(2r, 2r+1)$ row-elements directly to the WMMA operand register.
+   - **50% Instruction Reduction & Architectural Breakthrough**:
+     - Replaces 128 scalar `ds_load_u16_d16` instructions with 64 32-bit `ds_load_b32` instructions per K-tile (exact 50% cut in LDS load instruction overhead).
+     - LDS bank conflicts: **EXACTLY ZERO**. Every lane hits a distinct 4-byte bank.
+     - Drastically reduced register pressure: VGPR count reduced from **254 down to 229 VGPRs** (freeing 25 registers per workitem!).
+     - Private scratch size: **0 bytes** (`private_segment_fixed_size: 0`).
+     - Correctness: **100% bit-exact CPU verification** across all shapes and placements (`max_rel_err 0`).
+   - **Verified Measured Performance Matrix (Pass 16)**:
+     - Shape $4096 \times 4096 \times 4096$: Operands **11.16 TFLOP/s** p50 (p95: **11.62 TFLOP/s**, latency 12.31 ms vs baseline 13.75 ms, **+11.6% net speedup**).
+     - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands **11.13 TFLOP/s** p50 (p95: **11.25 TFLOP/s**, latency 33.18 ms vs baseline 35.39 ms, **+6.6% net speedup**).
+     - Shape $8192 \times 8192 \times 8192$: Operands **11.39 TFLOP/s** p50 (p95: **11.57 TFLOP/s**, latency 96.54 ms vs baseline 97.19 ms).
+     - CTest placement verification gate (`metaflux.benchmark.amdgpu_rdna3_kfd_direct.gemm_placement_verify`): **PASSED** (100% clean across all 4 placements: host, carveout, operands, gpu-stage).
