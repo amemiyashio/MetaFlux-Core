@@ -78,61 +78,23 @@ void gemm_wmma(
     uint swizzled_x;
     uint swizzled_y;
 
-#ifdef TILE_X_OVERRIDE
-    const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
-    const uint full_stripes = num_wg_x / TILE_X;
-    const uint rem_x = num_wg_x - full_stripes * TILE_X;
-    const uint full_slots = full_stripes * TILE_X * num_wg_y;
-    uint stripe_idx;
-    uint x_off;
-    if (linear_wg < full_slots) {
-        stripe_idx = linear_wg / (TILE_X * num_wg_y);
-        const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
-        swizzled_y = in_stripe / TILE_X;
-        const uint in_row = in_stripe % TILE_X;
-        x_off = (swizzled_y & 1U) ? (TILE_X - 1U - in_row) : in_row;
-    } else {
-        stripe_idx = full_stripes;
-        const uint lin2 = linear_wg - full_slots;
-        swizzled_y = lin2 / rem_x;
-        const uint in_row = lin2 % rem_x;
-        x_off = (swizzled_y & 1U) ? (rem_x - 1U - in_row) : in_row;
-    }
-    swizzled_x = stripe_idx * TILE_X + x_off;
-#else
-        /* Unified balanced stripe partitioning (eliminates DDR5 stride conflict and straggler remainder stripes) */
-        const uint max_w = (num_wg_y >= 32U) ? 7U :
-                           ((num_wg_x == 16U) ? 4U :
-                            ((num_wg_x > 16U) ? 6U : num_wg_x));
-        const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
-        const uint base_w = num_wg_x / num_stripes;
-        const uint rem_w = num_wg_x % num_stripes;
-        const uint wide_slots = (base_w + 1U) * num_wg_y;
-        const uint boundary = rem_w * wide_slots;
+    /* 2D Block 2x3 Swizzling (bx=2, by=3) for 6-WGP Simultaneous L2 Reuse */
+    const uint bx = 2;
+    const uint by = 3;
+    const uint num_bx = (num_wg_x + bx - 1) / bx;
+    const uint block_id = linear_wg / (bx * by);
+    const uint in_block = linear_wg % (bx * by);
+    const uint blk_row = block_id / num_bx;
+    const uint blk_col_fwd = block_id % num_bx;
+    const uint blk_col = (blk_row & 1) ? (num_bx - 1 - blk_col_fwd) : blk_col_fwd;
+    const uint iy = in_block / bx;
+    const uint ix_fwd = in_block % bx;
+    const uint ix = (iy & 1) ? (bx - 1 - ix_fwd) : ix_fwd;
+    const uint raw_sx = blk_col * bx + ix;
+    const uint raw_sy = blk_row * by + iy;
+    swizzled_x = (raw_sx < num_wg_x) ? raw_sx : (num_wg_x - 1);
+    swizzled_y = (raw_sy < num_wg_y) ? raw_sy : (num_wg_y - 1);
 
-        uint cur_w;
-        uint in_stripe;
-        uint stripe_start_x;
-
-        if (linear_wg < boundary) {
-            cur_w = base_w + 1U;
-            const uint s_idx = linear_wg / wide_slots;
-            in_stripe = linear_wg % wide_slots;
-            stripe_start_x = s_idx * cur_w;
-        } else {
-            cur_w = (base_w > 0U) ? base_w : 1U;
-            const uint lin2 = linear_wg - boundary;
-            const uint narrow_slots = cur_w * num_wg_y;
-            const uint s_idx = rem_w + (lin2 / narrow_slots);
-            in_stripe = lin2 % narrow_slots;
-            stripe_start_x = rem_w * (base_w + 1U) + (s_idx - rem_w) * cur_w;
-        }
-
-        swizzled_y = in_stripe / cur_w;
-        const uint in_row = in_stripe % cur_w;
-        const uint x_off = (swizzled_y & 1U) ? (cur_w - 1U - in_row) : in_row;
-        swizzled_x = stripe_start_x + x_off;
-#endif
 
     const uint block_row = swizzled_y * BM;
     const uint block_col = swizzled_x * BN;
