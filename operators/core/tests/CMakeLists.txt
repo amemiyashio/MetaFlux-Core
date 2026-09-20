@@ -4,6 +4,7 @@ target_link_libraries(
   PRIVATE
     MetaFlux::OperatorCore
     MetaFlux::OperatorTargetAmdRdna3
+    MetaFlux::OperatorTargetCpu
 )
 metaflux_configure_target(metaflux_operator_core_test CXX)
 add_test(NAME metaflux.unit.operator-core COMMAND metaflux_operator_core_test)

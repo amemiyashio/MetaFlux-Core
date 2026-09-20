@@ -36,7 +36,7 @@ target_include_directories(
 )
 target_link_libraries(
   metaflux_backend_amdgpu_rdna3_kfd_direct
-  PUBLIC MetaFlux::BackendPluginApi
+  PUBLIC MetaFlux::BackendPluginApi MetaFlux::OperatorTargetAmdRdna3
   PRIVATE ${CMAKE_DL_LIBS} Threads::Threads ${HSA_RUNTIME_LIB}
 )
 metaflux_configure_target(metaflux_backend_amdgpu_rdna3_kfd_direct CXX)

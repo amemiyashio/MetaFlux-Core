@@ -23,20 +23,41 @@ The plugin tree combines function and deployment: `plugins/compat/` presents
 an application ecosystem (application-side, C17), `plugins/backend/` executes
 (workers-side, C++20); they never link each other.
 
-## Dependency direction
+## Layering Architecture and Dependency Direction
 
-Dependency points from volatile to stable. Contracts have no dependencies.
+Execution and lowering flow vertically through four decoupled layers:
 
 ```text
-contracts (client protocol, backend plugin API)
-   ^                      ^
-runtime client fastpath   backend compilers and runtimes (CPU and Vulkan)
-(C, app closure)          (C++20, compiler core or mf_backend_api_v1)
-   ^                          ^
-compat providers            services/metafluxd (also <- runtime core,
-(libcuda.so.1,                compiler core, transport workers)
- libnvidia-ml.so.1)
+[Layer 1: Application / Compatibility Layer]
+  PyTorch / CUDA Driver ABI / cuBLAS / NVML (plugins/compat/cuda/)
+  - Exposes standard ecosystem C ABI
+  - Populates neutral operator descriptors (mf_gemm_descriptor_t, etc.)
+                   │
+                   ▼
+[Layer 2: Universal Compiler / MLIR Transformation Layer]
+  MLIR Passes / Dialect Lowering / Kernel IR (compiler/core/, plugins/backend/*/compiler/)
+  - Generality, graph transformations, and dynamic epilogue fusion
+  - Targets either generic JIT/AOT code generation or accelerated operator dispatch
+                   │
+                   ▼
+[Layer 3: Unified Multi-Device Operator Acceleration Engine]
+  Operator Engine (operators/core/, operators/hal/, operators/targets/)
+  - Abstract multi-device registry (OperatorRegistry: CPU, AMD RDNA3, Vulkan)
+  - Balanced Stripe tiling planner (e.g. [7,7,6,6,6] DDR5 conflict elimination)
+  - Bare-metal micro-kernels (WMMA GEMM, DPP GQA PagedAttention, W4A16/W8A16 Dequant)
+                   │
+                   ▼
+[Layer 4: Hardware Driver Substrate]
+  Low-Level Execution Substrate (plugins/backend/amd/direct/rdna3/, plugins/backend/cpu/runtime/)
+  - Pure low-level hardware communication: KFD direct IOCTL, AQL user queues, doorbells
+  - CPU worker thread pools, NUMA placement, memory mapping
+                   │
+                   ▼
+[Silicon Hardware]
+  AMD Radeon 780M (gfx1103) APU / Host x86_64 CPU / Vulkan Compute
 ```
+
+Dependency points from volatile to stable. Contracts have no dependencies.
 
 Machine checks: every boundary target registers with the component graph
 (`cmake/MetaFluxComponentGraph.cmake`), and `tools/check-component-graph.py`

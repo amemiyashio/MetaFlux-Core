@@ -1,4 +1,5 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
+#include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 
 #include <hsa/hsa.h>
 
@@ -208,6 +209,7 @@ AmdgpuStatus KfdDevice::initialize(std::uint32_t target_gpu_id) {
   }
 
   impl_->vm_acquired = true;
+  metaflux::operators::amd_rdna3::register_amd_rdna3_operators();
   return AmdgpuStatus::Success;
 }
 

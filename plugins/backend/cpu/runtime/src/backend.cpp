@@ -2,6 +2,7 @@
 
 #include "metaflux/backend/cpu/executor.hpp"
 #include "metaflux/backend/cpu/interpreter.hpp"
+#include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
 #include <array>
 #include <cstddef>
@@ -159,6 +160,7 @@ mf_backend_status_v1 create_instance(const mf_backend_host_api_v1* host_api,
       return MF_BACKEND_OUT_OF_MEMORY;
     }
     shared.instances.emplace(handle, std::make_unique<Instance>());
+    metaflux::operators::cpu::register_cpu_operators();
     *out_instance = handle;
     return MF_BACKEND_SUCCESS;
   } catch (...) {

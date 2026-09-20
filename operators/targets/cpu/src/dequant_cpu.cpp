@@ -1,0 +1,23 @@
+#include "metaflux/operators/targets/cpu/dequant_cpu.hpp"
+
+namespace metaflux::operators::cpu {
+
+CpuDequantExecutor::CpuDequantExecutor() = default;
+
+OperatorStatus CpuDequantExecutor::execute(
+    const mf_dequant_descriptor_t& desc, void* /*stream*/) {
+  if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
+    return OperatorStatus::InvalidArgs;
+  }
+  if (desc.mode == MF_DEQUANT_MODE_NONE) {
+    return OperatorStatus::Unsupported;
+  }
+  if (desc.packed_weights_ptr == 0 || desc.scales_ptr == 0 ||
+      desc.activation_ptr == 0 || desc.out_ptr == 0) {
+    return OperatorStatus::InvalidArgs;
+  }
+
+  return OperatorStatus::Success;
+}
+
+} // namespace metaflux::operators::cpu

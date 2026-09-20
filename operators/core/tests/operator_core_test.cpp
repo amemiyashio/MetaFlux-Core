@@ -1,6 +1,7 @@
 #include "metaflux/operators/registry.hpp"
 #include "metaflux/operators/tiling.hpp"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
+#include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -22,6 +23,7 @@ void test_tiling_planner() {
 
 void test_operator_registry() {
   amd_rdna3::register_amd_rdna3_operators();
+  cpu::register_cpu_operators();
 
   auto& registry = OperatorRegistry::instance();
   auto gemm = registry.get_gemm(TargetBackend::AmdRdna3);
@@ -35,6 +37,7 @@ void test_operator_registry() {
   desc.a.device_address = 0x1000;
   desc.b.device_address = 0x2000;
   desc.c.device_address = 0x3000;
+  desc.d.device_address = 0x4000;
 
   auto status = gemm->execute(desc, nullptr);
   assert(status == OperatorStatus::Success);
@@ -78,6 +81,22 @@ void test_operator_registry() {
   dequant_desc.out_ptr = 0x4000;
   assert(dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (RDNA3 W4A16 Dequant Dispatch)\n";
+
+  // Test CPU Target Executors
+  auto cpu_gemm = registry.get_gemm(TargetBackend::Cpu);
+  assert(cpu_gemm != nullptr);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (CPU GEMM Dispatch)\n";
+
+  auto cpu_attn = registry.get_attention(TargetBackend::Cpu);
+  assert(cpu_attn != nullptr);
+  assert(cpu_attn->execute(attn_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (CPU PagedAttention Dispatch)\n";
+
+  auto cpu_dequant = registry.get_dequant(TargetBackend::Cpu);
+  assert(cpu_dequant != nullptr);
+  assert(cpu_dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (CPU Dequant Dispatch)\n";
 }
 
 int main() {
