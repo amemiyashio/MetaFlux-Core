@@ -18,7 +18,12 @@
  *    - Uses single-cycle hardware v_pack_b32_f16 op_sel instructions during DRAM-to-LDS staging.
  *    - Reduces VGPR allocation from 254 to 229 VGPRs with 0 scratch spills.
  * 5. Branch-Free Hoisted Epilogue: zero branch/compare instructions.
- * 6. L2 Cache Tile Swizzling (TILE_X=32).
+ * 6. L2 Cache Tile Swizzling (TILE_X=32 for >=8192, TILE_X=5 for <=4096).
+ * 7. Pipelined Interleaved LDS Loading with WMMA Compute:
+ *    - Loads b_reg[2] and b_reg[3] during earlier WMMA instructions, hiding LDS latency.
+ * 8. Staging Store Overlap with Trailing WMMA Compute:
+ *    - Removes serial staging stores from sub-iteration start, eliminating read/write LDS bank contention.
+ *    - Staging stores to alternate buffer are issued right after final LDS reads and hidden behind WMMA j=3.
  */
 
 typedef float float8 __attribute__((ext_vector_type(8)));
@@ -279,8 +284,8 @@ void gemm_wmma(
         /* =====================================================================
          * SUB-ITERATION 0:
          * Compute WMMA from Buffer 0.
-         * Write prefetched next_va/next_vb into Buffer 1.
          * Asynchronously load next cur_va/cur_vb from global DRAM.
+         * Staging of next_va/next_vb into Buffer 1 is overlapped with kf = 16 WMMA.
          * ===================================================================== */
         #pragma unroll
         for (int pass = 0; pass < A_PASSES; ++pass) {
@@ -291,25 +296,6 @@ void gemm_wmma(
         for (int pass = 0; pass < B_PASSES; ++pass) {
             cur_vb[pass] = *b_ptr[pass];
             b_ptr[pass] += b_step;
-        }
-
-        #pragma unroll
-        for (int pass = 0; pass < A_PASSES; ++pass) {
-            *(__local short8*)(&lds_a1[lds_a_off[pass]]) = next_va[pass];
-        }
-        {
-            uint p0, p1, p2, p3, p4, p5, p6, p7;
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(next_vb[0].x), "v"(next_vb[1].x));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(next_vb[0].x), "v"(next_vb[1].x));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(next_vb[0].y), "v"(next_vb[1].y));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(next_vb[0].y), "v"(next_vb[1].y));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(next_vb[0].z), "v"(next_vb[1].z));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(next_vb[0].z), "v"(next_vb[1].z));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(next_vb[0].w), "v"(next_vb[1].w));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(next_vb[0].w), "v"(next_vb[1].w));
-
-            *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
-            *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
         }
 
         // --- kf = 0 on Buffer 0 ---
@@ -550,6 +536,27 @@ void gemm_wmma(
             // 9. Wait for b_reg[3] to complete (0 loads remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(0)");
 
+            // Overlapped staging: pack and store next_va/next_vb into Buffer 1
+            // (all Buffer 0 reads are complete; stores run concurrently with WMMA j=3)
+            {
+                uint p0, p1, p2, p3, p4, p5, p6, p7;
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(next_vb[0].x), "v"(next_vb[1].x));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(next_vb[0].x), "v"(next_vb[1].x));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(next_vb[0].y), "v"(next_vb[1].y));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(next_vb[0].y), "v"(next_vb[1].y));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(next_vb[0].z), "v"(next_vb[1].z));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(next_vb[0].z), "v"(next_vb[1].z));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(next_vb[0].w), "v"(next_vb[1].w));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(next_vb[0].w), "v"(next_vb[1].w));
+
+                #pragma unroll
+                for (int pass = 0; pass < A_PASSES; ++pass) {
+                    *(__local short8*)(&lds_a1[lds_a_off[pass]]) = next_va[pass];
+                }
+                *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
+                *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
+            }
+
             // 10. Compute WMMA for j = 3 (b_reg[3])
             {
                 short16 b_frag3 = as_short16(b_reg[3]);
@@ -571,8 +578,8 @@ void gemm_wmma(
         /* =====================================================================
          * SUB-ITERATION 1:
          * Compute WMMA from Buffer 1.
-         * Write prefetched cur_va/cur_vb into Buffer 0.
          * Asynchronously load next next_va/next_vb from global DRAM.
+         * Staging of cur_va/cur_vb into Buffer 0 is overlapped with kf = 16 WMMA.
          * ===================================================================== */
         #pragma unroll
         for (int pass = 0; pass < A_PASSES; ++pass) {
@@ -583,25 +590,6 @@ void gemm_wmma(
         for (int pass = 0; pass < B_PASSES; ++pass) {
             next_vb[pass] = *b_ptr[pass];
             b_ptr[pass] += b_step;
-        }
-
-        #pragma unroll
-        for (int pass = 0; pass < A_PASSES; ++pass) {
-            *(__local short8*)(&lds_a0[lds_a_off[pass]]) = cur_va[pass];
-        }
-        {
-            uint p0, p1, p2, p3, p4, p5, p6, p7;
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
-            __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
-
-            *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
-            *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
         }
 
         // --- kf = 0 on Buffer 1 ---
@@ -841,6 +829,27 @@ void gemm_wmma(
 
             // 9. Wait for b_reg[3] to complete (0 loads remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(0)");
+
+            // Overlapped staging: pack and store cur_va/cur_vb into Buffer 0
+            // (all Buffer 1 reads are complete; stores run concurrently with WMMA j=3)
+            {
+                uint p0, p1, p2, p3, p4, p5, p6, p7;
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
+                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
+
+                #pragma unroll
+                for (int pass = 0; pass < A_PASSES; ++pass) {
+                    *(__local short8*)(&lds_a0[lds_a_off[pass]]) = cur_va[pass];
+                }
+                *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
+                *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
+            }
 
             // 10. Compute WMMA for j = 3 (b_reg[3])
             {
