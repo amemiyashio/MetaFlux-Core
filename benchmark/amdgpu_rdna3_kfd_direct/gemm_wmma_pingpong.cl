@@ -178,6 +178,11 @@ void gemm_wmma(
     const uint a_swiz = (a_sub_row & 2) ? 16 : 0;
     const uint b_sub_col = lane & 15;
 
+    /* Hoisted constant base short offsets for A loads in LDS buffers (row stride = 512 shorts = 1024 bytes) */
+    const uint lds_a_row0 = (warp_m + a_sub_row) * LDS_A_STRIDE;
+    const uint lds_a_kf0_off = lds_a_row0 + a_swiz;
+    const uint lds_a_kf16_off = lds_a_row0 + (16 ^ a_swiz);
+
     const uint ktiles = k / BK;
 
     /* Base addresses for B in LDS buffers 0 and 1 (DWORD packed indexing) */
@@ -331,8 +336,7 @@ void gemm_wmma(
             short16 a_frag[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + a_swiz]);
+                a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf0_off + i * 512]);
             }
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -457,8 +461,7 @@ void gemm_wmma(
             short16 a_frag[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
+                a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf16_off + i * 512]);
             }
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -540,14 +543,22 @@ void gemm_wmma(
             // (all Buffer 0 reads are complete; stores run concurrently with WMMA j=3)
             {
                 uint p0, p1, p2, p3, p4, p5, p6, p7;
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(next_vb[0].x), "v"(next_vb[1].x));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(next_vb[0].x), "v"(next_vb[1].x));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(next_vb[0].y), "v"(next_vb[1].y));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(next_vb[0].y), "v"(next_vb[1].y));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(next_vb[0].z), "v"(next_vb[1].z));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(next_vb[0].z), "v"(next_vb[1].z));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(next_vb[0].w), "v"(next_vb[1].w));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(next_vb[0].w), "v"(next_vb[1].w));
+                __asm__ volatile (
+                    "v_pack_b32_f16 %0, %8, %9 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %1, %8, %9 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %2, %10, %11 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %3, %10, %11 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %4, %12, %13 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %5, %12, %13 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %6, %14, %15 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %7, %14, %15 op_sel:[1,1,0]\n"
+                    : "=&v"(p0), "=&v"(p1), "=&v"(p2), "=&v"(p3),
+                      "=&v"(p4), "=&v"(p5), "=&v"(p6), "=&v"(p7)
+                    : "v"(next_vb[0].x), "v"(next_vb[1].x),
+                      "v"(next_vb[0].y), "v"(next_vb[1].y),
+                      "v"(next_vb[0].z), "v"(next_vb[1].z),
+                      "v"(next_vb[0].w), "v"(next_vb[1].w)
+                );
 
                 #pragma unroll
                 for (int pass = 0; pass < A_PASSES; ++pass) {
@@ -625,8 +636,7 @@ void gemm_wmma(
             short16 a_frag[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + a_swiz]);
+                a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf0_off + i * 512]);
             }
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -751,8 +761,7 @@ void gemm_wmma(
             short16 a_frag[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
+                a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf16_off + i * 512]);
             }
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -834,14 +843,22 @@ void gemm_wmma(
             // (all Buffer 1 reads are complete; stores run concurrently with WMMA j=3)
             {
                 uint p0, p1, p2, p3, p4, p5, p6, p7;
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p0) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p1) : "v"(cur_vb[0].x), "v"(cur_vb[1].x));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p2) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p3) : "v"(cur_vb[0].y), "v"(cur_vb[1].y));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p4) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p5) : "v"(cur_vb[0].z), "v"(cur_vb[1].z));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[0,0,0]" : "=v"(p6) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
-                __asm__ ("v_pack_b32_f16 %0, %1, %2 op_sel:[1,1,0]" : "=v"(p7) : "v"(cur_vb[0].w), "v"(cur_vb[1].w));
+                __asm__ volatile (
+                    "v_pack_b32_f16 %0, %8, %9 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %1, %8, %9 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %2, %10, %11 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %3, %10, %11 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %4, %12, %13 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %5, %12, %13 op_sel:[1,1,0]\n"
+                    "v_pack_b32_f16 %6, %14, %15 op_sel:[0,0,0]\n"
+                    "v_pack_b32_f16 %7, %14, %15 op_sel:[1,1,0]\n"
+                    : "=&v"(p0), "=&v"(p1), "=&v"(p2), "=&v"(p3),
+                      "=&v"(p4), "=&v"(p5), "=&v"(p6), "=&v"(p7)
+                    : "v"(cur_vb[0].x), "v"(cur_vb[1].x),
+                      "v"(cur_vb[0].y), "v"(cur_vb[1].y),
+                      "v"(cur_vb[0].z), "v"(cur_vb[1].z),
+                      "v"(cur_vb[0].w), "v"(cur_vb[1].w)
+                );
 
                 #pragma unroll
                 for (int pass = 0; pass < A_PASSES; ++pass) {
@@ -923,8 +940,7 @@ void gemm_wmma(
         short16 a_frag[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + a_swiz]);
+            a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf0_off + i * 512]);
         }
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -1044,8 +1060,7 @@ void gemm_wmma(
         // 2. Load a_frag[0..3]
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a0[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
+            a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf16_off + i * 512]);
         }
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -1173,8 +1188,7 @@ void gemm_wmma(
         short16 a_frag[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + a_swiz]);
+            a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf0_off + i * 512]);
         }
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
@@ -1294,8 +1308,7 @@ void gemm_wmma(
         // 2. Load a_frag[0..3]
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint r = warp_m + i * 16 + a_sub_row;
-            a_frag[i] = *(__local const short16*)(&lds_a1[r * LDS_A_STRIDE + (16 ^ a_swiz)]);
+            a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf16_off + i * 512]);
         }
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
