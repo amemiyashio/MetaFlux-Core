@@ -1,4 +1,6 @@
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
+#include "metaflux/operators/targets/amd_rdna3/paged_attention.hpp"
+#include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
 #include "metaflux/operators/tiling.hpp"
 
 namespace metaflux::operators::amd_rdna3 {
@@ -41,6 +43,8 @@ __kernel void gemm_wmma_balanced_stripe(
 void register_amd_rdna3_operators() {
   auto& registry = OperatorRegistry::instance();
   registry.register_gemm(TargetBackend::AmdRdna3, std::make_shared<Rdna3GemmExecutor>());
+  registry.register_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3AttentionExecutor>());
+  registry.register_dequant(TargetBackend::AmdRdna3, std::make_shared<Rdna3DequantExecutor>());
 }
 
 } // namespace metaflux::operators::amd_rdna3

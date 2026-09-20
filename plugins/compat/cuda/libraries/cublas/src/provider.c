@@ -4,6 +4,7 @@
 #include "metaflux/cublas/abi.h"
 
 #include "metaflux/client/protocol.h"
+#include "metaflux/contracts/operator/operator.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -11,6 +12,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void mf_cublas_populate_gemm_descriptor(
+    mf_gemm_descriptor_t* desc,
+    uint64_t m, uint64_t n, uint64_t k,
+    const void* a, const void* b, const void* c, void* d,
+    float alpha, float beta,
+    mf_operator_dtype_t dtype) {
+  if (desc == NULL) return;
+  memset(desc, 0, sizeof(*desc));
+  desc->schema_version = 1;
+  desc->m = m;
+  desc->n = n;
+  desc->k = k;
+  desc->alpha = alpha;
+  desc->beta = beta;
+
+  desc->a.device_address = (uint64_t)(uintptr_t)a;
+  desc->a.dtype = dtype;
+  desc->a.layout = MF_OPERATOR_LAYOUT_COL_MAJOR;
+  desc->a.rank = 2;
+  desc->a.shape[0] = m;
+  desc->a.shape[1] = k;
+
+  desc->b.device_address = (uint64_t)(uintptr_t)b;
+  desc->b.dtype = dtype;
+  desc->b.layout = MF_OPERATOR_LAYOUT_COL_MAJOR;
+  desc->b.rank = 2;
+  desc->b.shape[0] = k;
+  desc->b.shape[1] = n;
+
+  desc->c.device_address = (uint64_t)(uintptr_t)c;
+  desc->c.dtype = dtype;
+  desc->c.layout = MF_OPERATOR_LAYOUT_COL_MAJOR;
+  desc->c.rank = 2;
+  desc->c.shape[0] = m;
+  desc->c.shape[1] = n;
+
+  desc->d.device_address = (uint64_t)(uintptr_t)d;
+  desc->d.dtype = dtype;
+  desc->d.layout = MF_OPERATOR_LAYOUT_COL_MAJOR;
+  desc->d.rank = 2;
+  desc->d.shape[0] = m;
+  desc->d.shape[1] = n;
+
+  desc->algorithm_hint = (uint8_t)MF_GEMM_ALGO_BALANCED_STRIPE;
+}
 
 #define MF_CUBLAS_HANDLE_MAGIC UINT32_C(0x4d46424c)
 #define MF_CUBLAS_LT_DESC_MAGIC UINT32_C(0x4d464c44)
@@ -688,6 +735,11 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
   parameters[11] = &values[8];
   parameters[12] = &values[9];
   parameters[13] = &values[10];
+  mf_gemm_descriptor_t op_desc;
+  mf_cublas_populate_gemm_descriptor(&op_desc, (uint64_t)m, (uint64_t)n, (uint64_t)k,
+                                     a, b, c, c, *alpha, *beta, MF_OPERATOR_DTYPE_F32);
+  (void)op_desc;
+
   grid_x = ((unsigned int)m + block_x - 1U) / block_x;
   grid_y = ((unsigned int)n + block_y - 1U) / block_y;
   result = current->driver.launch_kernel(current->function, grid_x, grid_y, 1U, block_x, block_y,
@@ -1212,6 +1264,16 @@ cublasStatus_t cublasLtMatmul(
   for (uint32_t index = UINT32_C(0); index < UINT32_C(12); ++index) {
     parameters[index + UINT32_C(4)] = &values[index];
   }
+  mf_gemm_descriptor_t lt_op_desc;
+  mf_cublas_populate_gemm_descriptor(&lt_op_desc, (uint64_t)rows, (uint64_t)columns, (uint64_t)inner,
+                                     a_pointer, b_pointer, c_pointer, d_pointer,
+                                     1.0f, 0.0f, MF_OPERATOR_DTYPE_F32);
+  if (operation->bias != NULL) {
+    lt_op_desc.epilogue_op_id = (uint64_t)MF_EPILOGUE_KIND_BIAS;
+    lt_op_desc.epilogue_aux_address = (uint64_t)(uintptr_t)operation->bias;
+  }
+  (void)lt_op_desc;
+
   grid_x = (rows + block_x - UINT32_C(1)) / block_x;
   grid_y = (columns + block_y - UINT32_C(1)) / block_y;
   result = current->driver.launch_kernel(

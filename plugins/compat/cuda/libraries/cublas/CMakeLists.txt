@@ -46,7 +46,7 @@ target_include_directories(
 )
 target_link_libraries(
   metaflux_cublas_provider
-  PRIVATE MetaFlux::ClientProtocol Threads::Threads "${CMAKE_DL_LIBS}"
+  PRIVATE MetaFlux::ClientProtocol MetaFlux::OperatorContract Threads::Threads "${CMAKE_DL_LIBS}"
 )
 target_link_options(
   metaflux_cublas_provider

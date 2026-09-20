@@ -45,6 +45,39 @@ void test_operator_registry() {
   assert(status == OperatorStatus::InvalidArgs);
 
   std::cout << "[PASS] test_operator_registry (RDNA3 GEMM Dispatch)\n";
+
+  // Test Attention executor
+  auto attn = registry.get_attention(TargetBackend::AmdRdna3);
+  assert(attn != nullptr);
+  mf_paged_attention_descriptor_t attn_desc{};
+  attn_desc.batch_size = 1;
+  attn_desc.num_heads_q = 32;
+  attn_desc.num_heads_kv = 8;
+  attn_desc.head_dim = 64;
+  attn_desc.block_size = 16;
+  attn_desc.q_ptr = 0x1000;
+  attn_desc.k_cache_ptr = 0x2000;
+  attn_desc.v_cache_ptr = 0x3000;
+  attn_desc.block_tables_ptr = 0x4000;
+  attn_desc.out_ptr = 0x5000;
+  assert(attn->execute(attn_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 PagedAttention GQA Dispatch)\n";
+
+  // Test Dequant executor
+  auto dequant = registry.get_dequant(TargetBackend::AmdRdna3);
+  assert(dequant != nullptr);
+  mf_dequant_descriptor_t dequant_desc{};
+  dequant_desc.m = 1;
+  dequant_desc.n = 4096;
+  dequant_desc.k = 4096;
+  dequant_desc.mode = MF_DEQUANT_MODE_W4A16_SYMMETRIC;
+  dequant_desc.group_size = 128;
+  dequant_desc.packed_weights_ptr = 0x1000;
+  dequant_desc.scales_ptr = 0x2000;
+  dequant_desc.activation_ptr = 0x3000;
+  dequant_desc.out_ptr = 0x4000;
+  assert(dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 W4A16 Dequant Dispatch)\n";
 }
 
 int main() {
