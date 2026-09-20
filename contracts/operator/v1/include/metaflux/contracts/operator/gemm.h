@@ -15,6 +15,8 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_SNAKE_L2 = 4,
   MF_GEMM_ALGO_SPLIT_K_DECODE = 5,
   MF_GEMM_ALGO_PERSISTENT_WGP = 6,
+  MF_GEMM_ALGO_W4A16_QUANTIZED = 7,
+  MF_GEMM_ALGO_W8A8_INT8_WMMA = 8,
 } mf_gemm_algorithm_t;
 
 typedef struct mf_gemm_descriptor {
@@ -38,6 +40,11 @@ typedef struct mf_gemm_descriptor {
 
   uint64_t epilogue_op_id;
   uint64_t epilogue_aux_address;
+
+  uint64_t quant_scale_address;
+  uint64_t quant_zero_address;
+  uint32_t quant_group_size;
+  uint32_t quant_flags;
 } mf_gemm_descriptor_t;
 
 #ifdef __cplusplus

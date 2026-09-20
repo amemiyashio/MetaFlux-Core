@@ -3,6 +3,7 @@ add_library(metaflux_operator_target_amd_rdna3
   src/decode_gemv.cpp
   src/paged_attention.cpp
   src/flash_attention.cpp
+  src/quantized_gemm.cpp
   src/dequant.cpp
 )
 add_library(MetaFlux::OperatorTargetAmdRdna3 ALIAS metaflux_operator_target_amd_rdna3)

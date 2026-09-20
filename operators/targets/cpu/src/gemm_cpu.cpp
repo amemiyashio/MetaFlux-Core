@@ -16,6 +16,16 @@ OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* 
     return OperatorStatus::InvalidArgs;
   }
 
+  if (desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU && desc.epilogue_aux_address == 0) {
+    return OperatorStatus::InvalidArgs;
+  }
+
+  if ((desc.algorithm_hint == MF_GEMM_ALGO_W4A16_QUANTIZED ||
+       desc.algorithm_hint == MF_GEMM_ALGO_W8A8_INT8_WMMA) &&
+      desc.quant_scale_address == 0) {
+    return OperatorStatus::InvalidArgs;
+  }
+
   // CPU cache-friendly chunking using Balanced Stripe planner
   auto config = TilingPlanner::plan_balanced_stripes(desc.m, desc.n, desc.k, 8, 4);
   if (config.num_stripes == 0) {

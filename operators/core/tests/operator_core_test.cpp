@@ -83,7 +83,15 @@ void test_operator_registry() {
   desc.epilogue_op_id = MF_EPILOGUE_KIND_RMSNORM;
   desc.epilogue_aux_address = 0x6000;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
-  std::cout << "[PASS] test_operator_registry (RDNA3 In-Register Epilogue Fusion)\n";
+
+  // Test SwiGLU in-register epilogue
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_SWIGLU;
+  desc.epilogue_aux_address = 0x7000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  desc.epilogue_aux_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+  std::cout << "[PASS] test_operator_registry (RDNA3 In-Register Epilogue Fusion including SwiGLU)\n";
 
   // Reset epilogue
   desc.epilogue_op_id = MF_EPILOGUE_KIND_NONE;
@@ -154,6 +162,34 @@ void test_operator_registry() {
   desc.algorithm_hint = MF_GEMM_ALGO_PERSISTENT_WGP;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (RDNA3 Persistent WGP GEMM Dispatch)\n";
+
+  // Test W4A16 Quantized WMMA GEMM
+  desc.algorithm_hint = MF_GEMM_ALGO_W4A16_QUANTIZED;
+  desc.quant_scale_address = 0x8000;
+  desc.quant_group_size = 128;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  // Missing scales
+  desc.quant_scale_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+
+  // Unsupported group size
+  desc.quant_scale_address = 0x8000;
+  desc.quant_group_size = 47;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
+
+  // Test W8A8 Native INT8 WMMA GEMM
+  desc.algorithm_hint = MF_GEMM_ALGO_W8A8_INT8_WMMA;
+  desc.quant_scale_address = 0x8000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  desc.quant_scale_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+  std::cout << "[PASS] test_operator_registry (RDNA3 W4A16 & W8A8 INT8 WMMA GEMM Dispatch)\n";
+
+  // Reset algorithm hint and quantization
+  desc.algorithm_hint = MF_GEMM_ALGO_DEFAULT;
+  desc.quant_scale_address = 0;
+  desc.quant_group_size = 0;
 
   // Test FlashAttention executor
   auto flash_attn = registry.get_flash_attention(TargetBackend::AmdRdna3);

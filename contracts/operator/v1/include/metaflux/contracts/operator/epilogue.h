@@ -15,6 +15,8 @@ typedef enum mf_epilogue_kind {
   MF_EPILOGUE_KIND_SILU = 4,
   MF_EPILOGUE_KIND_BIAS_SILU = 5,
   MF_EPILOGUE_KIND_RMSNORM = 6,
+  MF_EPILOGUE_KIND_SWIGLU = 7,
+  MF_EPILOGUE_KIND_ROPE = 8,
 } mf_epilogue_kind_t;
 
 typedef struct mf_epilogue_descriptor {
@@ -22,6 +24,7 @@ typedef struct mf_epilogue_descriptor {
   mf_epilogue_kind_t kind;
   uint64_t bias_ptr;
   uint64_t scale_ptr;
+  uint64_t aux2_ptr;
   float epsilon;
 } mf_epilogue_descriptor_t;
 

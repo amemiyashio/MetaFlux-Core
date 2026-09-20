@@ -2,6 +2,7 @@
 #include "metaflux/operators/targets/amd_rdna3/decode_gemv.hpp"
 #include "metaflux/operators/targets/amd_rdna3/paged_attention.hpp"
 #include "metaflux/operators/targets/amd_rdna3/flash_attention.hpp"
+#include "metaflux/operators/targets/amd_rdna3/quantized_gemm.hpp"
 #include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/operators/tiling.hpp"
@@ -23,6 +24,13 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
     return OperatorStatus::InvalidArgs;
   }
 
+  // W4A16 and W8A8 Quantized WMMA specialization:
+  if (desc.algorithm_hint == MF_GEMM_ALGO_W4A16_QUANTIZED ||
+      desc.algorithm_hint == MF_GEMM_ALGO_W8A8_INT8_WMMA) {
+    Rdna3QuantizedGemmExecutor quant_executor;
+    return quant_executor.execute(desc, stream);
+  }
+
   // LLM Decode token generation specialization (M <= 4):
   // Dispatch to Split-K DPP GEMV to saturate all 12 CUs with sub-10us latency
   if (desc.m <= 4 || desc.algorithm_hint == MF_GEMM_ALGO_SPLIT_K_DECODE) {
@@ -32,12 +40,13 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
 
   // Validate In-Register Epilogue requirements
   if (desc.epilogue_op_id != MF_EPILOGUE_KIND_NONE) {
-    if (desc.epilogue_op_id > MF_EPILOGUE_KIND_RMSNORM) {
+    if (desc.epilogue_op_id > MF_EPILOGUE_KIND_ROPE) {
       return OperatorStatus::Unsupported;
     }
     if ((desc.epilogue_op_id == MF_EPILOGUE_KIND_BIAS ||
          desc.epilogue_op_id == MF_EPILOGUE_KIND_BIAS_SILU ||
-         desc.epilogue_op_id == MF_EPILOGUE_KIND_RMSNORM) &&
+         desc.epilogue_op_id == MF_EPILOGUE_KIND_RMSNORM ||
+         desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU) &&
         desc.epilogue_aux_address == 0) {
       return OperatorStatus::InvalidArgs;
     }
@@ -79,8 +88,9 @@ __kernel void gemm_wmma_balanced_stripe_epilogue(
     const float alpha, const float beta,
     const uint epilogue_kind) {
   // 1. Balanced Stripe or Snake L2 Workgroup Mapping (Eliminates DDR5 conflicts & L2 thrashing)
-  // 2. Double-Buffered Ping-Pong WMMA Pipeline with Non-Temporal SLC A-Loads
-  // 3. In-Register Epilogue: Bias Add, GELU, SiLU, or RMSNorm scale before single global store
+  // 2. Double-Buffered Ping-Pong WMMA Pipeline with Non-Temporal SLC A-Loads (bypasses L2)
+  // 3. LDS 32-Bank XOR Swizzling (lane_id ^ (row % 8)) for 0-conflict 2-cycle LDS loads
+  // 4. In-Register Epilogue: Bias Add, GELU, SiLU, RMSNorm, or SwiGLU before single global store
 }
 )CL_KERNEL";
 }
