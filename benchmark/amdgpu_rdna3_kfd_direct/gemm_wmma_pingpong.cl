@@ -166,6 +166,12 @@ void gemm_wmma(
     const uint lds_b0_base = (uint)(uintptr_t)&lds_b0_dw[warp_n + b_sub_col];
     const uint lds_b1_base = (uint)(uintptr_t)&lds_b1_dw[warp_n + b_sub_col];
 
+    /* Base addresses for A in LDS buffers 0 and 1 */
+    const uint lds_a0_kf0_base = (uint)(uintptr_t)&lds_a0[lds_a_kf0_off];
+    const uint lds_a0_kf16_base = (uint)(uintptr_t)&lds_a0[lds_a_kf16_off];
+    const uint lds_a1_kf0_base = (uint)(uintptr_t)&lds_a1[lds_a_kf0_off];
+    const uint lds_a1_kf16_base = (uint)(uintptr_t)&lds_a1[lds_a_kf16_off];
+
     /* Hoisted constant LDS offsets for staging stores */
     uint lds_a_off[A_PASSES];
     #pragma unroll
@@ -282,8 +288,26 @@ void gemm_wmma(
         // --- kf = 0 on Buffer 0 ---
         {
             uint8 b_reg[2];
+            short16 a_frag[4];
 
-            // 1. Preload b_reg[0] and b_reg[1]
+            // 1. Preload a_frag[0..3]
+            __asm__ volatile (
+                "ds_load_b128 %0, %8 offset:0\n"
+                "ds_load_b128 %1, %8 offset:16\n"
+                "ds_load_b128 %2, %8 offset:1024\n"
+                "ds_load_b128 %3, %8 offset:1040\n"
+                "ds_load_b128 %4, %8 offset:2048\n"
+                "ds_load_b128 %5, %8 offset:2064\n"
+                "ds_load_b128 %6, %8 offset:3072\n"
+                "ds_load_b128 %7, %8 offset:3088\n"
+                : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+                  "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+                  "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+                : "v"(lds_a0_kf0_base)
+            );
+
+            // 2. Preload b_reg[0] and b_reg[1]
             __asm__ volatile (
                 "ds_load_b32 %0, %16 offset:0\n"
                 "ds_load_b32 %1, %16 offset:1024\n"
@@ -308,12 +332,8 @@ void gemm_wmma(
                 : "v"(lds_b0_base)
             );
 
-            // 2. Load a_frag[0..3]
-            short16 a_frag[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf0_off + i * 512]);
-            }
+            // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -342,6 +362,9 @@ void gemm_wmma(
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
                 : "v"(lds_b0_base)
             );
+
+            // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1])
             {
@@ -407,8 +430,26 @@ void gemm_wmma(
         // --- kf = 16 on Buffer 0 ---
         {
             uint8 b_reg[2];
+            short16 a_frag[4];
 
-            // 1. Preload b_reg[0] and b_reg[1]
+            // 1. Preload a_frag[0..3]
+            __asm__ volatile (
+                "ds_load_b128 %0, %8 offset:0\n"
+                "ds_load_b128 %1, %8 offset:16\n"
+                "ds_load_b128 %2, %8 offset:1024\n"
+                "ds_load_b128 %3, %8 offset:1040\n"
+                "ds_load_b128 %4, %8 offset:2048\n"
+                "ds_load_b128 %5, %8 offset:2064\n"
+                "ds_load_b128 %6, %8 offset:3072\n"
+                "ds_load_b128 %7, %8 offset:3088\n"
+                : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+                  "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+                  "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+                : "v"(lds_a0_kf16_base)
+            );
+
+            // 2. Preload b_reg[0] and b_reg[1]
             __asm__ volatile (
                 "ds_load_b32 %0, %16 offset:8192\n"
                 "ds_load_b32 %1, %16 offset:9216\n"
@@ -433,12 +474,8 @@ void gemm_wmma(
                 : "v"(lds_b0_base)
             );
 
-            // 2. Load a_frag[0..3]
-            short16 a_frag[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf16_off + i * 512]);
-            }
+            // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -467,6 +504,9 @@ void gemm_wmma(
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
                 : "v"(lds_b0_base)
             );
+
+            // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1])
             {
@@ -583,8 +623,26 @@ void gemm_wmma(
         // --- kf = 0 on Buffer 1 ---
         {
             uint8 b_reg[2];
+            short16 a_frag[4];
 
-            // 1. Preload b_reg[0] and b_reg[1]
+            // 1. Preload a_frag[0..3]
+            __asm__ volatile (
+                "ds_load_b128 %0, %8 offset:0\n"
+                "ds_load_b128 %1, %8 offset:16\n"
+                "ds_load_b128 %2, %8 offset:1024\n"
+                "ds_load_b128 %3, %8 offset:1040\n"
+                "ds_load_b128 %4, %8 offset:2048\n"
+                "ds_load_b128 %5, %8 offset:2064\n"
+                "ds_load_b128 %6, %8 offset:3072\n"
+                "ds_load_b128 %7, %8 offset:3088\n"
+                : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+                  "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+                  "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+                : "v"(lds_a1_kf0_base)
+            );
+
+            // 2. Preload b_reg[0] and b_reg[1]
             __asm__ volatile (
                 "ds_load_b32 %0, %16 offset:0\n"
                 "ds_load_b32 %1, %16 offset:1024\n"
@@ -609,12 +667,8 @@ void gemm_wmma(
                 : "v"(lds_b1_base)
             );
 
-            // 2. Load a_frag[0..3]
-            short16 a_frag[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf0_off + i * 512]);
-            }
+            // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -643,6 +697,9 @@ void gemm_wmma(
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
                 : "v"(lds_b1_base)
             );
+
+            // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1])
             {
@@ -708,8 +765,26 @@ void gemm_wmma(
         // --- kf = 16 on Buffer 1 ---
         {
             uint8 b_reg[2];
+            short16 a_frag[4];
 
-            // 1. Preload b_reg[0] and b_reg[1]
+            // 1. Preload a_frag[0..3]
+            __asm__ volatile (
+                "ds_load_b128 %0, %8 offset:0\n"
+                "ds_load_b128 %1, %8 offset:16\n"
+                "ds_load_b128 %2, %8 offset:1024\n"
+                "ds_load_b128 %3, %8 offset:1040\n"
+                "ds_load_b128 %4, %8 offset:2048\n"
+                "ds_load_b128 %5, %8 offset:2064\n"
+                "ds_load_b128 %6, %8 offset:3072\n"
+                "ds_load_b128 %7, %8 offset:3088\n"
+                : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+                  "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+                  "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+                : "v"(lds_a1_kf16_base)
+            );
+
+            // 2. Preload b_reg[0] and b_reg[1]
             __asm__ volatile (
                 "ds_load_b32 %0, %16 offset:8192\n"
                 "ds_load_b32 %1, %16 offset:9216\n"
@@ -734,12 +809,8 @@ void gemm_wmma(
                 : "v"(lds_b1_base)
             );
 
-            // 2. Load a_frag[0..3]
-            short16 a_frag[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf16_off + i * 512]);
-            }
+            // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 3. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -768,6 +839,9 @@ void gemm_wmma(
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
                 : "v"(lds_b1_base)
             );
+
+            // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1])
             {
@@ -887,8 +961,26 @@ void gemm_wmma(
     // 2. Compute tile ktiles - 2 from Buffer 0
     {
         uint8 b_reg[2];
+        short16 a_frag[4];
 
-        // 1. Preload b_reg[0] and b_reg[1]
+        // 1. Preload a_frag[0..3]
+        __asm__ volatile (
+            "ds_load_b128 %0, %8 offset:0\n"
+            "ds_load_b128 %1, %8 offset:16\n"
+            "ds_load_b128 %2, %8 offset:1024\n"
+            "ds_load_b128 %3, %8 offset:1040\n"
+            "ds_load_b128 %4, %8 offset:2048\n"
+            "ds_load_b128 %5, %8 offset:2064\n"
+            "ds_load_b128 %6, %8 offset:3072\n"
+            "ds_load_b128 %7, %8 offset:3088\n"
+            : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+              "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+              "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+            : "v"(lds_a0_kf0_base)
+        );
+
+        // 2. Preload b_reg[0] and b_reg[1]
         __asm__ volatile (
             "ds_load_b32 %0, %16 offset:0\n"
             "ds_load_b32 %1, %16 offset:1024\n"
@@ -913,12 +1005,8 @@ void gemm_wmma(
             : "v"(lds_b0_base)
         );
 
-        // 2. Load a_frag[0..3]
-        short16 a_frag[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf0_off + i * 512]);
-        }
+        // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
         {
@@ -947,6 +1035,9 @@ void gemm_wmma(
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
             : "v"(lds_b0_base)
         );
+
+        // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 5. Compute WMMA for j = 1 (b_reg[1])
         {
@@ -1009,7 +1100,24 @@ void gemm_wmma(
         }
 
         // kf = 16
-        // 1. Preload b_reg[0] and b_reg[1]
+        // 1. Preload a_frag[0..3]
+        __asm__ volatile (
+            "ds_load_b128 %0, %8 offset:0\n"
+            "ds_load_b128 %1, %8 offset:16\n"
+            "ds_load_b128 %2, %8 offset:1024\n"
+            "ds_load_b128 %3, %8 offset:1040\n"
+            "ds_load_b128 %4, %8 offset:2048\n"
+            "ds_load_b128 %5, %8 offset:2064\n"
+            "ds_load_b128 %6, %8 offset:3072\n"
+            "ds_load_b128 %7, %8 offset:3088\n"
+            : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+              "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+              "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+            : "v"(lds_a0_kf16_base)
+        );
+
+        // 2. Preload b_reg[0] and b_reg[1]
         __asm__ volatile (
             "ds_load_b32 %0, %16 offset:8192\n"
             "ds_load_b32 %1, %16 offset:9216\n"
@@ -1034,11 +1142,8 @@ void gemm_wmma(
             : "v"(lds_b0_base)
         );
 
-        // 2. Load a_frag[0..3]
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            a_frag[i] = *(__local const short16*)(&lds_a0[lds_a_kf16_off + i * 512]);
-        }
+        // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
         {
@@ -1067,6 +1172,9 @@ void gemm_wmma(
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
             : "v"(lds_b0_base)
         );
+
+        // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 5. Compute WMMA for j = 1 (b_reg[1])
         {
@@ -1135,8 +1243,26 @@ void gemm_wmma(
     // 3. Compute final tile ktiles - 1 from Buffer 1
     {
         uint8 b_reg[2];
+        short16 a_frag[4];
 
-        // 1. Preload b_reg[0] and b_reg[1]
+        // 1. Preload a_frag[0..3]
+        __asm__ volatile (
+            "ds_load_b128 %0, %8 offset:0\n"
+            "ds_load_b128 %1, %8 offset:16\n"
+            "ds_load_b128 %2, %8 offset:1024\n"
+            "ds_load_b128 %3, %8 offset:1040\n"
+            "ds_load_b128 %4, %8 offset:2048\n"
+            "ds_load_b128 %5, %8 offset:2064\n"
+            "ds_load_b128 %6, %8 offset:3072\n"
+            "ds_load_b128 %7, %8 offset:3088\n"
+            : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+              "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+              "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+            : "v"(lds_a1_kf0_base)
+        );
+
+        // 2. Preload b_reg[0] and b_reg[1]
         __asm__ volatile (
             "ds_load_b32 %0, %16 offset:0\n"
             "ds_load_b32 %1, %16 offset:1024\n"
@@ -1161,12 +1287,8 @@ void gemm_wmma(
             : "v"(lds_b1_base)
         );
 
-        // 2. Load a_frag[0..3]
-        short16 a_frag[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf0_off + i * 512]);
-        }
+        // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
         {
@@ -1195,6 +1317,9 @@ void gemm_wmma(
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
             : "v"(lds_b1_base)
         );
+
+        // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 5. Compute WMMA for j = 1 (b_reg[1])
         {
@@ -1257,7 +1382,24 @@ void gemm_wmma(
         }
 
         // kf = 16
-        // 1. Preload b_reg[0] and b_reg[1]
+        // 1. Preload a_frag[0..3]
+        __asm__ volatile (
+            "ds_load_b128 %0, %8 offset:0\n"
+            "ds_load_b128 %1, %8 offset:16\n"
+            "ds_load_b128 %2, %8 offset:1024\n"
+            "ds_load_b128 %3, %8 offset:1040\n"
+            "ds_load_b128 %4, %8 offset:2048\n"
+            "ds_load_b128 %5, %8 offset:2064\n"
+            "ds_load_b128 %6, %8 offset:3072\n"
+            "ds_load_b128 %7, %8 offset:3088\n"
+            : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
+              "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
+              "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
+            : "v"(lds_a1_kf16_base)
+        );
+
+        // 2. Preload b_reg[0] and b_reg[1]
         __asm__ volatile (
             "ds_load_b32 %0, %16 offset:8192\n"
             "ds_load_b32 %1, %16 offset:9216\n"
@@ -1282,11 +1424,8 @@ void gemm_wmma(
             : "v"(lds_b1_base)
         );
 
-        // 2. Load a_frag[0..3]
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            a_frag[i] = *(__local const short16*)(&lds_a1[lds_a_kf16_off + i * 512]);
-        }
+        // Wait for a_frag[0..3] and b_reg[0] (8 loads of b_reg[1] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 3. Compute WMMA for j = 0 (b_reg[0])
         {
@@ -1315,6 +1454,9 @@ void gemm_wmma(
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
             : "v"(lds_b1_base)
         );
+
+        // Wait for b_reg[1] to complete (8 loads of b_reg[2] remain in flight)
+        __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
         // 5. Compute WMMA for j = 1 (b_reg[1])
         {
