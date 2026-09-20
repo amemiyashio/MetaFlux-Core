@@ -70,10 +70,12 @@ void gemm_wmma(
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
 
-#ifndef TILE_X_OVERRIDE
-#define TILE_X_OVERRIDE 8
+#ifdef TILE_X_OVERRIDE
+    const uint tile_x_cap = TILE_X_OVERRIDE;
+#else
+    const uint tile_x_cap = (num_wg_y >= 32U) ? 7U : 5U;
 #endif
-    const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
+    const uint TILE_X = (num_wg_x < tile_x_cap) ? num_wg_x : tile_x_cap;
     const uint full_stripes = num_wg_x / TILE_X;
     const uint rem_x = num_wg_x - full_stripes * TILE_X;
     const uint full_slots = full_stripes * TILE_X * num_wg_y;
