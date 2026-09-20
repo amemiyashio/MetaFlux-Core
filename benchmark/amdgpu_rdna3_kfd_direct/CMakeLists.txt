@@ -543,18 +543,6 @@ target_link_libraries(
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark CXX)
 
 add_executable(
-  metaflux_amdgpu_rdna3_kfd_direct_multipass_benchmark
-  gemm_multipass_benchmark.cpp
-)
-
-target_link_libraries(
-  metaflux_amdgpu_rdna3_kfd_direct_multipass_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
-)
-
-metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_multipass_benchmark CXX)
-
-add_executable(
   metaflux_amdgpu_rdna3_kfd_direct_breakthrough_benchmark
   breakthrough_benchmark.cpp
 )
