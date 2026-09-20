@@ -100,11 +100,11 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-    if (num_wg_y >= 32U) {
-        /* Balanced stripe partitioning for M >= 8192 (eliminates 4-wide DDR5 stride conflict):
-         * Partitions 32 WGs into [7, 7, 6, 6, 6] stripes, avoiding the row-buffer thrashing 4-tail.
-         */
-        const uint num_stripes = (num_wg_x + 6U) / 7U;
+        /* Unified balanced stripe partitioning (eliminates DDR5 stride conflict and straggler remainder stripes) */
+        const uint max_w = (num_wg_y >= 32U) ? 7U :
+                           ((num_wg_x == 16U) ? 4U :
+                            ((num_wg_x > 16U) ? 6U : num_wg_x));
+        const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
         const uint base_w = num_wg_x / num_stripes;
         const uint rem_w = num_wg_x % num_stripes;
         const uint wide_slots = (base_w + 1U) * num_wg_y;
@@ -120,9 +120,9 @@ void gemm_wmma(
             in_stripe = linear_wg % wide_slots;
             stripe_start_x = s_idx * cur_w;
         } else {
-            cur_w = base_w;
+            cur_w = (base_w > 0U) ? base_w : 1U;
             const uint lin2 = linear_wg - boundary;
-            const uint narrow_slots = base_w * num_wg_y;
+            const uint narrow_slots = cur_w * num_wg_y;
             const uint s_idx = rem_w + (lin2 / narrow_slots);
             in_stripe = lin2 % narrow_slots;
             stripe_start_x = rem_w * (base_w + 1U) + (s_idx - rem_w) * cur_w;
@@ -132,29 +132,6 @@ void gemm_wmma(
         const uint in_row = in_stripe % cur_w;
         const uint x_off = (swizzled_y & 1U) ? (cur_w - 1U - in_row) : in_row;
         swizzled_x = stripe_start_x + x_off;
-    } else {
-        /* Optimal TX=5 for M <= 4096 (best L2 capacity working-set match) */
-        const uint TILE_X = (num_wg_x < 5U) ? num_wg_x : 5U;
-        const uint full_stripes = num_wg_x / TILE_X;
-        const uint rem_x = num_wg_x - full_stripes * TILE_X;
-        const uint full_slots = full_stripes * TILE_X * num_wg_y;
-        uint stripe_idx;
-        uint x_off;
-        if (linear_wg < full_slots) {
-            stripe_idx = linear_wg / (TILE_X * num_wg_y);
-            const uint in_stripe = linear_wg % (TILE_X * num_wg_y);
-            swizzled_y = in_stripe / TILE_X;
-            const uint in_row = in_stripe % TILE_X;
-            x_off = (swizzled_y & 1U) ? (TILE_X - 1U - in_row) : in_row;
-        } else {
-            stripe_idx = full_stripes;
-            const uint lin2 = linear_wg - full_slots;
-            swizzled_y = lin2 / rem_x;
-            const uint in_row = lin2 % rem_x;
-            x_off = (swizzled_y & 1U) ? (rem_x - 1U - in_row) : in_row;
-        }
-        swizzled_x = stripe_idx * TILE_X + x_off;
-    }
 #endif
 
     const uint block_row = swizzled_y * BM;
@@ -302,7 +279,6 @@ void gemm_wmma(
             cur_vb[pass] = *b_ptr[pass];
             b_ptr[pass] += b_step;
         }
-
         // --- kf = 0 on Buffer 0 ---
         {
             uint8 b_reg[4];
@@ -582,16 +558,7 @@ void gemm_wmma(
             }
         }
 
-        // Single barrier: Buffer 1 is ready to read, Buffer 0 finished reading
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
-
-
-        /* =====================================================================
-         * SUB-ITERATION 1:
-         * Compute WMMA from Buffer 1.
-         * Asynchronously load next next_va/next_vb from global DRAM.
-         * Staging of cur_va/cur_vb into Buffer 0 is overlapped with kf = 16 WMMA.
-         * ===================================================================== */
+        // Issue global loads for Sub-iteration 1 ahead of the barrier to overlap with LDS store drain
         #pragma unroll
         for (int pass = 0; pass < A_PASSES; ++pass) {
             next_va[pass] = *a_ptr[pass];
@@ -602,6 +569,16 @@ void gemm_wmma(
             next_vb[pass] = *b_ptr[pass];
             b_ptr[pass] += b_step;
         }
+
+        // Single barrier: Buffer 1 is ready to read, Buffer 0 finished reading
+        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+
+
+        /* =====================================================================
+         * SUB-ITERATION 1:
+         * Compute WMMA from Buffer 1.
+         * Staging of cur_va/cur_vb into Buffer 0 is overlapped with kf = 16 WMMA.
+         * ===================================================================== */
 
         // --- kf = 0 on Buffer 1 ---
         {
