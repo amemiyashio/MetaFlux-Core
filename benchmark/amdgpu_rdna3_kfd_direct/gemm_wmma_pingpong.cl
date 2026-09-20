@@ -499,24 +499,8 @@ void gemm_wmma(
             // 7. Wait for b_reg[2] to complete (8 loads of b_reg[3] remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-            // 8. Compute WMMA for j = 2 (b_reg[2])
-            {
-                short16 b_frag2 = as_short16(b_reg[2]);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __asm__ volatile (
-                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-                        : "+v"(acc[i][2])
-                        : "v"(a_frag[i]), "v"(b_frag2)
-                    );
-                }
-            }
-
-            // 9. Wait for b_reg[3] to complete (0 loads remain in flight)
-            __asm__ volatile("s_waitcnt lgkmcnt(0)");
-
             // Overlapped staging: pack and store next_va/next_vb into Buffer 1
-            // (all Buffer 0 reads are complete; stores run concurrently with WMMA j=3)
+            // (stores run concurrently with WMMA j=2 and j=3 to maximize LDS store drain runway)
             {
                 uint p0, p1, p2, p3, p4, p5, p6, p7;
                 __asm__ volatile (
@@ -543,6 +527,22 @@ void gemm_wmma(
                 *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
                 *(__local uint4*)(&lds_b1_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
             }
+
+            // 8. Compute WMMA for j = 2 (b_reg[2])
+            {
+                short16 b_frag2 = as_short16(b_reg[2]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][2])
+                        : "v"(a_frag[i]), "v"(b_frag2)
+                    );
+                }
+            }
+
+            // 9. Wait for b_reg[3] to complete (4 stores remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(4)");
 
             // 10. Compute WMMA for j = 3 (b_reg[3])
             {
@@ -800,24 +800,8 @@ void gemm_wmma(
             // 7. Wait for b_reg[2] to complete (8 loads of b_reg[3] remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-            // 8. Compute WMMA for j = 2 (b_reg[2])
-            {
-                short16 b_frag2 = as_short16(b_reg[2]);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __asm__ volatile (
-                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-                        : "+v"(acc[i][2])
-                        : "v"(a_frag[i]), "v"(b_frag2)
-                    );
-                }
-            }
-
-            // 9. Wait for b_reg[3] to complete (0 loads remain in flight)
-            __asm__ volatile("s_waitcnt lgkmcnt(0)");
-
             // Overlapped staging: pack and store cur_va/cur_vb into Buffer 0
-            // (all Buffer 1 reads are complete; stores run concurrently with WMMA j=3)
+            // (stores run concurrently with WMMA j=2 and j=3 to maximize LDS store drain runway)
             {
                 uint p0, p1, p2, p3, p4, p5, p6, p7;
                 __asm__ volatile (
@@ -844,6 +828,22 @@ void gemm_wmma(
                 *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 0]) = (uint4)(p0, p1, p2, p3);
                 *(__local uint4*)(&lds_b0_dw[lds_b_dw_off + 4]) = (uint4)(p4, p5, p6, p7);
             }
+
+            // 8. Compute WMMA for j = 2 (b_reg[2])
+            {
+                short16 b_frag2 = as_short16(b_reg[2]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __asm__ volatile (
+                        "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                        : "+v"(acc[i][2])
+                        : "v"(a_frag[i]), "v"(b_frag2)
+                    );
+                }
+            }
+
+            // 9. Wait for b_reg[3] to complete (4 stores remain in flight)
+            __asm__ volatile("s_waitcnt lgkmcnt(4)");
 
             // 10. Compute WMMA for j = 3 (b_reg[3])
             {
