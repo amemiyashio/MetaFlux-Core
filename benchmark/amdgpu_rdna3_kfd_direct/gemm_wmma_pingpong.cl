@@ -71,7 +71,7 @@ void gemm_wmma(
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
 
 #ifndef TILE_X_OVERRIDE
-#define TILE_X_OVERRIDE 32
+#define TILE_X_OVERRIDE 8
 #endif
     const uint TILE_X = (num_wg_x < TILE_X_OVERRIDE) ? num_wg_x : TILE_X_OVERRIDE;
     const uint full_stripes = num_wg_x / TILE_X;

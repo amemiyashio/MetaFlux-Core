@@ -130,10 +130,10 @@ def cmd_gemm(args: argparse.Namespace) -> int:
     return 1
 
   bin_path = BUILD_DIR / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark"
-  hsaco_path = BUILD_DIR / "benchmark/amdgpu_rdna3_kfd_direct/gemm_wmma_pingpong.hsaco"
+  hsaco_path = Path(args.hsaco) if args.hsaco else (BUILD_DIR / "benchmark/amdgpu_rdna3_kfd_direct/gemm_wmma_pingpong.hsaco")
 
   if not bin_path.exists() or not hsaco_path.exists():
-    print(f"[!] Benchmark binary or hsaco missing in {BUILD_DIR}. Run ninja first.")
+    print(f"[!] Benchmark binary ({bin_path}) or hsaco ({hsaco_path}) missing. Run ninja first.")
     return 1
 
   shape_map = {
@@ -275,6 +275,8 @@ def main() -> int:
   p_gemm.add_argument("--placement", choices=["operands", "carveout", "host", "gpu-stage"], default="operands",
                       help="Buffer pool placement (default: operands)")
   p_gemm.add_argument("--runs", type=int, default=15, help="Timed benchmark iterations (default: 15)")
+  p_gemm.add_argument("--hsaco", type=str, default=None,
+                      help="Path to custom HSACO kernel (default: gemm_wmma_pingpong.hsaco in build dir)")
   p_gemm.set_defaults(func=cmd_gemm)
 
   # attention
