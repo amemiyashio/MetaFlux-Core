@@ -166,6 +166,8 @@ def cmd_gemm(args: argparse.Namespace) -> int:
   print_header(f"Single GEMM Isolated Benchmark [{shape_key} | {args.placement}]")
   print(f"  Hardware State     : DPM={get_dpm_level()} | SCLK={get_sclk_info()} | Busy={get_gpu_busy()}")
   print(f"  Benchmark Target   : Shape={shape_key}, Placement={args.placement}, Runs={args.runs}")
+  if args.placement == "gpu-stage":
+    print("  [NOTE] 'gpu-stage' placement is deprecated; use 'operands' for canonical zero-overhead execution")
   print(f"  Isolation Policy   : Standalone single-target execution, zero mixed sweeps")
   print("-" * 68)
 
@@ -349,7 +351,7 @@ def cmd_list(_args: argparse.Namespace) -> int:
      - gemm --shape 4096 --placement operands    (Prefill QKV 4096^3, operands placement)
      - gemm --shape llama --placement operands   (LLaMA-7B MLP Up/Gate, operands placement)
      - gemm --shape 8192 --placement operands    (Extreme Square 8192^3, operands placement)
-     Placements available: operands (L2 cached), carveout, host (GTT), gpu-stage
+     Placements available: operands (L2 cached, canonical), carveout, host (GTT), gpu-stage [deprecated]
 
   2. PagedAttention GQA Decode:
      - attention --placement host                (Production GTT KV cache placement)
@@ -394,7 +396,7 @@ def main() -> int:
   p_gemm.add_argument("--shape", choices=["4096", "llama", "8192"], default="8192",
                       help="Matrix shape to benchmark (default: 8192)")
   p_gemm.add_argument("--placement", choices=["operands", "carveout", "host", "gpu-stage"], default="operands",
-                      help="Buffer pool placement (default: operands)")
+                      help="Buffer pool placement (operands: canonical zero-overhead L2 cached, carveout: VRAM, host: GTT, gpu-stage: [deprecated] dynamic staging copy)")
   p_gemm.add_argument("--runs", type=int, default=15, help="Timed benchmark iterations (default: 15)")
   p_gemm.add_argument("--hsaco", type=str, default=None,
                       help="Path to custom HSACO kernel (default: gemm_wmma_pingpong.hsaco in build dir)")

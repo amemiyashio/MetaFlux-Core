@@ -357,6 +357,11 @@ void test_operator_registry() {
   assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (RDNA3 2.5D Register Micro-Tiling GEMM Dispatch)\n";
 
+  // Test deprecated scalar vectorized algorithm hint (explicitly rejected on RDNA3)
+  desc.algorithm_hint = MF_GEMM_ALGO_VECTORIZED;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Deprecated Vectorized Path Rejection)\n";
+
   // Test W2A16 Sub-4-bit Quantized GEMM
   desc.algorithm_hint = MF_GEMM_ALGO_W2A16_QUANTIZED;
   desc.quant_scale_address = 0;

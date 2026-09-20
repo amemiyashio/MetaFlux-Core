@@ -118,6 +118,11 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
     return OperatorStatus::Success;
   }
 
+  // Deprecated legacy scalar vectorized fallback is explicitly rejected on RDNA3 hardware
+  if (desc.algorithm_hint == MF_GEMM_ALGO_VECTORIZED) {
+    return OperatorStatus::Unsupported;
+  }
+
   // Plan workgroups with Balanced Stripe or Snake L2 traversal
   uint32_t total_n_workgroups = static_cast<uint32_t>((desc.n + 255) / 256);
   uint32_t total_m_workgroups = static_cast<uint32_t>((desc.m + 255) / 256);

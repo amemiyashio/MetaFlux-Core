@@ -11,7 +11,7 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_DEFAULT = 0,
   MF_GEMM_ALGO_BALANCED_STRIPE = 1,
   MF_GEMM_ALGO_TILED_PINGPONG = 2,
-  MF_GEMM_ALGO_VECTORIZED = 3,
+  MF_GEMM_ALGO_VECTORIZED = 3, /* Deprecated: obsolete scalar SIMD path superseded by hardware WMMA */
   MF_GEMM_ALGO_SNAKE_L2 = 4,
   MF_GEMM_ALGO_SPLIT_K_DECODE = 5,
   MF_GEMM_ALGO_PERSISTENT_WGP = 6,
