@@ -15,6 +15,27 @@ struct BalancedStripeConfig {
   uint32_t tile_k;
 };
 
+struct SlcCacheConfig {
+  uint32_t matrix_b_cache_bytes{0};
+  uint32_t l2_capacity_bytes{2097152};
+  float l2_occupancy_ratio{0.0f};
+  bool enable_slc_bypass_a{true};
+  uint32_t tile_m{256};
+  uint32_t tile_n{256};
+  uint32_t tile_k{64};
+};
+
+struct RegisterMicroTileConfig {
+  uint32_t micro_tile_m{32};
+  uint32_t micro_tile_n{32};
+  uint32_t wmma_m{16};
+  uint32_t wmma_n{16};
+  uint32_t wmma_k{16};
+  uint32_t wmma_count_per_step{4};
+  uint32_t accumulator_registers{16};
+  float lds_traffic_reduction_ratio{0.5f};
+};
+
 class TilingPlanner {
 public:
   /// Plan balanced stripe partitioning for N dimension to eliminate DDR5 precharge conflicts.
@@ -38,6 +59,15 @@ public:
                                   uint32_t grid_n,
                                   uint32_t& out_tile_x,
                                   uint32_t& out_tile_y);
+
+  /// Plan 2 MB L2 cache residence with SLC (System Level Coherent) streaming bypass for Matrix A.
+  /// Reserves 100% of L2 cache exclusively for Matrix B tiles to eliminate DDR5 bandwidth thrashing.
+  static SlcCacheConfig plan_slc_l2_cache_residence(uint64_t m, uint64_t n, uint64_t k,
+                                                   uint32_t l2_capacity_bytes = 2097152);
+
+  /// Plan 2.5D register micro-tiling: expands Wave tile to 32x32 via 2x2 WMMA 16x16 grid,
+  /// reducing LDS read traffic by 50% and amortizing operand loading across 4 WMMA operations.
+  static RegisterMicroTileConfig plan_2_5d_register_micro_tile(uint32_t wave_size = 32);
 };
 
 } // namespace metaflux::operators

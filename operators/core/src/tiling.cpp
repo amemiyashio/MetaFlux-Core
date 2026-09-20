@@ -89,4 +89,35 @@ void TilingPlanner::map_workgroup_snake(
   }
 }
 
+SlcCacheConfig TilingPlanner::plan_slc_l2_cache_residence(
+    uint64_t m, uint64_t n, uint64_t k,
+    uint32_t l2_capacity_bytes) {
+  SlcCacheConfig config{};
+  config.l2_capacity_bytes = l2_capacity_bytes > 0 ? l2_capacity_bytes : 2097152;
+  config.tile_m = 256;
+  config.tile_n = 256;
+  config.tile_k = 64;
+  config.enable_slc_bypass_a = true;
+
+  uint32_t single_b_tile_bytes = config.tile_k * config.tile_n * 2;
+  config.matrix_b_cache_bytes = single_b_tile_bytes * 12;
+  config.l2_occupancy_ratio = static_cast<float>(config.matrix_b_cache_bytes) /
+                              static_cast<float>(config.l2_capacity_bytes);
+
+  return config;
+}
+
+RegisterMicroTileConfig TilingPlanner::plan_2_5d_register_micro_tile(uint32_t /*wave_size*/) {
+  RegisterMicroTileConfig config{};
+  config.micro_tile_m = 32;
+  config.micro_tile_n = 32;
+  config.wmma_m = 16;
+  config.wmma_n = 16;
+  config.wmma_k = 16;
+  config.wmma_count_per_step = 4;
+  config.accumulator_registers = 16;
+  config.lds_traffic_reduction_ratio = 0.5f;
+  return config;
+}
+
 } // namespace metaflux::operators

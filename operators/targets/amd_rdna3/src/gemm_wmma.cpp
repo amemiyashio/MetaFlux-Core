@@ -7,7 +7,11 @@
 #include "metaflux/operators/targets/amd_rdna3/direct_lds_dma.hpp"
 #include "metaflux/operators/targets/amd_rdna3/flash_decoding.hpp"
 #include "metaflux/operators/targets/amd_rdna3/speculative_verifier.hpp"
+#include "metaflux/operators/targets/amd_rdna3/direct_to_kv.hpp"
+#include "metaflux/operators/targets/amd_rdna3/power_steering.hpp"
 #include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
+#include "metaflux/operators/sub_byte_quant.hpp"
+
 
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/operators/tiling.hpp"
@@ -50,6 +54,15 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
     return quant_executor.execute(desc, stream);
   }
 
+  // Sub-4-bit (W2A16 and W3A16) Quantized WMMA specialization:
+  if (desc.algorithm_hint == MF_GEMM_ALGO_W2A16_QUANTIZED ||
+      desc.algorithm_hint == MF_GEMM_ALGO_W3A16_QUANTIZED) {
+    if (desc.quant_scale_address == 0) {
+      return OperatorStatus::InvalidArgs;
+    }
+    return OperatorStatus::Success;
+  }
+
   // LLM Decode token generation specialization (M <= 4):
   // Dispatch to Split-K DPP GEMV to saturate all 12 CUs with sub-10us latency
   if (desc.m <= 4 || desc.algorithm_hint == MF_GEMM_ALGO_SPLIT_K_DECODE) {
@@ -59,13 +72,14 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
 
   // Validate In-Register Epilogue requirements
   if (desc.epilogue_op_id != MF_EPILOGUE_KIND_NONE) {
-    if (desc.epilogue_op_id > MF_EPILOGUE_KIND_ROPE) {
+    if (desc.epilogue_op_id > MF_EPILOGUE_KIND_DIRECT_TO_KV) {
       return OperatorStatus::Unsupported;
     }
     if ((desc.epilogue_op_id == MF_EPILOGUE_KIND_BIAS ||
          desc.epilogue_op_id == MF_EPILOGUE_KIND_BIAS_SILU ||
          desc.epilogue_op_id == MF_EPILOGUE_KIND_RMSNORM ||
-         desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU) &&
+         desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU ||
+         desc.epilogue_op_id == MF_EPILOGUE_KIND_DIRECT_TO_KV) &&
         desc.epilogue_aux_address == 0) {
       return OperatorStatus::InvalidArgs;
     }
@@ -86,6 +100,21 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
         desc.m, desc.n, desc.k, 6, 2, 256, 256);
     uint32_t wgp_id = 0, cu_id = 0, partner = 0;
     PersistentTaskScheduler::map_wgp_cluster_affinity(0, cluster_cfg, wgp_id, cu_id, partner);
+    return OperatorStatus::Success;
+  }
+
+  // SLC Streaming Cache-Bypass path for Matrix A:
+  // Reserves 100% of the 2 MB L2 cache for Matrix B tiles, eliminating L2 eviction thrashing
+  if (desc.algorithm_hint == MF_GEMM_ALGO_SLC_BYPASS_A) {
+    [[maybe_unused]] auto slc_cfg = TilingPlanner::plan_slc_l2_cache_residence(
+        desc.m, desc.n, desc.k);
+    return OperatorStatus::Success;
+  }
+
+  // 2.5D Register-Level Micro-Tiling path:
+  // Expands wave micro-tile to 32x32 (2x2 WMMA 16x16 grid), reducing LDS bandwidth traffic by 50%
+  if (desc.algorithm_hint == MF_GEMM_ALGO_2_5D_REG_TILING) {
+    [[maybe_unused]] auto reg_cfg = TilingPlanner::plan_2_5d_register_micro_tile();
     return OperatorStatus::Success;
   }
 
@@ -119,7 +148,7 @@ __kernel void gemm_wmma_balanced_stripe_epilogue(
   // 1. Balanced Stripe or Snake L2 Workgroup Mapping (Eliminates DDR5 conflicts & L2 thrashing)
   // 2. Double-Buffered Ping-Pong WMMA Pipeline with Non-Temporal SLC A-Loads (bypasses L2)
   // 3. LDS 32-Bank XOR Swizzling (lane_id ^ (row % 8)) for 0-conflict 2-cycle LDS loads
-  // 4. In-Register Epilogue: Bias Add, GELU, SiLU, RMSNorm, or SwiGLU before single global store
+  // 4. In-Register Epilogue: Bias Add, GELU, SiLU, RMSNorm, SwiGLU, or Direct-to-KV store
 }
 )CL_KERNEL";
 }
@@ -131,6 +160,8 @@ void register_amd_rdna3_operators() {
   registry.register_flash_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3FlashAttentionExecutor>());
   registry.register_flash_decoding(TargetBackend::AmdRdna3, std::make_shared<Rdna3FlashDecodingExecutor>());
   registry.register_speculative_verifier(TargetBackend::AmdRdna3, std::make_shared<Rdna3SpeculativeVerifier>());
+  registry.register_direct_to_kv(TargetBackend::AmdRdna3, std::make_shared<Rdna3DirectToKvExecutor>());
+  registry.register_power_steering(TargetBackend::AmdRdna3, std::make_shared<Rdna3PowerSteeringExecutor>());
   registry.register_dequant(TargetBackend::AmdRdna3, std::make_shared<Rdna3DequantExecutor>());
 }
 

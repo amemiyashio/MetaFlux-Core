@@ -71,6 +71,30 @@ std::shared_ptr<SpeculativeVerifierExecutor> OperatorRegistry::get_speculative_v
   return nullptr;
 }
 
+void OperatorRegistry::register_direct_to_kv(TargetBackend backend, std::shared_ptr<DirectToKvExecutor> executor) {
+  direct_to_kv_executors_[static_cast<uint32_t>(backend)] = std::move(executor);
+}
+
+void OperatorRegistry::register_power_steering(TargetBackend backend, std::shared_ptr<PowerSteeringExecutor> executor) {
+  power_steering_executors_[static_cast<uint32_t>(backend)] = std::move(executor);
+}
+
+std::shared_ptr<DirectToKvExecutor> OperatorRegistry::get_direct_to_kv(TargetBackend backend) const {
+  auto it = direct_to_kv_executors_.find(static_cast<uint32_t>(backend));
+  if (it != direct_to_kv_executors_.end()) {
+    return it->second;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<PowerSteeringExecutor> OperatorRegistry::get_power_steering(TargetBackend backend) const {
+  auto it = power_steering_executors_.find(static_cast<uint32_t>(backend));
+  if (it != power_steering_executors_.end()) {
+    return it->second;
+  }
+  return nullptr;
+}
+
 std::shared_ptr<DequantExecutor> OperatorRegistry::get_dequant(TargetBackend backend) const {
   auto it = dequant_executors_.find(static_cast<uint32_t>(backend));
   if (it != dequant_executors_.end()) {

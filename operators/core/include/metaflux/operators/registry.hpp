@@ -62,6 +62,18 @@ public:
   virtual OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, void* stream) = 0;
 };
 
+class DirectToKvExecutor {
+public:
+  virtual ~DirectToKvExecutor() = default;
+  virtual OperatorStatus execute(const mf_direct_to_kv_descriptor_t& desc, void* stream) = 0;
+};
+
+class PowerSteeringExecutor {
+public:
+  virtual ~PowerSteeringExecutor() = default;
+  virtual OperatorStatus execute(const mf_power_steering_descriptor_t& desc, void* stream) = 0;
+};
+
 class OperatorRegistry {
 public:
   static OperatorRegistry& instance();
@@ -71,6 +83,8 @@ public:
   void register_flash_attention(TargetBackend backend, std::shared_ptr<FlashAttentionExecutor> executor);
   void register_flash_decoding(TargetBackend backend, std::shared_ptr<FlashDecodingExecutor> executor);
   void register_speculative_verifier(TargetBackend backend, std::shared_ptr<SpeculativeVerifierExecutor> executor);
+  void register_direct_to_kv(TargetBackend backend, std::shared_ptr<DirectToKvExecutor> executor);
+  void register_power_steering(TargetBackend backend, std::shared_ptr<PowerSteeringExecutor> executor);
   void register_dequant(TargetBackend backend, std::shared_ptr<DequantExecutor> executor);
 
   std::shared_ptr<GemmExecutor> get_gemm(TargetBackend backend) const;
@@ -78,6 +92,8 @@ public:
   std::shared_ptr<FlashAttentionExecutor> get_flash_attention(TargetBackend backend) const;
   std::shared_ptr<FlashDecodingExecutor> get_flash_decoding(TargetBackend backend) const;
   std::shared_ptr<SpeculativeVerifierExecutor> get_speculative_verifier(TargetBackend backend) const;
+  std::shared_ptr<DirectToKvExecutor> get_direct_to_kv(TargetBackend backend) const;
+  std::shared_ptr<PowerSteeringExecutor> get_power_steering(TargetBackend backend) const;
   std::shared_ptr<DequantExecutor> get_dequant(TargetBackend backend) const;
 
 private:
@@ -87,6 +103,8 @@ private:
   std::unordered_map<uint32_t, std::shared_ptr<FlashAttentionExecutor>> flash_attention_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<FlashDecodingExecutor>> flash_decoding_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<SpeculativeVerifierExecutor>> speculative_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<DirectToKvExecutor>> direct_to_kv_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<PowerSteeringExecutor>> power_steering_executors_;
   std::unordered_map<uint32_t, std::shared_ptr<DequantExecutor>> dequant_executors_;
 };
 

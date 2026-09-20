@@ -3,6 +3,8 @@
 #include "metaflux/operators/targets/cpu/flash_attention_cpu.hpp"
 #include "metaflux/operators/targets/cpu/flash_decoding_cpu.hpp"
 #include "metaflux/operators/targets/cpu/speculative_cpu.hpp"
+#include "metaflux/operators/targets/cpu/direct_to_kv_cpu.hpp"
+#include "metaflux/operators/targets/cpu/power_steering_cpu.hpp"
 #include "metaflux/operators/targets/cpu/dequant_cpu.hpp"
 #include "metaflux/operators/tiling.hpp"
 
@@ -18,12 +20,16 @@ OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* 
     return OperatorStatus::InvalidArgs;
   }
 
-  if (desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU && desc.epilogue_aux_address == 0) {
+  if ((desc.epilogue_op_id == MF_EPILOGUE_KIND_SWIGLU ||
+       desc.epilogue_op_id == MF_EPILOGUE_KIND_DIRECT_TO_KV) &&
+      desc.epilogue_aux_address == 0) {
     return OperatorStatus::InvalidArgs;
   }
 
   if ((desc.algorithm_hint == MF_GEMM_ALGO_W4A16_QUANTIZED ||
-       desc.algorithm_hint == MF_GEMM_ALGO_W8A8_INT8_WMMA) &&
+       desc.algorithm_hint == MF_GEMM_ALGO_W8A8_INT8_WMMA ||
+       desc.algorithm_hint == MF_GEMM_ALGO_W2A16_QUANTIZED ||
+       desc.algorithm_hint == MF_GEMM_ALGO_W3A16_QUANTIZED) &&
       desc.quant_scale_address == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -44,6 +50,8 @@ void register_cpu_operators() {
   registry.register_flash_attention(TargetBackend::Cpu, std::make_shared<CpuFlashAttentionExecutor>());
   registry.register_flash_decoding(TargetBackend::Cpu, std::make_shared<CpuFlashDecodingExecutor>());
   registry.register_speculative_verifier(TargetBackend::Cpu, std::make_shared<CpuSpeculativeVerifier>());
+  registry.register_direct_to_kv(TargetBackend::Cpu, std::make_shared<CpuDirectToKvExecutor>());
+  registry.register_power_steering(TargetBackend::Cpu, std::make_shared<CpuPowerSteeringExecutor>());
   registry.register_dequant(TargetBackend::Cpu, std::make_shared<CpuDequantExecutor>());
 }
 

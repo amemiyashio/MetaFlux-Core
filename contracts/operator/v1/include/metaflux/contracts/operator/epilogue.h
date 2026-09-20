@@ -17,7 +17,9 @@ typedef enum mf_epilogue_kind {
   MF_EPILOGUE_KIND_RMSNORM = 6,
   MF_EPILOGUE_KIND_SWIGLU = 7,
   MF_EPILOGUE_KIND_ROPE = 8,
+  MF_EPILOGUE_KIND_DIRECT_TO_KV = 9,
 } mf_epilogue_kind_t;
+
 
 typedef struct mf_epilogue_descriptor {
   uint32_t schema_version;

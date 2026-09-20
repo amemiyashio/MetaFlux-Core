@@ -20,7 +20,12 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_FP8_WMMA = 9,
   MF_GEMM_ALGO_DIRECT_LDS_DMA = 10,
   MF_GEMM_ALGO_CLUSTER_WGP = 11,
+  MF_GEMM_ALGO_SLC_BYPASS_A = 12,
+  MF_GEMM_ALGO_2_5D_REG_TILING = 13,
+  MF_GEMM_ALGO_W2A16_QUANTIZED = 14,
+  MF_GEMM_ALGO_W3A16_QUANTIZED = 15,
 } mf_gemm_algorithm_t;
+
 
 
 typedef struct mf_gemm_descriptor {

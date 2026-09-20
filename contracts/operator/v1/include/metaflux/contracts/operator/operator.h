@@ -8,5 +8,6 @@
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/contracts/operator/packet_chain.h"
 #include "metaflux/contracts/operator/speculative.h"
+#include "metaflux/contracts/operator/power_steering.h"
 
 #endif /* METAFLUX_CONTRACTS_OPERATOR_H */

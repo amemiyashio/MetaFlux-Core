@@ -5,6 +5,8 @@ add_library(metaflux_operator_target_cpu
   src/flash_decoding_cpu.cpp
   src/speculative_cpu.cpp
   src/dequant_cpu.cpp
+  src/direct_to_kv_cpu.cpp
+  src/power_steering_cpu.cpp
 )
 
 add_library(MetaFlux::OperatorTargetCpu ALIAS metaflux_operator_target_cpu)

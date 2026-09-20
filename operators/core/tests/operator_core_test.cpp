@@ -5,6 +5,10 @@
 #include "metaflux/operators/packet_chain.hpp"
 #include "metaflux/operators/flash_decoding.hpp"
 #include "metaflux/operators/speculative_verifier.hpp"
+#include "metaflux/operators/sub_byte_quant.hpp"
+#include "metaflux/operators/direct_to_kv.hpp"
+#include "metaflux/operators/power_steering.hpp"
+#include "metaflux/contracts/operator/power_steering.h"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
@@ -342,6 +346,93 @@ void test_operator_registry() {
   assert(cpu_spec != nullptr);
   assert(cpu_spec->execute(spec_desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Speculative Verification Engine Dispatch)\n";
+
+  // Test SLC L2 Streaming Bypass algorithm hint
+  desc.algorithm_hint = MF_GEMM_ALGO_SLC_BYPASS_A;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 SLC L2 Streaming Bypass GEMM Dispatch)\n";
+
+  // Test 2.5D Register-Level Micro-Tiling algorithm hint
+  desc.algorithm_hint = MF_GEMM_ALGO_2_5D_REG_TILING;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 2.5D Register Micro-Tiling GEMM Dispatch)\n";
+
+  // Test W2A16 Sub-4-bit Quantized GEMM
+  desc.algorithm_hint = MF_GEMM_ALGO_W2A16_QUANTIZED;
+  desc.quant_scale_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+  desc.quant_scale_address = 0x8000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  // Test W3A16 Sub-4-bit Quantized GEMM
+  desc.algorithm_hint = MF_GEMM_ALGO_W3A16_QUANTIZED;
+  desc.quant_scale_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+  desc.quant_scale_address = 0x8000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Sub-4-bit W2A16 / W3A16 GEMM Dispatch)\n";
+
+  // Reset algorithm hint and quantization
+  desc.algorithm_hint = MF_GEMM_ALGO_DEFAULT;
+  desc.quant_scale_address = 0;
+
+  // Test Direct-to-KV in-register epilogue
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_DIRECT_TO_KV;
+  desc.epilogue_aux_address = 0;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
+  desc.epilogue_aux_address = 0x9000;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  desc.epilogue_op_id = MF_EPILOGUE_KIND_NONE;
+  desc.epilogue_aux_address = 0;
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Direct-to-KV Epilogue Fusion Dispatch)\n";
+
+  // Test Direct-to-KV Executor on RDNA3 and CPU
+  auto direct_to_kv = registry.get_direct_to_kv(TargetBackend::AmdRdna3);
+  assert(direct_to_kv != nullptr);
+  mf_direct_to_kv_descriptor_t d2kv_desc{};
+  d2kv_desc.batch_size = 1;
+  d2kv_desc.seq_len = 16;
+  d2kv_desc.head_dim = 128;
+  d2kv_desc.rotary_dim = 64;
+  d2kv_desc.num_heads_q = 32;
+  d2kv_desc.num_heads_kv = 8;
+  d2kv_desc.qkv_in_ptr = 0x1000;
+  d2kv_desc.rope_cos_sin_ptr = 0x2000;
+  d2kv_desc.k_cache_dest_ptr = 0x3000;
+  d2kv_desc.v_cache_dest_ptr = 0x4000;
+  d2kv_desc.paged_block_tables_ptr = 0x5000;
+  assert(direct_to_kv->execute(d2kv_desc, nullptr) == OperatorStatus::Success);
+
+  // Invalid args for Direct-to-KV
+  d2kv_desc.qkv_in_ptr = 0;
+  assert(direct_to_kv->execute(d2kv_desc, nullptr) == OperatorStatus::InvalidArgs);
+  d2kv_desc.qkv_in_ptr = 0x1000;
+
+  auto cpu_d2kv = registry.get_direct_to_kv(TargetBackend::Cpu);
+  assert(cpu_d2kv != nullptr);
+  assert(cpu_d2kv->execute(d2kv_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Direct-to-KV Dispatch)\n";
+
+  // Test Power Steering Executor on RDNA3 and CPU
+  auto power_steering = registry.get_power_steering(TargetBackend::AmdRdna3);
+  assert(power_steering != nullptr);
+  mf_power_steering_descriptor_t ps_desc{};
+  ps_desc.target_package_power_watts = 45.0f;
+  ps_desc.mode = MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT;
+  assert(power_steering->execute(ps_desc, nullptr) == OperatorStatus::Success);
+
+  // Invalid args for Power Steering
+  ps_desc.target_package_power_watts = 0.0f;
+  assert(power_steering->execute(ps_desc, nullptr) == OperatorStatus::InvalidArgs);
+  ps_desc.target_package_power_watts = 45.0f;
+
+  auto cpu_ps = registry.get_power_steering(TargetBackend::Cpu);
+  assert(cpu_ps != nullptr);
+  assert(cpu_ps->execute(ps_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 & CPU APU Power Steering Dispatch)\n";
 }
 
 
@@ -533,8 +624,125 @@ void test_packet_chain() {
   std::cout << "[PASS] test_packet_chain (Single-Doorbell Layer Pipeline & AQL Barrier-And)\n";
 }
 
+void test_slc_bypass_and_2_5d_tiling() {
+  auto slc = TilingPlanner::plan_slc_l2_cache_residence(4096, 4096, 4096, 2097152);
+  assert(slc.enable_slc_bypass_a == true);
+  assert(slc.l2_capacity_bytes == 2097152);
+  assert(slc.matrix_b_cache_bytes == 64 * 256 * 2 * 12);
+  assert(slc.l2_occupancy_ratio < 1.0f);
+
+  auto micro = TilingPlanner::plan_2_5d_register_micro_tile(32);
+  assert(micro.micro_tile_m == 32);
+  assert(micro.micro_tile_n == 32);
+  assert(micro.wmma_count_per_step == 4);
+  assert(micro.lds_traffic_reduction_ratio == 0.5f);
+  std::cout << "[PASS] test_slc_bypass_and_2_5d_tiling (SLC L2 Bypass & 2.5D Register Tiling)\n";
+}
+
+void test_sub_byte_quant() {
+  auto plan_w2 = SubByteQuant::plan_w2(1024);
+  assert(plan_w2.num_weights == 1024);
+  assert(plan_w2.weights_per_dword == 16);
+  assert(plan_w2.lut_entries == 4);
+  assert(plan_w2.packed_bytes == 64 * 4); // 64 dwords = 256 bytes
+  assert(std::abs(plan_w2.compression_ratio_vs_fp16 - 8.0f) < 1e-4f);
+
+  auto plan_w3 = SubByteQuant::plan_w3(1000);
+  assert(plan_w3.num_weights == 1000);
+  assert(plan_w3.weights_per_dword == 10);
+  assert(plan_w3.lut_entries == 8);
+  assert(plan_w3.packed_bytes == 100 * 4); // 100 dwords = 400 bytes
+
+  // Test W2 unpack reference
+  // Pack 16 2-bit weights: pattern 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3
+  uint32_t packed_w2 = 0;
+  for (uint32_t i = 0; i < 16; ++i) {
+    packed_w2 |= ((i % 4) << (i * 2));
+  }
+  float lut_w2[4] = { -1.5f, -0.5f, 0.5f, 1.5f };
+  float unpacked_w2[16] = { 0 };
+  SubByteQuant::unpack_w2_reference(&packed_w2, lut_w2, unpacked_w2, 16);
+  for (uint32_t i = 0; i < 16; ++i) {
+    assert(unpacked_w2[i] == lut_w2[i % 4]);
+  }
+
+  // Test W3 unpack reference
+  // Pack 10 3-bit weights: pattern 0, 1, 2, 3, 4, 5, 6, 7, 0, 1
+  uint32_t packed_w3 = 0;
+  for (uint32_t i = 0; i < 10; ++i) {
+    packed_w3 |= ((i % 8) << (i * 3));
+  }
+  float lut_w3[8] = { -3.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 3.5f };
+  float unpacked_w3[10] = { 0 };
+  SubByteQuant::unpack_w3_reference(&packed_w3, lut_w3, unpacked_w3, 10);
+  for (uint32_t i = 0; i < 10; ++i) {
+    assert(unpacked_w3[i] == lut_w3[i % 8]);
+  }
+
+  std::cout << "[PASS] test_sub_byte_quant (W2A16 / W3A16 Planning & Reference Bitfield Unpacking)\n";
+}
+
+void test_direct_to_kv_pipeline() {
+  mf_direct_to_kv_descriptor_t desc{};
+  desc.batch_size = 2;
+  desc.seq_len = 128;
+  desc.num_heads_q = 32;
+  desc.num_heads_kv = 8;
+  desc.head_dim = 128;
+  desc.rotary_dim = 64;
+  desc.quant_mode = 1; // compressed KV
+
+  auto plan = DirectToKvPipeline::plan(desc);
+  assert(plan.total_tokens == 256);
+  assert(plan.is_compressed_kv == true);
+  assert(plan.dram_intermediate_traffic_eliminated_bytes > 0);
+  assert(plan.active_waves > 0);
+
+  // Test in-register RoPE reference
+  // Vector with 2 elements: (1.0, 0.0), rotate by 90 deg: cos=0.0, sin=1.0
+  float in_v[2] = { 1.0f, 0.0f };
+  float cos_sin[2] = { 0.0f, 1.0f };
+  float out_v[2] = { 0.0f, 0.0f };
+  DirectToKvPipeline::apply_rope_reference(in_v, cos_sin, out_v, 2);
+  assert(std::abs(out_v[0] - 0.0f) < 1e-5f);
+  assert(std::abs(out_v[1] - 1.0f) < 1e-5f);
+
+  std::cout << "[PASS] test_direct_to_kv_pipeline (Direct-to-KV Epilogue RoPE & PagedKV Plan)\n";
+}
+
+void test_power_steering_coordinator() {
+  mf_power_steering_descriptor_t desc{};
+  desc.target_package_power_watts = 45.0f;
+  desc.mode = MF_POWER_STEERING_MODE_ACTIVE_POLL;
+
+  auto active_plan = PowerSteeringCoordinator::plan(desc);
+  assert(active_plan.cpu_idle_power_watts == 22.0f);
+  assert(active_plan.gpu_budget_watts == 23.0f);
+  assert(active_plan.power_diverted_to_gpu_watts == 0.0f);
+  assert(active_plan.sustained_gpu_clock_mhz < 2200);
+
+  desc.mode = MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT;
+  auto c6_plan = PowerSteeringCoordinator::plan(desc);
+  assert(c6_plan.cpu_idle_power_watts == 1.5f);
+  assert(c6_plan.gpu_budget_watts == 43.5f);
+  assert(c6_plan.power_diverted_to_gpu_watts == 20.5f);
+  assert(c6_plan.sustained_gpu_clock_mhz >= 2650);
+
+  float tflops_active = PowerSteeringCoordinator::estimate_gpu_tflops(
+      45.0f, MF_POWER_STEERING_MODE_ACTIVE_POLL, 15.42f);
+  float tflops_c6 = PowerSteeringCoordinator::estimate_gpu_tflops(
+      45.0f, MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT, 15.42f);
+  assert(tflops_c6 > tflops_active);
+
+  std::cout << "[PASS] test_power_steering_coordinator (APU SoC Power Shifting & C6 Clocks)\n";
+}
+
 int main() {
   test_tiling_planner();
+  test_slc_bypass_and_2_5d_tiling();
+  test_sub_byte_quant();
+  test_direct_to_kv_pipeline();
+  test_power_steering_coordinator();
   test_persistent_scheduler();
   test_cluster_wgp_scheduling();
   test_flash_decoding();

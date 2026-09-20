@@ -20,7 +20,12 @@ typedef enum mf_operator_dtype {
   MF_OPERATOR_DTYPE_U4 = 8,
   MF_OPERATOR_DTYPE_FP8_E4M3 = 9,
   MF_OPERATOR_DTYPE_FP8_E5M2 = 10,
+  MF_OPERATOR_DTYPE_I2 = 11,
+  MF_OPERATOR_DTYPE_U2 = 12,
+  MF_OPERATOR_DTYPE_I3 = 13,
+  MF_OPERATOR_DTYPE_U3 = 14,
 } mf_operator_dtype_t;
+
 
 typedef enum mf_operator_layout {
   MF_OPERATOR_LAYOUT_ROW_MAJOR = 0,

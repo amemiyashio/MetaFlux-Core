@@ -6,7 +6,11 @@ add_library(metaflux_operator_core
   src/packet_chain.cpp
   src/flash_decoding.cpp
   src/speculative_verifier.cpp
+  src/sub_byte_quant.cpp
+  src/direct_to_kv.cpp
+  src/power_steering.cpp
 )
+
 
 add_library(MetaFlux::OperatorCore ALIAS metaflux_operator_core)
 

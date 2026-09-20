@@ -80,6 +80,27 @@ typedef struct mf_flash_decoding_descriptor {
   uint32_t reserved[4];
 } mf_flash_decoding_descriptor_t;
 
+typedef struct mf_direct_to_kv_descriptor {
+  uint32_t schema_version;
+  uint32_t batch_size;
+  uint32_t seq_len;
+  uint32_t num_heads_q;
+  uint32_t num_heads_kv;
+  uint32_t head_dim;
+  uint32_t rotary_dim;
+  uint32_t quant_mode;
+
+  uint64_t qkv_in_ptr;
+  uint64_t rope_cos_sin_ptr;
+  uint64_t paged_block_tables_ptr;
+  uint64_t k_cache_dest_ptr;
+  uint64_t v_cache_dest_ptr;
+  uint64_t kv_scales_dest_ptr;
+  uint64_t q_out_ptr;
+
+  uint32_t reserved[4];
+} mf_direct_to_kv_descriptor_t;
+
 #ifdef __cplusplus
 }
 #endif

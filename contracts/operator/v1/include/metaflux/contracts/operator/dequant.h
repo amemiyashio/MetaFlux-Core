@@ -13,7 +13,10 @@ typedef enum mf_dequant_mode {
   MF_DEQUANT_MODE_W4A16_ASYMMETRIC = 2,
   MF_DEQUANT_MODE_W8A16_SYMMETRIC = 3,
   MF_DEQUANT_MODE_W8A16_ASYMMETRIC = 4,
+  MF_DEQUANT_MODE_W2A16_LUT = 5,
+  MF_DEQUANT_MODE_W3A16 = 6,
 } mf_dequant_mode_t;
+
 
 typedef struct mf_dequant_descriptor {
   uint32_t schema_version;
