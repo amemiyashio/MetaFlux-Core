@@ -17,6 +17,8 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_PERSISTENT_WGP = 6,
   MF_GEMM_ALGO_W4A16_QUANTIZED = 7,
   MF_GEMM_ALGO_W8A8_INT8_WMMA = 8,
+  MF_GEMM_ALGO_FP8_WMMA = 9,
+  MF_GEMM_ALGO_DIRECT_LDS_DMA = 10,
 } mf_gemm_algorithm_t;
 
 typedef struct mf_gemm_descriptor {

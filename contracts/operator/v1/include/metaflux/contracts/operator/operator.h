@@ -6,5 +6,6 @@
 #include "metaflux/contracts/operator/attention.h"
 #include "metaflux/contracts/operator/dequant.h"
 #include "metaflux/contracts/operator/epilogue.h"
+#include "metaflux/contracts/operator/packet_chain.h"
 
 #endif /* METAFLUX_CONTRACTS_OPERATOR_H */

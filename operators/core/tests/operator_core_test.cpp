@@ -1,6 +1,8 @@
 #include "metaflux/operators/registry.hpp"
 #include "metaflux/operators/tiling.hpp"
 #include "metaflux/operators/persistent_scheduler.hpp"
+#include "metaflux/operators/micro_pipeline.hpp"
+#include "metaflux/operators/packet_chain.hpp"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
@@ -191,6 +193,32 @@ void test_operator_registry() {
   desc.quant_scale_address = 0;
   desc.quant_group_size = 0;
 
+  // Test RDNA3 Native FP8 (E4M3 / E5M2) WMMA GEMM Dispatch
+  desc.algorithm_hint = MF_GEMM_ALGO_FP8_WMMA;
+  desc.a.dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
+  desc.b.dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  desc.a.dtype = MF_OPERATOR_DTYPE_FP8_E5M2;
+  desc.b.dtype = MF_OPERATOR_DTYPE_FP8_E5M2;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+
+  // Missing output pointer should fail
+  mf_gemm_descriptor_t invalid_fp8_desc = desc;
+  invalid_fp8_desc.d.device_address = 0;
+  assert(gemm->execute(invalid_fp8_desc, nullptr) == OperatorStatus::InvalidArgs);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Native FP8 WMMA GEMM Dispatch)\n";
+
+  // Test RDNA3 Direct-to-LDS DMA GEMM Dispatch
+  desc.algorithm_hint = MF_GEMM_ALGO_DIRECT_LDS_DMA;
+  desc.a.dtype = MF_OPERATOR_DTYPE_F16;
+  desc.b.dtype = MF_OPERATOR_DTYPE_F16;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Direct-to-LDS DMA GEMM Dispatch)\n";
+
+  // Reset algorithm hint
+  desc.algorithm_hint = MF_GEMM_ALGO_DEFAULT;
+
   // Test FlashAttention executor
   auto flash_attn = registry.get_flash_attention(TargetBackend::AmdRdna3);
   assert(flash_attn != nullptr);
@@ -258,9 +286,48 @@ void test_persistent_scheduler() {
   std::cout << "[PASS] test_persistent_scheduler (6-WGP 12 Resident WGs & Snake Task Stealing)\n";
 }
 
+void test_micro_pipelining() {
+  // Test planning micro-pipeline schedule for standard 4 waves occupancy
+  auto sched4 = MicroPipelineScheduler::plan_schedule(16, 16, 64, 4);
+  assert(sched4.target_waves_per_simd == 4);
+  assert(sched4.max_vgprs == 64);
+  assert(sched4.unroll_k == 4);
+  assert(sched4.enable_dual_issue == true);
+  assert(sched4.interleave_salu_valum == true);
+
+  float ipc4 = MicroPipelineScheduler::estimate_effective_ipc(sched4);
+  assert(ipc4 >= 1.80f);
+
+  // Test planning micro-pipeline schedule for direct LDS DMA (8 waves occupancy)
+  auto sched8 = MicroPipelineScheduler::plan_schedule(16, 16, 64, 8);
+  assert(sched8.target_waves_per_simd == 8);
+  assert(sched8.max_vgprs == 32); // VGPR budget halved to 32
+  assert(sched8.unroll_k == 2);
+
+  std::cout << "[PASS] test_micro_pipelining (Dual-issue IPC ~1.85 & VGPR budget)\n";
+}
+
+void test_packet_chain() {
+  mf_packet_chain_descriptor_t chain_desc{};
+  chain_desc.schema_version = 1;
+  chain_desc.num_nodes = 4; // Transformer layer: QKV Proj, FlashAttn, FFN Gate/Up, FFN Down
+  chain_desc.single_doorbell = 1;
+
+  auto plan = PacketChainPlanner::plan_layer_chain(chain_desc);
+  assert(plan.total_packets == 4);
+  assert(plan.total_barriers == 3);
+  assert(plan.single_doorbell == true);
+  // Latency with single doorbell: 0.4us + 3 * 0.05us = 0.55us (< 0.8us vs 4 * 0.4us = 1.6us)
+  assert(plan.estimated_dispatch_latency_us < 0.8f);
+
+  std::cout << "[PASS] test_packet_chain (Single-Doorbell Layer Pipeline & AQL Barrier-And)\n";
+}
+
 int main() {
   test_tiling_planner();
   test_persistent_scheduler();
+  test_micro_pipelining();
+  test_packet_chain();
   test_operator_registry();
   std::cout << "All operator core tests passed.\n";
   return 0;

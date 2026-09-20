@@ -3,6 +3,8 @@
 #include "metaflux/operators/targets/amd_rdna3/paged_attention.hpp"
 #include "metaflux/operators/targets/amd_rdna3/flash_attention.hpp"
 #include "metaflux/operators/targets/amd_rdna3/quantized_gemm.hpp"
+#include "metaflux/operators/targets/amd_rdna3/fp8_gemm.hpp"
+#include "metaflux/operators/targets/amd_rdna3/direct_lds_dma.hpp"
 #include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/operators/tiling.hpp"
@@ -22,6 +24,20 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
   }
   if (desc.c.device_address == 0 && desc.d.device_address == 0) {
     return OperatorStatus::InvalidArgs;
+  }
+
+  // Native FP8 (E4M3 / E5M2) WMMA specialization:
+  if (desc.algorithm_hint == MF_GEMM_ALGO_FP8_WMMA ||
+      desc.a.dtype == MF_OPERATOR_DTYPE_FP8_E4M3 ||
+      desc.a.dtype == MF_OPERATOR_DTYPE_FP8_E5M2) {
+    Rdna3Fp8GemmExecutor fp8_executor;
+    return fp8_executor.execute(desc, stream);
+  }
+
+  // Direct-to-LDS Asynchronous DMA specialization (bypasses VGPRs for 8 waves/SIMD):
+  if (desc.algorithm_hint == MF_GEMM_ALGO_DIRECT_LDS_DMA) {
+    Rdna3DirectLdsDmaExecutor dma_executor;
+    return dma_executor.execute(desc, stream);
   }
 
   // W4A16 and W8A8 Quantized WMMA specialization:

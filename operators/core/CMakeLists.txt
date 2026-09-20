@@ -2,6 +2,8 @@ add_library(metaflux_operator_core
   src/registry.cpp
   src/tiling.cpp
   src/persistent_scheduler.cpp
+  src/micro_pipeline.cpp
+  src/packet_chain.cpp
 )
 add_library(MetaFlux::OperatorCore ALIAS metaflux_operator_core)
 

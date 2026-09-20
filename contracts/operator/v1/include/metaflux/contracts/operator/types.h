@@ -18,6 +18,8 @@ typedef enum mf_operator_dtype {
   MF_OPERATOR_DTYPE_I4 = 6,
   MF_OPERATOR_DTYPE_U8 = 7,
   MF_OPERATOR_DTYPE_U4 = 8,
+  MF_OPERATOR_DTYPE_FP8_E4M3 = 9,
+  MF_OPERATOR_DTYPE_FP8_E5M2 = 10,
 } mf_operator_dtype_t;
 
 typedef enum mf_operator_layout {
