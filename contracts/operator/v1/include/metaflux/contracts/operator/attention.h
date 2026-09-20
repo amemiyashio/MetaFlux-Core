@@ -28,6 +28,33 @@ typedef struct mf_paged_attention_descriptor {
   uint32_t reserved;
 } mf_paged_attention_descriptor_t;
 
+typedef struct mf_flash_attention_descriptor {
+  uint32_t schema_version;
+  uint32_t batch_size;
+  uint32_t num_heads_q;
+  uint32_t num_heads_kv;
+  uint32_t head_dim;
+  uint32_t seq_len_q;
+  uint32_t seq_len_kv;
+  float sm_scale;
+  uint8_t is_causal;
+  uint8_t reserved[3];
+
+  uint64_t q_ptr;
+  uint64_t k_ptr;
+  uint64_t v_ptr;
+  uint64_t out_ptr;
+
+  uint64_t q_stride_batch;
+  uint64_t q_stride_head;
+  uint64_t k_stride_batch;
+  uint64_t k_stride_head;
+  uint64_t v_stride_batch;
+  uint64_t v_stride_head;
+  uint64_t out_stride_batch;
+  uint64_t out_stride_head;
+} mf_flash_attention_descriptor_t;
+
 #ifdef __cplusplus
 }
 #endif

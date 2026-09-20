@@ -14,6 +14,7 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_VECTORIZED = 3,
   MF_GEMM_ALGO_SNAKE_L2 = 4,
   MF_GEMM_ALGO_SPLIT_K_DECODE = 5,
+  MF_GEMM_ALGO_PERSISTENT_WGP = 6,
 } mf_gemm_algorithm_t;
 
 typedef struct mf_gemm_descriptor {

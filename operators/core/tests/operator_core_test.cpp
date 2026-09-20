@@ -1,5 +1,6 @@
 #include "metaflux/operators/registry.hpp"
 #include "metaflux/operators/tiling.hpp"
+#include "metaflux/operators/persistent_scheduler.hpp"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 
@@ -149,14 +150,81 @@ void test_operator_registry() {
   assert(cpu_attn->execute(attn_desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (CPU PagedAttention Dispatch)\n";
 
+  // Test Persistent Workgroup Algorithm hint
+  desc.algorithm_hint = MF_GEMM_ALGO_PERSISTENT_WGP;
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (RDNA3 Persistent WGP GEMM Dispatch)\n";
+
+  // Test FlashAttention executor
+  auto flash_attn = registry.get_flash_attention(TargetBackend::AmdRdna3);
+  assert(flash_attn != nullptr);
+  mf_flash_attention_descriptor_t flash_desc{};
+  flash_desc.batch_size = 1;
+  flash_desc.num_heads_q = 32;
+  flash_desc.num_heads_kv = 8;
+  flash_desc.head_dim = 64;
+  flash_desc.seq_len_q = 2048;
+  flash_desc.seq_len_kv = 2048;
+  flash_desc.sm_scale = 0.125f;
+  flash_desc.is_causal = 1;
+  flash_desc.q_ptr = 0x1000;
+  flash_desc.k_ptr = 0x2000;
+  flash_desc.v_ptr = 0x3000;
+  flash_desc.out_ptr = 0x4000;
+  assert(flash_attn->execute(flash_desc, nullptr) == OperatorStatus::Success);
+
+  // Invalid seq_len
+  mf_flash_attention_descriptor_t invalid_flash_desc = flash_desc;
+  invalid_flash_desc.seq_len_q = 0;
+  assert(flash_attn->execute(invalid_flash_desc, nullptr) == OperatorStatus::InvalidArgs);
+
+  // Unsupported head_dim
+  invalid_flash_desc = flash_desc;
+  invalid_flash_desc.head_dim = 48;
+  assert(flash_attn->execute(invalid_flash_desc, nullptr) == OperatorStatus::Unsupported);
+  std::cout << "[PASS] test_operator_registry (RDNA3 FlashAttention-v2 Online Softmax Dispatch)\n";
+
+  // Test CPU FlashAttention
+  auto cpu_flash = registry.get_flash_attention(TargetBackend::Cpu);
+  assert(cpu_flash != nullptr);
+  assert(cpu_flash->execute(flash_desc, nullptr) == OperatorStatus::Success);
+  std::cout << "[PASS] test_operator_registry (CPU FlashAttention Dispatch)\n";
+
   auto cpu_dequant = registry.get_dequant(TargetBackend::Cpu);
   assert(cpu_dequant != nullptr);
   assert(cpu_dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
   std::cout << "[PASS] test_operator_registry (CPU Dequant Dispatch)\n";
 }
 
+void test_persistent_scheduler() {
+  // Test 4096x4096x4096 matrix with 6 WGPs and tile size 256x256
+  auto config = PersistentTaskScheduler::plan_persistent_grid(
+      4096, 4096, 4096, 6, 2, 256, 256);
+  assert(config.active_workgroups == 12); // 6 WGPs * 2 = 12 resident workgroups
+  assert(config.tiles_m == 16);
+  assert(config.tiles_n == 16);
+  assert(config.total_tiles == 256);
+
+  // Verify snake traversal mapping
+  uint32_t out_m = 0, out_n = 0;
+  PersistentTaskScheduler::map_tile_id(0, config, out_m, out_n);
+  assert(out_m == 0 && out_n == 0); // tile 0: col 0, row 0
+
+  PersistentTaskScheduler::map_tile_id(15, config, out_m, out_n);
+  assert(out_m == 15 && out_n == 0); // tile 15: col 0, row 15
+
+  PersistentTaskScheduler::map_tile_id(16, config, out_m, out_n);
+  assert(out_m == 15 && out_n == 1); // tile 16: col 1 (reversed), row 15
+
+  PersistentTaskScheduler::map_tile_id(31, config, out_m, out_n);
+  assert(out_m == 0 && out_n == 1); // tile 31: col 1 (reversed), row 0
+
+  std::cout << "[PASS] test_persistent_scheduler (6-WGP 12 Resident WGs & Snake Task Stealing)\n";
+}
+
 int main() {
   test_tiling_planner();
+  test_persistent_scheduler();
   test_operator_registry();
   std::cout << "All operator core tests passed.\n";
   return 0;

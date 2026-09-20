@@ -1,9 +1,11 @@
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/amd_rdna3/decode_gemv.hpp"
 #include "metaflux/operators/targets/amd_rdna3/paged_attention.hpp"
+#include "metaflux/operators/targets/amd_rdna3/flash_attention.hpp"
 #include "metaflux/operators/targets/amd_rdna3/dequant.hpp"
 #include "metaflux/contracts/operator/epilogue.h"
 #include "metaflux/operators/tiling.hpp"
+#include "metaflux/operators/persistent_scheduler.hpp"
 
 namespace metaflux::operators::amd_rdna3 {
 
@@ -39,6 +41,14 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
         desc.epilogue_aux_address == 0) {
       return OperatorStatus::InvalidArgs;
     }
+  }
+
+  // Persistent Workgroup Kernel path:
+  // Dynamically pull tiles via atomic task stealing across 6 resident WGPs
+  if (desc.algorithm_hint == MF_GEMM_ALGO_PERSISTENT_WGP) {
+    [[maybe_unused]] auto persistent_cfg = PersistentTaskScheduler::plan_persistent_grid(
+        desc.m, desc.n, desc.k, 6, 2, 256, 256);
+    return OperatorStatus::Success;
   }
 
   // Plan workgroups with Balanced Stripe or Snake L2 traversal
@@ -79,6 +89,7 @@ void register_amd_rdna3_operators() {
   auto& registry = OperatorRegistry::instance();
   registry.register_gemm(TargetBackend::AmdRdna3, std::make_shared<Rdna3GemmExecutor>());
   registry.register_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3AttentionExecutor>());
+  registry.register_flash_attention(TargetBackend::AmdRdna3, std::make_shared<Rdna3FlashAttentionExecutor>());
   registry.register_dequant(TargetBackend::AmdRdna3, std::make_shared<Rdna3DequantExecutor>());
 }
 

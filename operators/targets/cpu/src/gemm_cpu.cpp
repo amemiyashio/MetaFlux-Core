@@ -1,5 +1,6 @@
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
 #include "metaflux/operators/targets/cpu/attention_cpu.hpp"
+#include "metaflux/operators/targets/cpu/flash_attention_cpu.hpp"
 #include "metaflux/operators/targets/cpu/dequant_cpu.hpp"
 #include "metaflux/operators/tiling.hpp"
 
@@ -28,6 +29,7 @@ void register_cpu_operators() {
   auto& registry = OperatorRegistry::instance();
   registry.register_gemm(TargetBackend::Cpu, std::make_shared<CpuGemmExecutor>());
   registry.register_attention(TargetBackend::Cpu, std::make_shared<CpuAttentionExecutor>());
+  registry.register_flash_attention(TargetBackend::Cpu, std::make_shared<CpuFlashAttentionExecutor>());
   registry.register_dequant(TargetBackend::Cpu, std::make_shared<CpuDequantExecutor>());
 }
 

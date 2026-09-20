@@ -1,6 +1,7 @@
 add_library(metaflux_operator_target_cpu
   src/gemm_cpu.cpp
   src/attention_cpu.cpp
+  src/flash_attention_cpu.cpp
   src/dequant_cpu.cpp
 )
 add_library(MetaFlux::OperatorTargetCpu ALIAS metaflux_operator_target_cpu)
