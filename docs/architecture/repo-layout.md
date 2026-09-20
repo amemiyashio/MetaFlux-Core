@@ -11,7 +11,7 @@ document pays down. Do not flatten the axes into one.
 ## The three axes
 
 - **By function**: what the code is. `contracts/`, `runtime/`, `compiler/`,
-  `transports/` are functional layers with one directory per boundary.
+  `operators/`, `transports/` are functional layers with one directory per boundary.
 - **By deployment image**: what process or package the code ships in.
   `services/` (daemon and workers), `linux-kernel-drivers/` (Linux Kbuild modules),
   and the halves of each transport (`client/` into the application closure,
@@ -49,9 +49,11 @@ qualification remain under `tests/`; Nix only provides their fixed tools.
 | Change | Home |
 | --- | --- |
 | Wire protocol, shared-memory layout, kernel UAPI, plugin ABI | `contracts/<zone>/...` |
+| Neutral operator descriptors (GEMM, attention, dequant) | `contracts/operator/v1/` |
 | Application-side fast path | `runtime/client/` (C17 enforced) |
 | Neutral registry/runtime mechanisms | `runtime/core/` |
 | Neutral compute-kernel IR, passes, cache keys | `compiler/` |
+| Multi-device operator acceleration engine, HAL, and targets | `operators/` |
 | Ecosystem ABI presentation (CUDA, NVML, PTX input) | `plugins/compat/<ecosystem>/...` |
 | Execution target | `plugins/backend/<target>/...` |
 | Transport implementation | `transports/<name>/client/` and `transports/<name>/worker/` |

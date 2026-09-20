@@ -1,0 +1,55 @@
+#include "metaflux/operators/registry.hpp"
+#include "metaflux/operators/tiling.hpp"
+#include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
+
+#include <cassert>
+#include <iostream>
+
+using namespace metaflux::operators;
+
+void test_tiling_planner() {
+  // Test 8192 shape with 32 workgroups along N dimension
+  auto config = TilingPlanner::plan_balanced_stripes(8192, 8192, 8192, 32, 5);
+  assert(config.num_stripes == 5);
+  assert(config.base_stripe_width == 6);
+  assert(config.extra_stripes == 2);
+  // Stripes: 2 stripes with (6+1)=7, 3 stripes with 6: 7 + 7 + 6 + 6 + 6 = 32!
+  assert(config.extra_stripes * (config.base_stripe_width + 1) +
+         (config.num_stripes - config.extra_stripes) * config.base_stripe_width == 32);
+
+  std::cout << "[PASS] test_tiling_planner (Balanced Stripe: [7, 7, 6, 6, 6])\n";
+}
+
+void test_operator_registry() {
+  amd_rdna3::register_amd_rdna3_operators();
+
+  auto& registry = OperatorRegistry::instance();
+  auto gemm = registry.get_gemm(TargetBackend::AmdRdna3);
+  assert(gemm != nullptr);
+
+  // Test execution with valid descriptor
+  mf_gemm_descriptor_t desc{};
+  desc.m = 8192;
+  desc.n = 8192;
+  desc.k = 8192;
+  desc.a.device_address = 0x1000;
+  desc.b.device_address = 0x2000;
+  desc.c.device_address = 0x3000;
+
+  auto status = gemm->execute(desc, nullptr);
+  assert(status == OperatorStatus::Success);
+
+  // Test execution with invalid args
+  mf_gemm_descriptor_t invalid_desc{};
+  status = gemm->execute(invalid_desc, nullptr);
+  assert(status == OperatorStatus::InvalidArgs);
+
+  std::cout << "[PASS] test_operator_registry (RDNA3 GEMM Dispatch)\n";
+}
+
+int main() {
+  test_tiling_planner();
+  test_operator_registry();
+  std::cout << "All operator core tests passed.\n";
+  return 0;
+}

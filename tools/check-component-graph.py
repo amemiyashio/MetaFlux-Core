@@ -24,10 +24,12 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     "client-protocol": set(),
     "backend-plugin-api": set(),
     "shared-device-layout": set(),
+    "operator-contract": set(),
     # Neutral core.
     "client-fastpath": {"client-protocol", "shared-device-layout"},
     "runtime-core": {"client-protocol", "shared-device-layout"},
     "compiler-core": set(),
+    "operator-core": {"operator-contract", "shared-device-layout"},
     # Application-side plugins (C17 closure).
     "passthrough-helper": set(),
     "compat-provider": {
@@ -35,6 +37,7 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
         "client-fastpath",
         "passthrough-helper",
         "transport-client",
+        "operator-contract",
     },
     "management-provider": {
         "client-protocol",
@@ -44,8 +47,9 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     },
     "compiler-frontend": {"compiler-core"},
     # Worker-side plugins.
+    "operator-target": {"operator-core", "backend-plugin-api"},
     "backend-compiler": {"compiler-core", "backend-runtime"},
-    "backend-runtime": {"backend-plugin-api"},
+    "backend-runtime": {"backend-plugin-api", "operator-target"},
     "pci-presentation": set(),
     # A v0.x daemon may embed the local worker. It consumes the canonical C17
     # queue implementation and enabled ecosystem frontends on the worker side;
@@ -58,6 +62,8 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
         "backend-compiler",
         "backend-runtime",
         "transport-worker",
+        "operator-core",
+        "operator-target",
     },
     # Transport halves (decision-0010). No transport code exists yet; the rows freeze
     # the rules the first implementation must satisfy.

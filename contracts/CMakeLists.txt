@@ -192,6 +192,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocol/client/v1/include/metaflux/clien
   )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/operator/operator.h")
+  add_library(metaflux_operator_contract INTERFACE)
+  add_library(MetaFlux::OperatorContract ALIAS metaflux_operator_contract)
+  set_target_properties(metaflux_operator_contract PROPERTIES EXPORT_NAME OperatorContract)
+  metaflux_register_component_graph_entry(
+    metaflux_operator_contract
+    contract.operator
+    operator-contract
+    C
+  )
+  target_include_directories(
+    metaflux_operator_contract
+    INTERFACE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include>"
+      "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+  )
+  list(APPEND metaflux_runtime_contract_targets metaflux_operator_contract)
+  install(
+    DIRECTORY operator/v1/include/
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    COMPONENT Runtime
+  )
+endif()
+
 if(
   TARGET metaflux_backend_plugin_api
   AND TARGET metaflux_client_protocol
@@ -207,6 +231,9 @@ if(
       MetaFlux::ClientProtocol
       MetaFlux::SharedDeviceLayout
   )
+  if(TARGET metaflux_operator_contract)
+    target_link_libraries(metaflux_contracts INTERFACE MetaFlux::OperatorContract)
+  endif()
   list(APPEND metaflux_runtime_contract_targets metaflux_contracts)
 endif()
 

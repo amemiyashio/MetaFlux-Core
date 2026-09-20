@@ -1,0 +1,53 @@
+add_library(metaflux_operator_core
+  src/registry.cpp
+  src/tiling.cpp
+)
+add_library(MetaFlux::OperatorCore ALIAS metaflux_operator_core)
+
+set_target_properties(
+  metaflux_operator_core
+  PROPERTIES
+    EXPORT_NAME OperatorCore
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+
+target_include_directories(
+  metaflux_operator_core
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+
+target_link_libraries(
+  metaflux_operator_core
+  PUBLIC
+    MetaFlux::OperatorContract
+    MetaFlux::SharedDeviceLayout
+)
+
+metaflux_register_component_graph_entry(
+  metaflux_operator_core
+  operator.core
+  operator-core
+  CXX
+)
+
+install(
+  TARGETS metaflux_operator_core
+  EXPORT MetaFluxRuntimeTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  COMPONENT Runtime
+)
+
+install(
+  DIRECTORY include/
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  COMPONENT Runtime
+)
+
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
+  add_subdirectory(tests)
+endif()

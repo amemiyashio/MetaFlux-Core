@@ -1,0 +1,68 @@
+#ifndef METAFLUX_OPERATORS_REGISTRY_HPP
+#define METAFLUX_OPERATORS_REGISTRY_HPP
+
+#include "metaflux/contracts/operator/operator.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace metaflux::operators {
+
+enum class TargetBackend : uint32_t {
+  Unknown = 0,
+  AmdRdna3 = 1,
+  Cpu = 2,
+  Vulkan = 3,
+};
+
+enum class OperatorStatus : uint32_t {
+  Success = 0,
+  Unsupported = 1,
+  InvalidArgs = 2,
+  ExecutionFailed = 3,
+};
+
+class GemmExecutor {
+public:
+  virtual ~GemmExecutor() = default;
+  virtual OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) = 0;
+};
+
+class AttentionExecutor {
+public:
+  virtual ~AttentionExecutor() = default;
+  virtual OperatorStatus execute(const mf_paged_attention_descriptor_t& desc, void* stream) = 0;
+};
+
+class DequantExecutor {
+public:
+  virtual ~DequantExecutor() = default;
+  virtual OperatorStatus execute(const mf_dequant_descriptor_t& desc, void* stream) = 0;
+};
+
+class OperatorRegistry {
+public:
+  static OperatorRegistry& instance();
+
+  void register_gemm(TargetBackend backend, std::shared_ptr<GemmExecutor> executor);
+  void register_attention(TargetBackend backend, std::shared_ptr<AttentionExecutor> executor);
+  void register_dequant(TargetBackend backend, std::shared_ptr<DequantExecutor> executor);
+
+  std::shared_ptr<GemmExecutor> get_gemm(TargetBackend backend) const;
+  std::shared_ptr<AttentionExecutor> get_attention(TargetBackend backend) const;
+  std::shared_ptr<DequantExecutor> get_dequant(TargetBackend backend) const;
+
+private:
+  OperatorRegistry() = default;
+  std::unordered_map<uint32_t, std::shared_ptr<GemmExecutor>> gemm_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<AttentionExecutor>> attention_executors_;
+  std::unordered_map<uint32_t, std::shared_ptr<DequantExecutor>> dequant_executors_;
+};
+
+} // namespace metaflux::operators
+
+#endif // METAFLUX_OPERATORS_REGISTRY_HPP

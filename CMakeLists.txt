@@ -78,6 +78,8 @@ if(METAFLUX_BUILD_COMPILER)
   add_subdirectory(compiler)
 endif()
 
+add_subdirectory(operators)
+
 if(
   METAFLUX_BUILD_CUDA_DRIVER_PROVIDER
   OR METAFLUX_BUILD_CUBLAS_PROVIDER

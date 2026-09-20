@@ -1,0 +1,44 @@
+#ifndef METAFLUX_CONTRACTS_OPERATOR_GEMM_H
+#define METAFLUX_CONTRACTS_OPERATOR_GEMM_H
+
+#include "metaflux/contracts/operator/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum mf_gemm_algorithm {
+  MF_GEMM_ALGO_DEFAULT = 0,
+  MF_GEMM_ALGO_BALANCED_STRIPE = 1,
+  MF_GEMM_ALGO_TILED_PINGPONG = 2,
+  MF_GEMM_ALGO_VECTORIZED = 3,
+} mf_gemm_algorithm_t;
+
+typedef struct mf_gemm_descriptor {
+  uint32_t schema_version;
+  uint64_t m;
+  uint64_t n;
+  uint64_t k;
+
+  mf_tensor_view_t a;
+  mf_tensor_view_t b;
+  mf_tensor_view_t c;
+  mf_tensor_view_t d;
+
+  float alpha;
+  float beta;
+
+  uint8_t trans_a;
+  uint8_t trans_b;
+  uint8_t algorithm_hint;
+  uint8_t reserved;
+
+  uint64_t epilogue_op_id;
+  uint64_t epilogue_aux_address;
+} mf_gemm_descriptor_t;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* METAFLUX_CONTRACTS_OPERATOR_GEMM_H */
