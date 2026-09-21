@@ -100,9 +100,10 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-        /* Unified balanced stripe partitioning (eliminates DDR5 stride conflict and straggler remainder stripes) */
-        const uint max_w = (num_wg_x >= 32U) ? 7U :
-                           ((num_wg_x >= 8U) ? 6U : num_wg_x);
+        /* Unified balanced stripe partitioning: 32 for 8192 (eliminates stripe boundary), 16 for others */
+        const uint max_w = (num_wg_x == 32U) ? 32U :
+                           ((num_wg_x >= 16U) ? 16U :
+                           ((num_wg_x >= 8U) ? 8U : num_wg_x));
         const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
         const uint base_w = num_wg_x / num_stripes;
         const uint rem_w = num_wg_x % num_stripes;
@@ -231,22 +232,21 @@ void gemm_wmma(
         : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
           "s"(s_a_base), "s"(s_b_base)
     );
-    s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
     s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
 
     short8 next_va[A_PASSES];
     uint4 next_vb[B_PASSES];
     __asm__ volatile (
         "s_clause 0x3\n"
-        "global_load_b128 %0, %4, %8 offset:0\n"
-        "global_load_b128 %1, %5, %8 offset:0\n"
+        "global_load_b128 %0, %4, %8 offset:64\n"
+        "global_load_b128 %1, %5, %8 offset:64\n"
         "global_load_b128 %2, %6, %9 offset:0\n"
         "global_load_b128 %3, %7, %9 offset:0\n"
         : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
         : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
           "s"(s_a_base), "s"(s_b_base)
     );
-    s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
+    s_a_base = (__global const short*)((__global const char*)s_a_base + 128);
     s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
 
     // Wait for Tile 0 global loads to complete before storing to Buffer 0 (Tile 1 streams concurrently)
@@ -365,7 +365,6 @@ void gemm_wmma(
                 : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
                   "s"(s_a_base), "s"(s_b_base)
             );
-            s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
             s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -761,15 +760,15 @@ void gemm_wmma(
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
             __asm__ volatile (
                 "s_clause 0x3\n"
-                "global_load_b128 %0, %4, %8 offset:0\n"
-                "global_load_b128 %1, %5, %8 offset:0\n"
+                "global_load_b128 %0, %4, %8 offset:64\n"
+                "global_load_b128 %1, %5, %8 offset:64\n"
                 "global_load_b128 %2, %6, %9 offset:0\n"
                 "global_load_b128 %3, %7, %9 offset:0\n"
                 : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
                 : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
                   "s"(s_a_base), "s"(s_b_base)
             );
-            s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
+            s_a_base = (__global const short*)((__global const char*)s_a_base + 128);
             s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.

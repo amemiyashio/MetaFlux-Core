@@ -730,3 +730,18 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 sustains **11.54 TFLOP/s** (p95: **11.80 TFLOP/s**, latency **11.91 ms**, faults 0/15).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, faults 0/15).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.
+
+20. **Twenty-Ninth Pass - Full-Row Ribbon Serpentine Traversal (`max_w=32`), Hardware Immediate Offset (`offset:64`), and 85.03 ms Extreme Latency**:
+    - **Full-Row Serpentine Snake Traversal ($max\_w = 32$)**:
+      For square topologies such as $8192^3$ ($num\_wg\_x = 32$), setting $max\_w = 32$ transitions workgroup scheduling from multi-stripe tiling to a continuous single serpentine ribbon across all 32 columns ($x = 0 \to 31$, then $x = 31 \to 0$, etc.). Total row footprint ($32 \times 16\text{ KiB} + 16\text{ KiB} = 528\text{ KiB}$) is well within the 2048 KiB L2 cache capacity, maximizing Matrix A L2 reuse ($32\times$, eliminating 96.8% of Matrix A DRAM traffic) while eliminating all stripe boundary turnarounds and straggler workgroups. On non-square topologies ($4096^3$, LLaMA $4096 \times 11008 \times 4096$), an L2-matched $max\_w = 16$ preserves turnaround locality within the 2 MiB L2 cache.
+    - **Hardware Immediate Offset (`offset:64`) & SGPR Math Elimination**:
+      In the main ping-pong loop (Sub-iteration 1) and prologue (Tile 1), replaced runtime scalar pointer advancement (`s_a_base += 64`) with compile-time hardware immediate displacement:
+      `global_load_b128 next_va[0], v_off_a[0], s_a_base offset:64`
+      `global_load_b128 next_va[1], v_off_a[1], s_a_base offset:64`
+      Advancing `s_a_base` by 128 bytes once per unrolled iteration pair eliminated an intermediate SGPR pair (`s[16:17]`) and removed 4 SALU instructions per unrolled loop iteration.
+    - **Empirical Measured Matrix (Pass 29)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.86 - 12.93 TFLOP/s** (p95: **13.04 - 13.08 TFLOP/s**, GPU latency drops to an all-time record **85.03 - 85.50 ms**, package power 13.8 - 17.5 W, efficiency up to **910.4 GFLOP/s/W**). Carveout VRAM reaches **12.63 TFLOP/s** (87.07 ms), Host GTT reaches **10.60 TFLOP/s** (103.69 ms).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Carveout VRAM reaches **11.99 TFLOP/s** (30.81 ms), Operands p50 reaches **11.74 - 12.23 TFLOP/s** (p95: **12.11 - 12.39 TFLOP/s**, latency **30.21 - 31.46 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.60 - 11.84 TFLOP/s** (p95: **11.95 - 11.98 TFLOP/s**, latency **11.61 - 11.85 ms**), Carveout reaches **11.04 TFLOP/s** (12.45 ms).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact CPU match across host, carveout, operands, gpu-stage, 0 faults out of 60 runs, CTest 247.58 sec).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
