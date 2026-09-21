@@ -513,7 +513,7 @@ void gemm_wmma(
             // 7. Wait for b_reg[2] (in b_reg[0]) to complete (8 loads of b_reg[3] remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-            __asm__ volatile("s_waitcnt vmcnt(0)");
+            __asm__ volatile("s_waitcnt vmcnt(4)");
             // Overlapped staging: pack and store next_va/next_vb into Buffer 1
             // (stores run concurrently with WMMA j=2 and j=3 to maximize LDS store drain runway)
             {
@@ -817,7 +817,7 @@ void gemm_wmma(
             // 7. Wait for b_reg[2] (in b_reg[0]) to complete (8 loads of b_reg[3] remain in flight)
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-            __asm__ volatile("s_waitcnt vmcnt(0)");
+            __asm__ volatile("s_waitcnt vmcnt(4)");
             // Overlapped staging: pack and store cur_va/cur_vb into Buffer 0
             // (stores run concurrently with WMMA j=2 and j=3 to maximize LDS store drain runway)
             {
