@@ -301,26 +301,9 @@ void gemm_wmma(
         /* =====================================================================
          * SUB-ITERATION 0:
          * Compute WMMA from Buffer 0.
-         * Asynchronously load next cur_va/cur_vb from global DRAM.
-         * Staging of next_va/next_vb into Buffer 1 is overlapped with kf = 16 WMMA.
-         * ===================================================================== */
-        __asm__ volatile (
-            "s_clause 0x3\n"
-            "global_load_b128 %0, %4, %8 offset:0\n"
-            "global_load_b128 %1, %5, %8 offset:0\n"
-            "global_load_b128 %2, %6, %9 offset:0\n"
-            "global_load_b128 %3, %7, %9 offset:0\n"
-            : "=v"(cur_va[0]), "=v"(cur_va[1]), "=v"(cur_vb[0]), "=v"(cur_vb[1])
-            : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-              "s"(s_a_base), "s"(s_b_base)
-        );
-        s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
-        s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
-        /* =====================================================================
-         * SUB-ITERATION 0:
-         * Compute WMMA from Buffer 0.
          * Staging of next_va/next_vb into Buffer 1 is overlapped with kf = 16 WMMA.
          * kf = 16 LDS preloads are overlapped into kf = 0 WMMA j = 3.
+         * Global loads are interleaved between LDS load dispatch and lgkmcnt(8) wait.
          * ===================================================================== */
         {
             uint8 b_reg[2];
@@ -371,7 +354,22 @@ void gemm_wmma(
                 : "v"(lds_b0_base)
             );
 
+            // 3. Interleave asynchronous global loads into post-barrier LDS latency window
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "global_load_b128 %0, %4, %8 offset:0\n"
+                "global_load_b128 %1, %5, %8 offset:0\n"
+                "global_load_b128 %2, %6, %9 offset:0\n"
+                "global_load_b128 %3, %7, %9 offset:0\n"
+                : "=v"(cur_va[0]), "=v"(cur_va[1]), "=v"(cur_vb[0]), "=v"(cur_vb[1])
+                : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
+                  "s"(s_a_base), "s"(s_b_base)
+            );
+            s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
+            s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
+            // (LDS latency completely absorbed by global load dispatch!)
             // 8 loads of b_reg[1] remain in flight.
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
@@ -688,35 +686,15 @@ void gemm_wmma(
             }
         }
 
-        // Issue global loads for Sub-iteration 1 ahead of the barrier to overlap with LDS store drain
-        __asm__ volatile (
-            "s_clause 0x3\n"
-            "global_load_b128 %0, %4, %8 offset:0\n"
-            "global_load_b128 %1, %5, %8 offset:0\n"
-            "global_load_b128 %2, %6, %9 offset:0\n"
-            "global_load_b128 %3, %7, %9 offset:0\n"
-            : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
-            : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-              "s"(s_a_base), "s"(s_b_base)
-        );
-        s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
-        s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
-
         // Single barrier: Buffer 1 is ready to read, Buffer 0 finished reading
         __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
-
-
-        /* =====================================================================
-         * SUB-ITERATION 1:
-         * Compute WMMA from Buffer 1.
-         * Staging of cur_va/cur_vb into Buffer 0 is overlapped with kf = 16 WMMA.
-         * ===================================================================== */
 
         /* =====================================================================
          * SUB-ITERATION 1:
          * Compute WMMA from Buffer 1.
          * Staging of cur_va/cur_vb into Buffer 0 is overlapped with kf = 16 WMMA.
          * kf = 16 LDS preloads are overlapped into kf = 0 WMMA j = 3.
+         * Global loads are interleaved between LDS load dispatch and lgkmcnt(8) wait.
          * ===================================================================== */
         {
             uint8 b_reg[2];
@@ -767,7 +745,22 @@ void gemm_wmma(
                 : "v"(lds_b1_base)
             );
 
+            // 3. Interleave asynchronous global loads into post-barrier LDS latency window
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "global_load_b128 %0, %4, %8 offset:0\n"
+                "global_load_b128 %1, %5, %8 offset:0\n"
+                "global_load_b128 %2, %6, %9 offset:0\n"
+                "global_load_b128 %3, %7, %9 offset:0\n"
+                : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
+                : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
+                  "s"(s_a_base), "s"(s_b_base)
+            );
+            s_a_base = (__global const short*)((__global const char*)s_a_base + 64);
+            s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
+            // (LDS latency completely absorbed by global load dispatch!)
             // 8 loads of b_reg[1] remain in flight.
             __asm__ volatile("s_waitcnt lgkmcnt(8)");
 

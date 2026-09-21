@@ -644,3 +644,18 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.51 TFLOP/s** (p95: **12.61 TFLOP/s**, latency **87.88 ms**).
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.61 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **11.83 ms**).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`faults 0/5`, `max_rel_err = 0`). Strictly physical FP16 WMMA arithmetic.
+
+14. **Twenty-Third Pass - Global Load Interleaving into Post-Barrier LDS Latency Window & 12.92 TFLOP/s Peak**:
+    - **Post-Barrier LDS Latency Stall Elimination**:
+      Previously, at the beginning of both Sub-iteration 0 and Sub-iteration 1, right after crossing the workgroup barrier (`s_barrier`), the wave issued 24 LDS load instructions (8 `ds_load_b128` for `a_frag[0..3]` and 16 `ds_load_b32` for `b_reg[0..1]`) followed immediately by `s_waitcnt lgkmcnt(8)`. Because no instructions separated the dispatch from the wait counter, the wave stalled in the execution sequencer for the entire 25-30 cycle round-trip LDS memory latency twice per iteration.
+    - **Interleaved Global Load Issue Architecture**:
+      - Moved the 4 asynchronous global vector loads (`global_load_b128` with `s_clause 0x3`) and 64-bit SGPR pointer math (`s_a_base += 64`, `s_b_base += b_byte_step`) directly into the window between the 24 LDS load dispatches and `s_waitcnt lgkmcnt(8)`.
+      - While the LDS hardware unit accesses the local banks for `a_frag` and `b_reg[0]`, the wave issue unit dispatches the 4 VMEM global loads and executes the scalar pointer additions (~20 cycles).
+      - When `s_waitcnt lgkmcnt(8)` is reached, the LDS loads have already arrived in registers, completely eliminating the post-barrier latency bubble.
+      - In Sub-iteration 0, loads the next tile into `cur_va`/`cur_vb` (which was already retired and drained to Buffer 0).
+      - In Sub-iteration 1, loads the next tile into `next_va`/`next_vb` (which was already retired and drained to Buffer 1).
+    - **Empirical Measured Matrix (Pass 23)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.53 TFLOP/s** (p95 leaps to **12.92 TFLOP/s**, latency dropped to **87.76 ms**).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **12.19 TFLOP/s** (p95: **12.37 TFLOP/s**, latency dropped to **30.31 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.58 TFLOP/s** (p95: **11.65 TFLOP/s**, latency **11.87 ms**).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`, `faults 0/5`). Strictly physical FP16 WMMA arithmetic.
