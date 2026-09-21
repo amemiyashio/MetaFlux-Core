@@ -101,9 +101,8 @@ void gemm_wmma(
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
         /* Unified balanced stripe partitioning (eliminates DDR5 stride conflict and straggler remainder stripes) */
-        const uint max_w = (num_wg_y >= 32U) ? 7U :
-                           ((num_wg_x == 16U) ? 4U :
-                            ((num_wg_x > 16U) ? 6U : num_wg_x));
+        const uint max_w = (num_wg_x >= 32U) ? 7U :
+                           ((num_wg_x >= 8U) ? 6U : num_wg_x);
         const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
         const uint base_w = num_wg_x / num_stripes;
         const uint rem_w = num_wg_x % num_stripes;
