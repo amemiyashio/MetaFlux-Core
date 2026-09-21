@@ -702,7 +702,7 @@ void gemm_wmma(
         }
 
         // Single barrier: Buffer 1 is ready to read, Buffer 0 finished reading
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+        __asm__ volatile("s_barrier" ::: "memory");
 
         /* =====================================================================
          * SUB-ITERATION 1:
@@ -1108,52 +1108,16 @@ void gemm_wmma(
         }
 
         // Single barrier: Buffer 0 is ready to read, Buffer 1 finished reading
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+        __asm__ volatile("s_barrier" ::: "memory");
     }
 
-    /* EPILOGUE: Compute the final 2 tiles (Buffer 0 and Buffer 1) */
-    __asm__ volatile("s_waitcnt vmcnt(0)");
-    // 1. Store the final tile (next_va/next_vb) into Buffer 1
-    {
-        uint p0, p1, p2, p3, p4, p5, p6, p7;
-        __asm__ volatile (
-            "s_clause 0x7\n"
-            "v_pack_b32_f16 %0, %8, %9 op_sel:[0,0,0]\n"
-            "v_pack_b32_f16 %1, %8, %9 op_sel:[1,1,0]\n"
-            "v_pack_b32_f16 %2, %10, %11 op_sel:[0,0,0]\n"
-            "v_pack_b32_f16 %3, %10, %11 op_sel:[1,1,0]\n"
-            "v_pack_b32_f16 %4, %12, %13 op_sel:[0,0,0]\n"
-            "v_pack_b32_f16 %5, %12, %13 op_sel:[1,1,0]\n"
-            "v_pack_b32_f16 %6, %14, %15 op_sel:[0,0,0]\n"
-            "v_pack_b32_f16 %7, %14, %15 op_sel:[1,1,0]\n"
-            : "=&v"(p0), "=&v"(p1), "=&v"(p2), "=&v"(p3),
-              "=&v"(p4), "=&v"(p5), "=&v"(p6), "=&v"(p7)
-            : "v"(next_vb[0].x), "v"(next_vb[1].x),
-              "v"(next_vb[0].y), "v"(next_vb[1].y),
-              "v"(next_vb[0].z), "v"(next_vb[1].z),
-              "v"(next_vb[0].w), "v"(next_vb[1].w)
-        );
-
-        uint lds_a1_addr0 = (uint)(uintptr_t)(&lds_a1[lds_a_off[0]]);
-        uint lds_a1_addr1 = (uint)(uintptr_t)(&lds_a1[lds_a_off[1]]);
-        uint lds_b1_addr = (uint)(uintptr_t)(&lds_b1_dw[lds_b_dw_off]);
-        __asm__ volatile (
-            "s_clause 0x3\n"
-            "ds_store_b128 %0, %3 offset:0\n"
-            "ds_store_b128 %1, %4 offset:0\n"
-            "ds_store_b128 %2, %5 offset:0\n"
-            "ds_store_b128 %2, %6 offset:16\n"
-            :
-            : "v"(lds_a1_addr0), "v"(lds_a1_addr1), "v"(lds_b1_addr),
-              "v"(next_va[0]), "v"(next_va[1]),
-              "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
-        );
-    }
-
-    // 2. Compute tile ktiles - 2 from Buffer 0
+    /* EPILOGUE: Compute the final 2 tiles (Buffer 0 and Buffer 1)
+     * Staging of final tile (next_va/next_vb) into Buffer 1 is completely overlapped with
+     * tile ktiles - 2 compute, eliminating epilogue startup stalls! */
     {
         uint8 b_reg[2];
         short16 a_frag[4];
+        uint p0, p1, p2, p3, p4, p5, p6, p7;
 
         // --- kf = 0 ---
         // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
@@ -1237,17 +1201,35 @@ void gemm_wmma(
         // 8 loads of b_reg[2] remain in flight.
         __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-        // 5. Compute WMMA for j = 1 (b_reg[1])
+        __asm__ volatile("s_waitcnt vmcnt(0)");
+
+        // 5. Compute WMMA for j = 1 (b_reg[1]) and interleave pack p0..p3
         {
             short16 b_frag1 = as_short16(b_reg[1]);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __asm__ volatile (
-                    "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-                    : "+v"(acc[i][1])
-                    : "v"(a_frag[i]), "v"(b_frag1)
-                );
-            }
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[0,0,0]"
+                : "+v"(acc[0][1]), "=v"(p0)
+                : "v"(a_frag[0]), "v"(b_frag1), "v"(next_vb[0].x), "v"(next_vb[1].x)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[1,1,0]"
+                : "+v"(acc[1][1]), "=v"(p1)
+                : "v"(a_frag[1]), "v"(b_frag1), "v"(next_vb[0].x), "v"(next_vb[1].x)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[0,0,0]"
+                : "+v"(acc[2][1]), "=v"(p2)
+                : "v"(a_frag[2]), "v"(b_frag1), "v"(next_vb[0].y), "v"(next_vb[1].y)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[1,1,0]"
+                : "+v"(acc[3][1]), "=v"(p3)
+                : "v"(a_frag[3]), "v"(b_frag1), "v"(next_vb[0].y), "v"(next_vb[1].y)
+            );
         }
 
         // 6. Issue loads for b_reg[3] directly into b_reg[1] (8 ds_load_b32 in single burst clause)
@@ -1270,17 +1252,33 @@ void gemm_wmma(
         // 8 loads of b_reg[3] remain in flight.
         __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
-        // 8. Compute WMMA for j = 2 (b_reg[0])
+        // 8. Compute WMMA for j = 2 (b_reg[0]) and interleave pack p4..p7
         {
             short16 b_frag2 = as_short16(b_reg[0]);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __asm__ volatile (
-                    "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-                    : "+v"(acc[i][2])
-                    : "v"(a_frag[i]), "v"(b_frag2)
-                );
-            }
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[0,0,0]"
+                : "+v"(acc[0][2]), "=v"(p4)
+                : "v"(a_frag[0]), "v"(b_frag2), "v"(next_vb[0].z), "v"(next_vb[1].z)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[1,1,0]"
+                : "+v"(acc[1][2]), "=v"(p5)
+                : "v"(a_frag[1]), "v"(b_frag2), "v"(next_vb[0].z), "v"(next_vb[1].z)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[0,0,0]"
+                : "+v"(acc[2][2]), "=v"(p6)
+                : "v"(a_frag[2]), "v"(b_frag2), "v"(next_vb[0].w), "v"(next_vb[1].w)
+            );
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %2, %3, %0\n"
+                "v_pack_b32_f16 %1, %4, %5 op_sel:[1,1,0]"
+                : "+v"(acc[3][2]), "=v"(p7)
+                : "v"(a_frag[3]), "v"(b_frag2), "v"(next_vb[0].w), "v"(next_vb[1].w)
+            );
         }
 
         // 9. Preload b_reg[0] for kf = 16 directly into b_reg[0] (8 ds_load_b32 in single burst clause)
@@ -1382,6 +1380,25 @@ void gemm_wmma(
         // 8 loads of b_reg[1] remain in flight.
         __asm__ volatile("s_waitcnt lgkmcnt(8)");
 
+        // Overlapped staging store: p0..p7 were packed in-flight during kf=0 j=1 and j=2!
+        // Store next_va/next_vb into Buffer 1 at start of kf=16 to give full 256 cycles of drain runway!
+        {
+            uint lds_a1_addr0 = (uint)(uintptr_t)(&lds_a1[lds_a_off[0]]);
+            uint lds_a1_addr1 = (uint)(uintptr_t)(&lds_a1[lds_a_off[1]]);
+            uint lds_b1_addr = (uint)(uintptr_t)(&lds_b1_dw[lds_b_dw_off]);
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "ds_store_b128 %0, %3 offset:0\n"
+                "ds_store_b128 %1, %4 offset:0\n"
+                "ds_store_b128 %2, %5 offset:0\n"
+                "ds_store_b128 %2, %6 offset:16\n"
+                :
+                : "v"(lds_a1_addr0), "v"(lds_a1_addr1), "v"(lds_b1_addr),
+                  "v"(next_va[0]), "v"(next_va[1]),
+                  "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
+            );
+        }
+
         // 2. Compute WMMA for j = 0 (b_reg[0])
         {
             short16 b_frag0 = as_short16(b_reg[0]);
@@ -1479,7 +1496,7 @@ void gemm_wmma(
     }
 
     // Sync Buffer 1 for final tile
-    __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+    __asm__ volatile("s_barrier" ::: "memory");
 
     // 3. Compute final tile ktiles - 1 from Buffer 1
     {

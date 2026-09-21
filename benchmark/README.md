@@ -687,3 +687,19 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 sustains **11.62 TFLOP/s** (p95: **11.78 TFLOP/s**, latency **11.83 ms**, faults 0/10).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.
+
+17. **Twenty-Sixth Pass - Epilogue Pre-Stall Elimination via Overlapped Final Tile Staging & Barrier Waitcnt Cleansing**:
+    - **Epilogue Startup Latency Analysis**:
+      Previously in `gemm_wmma_pingpong.cl`, exiting the main ping-pong loop triggered a blocking `s_waitcnt vmcnt(0)` before tile $ktiles - 2$, followed by a dedicated 8-instruction `v_pack_b32_f16` burst and 4 `ds_store_b128` stores to Buffer 1. Because tile $ktiles - 2$ computes exclusively from Buffer 0 (which is already resident in LDS), waiting for global loads of tile $ktiles - 1$ stalled the waves unnecessarily.
+    - **Overlapped Epilogue Staging Architecture**:
+      - Completely removed the blocking `s_waitcnt vmcnt(0)`, burst pack, and isolated stores preceding tile $ktiles - 2$.
+      - Immediately began tile $ktiles - 2$ execution from Buffer 0 upon exiting the loop.
+      - Interleaved `next_vb` packing into tile $ktiles - 2$ $kf=0$ WMMA $j=1$ (`p0..p3`) and WMMA $j=2$ (`p4..p7`), guarded by `s_waitcnt vmcnt(0)` after 24 LDS load instructions of additional runway.
+      - Dispatched the 4 `ds_store_b128` stores of the final tile into Buffer 1 at the start of tile $ktiles - 2$ $kf=16$, giving the stores the entire 256 cycles of $j=0..3$ WMMA to drain into LDS.
+      - Cleansed redundant `s_waitcnt lgkmcnt(0)` instructions immediately preceding workgroup barriers across sub-iterations and the epilogue.
+    - **Empirical Measured Matrix (Pass 26)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.74 TFLOP/s** (p95: **12.77 TFLOP/s**, latency **86.31 ms**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 sustains **11.94 TFLOP/s** (p95: **12.35 TFLOP/s**, latency **30.94 ms**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 sustains **11.54 TFLOP/s** (p95: **11.65 TFLOP/s**, latency **11.91 ms**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.
