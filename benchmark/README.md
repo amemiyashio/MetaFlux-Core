@@ -763,3 +763,23 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Host GTT reaches **10.13 TFLOP/s** (latency **13.56 ms**, faults 0/15, bit-exact max_rel_err 0).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact CPU match across host, carveout, operands, gpu-stage, 0 faults, CTest 248.04 sec).
     - **Kernel Invariants**: `.vgpr_count: 234` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
+
+22. **Thirty-First Pass - Buffer 1 LDS Hardware Immediate Displacement (`offset:32768`), Prologue Vector Math Elimination, and Record 228 VGPRs**:
+    - **LDS Buffer 1 Hardware Immediate Offset Addressing**:
+      In RDNA3, `ds_load_b128`, `ds_load_b32`, and `ds_store_b128` instructions support a 16-bit unsigned hardware byte offset ($0 \dots 65535$). Because Buffer 1 is positioned at an exact offset of 32768 bytes in LDS, all loads and stores to Buffer 1 directly address off `lds_a0_kf0_base`, `lds_a0_kf16_base`, and `lds_b0_base` using compile-time immediate displacement (`offset: (old_offset + 32768)`). This completely eliminated `lds_a1_kf0_base`, `lds_a1_kf16_base`, and `lds_b1_base` pointers, saving 3 VGPRs and 26 runtime address calculations across sub-iterations and the epilogue.
+    - **Prologue 64-Bit Vector Multiplication Elimination**:
+      Replaced per-thread 64-bit vector multiplications in `v_off_a[1]` and `v_off_b[1]` with uniform scalar steps hoisted via `__builtin_amdgcn_readfirstlane`:
+      `const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);`
+      `const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));`
+      Evaluated in single 32-bit `v_add_u32` instructions per lane, eliminating 4 64-bit vector multiplications from prologue setup.
+    - **Instruction and Register Reductions**:
+      - VGPR count dropped from 234 down to **228 VGPRs** (-6 VGPR reduction, highest register headroom achieved).
+      - Private scratch size: **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPRs: 36 (well below 106 limit).
+      - LDS: exact 65536 bytes (`group_segment_fixed_size: 65536`).
+    - **Empirical Measured Matrix (Pass 31)**:
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **12.18 TFLOP/s** (latency drops to an all-time record **11.29 ms**, faults 0/10).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.36 TFLOP/s** (p95: **12.79 TFLOP/s**, latency **88.93 ms**, faults 0/10).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.99 TFLOP/s** (p95: **12.35 TFLOP/s**, latency **30.81 ms**, faults 0/10).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest 250.71 sec).
+    - **Kernel Invariants**: `.vgpr_count: 228` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.

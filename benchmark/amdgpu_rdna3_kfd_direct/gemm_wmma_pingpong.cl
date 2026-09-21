@@ -104,34 +104,35 @@ void gemm_wmma(
         const uint max_w = (num_wg_x == 32U) ? 32U :
                            ((num_wg_x >= 16U) ? 16U :
                            ((num_wg_x >= 8U) ? 8U : num_wg_x));
-        const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
-        const uint base_w = num_wg_x / num_stripes;
-        const uint rem_w = num_wg_x % num_stripes;
-        const uint wide_slots = (base_w + 1U) * num_wg_y;
-        const uint boundary = rem_w * wide_slots;
 
-        uint cur_w;
-        uint in_stripe;
-        uint stripe_start_x;
+            const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
+            const uint base_w = num_wg_x / num_stripes;
+            const uint rem_w = num_wg_x % num_stripes;
+            const uint wide_slots = (base_w + 1U) * num_wg_y;
+            const uint boundary = rem_w * wide_slots;
 
-        if (linear_wg < boundary) {
-            cur_w = base_w + 1U;
-            const uint s_idx = linear_wg / wide_slots;
-            in_stripe = linear_wg % wide_slots;
-            stripe_start_x = s_idx * cur_w;
-        } else {
-            cur_w = (base_w > 0U) ? base_w : 1U;
-            const uint lin2 = linear_wg - boundary;
-            const uint narrow_slots = cur_w * num_wg_y;
-            const uint s_idx = rem_w + (lin2 / narrow_slots);
-            in_stripe = lin2 % narrow_slots;
-            stripe_start_x = rem_w * (base_w + 1U) + (s_idx - rem_w) * cur_w;
-        }
+            uint cur_w;
+            uint in_stripe;
+            uint stripe_start_x;
 
-        swizzled_y = in_stripe / cur_w;
-        const uint in_row = in_stripe % cur_w;
-        const uint x_off = (swizzled_y & 1U) ? (cur_w - 1U - in_row) : in_row;
-        swizzled_x = stripe_start_x + x_off;
+            if (linear_wg < boundary) {
+                cur_w = base_w + 1U;
+                const uint s_idx = linear_wg / wide_slots;
+                in_stripe = linear_wg % wide_slots;
+                stripe_start_x = s_idx * cur_w;
+            } else {
+                cur_w = (base_w > 0U) ? base_w : 1U;
+                const uint lin2 = linear_wg - boundary;
+                const uint narrow_slots = cur_w * num_wg_y;
+                const uint s_idx = rem_w + (lin2 / narrow_slots);
+                in_stripe = lin2 % narrow_slots;
+                stripe_start_x = rem_w * (base_w + 1U) + (s_idx - rem_w) * cur_w;
+            }
+
+            swizzled_y = in_stripe / cur_w;
+            const uint in_row = in_stripe % cur_w;
+            const uint x_off = (swizzled_y & 1U) ? (cur_w - 1U - in_row) : in_row;
+            swizzled_x = stripe_start_x + x_off;
 #endif
 
     const uint block_row = swizzled_y * BM;
@@ -164,13 +165,10 @@ void gemm_wmma(
 
     /* Base addresses for B in LDS buffers 0 and 1 (DWORD packed indexing) */
     const uint lds_b0_base = (uint)(uintptr_t)&lds_b0_dw[warp_n + b_sub_col];
-    const uint lds_b1_base = (uint)(uintptr_t)&lds_b1_dw[warp_n + b_sub_col];
 
     /* Base addresses for A in LDS buffers 0 and 1 */
     const uint lds_a0_kf0_base = (uint)(uintptr_t)&lds_a0[lds_a_kf0_off];
     const uint lds_a0_kf16_base = (uint)(uintptr_t)&lds_a0[lds_a_kf16_off];
-    const uint lds_a1_kf0_base = (uint)(uintptr_t)&lds_a1[lds_a_kf0_off];
-    const uint lds_a1_kf16_base = (uint)(uintptr_t)&lds_a1[lds_a_kf16_off];
 
     /* Hoisted constant LDS offsets for staging stores */
     uint lds_a_off[A_PASSES];
@@ -188,22 +186,23 @@ void gemm_wmma(
     const uint b_col = (tid & 31) << 3;
     const uint lds_b_dw_off = b_row_pair * 256 + b_col;
 
-    /* Hoisted constant 32-bit byte offsets within workgroup block */
-    uint v_off_a[A_PASSES];
-    #pragma unroll
-    for (int pass = 0; pass < A_PASSES; ++pass) {
-        const uint load_idx = tid + pass * 512;
-        const uint load_row = load_idx / (BK / 8);
-        const uint load_col = (load_idx % (BK / 8)) << 3;
-        v_off_a[pass] = (uint)((load_row * (ulong)k + load_col) * sizeof(short));
-    }
+    /* Hoisted constant LDS staging store addresses */
+    const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[lds_a_off[0]]);
+    const uint lds_a0_addr1 = (uint)(uintptr_t)(&lds_a0[lds_a_off[1]]);
+    const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
+    /* Hoisted constant 32-bit byte offsets within workgroup block */
+    const uint load_row_a = tid / (BK / 8);
+    const uint load_col_a = (tid % (BK / 8)) << 3;
+    const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
+    uint v_off_a[A_PASSES];
+    v_off_a[0] = (uint)((load_row_a * (ulong)k + load_col_a) * sizeof(short));
+    v_off_a[1] = v_off_a[0] + a_pass_byte_step;
+
+    const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));
     uint v_off_b[B_PASSES];
-    #pragma unroll
-    for (int pass = 0; pass < B_PASSES; ++pass) {
-        const uint b_k = (b_row_pair << 1) + pass;
-        v_off_b[pass] = (uint)((b_k * (ulong)n + b_col) * sizeof(short));
-    }
+    v_off_b[0] = (uint)(((b_row_pair << 1) * (ulong)n + b_col) * sizeof(short));
+    v_off_b[1] = v_off_b[0] + b_pass_byte_step;
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
@@ -272,9 +271,6 @@ void gemm_wmma(
               "v"(cur_vb[0].w), "v"(cur_vb[1].w)
         );
 
-        uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[lds_a_off[0]]);
-        uint lds_a0_addr1 = (uint)(uintptr_t)(&lds_a0[lds_a_off[1]]);
-        uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
         __asm__ volatile (
             "s_clause 0x3\n"
             "ds_store_b128 %0, %3 offset:0\n"
@@ -584,22 +580,17 @@ void gemm_wmma(
 
             // Overlapped staging store: p0..p7 were packed in-flight during kf=0 j=1 and j=2!
             // Store next_va/next_vb into Buffer 1 at start of kf=16 to give full 256 cycles of drain runway!
-            {
-                uint lds_a1_addr0 = (uint)(uintptr_t)(&lds_a1[lds_a_off[0]]);
-                uint lds_a1_addr1 = (uint)(uintptr_t)(&lds_a1[lds_a_off[1]]);
-                uint lds_b1_addr = (uint)(uintptr_t)(&lds_b1_dw[lds_b_dw_off]);
-                __asm__ volatile (
-                    "s_clause 0x3\n"
-                    "ds_store_b128 %0, %3 offset:0\n"
-                    "ds_store_b128 %1, %4 offset:0\n"
-                    "ds_store_b128 %2, %5 offset:0\n"
-                    "ds_store_b128 %2, %6 offset:16\n"
-                    :
-                    : "v"(lds_a1_addr0), "v"(lds_a1_addr1), "v"(lds_b1_addr),
-                      "v"(next_va[0]), "v"(next_va[1]),
-                      "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
-                );
-            }
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "ds_store_b128 %0, %3 offset:32768\n"
+                "ds_store_b128 %1, %4 offset:32768\n"
+                "ds_store_b128 %2, %5 offset:32768\n"
+                "ds_store_b128 %2, %6 offset:32784\n"
+                :
+                : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+                  "v"(next_va[0]), "v"(next_va[1]),
+                  "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
+            );
 
             // 2. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -716,45 +707,45 @@ void gemm_wmma(
             // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b128 %0, %8 offset:0\n"
-                "ds_load_b128 %1, %8 offset:16\n"
-                "ds_load_b128 %2, %8 offset:1024\n"
-                "ds_load_b128 %3, %8 offset:1040\n"
-                "ds_load_b128 %4, %8 offset:2048\n"
-                "ds_load_b128 %5, %8 offset:2064\n"
-                "ds_load_b128 %6, %8 offset:3072\n"
-                "ds_load_b128 %7, %8 offset:3088\n"
+                "ds_load_b128 %0, %8 offset:32768\n"
+                "ds_load_b128 %1, %8 offset:32784\n"
+                "ds_load_b128 %2, %8 offset:33792\n"
+                "ds_load_b128 %3, %8 offset:33808\n"
+                "ds_load_b128 %4, %8 offset:34816\n"
+                "ds_load_b128 %5, %8 offset:34832\n"
+                "ds_load_b128 %6, %8 offset:35840\n"
+                "ds_load_b128 %7, %8 offset:35856\n"
                 : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
                   "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
                   "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
                   "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a1_kf0_base)
+                : "v"(lds_a0_kf0_base)
             );
 
             // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0xf\n"
-                "ds_load_b32 %0, %16 offset:0\n"
-                "ds_load_b32 %1, %16 offset:1024\n"
-                "ds_load_b32 %2, %16 offset:2048\n"
-                "ds_load_b32 %3, %16 offset:3072\n"
-                "ds_load_b32 %4, %16 offset:4096\n"
-                "ds_load_b32 %5, %16 offset:5120\n"
-                "ds_load_b32 %6, %16 offset:6144\n"
-                "ds_load_b32 %7, %16 offset:7168\n"
-                "ds_load_b32 %8, %16 offset:64\n"
-                "ds_load_b32 %9, %16 offset:1088\n"
-                "ds_load_b32 %10, %16 offset:2112\n"
-                "ds_load_b32 %11, %16 offset:3136\n"
-                "ds_load_b32 %12, %16 offset:4160\n"
-                "ds_load_b32 %13, %16 offset:5184\n"
-                "ds_load_b32 %14, %16 offset:6208\n"
-                "ds_load_b32 %15, %16 offset:7232\n"
+                "ds_load_b32 %0, %16 offset:32768\n"
+                "ds_load_b32 %1, %16 offset:33792\n"
+                "ds_load_b32 %2, %16 offset:34816\n"
+                "ds_load_b32 %3, %16 offset:35840\n"
+                "ds_load_b32 %4, %16 offset:36864\n"
+                "ds_load_b32 %5, %16 offset:37888\n"
+                "ds_load_b32 %6, %16 offset:38912\n"
+                "ds_load_b32 %7, %16 offset:39936\n"
+                "ds_load_b32 %8, %16 offset:32832\n"
+                "ds_load_b32 %9, %16 offset:33856\n"
+                "ds_load_b32 %10, %16 offset:34880\n"
+                "ds_load_b32 %11, %16 offset:35904\n"
+                "ds_load_b32 %12, %16 offset:36928\n"
+                "ds_load_b32 %13, %16 offset:37952\n"
+                "ds_load_b32 %14, %16 offset:38976\n"
+                "ds_load_b32 %15, %16 offset:40000\n"
                 : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
                   "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
@@ -792,17 +783,17 @@ void gemm_wmma(
             // 4. Issue loads for b_reg[2] directly into b_reg[0] (8 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:128\n"
-                "ds_load_b32 %1, %8 offset:1152\n"
-                "ds_load_b32 %2, %8 offset:2176\n"
-                "ds_load_b32 %3, %8 offset:3200\n"
-                "ds_load_b32 %4, %8 offset:4224\n"
-                "ds_load_b32 %5, %8 offset:5248\n"
-                "ds_load_b32 %6, %8 offset:6272\n"
-                "ds_load_b32 %7, %8 offset:7296\n"
+                "ds_load_b32 %0, %8 offset:32896\n"
+                "ds_load_b32 %1, %8 offset:33920\n"
+                "ds_load_b32 %2, %8 offset:34944\n"
+                "ds_load_b32 %3, %8 offset:35968\n"
+                "ds_load_b32 %4, %8 offset:36992\n"
+                "ds_load_b32 %5, %8 offset:38016\n"
+                "ds_load_b32 %6, %8 offset:39040\n"
+                "ds_load_b32 %7, %8 offset:40064\n"
                 : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // Wait for b_reg[1] (8 loads) and older global loads to complete concurrently.
@@ -841,17 +832,17 @@ void gemm_wmma(
             // 6. Issue loads for b_reg[3] directly into b_reg[1] (8 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:192\n"
-                "ds_load_b32 %1, %8 offset:1216\n"
-                "ds_load_b32 %2, %8 offset:2240\n"
-                "ds_load_b32 %3, %8 offset:3264\n"
-                "ds_load_b32 %4, %8 offset:4288\n"
-                "ds_load_b32 %5, %8 offset:5312\n"
-                "ds_load_b32 %6, %8 offset:6336\n"
-                "ds_load_b32 %7, %8 offset:7360\n"
+                "ds_load_b32 %0, %8 offset:32960\n"
+                "ds_load_b32 %1, %8 offset:33984\n"
+                "ds_load_b32 %2, %8 offset:35008\n"
+                "ds_load_b32 %3, %8 offset:36032\n"
+                "ds_load_b32 %4, %8 offset:37056\n"
+                "ds_load_b32 %5, %8 offset:38080\n"
+                "ds_load_b32 %6, %8 offset:39104\n"
+                "ds_load_b32 %7, %8 offset:40128\n"
                 : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // 7. Wait for b_reg[2] (in b_reg[0]) to complete.
@@ -890,17 +881,17 @@ void gemm_wmma(
             // 9. Preload b_reg[0] for kf = 16 directly into b_reg[0] (8 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:8192\n"
-                "ds_load_b32 %1, %8 offset:9216\n"
-                "ds_load_b32 %2, %8 offset:10240\n"
-                "ds_load_b32 %3, %8 offset:11264\n"
-                "ds_load_b32 %4, %8 offset:12288\n"
-                "ds_load_b32 %5, %8 offset:13312\n"
-                "ds_load_b32 %6, %8 offset:14336\n"
-                "ds_load_b32 %7, %8 offset:15360\n"
+                "ds_load_b32 %0, %8 offset:40960\n"
+                "ds_load_b32 %1, %8 offset:41984\n"
+                "ds_load_b32 %2, %8 offset:43008\n"
+                "ds_load_b32 %3, %8 offset:44032\n"
+                "ds_load_b32 %4, %8 offset:45056\n"
+                "ds_load_b32 %5, %8 offset:46080\n"
+                "ds_load_b32 %6, %8 offset:47104\n"
+                "ds_load_b32 %7, %8 offset:48128\n"
                 : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // Wait for b_reg[3] (in b_reg[1]) to complete.
@@ -918,10 +909,10 @@ void gemm_wmma(
                 );
                 __asm__ volatile (
                     "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:0\n"
-                    "ds_load_b128 %1, %2 offset:16\n"
+                    "ds_load_b128 %0, %2 offset:32768\n"
+                    "ds_load_b128 %1, %2 offset:32784\n"
                     : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi)
-                    : "v"(lds_a1_kf16_base)
+                    : "v"(lds_a0_kf16_base)
                 );
 
                 __asm__ volatile (
@@ -931,10 +922,10 @@ void gemm_wmma(
                 );
                 __asm__ volatile (
                     "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:1024\n"
-                    "ds_load_b128 %1, %2 offset:1040\n"
+                    "ds_load_b128 %0, %2 offset:33792\n"
+                    "ds_load_b128 %1, %2 offset:33808\n"
                     : "=v"(a_frag[1].lo), "=v"(a_frag[1].hi)
-                    : "v"(lds_a1_kf16_base)
+                    : "v"(lds_a0_kf16_base)
                 );
 
                 __asm__ volatile (
@@ -944,10 +935,10 @@ void gemm_wmma(
                 );
                 __asm__ volatile (
                     "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:2048\n"
-                    "ds_load_b128 %1, %2 offset:2064\n"
+                    "ds_load_b128 %0, %2 offset:34816\n"
+                    "ds_load_b128 %1, %2 offset:34832\n"
                     : "=v"(a_frag[2].lo), "=v"(a_frag[2].hi)
-                    : "v"(lds_a1_kf16_base)
+                    : "v"(lds_a0_kf16_base)
                 );
 
                 __asm__ volatile (
@@ -957,10 +948,10 @@ void gemm_wmma(
                 );
                 __asm__ volatile (
                     "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:3072\n"
-                    "ds_load_b128 %1, %2 offset:3088\n"
+                    "ds_load_b128 %0, %2 offset:35840\n"
+                    "ds_load_b128 %1, %2 offset:35856\n"
                     : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                    : "v"(lds_a1_kf16_base)
+                    : "v"(lds_a0_kf16_base)
                 );
             }
 
@@ -969,17 +960,17 @@ void gemm_wmma(
             // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:8256\n"
-                "ds_load_b32 %1, %8 offset:9280\n"
-                "ds_load_b32 %2, %8 offset:10304\n"
-                "ds_load_b32 %3, %8 offset:11328\n"
-                "ds_load_b32 %4, %8 offset:12352\n"
-                "ds_load_b32 %5, %8 offset:13376\n"
-                "ds_load_b32 %6, %8 offset:14400\n"
-                "ds_load_b32 %7, %8 offset:15424\n"
+                "ds_load_b32 %0, %8 offset:41024\n"
+                "ds_load_b32 %1, %8 offset:42048\n"
+                "ds_load_b32 %2, %8 offset:43072\n"
+                "ds_load_b32 %3, %8 offset:44096\n"
+                "ds_load_b32 %4, %8 offset:45120\n"
+                "ds_load_b32 %5, %8 offset:46144\n"
+                "ds_load_b32 %6, %8 offset:47168\n"
+                "ds_load_b32 %7, %8 offset:48192\n"
                 : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -988,22 +979,17 @@ void gemm_wmma(
 
             // Overlapped staging store: p0..p7 were packed in-flight during kf=0 j=1 and j=2!
             // Store cur_va/cur_vb into Buffer 0 at start of kf=16 to give full 256 cycles of drain runway!
-            {
-                uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[lds_a_off[0]]);
-                uint lds_a0_addr1 = (uint)(uintptr_t)(&lds_a0[lds_a_off[1]]);
-                uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
-                __asm__ volatile (
-                    "s_clause 0x3\n"
-                    "ds_store_b128 %0, %3 offset:0\n"
-                    "ds_store_b128 %1, %4 offset:0\n"
-                    "ds_store_b128 %2, %5 offset:0\n"
-                    "ds_store_b128 %2, %6 offset:16\n"
-                    :
-                    : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
-                      "v"(cur_va[0]), "v"(cur_va[1]),
-                      "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
-                );
-            }
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "ds_store_b128 %0, %3 offset:0\n"
+                "ds_store_b128 %1, %4 offset:0\n"
+                "ds_store_b128 %2, %5 offset:0\n"
+                "ds_store_b128 %2, %6 offset:16\n"
+                :
+                : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+                  "v"(cur_va[0]), "v"(cur_va[1]),
+                  "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
+            );
 
             // 2. Compute WMMA for j = 0 (b_reg[0])
             {
@@ -1021,17 +1007,17 @@ void gemm_wmma(
             // 3. Issue loads for b_reg[2] directly into b_reg[0] (8 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:8320\n"
-                "ds_load_b32 %1, %8 offset:9344\n"
-                "ds_load_b32 %2, %8 offset:10368\n"
-                "ds_load_b32 %3, %8 offset:11392\n"
-                "ds_load_b32 %4, %8 offset:12416\n"
-                "ds_load_b32 %5, %8 offset:13440\n"
-                "ds_load_b32 %6, %8 offset:14464\n"
-                "ds_load_b32 %7, %8 offset:15488\n"
+                "ds_load_b32 %0, %8 offset:41088\n"
+                "ds_load_b32 %1, %8 offset:42112\n"
+                "ds_load_b32 %2, %8 offset:43136\n"
+                "ds_load_b32 %3, %8 offset:44160\n"
+                "ds_load_b32 %4, %8 offset:45184\n"
+                "ds_load_b32 %5, %8 offset:46208\n"
+                "ds_load_b32 %6, %8 offset:47232\n"
+                "ds_load_b32 %7, %8 offset:48256\n"
                 : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // Wait for b_reg[1] (8 loads) to complete.
@@ -1054,17 +1040,17 @@ void gemm_wmma(
             // 5. Issue loads for b_reg[3] directly into b_reg[1] (8 ds_load_b32 in single burst clause)
             __asm__ volatile (
                 "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:8384\n"
-                "ds_load_b32 %1, %8 offset:9408\n"
-                "ds_load_b32 %2, %8 offset:10432\n"
-                "ds_load_b32 %3, %8 offset:11456\n"
-                "ds_load_b32 %4, %8 offset:12480\n"
-                "ds_load_b32 %5, %8 offset:13504\n"
-                "ds_load_b32 %6, %8 offset:14528\n"
-                "ds_load_b32 %7, %8 offset:15552\n"
+                "ds_load_b32 %0, %8 offset:41152\n"
+                "ds_load_b32 %1, %8 offset:42176\n"
+                "ds_load_b32 %2, %8 offset:43200\n"
+                "ds_load_b32 %3, %8 offset:44224\n"
+                "ds_load_b32 %4, %8 offset:45248\n"
+                "ds_load_b32 %5, %8 offset:46272\n"
+                "ds_load_b32 %6, %8 offset:47296\n"
+                "ds_load_b32 %7, %8 offset:48320\n"
                 : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b1_base)
+                : "v"(lds_b0_base)
             );
 
             // Wait for b_reg[2] (in b_reg[0]) to complete.
@@ -1374,22 +1360,17 @@ void gemm_wmma(
 
         // Overlapped staging store: p0..p7 were packed in-flight during kf=0 j=1 and j=2!
         // Store next_va/next_vb into Buffer 1 at start of kf=16 to give full 256 cycles of drain runway!
-        {
-            uint lds_a1_addr0 = (uint)(uintptr_t)(&lds_a1[lds_a_off[0]]);
-            uint lds_a1_addr1 = (uint)(uintptr_t)(&lds_a1[lds_a_off[1]]);
-            uint lds_b1_addr = (uint)(uintptr_t)(&lds_b1_dw[lds_b_dw_off]);
-            __asm__ volatile (
-                "s_clause 0x3\n"
-                "ds_store_b128 %0, %3 offset:0\n"
-                "ds_store_b128 %1, %4 offset:0\n"
-                "ds_store_b128 %2, %5 offset:0\n"
-                "ds_store_b128 %2, %6 offset:16\n"
-                :
-                : "v"(lds_a1_addr0), "v"(lds_a1_addr1), "v"(lds_b1_addr),
-                  "v"(next_va[0]), "v"(next_va[1]),
-                  "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
-            );
-        }
+        __asm__ volatile (
+            "s_clause 0x3\n"
+            "ds_store_b128 %0, %3 offset:32768\n"
+            "ds_store_b128 %1, %4 offset:32768\n"
+            "ds_store_b128 %2, %5 offset:32768\n"
+            "ds_store_b128 %2, %6 offset:32784\n"
+            :
+            : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+              "v"(next_va[0]), "v"(next_va[1]),
+              "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
+        );
 
         // 2. Compute WMMA for j = 0 (b_reg[0])
         {
@@ -1499,45 +1480,45 @@ void gemm_wmma(
         // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b128 %0, %8 offset:0\n"
-            "ds_load_b128 %1, %8 offset:16\n"
-            "ds_load_b128 %2, %8 offset:1024\n"
-            "ds_load_b128 %3, %8 offset:1040\n"
-            "ds_load_b128 %4, %8 offset:2048\n"
-            "ds_load_b128 %5, %8 offset:2064\n"
-            "ds_load_b128 %6, %8 offset:3072\n"
-            "ds_load_b128 %7, %8 offset:3088\n"
+            "ds_load_b128 %0, %8 offset:32768\n"
+            "ds_load_b128 %1, %8 offset:32784\n"
+            "ds_load_b128 %2, %8 offset:33792\n"
+            "ds_load_b128 %3, %8 offset:33808\n"
+            "ds_load_b128 %4, %8 offset:34816\n"
+            "ds_load_b128 %5, %8 offset:34832\n"
+            "ds_load_b128 %6, %8 offset:35840\n"
+            "ds_load_b128 %7, %8 offset:35856\n"
             : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
               "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
               "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
               "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-            : "v"(lds_a1_kf0_base)
+            : "v"(lds_a0_kf0_base)
         );
 
         // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0xf\n"
-            "ds_load_b32 %0, %16 offset:0\n"
-            "ds_load_b32 %1, %16 offset:1024\n"
-            "ds_load_b32 %2, %16 offset:2048\n"
-            "ds_load_b32 %3, %16 offset:3072\n"
-            "ds_load_b32 %4, %16 offset:4096\n"
-            "ds_load_b32 %5, %16 offset:5120\n"
-            "ds_load_b32 %6, %16 offset:6144\n"
-            "ds_load_b32 %7, %16 offset:7168\n"
-            "ds_load_b32 %8, %16 offset:64\n"
-            "ds_load_b32 %9, %16 offset:1088\n"
-            "ds_load_b32 %10, %16 offset:2112\n"
-            "ds_load_b32 %11, %16 offset:3136\n"
-            "ds_load_b32 %12, %16 offset:4160\n"
-            "ds_load_b32 %13, %16 offset:5184\n"
-            "ds_load_b32 %14, %16 offset:6208\n"
-            "ds_load_b32 %15, %16 offset:7232\n"
+            "ds_load_b32 %0, %16 offset:32768\n"
+            "ds_load_b32 %1, %16 offset:33792\n"
+            "ds_load_b32 %2, %16 offset:34816\n"
+            "ds_load_b32 %3, %16 offset:35840\n"
+            "ds_load_b32 %4, %16 offset:36864\n"
+            "ds_load_b32 %5, %16 offset:37888\n"
+            "ds_load_b32 %6, %16 offset:38912\n"
+            "ds_load_b32 %7, %16 offset:39936\n"
+            "ds_load_b32 %8, %16 offset:32832\n"
+            "ds_load_b32 %9, %16 offset:33856\n"
+            "ds_load_b32 %10, %16 offset:34880\n"
+            "ds_load_b32 %11, %16 offset:35904\n"
+            "ds_load_b32 %12, %16 offset:36928\n"
+            "ds_load_b32 %13, %16 offset:37952\n"
+            "ds_load_b32 %14, %16 offset:38976\n"
+            "ds_load_b32 %15, %16 offset:40000\n"
             : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
               "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1560,17 +1541,17 @@ void gemm_wmma(
         // 4. Issue loads for b_reg[2] directly into b_reg[0] (8 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:128\n"
-            "ds_load_b32 %1, %8 offset:1152\n"
-            "ds_load_b32 %2, %8 offset:2176\n"
-            "ds_load_b32 %3, %8 offset:3200\n"
-            "ds_load_b32 %4, %8 offset:4224\n"
-            "ds_load_b32 %5, %8 offset:5248\n"
-            "ds_load_b32 %6, %8 offset:6272\n"
-            "ds_load_b32 %7, %8 offset:7296\n"
+            "ds_load_b32 %0, %8 offset:32896\n"
+            "ds_load_b32 %1, %8 offset:33920\n"
+            "ds_load_b32 %2, %8 offset:34944\n"
+            "ds_load_b32 %3, %8 offset:35968\n"
+            "ds_load_b32 %4, %8 offset:36992\n"
+            "ds_load_b32 %5, %8 offset:38016\n"
+            "ds_load_b32 %6, %8 offset:39040\n"
+            "ds_load_b32 %7, %8 offset:40064\n"
             : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for b_reg[1] (8 loads) to complete.
@@ -1593,17 +1574,17 @@ void gemm_wmma(
         // 6. Issue loads for b_reg[3] directly into b_reg[1] (8 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:192\n"
-            "ds_load_b32 %1, %8 offset:1216\n"
-            "ds_load_b32 %2, %8 offset:2240\n"
-            "ds_load_b32 %3, %8 offset:3264\n"
-            "ds_load_b32 %4, %8 offset:4288\n"
-            "ds_load_b32 %5, %8 offset:5312\n"
-            "ds_load_b32 %6, %8 offset:6336\n"
-            "ds_load_b32 %7, %8 offset:7360\n"
+            "ds_load_b32 %0, %8 offset:32960\n"
+            "ds_load_b32 %1, %8 offset:33984\n"
+            "ds_load_b32 %2, %8 offset:35008\n"
+            "ds_load_b32 %3, %8 offset:36032\n"
+            "ds_load_b32 %4, %8 offset:37056\n"
+            "ds_load_b32 %5, %8 offset:38080\n"
+            "ds_load_b32 %6, %8 offset:39104\n"
+            "ds_load_b32 %7, %8 offset:40128\n"
             : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // 7. Wait for b_reg[2] (in b_reg[0]) to complete.
@@ -1626,17 +1607,17 @@ void gemm_wmma(
         // 9. Preload b_reg[0] for kf = 16 directly into b_reg[0] (8 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:8192\n"
-            "ds_load_b32 %1, %8 offset:9216\n"
-            "ds_load_b32 %2, %8 offset:10240\n"
-            "ds_load_b32 %3, %8 offset:11264\n"
-            "ds_load_b32 %4, %8 offset:12288\n"
-            "ds_load_b32 %5, %8 offset:13312\n"
-            "ds_load_b32 %6, %8 offset:14336\n"
-            "ds_load_b32 %7, %8 offset:15360\n"
+            "ds_load_b32 %0, %8 offset:40960\n"
+            "ds_load_b32 %1, %8 offset:41984\n"
+            "ds_load_b32 %2, %8 offset:43008\n"
+            "ds_load_b32 %3, %8 offset:44032\n"
+            "ds_load_b32 %4, %8 offset:45056\n"
+            "ds_load_b32 %5, %8 offset:46080\n"
+            "ds_load_b32 %6, %8 offset:47104\n"
+            "ds_load_b32 %7, %8 offset:48128\n"
             : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for b_reg[3] (in b_reg[1]) to complete.
@@ -1654,10 +1635,10 @@ void gemm_wmma(
             );
             __asm__ volatile (
                 "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:0\n"
-                "ds_load_b128 %1, %2 offset:16\n"
+                "ds_load_b128 %0, %2 offset:32768\n"
+                "ds_load_b128 %1, %2 offset:32784\n"
                 : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi)
-                : "v"(lds_a1_kf16_base)
+                : "v"(lds_a0_kf16_base)
             );
 
             __asm__ volatile (
@@ -1667,10 +1648,10 @@ void gemm_wmma(
             );
             __asm__ volatile (
                 "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:1024\n"
-                "ds_load_b128 %1, %2 offset:1040\n"
+                "ds_load_b128 %0, %2 offset:33792\n"
+                "ds_load_b128 %1, %2 offset:33808\n"
                 : "=v"(a_frag[1].lo), "=v"(a_frag[1].hi)
-                : "v"(lds_a1_kf16_base)
+                : "v"(lds_a0_kf16_base)
             );
 
             __asm__ volatile (
@@ -1680,10 +1661,10 @@ void gemm_wmma(
             );
             __asm__ volatile (
                 "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:2048\n"
-                "ds_load_b128 %1, %2 offset:2064\n"
+                "ds_load_b128 %0, %2 offset:34816\n"
+                "ds_load_b128 %1, %2 offset:34832\n"
                 : "=v"(a_frag[2].lo), "=v"(a_frag[2].hi)
-                : "v"(lds_a1_kf16_base)
+                : "v"(lds_a0_kf16_base)
             );
 
             __asm__ volatile (
@@ -1693,10 +1674,10 @@ void gemm_wmma(
             );
             __asm__ volatile (
                 "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:3072\n"
-                "ds_load_b128 %1, %2 offset:3088\n"
+                "ds_load_b128 %0, %2 offset:35840\n"
+                "ds_load_b128 %1, %2 offset:35856\n"
                 : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a1_kf16_base)
+                : "v"(lds_a0_kf16_base)
             );
         }
 
@@ -1705,17 +1686,17 @@ void gemm_wmma(
         // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:8256\n"
-            "ds_load_b32 %1, %8 offset:9280\n"
-            "ds_load_b32 %2, %8 offset:10304\n"
-            "ds_load_b32 %3, %8 offset:11328\n"
-            "ds_load_b32 %4, %8 offset:12352\n"
-            "ds_load_b32 %5, %8 offset:13376\n"
-            "ds_load_b32 %6, %8 offset:14400\n"
-            "ds_load_b32 %7, %8 offset:15424\n"
+            "ds_load_b32 %0, %8 offset:41024\n"
+            "ds_load_b32 %1, %8 offset:42048\n"
+            "ds_load_b32 %2, %8 offset:43072\n"
+            "ds_load_b32 %3, %8 offset:44096\n"
+            "ds_load_b32 %4, %8 offset:45120\n"
+            "ds_load_b32 %5, %8 offset:46144\n"
+            "ds_load_b32 %6, %8 offset:47168\n"
+            "ds_load_b32 %7, %8 offset:48192\n"
             : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1738,17 +1719,17 @@ void gemm_wmma(
         // 3. Issue loads for b_reg[2] directly into b_reg[0] (8 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:8320\n"
-            "ds_load_b32 %1, %8 offset:9344\n"
-            "ds_load_b32 %2, %8 offset:10368\n"
-            "ds_load_b32 %3, %8 offset:11392\n"
-            "ds_load_b32 %4, %8 offset:12416\n"
-            "ds_load_b32 %5, %8 offset:13440\n"
-            "ds_load_b32 %6, %8 offset:14464\n"
-            "ds_load_b32 %7, %8 offset:15488\n"
+            "ds_load_b32 %0, %8 offset:41088\n"
+            "ds_load_b32 %1, %8 offset:42112\n"
+            "ds_load_b32 %2, %8 offset:43136\n"
+            "ds_load_b32 %3, %8 offset:44160\n"
+            "ds_load_b32 %4, %8 offset:45184\n"
+            "ds_load_b32 %5, %8 offset:46208\n"
+            "ds_load_b32 %6, %8 offset:47232\n"
+            "ds_load_b32 %7, %8 offset:48256\n"
             : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for b_reg[1] (8 loads) to complete.
@@ -1771,17 +1752,17 @@ void gemm_wmma(
         // 5. Issue loads for b_reg[3] directly into b_reg[1] (8 ds_load_b32 in single burst clause)
         __asm__ volatile (
             "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:8384\n"
-            "ds_load_b32 %1, %8 offset:9408\n"
-            "ds_load_b32 %2, %8 offset:10432\n"
-            "ds_load_b32 %3, %8 offset:11456\n"
-            "ds_load_b32 %4, %8 offset:12480\n"
-            "ds_load_b32 %5, %8 offset:13504\n"
-            "ds_load_b32 %6, %8 offset:14528\n"
-            "ds_load_b32 %7, %8 offset:15552\n"
+            "ds_load_b32 %0, %8 offset:41152\n"
+            "ds_load_b32 %1, %8 offset:42176\n"
+            "ds_load_b32 %2, %8 offset:43200\n"
+            "ds_load_b32 %3, %8 offset:44224\n"
+            "ds_load_b32 %4, %8 offset:45248\n"
+            "ds_load_b32 %5, %8 offset:46272\n"
+            "ds_load_b32 %6, %8 offset:47296\n"
+            "ds_load_b32 %7, %8 offset:48320\n"
             : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b1_base)
+            : "v"(lds_b0_base)
         );
 
         // Wait for b_reg[2] (in b_reg[0]) to complete.
