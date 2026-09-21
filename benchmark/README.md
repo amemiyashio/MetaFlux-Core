@@ -659,3 +659,15 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **12.19 TFLOP/s** (p95: **12.37 TFLOP/s**, latency dropped to **30.31 ms**).
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.58 TFLOP/s** (p95: **11.65 TFLOP/s**, latency **11.87 ms**).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`, `faults 0/5`). Strictly physical FP16 WMMA arithmetic.
+
+15. **Twenty-Fourth Pass - Prologue Asynchronous Global Pipelining (`vmcnt(4)`) & Dual-Issue Staging Pack Interleaving**:
+    - **Prologue Startup Latency Elimination**:
+      Previously in `gemm_wmma_pingpong.cl`, the prologue issued global loads for both Tile 0 (`cur_va`/`cur_vb`) and Tile 1 (`next_va`/`next_vb`) and then waited with a blocking `s_waitcnt vmcnt(0)`. This forced all 16 waves in the workgroup to stall idle waiting for Tile 1 before beginning packing or LDS stores for Tile 0. By relaxing the prologue wait counter to `s_waitcnt vmcnt(4)`, Tile 0 loads are committed to Buffer 0 immediately upon arrival while Tile 1 continues streaming concurrently through the entire prologue store and initial barrier.
+    - **Dual-Issue VALU Packing Interleaving**:
+      Previously, packing the 8 DWORDs of matrix B via `v_pack_b32_f16` occurred in a dedicated 8-instruction burst preceding WMMA $j=2$, causing an execution bubble on the Matrix issue port and delaying the dispatch of staging stores to LDS. In Pass 24, all 8 `v_pack_b32_f16` instructions are interleaved directly into WMMA $j=0$ (4 packs) and WMMA $j=1$ (4 packs). The VALU packs execute completely concurrently with 16-cycle Matrix ALU instructions at zero latency cost, enabling staging `ds_store_b128` stores to be dispatched immediately following the `b_reg[2]` load retirement.
+    - **Empirical Measured Matrix (Pass 24)**:
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.78 TFLOP/s** (p95: **12.01 TFLOP/s**, latency dropped to **11.67 ms**, breaking through 12 TFLOP/s peak).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.80 - 12.85 TFLOP/s** (p95: **12.87 - 12.96 TFLOP/s**, latency **85.57 - 85.89 ms**).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 sustains **12.15 - 12.28 TFLOP/s** (p95: **12.21 - 12.48 TFLOP/s**, latency **30.09 - 30.40 ms**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`, `faults 0/15`). Strictly physical FP16 WMMA arithmetic.
