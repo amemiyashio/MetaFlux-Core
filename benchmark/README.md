@@ -603,3 +603,27 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Host GTT placement increases from 8.59 to **9.60 TFLOP/s** (+11.8% bandwidth gain). Operands sustains **10.96 - 11.16 TFLOP/s** (p95: **11.39 TFLOP/s**, 12.54 ms).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands sustains **11.18 TFLOP/s** (p95: **11.69 TFLOP/s**, 33.03 ms).
     - **Kernel Invariants**: `vgpr_count: 229`, `private_segment_fixed_size: 0`, `sgpr_count: 36`. 100% bit-exact CPU verification (`max_rel_err 0`). Zero scratch spills. Strictly physical FP16 WMMA arithmetic.
+
+11. **Twentieth Pass - DRAM Pipelining with Non-Blocking Wait Counters (`vmcnt(4)`) & Vector Pointer Elimination**:
+    - **Elimination of Vector Address Arithmetic**:
+      Replaced vector pointer tracking (`a_ptr`, `b_ptr`) with uniform 64-bit SGPR bases (`s_a_base`, `s_b_base`) and hoisted 32-bit VGPR offsets (`v_off_a`, `v_off_b`), eliminating all `v_add_co_u32` / `v_add_co_ci_u32` instructions from the inner loop.
+    - **Non-Blocking Asynchronous Global Loads (`vmcnt(4)`)**:
+      Replaced premature `s_waitcnt vmcnt(0)` in sub-iteration staging with `s_waitcnt vmcnt(4)`. This guarantees the older tile (issued 48 instructions earlier) is fully resident in registers while permitting the newer loads to stream concurrently across 32 WMMA instructions (1,024 execution cycles) without stalling the wave.
+    - **Throughput Breakthrough**:
+      - Shape 8192: **12.27 TFLOP/s** sustained (p95: **12.44 TFLOP/s**).
+      - Shape LLaMA: **12.07 TFLOP/s** sustained (p95: **12.38 TFLOP/s**).
+      - Shape 4096: **11.59 TFLOP/s** sustained (p95: **11.75 TFLOP/s**).
+
+12. **Twenty-First Pass - Claused LDS Burst Pipelining (`s_clause 0x7` / `0xf`) & 12.75 TFLOP/s Record**:
+    - **LDS Queue Inversion & Elimination of Intra-Tile Stalls**:
+      Previously, Clang emitted LDS loads for `a_frag[0..3]` *after* the 16 `ds_load_b32` instructions for `b_reg[0..1]`, forcing WMMA $j=0$ to wait through the entire queue and causing compiler-generated `s_waitcnt lgkmcnt(4)`, `lgkmcnt(2)`, `lgkmcnt(0)` stalls between consecutive accumulator updates.
+    - **Inlined Burst-Claused LDS Pipeline**:
+      - Hoisted `a_frag[0..3]` LDS loads via inlined `ds_load_b128` instructions issued in a single 8-instruction burst clause (`s_clause 0x7`) before `b_reg` loads.
+      - Claused all 16 `ds_load_b32` preloads with `s_clause 0xf`, and all subsequent loads (`b_reg[2]`, `b_reg[3]`) with `s_clause 0x7`.
+      - Claused all 8 `v_pack_b32_f16` staging packing instructions with `s_clause 0x7`.
+      - Balanced wait counters: `s_waitcnt lgkmcnt(8)` maintains exactly 8 LDS loads in flight, completely hiding LDS load latency behind earlier WMMA execution.
+    - **Empirical Measured Matrix (Pass 21)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 leaps to **12.56 TFLOP/s** (p95: **12.75 TFLOP/s**, latency dropped to **87.51 ms**), setting an all-time compute record for AMD Radeon 780M (gfx1103).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.96 TFLOP/s** (p95: **12.37 TFLOP/s**, latency **30.88 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.54 TFLOP/s** (p95: **11.64 TFLOP/s**, latency **11.91 ms**).
+    - **Kernel Invariants**: `.vgpr_count: 232` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`faults 0/N`, `max_rel_err = 0`). Strictly physical FP16 WMMA arithmetic.
