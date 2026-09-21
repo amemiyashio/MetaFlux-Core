@@ -745,3 +745,21 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.60 - 11.84 TFLOP/s** (p95: **11.95 - 11.98 TFLOP/s**, latency **11.61 - 11.85 ms**), Carveout reaches **11.04 TFLOP/s** (12.45 ms).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact CPU match across host, carveout, operands, gpu-stage, 0 faults out of 60 runs, CTest 247.58 sec).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
+
+21. **Thirtieth Pass - Hardware-Coalesced Claused Epilogue with 32-Bit Immediate Store Offsets & Instruction Trimming**:
+    - **64-Bit Vector Pointer Arithmetic Elimination**:
+      Previously, writing out the 128 accumulated FP32 results per thread generated 256 64-bit vector address additions (`v_add_co_u32` + `v_add_co_ci_u32`), holding dozens of 64-bit pointer pairs in VGPRs. In Pass 30, hoisted a uniform 64-bit SGPR base pointer `s_c_base` and advanced a single 32-bit VGPR row offset `v_row_byte_offset`. Grouped columns $j \in \{0, 1, 2, 3\}$ into 4-instruction hardware burst clauses (`s_clause 0x3`) with immediate offsets:
+      `global_store_b32 v_row_byte_offset, acc[i][0][e], s_c_base offset:0`
+      `global_store_b32 v_row_byte_offset, acc[i][1][e], s_c_base offset:64`
+      `global_store_b32 v_row_byte_offset, acc[i][2][e], s_c_base offset:128`
+      `global_store_b32 v_row_byte_offset, acc[i][3][e], s_c_base offset:192`
+      Advancing rows requires only a single 32-bit `v_add_u32`, eliminating all 64-bit vector carry operations.
+    - **Instruction and Register Reductions**:
+      - Kernel binary size reduced by 548 bytes (`0x1FB8` $\to$ `0x1D94`).
+      - VGPR count decreased to **234 VGPRs** (down from 235, well within the 256 VGPR limit, zero scratch memory spills).
+    - **Empirical Measured Matrix (Pass 30)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.53 TFLOP/s** (p95: **12.73 TFLOP/s**, latency **87.75 ms**, faults 0/15).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Host GTT reaches **9.99 TFLOP/s** (latency **36.99 ms**, faults 0/15, bit-exact max_rel_err 0).
+      - Shape $4096 \times 4096 \times 4096$: Host GTT reaches **10.13 TFLOP/s** (latency **13.56 ms**, faults 0/15, bit-exact max_rel_err 0).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact CPU match across host, carveout, operands, gpu-stage, 0 faults, CTest 248.04 sec).
+    - **Kernel Invariants**: `.vgpr_count: 234` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.

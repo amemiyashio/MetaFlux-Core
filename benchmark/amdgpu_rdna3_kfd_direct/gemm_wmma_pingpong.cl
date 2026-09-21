@@ -1818,19 +1818,34 @@ void gemm_wmma(
         }
     }
 
-    /* HOISTED BRANCH-FREE EPILOGUE */
+    /* HARDWARE-COALESCED CLAUSED EPILOGUE WITH 32-BIT IMMEDIATE OFFSETS */
+    __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
+    const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
+    const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
+    __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
+    const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
+
+    const uint warp_lane_row = warp_m + ((lane < 16) ? 0 : 8);
+    const uint warp_lane_col = warp_n + (lane & 15);
+    uint v_row_byte_offset = (uint)(((ulong)warp_lane_row * (ulong)n + warp_lane_col) * sizeof(float));
+
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
-        __global float* row_c = c + (ulong)row_base * (ulong)n;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
-            __global float* c_ptr = row_c + (ulong)out_col;
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
-            }
+        for (int e = 0; e < 8; ++e) {
+            __asm__ volatile (
+                "s_clause 0x3\n"
+                "global_store_b32 %0, %1, %5 offset:0\n"
+                "global_store_b32 %0, %2, %5 offset:64\n"
+                "global_store_b32 %0, %3, %5 offset:128\n"
+                "global_store_b32 %0, %4, %5 offset:192\n"
+                :
+                : "v"(v_row_byte_offset),
+                  "v"(acc[i][0][e]), "v"(acc[i][1][e]), "v"(acc[i][2][e]), "v"(acc[i][3][e]),
+                  "s"(s_c_base)
+            );
+            v_row_byte_offset += n_bytes;
         }
+        v_row_byte_offset += 8 * n_bytes;
     }
 }
