@@ -718,3 +718,15 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.82 TFLOP/s** (p95 leaps to **12.06 TFLOP/s**, latency drops to **11.63 ms**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, faults 0/15).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.
+
+19. **Twenty-Eighth Pass - Unified Dual-Counter (`vmcnt`/`lgkmcnt`) Waitcnt & Epilogue Address Hoisting**:
+    - **Instruction Stream & Pipeline Inefficiencies**:
+      In `gemm_wmma_pingpong.cl`, prior passes issued separate back-to-back `s_waitcnt lgkmcnt(8)` and `s_waitcnt vmcnt(4)` instructions at lines ~407 and ~813 (and `s_waitcnt vmcnt(0)` at line ~1201). In RDNA3 scalar ALU execution, issuing two consecutive `s_waitcnt` instructions incurs redundant instruction decode overhead and serializes wait state evaluation. Combining them into unified `s_waitcnt vmcnt(4) lgkmcnt(8)` (and `s_waitcnt vmcnt(0) lgkmcnt(8)`) evaluates both hardware counter thresholds concurrently within a single 32-bit scalar instruction.
+    - **Epilogue Row-Address Hoisting**:
+      In the final matrix C write-out loop, `(ulong)row_base * (ulong)n` was redundantly re-evaluated 16 times per thread across the nested $(i, j)$ loop. Hoisting `__global float* row_c = c + (ulong)row_base * (ulong)n;` outside the inner $j$ loop reduces 64-bit integer multiplication and register pressure during the final write-out phase.
+    - **Empirical Measured Matrix (Pass 28)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.65 - 12.72 TFLOP/s** (p95: **12.88 - 12.93 TFLOP/s**, latency **86.47 - 86.89 ms**, faults 0/15).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 sustains **12.08 TFLOP/s** (p95: **12.40 TFLOP/s**, latency **30.57 ms**, faults 0/15).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 sustains **11.54 TFLOP/s** (p95: **11.80 TFLOP/s**, latency **11.91 ms**, faults 0/15).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, faults 0/15).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.

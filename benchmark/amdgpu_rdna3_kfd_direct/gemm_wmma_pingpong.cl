@@ -402,11 +402,9 @@ void gemm_wmma(
                 : "v"(lds_b0_base)
             );
 
-            // Wait for b_reg[1] (8 loads) to complete.
-            // 8 loads of b_reg[2] remain in flight.
-            __asm__ volatile("s_waitcnt lgkmcnt(8)");
-
-            __asm__ volatile("s_waitcnt vmcnt(4)");
+            // Wait for b_reg[1] (8 loads) and older global loads to complete concurrently.
+            // 8 loads of b_reg[2] and 4 global loads remain in flight.
+            __asm__ volatile("s_waitcnt vmcnt(4) lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1]) and interleave pack p0..p3
             {
@@ -808,11 +806,9 @@ void gemm_wmma(
                 : "v"(lds_b1_base)
             );
 
-            // Wait for b_reg[1] (8 loads) to complete.
-            // 8 loads of b_reg[2] remain in flight.
-            __asm__ volatile("s_waitcnt lgkmcnt(8)");
-
-            __asm__ volatile("s_waitcnt vmcnt(4)");
+            // Wait for b_reg[1] (8 loads) and older global loads to complete concurrently.
+            // 8 loads of b_reg[2] and 4 global loads remain in flight.
+            __asm__ volatile("s_waitcnt vmcnt(4) lgkmcnt(8)");
 
             // 5. Compute WMMA for j = 1 (b_reg[1]) and interleave pack p0..p3
             {
@@ -1196,11 +1192,9 @@ void gemm_wmma(
             : "v"(lds_b0_base)
         );
 
-        // Wait for b_reg[1] (8 loads) to complete.
+        // Wait for b_reg[1] (8 loads) and final tile global loads to complete concurrently.
         // 8 loads of b_reg[2] remain in flight.
-        __asm__ volatile("s_waitcnt lgkmcnt(8)");
-
-        __asm__ volatile("s_waitcnt vmcnt(0)");
+        __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(8)");
 
         // 5. Compute WMMA for j = 1 (b_reg[1]) and interleave pack p0..p3
         {
@@ -1829,10 +1823,11 @@ void gemm_wmma(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
+        __global float* row_c = c + (ulong)row_base * (ulong)n;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint out_col = block_col + warp_n + j * 16 + (lane & 15);
-            __global float* c_ptr = c + (ulong)row_base * (ulong)n + (ulong)out_col;
+            __global float* c_ptr = row_c + (ulong)out_col;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 c_ptr[(ulong)e * (ulong)n] = acc[i][j][e];
