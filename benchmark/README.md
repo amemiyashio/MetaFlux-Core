@@ -671,3 +671,19 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 sustains **12.15 - 12.28 TFLOP/s** (p95: **12.21 - 12.48 TFLOP/s**, latency **30.09 - 30.40 ms**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage).
     - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`, `faults 0/15`). Strictly physical FP16 WMMA arithmetic.
+
+16. **Twenty-Fifth Pass - Advanced Staging Store Dispatch (`kf=16` Early Drain Runway) & Dual-Issue Packing in `kf=0`**:
+    - **LDS Store Drain Runway Bottleneck Analysis**:
+      In Pass 24, `v_pack_b32_f16` instructions were interleaved into $kf=16$ WMMA $j=0$ and $j=1$, so the 4 `ds_store_b128` stores could only be dispatched right before WMMA $j=2$. Staging a 32 KiB tile ($256 \times 256 \times 32$) across 16 waves requires at least 256 cycles of LDS write port bandwidth. Because only 128 cycles elapsed between WMMA $j=2$ and `s_barrier`, waves frequently experienced serialization pressure or stalled at `s_waitcnt lgkmcnt(4)`/`lgkmcnt(0)` before crossing the workgroup barrier.
+    - **Advanced Staging Store Dispatch Architecture**:
+      - Hoisted the global VMEM arrival wait `s_waitcnt vmcnt(4)` into $kf=0$ preceding WMMA $j=1$.
+      - Interleaved the 8 `v_pack_b32_f16` instructions directly into $kf=0$ WMMA $j=1$ (`p0..p3`) and WMMA $j=2$ (`p4..p7`).
+      - With `p0..p7` fully packed during $kf=0$, all 4 `ds_store_b128` staging stores are dispatched immediately at the very beginning of $kf=16$ (following `s_waitcnt lgkmcnt(8)`), giving the stores the entire 256 execution cycles of $j=0..3$ WMMA compute to drain into LDS local banks.
+      - Replaced `s_waitcnt lgkmcnt(4)` before WMMA $j=3$ with `s_waitcnt lgkmcnt(0)` — since stores have already completely drained, waves cross into WMMA $j=3$ and reach `s_barrier` with zero barrier latency bubble.
+      - Replicated symmetrically across both Sub-iteration 0 and Sub-iteration 1.
+    - **Empirical Measured Matrix (Pass 25)**:
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **12.30 TFLOP/s** (p95: **12.47 TFLOP/s**, latency dropped to an all-time record **30.03 ms**, faults 0/5).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.78 TFLOP/s** (p95: **12.84 TFLOP/s**, latency **86.01 ms**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 sustains **11.62 TFLOP/s** (p95: **11.78 TFLOP/s**, latency **11.83 ms**, faults 0/10).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`max_rel_err 0`). Strictly physical FP16 WMMA arithmetic.
