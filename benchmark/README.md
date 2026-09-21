@@ -627,3 +627,20 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.96 TFLOP/s** (p95: **12.37 TFLOP/s**, latency **30.88 ms**).
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.54 TFLOP/s** (p95: **11.64 TFLOP/s**, latency **11.91 ms**).
     - **Kernel Invariants**: `.vgpr_count: 232` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`faults 0/N`, `max_rel_err = 0`). Strictly physical FP16 WMMA arithmetic.
+
+13. **Twenty-Second Pass - Intra-Tile LDS Preload Overlapping & Atomic LDS Store Clausing (`s_clause 0x3`)**:
+    - **Intra-Tile Load Latency Elimination Principle**:
+      Within each 32-deep K-tile (either Buffer 0 or Buffer 1), the entire tile is resident in LDS before $kf=0$ begins. Previously, $kf=16$ issued all its `a_frag[0..3]` and `b_reg[0..1]` loads sequentially at the start of $kf=16$, forcing a ~30-cycle stall at the beginning of every second sub-iteration. Because `b_reg[0]` is dead after WMMA $j=2$ and each `a_frag[i]` register is dead after its respective `v_wmma acc[i][3]` instruction, all $kf=16$ preloads can be issued directly into those existing registers during $kf=0$, completely hiding LDS round-trip latency behind WMMA $j=3$ compute without consuming any additional VGPRs.
+    - **Pipelined Implementation Details**:
+      - Preloaded $kf=16$'s `b_reg[0]` immediately after WMMA $j=2$ finishes (8 `ds_load_b32` with `s_clause 0x7`).
+      - Paced with `s_waitcnt lgkmcnt(8)`, leaving the 8 new loads in flight while retiring `b_reg[3]`.
+      - Interleaved $kf=16$'s `a_frag[0..3]` LDS loads (4 pairs of `ds_load_b128` with `s_clause 0x1`) directly within the WMMA $j=3$ instructions, absorbing LDS latency behind 64 cycles of ALU compute.
+      - In $kf=16$, only issued `b_reg[1]` preload (8 `ds_load_b32` with `s_clause 0x7`) and waited `lgkmcnt(8)` (leaving 8 in flight) — eliminating the prior 30+ cycle latency stall.
+      - Replicated uniformly across Sub-iteration 0, Sub-iteration 1, Epilogue Tile $ktiles - 2$, and Epilogue Tile $ktiles - 1$.
+    - **Atomic Claused LDS Stores**:
+      Replaced OpenCL pointer dereferences with inline `ds_store_b128` instructions enclosed in `s_clause 0x3` in Prologue, Sub-iteration 0, Sub-iteration 1, and Epilogue Buffer 1, issuing atomic 4-instruction bursts to the LDS write buffer without arbitration bubbles.
+    - **Empirical Measured Matrix (Pass 22)**:
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **12.14 TFLOP/s** (p95: **12.24 TFLOP/s**, latency dropped to **30.43 ms**).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.51 TFLOP/s** (p95: **12.61 TFLOP/s**, latency **87.88 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.61 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **11.83 ms**).
+    - **Kernel Invariants**: `.vgpr_count: 235` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), 100% bit-exact CPU verification (`faults 0/5`, `max_rel_err = 0`). Strictly physical FP16 WMMA arithmetic.
