@@ -194,6 +194,23 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
                 swizzled_x = 28U + (s_idx - 2U) * 13U + x_off;
             }
+        } else if (num_wg_x == 74U && num_wg_y == 16U) {
+            /* Qwen-2.5-7B MLP Up/Gate fast path: 4 stripes of 15, 1 stripe of 14 */
+            const uint boundary = 960U; // 4 * 15 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 240U;
+                const uint in_stripe = linear_wg % 240U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 60U + x_off;
+            }
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -308,6 +325,11 @@ void gemm_wmma(
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
 
+    /* Hoist Matrix C thread offset and initial row byte offset to prologue */
+    const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
+    const uint warp_lane_col = warp_n + (lane & 15);
+    const uint v_c_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
+
     /* PROLOGUE:
      * 1. Issue Global Loads for Tile 0 and Tile 1 into registers.
      * 2. Store Tile 0 into Buffer 0.
@@ -381,11 +403,11 @@ void gemm_wmma(
         );
     }
 
-    // Wait for Tile 0 to be established in Buffer 0
-    __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
-
     const uint num_pairs = (ktiles - 2) >> 1;
     __builtin_assume(num_pairs >= 1);
+
+    // Wait for Tile 0 to be established in Buffer 0
+    __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
 
     /* MAIN UNROLLED PING-PONG LOOP (64-byte I-cacheline aligned) */
     __asm__ volatile(".p2align 6\n");
@@ -1860,9 +1882,7 @@ void gemm_wmma(
     }
 
     /* HARDWARE-COALESCED CLAUSED EPILOGUE WITH 32-BIT IMMEDIATE OFFSETS */
-    const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
-    const uint warp_lane_col = warp_n + (lane & 15);
-    uint v_row_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
+    uint v_row_byte_offset = v_c_byte_offset;
 
     __asm__ volatile(".p2align 6\n");
     #pragma unroll

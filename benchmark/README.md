@@ -992,3 +992,21 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.14 TFLOP/s** (p95: **11.70 TFLOP/s**, latency **12.34 ms**, package power **15.1 W**, efficiency **739.5 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.21 TFLOP/s** (p95: **12.00 TFLOP/s**, latency **32.95 ms**, package power **24.2 W**, efficiency **463.9 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.38 sec**).
+
+34. **Forty-Third Pass - Matrix C Thread Offset Hoisting, Pre-Loop Barrier Latency Minimization, and Qwen-2.5-7B Fast-Path**:
+    - **Matrix C Thread Offset Hoisting to Workgroup Prologue**:
+      In the GEMM epilogue, computing `warp_lane_row = warp_m + ((lane & 16) >> 1)`, `warp_lane_col = warp_n + (lane & 15)`, and `v_row_byte_offset = (warp_lane_row * n + warp_lane_col) * sizeof(float)` previously required 7 scalar/vector ALU instructions and an integer multiplication by dimension $N$ immediately upon exiting the 256 K-tiles. In Pass 43, hoisted the thread coordinate calculations and `v_c_byte_offset` into the workgroup prologue right after scalar base resolution (`s_c_base`). The initial byte offset is computed in parallel with early asynchronous global load dispatch. In the epilogue, the store loop directly consumes `v_row_byte_offset = v_c_byte_offset;` without arithmetic latency.
+    - **Pre-Loop Barrier-to-Loop Latency Minimization**:
+      Prior to Pass 43, `const uint num_pairs = (ktiles - 2) >> 1;` was evaluated between `s_waitcnt lgkmcnt(0)\ns_barrier` and the `.p2align 6` loop header, causing wavefronts waking from the workgroup barrier to execute scalar subtraction and shift instructions before entering the loop. In Pass 43, hoisted `num_pairs` and `__builtin_assume(num_pairs >= 1);` before the pre-loop barrier. Once all 16 wavefronts arrive at `s_barrier` and synchronize, they immediately fall directly into the 64-byte instruction-aligned loop body and dispatch the 24-load memory burst clause with zero intervening cycles.
+    - **Qwen-2.5-7B Dedicated Balanced Stripe Fast-Path (`num_wg_x == 74U && num_wg_y == 16U`)**:
+      For Qwen-2.5-7B MLP Up/Gate ($4096 \times 18944$), the 74 workgroup columns partition into 4 balanced stripes of width 15 and 1 stripe of width 14 ($4 \times 15 + 14 = 74$). Added a dedicated compile-time constant division branch using precomputed magic constants for divisors 240, 15, and 14, eliminating run-time division and reciprocal emulation.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 43)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.47 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **95.87 ms**, package power **24.8 W**, efficiency **462.2 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.98 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **12.51 ms**, package power **16.4 W**, efficiency **669.2 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.48 TFLOP/s** (p95: **11.97 TFLOP/s**, latency **32.18 ms**, package power **21.3 W**, efficiency **539.8 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **276.21 sec**).
