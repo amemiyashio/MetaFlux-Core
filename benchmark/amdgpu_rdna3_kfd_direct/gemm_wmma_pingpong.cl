@@ -152,8 +152,8 @@ void gemm_wmma(
         }
     }
 
-    const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
-    const uint a_swiz = (a_sub_row & 2) ? 16 : 0;
+    const uint a_sub_row = lane >> 1;
+    const uint a_swiz = (lane & 4) << 2;
     const uint b_sub_col = lane & 15;
 
     /* Hoisted constant base short offsets for A loads in LDS buffers (row stride = 512 shorts = 1024 bytes) */
@@ -173,7 +173,7 @@ void gemm_wmma(
     /* Hoisted constant LDS offset for matrix A staging store */
     const uint load_row = tid >> 2;
     const uint load_col = (tid & 3) << 3;
-    const uint swizzled_col = load_col ^ ((load_row & 2) ? 16 : 0);
+    const uint swizzled_col = load_col ^ ((load_row & 2) << 3);
     const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[load_row * LDS_A_STRIDE + swizzled_col]);
 
     /* B staging offset: 16 row-pairs x 256 DWORDs */
@@ -295,48 +295,42 @@ void gemm_wmma(
             uint p0, p1, p2, p3, p4, p5, p6, p7;
 
             // --- kf = 0 on Buffer 0 ---
-            // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
+            // 1. Preload a_frag[0..3] and b_reg[0..1] (24 ds_loads in unified burst clause)
             __asm__ volatile (
-                "s_clause 0x7\n"
-                "ds_load_b128 %0, %8 offset:0\n"
-                "ds_load_b128 %1, %8 offset:16\n"
-                "ds_load_b128 %2, %8 offset:1024\n"
-                "ds_load_b128 %3, %8 offset:1040\n"
-                "ds_load_b128 %4, %8 offset:2048\n"
-                "ds_load_b128 %5, %8 offset:2064\n"
-                "ds_load_b128 %6, %8 offset:3072\n"
-                "ds_load_b128 %7, %8 offset:3088\n"
+                "s_clause 0x17\n"
+                "ds_load_b128 %0, %24 offset:0\n"
+                "ds_load_b128 %1, %24 offset:16\n"
+                "ds_load_b128 %2, %24 offset:1024\n"
+                "ds_load_b128 %3, %24 offset:1040\n"
+                "ds_load_b128 %4, %24 offset:2048\n"
+                "ds_load_b128 %5, %24 offset:2064\n"
+                "ds_load_b128 %6, %24 offset:3072\n"
+                "ds_load_b128 %7, %24 offset:3088\n"
+                "ds_load_b32 %8, %25 offset:0\n"
+                "ds_load_b32 %9, %25 offset:1024\n"
+                "ds_load_b32 %10, %25 offset:2048\n"
+                "ds_load_b32 %11, %25 offset:3072\n"
+                "ds_load_b32 %12, %25 offset:4096\n"
+                "ds_load_b32 %13, %25 offset:5120\n"
+                "ds_load_b32 %14, %25 offset:6144\n"
+                "ds_load_b32 %15, %25 offset:7168\n"
+                "ds_load_b32 %16, %25 offset:64\n"
+                "ds_load_b32 %17, %25 offset:1088\n"
+                "ds_load_b32 %18, %25 offset:2112\n"
+                "ds_load_b32 %19, %25 offset:3136\n"
+                "ds_load_b32 %20, %25 offset:4160\n"
+                "ds_load_b32 %21, %25 offset:5184\n"
+                "ds_load_b32 %22, %25 offset:6208\n"
+                "ds_load_b32 %23, %25 offset:7232\n"
                 : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
                   "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
                   "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
-                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a0_kf0_base)
-            );
-
-            // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
-            __asm__ volatile (
-                "s_clause 0xf\n"
-                "ds_load_b32 %0, %16 offset:0\n"
-                "ds_load_b32 %1, %16 offset:1024\n"
-                "ds_load_b32 %2, %16 offset:2048\n"
-                "ds_load_b32 %3, %16 offset:3072\n"
-                "ds_load_b32 %4, %16 offset:4096\n"
-                "ds_load_b32 %5, %16 offset:5120\n"
-                "ds_load_b32 %6, %16 offset:6144\n"
-                "ds_load_b32 %7, %16 offset:7168\n"
-                "ds_load_b32 %8, %16 offset:64\n"
-                "ds_load_b32 %9, %16 offset:1088\n"
-                "ds_load_b32 %10, %16 offset:2112\n"
-                "ds_load_b32 %11, %16 offset:3136\n"
-                "ds_load_b32 %12, %16 offset:4160\n"
-                "ds_load_b32 %13, %16 offset:5184\n"
-                "ds_load_b32 %14, %16 offset:6208\n"
-                "ds_load_b32 %15, %16 offset:7232\n"
-                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+                  "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
                   "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b0_base)
+                : "v"(lds_a0_kf0_base), "v"(lds_b0_base)
             );
 
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
@@ -693,48 +687,42 @@ void gemm_wmma(
             uint p0, p1, p2, p3, p4, p5, p6, p7;
 
             // --- kf = 0 on Buffer 1 ---
-            // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
+            // 1. Preload a_frag[0..3] and b_reg[0..1] (24 ds_loads in unified burst clause)
             __asm__ volatile (
-                "s_clause 0x7\n"
-                "ds_load_b128 %0, %8 offset:32768\n"
-                "ds_load_b128 %1, %8 offset:32784\n"
-                "ds_load_b128 %2, %8 offset:33792\n"
-                "ds_load_b128 %3, %8 offset:33808\n"
-                "ds_load_b128 %4, %8 offset:34816\n"
-                "ds_load_b128 %5, %8 offset:34832\n"
-                "ds_load_b128 %6, %8 offset:35840\n"
-                "ds_load_b128 %7, %8 offset:35856\n"
+                "s_clause 0x17\n"
+                "ds_load_b128 %0, %24 offset:32768\n"
+                "ds_load_b128 %1, %24 offset:32784\n"
+                "ds_load_b128 %2, %24 offset:33792\n"
+                "ds_load_b128 %3, %24 offset:33808\n"
+                "ds_load_b128 %4, %24 offset:34816\n"
+                "ds_load_b128 %5, %24 offset:34832\n"
+                "ds_load_b128 %6, %24 offset:35840\n"
+                "ds_load_b128 %7, %24 offset:35856\n"
+                "ds_load_b32 %8, %25 offset:32768\n"
+                "ds_load_b32 %9, %25 offset:33792\n"
+                "ds_load_b32 %10, %25 offset:34816\n"
+                "ds_load_b32 %11, %25 offset:35840\n"
+                "ds_load_b32 %12, %25 offset:36864\n"
+                "ds_load_b32 %13, %25 offset:37888\n"
+                "ds_load_b32 %14, %25 offset:38912\n"
+                "ds_load_b32 %15, %25 offset:39936\n"
+                "ds_load_b32 %16, %25 offset:32832\n"
+                "ds_load_b32 %17, %25 offset:33856\n"
+                "ds_load_b32 %18, %25 offset:34880\n"
+                "ds_load_b32 %19, %25 offset:35904\n"
+                "ds_load_b32 %20, %25 offset:36928\n"
+                "ds_load_b32 %21, %25 offset:37952\n"
+                "ds_load_b32 %22, %25 offset:38976\n"
+                "ds_load_b32 %23, %25 offset:40000\n"
                 : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
                   "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
                   "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
-                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a0_kf0_base)
-            );
-
-            // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
-            __asm__ volatile (
-                "s_clause 0xf\n"
-                "ds_load_b32 %0, %16 offset:32768\n"
-                "ds_load_b32 %1, %16 offset:33792\n"
-                "ds_load_b32 %2, %16 offset:34816\n"
-                "ds_load_b32 %3, %16 offset:35840\n"
-                "ds_load_b32 %4, %16 offset:36864\n"
-                "ds_load_b32 %5, %16 offset:37888\n"
-                "ds_load_b32 %6, %16 offset:38912\n"
-                "ds_load_b32 %7, %16 offset:39936\n"
-                "ds_load_b32 %8, %16 offset:32832\n"
-                "ds_load_b32 %9, %16 offset:33856\n"
-                "ds_load_b32 %10, %16 offset:34880\n"
-                "ds_load_b32 %11, %16 offset:35904\n"
-                "ds_load_b32 %12, %16 offset:36928\n"
-                "ds_load_b32 %13, %16 offset:37952\n"
-                "ds_load_b32 %14, %16 offset:38976\n"
-                "ds_load_b32 %15, %16 offset:40000\n"
-                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+                  "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+                  "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
                   "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
                   "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b0_base)
+                : "v"(lds_a0_kf0_base), "v"(lds_b0_base)
             );
 
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
@@ -1089,48 +1077,42 @@ void gemm_wmma(
         uint p0, p1, p2, p3, p4, p5, p6, p7;
 
         // --- kf = 0 ---
-        // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
+        // 1. Preload a_frag[0..3] and b_reg[0..1] (24 ds_loads in unified burst clause)
         __asm__ volatile (
-            "s_clause 0x7\n"
-            "ds_load_b128 %0, %8 offset:0\n"
-            "ds_load_b128 %1, %8 offset:16\n"
-            "ds_load_b128 %2, %8 offset:1024\n"
-            "ds_load_b128 %3, %8 offset:1040\n"
-            "ds_load_b128 %4, %8 offset:2048\n"
-            "ds_load_b128 %5, %8 offset:2064\n"
-            "ds_load_b128 %6, %8 offset:3072\n"
-            "ds_load_b128 %7, %8 offset:3088\n"
+            "s_clause 0x17\n"
+            "ds_load_b128 %0, %24 offset:0\n"
+            "ds_load_b128 %1, %24 offset:16\n"
+            "ds_load_b128 %2, %24 offset:1024\n"
+            "ds_load_b128 %3, %24 offset:1040\n"
+            "ds_load_b128 %4, %24 offset:2048\n"
+            "ds_load_b128 %5, %24 offset:2064\n"
+            "ds_load_b128 %6, %24 offset:3072\n"
+            "ds_load_b128 %7, %24 offset:3088\n"
+            "ds_load_b32 %8, %25 offset:0\n"
+            "ds_load_b32 %9, %25 offset:1024\n"
+            "ds_load_b32 %10, %25 offset:2048\n"
+            "ds_load_b32 %11, %25 offset:3072\n"
+            "ds_load_b32 %12, %25 offset:4096\n"
+            "ds_load_b32 %13, %25 offset:5120\n"
+            "ds_load_b32 %14, %25 offset:6144\n"
+            "ds_load_b32 %15, %25 offset:7168\n"
+            "ds_load_b32 %16, %25 offset:64\n"
+            "ds_load_b32 %17, %25 offset:1088\n"
+            "ds_load_b32 %18, %25 offset:2112\n"
+            "ds_load_b32 %19, %25 offset:3136\n"
+            "ds_load_b32 %20, %25 offset:4160\n"
+            "ds_load_b32 %21, %25 offset:5184\n"
+            "ds_load_b32 %22, %25 offset:6208\n"
+            "ds_load_b32 %23, %25 offset:7232\n"
             : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
               "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
               "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
-              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-            : "v"(lds_a0_kf0_base)
-        );
-
-        // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
-        __asm__ volatile (
-            "s_clause 0xf\n"
-            "ds_load_b32 %0, %16 offset:0\n"
-            "ds_load_b32 %1, %16 offset:1024\n"
-            "ds_load_b32 %2, %16 offset:2048\n"
-            "ds_load_b32 %3, %16 offset:3072\n"
-            "ds_load_b32 %4, %16 offset:4096\n"
-            "ds_load_b32 %5, %16 offset:5120\n"
-            "ds_load_b32 %6, %16 offset:6144\n"
-            "ds_load_b32 %7, %16 offset:7168\n"
-            "ds_load_b32 %8, %16 offset:64\n"
-            "ds_load_b32 %9, %16 offset:1088\n"
-            "ds_load_b32 %10, %16 offset:2112\n"
-            "ds_load_b32 %11, %16 offset:3136\n"
-            "ds_load_b32 %12, %16 offset:4160\n"
-            "ds_load_b32 %13, %16 offset:5184\n"
-            "ds_load_b32 %14, %16 offset:6208\n"
-            "ds_load_b32 %15, %16 offset:7232\n"
-            : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+              "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
               "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b0_base)
+            : "v"(lds_a0_kf0_base), "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1466,48 +1448,42 @@ void gemm_wmma(
         short16 a_frag[4];
 
         // --- kf = 0 ---
-        // 1. Preload a_frag[0..3] (8 ds_load_b128 in single burst clause)
+        // 1. Preload a_frag[0..3] and b_reg[0..1] (24 ds_loads in unified burst clause)
         __asm__ volatile (
-            "s_clause 0x7\n"
-            "ds_load_b128 %0, %8 offset:32768\n"
-            "ds_load_b128 %1, %8 offset:32784\n"
-            "ds_load_b128 %2, %8 offset:33792\n"
-            "ds_load_b128 %3, %8 offset:33808\n"
-            "ds_load_b128 %4, %8 offset:34816\n"
-            "ds_load_b128 %5, %8 offset:34832\n"
-            "ds_load_b128 %6, %8 offset:35840\n"
-            "ds_load_b128 %7, %8 offset:35856\n"
+            "s_clause 0x17\n"
+            "ds_load_b128 %0, %24 offset:32768\n"
+            "ds_load_b128 %1, %24 offset:32784\n"
+            "ds_load_b128 %2, %24 offset:33792\n"
+            "ds_load_b128 %3, %24 offset:33808\n"
+            "ds_load_b128 %4, %24 offset:34816\n"
+            "ds_load_b128 %5, %24 offset:34832\n"
+            "ds_load_b128 %6, %24 offset:35840\n"
+            "ds_load_b128 %7, %24 offset:35856\n"
+            "ds_load_b32 %8, %25 offset:32768\n"
+            "ds_load_b32 %9, %25 offset:33792\n"
+            "ds_load_b32 %10, %25 offset:34816\n"
+            "ds_load_b32 %11, %25 offset:35840\n"
+            "ds_load_b32 %12, %25 offset:36864\n"
+            "ds_load_b32 %13, %25 offset:37888\n"
+            "ds_load_b32 %14, %25 offset:38912\n"
+            "ds_load_b32 %15, %25 offset:39936\n"
+            "ds_load_b32 %16, %25 offset:32832\n"
+            "ds_load_b32 %17, %25 offset:33856\n"
+            "ds_load_b32 %18, %25 offset:34880\n"
+            "ds_load_b32 %19, %25 offset:35904\n"
+            "ds_load_b32 %20, %25 offset:36928\n"
+            "ds_load_b32 %21, %25 offset:37952\n"
+            "ds_load_b32 %22, %25 offset:38976\n"
+            "ds_load_b32 %23, %25 offset:40000\n"
             : "=v"(a_frag[0].lo), "=v"(a_frag[0].hi),
               "=v"(a_frag[1].lo), "=v"(a_frag[1].hi),
               "=v"(a_frag[2].lo), "=v"(a_frag[2].hi),
-              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-            : "v"(lds_a0_kf0_base)
-        );
-
-        // 2. Preload b_reg[0] and b_reg[1] (16 ds_load_b32 in single burst clause)
-        __asm__ volatile (
-            "s_clause 0xf\n"
-            "ds_load_b32 %0, %16 offset:32768\n"
-            "ds_load_b32 %1, %16 offset:33792\n"
-            "ds_load_b32 %2, %16 offset:34816\n"
-            "ds_load_b32 %3, %16 offset:35840\n"
-            "ds_load_b32 %4, %16 offset:36864\n"
-            "ds_load_b32 %5, %16 offset:37888\n"
-            "ds_load_b32 %6, %16 offset:38912\n"
-            "ds_load_b32 %7, %16 offset:39936\n"
-            "ds_load_b32 %8, %16 offset:32832\n"
-            "ds_load_b32 %9, %16 offset:33856\n"
-            "ds_load_b32 %10, %16 offset:34880\n"
-            "ds_load_b32 %11, %16 offset:35904\n"
-            "ds_load_b32 %12, %16 offset:36928\n"
-            "ds_load_b32 %13, %16 offset:37952\n"
-            "ds_load_b32 %14, %16 offset:38976\n"
-            "ds_load_b32 %15, %16 offset:40000\n"
-            : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
+              "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+              "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
               "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
               "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b0_base)
+            : "v"(lds_a0_kf0_base), "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1795,7 +1771,7 @@ void gemm_wmma(
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
     const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
 
-    const uint warp_lane_row = warp_m + ((lane < 16) ? 0 : 8);
+    const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
     uint v_row_byte_offset = (uint)(((ulong)warp_lane_row * (ulong)n + warp_lane_col) * sizeof(float));
 

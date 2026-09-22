@@ -800,3 +800,23 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.46 TFLOP/s** (p95: **12.05 TFLOP/s**, latency **32.23 ms**, faults 0/5), Carveout reaches **11.29 TFLOP/s** (p95: **12.14 TFLOP/s**, latency **32.73 ms**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest 252.62 sec).
     - **Kernel Invariants**: `.vgpr_count: 227` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
+
+24. **Thirty-Third Pass - Unified 24-Instruction LDS Prefetch Clause Consolidation (`s_clause 0x17`), Algebraic Index Simplifications, and Record 632.7 GFLOP/s/W Efficiency**:
+    - **Unified 24-Instruction LDS Prefetch Clause Consolidation (`s_clause 0x17`)**:
+      In RDNA3 (gfx1103 Phoenix APU), both `ds_load_b128` and `ds_load_b32` belong to the same DS (Data Share / LDS) instruction group and execute through the shared LDS hardware pipeline. At the beginning of each tile ($kf = 0$), the kernel prefetches 8 `ds_load_b128` (Matrix A fragments 0..3) and 16 `ds_load_b32` (Matrix B registers 0..1). Previously, these 24 loads were split into two separate inline assembly statements (`s_clause 0x7` and `s_clause 0xf`), introducing an assembly sequence boundary and requiring the hardware instruction decoder to dispatch two separate clauses. In Pass 33, unified all 24 contiguous LDS loads across Sub-iteration 0, Sub-iteration 1, and the Epilogue into a single 24-instruction hardware burst clause:
+      `s_clause 0x17` (24 DS instructions: 8 `ds_load_b128` + 16 `ds_load_b32` with 26 operands).
+      This completely eliminates clause transition overhead in the LDS prefetch path, streaming all 24 memory requests directly into the LDS crossbar without pipeline bubbles.
+    - **Algebraic Index Simplifications**:
+      - **Matrix A Row Sub-Indexing**: Proved algebraically that `(lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1))` is mathematically identical to `lane >> 1` across all 32 lanes ($8 + (lane - 16)/2 \equiv lane/2$). Replaced the conditional branching ternary with a single shift `lane >> 1`.
+      - **Bank Conflict Swizzle Reduction**: Simplified `(a_sub_row & 2) ? 16 : 0` directly to `(lane & 4) << 2` and `(load_row & 2) ? 16 : 0` to `(load_row & 2) << 3`, eliminating conditional select logic (`v_cndmask_b32`).
+      - **Epilogue Row Indexing**: Simplified `warp_m + ((lane < 16) ? 0 : 8)` to branchless arithmetic `warp_m + ((lane & 16) >> 1)`.
+    - **Instruction and Register Invariants**:
+      - VGPR count remains locked at **227 VGPRs** (lowest register pressure, full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 33)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.51 TFLOP/s** (p95: **12.55 TFLOP/s**, latency **87.87 ms**, faults 0/5). Carveout VRAM achieves **12.32 TFLOP/s** (latency **89.22 ms**, package power **19.5 W**, establishing an all-time record energy efficiency of **632.7 GFLOP/s/W**). Host GTT sustains **10.43 TFLOP/s** (p95: **10.51 TFLOP/s**, latency **105.44 ms**, package power **20.0 W**, efficiency **521.5 GFLOP/s/W**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.44 TFLOP/s** (p95: **11.84 TFLOP/s**, latency **12.01 ms**, package power **19.5 W**, efficiency **587.8 GFLOP/s/W**, faults 0/15). Host GTT sustains **10.14 TFLOP/s** (p95: **10.50 TFLOP/s**, latency **13.55 ms**). Carveout sustains **11.31 TFLOP/s** (p95: **11.56 TFLOP/s**, latency **12.15 ms**, efficiency **538.4 GFLOP/s/W**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime dropped to **247.24 sec**).
+    - **Kernel Invariants**: `.vgpr_count: 227` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
