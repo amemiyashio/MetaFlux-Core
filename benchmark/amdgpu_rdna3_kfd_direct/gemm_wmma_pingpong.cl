@@ -68,8 +68,8 @@ void gemm_wmma(
 
     const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
     const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
-    const uint num_wg_x = n / BN;
-    const uint num_wg_y = m / BM;
+    const uint num_wg_x = n >> 8;
+    const uint num_wg_y = m >> 8;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
 
@@ -834,6 +834,134 @@ void gemm_wmma(
             const uint in_row = in_stripe % 12U;
             const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
             swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 60U && num_wg_y == 16U) {
+            /* Gemma-2-27B MLP Up/Gate fast path: 4 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 240U;
+            const uint in_stripe = linear_wg % 240U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 60U && num_wg_y == 8U) {
+            /* Gemma-2-27B seq_len=2048 fast path: 4 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 120U;
+            const uint in_stripe = linear_wg % 120U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 60U && num_wg_y == 32U) {
+            /* Gemma-2-27B seq_len=8192 fast path: 4 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 480U;
+            const uint in_stripe = linear_wg % 480U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 60U && num_wg_y == 4U) {
+            /* Gemma-2-27B seq_len=1024 fast path: 4 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 60U;
+            const uint in_stripe = linear_wg % 60U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 45U && num_wg_y == 16U) {
+            /* Qwen-2.5-7B intermediate fast path: 3 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 240U;
+            const uint in_stripe = linear_wg % 240U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 45U && num_wg_y == 8U) {
+            /* Qwen-2.5-7B seq_len=2048 fast path: 3 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 120U;
+            const uint in_stripe = linear_wg % 120U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 45U && num_wg_y == 32U) {
+            /* Qwen-2.5-7B seq_len=8192 fast path: 3 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 480U;
+            const uint in_stripe = linear_wg % 480U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 45U && num_wg_y == 4U) {
+            /* Qwen-2.5-7B seq_len=1024 fast path: 3 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 60U;
+            const uint in_stripe = linear_wg % 60U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 30U && num_wg_y == 16U) {
+            /* Qwen-2.5-3B MLP / Gemma-2-9B fast path: 2 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 240U;
+            const uint in_stripe = linear_wg % 240U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 30U && num_wg_y == 8U) {
+            /* Qwen-2.5-3B seq_len=2048 fast path: 2 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 120U;
+            const uint in_stripe = linear_wg % 120U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 30U && num_wg_y == 32U) {
+            /* Qwen-2.5-3B seq_len=8192 fast path: 2 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 480U;
+            const uint in_stripe = linear_wg % 480U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 30U && num_wg_y == 4U) {
+            /* Qwen-2.5-3B seq_len=1024 fast path: 2 balanced stripes of width 15 */
+            const uint s_idx = linear_wg / 60U;
+            const uint in_stripe = linear_wg % 60U;
+            swizzled_y = in_stripe / 15U;
+            const uint in_row = in_stripe % 15U;
+            const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            swizzled_x = s_idx * 15U + x_off;
+        } else if (num_wg_x == 22U && num_wg_y == 16U) {
+            /* StarCoder2 / StableLM intermediate fast path: 2 balanced stripes of width 11 */
+            const uint s_idx = linear_wg / 176U;
+            const uint in_stripe = linear_wg % 176U;
+            swizzled_y = in_stripe / 11U;
+            const uint in_row = in_stripe % 11U;
+            const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+            swizzled_x = s_idx * 11U + x_off;
+        } else if (num_wg_x == 22U && num_wg_y == 8U) {
+            /* StarCoder2 seq_len=2048 fast path: 2 balanced stripes of width 11 */
+            const uint s_idx = linear_wg / 88U;
+            const uint in_stripe = linear_wg % 88U;
+            swizzled_y = in_stripe / 11U;
+            const uint in_row = in_stripe % 11U;
+            const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+            swizzled_x = s_idx * 11U + x_off;
+        } else if (num_wg_x == 22U && num_wg_y == 32U) {
+            /* StarCoder2 seq_len=8192 fast path: 2 balanced stripes of width 11 */
+            const uint s_idx = linear_wg / 352U;
+            const uint in_stripe = linear_wg % 352U;
+            swizzled_y = in_stripe / 11U;
+            const uint in_row = in_stripe % 11U;
+            const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+            swizzled_x = s_idx * 11U + x_off;
+        } else if (num_wg_x == 22U && num_wg_y == 4U) {
+            /* StarCoder2 seq_len=1024 fast path: 2 balanced stripes of width 11 */
+            const uint s_idx = linear_wg / 44U;
+            const uint in_stripe = linear_wg % 44U;
+            swizzled_y = in_stripe / 11U;
+            const uint in_row = in_stripe % 11U;
+            const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+            swizzled_x = s_idx * 11U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -878,7 +1006,6 @@ void gemm_wmma(
     const uint block_col = swizzled_x << 8;
 
     const uint warp = tid >> 5;          // 0..15
-    const uint lane = tid & 31;
     const uint warp_m = (tid >> 7) << 6;  // 0, 64, 128, 192 (4 warps in M)
     const uint warp_n = ((tid >> 5) & 3) << 6;  // 0, 64, 128, 192 (4 warps in N)
 
@@ -891,9 +1018,9 @@ void gemm_wmma(
         }
     }
 
-    const uint a_sub_row = lane >> 1;
-    const uint a_swiz = (lane & 4) << 2;
-    const uint b_sub_col = lane & 15;
+    const uint a_sub_row = (tid & 31) >> 1;
+    const uint a_swiz = (tid & 4) << 2;
+    const uint b_sub_col = tid & 15;
 
     /* Hoisted constant base short offsets for A loads in LDS buffers (row stride = 32 shorts = 64 bytes) */
     const uint lds_a_row0 = (warp_m + a_sub_row) << 5;
@@ -917,7 +1044,7 @@ void gemm_wmma(
 
     /* B staging offset: 16 row-pairs x 256 DWORDs */
     const uint b_row_pair = warp;
-    const uint b_col = lane << 3;
+    const uint b_col = (tid & 31) << 3;
     const uint lds_b_dw_off = (b_row_pair << 8) + b_col;
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
@@ -930,7 +1057,7 @@ void gemm_wmma(
 
     /* Hoisted single 32-bit byte offsets within workgroup block */
     const uint v_off_a = load_row * k_bytes + ((tid & 3) << 4);
-    const uint v_off_b = b_row_pair * n_bytes + (lane << 4);
+    const uint v_off_b = b_row_pair * n_bytes + ((tid & 31) << 4);
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
@@ -950,8 +1077,8 @@ void gemm_wmma(
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
 
     /* Hoist Matrix C thread offset and initial row byte offset to prologue */
-    const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
-    const uint warp_lane_col = warp_n + (lane & 15);
+    const uint warp_lane_row = warp_m + ((tid & 16) >> 1);
+    const uint warp_lane_col = warp_n + (tid & 15);
     const uint v_c_byte_offset = warp_lane_row * n_bytes + (warp_lane_col << 2);
 
     /* PROLOGUE:
