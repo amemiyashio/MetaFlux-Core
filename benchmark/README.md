@@ -1010,3 +1010,25 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.98 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **12.51 ms**, package power **16.4 W**, efficiency **669.2 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.48 TFLOP/s** (p95: **11.97 TFLOP/s**, latency **32.18 ms**, package power **21.3 W**, efficiency **539.8 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **276.21 sec**).
+
+35. **Forty-Fourth Pass - Qwen-2.5-7B Seq-2048, Phi-3, and DeepSeek Shared-Expert Division Fast-Paths, and Prologue Num-Pairs Hoisting**:
+    - **Prologue Num-Pairs Hoisting alongside K-Tile Resolution**:
+      In Pass 43, `const uint num_pairs = (ktiles - 2) >> 1;` was moved before `s_barrier`. In Pass 44, hoisted `num_pairs` all the way to the top of the workgroup prologue immediately following `ktiles = k / BK;`. By evaluating `num_pairs` and `__builtin_assume(num_pairs >= 1);` hundreds of cycles before any memory traffic, the scalar register holding the loop count is fully settled and ready, leaving the pre-barrier region completely free of scalar instructions.
+    - **Qwen-2.5-7B Seq-2048 Balanced Stripe Fast-Path (`num_wg_x == 74U && num_wg_y == 8U`)**:
+      For Qwen-2.5-7B with sequence length 2048 ($2048 \times 18944$), the 592 workgroups partition into 4 stripes of width 15 and 1 stripe of width 14 ($4 \times 120 + 112 = 592$). Added compile-time constant division using precomputed reciprocal magic constants for divisors 120, 15, 112, and 14.
+    - **Phi-3-Medium / Phi-3.5 Balanced Stripe Fast-Paths (`num_wg_x == 70U`)**:
+      For Phi-3 architectures ($num\_wg\_x = 70$), the 70 columns partition into 5 balanced stripes of width 14 ($5 \times 14 = 70$). Added dedicated branches for both prompt sequence lengths:
+      - Prompt length 4096 (`num_wg_y == 16U`, 1120 workgroups): divisors 224 and 14.
+      - Prompt length 2048 (`num_wg_y == 8U`, 560 workgroups): divisors 112 and 14.
+    - **DeepSeek Shared-Expert Fast-Path (`num_wg_x == 6U && num_wg_y == 16U`)**:
+      For DeepSeek-V2 / DeepSeek-V3 shared expert dimension ($1536 \times 4096$, $num\_wg\_x = 6$), the 96 workgroups partition into a single stripe of width 6 with compile-time divisor 6.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 44)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.50 TFLOP/s** (p95: **11.69 TFLOP/s**, latency **95.57 ms**, package power **26.0 W**, efficiency **442.8 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.44 TFLOP/s** (p95: **12.26 TFLOP/s**, latency **12.02 ms**, package power **35.8 W**, efficiency **319.6 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.42 TFLOP/s** (p95: **11.97 TFLOP/s**, latency **32.35 ms**, package power **29.1 W**, efficiency **392.1 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **276.97 sec**).

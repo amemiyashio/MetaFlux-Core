@@ -211,6 +211,44 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
                 swizzled_x = 60U + x_off;
             }
+        } else if (num_wg_x == 74U && num_wg_y == 8U) {
+            /* Qwen-2.5-7B seq_len=2048 fast path: 4 stripes of 15, 1 stripe of 14 */
+            const uint boundary = 480U; // 4 * 15 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 120U;
+                const uint in_stripe = linear_wg % 120U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 60U + x_off;
+            }
+        } else if (num_wg_x == 70U && num_wg_y == 16U) {
+            /* Phi-3-Medium / Phi-3.5 MLP Up/Gate fast path: 5 balanced stripes of 14 */
+            const uint s_idx = linear_wg / 224U;
+            const uint in_stripe = linear_wg % 224U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 70U && num_wg_y == 8U) {
+            /* Phi-3-Medium / Phi-3.5 seq_len=2048 fast path: 5 balanced stripes of 14 */
+            const uint s_idx = linear_wg / 112U;
+            const uint in_stripe = linear_wg % 112U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 6U && num_wg_y == 16U) {
+            /* DeepSeek shared expert fast path: 1 stripe of width 6 */
+            swizzled_y = linear_wg / 6U;
+            const uint in_row = linear_wg % 6U;
+            swizzled_x = (swizzled_y & 1U) ? (5U - in_row) : in_row;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -278,6 +316,8 @@ void gemm_wmma(
     const uint lds_a_kf16_off = lds_a_row0 + (16 ^ a_swiz);
 
     const uint ktiles = k / BK;
+    const uint num_pairs = (ktiles - 2) >> 1;
+    __builtin_assume(num_pairs >= 1);
 
     /* Base addresses for B in LDS buffers 0 and 1 (DWORD packed indexing) */
     const uint lds_b0_base = (uint)(uintptr_t)&lds_b0_dw[warp_n + b_sub_col];
@@ -402,9 +442,6 @@ void gemm_wmma(
               "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
         );
     }
-
-    const uint num_pairs = (ktiles - 2) >> 1;
-    __builtin_assume(num_pairs >= 1);
 
     // Wait for Tile 0 to be established in Buffer 0
     __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
