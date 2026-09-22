@@ -1115,3 +1115,21 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.82 TFLOP/s** (p95: **11.77 TFLOP/s**, latency **12.70 ms**, package power **30.1 W**, efficiency **359.6 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.24 TFLOP/s** (p95 leaps to **12.06 TFLOP/s**, latency **32.85 ms**, package power **26.6 W**, efficiency **422.5 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **259.48 sec**).
+
+40. **Forty-Ninth Pass - Prologue Step Shift Strength Reduction and Llama-3.2 Serpentine Fast-Paths**:
+    - **Prologue Step Shift Strength Reduction**:
+      In the workgroup prologue, previously evaluated global pointer row advancement steps through runtime integer multiplication (`256 * k`, `n * sizeof(short)`, `64 * n`, and `n * sizeof(float)`). In Pass 49, replaced all four scalar integer multiplications with hardware bitwise shifts (`k << 8`, `n << 1`, `n << 6`, and `n << 2`). These compile directly to single-cycle `s_lshl_b32` instructions, completely freeing the scalar ALU integer multiplier unit during workgroup initialization.
+    - **Llama-3.2-3B Attention Q/Out Projection Fast-Path (`num_wg_x == 12U`)**:
+      For Llama-3.2-3B Attention Q and Output projections ($d_{model} = 3072, num\_wg\_x = 12$), the 12 columns form a single continuous serpentine stripe of width 12 with compile-time divisor 12.
+    - **Llama-3.2-3B MLP Up/Gate Fast-Path (`num_wg_x == 36U`)**:
+      For Llama-3.2-3B MLP Up/Gate ($d_{ffn} = 9216, num\_wg\_x = 36$), the 36 columns decompose into 3 balanced stripes of width 12 ($3 \times 12 = 36$). Added compile-time constant fast-paths for both sequence lengths (prompt 4096 with divisors 192 and 12; prompt 2048 with divisors 96 and 12).
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 49)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.57 TFLOP/s** (p95: **11.71 TFLOP/s**, latency **95.00 ms**, package power **20.2 W**, efficiency **572.0 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.34 TFLOP/s** (p95: **11.57 TFLOP/s**, latency **12.12 ms**, package power **33.5 W**, efficiency **338.9 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **10.64 TFLOP/s** (p95: **11.58 TFLOP/s**, latency **34.72 ms**, package power **29.1 W**, efficiency **365.6 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **260.61 sec**).

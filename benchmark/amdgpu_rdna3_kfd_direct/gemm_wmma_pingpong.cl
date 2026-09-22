@@ -401,6 +401,27 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
                 swizzled_x = 24U + x_off;
             }
+        } else if (num_wg_x == 12U) {
+            /* Llama-3.2-3B Attention Q/Out projection fast path: 1 stripe of width 12 */
+            swizzled_y = linear_wg / 12U;
+            const uint in_row = linear_wg % 12U;
+            swizzled_x = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+        } else if (num_wg_x == 36U && num_wg_y == 16U) {
+            /* Llama-3.2-3B MLP Up/Gate fast path: 3 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 192U;
+            const uint in_stripe = linear_wg % 192U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 36U && num_wg_y == 8U) {
+            /* Llama-3.2-3B seq_len=2048 fast path: 3 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 96U;
+            const uint in_stripe = linear_wg % 96U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -493,9 +514,9 @@ void gemm_wmma(
     const uint v_off_a = (load_row * k + load_col) * (uint)sizeof(short);
     const uint v_off_b = ((b_row_pair << 1) * n + b_col) * (uint)sizeof(short);
 
-    const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
-    const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));
-    const uint b_byte_step = __builtin_amdgcn_readfirstlane(64 * n);
+    const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(k << 8);
+    const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n << 1);
+    const uint b_byte_step = __builtin_amdgcn_readfirstlane(n << 6);
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
@@ -509,7 +530,7 @@ void gemm_wmma(
     __global const short* s_b1_base = (__global const short*)((__global const char*)s_b0_base + b_pass_byte_step);
 
     /* Hoist Matrix C scalar base pointer and row byte steps into prologue */
-    const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
+    const uint n_bytes = __builtin_amdgcn_readfirstlane(n << 2);
     const uint step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes);
     __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
     const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
