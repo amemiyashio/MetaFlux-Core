@@ -100,11 +100,18 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-        /* Unified balanced stripe partitioning: 32 for 8192 (eliminates stripe boundary), 16 for others */
-        const uint max_w = (num_wg_x == 32U) ? 32U :
-                           ((num_wg_x >= 16U) ? 16U :
-                           ((num_wg_x >= 8U) ? 8U : num_wg_x));
-
+        /* Power-of-two serpentine fast-path for square shapes (32 for 8192^3, 16 for 4096^3) */
+        if (num_wg_x == 32U) {
+            swizzled_y = linear_wg >> 5;
+            const uint in_row = linear_wg & 31U;
+            swizzled_x = (swizzled_y & 1U) ? (31U - in_row) : in_row;
+        } else if (num_wg_x == 16U) {
+            swizzled_y = linear_wg >> 4;
+            const uint in_row = linear_wg & 15U;
+            swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+        } else {
+            /* Unified balanced stripe partitioning for rectangular topologies */
+            const uint max_w = (num_wg_x >= 16U) ? 16U : ((num_wg_x >= 8U) ? 8U : num_wg_x);
             const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
             const uint base_w = num_wg_x / num_stripes;
             const uint rem_w = num_wg_x % num_stripes;
@@ -133,6 +140,7 @@ void gemm_wmma(
             const uint in_row = in_stripe % cur_w;
             const uint x_off = (swizzled_y & 1U) ? (cur_w - 1U - in_row) : in_row;
             swizzled_x = stripe_start_x + x_off;
+        }
 #endif
 
     const uint block_row = swizzled_y * BM;
@@ -1774,6 +1782,7 @@ void gemm_wmma(
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
     const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
+    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
 
     const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
@@ -1796,6 +1805,6 @@ void gemm_wmma(
             );
             v_row_byte_offset += n_bytes;
         }
-        v_row_byte_offset += 8 * n_bytes;
+        v_row_byte_offset += step_8n;
     }
 }

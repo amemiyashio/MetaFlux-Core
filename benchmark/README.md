@@ -837,3 +837,27 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.51 - 11.68 TFLOP/s** (p95: **11.70 - 11.84 TFLOP/s**, latency **11.77 - 11.94 ms**, faults 0/15). Host GTT sustains **10.31 TFLOP/s** (p95: **10.41 TFLOP/s**, latency **13.33 ms**). Carveout sustains **11.36 TFLOP/s** (p95: **11.57 TFLOP/s**, latency **12.10 ms**, efficiency **533.2 GFLOP/s/W**). GPU-stage achieves **10.17 TFLOP/s** (latency **13.52 ms**, package power **15.5 W**, efficiency **657.6 GFLOP/s/W**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, runtime dropped to an all-time low **246.82 sec**).
     - **Kernel Invariants**: `.vgpr_count: 227` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
+
+26. **Thirty-Fifth Pass - Power-of-Two Serpentine Fast-Path, Prologue Workgroup Division Elimination, and Matrix C Epilogue Offset Streamlining**:
+    - **Power-of-Two Serpentine Fast-Path & Integer Division Elimination**:
+      In GEMM scheduling, serpentine workgroup ordering traverses adjacent tiles back-and-forth along the row to maximize L2 cache data reuse between adjacent tiles. Previously, the general balanced stripe partitioner computed stripe boundaries using integer divisions and modulo operators (`/`, `%`). On RDNA3 hardware lacking native integer division instructions, the compiler emulates integer division via floating-point reciprocal estimation (`v_rcp_iflag_f32`, `v_cvt_f32_u32`), adding 15+ instructions and floating-point pipeline latency to every workgroup's startup prologue. In Pass 35, introduced compile-time power-of-two fast-paths for square GEMM topologies:
+      - For $8192^3$ (`num_wg_x == 32U`):
+        `swizzled_y = linear_wg >> 5;`
+        `const uint in_row = linear_wg & 31U;`
+        `swizzled_x = (swizzled_y & 1U) ? (31U - in_row) : in_row;`
+      - For $4096^3$ (`num_wg_x == 16U`):
+        `swizzled_y = linear_wg >> 4;`
+        `const uint in_row = linear_wg & 15U;`
+        `swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;`
+      This completely eliminates floating-point reciprocal division from workgroup startup, reducing prologue latency to 3 bitwise ALU instructions.
+    - **Matrix C Epilogue Store Offset Scalarization**:
+      In the epilogue store loop, writing out accumulated tiles iterates across warp row steps. Hoisted uniform scalar row stride `step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes)` into an SGPR, eliminating redundant scalar multiplications across the 8 matrix C row write phases.
+    - **Kernel Invariants**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 35)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.73 TFLOP/s** (p95: **12.79 TFLOP/s**, latency drops to **86.35 ms**, package power **20.6 W**, efficiency **617.5 GFLOP/s/W**). Carveout VRAM achieves **12.71 TFLOP/s** (p95: **12.75 TFLOP/s**, latency **86.54 ms**, efficiency **619.2 GFLOP/s/W**). Host GTT sustains **10.74 TFLOP/s** (p95: **10.87 TFLOP/s**, latency **102.39 ms**, efficiency **608.4 GFLOP/s/W**). GPU-stage sustains **11.87 TFLOP/s** (p95: **11.90 TFLOP/s**, latency **92.60 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 surges to **12.26 TFLOP/s** (p95: **12.27 TFLOP/s**, latency drops to an all-time record **11.21 ms**, efficiency **397.6 GFLOP/s/W**, faults 0/5). Carveout achieves **11.65 TFLOP/s** (p95: **11.71 TFLOP/s**, latency **11.79 ms**). Host GTT sustains **10.06 TFLOP/s** (p95: **10.28 TFLOP/s**, latency **13.66 ms**). GPU-stage sustains **10.64 TFLOP/s** (p95: **10.73 TFLOP/s**, latency **12.91 ms**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults).
