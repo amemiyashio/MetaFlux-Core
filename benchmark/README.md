@@ -783,3 +783,20 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.99 TFLOP/s** (p95: **12.35 TFLOP/s**, latency **30.81 ms**, faults 0/10).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest 250.71 sec).
     - **Kernel Invariants**: `.vgpr_count: 228` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.
+
+23. **Thirty-Second Pass - Matrix A Staging Store Offset Consolidation (`offset:8192` & `offset:40960`), LDS Address VGPR Elimination, and Record 227 VGPRs**:
+    - **Matrix A Staging Store Hardware Immediate Offset Consolidation**:
+      In RDNA3, `ds_store_b128` supports a 16-bit unsigned hardware byte offset ($0 \dots 65535$). Matrix A pass 1 is always offset by exactly $128 \text{ rows} \times 32 \text{ shorts} = 4096 \text{ shorts} = 8192 \text{ bytes}$ relative to pass 0. By addressing pass 1 directly off `lds_a0_addr0` using compile-time immediate displacement (`offset:8192` for Buffer 0 and `offset:40960` for Buffer 1), `lds_a0_addr1` was completely eliminated across all 4 staging store phases (prologue, sub-iteration 0, sub-iteration 1, and epilogue), saving an entire VGPR and reducing store instruction operands from 3 to 2 (`lds_a0_addr0` and `lds_b0_addr`).
+    - **Prologue Indexing & Address Setup Hoisting**:
+      Eliminated the `lds_a_off[A_PASSES]` array and unrolled loop. Hoisted `load_row = tid >> 2` and `load_col = (tid & 3) << 3` directly into matrix A global load offset calculations, eliminating redundant duplicate arithmetic during workgroup setup.
+    - **Instruction and Register Reductions**:
+      - VGPR count dropped from 228 down to **227 VGPRs** (-1 VGPR reduction, establishing the lowest register pressure achieved).
+      - Private scratch size: **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPRs: 36 (well below 106 limit).
+      - LDS: exact 65536 bytes (`group_segment_fixed_size: 65536`).
+    - **Empirical Measured Matrix (Pass 32)**:
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **12.18 TFLOP/s** (p95: **12.33 TFLOP/s**, latency **11.29 ms**, faults 0/15), Carveout reaches **11.53 TFLOP/s** (11.92 ms), Host GTT breaks the 10 TFLOP/s barrier at **10.02 - 10.08 TFLOP/s** (13.64 - 13.71 ms, faults 0/15).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.81 TFLOP/s** (p95: **12.94 TFLOP/s**, latency drops to an all-time record **85.86 ms**, faults 0/5, package power 23.4 W, efficiency **546.3 GFLOP/s/W**). Carveout reaches **12.58 TFLOP/s** (87.43 ms), Host GTT breaks 10 TFLOP/s at **10.18 TFLOP/s** (108.03 ms).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA): Operands p50 reaches **11.46 TFLOP/s** (p95: **12.05 TFLOP/s**, latency **32.23 ms**, faults 0/5), Carveout reaches **11.29 TFLOP/s** (p95: **12.14 TFLOP/s**, latency **32.73 ms**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest 252.62 sec).
+    - **Kernel Invariants**: `.vgpr_count: 227` (full 16 waves/WGP occupancy), `.private_segment_fixed_size: 0` (zero scratch spills), `.group_segment_fixed_size: 65536` (exact 64 KiB LDS). Strictly physical FP16 WMMA arithmetic.

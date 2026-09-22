@@ -170,33 +170,22 @@ void gemm_wmma(
     const uint lds_a0_kf0_base = (uint)(uintptr_t)&lds_a0[lds_a_kf0_off];
     const uint lds_a0_kf16_base = (uint)(uintptr_t)&lds_a0[lds_a_kf16_off];
 
-    /* Hoisted constant LDS offsets for staging stores */
-    uint lds_a_off[A_PASSES];
-    #pragma unroll
-    for (int pass = 0; pass < A_PASSES; ++pass) {
-        const uint load_idx = tid + pass * 512;
-        const uint load_row = load_idx / (BK / 8);
-        const uint load_col = (load_idx % (BK / 8)) << 3;
-        const uint swizzled_col = load_col ^ ((load_row & 2) ? 16 : 0);
-        lds_a_off[pass] = load_row * LDS_A_STRIDE + swizzled_col;
-    }
+    /* Hoisted constant LDS offset for matrix A staging store */
+    const uint load_row = tid >> 2;
+    const uint load_col = (tid & 3) << 3;
+    const uint swizzled_col = load_col ^ ((load_row & 2) ? 16 : 0);
+    const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[load_row * LDS_A_STRIDE + swizzled_col]);
 
     /* B staging offset: 16 row-pairs x 256 DWORDs */
     const uint b_row_pair = tid >> 5;
     const uint b_col = (tid & 31) << 3;
     const uint lds_b_dw_off = b_row_pair * 256 + b_col;
-
-    /* Hoisted constant LDS staging store addresses */
-    const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[lds_a_off[0]]);
-    const uint lds_a0_addr1 = (uint)(uintptr_t)(&lds_a0[lds_a_off[1]]);
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
     /* Hoisted constant 32-bit byte offsets within workgroup block */
-    const uint load_row_a = tid / (BK / 8);
-    const uint load_col_a = (tid % (BK / 8)) << 3;
     const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
     uint v_off_a[A_PASSES];
-    v_off_a[0] = (uint)((load_row_a * (ulong)k + load_col_a) * sizeof(short));
+    v_off_a[0] = (uint)((load_row * (ulong)k + load_col) * sizeof(short));
     v_off_a[1] = v_off_a[0] + a_pass_byte_step;
 
     const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));
@@ -273,12 +262,12 @@ void gemm_wmma(
 
         __asm__ volatile (
             "s_clause 0x3\n"
-            "ds_store_b128 %0, %3 offset:0\n"
+            "ds_store_b128 %0, %2 offset:0\n"
+            "ds_store_b128 %0, %3 offset:8192\n"
             "ds_store_b128 %1, %4 offset:0\n"
-            "ds_store_b128 %2, %5 offset:0\n"
-            "ds_store_b128 %2, %6 offset:16\n"
+            "ds_store_b128 %1, %5 offset:16\n"
             :
-            : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+            : "v"(lds_a0_addr0), "v"(lds_b0_addr),
               "v"(cur_va[0]), "v"(cur_va[1]),
               "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
         );
@@ -582,12 +571,12 @@ void gemm_wmma(
             // Store next_va/next_vb into Buffer 1 at start of kf=16 to give full 256 cycles of drain runway!
             __asm__ volatile (
                 "s_clause 0x3\n"
-                "ds_store_b128 %0, %3 offset:32768\n"
+                "ds_store_b128 %0, %2 offset:32768\n"
+                "ds_store_b128 %0, %3 offset:40960\n"
                 "ds_store_b128 %1, %4 offset:32768\n"
-                "ds_store_b128 %2, %5 offset:32768\n"
-                "ds_store_b128 %2, %6 offset:32784\n"
+                "ds_store_b128 %1, %5 offset:32784\n"
                 :
-                : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+                : "v"(lds_a0_addr0), "v"(lds_b0_addr),
                   "v"(next_va[0]), "v"(next_va[1]),
                   "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
             );
@@ -981,12 +970,12 @@ void gemm_wmma(
             // Store cur_va/cur_vb into Buffer 0 at start of kf=16 to give full 256 cycles of drain runway!
             __asm__ volatile (
                 "s_clause 0x3\n"
-                "ds_store_b128 %0, %3 offset:0\n"
+                "ds_store_b128 %0, %2 offset:0\n"
+                "ds_store_b128 %0, %3 offset:8192\n"
                 "ds_store_b128 %1, %4 offset:0\n"
-                "ds_store_b128 %2, %5 offset:0\n"
-                "ds_store_b128 %2, %6 offset:16\n"
+                "ds_store_b128 %1, %5 offset:16\n"
                 :
-                : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+                : "v"(lds_a0_addr0), "v"(lds_b0_addr),
                   "v"(cur_va[0]), "v"(cur_va[1]),
                   "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
             );
@@ -1362,12 +1351,12 @@ void gemm_wmma(
         // Store next_va/next_vb into Buffer 1 at start of kf=16 to give full 256 cycles of drain runway!
         __asm__ volatile (
             "s_clause 0x3\n"
-            "ds_store_b128 %0, %3 offset:32768\n"
+            "ds_store_b128 %0, %2 offset:32768\n"
+            "ds_store_b128 %0, %3 offset:40960\n"
             "ds_store_b128 %1, %4 offset:32768\n"
-            "ds_store_b128 %2, %5 offset:32768\n"
-            "ds_store_b128 %2, %6 offset:32784\n"
+            "ds_store_b128 %1, %5 offset:32784\n"
             :
-            : "v"(lds_a0_addr0), "v"(lds_a0_addr1), "v"(lds_b0_addr),
+            : "v"(lds_a0_addr0), "v"(lds_b0_addr),
               "v"(next_va[0]), "v"(next_va[1]),
               "v"((uint4)(p0, p1, p2, p3)), "v"((uint4)(p4, p5, p6, p7))
         );
