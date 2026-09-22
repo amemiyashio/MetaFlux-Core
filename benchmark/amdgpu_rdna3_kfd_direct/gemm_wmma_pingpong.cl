@@ -182,16 +182,13 @@ void gemm_wmma(
     const uint lds_b_dw_off = b_row_pair * 256 + b_col;
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
-    /* Hoisted constant 32-bit byte offsets within workgroup block */
-    const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
-    uint v_off_a[A_PASSES];
-    v_off_a[0] = (uint)((load_row * (ulong)k + load_col) * sizeof(short));
-    v_off_a[1] = v_off_a[0] + a_pass_byte_step;
+    /* Hoisted single 32-bit byte offsets within workgroup block */
+    const uint v_off_a = (uint)((load_row * (ulong)k + load_col) * sizeof(short));
+    const uint v_off_b = (uint)(((b_row_pair << 1) * (ulong)n + b_col) * sizeof(short));
 
+    const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
     const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));
-    uint v_off_b[B_PASSES];
-    v_off_b[0] = (uint)(((b_row_pair << 1) * (ulong)n + b_col) * sizeof(short));
-    v_off_b[1] = v_off_b[0] + b_pass_byte_step;
+    const uint b_byte_step = __builtin_amdgcn_readfirstlane(64 * n);
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
@@ -199,9 +196,10 @@ void gemm_wmma(
     const uint a_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_a_base >> 32));
     const uint b_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_b_base);
     const uint b_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_b_base >> 32));
-    __global const short* s_a_base = (__global const short*)(((ulong)a_hi << 32) | a_lo);
-    __global const short* s_b_base = (__global const short*)(((ulong)b_hi << 32) | b_lo);
-    const uint b_byte_step = __builtin_amdgcn_readfirstlane(64 * n);
+    __global const short* s_a0_base = (__global const short*)(((ulong)a_hi << 32) | a_lo);
+    __global const short* s_a1_base = (__global const short*)((__global const char*)s_a0_base + a_pass_byte_step);
+    __global const short* s_b0_base = (__global const short*)(((ulong)b_hi << 32) | b_lo);
+    __global const short* s_b1_base = (__global const short*)((__global const char*)s_b0_base + b_pass_byte_step);
 
     /* PROLOGUE:
      * 1. Issue Global Loads for Tile 0 and Tile 1 into registers.
@@ -212,30 +210,33 @@ void gemm_wmma(
     uint4 cur_vb[B_PASSES];
     __asm__ volatile (
         "s_clause 0x3\n"
-        "global_load_b128 %0, %4, %8 offset:0\n"
-        "global_load_b128 %1, %5, %8 offset:0\n"
-        "global_load_b128 %2, %6, %9 offset:0\n"
-        "global_load_b128 %3, %7, %9 offset:0\n"
+        "global_load_b128 %0, %4, %6 offset:0\n"
+        "global_load_b128 %1, %4, %7 offset:0\n"
+        "global_load_b128 %2, %5, %8 offset:0\n"
+        "global_load_b128 %3, %5, %9 offset:0\n"
         : "=v"(cur_va[0]), "=v"(cur_va[1]), "=v"(cur_vb[0]), "=v"(cur_vb[1])
-        : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-          "s"(s_a_base), "s"(s_b_base)
+        : "v"(v_off_a), "v"(v_off_b),
+          "s"(s_a0_base), "s"(s_a1_base), "s"(s_b0_base), "s"(s_b1_base)
     );
-    s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+    s_b0_base = (__global const short*)((__global const char*)s_b0_base + b_byte_step);
+    s_b1_base = (__global const short*)((__global const char*)s_b1_base + b_byte_step);
 
     short8 next_va[A_PASSES];
     uint4 next_vb[B_PASSES];
     __asm__ volatile (
         "s_clause 0x3\n"
-        "global_load_b128 %0, %4, %8 offset:64\n"
-        "global_load_b128 %1, %5, %8 offset:64\n"
-        "global_load_b128 %2, %6, %9 offset:0\n"
-        "global_load_b128 %3, %7, %9 offset:0\n"
+        "global_load_b128 %0, %4, %6 offset:64\n"
+        "global_load_b128 %1, %4, %7 offset:64\n"
+        "global_load_b128 %2, %5, %8 offset:0\n"
+        "global_load_b128 %3, %5, %9 offset:0\n"
         : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
-        : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-          "s"(s_a_base), "s"(s_b_base)
+        : "v"(v_off_a), "v"(v_off_b),
+          "s"(s_a0_base), "s"(s_a1_base), "s"(s_b0_base), "s"(s_b1_base)
     );
-    s_a_base = (__global const short*)((__global const char*)s_a_base + 128);
-    s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+    s_a0_base = (__global const short*)((__global const char*)s_a0_base + 128);
+    s_a1_base = (__global const short*)((__global const char*)s_a1_base + 128);
+    s_b0_base = (__global const short*)((__global const char*)s_b0_base + b_byte_step);
+    s_b1_base = (__global const short*)((__global const char*)s_b1_base + b_byte_step);
 
     // Wait for Tile 0 global loads to complete before storing to Buffer 0 (Tile 1 streams concurrently)
     __asm__ volatile("s_waitcnt vmcnt(4)");
@@ -336,15 +337,16 @@ void gemm_wmma(
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
             __asm__ volatile (
                 "s_clause 0x3\n"
-                "global_load_b128 %0, %4, %8 offset:0\n"
-                "global_load_b128 %1, %5, %8 offset:0\n"
-                "global_load_b128 %2, %6, %9 offset:0\n"
-                "global_load_b128 %3, %7, %9 offset:0\n"
+                "global_load_b128 %0, %4, %6 offset:0\n"
+                "global_load_b128 %1, %4, %7 offset:0\n"
+                "global_load_b128 %2, %5, %8 offset:0\n"
+                "global_load_b128 %3, %5, %9 offset:0\n"
                 : "=v"(cur_va[0]), "=v"(cur_va[1]), "=v"(cur_vb[0]), "=v"(cur_vb[1])
-                : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-                  "s"(s_a_base), "s"(s_b_base)
+                : "v"(v_off_a), "v"(v_off_b),
+                  "s"(s_a0_base), "s"(s_a1_base), "s"(s_b0_base), "s"(s_b1_base)
             );
-            s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+            s_b0_base = (__global const short*)((__global const char*)s_b0_base + b_byte_step);
+            s_b1_base = (__global const short*)((__global const char*)s_b1_base + b_byte_step);
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
             // (LDS latency completely absorbed by global load dispatch!)
@@ -728,16 +730,18 @@ void gemm_wmma(
             // 3. Interleave asynchronous global loads into post-barrier LDS latency window
             __asm__ volatile (
                 "s_clause 0x3\n"
-                "global_load_b128 %0, %4, %8 offset:64\n"
-                "global_load_b128 %1, %5, %8 offset:64\n"
-                "global_load_b128 %2, %6, %9 offset:0\n"
-                "global_load_b128 %3, %7, %9 offset:0\n"
+                "global_load_b128 %0, %4, %6 offset:64\n"
+                "global_load_b128 %1, %4, %7 offset:64\n"
+                "global_load_b128 %2, %5, %8 offset:0\n"
+                "global_load_b128 %3, %5, %9 offset:0\n"
                 : "=v"(next_va[0]), "=v"(next_va[1]), "=v"(next_vb[0]), "=v"(next_vb[1])
-                : "v"(v_off_a[0]), "v"(v_off_a[1]), "v"(v_off_b[0]), "v"(v_off_b[1]),
-                  "s"(s_a_base), "s"(s_b_base)
+                : "v"(v_off_a), "v"(v_off_b),
+                  "s"(s_a0_base), "s"(s_a1_base), "s"(s_b0_base), "s"(s_b1_base)
             );
-            s_a_base = (__global const short*)((__global const char*)s_a_base + 128);
-            s_b_base = (__global const short*)((__global const char*)s_b_base + b_byte_step);
+            s_a0_base = (__global const short*)((__global const char*)s_a0_base + 128);
+            s_a1_base = (__global const short*)((__global const char*)s_a1_base + 128);
+            s_b0_base = (__global const short*)((__global const char*)s_b0_base + b_byte_step);
+            s_b1_base = (__global const short*)((__global const char*)s_b1_base + b_byte_step);
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
             // (LDS latency completely absorbed by global load dispatch!)
