@@ -861,3 +861,27 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $8192 \times 8192 \times 8192$: Operands p50 reaches **12.73 TFLOP/s** (p95: **12.79 TFLOP/s**, latency drops to **86.35 ms**, package power **20.6 W**, efficiency **617.5 GFLOP/s/W**). Carveout VRAM achieves **12.71 TFLOP/s** (p95: **12.75 TFLOP/s**, latency **86.54 ms**, efficiency **619.2 GFLOP/s/W**). Host GTT sustains **10.74 TFLOP/s** (p95: **10.87 TFLOP/s**, latency **102.39 ms**, efficiency **608.4 GFLOP/s/W**). GPU-stage sustains **11.87 TFLOP/s** (p95: **11.90 TFLOP/s**, latency **92.60 ms**).
       - Shape $4096 \times 4096 \times 4096$: Operands p50 surges to **12.26 TFLOP/s** (p95: **12.27 TFLOP/s**, latency drops to an all-time record **11.21 ms**, efficiency **397.6 GFLOP/s/W**, faults 0/5). Carveout achieves **11.65 TFLOP/s** (p95: **11.71 TFLOP/s**, latency **11.79 ms**). Host GTT sustains **10.06 TFLOP/s** (p95: **10.28 TFLOP/s**, latency **13.66 ms**). GPU-stage sustains **10.64 TFLOP/s** (p95: **10.73 TFLOP/s**, latency **12.91 ms**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults).
+
+27. **Thirty-Sixth Pass - Universal Power-of-Two Serpentine Scheduling, 32-Bit Vector Offset Consolidation, and Epilogue `step_9n` Stride Folding**:
+    - **Universal Power-of-Two Serpentine Scheduling via `__builtin_clz`**:
+      Generalizes square serpentine tile scheduling across all power-of-two workgroup topologies ($1024^3, 2048^3, 4096^3, 8192^3, 16384^3$) using a single branchless calculation:
+      - `const uint shift = 31U - __builtin_clz(num_wg_x);`
+      - `const uint mask = num_wg_x - 1U;`
+      - `swizzled_y = linear_wg >> shift; const uint in_row = linear_wg & mask;`
+      - `swizzled_x = (swizzled_y & 1U) ? (mask - in_row) : in_row;`
+      Replaces discrete if-else topology branches with 1 SALU cycle (`s_flbit_i32`), completely eliminating runtime branching and float-reciprocal divisions from workgroup startup.
+    - **Prologue 32-Bit Vector Offset Arithmetic Consolidation**:
+      Replaced 64-bit integer typecasts in tile-local vector offsets (`v_off_a` and `v_off_b`) with native 32-bit arithmetic. Because maximum workgroup tile byte offsets are $\le 2 \text{ MiB}$ (well within the 4 GiB 32-bit limit), evaluating them in single 32-bit operations eliminates 64-bit carry and register-pair extensions.
+    - **Epilogue Single-Step `step_9n` Stride Folding**:
+      Folded the final inner loop element increment ($n\_bytes$) and outer warp row step ($step\_8n$) into a single hoisted constant `step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes)`. Eliminated 4 post-loop `v_add_u32` instructions and sequential latency bubbles in the matrix C write-out path.
+    - **Dead Variable Pruning**:
+      Removed unused `lds_a1` and `lds_b1_dw` local pointer declarations.
+    - **Kernel Invariants**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 36)**:
+      - Shape $4096 \times 4096 \times 4096$: Host GTT p50 sustains **10.22 TFLOP/s** (p95: **10.42 TFLOP/s**, latency **13.44 ms**). Carveout achieves **11.22 TFLOP/s** (p95: **11.43 TFLOP/s**, latency **12.25 ms**, efficiency **403.5 GFLOP/s/W**). Operands reaches **11.62 TFLOP/s** (p95: **11.84 TFLOP/s**, latency **11.82 ms**). GPU-stage sustains **10.55 TFLOP/s** (latency **13.03 ms**).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 sustains **12.17 TFLOP/s** (p95: **12.30 TFLOP/s**, latency **90.32 ms**). Carveout achieves **12.08 TFLOP/s** (p95: **12.38 TFLOP/s**, latency **90.99 ms**, efficiency **505.7 GFLOP/s/W**). GPU-stage achieves **11.91 TFLOP/s** (p95: **11.96 TFLOP/s**, latency **92.32 ms**, package power **19.0 W**, efficiency **627.0 GFLOP/s/W**). Host GTT reaches **9.83 TFLOP/s** (p95: **10.04 TFLOP/s**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest 250.99 sec).

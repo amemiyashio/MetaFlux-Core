@@ -63,8 +63,6 @@ void gemm_wmma(
 
     __local short* lds_a0 = lds_mem;                                  // byte offset 0
     __local uint*  lds_b0_dw = (__local uint*)(lds_mem + LDS_A_SIZE); // byte offset 16384 (packed 32-bit B)
-    __local short* lds_a1 = lds_mem + (LDS_A_SIZE + LDS_B_SIZE);        // byte offset 32768
-    __local uint*  lds_b1_dw = (__local uint*)(lds_mem + (2 * LDS_A_SIZE + LDS_B_SIZE)); // byte offset 49152 (packed 32-bit B)
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
 
@@ -100,15 +98,13 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-        /* Power-of-two serpentine fast-path for square shapes (32 for 8192^3, 16 for 4096^3) */
-        if (num_wg_x == 32U) {
-            swizzled_y = linear_wg >> 5;
-            const uint in_row = linear_wg & 31U;
-            swizzled_x = (swizzled_y & 1U) ? (31U - in_row) : in_row;
-        } else if (num_wg_x == 16U) {
-            swizzled_y = linear_wg >> 4;
-            const uint in_row = linear_wg & 15U;
-            swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+        /* Universal power-of-two serpentine scheduling (branchless for all 2^k topologies) */
+        if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
+            const uint shift = 31U - __builtin_clz(num_wg_x);
+            swizzled_y = linear_wg >> shift;
+            const uint mask = num_wg_x - 1U;
+            const uint in_row = linear_wg & mask;
+            swizzled_x = (swizzled_y & 1U) ? (mask - in_row) : in_row;
         } else {
             /* Unified balanced stripe partitioning for rectangular topologies */
             const uint max_w = (num_wg_x >= 16U) ? 16U : ((num_wg_x >= 8U) ? 8U : num_wg_x);
@@ -191,8 +187,8 @@ void gemm_wmma(
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
     /* Hoisted single 32-bit byte offsets within workgroup block */
-    const uint v_off_a = (uint)((load_row * (ulong)k + load_col) * sizeof(short));
-    const uint v_off_b = (uint)(((b_row_pair << 1) * (ulong)n + b_col) * sizeof(short));
+    const uint v_off_a = (load_row * k + load_col) * (uint)sizeof(short);
+    const uint v_off_b = ((b_row_pair << 1) * n + b_col) * (uint)sizeof(short);
 
     const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(256 * k);
     const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n * sizeof(short));
@@ -1782,11 +1778,11 @@ void gemm_wmma(
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
     const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
-    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
+    const uint step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes);
 
     const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
-    uint v_row_byte_offset = (uint)(((ulong)warp_lane_row * (ulong)n + warp_lane_col) * sizeof(float));
+    uint v_row_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
 
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1803,8 +1799,11 @@ void gemm_wmma(
                   "v"(acc[i][0][e]), "v"(acc[i][1][e]), "v"(acc[i][2][e]), "v"(acc[i][3][e]),
                   "s"(s_c_base)
             );
-            v_row_byte_offset += n_bytes;
+            if (e < 7) {
+                v_row_byte_offset += n_bytes;
+            } else {
+                v_row_byte_offset += step_9n;
+            }
         }
-        v_row_byte_offset += step_8n;
     }
 }
