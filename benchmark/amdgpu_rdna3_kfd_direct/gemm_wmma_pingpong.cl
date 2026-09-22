@@ -107,6 +107,22 @@ void gemm_wmma(
             swizzled_y = linear_wg >> 4;
             const uint in_row = linear_wg & 15U;
             swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+        } else if (num_wg_x == 43U && num_wg_y == 16U) {
+            /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
+            const uint boundary = 240U; // 15 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 224U);
+                const uint in_stripe = lin2 % 224U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+            }
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -544,31 +560,26 @@ void gemm_wmma(
                     : "+v"(acc[3][3])
                     : "v"(a_frag[3]), "v"(b_frag3)
                 );
-                __asm__ volatile (
-                    "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:3072\n"
-                    "ds_load_b128 %1, %2 offset:3088\n"
-                    : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                    : "v"(lds_a0_kf16_base)
-                );
             }
 
             // --- kf = 16 on Buffer 0 ---
-            // 1. Preload b_reg[1] (8 ds_load_b32 in single burst clause)
-            // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
+            // 1. Unified 10-instruction LDS transition burst: reload a_frag[3] and preload b_reg[1]
             __asm__ volatile (
-                "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:8256\n"
-                "ds_load_b32 %1, %8 offset:9280\n"
-                "ds_load_b32 %2, %8 offset:10304\n"
-                "ds_load_b32 %3, %8 offset:11328\n"
-                "ds_load_b32 %4, %8 offset:12352\n"
-                "ds_load_b32 %5, %8 offset:13376\n"
-                "ds_load_b32 %6, %8 offset:14400\n"
-                "ds_load_b32 %7, %8 offset:15424\n"
-                : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                "s_clause 0x9\n"
+                "ds_load_b128 %0, %10 offset:3072\n"
+                "ds_load_b128 %1, %10 offset:3088\n"
+                "ds_load_b32 %2, %11 offset:8256\n"
+                "ds_load_b32 %3, %11 offset:9280\n"
+                "ds_load_b32 %4, %11 offset:10304\n"
+                "ds_load_b32 %5, %11 offset:11328\n"
+                "ds_load_b32 %6, %11 offset:12352\n"
+                "ds_load_b32 %7, %11 offset:13376\n"
+                "ds_load_b32 %8, %11 offset:14400\n"
+                "ds_load_b32 %9, %11 offset:15424\n"
+                : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b0_base)
+                : "v"(lds_a0_kf16_base), "v"(lds_b0_base)
             );
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -939,31 +950,26 @@ void gemm_wmma(
                     : "+v"(acc[3][3])
                     : "v"(a_frag[3]), "v"(b_frag3)
                 );
-                __asm__ volatile (
-                    "s_clause 0x1\n"
-                    "ds_load_b128 %0, %2 offset:35840\n"
-                    "ds_load_b128 %1, %2 offset:35856\n"
-                    : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                    : "v"(lds_a0_kf16_base)
-                );
             }
 
             // --- kf = 16 on Buffer 1 ---
-            // 1. Preload b_reg[1] (8 ds_load_b32 in single burst clause)
-            // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
+            // 1. Unified 10-instruction LDS transition burst: reload a_frag[3] and preload b_reg[1]
             __asm__ volatile (
-                "s_clause 0x7\n"
-                "ds_load_b32 %0, %8 offset:41024\n"
-                "ds_load_b32 %1, %8 offset:42048\n"
-                "ds_load_b32 %2, %8 offset:43072\n"
-                "ds_load_b32 %3, %8 offset:44096\n"
-                "ds_load_b32 %4, %8 offset:45120\n"
-                "ds_load_b32 %5, %8 offset:46144\n"
-                "ds_load_b32 %6, %8 offset:47168\n"
-                "ds_load_b32 %7, %8 offset:48192\n"
-                : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+                "s_clause 0x9\n"
+                "ds_load_b128 %0, %10 offset:35840\n"
+                "ds_load_b128 %1, %10 offset:35856\n"
+                "ds_load_b32 %2, %11 offset:41024\n"
+                "ds_load_b32 %3, %11 offset:42048\n"
+                "ds_load_b32 %4, %11 offset:43072\n"
+                "ds_load_b32 %5, %11 offset:44096\n"
+                "ds_load_b32 %6, %11 offset:45120\n"
+                "ds_load_b32 %7, %11 offset:46144\n"
+                "ds_load_b32 %8, %11 offset:47168\n"
+                "ds_load_b32 %9, %11 offset:48192\n"
+                : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
                   "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b0_base)
+                : "v"(lds_a0_kf16_base), "v"(lds_b0_base)
             );
 
             // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1314,31 +1320,26 @@ void gemm_wmma(
                 : "+v"(acc[3][3])
                 : "v"(a_frag[3]), "v"(b_frag3)
             );
-            __asm__ volatile (
-                "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:3072\n"
-                "ds_load_b128 %1, %2 offset:3088\n"
-                : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a0_kf16_base)
-            );
         }
 
         // --- kf = 16 ---
-        // 1. Preload b_reg[1] (8 ds_load_b32 in single burst clause)
-        // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
+        // 1. Unified 10-instruction LDS transition burst: reload a_frag[3] and preload b_reg[1]
         __asm__ volatile (
-            "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:8256\n"
-            "ds_load_b32 %1, %8 offset:9280\n"
-            "ds_load_b32 %2, %8 offset:10304\n"
-            "ds_load_b32 %3, %8 offset:11328\n"
-            "ds_load_b32 %4, %8 offset:12352\n"
-            "ds_load_b32 %5, %8 offset:13376\n"
-            "ds_load_b32 %6, %8 offset:14400\n"
-            "ds_load_b32 %7, %8 offset:15424\n"
-            : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+            "s_clause 0x9\n"
+            "ds_load_b128 %0, %10 offset:3072\n"
+            "ds_load_b128 %1, %10 offset:3088\n"
+            "ds_load_b32 %2, %11 offset:8256\n"
+            "ds_load_b32 %3, %11 offset:9280\n"
+            "ds_load_b32 %4, %11 offset:10304\n"
+            "ds_load_b32 %5, %11 offset:11328\n"
+            "ds_load_b32 %6, %11 offset:12352\n"
+            "ds_load_b32 %7, %11 offset:13376\n"
+            "ds_load_b32 %8, %11 offset:14400\n"
+            "ds_load_b32 %9, %11 offset:15424\n"
+            : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+              "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b0_base)
+            : "v"(lds_a0_kf16_base), "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
@@ -1653,31 +1654,26 @@ void gemm_wmma(
                 : "+v"(acc[3][3])
                 : "v"(a_frag[3]), "v"(b_frag3)
             );
-            __asm__ volatile (
-                "s_clause 0x1\n"
-                "ds_load_b128 %0, %2 offset:35840\n"
-                "ds_load_b128 %1, %2 offset:35856\n"
-                : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi)
-                : "v"(lds_a0_kf16_base)
-            );
         }
 
         // --- kf = 16 ---
-        // 1. Preload b_reg[1] (8 ds_load_b32 in single burst clause)
-        // (a_frag[0..3] and b_reg[0] are already in flight from kf = 0)
+        // 1. Unified 10-instruction LDS transition burst: reload a_frag[3] and preload b_reg[1]
         __asm__ volatile (
-            "s_clause 0x7\n"
-            "ds_load_b32 %0, %8 offset:41024\n"
-            "ds_load_b32 %1, %8 offset:42048\n"
-            "ds_load_b32 %2, %8 offset:43072\n"
-            "ds_load_b32 %3, %8 offset:44096\n"
-            "ds_load_b32 %4, %8 offset:45120\n"
-            "ds_load_b32 %5, %8 offset:46144\n"
-            "ds_load_b32 %6, %8 offset:47168\n"
-            "ds_load_b32 %7, %8 offset:48192\n"
-            : "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
+            "s_clause 0x9\n"
+            "ds_load_b128 %0, %10 offset:35840\n"
+            "ds_load_b128 %1, %10 offset:35856\n"
+            "ds_load_b32 %2, %11 offset:41024\n"
+            "ds_load_b32 %3, %11 offset:42048\n"
+            "ds_load_b32 %4, %11 offset:43072\n"
+            "ds_load_b32 %5, %11 offset:44096\n"
+            "ds_load_b32 %6, %11 offset:45120\n"
+            "ds_load_b32 %7, %11 offset:46144\n"
+            "ds_load_b32 %8, %11 offset:47168\n"
+            "ds_load_b32 %9, %11 offset:48192\n"
+            : "=v"(a_frag[3].lo), "=v"(a_frag[3].hi),
+              "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
               "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-            : "v"(lds_b0_base)
+            : "v"(lds_a0_kf16_base), "v"(lds_b0_base)
         );
 
         // Wait for a_frag[0..3] (8 loads) and b_reg[0] (8 loads) to complete.
