@@ -1074,3 +1074,25 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.57 TFLOP/s** (p95: **12.06 TFLOP/s**, latency **13.00 ms**, package power **30.8 W**, efficiency **342.8 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.23 TFLOP/s** (p95: **11.47 TFLOP/s**, latency **32.90 ms**, package power **29.5 W**, efficiency **381.0 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **258.72 sec**).
+
+38. **Forty-Seventh Pass - DeepSeek, Gemma-2, and Qwen-2.5-1.5B Serpentine Fast-Paths and Epilogue Vector Addition Folding**:
+    - **Epilogue Vector Addition Folding (`step_9n`) & Dead Operation Elimination**:
+      In the matrix C write-out loop, the inner loop over accumulator rows ($e = 0..7$) previously advanced `v_row_byte_offset += n_bytes` on every step, and subsequently added `v_row_byte_offset += step_8n` at the end of each $i$ iteration. This resulted in two back-to-back vector ALU additions (`n_bytes` then `step_8n`) between $i$ sub-blocks, as well as a dead addition of 9 rows on the final store ($i=3, e=7$). In Pass 47, hoisted `step_9n = 9 * n_bytes` into the prologue and conditionally advanced by `step_9n` when $e=7 \land i < 3$, completely eliminating 5 vector ALU operations per thread and removing all dead arithmetic from the tail of the kernel.
+    - **DeepSeek Intermediate Projection Fast-Path (`num_wg_x == 28U`)**:
+      For DeepSeek-V2 / DeepSeek-V3 intermediate projection layers ($N = 7168, num\_wg\_x = 28$), the 28 columns partition into 2 balanced stripes of width 14. Added compile-time constant fast-paths for both sequence lengths (prompt 4096 with divisors 224 and 14; prompt 2048 with divisors 112 and 14).
+    - **Gemma-2-2B Attention Q/Out Fast-Path (`num_wg_x == 9U`)**:
+      For Gemma-2-2B Attention Q and Output projections ($d_{model} = 2304, num\_wg\_x = 9$), the 9 columns form a single continuous serpentine stripe with compile-time divisor 9.
+    - **Gemma-2-9B MLP Up/Gate Fast-Path (`num_wg_x == 72U`)**:
+      For Gemma-2-9B MLP Up/Gate ($N = 18432, num\_wg\_x = 72$), the 72 columns partition into 2 stripes of 15 and 3 stripes of 14 ($2 \times 15 + 3 \times 14 = 72$) with precomputed compile-time reciprocal constants for both prompt lengths 4096 (divisors 480, 240, 15, 224, 14) and 2048 (divisors 240, 120, 15, 112, 14).
+    - **Qwen-2.5-1.5B MLP Up/Gate Fast-Path (`num_wg_x == 35U`)**:
+      For Qwen-2.5-1.5B MLP Up/Gate ($N = 8960, num\_wg\_x = 35$), the 35 columns partition into 2 stripes of 12 and 1 stripe of 11 ($2 \times 12 + 11 = 35$) with compile-time constants for prompt lengths 4096 (divisors 384, 192, 12, 11) and 2048 (divisors 192, 96, 12, 11).
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 47)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.76 TFLOP/s** (p95: **11.90 TFLOP/s**, latency **93.48 ms**, package power **21.5 W**, efficiency **546.7 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.27 TFLOP/s** (p95: **12.01 TFLOP/s**, latency **12.19 ms**, package power **32.0 W**, efficiency **352.1 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **10.99 TFLOP/s** (p95: **11.48 TFLOP/s**, latency **33.62 ms**, package power **27.1 W**, efficiency **404.9 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **259.00 sec**).

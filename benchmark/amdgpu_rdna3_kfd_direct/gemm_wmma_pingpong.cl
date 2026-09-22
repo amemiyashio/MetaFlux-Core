@@ -316,6 +316,99 @@ void gemm_wmma(
             swizzled_y = linear_wg / 14U;
             const uint in_row = linear_wg % 14U;
             swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+        } else if (num_wg_x == 28U && num_wg_y == 16U) {
+            /* DeepSeek intermediate projection fast path: 2 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 224U;
+            const uint in_stripe = linear_wg % 224U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 28U && num_wg_y == 8U) {
+            /* DeepSeek seq_len=2048 fast path: 2 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 112U;
+            const uint in_stripe = linear_wg % 112U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 9U) {
+            /* Gemma-2-2B Attention Q/Out projection fast path: 1 stripe of width 9 */
+            swizzled_y = linear_wg / 9U;
+            const uint in_row = linear_wg % 9U;
+            swizzled_x = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+        } else if (num_wg_x == 72U && num_wg_y == 16U) {
+            /* Gemma-2-9B MLP Up/Gate fast path: 2 stripes of 15, 3 stripes of 14 */
+            const uint boundary = 480U; // 2 * 15 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 240U;
+                const uint in_stripe = linear_wg % 240U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 2U + (lin2 / 224U);
+                const uint in_stripe = lin2 % 224U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 30U + (s_idx - 2U) * 14U + x_off;
+            }
+        } else if (num_wg_x == 72U && num_wg_y == 8U) {
+            /* Gemma-2-9B seq_len=2048 fast path: 2 stripes of 15, 3 stripes of 14 */
+            const uint boundary = 240U; // 2 * 15 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 120U;
+                const uint in_stripe = linear_wg % 120U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 2U + (lin2 / 112U);
+                const uint in_stripe = lin2 % 112U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 30U + (s_idx - 2U) * 14U + x_off;
+            }
+        } else if (num_wg_x == 35U && num_wg_y == 16U) {
+            /* Qwen-2.5-1.5B MLP Up/Gate fast path: 2 stripes of 12, 1 stripe of 11 */
+            const uint boundary = 384U; // 2 * 12 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 192U;
+                const uint in_stripe = linear_wg % 192U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = s_idx * 12U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 24U + x_off;
+            }
+        } else if (num_wg_x == 35U && num_wg_y == 8U) {
+            /* Qwen-2.5-1.5B seq_len=2048 fast path: 2 stripes of 12, 1 stripe of 11 */
+            const uint boundary = 192U; // 2 * 12 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 96U;
+                const uint in_stripe = linear_wg % 96U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = s_idx * 12U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 24U + x_off;
+            }
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -426,7 +519,7 @@ void gemm_wmma(
 
     /* Hoist Matrix C scalar base pointer and row byte steps into prologue */
     const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
-    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
+    const uint step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes);
     __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
     const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
@@ -2004,8 +2097,11 @@ void gemm_wmma(
                   "v"(acc[i][0][e]), "v"(acc[i][1][e]), "v"(acc[i][2][e]), "v"(acc[i][3][e]),
                   "s"(s_c_base)
             );
-            v_row_byte_offset += n_bytes;
+            if (e < 7) {
+                v_row_byte_offset += n_bytes;
+            } else if (i < 3) {
+                v_row_byte_offset += step_9n;
+            }
         }
-        v_row_byte_offset += step_8n;
     }
 }
