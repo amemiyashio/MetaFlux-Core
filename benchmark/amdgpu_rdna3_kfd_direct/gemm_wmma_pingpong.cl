@@ -98,8 +98,16 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-        /* Universal power-of-two serpentine scheduling (branchless for all 2^k topologies) */
-        if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
+        /* Power-of-two serpentine scheduling: compile-time constant fast-paths for square topologies */
+        if (num_wg_x == 32U) {
+            swizzled_y = linear_wg >> 5;
+            const uint in_row = linear_wg & 31U;
+            swizzled_x = (swizzled_y & 1U) ? (31U - in_row) : in_row;
+        } else if (num_wg_x == 16U) {
+            swizzled_y = linear_wg >> 4;
+            const uint in_row = linear_wg & 15U;
+            swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+        } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
             const uint mask = num_wg_x - 1U;
@@ -1778,7 +1786,7 @@ void gemm_wmma(
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
     __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
     const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
-    const uint step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes);
+    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
 
     const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
@@ -1799,11 +1807,8 @@ void gemm_wmma(
                   "v"(acc[i][0][e]), "v"(acc[i][1][e]), "v"(acc[i][2][e]), "v"(acc[i][3][e]),
                   "s"(s_c_base)
             );
-            if (e < 7) {
-                v_row_byte_offset += n_bytes;
-            } else {
-                v_row_byte_offset += step_9n;
-            }
+            v_row_byte_offset += n_bytes;
         }
+        v_row_byte_offset += step_8n;
     }
 }
