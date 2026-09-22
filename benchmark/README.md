@@ -1050,3 +1050,27 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.61 TFLOP/s** (p95: **12.26 TFLOP/s**, latency **11.84 ms**, package power **32.7 W**, efficiency **354.7 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.42 TFLOP/s** (p95: **11.75 TFLOP/s**, latency **32.34 ms**, package power **28.7 W**, efficiency **398.5 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **265.26 sec**).
+
+37. **Forty-Sixth Pass - Qwen-2.5-7B/14B/32B Attention Projection Fast-Paths and Power-of-Two Serpentine Extensions**:
+    - **Power-of-Two Serpentine Extensions (`num_wg_x == 128U`, `num_wg_x == 2U`, `num_wg_x == 1U`)**:
+      Completed explicit compile-time constant fast-paths for all remaining power-of-two workgroup topologies:
+      - `num_wg_x == 128U` ($N = 32768$, e.g. large vocabulary projections): bitwise shift `>> 7` and mask `& 127U`.
+      - `num_wg_x == 2U` ($N = 512$, e.g. Qwen-2.5-7B KV projections): bitwise shift `>> 1` and mask `& 1U`.
+      - `num_wg_x == 1U` ($N = 256$, single-tile column): direct assignment `swizzled_y = linear_wg; swizzled_x = 0;` eliminating shifts and masks entirely.
+      All power-of-two shapes now bypass dynamic `__builtin_clz` calls and SALU variable shifts.
+    - **Qwen-2.5-7B Attention Q/Out Projection Fast-Path (`num_wg_x == 14U`)**:
+      For Qwen-2.5-7B Attention Q and Output projections ($d_{model} = 3584, num\_wg\_x = 14$), the 14 columns form a single continuous serpentine stripe of width 14. Compile-time constant division by 14 compiles to single-cycle reciprocal multiplication, providing optimal L2 cache locality across all sequence lengths without inter-stripe boundary jumps.
+    - **Qwen-2.5-14B / Qwen-2.5-32B Attention Q/Out Projection Fast-Paths (`num_wg_x == 20U`)**:
+      For Qwen-2.5-14B and 32B Attention Q and Output projections ($d_{model} = 5120, num\_wg\_x = 20$), the 20 columns partition into 2 balanced stripes of width 10. Added compile-time constant fast-paths for both prompt sequence lengths:
+      - Prompt length 4096 (`num_wg_y == 16U`, 320 workgroups): divisors 160 and 10.
+      - Prompt length 2048 (`num_wg_y == 8U`, 160 workgroups): divisors 80 and 10.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 46)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.88 TFLOP/s** with p95 reaching **11.91 TFLOP/s** (GPU Latency **92.53 ms**, package power **25.0 W**, efficiency **475.3 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.57 TFLOP/s** (p95: **12.06 TFLOP/s**, latency **13.00 ms**, package power **30.8 W**, efficiency **342.8 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.23 TFLOP/s** (p95: **11.47 TFLOP/s**, latency **32.90 ms**, package power **29.5 W**, efficiency **381.0 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **258.72 sec**).

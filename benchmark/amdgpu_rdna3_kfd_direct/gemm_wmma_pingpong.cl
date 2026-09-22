@@ -111,6 +111,10 @@ void gemm_wmma(
             swizzled_y = linear_wg >> 6;
             const uint in_row = linear_wg & 63U;
             swizzled_x = (swizzled_y & 1U) ? (63U - in_row) : in_row;
+        } else if (num_wg_x == 128U) {
+            swizzled_y = linear_wg >> 7;
+            const uint in_row = linear_wg & 127U;
+            swizzled_x = (swizzled_y & 1U) ? (127U - in_row) : in_row;
         } else if (num_wg_x == 8U) {
             swizzled_y = linear_wg >> 3;
             const uint in_row = linear_wg & 7U;
@@ -119,6 +123,13 @@ void gemm_wmma(
             swizzled_y = linear_wg >> 2;
             const uint in_row = linear_wg & 3U;
             swizzled_x = (swizzled_y & 1U) ? (3U - in_row) : in_row;
+        } else if (num_wg_x == 2U) {
+            swizzled_y = linear_wg >> 1;
+            const uint in_row = linear_wg & 1U;
+            swizzled_x = (swizzled_y & 1U) ? (1U - in_row) : in_row;
+        } else if (num_wg_x == 1U) {
+            swizzled_y = linear_wg;
+            swizzled_x = 0U;
         } else if (num_wg_x == 43U && num_wg_y == 16U) {
             /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
             const uint boundary = 240U; // 15 * 16
@@ -284,6 +295,27 @@ void gemm_wmma(
             const uint in_row = in_stripe & 15U;
             const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
             swizzled_x = (s_idx << 4) + x_off;
+        } else if (num_wg_x == 20U && num_wg_y == 16U) {
+            /* Qwen-2.5-14B/32B Attention Q/Out projection fast path: 2 balanced stripes of width 10 */
+            const uint s_idx = linear_wg / 160U;
+            const uint in_stripe = linear_wg % 160U;
+            swizzled_y = in_stripe / 10U;
+            const uint in_row = in_stripe % 10U;
+            const uint x_off = (swizzled_y & 1U) ? (9U - in_row) : in_row;
+            swizzled_x = s_idx * 10U + x_off;
+        } else if (num_wg_x == 20U && num_wg_y == 8U) {
+            /* Qwen-2.5-14B/32B seq_len=2048 fast path: 2 balanced stripes of width 10 */
+            const uint s_idx = linear_wg / 80U;
+            const uint in_stripe = linear_wg % 80U;
+            swizzled_y = in_stripe / 10U;
+            const uint in_row = in_stripe % 10U;
+            const uint x_off = (swizzled_y & 1U) ? (9U - in_row) : in_row;
+            swizzled_x = s_idx * 10U + x_off;
+        } else if (num_wg_x == 14U) {
+            /* Qwen-2.5-7B Attention Q/Out projection fast path: 1 stripe of width 14 */
+            swizzled_y = linear_wg / 14U;
+            const uint in_row = linear_wg % 14U;
+            swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
