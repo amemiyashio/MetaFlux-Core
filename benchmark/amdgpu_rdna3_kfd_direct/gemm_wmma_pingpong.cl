@@ -175,6 +175,14 @@ void gemm_wmma(
             const uint in_row = in_stripe & 15U;
             const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
             swizzled_x = (s_idx << 4) + x_off;
+        } else if (num_wg_x == 112U && num_wg_y == 8U) {
+            /* LLaMA-70B seq_len=2048 fast path: 7 balanced stripes of width 16 (pure bitwise) */
+            const uint s_idx = linear_wg >> 7;
+            const uint in_stripe = linear_wg & 127U;
+            swizzled_y = in_stripe >> 4;
+            const uint in_row = in_stripe & 15U;
+            const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            swizzled_x = (s_idx << 4) + x_off;
         } else if (num_wg_x == 54U && num_wg_y == 16U) {
             /* LLaMA-13B MLP Up/Gate fast path: 2 stripes of 14, 2 stripes of 13 */
             const uint boundary = 448U; // 2 * 14 * 16
@@ -189,6 +197,25 @@ void gemm_wmma(
                 const uint lin2 = linear_wg - boundary;
                 const uint s_idx = 2U + (lin2 / 208U);
                 const uint in_stripe = lin2 % 208U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 28U + (s_idx - 2U) * 13U + x_off;
+            }
+        } else if (num_wg_x == 54U && num_wg_y == 8U) {
+            /* LLaMA-13B seq_len=2048 fast path: 2 stripes of 14, 2 stripes of 13 */
+            const uint boundary = 224U; // 2 * 14 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 112U;
+                const uint in_stripe = linear_wg % 112U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = s_idx * 14U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 2U + (lin2 / 104U);
+                const uint in_stripe = lin2 % 104U;
                 swizzled_y = in_stripe / 13U;
                 const uint in_row = in_stripe % 13U;
                 const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
@@ -249,6 +276,14 @@ void gemm_wmma(
             swizzled_y = linear_wg / 6U;
             const uint in_row = linear_wg % 6U;
             swizzled_x = (swizzled_y & 1U) ? (5U - in_row) : in_row;
+        } else if (num_wg_x == 144U && num_wg_y == 16U) {
+            /* Gemma-2-27B MLP Up/Gate fast path: 9 balanced stripes of width 16 (pure bitwise) */
+            const uint s_idx = linear_wg >> 8;
+            const uint in_stripe = linear_wg & 255U;
+            swizzled_y = in_stripe >> 4;
+            const uint in_row = in_stripe & 15U;
+            const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            swizzled_x = (s_idx << 4) + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;

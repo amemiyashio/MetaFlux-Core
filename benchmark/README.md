@@ -1032,3 +1032,21 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.44 TFLOP/s** (p95: **12.26 TFLOP/s**, latency **12.02 ms**, package power **35.8 W**, efficiency **319.6 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.42 TFLOP/s** (p95: **11.97 TFLOP/s**, latency **32.35 ms**, package power **29.1 W**, efficiency **392.1 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **276.97 sec**).
+
+36. **Forty-Fifth Pass - Gemma-2-27B and LLaMA-70B Seq-2048 Pure Bitwise Serpentine Fast-Paths, and LLaMA-13B Seq-2048 Division Branch**:
+    - **LLaMA-70B Seq-2048 Pure Bitwise Serpentine Fast-Path (`num_wg_x == 112U && num_wg_y == 8U`)**:
+      For LLaMA-70B with prompt sequence length 2048 ($2048 \times 28672$), the 896 workgroups partition into 7 balanced stripes of width 16 and height 8 ($16 \times 8 = 128 = 2^7$ slots per stripe). Derived swizzled coordinates via 100% pure bitwise operations: `s_idx = linear_wg >> 7`, `in_stripe = linear_wg & 127U`, `swizzled_y = in_stripe >> 4`, `in_row = in_stripe & 15U`, `swizzled_x = (s_idx << 4) + x_off`. Completely eliminates all integer divisions and modulos.
+    - **Gemma-2-27B Pure Bitwise Serpentine Fast-Path (`num_wg_x == 144U && num_wg_y == 16U`)**:
+      For Gemma-2-27B MLP Up/Gate ($4096 \times 36864$), the 2304 workgroups partition into 9 balanced stripes of width 16 and height 16 ($16 \times 16 = 256 = 2^8$ slots per stripe). Swizzle coordinates are derived using pure bitwise operations: `s_idx = linear_wg >> 8`, `in_stripe = linear_wg & 255U`, `swizzled_y = in_stripe >> 4`, `in_row = in_stripe & 15U`, `swizzled_x = (s_idx << 4) + x_off`.
+    - **LLaMA-13B Seq-2048 Division Branch (`num_wg_x == 54U && num_wg_y == 8U`)**:
+      For LLaMA-13B with sequence length 2048 ($2048 \times 13824$), the 432 workgroups partition into 2 stripes of 14 and 2 stripes of 13 using compile-time constants for divisors 224, 112, 14, 104, and 13.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 45)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.83 TFLOP/s** with p95 reaching **12.27 TFLOP/s** (GPU Latency drops to **92.93 ms**, package power **22.6 W**, efficiency **523.3 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.61 TFLOP/s** (p95: **12.26 TFLOP/s**, latency **11.84 ms**, package power **32.7 W**, efficiency **354.7 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.42 TFLOP/s** (p95: **11.75 TFLOP/s**, latency **32.34 ms**, package power **28.7 W**, efficiency **398.5 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **265.26 sec**).
