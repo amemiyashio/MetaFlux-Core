@@ -218,18 +218,11 @@ void gemm_wmma(
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
             swizzled_x = s_idx * 14U + x_off;
-        } else if ((num_wg_x & 15U) == 0U && num_wg_y == 16U) {
-            /* General multiple-of-16 pure bitwise serpentine scheduling (LLaMA-70B, Gemma-2-27B, Mistral-Large, LLaMA-405B, etc.) */
-            const uint s_idx = linear_wg >> 8;
-            const uint in_stripe = linear_wg & 255U;
-            swizzled_y = in_stripe >> 4;
-            const uint in_row = in_stripe & 15U;
-            const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
-            swizzled_x = (s_idx << 4) + x_off;
-        } else if ((num_wg_x & 15U) == 0U && num_wg_y == 8U) {
-            /* General multiple-of-16 seq_len=2048 pure bitwise serpentine scheduling */
-            const uint s_idx = linear_wg >> 7;
-            const uint in_stripe = linear_wg & 127U;
+        } else if ((num_wg_x & 15U) == 0U && (num_wg_y & (num_wg_y - 1U)) == 0U) {
+            /* General multiple-of-16 pure bitwise serpentine scheduling across all power-of-two seq_len */
+            const uint shift_stripe = 35U - __builtin_clz(num_wg_y);
+            const uint s_idx = linear_wg >> shift_stripe;
+            const uint in_stripe = linear_wg & ((1U << shift_stripe) - 1U);
             swizzled_y = in_stripe >> 4;
             const uint in_row = in_stripe & 15U;
             const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
@@ -271,6 +264,38 @@ void gemm_wmma(
                 const uint in_row = in_stripe % 13U;
                 const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
                 swizzled_x = 28U + (s_idx - 2U) * 13U + x_off;
+            }
+        } else if (num_wg_x == 40U && num_wg_y == 16U) {
+            /* 10K intermediate / Baichuan fast path: 1 stripe of 14, 2 stripes of 13 */
+            const uint boundary = 224U; // 14 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 208U);
+                const uint in_stripe = lin2 % 208U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + (s_idx - 1U) * 13U + x_off;
+            }
+        } else if (num_wg_x == 40U && num_wg_y == 8U) {
+            /* 10K seq_len=2048 fast path: 1 stripe of 14, 2 stripes of 13 */
+            const uint boundary = 112U; // 14 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 104U);
+                const uint in_stripe = lin2 % 104U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + (s_idx - 1U) * 13U + x_off;
             }
         } else if (num_wg_x == 74U && num_wg_y == 16U) {
             /* Qwen-2.5-7B MLP Up/Gate fast path: 4 stripes of 15, 1 stripe of 14 */
@@ -496,8 +521,8 @@ void gemm_wmma(
             const uint in_row = linear_wg & mask;
             swizzled_x = (swizzled_y & 1U) ? (mask - in_row) : in_row;
         } else {
-            /* Unified balanced stripe partitioning for rectangular topologies */
-            const uint max_w = (num_wg_x >= 16U) ? 16U : ((num_wg_x >= 8U) ? 8U : num_wg_x);
+            /* Unified balanced stripe partitioning for rectangular topologies (num_wg_x > 16) */
+            const uint max_w = 16U;
             const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
             const uint base_w = num_wg_x / num_stripes;
             const uint rem_w = num_wg_x % num_stripes;

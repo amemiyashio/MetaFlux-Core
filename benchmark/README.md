@@ -1179,3 +1179,21 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **10.67 TFLOP/s** (p95: **11.61 TFLOP/s**, latency **12.88 ms**, package power **15.2 W**, efficiency **703.7 GFLOP/s/W**, faults 0/5). Host GTT leaps to **8.60 TFLOP/s** (latency drops to **15.98 ms**, faults 0/2).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.22 TFLOP/s** (p95: **11.92 TFLOP/s**, latency **32.92 ms**, package power **29.3 W**, efficiency **382.9 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **274.43 sec**).
+
+43. **Fifty-Second Pass - Generalized Power-of-Two Sequence Bitwise Scheduling, 40-Column Fast-Paths, and Fallback Constant Max_W**:
+    - **Generalized Power-of-Two Sequence Bitwise Scheduling across Multiple-of-16 Topologies**:
+      Unified all multiple-of-16 column topologies ($(num\_wg\_x \& 15U) == 0U$) across arbitrary power-of-two sequence lengths ($(num\_wg\_y \& (num\_wg\_y - 1U)) == 0U$). By deriving `shift_stripe = 35U - __builtin_clz(num_wg_y)`, the stripe index and intra-stripe offsets are evaluated with pure bitwise shifts and masks (`>> shift_stripe`, `& mask`, `>> 4`, `& 15U`, `<< 4`). This unconditionally extends pure bitwise scheduling from 4096 and 2048 to all sequence lengths (including 8192, 16384, 1024, 512, and 256) with zero integer division instructions.
+    - **40-Column Balanced Stripe Fast-Paths (`num_wg_x == 40U`)**:
+      For 10K intermediate projection and Baichuan topologies ($d = 10240, num\_wg\_x = 40$), decomposed the 40 columns into 3 balanced stripes of $[14, 13, 13]$ with compile-time constant division for both prompt 4096 (boundary 224, divisors 14 and 13) and prompt 2048 (boundary 112, divisors 14 and 13).
+    - **Fallback Scheduler Constant `max_w = 16U` Optimization**:
+      Because all column topologies with $num\_wg\_x \le 16$ are fully covered by single-stripe compile-time fast-paths earlier in the dispatch ladder, the fallback balanced stripe partitioner is only reached when $num\_wg\_x > 16$. Setting `const uint max_w = 16U;` eliminated redundant ternary runtime checks.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 52)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.55 TFLOP/s** (p95: **11.78 TFLOP/s**, latency **95.23 ms**, package power **21.4 W**, efficiency **540.5 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.03 TFLOP/s** (p95 leaps to **12.02 TFLOP/s**, latency **12.46 ms**, package power **33.1 W**, efficiency **333.1 GFLOP/s/W**, faults 0/5). Host GTT reaches **8.10 TFLOP/s** (latency **16.97 ms**, faults 0/2).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.26 TFLOP/s** (p95 leaps to **12.43 TFLOP/s**, latency **32.81 ms**, package power **31.2 W**, efficiency **361.3 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **276.59 sec**).
