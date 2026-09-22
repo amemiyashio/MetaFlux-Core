@@ -98,7 +98,7 @@ void gemm_wmma(
     }
     swizzled_x = stripe_idx * TILE_X + x_off;
 #else
-        /* Power-of-two serpentine scheduling: compile-time constant fast-paths for square topologies */
+        /* Power-of-two serpentine scheduling: compile-time constant fast-paths */
         if (num_wg_x == 32U) {
             swizzled_y = linear_wg >> 5;
             const uint in_row = linear_wg & 31U;
@@ -107,6 +107,18 @@ void gemm_wmma(
             swizzled_y = linear_wg >> 4;
             const uint in_row = linear_wg & 15U;
             swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+        } else if (num_wg_x == 64U) {
+            swizzled_y = linear_wg >> 6;
+            const uint in_row = linear_wg & 63U;
+            swizzled_x = (swizzled_y & 1U) ? (63U - in_row) : in_row;
+        } else if (num_wg_x == 8U) {
+            swizzled_y = linear_wg >> 3;
+            const uint in_row = linear_wg & 7U;
+            swizzled_x = (swizzled_y & 1U) ? (7U - in_row) : in_row;
+        } else if (num_wg_x == 4U) {
+            swizzled_y = linear_wg >> 2;
+            const uint in_row = linear_wg & 3U;
+            swizzled_x = (swizzled_y & 1U) ? (3U - in_row) : in_row;
         } else if (num_wg_x == 43U && num_wg_y == 16U) {
             /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
             const uint boundary = 240U; // 15 * 16
@@ -123,6 +135,14 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
                 swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
             }
+        } else if (num_wg_x == 56U && num_wg_y == 16U) {
+            /* LLaMA-3-8B / Mistral-7B MLP Up/Gate fast path: 4 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 224U;
+            const uint in_stripe = linear_wg % 224U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -228,6 +248,14 @@ void gemm_wmma(
     __global const short* s_a1_base = (__global const short*)((__global const char*)s_a0_base + a_pass_byte_step);
     __global const short* s_b0_base = (__global const short*)(((ulong)b_hi << 32) | b_lo);
     __global const short* s_b1_base = (__global const short*)((__global const char*)s_b0_base + b_pass_byte_step);
+
+    /* Hoist Matrix C scalar base pointer and row byte steps into prologue */
+    const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
+    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
+    __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
+    const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
+    const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
+    __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
 
     /* PROLOGUE:
      * 1. Issue Global Loads for Tile 0 and Tile 1 into registers.
@@ -1777,13 +1805,6 @@ void gemm_wmma(
     }
 
     /* HARDWARE-COALESCED CLAUSED EPILOGUE WITH 32-BIT IMMEDIATE OFFSETS */
-    __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
-    const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
-    const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
-    __global float* s_c_base = (__global float*)(((ulong)c_hi << 32) | c_lo);
-    const uint n_bytes = __builtin_amdgcn_readfirstlane(n * sizeof(float));
-    const uint step_8n = __builtin_amdgcn_readfirstlane(8 * n_bytes);
-
     const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
     uint v_row_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
