@@ -150,6 +150,11 @@ void gemm_wmma(
             swizzled_y = linear_wg / 7U;
             const uint in_row = linear_wg % 7U;
             swizzled_x = (swizzled_y & 1U) ? (6U - in_row) : in_row;
+        } else if (num_wg_x == 9U) {
+            /* Gemma-2-2B Attention Q/Out projection fast path: 1 stripe of width 9 */
+            swizzled_y = linear_wg / 9U;
+            const uint in_row = linear_wg % 9U;
+            swizzled_x = (swizzled_y & 1U) ? (8U - in_row) : in_row;
         } else if (num_wg_x == 10U) {
             /* Small single-stripe fast path: width 10 */
             swizzled_y = linear_wg / 10U;
@@ -160,11 +165,21 @@ void gemm_wmma(
             swizzled_y = linear_wg / 11U;
             const uint in_row = linear_wg % 11U;
             swizzled_x = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+        } else if (num_wg_x == 12U) {
+            /* Llama-3.2-3B Attention Q/Out projection fast path: 1 stripe of width 12 */
+            swizzled_y = linear_wg / 12U;
+            const uint in_row = linear_wg % 12U;
+            swizzled_x = (swizzled_y & 1U) ? (11U - in_row) : in_row;
         } else if (num_wg_x == 13U) {
             /* Small single-stripe fast path: width 13 */
             swizzled_y = linear_wg / 13U;
             const uint in_row = linear_wg % 13U;
             swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+        } else if (num_wg_x == 14U) {
+            /* Qwen-2.5-7B Attention Q/Out projection fast path: 1 stripe of width 14 */
+            swizzled_y = linear_wg / 14U;
+            const uint in_row = linear_wg % 14U;
+            swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
         } else if (num_wg_x == 15U) {
             /* Small single-stripe fast path: width 15 */
             swizzled_y = linear_wg / 15U;
@@ -202,6 +217,38 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
                 swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
             }
+        } else if (num_wg_x == 43U && num_wg_y == 32U) {
+            /* LLaMA-7B MLP Up/Gate seq_len=8192 fast path (compile-time constant division) */
+            const uint boundary = 480U; // 15 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 448U);
+                const uint in_stripe = lin2 % 448U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+            }
+        } else if (num_wg_x == 43U && num_wg_y == 4U) {
+            /* LLaMA-7B MLP Up/Gate seq_len=1024 fast path (compile-time constant division) */
+            const uint boundary = 60U; // 15 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 56U);
+                const uint in_stripe = lin2 % 56U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+            }
         } else if (num_wg_x == 56U && num_wg_y == 16U) {
             /* LLaMA-3-8B / Mistral-7B MLP Up/Gate fast path: 4 balanced stripes of width 14 */
             const uint s_idx = linear_wg / 224U;
@@ -214,6 +261,22 @@ void gemm_wmma(
             /* LLaMA-3-8B / Mistral-7B seq_len=2048 fast path: 4 balanced stripes of width 14 */
             const uint s_idx = linear_wg / 112U;
             const uint in_stripe = linear_wg % 112U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 56U && num_wg_y == 32U) {
+            /* LLaMA-3-8B / Mistral-7B seq_len=8192 fast path: 4 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 448U;
+            const uint in_stripe = linear_wg % 448U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 56U && num_wg_y == 4U) {
+            /* LLaMA-3-8B / Mistral-7B seq_len=1024 fast path: 4 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 56U;
+            const uint in_stripe = linear_wg % 56U;
             swizzled_y = in_stripe / 14U;
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
@@ -297,6 +360,38 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
                 swizzled_x = 14U + (s_idx - 1U) * 13U + x_off;
             }
+        } else if (num_wg_x == 40U && num_wg_y == 32U) {
+            /* 10K seq_len=8192 fast path: 1 stripe of 14, 2 stripes of 13 */
+            const uint boundary = 448U; // 14 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 416U);
+                const uint in_stripe = lin2 % 416U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + (s_idx - 1U) * 13U + x_off;
+            }
+        } else if (num_wg_x == 40U && num_wg_y == 4U) {
+            /* 10K seq_len=1024 fast path: 1 stripe of 14, 2 stripes of 13 */
+            const uint boundary = 56U; // 14 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 52U);
+                const uint in_stripe = lin2 % 52U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + (s_idx - 1U) * 13U + x_off;
+            }
         } else if (num_wg_x == 74U && num_wg_y == 16U) {
             /* Qwen-2.5-7B MLP Up/Gate fast path: 4 stripes of 15, 1 stripe of 14 */
             const uint boundary = 960U; // 4 * 15 * 16
@@ -363,11 +458,22 @@ void gemm_wmma(
             const uint in_row = in_stripe % 10U;
             const uint x_off = (swizzled_y & 1U) ? (9U - in_row) : in_row;
             swizzled_x = s_idx * 10U + x_off;
-        } else if (num_wg_x == 14U) {
-            /* Qwen-2.5-7B Attention Q/Out projection fast path: 1 stripe of width 14 */
-            swizzled_y = linear_wg / 14U;
-            const uint in_row = linear_wg % 14U;
-            swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+        } else if (num_wg_x == 20U && num_wg_y == 32U) {
+            /* Qwen-2.5-14B/32B seq_len=8192 fast path: 2 balanced stripes of width 10 */
+            const uint s_idx = linear_wg / 320U;
+            const uint in_stripe = linear_wg % 320U;
+            swizzled_y = in_stripe / 10U;
+            const uint in_row = in_stripe % 10U;
+            const uint x_off = (swizzled_y & 1U) ? (9U - in_row) : in_row;
+            swizzled_x = s_idx * 10U + x_off;
+        } else if (num_wg_x == 20U && num_wg_y == 4U) {
+            /* Qwen-2.5-14B/32B seq_len=1024 fast path: 2 balanced stripes of width 10 */
+            const uint s_idx = linear_wg / 40U;
+            const uint in_stripe = linear_wg % 40U;
+            swizzled_y = in_stripe / 10U;
+            const uint in_row = in_stripe % 10U;
+            const uint x_off = (swizzled_y & 1U) ? (9U - in_row) : in_row;
+            swizzled_x = s_idx * 10U + x_off;
         } else if (num_wg_x == 28U && num_wg_y == 16U) {
             /* DeepSeek intermediate projection fast path: 2 balanced stripes of width 14 */
             const uint s_idx = linear_wg / 224U;
@@ -384,11 +490,22 @@ void gemm_wmma(
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
             swizzled_x = s_idx * 14U + x_off;
-        } else if (num_wg_x == 9U) {
-            /* Gemma-2-2B Attention Q/Out projection fast path: 1 stripe of width 9 */
-            swizzled_y = linear_wg / 9U;
-            const uint in_row = linear_wg % 9U;
-            swizzled_x = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+        } else if (num_wg_x == 28U && num_wg_y == 32U) {
+            /* DeepSeek seq_len=8192 fast path: 2 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 448U;
+            const uint in_stripe = linear_wg % 448U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 28U && num_wg_y == 4U) {
+            /* DeepSeek seq_len=1024 fast path: 2 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 56U;
+            const uint in_stripe = linear_wg % 56U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
         } else if (num_wg_x == 72U && num_wg_y == 16U) {
             /* Gemma-2-9B MLP Up/Gate fast path: 2 stripes of 15, 3 stripes of 14 */
             const uint boundary = 480U; // 2 * 15 * 16
@@ -461,11 +578,6 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
                 swizzled_x = 24U + x_off;
             }
-        } else if (num_wg_x == 12U) {
-            /* Llama-3.2-3B Attention Q/Out projection fast path: 1 stripe of width 12 */
-            swizzled_y = linear_wg / 12U;
-            const uint in_row = linear_wg % 12U;
-            swizzled_x = (swizzled_y & 1U) ? (11U - in_row) : in_row;
         } else if (num_wg_x == 36U && num_wg_y == 16U) {
             /* Llama-3.2-3B MLP Up/Gate fast path: 3 balanced stripes of width 12 */
             const uint s_idx = linear_wg / 192U;
@@ -478,6 +590,22 @@ void gemm_wmma(
             /* Llama-3.2-3B seq_len=2048 fast path: 3 balanced stripes of width 12 */
             const uint s_idx = linear_wg / 96U;
             const uint in_stripe = linear_wg % 96U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 36U && num_wg_y == 32U) {
+            /* Llama-3.2-3B seq_len=8192 fast path: 3 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 384U;
+            const uint in_stripe = linear_wg % 384U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 36U && num_wg_y == 4U) {
+            /* Llama-3.2-3B seq_len=1024 fast path: 3 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 48U;
+            const uint in_stripe = linear_wg % 48U;
             swizzled_y = in_stripe / 12U;
             const uint in_row = in_stripe % 12U;
             const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
@@ -498,6 +626,22 @@ void gemm_wmma(
             const uint in_row = in_stripe % 9U;
             const uint x_off = (swizzled_y & 1U) ? (8U - in_row) : in_row;
             swizzled_x = s_idx * 9U + x_off;
+        } else if (num_wg_x == 18U && num_wg_y == 32U) {
+            /* Gemma-2-27B seq_len=8192 fast path: 2 balanced stripes of width 9 */
+            const uint s_idx = linear_wg / 288U;
+            const uint in_stripe = linear_wg % 288U;
+            swizzled_y = in_stripe / 9U;
+            const uint in_row = in_stripe % 9U;
+            const uint x_off = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+            swizzled_x = s_idx * 9U + x_off;
+        } else if (num_wg_x == 18U && num_wg_y == 4U) {
+            /* Gemma-2-27B seq_len=1024 fast path: 2 balanced stripes of width 9 */
+            const uint s_idx = linear_wg / 36U;
+            const uint in_stripe = linear_wg % 36U;
+            swizzled_y = in_stripe / 9U;
+            const uint in_row = in_stripe % 9U;
+            const uint x_off = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+            swizzled_x = s_idx * 9U + x_off;
         } else if (num_wg_x == 24U && num_wg_y == 16U) {
             /* Codestral-22B Attention / DeepSeek shared expert fast path: 2 balanced stripes of width 12 */
             const uint s_idx = linear_wg / 192U;
@@ -514,6 +658,22 @@ void gemm_wmma(
             const uint in_row = in_stripe % 12U;
             const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
             swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 24U && num_wg_y == 32U) {
+            /* Codestral-22B / DeepSeek seq_len=8192 fast path: 2 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 384U;
+            const uint in_stripe = linear_wg % 384U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 24U && num_wg_y == 4U) {
+            /* Codestral-22B / DeepSeek seq_len=1024 fast path: 2 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 48U;
+            const uint in_stripe = linear_wg % 48U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -523,7 +683,7 @@ void gemm_wmma(
         } else {
             /* Unified balanced stripe partitioning for rectangular topologies (num_wg_x > 16) */
             const uint max_w = 16U;
-            const uint num_stripes = (num_wg_x + max_w - 1U) / max_w;
+            const uint num_stripes = (num_wg_x + 15U) >> 4;
             const uint base_w = num_wg_x / num_stripes;
             const uint rem_w = num_wg_x % num_stripes;
             const uint wide_slots = (base_w + 1U) * num_wg_y;
