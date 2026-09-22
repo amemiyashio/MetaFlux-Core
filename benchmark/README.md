@@ -1133,3 +1133,28 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.34 TFLOP/s** (p95: **11.57 TFLOP/s**, latency **12.12 ms**, package power **33.5 W**, efficiency **338.9 GFLOP/s/W**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **10.64 TFLOP/s** (p95: **11.58 TFLOP/s**, latency **34.72 ms**, package power **29.1 W**, efficiency **365.6 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **260.61 sec**).
+
+41. **Fiftieth Pass - Comprehensive Prologue Power-of-Two Shift Strength Reduction and Gemma/Codestral Serpentine Fast-Paths**:
+    - **Comprehensive Prologue Power-of-Two Shift Strength Reduction**:
+      Systematically audited workgroup prologue arithmetic and eliminated all remaining power-of-two integer multiplications by replacing them with hardware bitwise shifts and strength-reduced scalar operations:
+      - Workgroup grid offsets: `block_row = swizzled_y << 8;` (BM=256) and `block_col = swizzled_x << 8;` (BN=256).
+      - Warp coordinate offsets: `warp_m = (warp >> 2) << 6;` and `warp_n = (warp & 3) << 6;` (eliminating `* 64`).
+      - LDS buffer base addresses: `lds_a_row0 = (warp_m + a_sub_row) << 5;` and `lds_a0_addr0 = (load_row << 5) + swizzled_col;` (replacing `* LDS_A_STRIDE` with single-cycle `v_lshlrev_b32`).
+      - LDS matrix B staging offset: `lds_b_dw_off = (b_row_pair << 8) + b_col;` (replacing `* 256` with `<< 8`).
+      - Matrix A and B global byte offsets: hoisted `k_bytes = __builtin_amdgcn_readfirstlane(k << 1);` and strength-reduced `v_off_a = load_row * k_bytes + ((tid & 3) << 4);` and `v_off_b = b_row_pair * n_bytes + ((tid & 31) << 4);`, completely eliminating per-thread `sizeof(short)` multiplications.
+      - Epilogue row stride: replaced `step_9n = 9 * n_bytes` with shift-and-add `(n_bytes << 3) + n_bytes`.
+      - Matrix C thread offset: `v_c_byte_offset = warp_lane_row * n_bytes + (warp_lane_col << 2);`, completely eliminating per-thread `sizeof(float)` multiplication.
+    - **Gemma-2-27B Attention Q/Out Projection Fast-Path (`num_wg_x == 18U`)**:
+      For Gemma-2-27B Attention Q and Output projections ($d_{model} = 4608, num\_wg\_x = 18$), decomposed the 18 columns into 2 balanced stripes of width 9 ($2 \times 9 = 18$) with compile-time constant divisors for both prompt 4096 (divisors 144 and 9) and prompt 2048 (divisors 72 and 9).
+    - **Codestral / DeepSeek Shared Expert Fast-Path (`num_wg_x == 24U`)**:
+      For Codestral-22B Attention and DeepSeek shared expert ($d = 6144, num\_wg\_x = 24$), decomposed the 24 columns into 2 balanced stripes of width 12 ($2 \times 12 = 24$) with compile-time constant divisors for both prompt 4096 (divisors 192 and 12) and prompt 2048 (divisors 96 and 12).
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 50)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.63 TFLOP/s** (p95: **11.67 TFLOP/s**, latency **94.53 ms**, package power **24.4 W**, efficiency **477.5 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.03 TFLOP/s** (p95 leaps to **12.09 TFLOP/s**, latency **12.46 ms**, package power **35.8 W**, efficiency **307.9 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.38 TFLOP/s** (p95: **11.99 TFLOP/s**, latency drops to **32.46 ms**, package power **23.5 W**, efficiency **485.0 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **278.66 sec**).

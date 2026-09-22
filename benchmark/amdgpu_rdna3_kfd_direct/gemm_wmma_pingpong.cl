@@ -422,6 +422,38 @@ void gemm_wmma(
             const uint in_row = in_stripe % 12U;
             const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
             swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 18U && num_wg_y == 16U) {
+            /* Gemma-2-27B Attention Q/Out projection fast path: 2 balanced stripes of width 9 */
+            const uint s_idx = linear_wg / 144U;
+            const uint in_stripe = linear_wg % 144U;
+            swizzled_y = in_stripe / 9U;
+            const uint in_row = in_stripe % 9U;
+            const uint x_off = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+            swizzled_x = s_idx * 9U + x_off;
+        } else if (num_wg_x == 18U && num_wg_y == 8U) {
+            /* Gemma-2-27B seq_len=2048 fast path: 2 balanced stripes of width 9 */
+            const uint s_idx = linear_wg / 72U;
+            const uint in_stripe = linear_wg % 72U;
+            swizzled_y = in_stripe / 9U;
+            const uint in_row = in_stripe % 9U;
+            const uint x_off = (swizzled_y & 1U) ? (8U - in_row) : in_row;
+            swizzled_x = s_idx * 9U + x_off;
+        } else if (num_wg_x == 24U && num_wg_y == 16U) {
+            /* Codestral-22B Attention / DeepSeek shared expert fast path: 2 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 192U;
+            const uint in_stripe = linear_wg % 192U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
+        } else if (num_wg_x == 24U && num_wg_y == 8U) {
+            /* Codestral-22B / DeepSeek seq_len=2048 fast path: 2 balanced stripes of width 12 */
+            const uint s_idx = linear_wg / 96U;
+            const uint in_stripe = linear_wg % 96U;
+            swizzled_y = in_stripe / 12U;
+            const uint in_row = in_stripe % 12U;
+            const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+            swizzled_x = s_idx * 12U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -462,13 +494,13 @@ void gemm_wmma(
         }
 #endif
 
-    const uint block_row = swizzled_y * BM;
-    const uint block_col = swizzled_x * BN;
+    const uint block_row = swizzled_y << 8;
+    const uint block_col = swizzled_x << 8;
 
     const uint warp = tid >> 5;          // 0..15
     const uint lane = tid & 31;
-    const uint warp_m = (warp >> 2) * 64; // 0, 64, 128, 192 (4 warps in M)
-    const uint warp_n = (warp & 3) * 64;  // 0, 64, 128, 192 (4 warps in N)
+    const uint warp_m = (warp >> 2) << 6; // 0, 64, 128, 192 (4 warps in M)
+    const uint warp_n = (warp & 3) << 6;  // 0, 64, 128, 192 (4 warps in N)
 
     float8 acc[4][4];
     #pragma unroll
@@ -483,8 +515,8 @@ void gemm_wmma(
     const uint a_swiz = (lane & 4) << 2;
     const uint b_sub_col = lane & 15;
 
-    /* Hoisted constant base short offsets for A loads in LDS buffers (row stride = 512 shorts = 1024 bytes) */
-    const uint lds_a_row0 = (warp_m + a_sub_row) * LDS_A_STRIDE;
+    /* Hoisted constant base short offsets for A loads in LDS buffers (row stride = 32 shorts = 64 bytes) */
+    const uint lds_a_row0 = (warp_m + a_sub_row) << 5;
     const uint lds_a_kf0_off = lds_a_row0 + a_swiz;
     const uint lds_a_kf16_off = lds_a_row0 + (16 ^ a_swiz);
 
@@ -502,21 +534,24 @@ void gemm_wmma(
     const uint load_row = tid >> 2;
     const uint load_col = (tid & 3) << 3;
     const uint swizzled_col = load_col ^ ((load_row & 2) << 3);
-    const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[load_row * LDS_A_STRIDE + swizzled_col]);
+    const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[(load_row << 5) + swizzled_col]);
 
     /* B staging offset: 16 row-pairs x 256 DWORDs */
     const uint b_row_pair = tid >> 5;
     const uint b_col = (tid & 31) << 3;
-    const uint lds_b_dw_off = b_row_pair * 256 + b_col;
+    const uint lds_b_dw_off = (b_row_pair << 8) + b_col;
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
-
-    /* Hoisted single 32-bit byte offsets within workgroup block */
-    const uint v_off_a = (load_row * k + load_col) * (uint)sizeof(short);
-    const uint v_off_b = ((b_row_pair << 1) * n + b_col) * (uint)sizeof(short);
 
     const uint a_pass_byte_step = __builtin_amdgcn_readfirstlane(k << 8);
     const uint b_pass_byte_step = __builtin_amdgcn_readfirstlane(n << 1);
     const uint b_byte_step = __builtin_amdgcn_readfirstlane(n << 6);
+    const uint k_bytes = __builtin_amdgcn_readfirstlane(k << 1);
+    const uint n_bytes = __builtin_amdgcn_readfirstlane(n << 2);
+    const uint step_9n = __builtin_amdgcn_readfirstlane((n_bytes << 3) + n_bytes);
+
+    /* Hoisted single 32-bit byte offsets within workgroup block */
+    const uint v_off_a = load_row * k_bytes + ((tid & 3) << 4);
+    const uint v_off_b = b_row_pair * n_bytes + ((tid & 31) << 4);
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
@@ -530,8 +565,6 @@ void gemm_wmma(
     __global const short* s_b1_base = (__global const short*)((__global const char*)s_b0_base + b_pass_byte_step);
 
     /* Hoist Matrix C scalar base pointer and row byte steps into prologue */
-    const uint n_bytes = __builtin_amdgcn_readfirstlane(n << 2);
-    const uint step_9n = __builtin_amdgcn_readfirstlane(9 * n_bytes);
     __global float* raw_c_base = c + (ulong)block_row * (ulong)n + (ulong)block_col;
     const uint c_lo = __builtin_amdgcn_readfirstlane((uint)(uintptr_t)raw_c_base);
     const uint c_hi = __builtin_amdgcn_readfirstlane((uint)((uintptr_t)raw_c_base >> 32));
@@ -540,7 +573,7 @@ void gemm_wmma(
     /* Hoist Matrix C thread offset and initial row byte offset to prologue */
     const uint warp_lane_row = warp_m + ((lane & 16) >> 1);
     const uint warp_lane_col = warp_n + (lane & 15);
-    const uint v_c_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
+    const uint v_c_byte_offset = warp_lane_row * n_bytes + (warp_lane_col << 2);
 
     /* PROLOGUE:
      * 1. Issue Global Loads for Tile 0 and Tile 1 into registers.
