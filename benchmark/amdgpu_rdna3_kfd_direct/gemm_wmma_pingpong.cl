@@ -189,6 +189,102 @@ void gemm_wmma(
             swizzled_y = linear_wg / 15U;
             const uint in_row = linear_wg % 15U;
             swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+        } else if ((num_wg_x & 15U) == 0U) {
+            /* Universal Power-of-16 balanced stripe accelerator (DeepSeek, LLaMA-70B, Gemma-2-27B, Falcon, Mixtral) */
+            if ((num_wg_y & (num_wg_y - 1U)) == 0U) {
+                const uint shift_stripe = 4U + (31U - __builtin_clz(num_wg_y));
+                const uint mask_stripe = (1U << shift_stripe) - 1U;
+                const uint s_idx = linear_wg >> shift_stripe;
+                const uint in_stripe = linear_wg & mask_stripe;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint wide_slots = num_wg_y << 4;
+                const uint s_idx = linear_wg / wide_slots;
+                const uint in_stripe = linear_wg % wide_slots;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            }
+        } else if (num_wg_x == 108U && num_wg_y == 16U) {
+            /* Qwen-2.5-32B MLP Up/Gate fast path (3 stripes of 16, 4 stripes of 15) */
+            const uint boundary = 768U; // 3 * 16 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 8;
+                const uint in_stripe = linear_wg & 255U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 3U + (lin2 / 240U);
+                const uint in_stripe = lin2 % 240U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + (s_idx - 3U) * 15U + x_off;
+            }
+        } else if (num_wg_x == 108U && num_wg_y == 8U) {
+            /* Qwen-2.5-32B seq_len=2048 fast path (3 stripes of 16, 4 stripes of 15) */
+            const uint boundary = 384U; // 3 * 16 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 7;
+                const uint in_stripe = linear_wg & 127U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 3U + (lin2 / 120U);
+                const uint in_stripe = lin2 % 120U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + (s_idx - 3U) * 15U + x_off;
+            }
+        } else if (num_wg_x == 108U && num_wg_y == 32U) {
+            /* Qwen-2.5-32B seq_len=8192 fast path (3 stripes of 16, 4 stripes of 15) */
+            const uint boundary = 1536U; // 3 * 16 * 32
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 9;
+                const uint in_stripe = linear_wg & 511U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 3U + (lin2 / 480U);
+                const uint in_stripe = lin2 % 480U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + (s_idx - 3U) * 15U + x_off;
+            }
+        } else if (num_wg_x == 108U && num_wg_y == 4U) {
+            /* Qwen-2.5-32B seq_len=1024 fast path (3 stripes of 16, 4 stripes of 15) */
+            const uint boundary = 192U; // 3 * 16 * 4
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 6;
+                const uint in_stripe = linear_wg & 63U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 3U + (lin2 / 60U);
+                const uint in_stripe = lin2 % 60U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + (s_idx - 3U) * 15U + x_off;
+            }
         } else if (num_wg_x == 43U && num_wg_y == 16U) {
             /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
             const uint boundary = 240U; // 15 * 16
@@ -1334,8 +1430,8 @@ void gemm_wmma(
         }
 #endif
 
-    const uint block_row = swizzled_y << 8;
-    const uint block_col = swizzled_x << 8;
+    const uint block_row = __builtin_amdgcn_readfirstlane(swizzled_y) << 8;
+    const uint block_col = __builtin_amdgcn_readfirstlane(swizzled_x) << 8;
 
     const uint warp = tid >> 5;          // 0..15
     const uint warp_m = (tid >> 7) << 6;  // 0, 64, 128, 192 (4 warps in M)
