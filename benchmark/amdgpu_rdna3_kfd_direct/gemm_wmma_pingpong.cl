@@ -178,16 +178,16 @@ void gemm_wmma(
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
             swizzled_x = s_idx * 14U + x_off;
-        } else if (num_wg_x == 112U && num_wg_y == 16U) {
-            /* LLaMA-70B MLP Up/Gate fast path: 7 balanced stripes of width 16 (pure bitwise) */
+        } else if ((num_wg_x & 15U) == 0U && num_wg_y == 16U) {
+            /* General multiple-of-16 pure bitwise serpentine scheduling (LLaMA-70B, Gemma-2-27B, Mistral-Large, LLaMA-405B, etc.) */
             const uint s_idx = linear_wg >> 8;
             const uint in_stripe = linear_wg & 255U;
             swizzled_y = in_stripe >> 4;
             const uint in_row = in_stripe & 15U;
             const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
             swizzled_x = (s_idx << 4) + x_off;
-        } else if (num_wg_x == 112U && num_wg_y == 8U) {
-            /* LLaMA-70B seq_len=2048 fast path: 7 balanced stripes of width 16 (pure bitwise) */
+        } else if ((num_wg_x & 15U) == 0U && num_wg_y == 8U) {
+            /* General multiple-of-16 seq_len=2048 pure bitwise serpentine scheduling */
             const uint s_idx = linear_wg >> 7;
             const uint in_stripe = linear_wg & 127U;
             swizzled_y = in_stripe >> 4;
@@ -287,14 +287,6 @@ void gemm_wmma(
             swizzled_y = linear_wg / 6U;
             const uint in_row = linear_wg % 6U;
             swizzled_x = (swizzled_y & 1U) ? (5U - in_row) : in_row;
-        } else if (num_wg_x == 144U && num_wg_y == 16U) {
-            /* Gemma-2-27B MLP Up/Gate fast path: 9 balanced stripes of width 16 (pure bitwise) */
-            const uint s_idx = linear_wg >> 8;
-            const uint in_stripe = linear_wg & 255U;
-            swizzled_y = in_stripe >> 4;
-            const uint in_row = in_stripe & 15U;
-            const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
-            swizzled_x = (s_idx << 4) + x_off;
         } else if (num_wg_x == 20U && num_wg_y == 16U) {
             /* Qwen-2.5-14B/32B Attention Q/Out projection fast path: 2 balanced stripes of width 10 */
             const uint s_idx = linear_wg / 160U;
@@ -475,8 +467,7 @@ void gemm_wmma(
     const uint lds_a_kf0_off = lds_a_row0 + a_swiz;
     const uint lds_a_kf16_off = lds_a_row0 + (16 ^ a_swiz);
 
-    const uint ktiles = k / BK;
-    const uint num_pairs = (ktiles - 2) >> 1;
+    const uint num_pairs = (k - 64U) >> 6;
     __builtin_assume(num_pairs >= 1);
 
     /* Base addresses for B in LDS buffers 0 and 1 (DWORD packed indexing) */
