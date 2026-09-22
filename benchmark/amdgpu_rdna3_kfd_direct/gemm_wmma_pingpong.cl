@@ -130,6 +130,46 @@ void gemm_wmma(
         } else if (num_wg_x == 1U) {
             swizzled_y = linear_wg;
             swizzled_x = 0U;
+        } else if (num_wg_x == 3U) {
+            /* Small single-stripe fast path: width 3 (BERT / GPT-2 small) */
+            swizzled_y = linear_wg / 3U;
+            const uint in_row = linear_wg % 3U;
+            swizzled_x = (swizzled_y & 1U) ? (2U - in_row) : in_row;
+        } else if (num_wg_x == 5U) {
+            /* Small single-stripe fast path: width 5 */
+            swizzled_y = linear_wg / 5U;
+            const uint in_row = linear_wg % 5U;
+            swizzled_x = (swizzled_y & 1U) ? (4U - in_row) : in_row;
+        } else if (num_wg_x == 6U) {
+            /* DeepSeek routed/shared expert fast path: 1 stripe of width 6 */
+            swizzled_y = linear_wg / 6U;
+            const uint in_row = linear_wg % 6U;
+            swizzled_x = (swizzled_y & 1U) ? (5U - in_row) : in_row;
+        } else if (num_wg_x == 7U) {
+            /* Small single-stripe fast path: width 7 */
+            swizzled_y = linear_wg / 7U;
+            const uint in_row = linear_wg % 7U;
+            swizzled_x = (swizzled_y & 1U) ? (6U - in_row) : in_row;
+        } else if (num_wg_x == 10U) {
+            /* Small single-stripe fast path: width 10 */
+            swizzled_y = linear_wg / 10U;
+            const uint in_row = linear_wg % 10U;
+            swizzled_x = (swizzled_y & 1U) ? (9U - in_row) : in_row;
+        } else if (num_wg_x == 11U) {
+            /* Small single-stripe fast path: width 11 */
+            swizzled_y = linear_wg / 11U;
+            const uint in_row = linear_wg % 11U;
+            swizzled_x = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+        } else if (num_wg_x == 13U) {
+            /* Small single-stripe fast path: width 13 */
+            swizzled_y = linear_wg / 13U;
+            const uint in_row = linear_wg % 13U;
+            swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+        } else if (num_wg_x == 15U) {
+            /* Small single-stripe fast path: width 15 */
+            swizzled_y = linear_wg / 15U;
+            const uint in_row = linear_wg % 15U;
+            swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
         } else if (num_wg_x == 43U && num_wg_y == 16U) {
             /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
             const uint boundary = 240U; // 15 * 16
@@ -282,11 +322,6 @@ void gemm_wmma(
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
             swizzled_x = s_idx * 14U + x_off;
-        } else if (num_wg_x == 6U && num_wg_y == 16U) {
-            /* DeepSeek shared expert fast path: 1 stripe of width 6 */
-            swizzled_y = linear_wg / 6U;
-            const uint in_row = linear_wg % 6U;
-            swizzled_x = (swizzled_y & 1U) ? (5U - in_row) : in_row;
         } else if (num_wg_x == 20U && num_wg_y == 16U) {
             /* Qwen-2.5-14B/32B Attention Q/Out projection fast path: 2 balanced stripes of width 10 */
             const uint s_idx = linear_wg / 160U;
@@ -532,13 +567,12 @@ void gemm_wmma(
 
     /* Hoisted constant LDS offset for matrix A staging store */
     const uint load_row = tid >> 2;
-    const uint load_col = (tid & 3) << 3;
-    const uint swizzled_col = load_col ^ ((load_row & 2) << 3);
+    const uint swizzled_col = ((tid & 3) ^ (load_row & 2)) << 3;
     const uint lds_a0_addr0 = (uint)(uintptr_t)(&lds_a0[(load_row << 5) + swizzled_col]);
 
     /* B staging offset: 16 row-pairs x 256 DWORDs */
-    const uint b_row_pair = tid >> 5;
-    const uint b_col = (tid & 31) << 3;
+    const uint b_row_pair = warp;
+    const uint b_col = lane << 3;
     const uint lds_b_dw_off = (b_row_pair << 8) + b_col;
     const uint lds_b0_addr = (uint)(uintptr_t)(&lds_b0_dw[lds_b_dw_off]);
 
@@ -551,7 +585,7 @@ void gemm_wmma(
 
     /* Hoisted single 32-bit byte offsets within workgroup block */
     const uint v_off_a = load_row * k_bytes + ((tid & 3) << 4);
-    const uint v_off_b = b_row_pair * n_bytes + ((tid & 31) << 4);
+    const uint v_off_b = b_row_pair * n_bytes + (lane << 4);
 
     __global const short* raw_a_base = a + (ulong)block_row * (ulong)k;
     __global const short* raw_b_base = b + (ulong)block_col;
