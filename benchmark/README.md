@@ -1223,3 +1223,24 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.93 TFLOP/s** (p95: **11.97 TFLOP/s**, latency **11.52 ms**, package power **32.5 W**, efficiency **367.6 GFLOP/s/W**, faults 0/5). Carveout p50 achieves **11.47 TFLOP/s** (p95: **11.72 TFLOP/s**, latency **11.98 ms**). Host GTT reaches **9.78 TFLOP/s** (p95: **10.02 TFLOP/s**, latency **14.05 ms**, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 leaps to **12.47 TFLOP/s** (p95: **12.57 TFLOP/s**, latency **29.61 ms**, package power **30.1 W**, efficiency **414.0 GFLOP/s/W**, faults 0/5). Carveout p50 achieves **11.89 TFLOP/s** (p95: **12.12 TFLOP/s**, latency **31.07 ms**). Host GTT reaches **9.65 TFLOP/s** (latency **38.29 ms**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **255.48 sec**).
+
+45. **Fifty-Fourth Pass - Multi-Context Fast-Paths for 74/72/70/54/35 Columns and Warp Coordinate Shift Factoring**:
+    - **Comprehensive Multi-Context 8K and 1K Sequence Length Fast-Paths**:
+      Extended balanced stripe compile-time constant division for long sequence lengths ($num\_wg\_y = 32U$, prompt 8192) and short sequence lengths ($num\_wg\_y = 4U$, prompt 1024) across remaining high-dimension model topologies:
+      - LLaMA-13B MLP Up/Gate ($num\_wg\_x = 54U$): added prompt 8192 (boundary 896, divisors 14 and 13) and prompt 1024 (boundary 112, divisors 14 and 13).
+      - Qwen-2.5-7B MLP Up/Gate ($num\_wg\_x = 74U$): added prompt 8192 (boundary 1920, divisors 15 and 14) and prompt 1024 (boundary 240, divisors 15 and 14).
+      - Phi-3-Medium / Phi-3.5 MLP ($num\_wg\_x = 70U$): added prompt 8192 (divisor 448) and prompt 1024 (divisor 56).
+      - Gemma-2-9B MLP Up/Gate ($num\_wg\_x = 72U$): added prompt 8192 (boundary 960, divisors 15 and 14) and prompt 1024 (boundary 120, divisors 15 and 14).
+      - Qwen-2.5-1.5B MLP Up/Gate ($num\_wg\_x = 35U$): added prompt 8192 (boundary 768, divisors 12 and 11) and prompt 1024 (boundary 96, divisors 12 and 11).
+    - **Warp Coordinate Shift Factoring**:
+      Replaced chained shift evaluations `(warp >> 2) << 6` and `(warp & 3) << 6` with direct thread-ID extractions: `warp_m = (tid >> 7) << 6;` and `warp_n = ((tid >> 5) & 3) << 6;`. Eliminates dependent shift latency and enables single-cycle bitfield extract optimization in the workgroup prologue.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy, 29 free registers).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 54)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 leaps to **12.93 TFLOP/s** (p95: **13.01 TFLOP/s**, latency drops to **85.06 ms**, package power **21.8 W**, efficiency **594.0 GFLOP/s/W**, faults 0/5). Carveout p50 leaps to **12.75 TFLOP/s** (p95: **12.89 TFLOP/s**, latency **86.26 ms**, package power **21.9 W**, efficiency **582.4 GFLOP/s/W**, faults 0/5). Host GTT leaps to **10.68 TFLOP/s** (p95: **10.75 TFLOP/s**, latency **102.94 ms**, package power **18.4 W**, efficiency **582.0 GFLOP/s/W**, faults 0/5). GPU-stage p50 reaches **11.87 TFLOP/s** (p95: **11.92 TFLOP/s**, latency **92.63 ms**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 reaches **11.96 TFLOP/s** (p95 leaps to **12.14 TFLOP/s**, latency drops to **11.49 ms**, package power **30.4 W**, efficiency **393.0 GFLOP/s/W**, faults 0/5). Carveout p50 reaches **11.52 TFLOP/s** (p95: **11.61 TFLOP/s**, latency **11.93 ms**, efficiency **366.1 GFLOP/s/W**). Host GTT breaks 10 TFLOP/s at **10.02 TFLOP/s** (p95: **10.08 TFLOP/s**, latency drops to **13.72 ms**). GPU-stage p50 reaches **10.15 TFLOP/s** (p95: **10.57 TFLOP/s**, latency **13.54 ms**).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 leaps to **12.53 TFLOP/s** (p95: **12.59 TFLOP/s**, latency drops to **29.47 ms**, package power **28.9 W**, efficiency **433.7 GFLOP/s/W**, faults 0/5). Carveout p50 breaks 12 TFLOP/s at **12.08 TFLOP/s** (p95: **12.24 TFLOP/s**, latency **30.56 ms**, efficiency **458.4 GFLOP/s/W**). GPU-stage p50 reaches **10.44 TFLOP/s** (p95: **10.67 TFLOP/s**, latency **35.38 ms**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime drops to **247.98 sec**).
