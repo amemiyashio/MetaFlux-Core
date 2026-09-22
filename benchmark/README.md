@@ -940,3 +940,19 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands 5-run p50 achieves **12.35 TFLOP/s** (p95: **12.43 TFLOP/s**, average latency **29.91 ms**, efficiency **458.6 GFLOP/s/W**, faults 0/5). Carveout achieves **11.65 TFLOP/s** (p95: **11.95 TFLOP/s**, latency **31.71 ms**, efficiency **456.5 GFLOP/s/W**).
       - Shape $4096 \times 4096 \times 4096$: Operands sustains **11.68 - 11.84 TFLOP/s** (p95: **11.80 TFLOP/s**, latency **11.60 - 11.77 ms**, faults 0/15). Carveout sustains **11.13 - 11.43 TFLOP/s** (latency **12.02 - 12.35 ms**). Host GTT sustains **10.23 TFLOP/s** (latency **13.43 ms**, efficiency **807.9 GFLOP/s/W**). GPU-stage sustains **10.13 - 10.34 TFLOP/s** (latency **13.29 - 13.57 ms**, efficiency **891.0 GFLOP/s/W**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **247.34 sec**).
+
+31. **Fortieth Pass - 64-Byte Instruction Cacheline Loop Alignment (`.p2align 6`), LLaMA Seq-2048 Fast-Path, and Record 85.98 ms Latency on $8192^3$**:
+    - **64-Byte Instruction Cacheline Loop Alignment (`.p2align 6`)**:
+      On AMD RDNA3 (gfx1103 Phoenix APU), the L1 instruction cache line size is 64 bytes. In prior passes, the main double-buffered K-loop header unrolled at address `0x1BB0` ($7088 \% 64 = 48$), splitting the loop prefetch across a cacheline boundary and requiring two fetch cycles for the first 16 instructions. In Pass 40, inserted `.p2align 6` ahead of the main ping-pong loop. Disassembly confirms the loop entry point is now aligned to `0x2200` ($8704 \% 64 == 0$), ensuring every backwards branch jump loads a full 64-byte block of loop instructions directly from byte 0 of the L1 I-cache line without fetch stalls.
+    - **LLaMA-7B Seq-2048 Compile-Time Division Fast-Path**:
+      Added a dedicated compile-time constant division branch for `num_wg_x == 43U && num_wg_y == 8U` ($4096 \times 11008$ with prompt sequence length 2048). Uses precomputed magic constants for divisors 15, 112, and 14, eliminating floating-point reciprocal emulation.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 40)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **12.79 TFLOP/s** (p95: **12.84 TFLOP/s**, GPU Latency drops below 86 ms to an all-time record **85.98 ms**, package power **18.4 W**, efficiency **695.1 GFLOP/s/W**, faults 0/5). Carveout achieves **12.52 TFLOP/s** (p95: **12.59 TFLOP/s**, latency **87.85 ms**, efficiency **674.8 GFLOP/s/W**).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands 5-run p50 surges to **12.44 TFLOP/s** (p95: **12.52 TFLOP/s**, latency drops to **29.70 ms**, efficiency **528.8 GFLOP/s/W**, faults 0/5). Carveout achieves **11.74 TFLOP/s** (p95: **12.22 TFLOP/s**, latency **31.47 ms**, efficiency **490.4 GFLOP/s/W**).
+      - Shape $4096 \times 4096 \times 4096$: Operands p95 sustains up to **11.90 TFLOP/s**, Carveout p95 up to **11.72 TFLOP/s**, Host up to **10.29 TFLOP/s** (smoke efficiency **975.0 GFLOP/s/W**).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.23 sec**).

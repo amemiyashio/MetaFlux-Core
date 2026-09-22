@@ -135,6 +135,22 @@ void gemm_wmma(
                 const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
                 swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
             }
+        } else if (num_wg_x == 43U && num_wg_y == 8U) {
+            /* LLaMA-7B MLP Up/Gate seq_len=2048 fast path (compile-time constant division) */
+            const uint boundary = 120U; // 15 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = 1U + (lin2 / 112U);
+                const uint in_stripe = lin2 % 112U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+            }
         } else if (num_wg_x == 56U && num_wg_y == 16U) {
             /* LLaMA-3-8B / Mistral-7B MLP Up/Gate fast path: 4 balanced stripes of width 14 */
             const uint s_idx = linear_wg / 224U;
@@ -336,7 +352,8 @@ void gemm_wmma(
     const uint num_pairs = (ktiles - 2) >> 1;
     __builtin_assume(num_pairs >= 1);
 
-    /* MAIN UNROLLED PING-PONG LOOP */
+    /* MAIN UNROLLED PING-PONG LOOP (64-byte I-cacheline aligned) */
+    __asm__ volatile(".p2align 6\n");
     for (uint p = 0; p < num_pairs; ++p) {
 
         /* =====================================================================
