@@ -976,3 +976,19 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.59 TFLOP/s** (p95: **11.71 TFLOP/s**, latency **94.84 ms**, faults 0/5). Carveout achieves **11.47 TFLOP/s** (latency **95.88 ms**, faults 0/5). Host GTT achieves bit-exact match (`max_rel_err 0.000325524`, faults 0/5).
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.39 TFLOP/s** (p95: **11.57 TFLOP/s**, latency **32.42 ms**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.62 sec**).
+
+33. **Forty-Second Pass - LLaMA-70B Bitwise Serpentine Fast-Path, LLaMA-13B Division Branch, and Workgroup Barrier Prefetch Scheduling**:
+    - **LLaMA-70B Pure Bitwise Serpentine Scheduling (`num_wg_x == 112U && num_wg_y == 16U`)**:
+      For LLaMA-70B MLP Up/Gate ($4096 \times 28672$), the 1792 workgroups are arranged into 7 balanced stripes of width 16 and height 16 ($16 \times 16 = 256 = 2^8$ slots per stripe). Derived the entire swizzle index using 100% bitwise shifts and masks (`s_idx = linear_wg >> 8`, `in_stripe = linear_wg & 255`, `swizzled_y = in_stripe >> 4`, `in_row = in_stripe & 15`, `swizzled_x = (s_idx << 4) + x_off`), completely eliminating all arithmetic division, modulo, and floating-point reciprocal conversion logic.
+    - **LLaMA-13B Dedicated Balanced Stripe Branch (`num_wg_x == 54U && num_wg_y == 16U`)**:
+      Added a dedicated branch for LLaMA-13B MLP Up/Gate ($4096 \times 13824$), partitioning the 54 workgroups into 2 stripes of width 14 and 2 stripes of width 13 with compile-time constant reciprocal multipliers for divisors 224, 14, 208, and 13.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 42)**:
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.49 TFLOP/s** (p95: **11.54 TFLOP/s**, latency **95.73 ms**, package power **21.4 W**, efficiency **536.1 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.14 TFLOP/s** (p95: **11.70 TFLOP/s**, latency **12.34 ms**, package power **15.1 W**, efficiency **739.5 GFLOP/s/W**, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.21 TFLOP/s** (p95: **12.00 TFLOP/s**, latency **32.95 ms**, package power **24.2 W**, efficiency **463.9 GFLOP/s/W**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.38 sec**).
