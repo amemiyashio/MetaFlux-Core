@@ -159,6 +159,14 @@ void gemm_wmma(
             const uint in_row = in_stripe % 14U;
             const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
             swizzled_x = s_idx * 14U + x_off;
+        } else if (num_wg_x == 56U && num_wg_y == 8U) {
+            /* LLaMA-3-8B / Mistral-7B seq_len=2048 fast path: 4 balanced stripes of width 14 */
+            const uint s_idx = linear_wg / 112U;
+            const uint in_stripe = linear_wg % 112U;
+            swizzled_y = in_stripe / 14U;
+            const uint in_row = in_stripe % 14U;
+            const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            swizzled_x = s_idx * 14U + x_off;
         } else if ((num_wg_x & (num_wg_x - 1U)) == 0U) {
             const uint shift = 31U - __builtin_clz(num_wg_x);
             swizzled_y = linear_wg >> shift;
@@ -743,6 +751,7 @@ void gemm_wmma(
 
         // Single barrier: Buffer 1 is ready to read, Buffer 0 finished reading
         __asm__ volatile("s_barrier" ::: "memory");
+        __asm__ volatile(".p2align 6\n");
 
         /* =====================================================================
          * SUB-ITERATION 1:
@@ -1138,6 +1147,7 @@ void gemm_wmma(
     /* EPILOGUE: Compute the final 2 tiles (Buffer 0 and Buffer 1)
      * Staging of final tile (next_va/next_vb) into Buffer 1 is completely overlapped with
      * tile ktiles - 2 compute, eliminating epilogue startup stalls! */
+    __asm__ volatile(".p2align 6\n");
     {
         uint8 b_reg[2];
         short16 a_frag[4];
@@ -1503,6 +1513,7 @@ void gemm_wmma(
 
     // Sync Buffer 1 for final tile
     __asm__ volatile("s_barrier" ::: "memory");
+    __asm__ volatile(".p2align 6\n");
 
     // 3. Compute final tile ktiles - 1 from Buffer 1
     {
@@ -1826,6 +1837,7 @@ void gemm_wmma(
     const uint warp_lane_col = warp_n + (lane & 15);
     uint v_row_byte_offset = (warp_lane_row * n + warp_lane_col) * (uint)sizeof(float);
 
+    __asm__ volatile(".p2align 6\n");
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll

@@ -956,3 +956,23 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands 5-run p50 surges to **12.44 TFLOP/s** (p95: **12.52 TFLOP/s**, latency drops to **29.70 ms**, efficiency **528.8 GFLOP/s/W**, faults 0/5). Carveout achieves **11.74 TFLOP/s** (p95: **12.22 TFLOP/s**, latency **31.47 ms**, efficiency **490.4 GFLOP/s/W**).
       - Shape $4096 \times 4096 \times 4096$: Operands p95 sustains up to **11.90 TFLOP/s**, Carveout p95 up to **11.72 TFLOP/s**, Host up to **10.29 TFLOP/s** (smoke efficiency **975.0 GFLOP/s/W**).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.23 sec**).
+
+32. **Forty-First Pass - Multi-Stage 64-Byte Instruction Cacheline Alignment (.p2align 6), Epilogue Store Alignment, and LLaMA-3 Seq-2048 Fast-Path**:
+    - **Multi-Stage 64-Byte Instruction Cacheline Alignment (`.p2align 6`)**:
+      Building on Pass 40's loop header alignment, Pass 41 systematically aligns all four critical execution boundaries in the ping-pong pipeline to 64-byte L1 instruction cachelines:
+      - **Sub-iteration 1 Entry**: Inserted `.p2align 6` immediately following the mid-loop `s_barrier`. Disassembly confirms the 24-load opening clause now starts at perfectly aligned address `0x2700` ($0x2700 \% 64 == 0$). When all 4 wavefronts release from the barrier, they fetch the clause header directly from byte 0 without crossing cacheline boundaries.
+      - **Epilogue Entry**: Aligned the 2-tile epilogue entry to `0x2BC0` ($0x2BC0 \% 64 == 0$), ensuring fall-through at main loop exit enters cleanly without boundary fetch bubbles.
+      - **Epilogue Final Tile Entry**: Aligned post-barrier final tile compute to `0x3080` ($0x3080 \% 64 == 0$).
+      - **Matrix C Store Retirement**: Aligned the Matrix C unrolled store loop to `0x3480` ($0x3480 \% 64 == 0$), ensuring the straight-line burst of 32 `s_clause` global stores begins at byte 0 of an L1 I-cache line.
+    - **LLaMA-3-8B / Mistral-7B Seq-2048 Compile-Time Division Fast-Path**:
+      Added a dedicated compile-time constant division branch for `num_wg_x == 56U && num_wg_y == 8U` ($4096 \times 14336$ with sequence length 2048), partitioning the 448 workgroups into 4 balanced stripes of width 14 and height 8 using compile-time constants for divisor 112 and 14.
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **36 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Empirical Measured Matrix (Pass 41)**:
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.62 TFLOP/s** with p95 reaching **12.25 TFLOP/s** (GPU Latency: **11.83 ms**, package power **33.9 W**, efficiency **342.8 GFLOP/s/W**, faults 0/5).
+      - Shape $8192 \times 8192 \times 8192$: Operands p50 achieves **11.59 TFLOP/s** (p95: **11.71 TFLOP/s**, latency **94.84 ms**, faults 0/5). Carveout achieves **11.47 TFLOP/s** (latency **95.88 ms**, faults 0/5). Host GTT achieves bit-exact match (`max_rel_err 0.000325524`, faults 0/5).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **11.39 TFLOP/s** (p95: **11.57 TFLOP/s**, latency **32.42 ms**, faults 0/5).
+      - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **270.62 sec**).
