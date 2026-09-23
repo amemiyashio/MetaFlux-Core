@@ -41,47 +41,56 @@ zero-overhead driver and operator performance (milestone-0.1.5.0), and low-bit
 quantized compute & memory-bandwidth acceleration (milestone-0.1.6.0) are
 all delivered with evidence recorded beside their work items.
 
-The current active mainline is milestone-0.1.7.0 / `v0.1.7`: Native CUDA Driver &
-Quantized Operator Full Integration. It achieves transparent, unmodified
-accelerator execution by connecting the native CUDA compatibility layer
-(`plugins/compat/cuda/` providing `libcuda.so.1` and `libcublas.so`) directly to
-the physical AMD Radeon 780M APU (gfx1103) hardware-accelerated quantized
-compute substrate over `/dev/kfd` HSA ring queues, automatically activating
-on-chip W4A16/W8A16 dequantization without application-level modification or
-ad-hoc `LD_PRELOAD`.
+The current active mainline is milestone-0.1.7.0 / `v0.1.7`: Full-GPU Transparent Execution on the
+Radeon 780M. It requires unmodified accelerator applications to run their complete workload on the
+physical AMD Radeon 780M APU (gfx1103) through `/dev/kfd` HSA queues, with prefill and decode both
+dispatching to native quantized kernels and no CPU compute path, padded-tile shortcut or
+interposition bypass remaining in the chain.
 
 The active workstreams are:
-1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on CUDA Driver
-   API hot-path (`cuLaunchKernel` zero-syscall MMIO doorbell dispatch).
-2. work-item-0.1.7.2 (Queued): cuBLAS/cuBLASLt descriptor translation to native
-   quantized kernels (Prefill WMMA vs. Decode Split-K DPP GEMV routing).
-3. work-item-0.1.7.3 (Queued): Unmodified PyTorch & llama.cpp (with standard CUDA
-   backend) end-to-end execution on physical 780M hardware.
+1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on the driver hot-path. Its declared
+   work and evidence are delivered; formal closure belongs to Batch acceptance.
+2. work-item-0.1.7.2 (Active): GPU decode GEMV route and cuBLAS descriptor translation. Single- and
+   few-token projections dispatch to the native Split-K quantized GEMV kernels instead of a padded
+   256-row WMMA tile, and every CPU fallback and M<16 bypass is removed.
+3. work-item-0.1.7.3 (Queued): Full-GPU end-to-end qualification of unmodified clients, enforcing
+   the zero-CPU invariant and archiving prefill and decode throughput against the pure-CPU baseline.
 
-## Canonical Four-Layer Execution Architecture
+## Execution Architecture
 
-All product execution flows through the four decoupled layers without host CPU
-fallback:
-- Layer 1 (Compatibility): `plugins/compat/cuda/` presents standard `libcuda.so.1`
-  and `libcublas.so` C ABIs and populates neutral `mf_gemm_descriptor_t`.
-- Layer 2 (Universal Compiler): `compiler/core/` manages Kernel IR, graph
-  transformations, and in-register epilogue fusion (RMSNorm, SiLU, Bias).
-- Layer 3 (Multi-Device Operator Engine): `operators/` (`operators/targets/amd_rdna3/`)
-  executes bare-metal micro-kernels:
-  * Prefill ($M \ge 16$): 12+ TFLOP/s double-buffered WMMA Ping-Pong GEMM.
-  * Decode ($M \le 4$): Split-K 128-bit vectorized + DPP wave-shuffle GEMV
-    (`decode_gemv.cpp`) with 5-cycle intra-wave reduction and in-register epilogues.
-  * Quantization: On-chip in-register W4A16/W8A16 dequantization (`quantized_gemm.cpp`)
-    using `v_bfe_u32` to cut memory bandwidth demand by 75%.
-  * Tiling: Balanced Stripe Partitioning (`tiling.cpp`) to prevent dual-channel
-    DDR5 bank conflicts across the 12 physical CUs.
-- Layer 4 (Hardware Substrate): `plugins/backend/amd/direct/rdna3/` writes directly
-  to `/dev/kfd` AQL ring buffers and user-space MMIO doorbells (0 syscalls).
+Execution flows through decoupled layers, and the layer that actually launches a kernel is not
+always the layer the naming suggests:
+- Layer 1 (Compatibility): `plugins/compat/cuda/` presents standard `libcuda.so.1` and
+  `libcublas.so` C ABIs. The managed provider routes launches either in-process through the KFD
+  bridge or across the daemon boundary, and the neutral `mf_gemm_descriptor_t` contract is defined
+  in `contracts/operator/` but is currently populated and discarded rather than carried.
+- Layer 2 (Compiler): `compiler/core/` owns Kernel IR, the artifact cache and reference helpers.
+  The Kernel IR is a scalar PTX-flavored ISA: it neither expresses nor compiles the shipped GPU
+  kernels, and there is no graph-transform or epilogue-fusion pass. Treat it as a verification and
+  caching facility, not as the code generator for RDNA3 kernels.
+- Layer 3 (Operator contracts): `operators/core/` carries the registry, tiling and scheduling
+  arithmetic, and `operators/targets/amd_rdna3/` holds executor stubs that validate arguments and
+  return success without computing. These are specification and planning surfaces: nothing in the
+  launch path consumes them yet.
+- Layer 4 (Kernel library and substrate): the kernels that actually execute are OpenCL sources in
+  `plugins/backend/amd/direct/rdna3/src/*.cl`, precompiled into a gfx1103 code object and launched
+  by the direct execution route in `services/metafluxd/` over `/dev/kfd` AQL ring buffers with
+  user-space doorbell writes. Prefill uses double-buffered WMMA ping-pong GEMM, decode uses Split-K
+  GEMV, and quantized dequantization runs in-register with W4A16/W8A16 paths.
 
-## Elimination of Transitional Hooks
+Work on a kernel therefore lands in the `.cl` sources and the direct execution route unless the
+objective explicitly re-homes it.
 
-The temporary `LD_PRELOAD` interposition hook (`libmetaflux_accel.so` formerly under
-`benchmark/llama.cpp`) was strictly an early diagnostic testbed and has been
-completely eliminated and purged from the repository. All product qualification
-and benchmark efforts target unmodified binaries linking standard `libcuda.so` /
-`libcublas.so`.
+## Transitional Hooks and the Diagnostic Harness
+
+The product path is the compatibility layer: stock clients reach the substrate through
+`libcuda.so.1` and `libcublas.so` from `plugins/compat/cuda/`, with no `LD_PRELOAD` interposition.
+
+`benchmark/llama.cpp/` carries an interposition harness that is a **diagnostic test vehicle only**,
+committed so that its behaviour is reviewable while the native route is completed. It is not a
+product surface, it must exercise the same GPU routes as the native path, and it retires once the
+native route carries the verified token stream. Its current M<16 decode bypass to the CPU backend is
+an open defect tracked by work-item-0.1.7.2, not a supported configuration.
+
+No CPU compute may remain inside a GPU execution route: a fallback that silently computes on the CPU
+while reporting GPU success masks a dead device path and is treated as a correctness defect.

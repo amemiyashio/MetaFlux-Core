@@ -37,3 +37,12 @@ CUDA Driver API provider successfully initializes KFD queues, launches kernel di
 - **Numerical Parity**: Verified 100% numerical parity against reference CPU models across all target matrix shapes ($4096 \times 4096 \times 4096$, $4096 \times 11008 \times 4096$, $4096 \times 4096 \times 11008$, and $8192^3$) with `max_rel_err = 0 <= 1e-3`.
 - **Pure GPU Hardware Acceleration**: Dispatched via native AMDGPU RDNA3 KFD Direct MMIO doorbell queue (`gfx1103`) without intermediate CPU compute fallbacks or transitional preload hooks.
 - **Sustained Throughput**: 9.8 - 11.1 TFLOP/s sustained throughput across quantized W4A16 GEMM operations.
+
+## Delivery Notes
+
+The declared work of this item is delivered with the evidence above, recorded across three accepted
+iterations of `lane-cuda-driver-quantized-pipeline`. Formal closure remains a Batch acceptance act.
+
+Its prefill path is the prerequisite input of work-item-0.1.7.2. The cuBLAS-side completion it
+originally carried moved to work-item-0.1.7.2, whose decode route also removes the CPU compute
+paths that the parity evidence above does not cover.

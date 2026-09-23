@@ -6,42 +6,61 @@ status: Active
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.1.4.0, milestone-0.1.5.0, milestone-0.1.6.0]
 areas: [compat.cuda, backend.amdgpu_rdna3_kfd_direct, driver, operators, performance]
-updated: 2026-09-23
+updated: 2026-09-24
 ---
 
-# milestone-0.1.7.0: Native CUDA Driver & Quantized Operator Full Integration
+# milestone-0.1.7.0: Full-GPU Transparent Execution on the Radeon 780M
 
 ## Outcome
 
-Achieve transparent, unmodified accelerator execution by integrating the native CUDA compatibility
-layer (`plugins/compat/cuda/` of `libcuda.so.1` and `libcublas.so`) directly with the AMD Radeon 780M APU
-(gfx1103) hardware-accelerated quantized compute substrate over `/dev/kfd` HSA ring queues,
-automatically activating on-chip W4A16/W8A16 dequantization without application-level modification or LD_PRELOAD.
+Unmodified accelerator applications execute their complete workload on the physical AMD Radeon 780M
+APU (gfx1103) through the MetaFlux execution substrate: prefill and decode both dispatch to native
+quantized kernels over `/dev/kfd` HSA queues, and no CPU compute path, padded-tile shortcut or
+interposition bypass remains anywhere in the chain. The reference client is stock `llama.cpp`
+serving Qwen2.5-7B-Instruct Q4_K_M, which must return correct text with a decode rate above the
+pure-CPU baseline.
 
 ## Scope
 
 Included:
-- **Direct CUDA Driver Hot-Path**: Route standard CUDA Driver API memory registrations and kernel launch requests into zero-syscall KFD HSA user-space queues.
-- **cuBLAS / cuBLASLt Quantized GEMV Integration**: Map cuBLAS matrix multiplication descriptors directly to native AMD RDNA3 WMMA and Split-K quantized dequantization kernels.
-- **Unmodified Application Verification**: Run official PyTorch and llama.cpp (compiled with standard CUDA support) on physical AMD 780M hardware with zero source changes or ad-hoc interposition.
-- **Numerical Parity**: Verify bit-exact and within-tolerance numerical consistency across FP16 and INT4/INT8 formats against reference CPU/CUDA executions.
+- **GPU decode path**: M<=4 quantized projections dispatch to the native Split-K GEMV kernels
+  rather than being padded to a 256-row WMMA tile, so decode costs scale with tokens, not tiles.
+- **Zero CPU compute**: every CPU fallback inside a GPU execution route is removed, including the
+  small-GEMM fallback in the direct execution route and the M<16 bypass in the diagnostic harness.
+- **Native route qualification**: stock clients reach the substrate through `libcuda.so.1` and
+  `libcublas.so` in `plugins/compat/cuda/`, not through `LD_PRELOAD` interposition.
+- **Measured evidence**: prefill and decode throughput, launch latency and numerical parity are
+  recorded as reproducible measurement artifacts rather than prose claims.
 
 Excluded:
 - Application-level model fine-tuning or quantization retraining.
-- Temporary `LD_PRELOAD` interposition hacks (confined strictly to diagnostic benchmarks).
+- cuBLASLt surface breadth beyond the profiles exercised by the verified client corpora.
 
 ## Decisions to Close
 
-- None (governed by decision-0074).
+- None (governed by decision-0075).
 
 ## Workstreams
 
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
-| [work-item-0.1.7.1](work/work-item-0.1.7.1-cuda-driver-quantized-pipeline.md) | Active | Native KFD HSA queue submission on CUDA Driver API hot-path |
-| [work-item-0.1.7.2](work/work-item-0.1.7.2-cublas-quantized-gemv-dispatch.md) | Queued | cuBLAS/cuBLASLt descriptor translation to native quantized kernels |
-| [work-item-0.1.7.3](work/work-item-0.1.7.3-unmodified-client-verification.md) | Queued | Unmodified PyTorch & llama.cpp end-to-end execution on physical 780M |
+| [work-item-0.1.7.1](work/work-item-0.1.7.1-cuda-driver-quantized-pipeline.md) | Active | Native KFD HSA queue submission on the driver hot-path |
+| [work-item-0.1.7.2](work/work-item-0.1.7.2-cublas-quantized-gemv-dispatch.md) | Active | GPU decode GEMV route and cuBLAS descriptor translation |
+| [work-item-0.1.7.3](work/work-item-0.1.7.3-unmodified-client-verification.md) | Queued | Full-GPU end-to-end qualification of unmodified clients |
+
+## Delivery Notes
+
+- **work-item-0.1.7.1** delivered its declared work with recorded parity and throughput evidence;
+  its formal closure remains a Batch acceptance act and no further iterations are allocated to it
+  under this objective. Its native queue hot path and measurement artifacts are prerequisites of
+  work-item-0.1.7.2.
+- The diagnostic interposition harness under `benchmark/llama.cpp/` is a test vehicle only. It must
+  run the same GPU routes as the native path, and it retires once the native route carries the
+  verified token stream.
 
 ## Definition of Done
 
-milestone-0.1.7.0 is complete when unmodified stock client binaries (PyTorch CUDA and llama.cpp with CUDA backend) execute natively through `libcuda.so` / `libcublas.so` on the AMD Radeon 780M APU, achieving hardware-accelerated token generation with on-chip quantization and passing 100% green test regression.
+milestone-0.1.7.0 is complete when a stock `llama.cpp` binary linked against the MetaFlux
+compatibility providers serves Qwen2.5-7B-Instruct Q4_K_M with correct output, every prefill and
+decode projection executes on gfx1103, no CPU GEMM or bypass dispatch occurs in the execution log,
+the recorded decode rate exceeds the pure-CPU baseline, and the regression suite is green.
