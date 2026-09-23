@@ -77,6 +77,18 @@ replaced a guess with evidence:
    four adjacent columns per thread makes each weight read a 16-byte vector and
    each activation read a 16-byte vector shared by those four columns.
 
+Two further measurements from the multi-threaded accuracy work:
+
+- **The pure-CPU baseline is thread-count independent**: it prints the same
+  continuation with one compute thread and with twelve, so it is a valid
+  reference for the GPU path.
+- **Lossless f16 weights give exact multi-thread parity.** With `MF_F16_COL=1`
+  the harness reproduces the CPU token stream at twelve threads as well, which
+  locates the drift in the weight quantization rather than in the f16 activation
+  representation. That mode is correct but not yet fast (0.3 against 7.4-8.2
+  tokens/s), because f16 weights cost four times the nibble representation and
+  its kernel is not tuned; making the precise path fast is the remaining work.
+
 Two findings worth keeping:
 
 - **A nibble kernel alone changed nothing** (4.7 against 4.5 tokens/s) because the

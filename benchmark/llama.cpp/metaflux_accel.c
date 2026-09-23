@@ -55,6 +55,7 @@ typedef void (*dequant_row_fn)(const void* x, float* y, int64_t k);
 typedef void (*forward_mul_mat_fn)(void* params, void* tensor);
 
 #define MF_GROUP_SIZE 128U
+
 #define MF_ROW_TILE 128U
 #define MF_GEMV_THREADS 256U
 #define MF_MAX_WEIGHT_CACHE 384
@@ -168,8 +169,10 @@ static uint64_t g_nibble_kernel = 0;
 static uint64_t g_nibble_nt_kernel = 0;
 static uint64_t g_nibble_x4_kernel = 0;
 static uint64_t g_stream_kernel = 0;
+static uint64_t g_f16_col_kernel = 0;
 static bool g_nibble_mode = false;
 static bool g_nibble_nt_mode = false;
+static bool g_f16_col_mode = false;
 static uint64_t g_reduce_kernel = 0;
 static uint32_t g_reduce_lds = 0;
 static void* g_partials_cpu = NULL;
@@ -625,9 +628,12 @@ static void init_accel(void) {
                 g_nibble_nt_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_nt_split_k");
                 g_nibble_x4_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_x4_split_k");
                 g_stream_kernel = mf_kfd_bridge_get_kernel_object("mf_stream_probe_u32");
-                fprintf(stderr, "[MetaFlux-780M] extra code object %s: nibble=%llu x4=%llu stream=%llu\n",
+                g_f16_col_kernel = mf_kfd_bridge_get_kernel_object("gemv_w16a16_x4_col_split_k");
+                fprintf(stderr,
+                        "[MetaFlux-780M] extra code object %s: nibble=%llu x4=%llu f16col=%llu stream=%llu\n",
                         extra, (unsigned long long)g_nibble_kernel,
                         (unsigned long long)g_nibble_x4_kernel,
+                        (unsigned long long)g_f16_col_kernel,
                         (unsigned long long)g_stream_kernel);
             }
         }
@@ -649,6 +655,14 @@ static void init_accel(void) {
                                     : ((g_wmma_kernel != 0) && (g_gemv_kernel != 0));
         g_nibble_mode = (g_nibble_kernel != 0) && !g_f16_weights;
         g_nibble_nt_mode = false;
+        /* Lossless f16 weights make the multi-threaded token stream match the
+         * CPU baseline, but they cost four times the nibble representation, so
+         * they are opt-in rather than the default. */
+        {
+            const char* f16_col = getenv("MF_F16_COL");
+            g_f16_col_mode = (g_f16_col_kernel != 0) && !g_f16_weights &&
+                             f16_col != NULL && f16_col[0] != '0';
+        }
     }
 
     if (g_stream_kernel != 0 && getenv("MF_STREAM_TEST") != NULL) {
@@ -790,6 +804,15 @@ static void fill_nibble_column(const float* values, uint32_t k, uint32_t n, uint
     }
 }
 
+/* f16 weights, one output column per contiguous run of k values. */
+static void fill_f16_column(const float* values, uint32_t k, uint32_t n, uint32_t col,
+                            uint16_t* packed) {
+    uint16_t* column = packed + (size_t)col * k;
+    for (uint32_t i = 0; i < k; ++i) {
+        column[i] = f32_to_f16_bits(values[i]);
+    }
+}
+
 static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, uint32_t n) {
     void* src_data = src0->data;
     for (size_t i = 0; i < g_weight_cache_count; ++i) {
@@ -814,10 +837,12 @@ static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, ui
     entry.n = n;
     entry.type = src0->type;
 
-    const size_t b_bytes = g_f16_weights ? ((size_t)k * n * sizeof(uint16_t))
+    const size_t b_bytes = (g_f16_col_mode || g_f16_weights) ? ((size_t)k * n * sizeof(uint16_t))
                           : g_nibble_mode ? ((size_t)(k / 8U) * n * sizeof(uint32_t))
                                           : ((size_t)(k / 4U) * n * sizeof(uint32_t));
-    const size_t scale_bytes = g_f16_weights ? 0U : ((size_t)(k / MF_GROUP_SIZE) * n * sizeof(uint16_t));
+    const size_t scale_bytes = (g_f16_col_mode || g_f16_weights)
+        ? 0U
+        : ((size_t)(k / MF_GROUP_SIZE) * n * sizeof(uint16_t));
     if (!gpu_alloc(b_bytes, &entry.b_cpu, &entry.b_va) ||
         (scale_bytes != 0U && !gpu_alloc(scale_bytes, &entry.scales_cpu, &entry.scales_va))) {
         if (entry.b_cpu != NULL) {
@@ -872,7 +897,9 @@ static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, ui
                 }
             }
         }
-        if (g_f16_weights) {
+        if (g_f16_col_mode) {
+            fill_f16_column(row, k, n, col, (uint16_t*)entry.b_cpu);
+        } else if (g_f16_weights) {
             uint16_t* half = (uint16_t*)entry.b_cpu;
             for (uint32_t t2 = 0; t2 < k; ++t2) {
                 half[(size_t)t2 * n + col] = f32_to_f16_bits(row[t2]);
@@ -1277,7 +1304,7 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         const char* value = getenv("MF_WMMA_MIN_M");
         wmma_min_m = (value != NULL) ? atol(value) : 16;
     }
-    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode && !g_nibble_nt_mode;
+    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode && !g_nibble_nt_mode && !g_f16_col_mode;
     const uint32_t tiled_m = use_wmma ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
 
     struct WeightEntry* weight = weight_entry(src0, k, n);
@@ -1353,7 +1380,7 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         /* Split-K decode: more workgroups hide the memory latency that a narrow
          * row would otherwise expose, and the partials are reduced in place. */
         const uint32_t split_k = choose_split_k(n, k);
-        const uint32_t columns_per_thread = g_nibble_x4_kernel != 0 ? 4U : 1U;
+        const uint32_t columns_per_thread = (g_nibble_x4_kernel != 0 || g_f16_col_kernel != 0) ? 4U : 1U;
         const uint32_t gx_gemv = (((n / columns_per_thread) + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
         const uint32_t gx_reduce = ((((n + 3U) / 4U) + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
         if (split_k > 1U && (g_reduce_kernel == 0 || !ensure_partials((size_t)split_k * n * m))) {
@@ -1364,7 +1391,7 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
                 ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float)
                 : g_c_va + (uint64_t)r * n * sizeof(float);
             uint64_t dispatch_id = 0;
-            if (g_f16_weights) {
+            if (g_f16_weights || g_f16_col_mode) {
                 struct GemvF16Args args;
                 memset(&args, 0, sizeof(args));
                 args.c_partial = row_partials;
@@ -1374,7 +1401,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
                 args.k = k;
                 args.split_k = split_k;
                 dispatch_id = mf_kfd_bridge_launch_kernel(
-                    g_gemv_f16_kernel, &args, sizeof(args), gx_gemv, split_k, 1U,
+                    g_f16_col_mode ? g_f16_col_kernel : g_gemv_f16_kernel,
+                    &args, sizeof(args), gx_gemv, split_k, 1U,
                     (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_f16_lds, 1);
             } else {
                 struct GemvW8A16Args args;

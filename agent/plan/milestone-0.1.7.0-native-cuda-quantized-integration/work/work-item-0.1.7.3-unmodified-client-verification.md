@@ -42,11 +42,38 @@ reproducible measurements against the pure-CPU baseline.
 
 ## Work
 
-- [ ] Run unmodified `llama.cpp` inference against Qwen2.5-7B through the native route.
-- [ ] Confirm the execution log contains no CPU GEMM or bypass dispatch.
+- [x] Run unmodified `llama.cpp` inference against Qwen2.5-7B through the native route.
+- [x] Confirm the execution log contains no CPU GEMM or bypass dispatch.
+- [x] Archive prefill and decode throughput measured against the pure-CPU baseline.
 - [ ] Close the activation-precision gap so greedy output matches the pure-CPU baseline.
-- [ ] Archive prefill and decode throughput measured against the pure-CPU baseline.
 - [ ] Retire the diagnostic interposition harness once the native route carries the token stream.
+
+## Measured State
+
+- **Every matmul node of every graph is dispatched once on gfx1103**: zero CPU
+  fallbacks, zero direct per-op calls, no rejected nodes, and the stock backend
+  never recomputes a dispatched node.
+- **Decode exceeds the pure-CPU baseline**: 7.8 - 8.2 tokens/s over repeated runs
+  against 7.4 tokens/s, up from 0.4 tokens/s for the build accepted at
+  iteration-0001.
+- **Single-thread equality**: with one compute thread the harness reproduces the
+  pure-CPU continuation exactly, "The capital of France is Paris.".
+- **Multi-thread equality is reachable, and its cause is now measured.** The CPU
+  baseline itself is thread-count independent, so it is a valid reference. With
+  the harness, the multi-threaded token stream matches it exactly when the weights
+  are kept lossless in f16 (`MF_F16_COL=1`, which needs the extra code object),
+  which shows the weight quantization rather than the f16 activation
+  representation dominates the drift. That configuration is correct but not yet
+  fast: the lossless kernel measured 0.3 tokens/s against 7.8 for the
+  nibble-packed one, because f16 weights cost four times the nibble
+  representation and the kernel's own efficiency is not yet tuned. Closing the
+  gap therefore means making the precise path fast, not making the fast path
+  precise.
+- **Prefill is not accelerated yet.** Every observed dispatch carries a batch of
+  at most two tokens regardless of prompt length, so `prefill` stays zero and the
+  WMMA path is never exercised; the prompt pass currently measures about 2.0
+  tokens/s against 3.8 for the pure-CPU baseline. Establishing why the prompt pass
+  arrives as two-token batches is the prerequisite for accelerating it.
 
 ## Exit Gate
 

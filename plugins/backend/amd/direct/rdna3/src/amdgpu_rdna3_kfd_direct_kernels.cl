@@ -2119,6 +2119,64 @@ void mf_stream_probe_u32(
     }
 }
 
+// 16e. Split-K F16 GEMV, Four Output Columns per Thread (M=1 decode phase)
+//
+// The quantized decode kernels carry a weight error of their own. Keeping the
+// weights in f16 removes it at the same cost the byte-per-value kernels pay,
+// provided the weights are laid out so each thread still reads whole vectors:
+// one column's k values are contiguous, so a thread reads a 16-byte vector per
+// column per k octet and shares one activation vector across its four columns.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w16a16_x4_col_split_k(
+    __global float *c_partial,
+    __global const short *a,        // [k] f16 activations
+    __global const short *b_col,    // [n][k] f16 weights, one column per row
+    uint n,
+    uint k,
+    uint split_k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col0 = (__builtin_amdgcn_workgroup_id_x() * 256U + tid) * 4U;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    if (col0 >= n) {
+        return;
+    }
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    const __global short *row_a = b_col + (ulong)(col0 + 0U) * (ulong)k;
+    const __global short *row_b = b_col + (ulong)(col0 + 1U) * (ulong)k;
+    const __global short *row_c = b_col + (ulong)(col0 + 2U) * (ulong)k;
+    const __global short *row_d = b_col + (ulong)(col0 + 3U) * (ulong)k;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint k_base = k_start; k_base < k_end; k_base += 8U) {
+        const short8 av = *(__global const short8 *)(a + k_base);
+        const short8 w0 = *(__global const short8 *)(row_a + k_base);
+        const short8 w1 = (col0 + 1U < n) ? *(__global const short8 *)(row_b + k_base) : (short8)(0);
+        const short8 w2 = (col0 + 2U < n) ? *(__global const short8 *)(row_c + k_base) : (short8)(0);
+        const short8 w3 = (col0 + 3U < n) ? *(__global const short8 *)(row_d + k_base) : (short8)(0);
+
+        #pragma unroll
+        for (uint s = 0; s < 8U; ++s) {
+            const float avf = (float)as_half((ushort)av[s]);
+            acc0 += avf * (float)as_half((ushort)w0[s]);
+            acc1 += avf * (float)as_half((ushort)w1[s]);
+            acc2 += avf * (float)as_half((ushort)w2[s]);
+            acc3 += avf * (float)as_half((ushort)w3[s]);
+        }
+    }
+
+    if (col0 + 0U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 0U] = acc0;
+    if (col0 + 1U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 1U] = acc1;
+    if (col0 + 2U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 2U] = acc2;
+    if (col0 + 3U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 3U] = acc3;
+}
+
 // 17. Native RDNA3 WMMA W8A16 GEMM with On-Chip Dequantization (128x128 tile)
 static inline __attribute__((always_inline))
 void gemm_wmma_w8a16_128_core(
