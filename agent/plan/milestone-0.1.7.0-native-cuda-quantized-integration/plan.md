@@ -57,6 +57,11 @@ Excluded:
 - The diagnostic interposition harness under `benchmark/llama.cpp/` is a test vehicle only. It must
   run the same GPU routes as the native path, and it retires once the native route carries the
   verified token stream.
+- **epoch-0051 route.** The Batch operation that refused the iteration-0002 checkpoint is closed by
+  this Epoch: the checkpoint carried an empty verification plan, and acceptance requires the
+  candidate's receipt to hold the executed results of a declared check plan. The lane re-delivers the
+  same verified dispatch under its standard plan (harness build, agent-state, skill-routing); the
+  checkpoint itself stays in history as a committed state, not as an accepted slice.
 
 ## Definition of Done
 

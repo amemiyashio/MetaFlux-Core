@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0050",
+  "epoch": "epoch-0051",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -29,7 +29,7 @@
       "id": "lane-gpu-client-native-route",
       "work_item": "work-item-0.1.7.3",
       "iteration": "iteration-0002",
-      "outcome": "Carry the verified client token stream through the native compatibility layer and move the remaining CPU-side operators onto the repository's kernels.",
+      "outcome": "Re-deliver the verified non-matmul operator dispatch under the lane's standard check plan so Batch acceptance advances it, then carry the client token stream through the native compatibility layer and move the remaining CPU-side operators (RoPE, attention, GLU) onto the repository's kernels.",
       "status": "planned",
       "depends_on": [],
       "acceptance": [

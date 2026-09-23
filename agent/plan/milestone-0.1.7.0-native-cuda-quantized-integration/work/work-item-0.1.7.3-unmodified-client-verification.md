@@ -37,7 +37,7 @@ reproducible measurements against the pure-CPU baseline.
    activations. Greedy output therefore diverges from the f32 CPU baseline after a few tokens, and
    chat-templated prompts diverge at the first token. Closing that gap is this work item's job: the
    token stream must match the CPU baseline, not merely be alive.
-4. **Archived Measurements**: Prefill and decode rates, plus launch latency, are recorded as
+7. **Archived Measurements**: Prefill and decode rates, plus launch latency, are recorded as
    artifacts beside this work item with the exact build and model identity.
 
 ## Work
@@ -51,16 +51,24 @@ reproducible measurements against the pure-CPU baseline.
       (`libcuda.so.1` / `libcublas.so`) instead of the diagnostic interposition
       harness. Measured: the client build in use calls neither library, so the
       native route needs a client built against the MetaFlux providers, which is
-      the milestone's remaining Definition-of-Done item.
+      the milestone's remaining Definition-of-Done item. This is the only
+      acceptance condition of this work item that no measured configuration
+      satisfies yet.
 - [ ] Dispatch the remaining CPU-side operators to the repository's kernels.
       Measured on a 958-node graph: `RMS_NORM` 57, `ADD` 140, `MUL` 57, `ROPE` 56,
       `FLASH_ATTN_EXT` 28, `GLU` 28 nodes still run in the stock CPU passes while
-      only the 197 matmul nodes reach the GPU. The repository's `rmsnorm_f32` and
-      `elementwise_{add,mul}_f32` signatures match those nodes, but llama.cpp's
-      tensors are plain host allocations the device cannot read: enabling the
-      dispatch faults the queue, so a buffer-registration path has to come first.
-      The dispatch is implemented and gated behind `MF_GPU_OPS`; it stays off
-      until registration exists.
+      only the 197 matmul nodes reach the GPU. Progress: `rmsnorm_f32` and
+      `elementwise_{add,mul}_f32` now dispatch through the repository's kernels.
+      The host-allocation cause is closed by
+      `mf_kfd_bridge_register_host_range()`, which pins a caller-owned host range
+      with `hsa_amd_memory_lock` and caches the device address by `(ptr, len)`, so
+      a tensor is registered once and reused by every graph execution. Verified at
+      `-t 1` on Qwen2.5-7B Q4_K_M: 513 norm and 1495 elementwise nodes dispatch
+      with `rejected=0` and `direct_calls=0` and the run still reproduces "The
+      capital of France is Paris.". Remaining: `ROPE` (56), `FLASH_ATTN_EXT` (28)
+      and `GLU` (28) nodes per decode graph, which need their own layout
+      correspondence before they can dispatch. The elementwise families stay behind
+      `MF_GPU_OPS` until the overlap guard covers every layout llama.cpp produces.
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
 
@@ -94,6 +102,26 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
+- **Non-matmul operators dispatch, and the node accounting is exact.** The
+  RMSNorm and elementwise families run through the repository's kernels over
+  registered host ranges. With every family enabled the `-t 1` run dispatches 513
+  norm and 1495 elementwise nodes, rejects none, makes no direct per-op call and
+  reproduces the reference continuation exactly; each family alone also
+  reproduces it (add 1092, mul 403, ew 1495 nodes). Rate is parity within
+  run-to-run spread (8.8-9.3 tokens/s against 8.3-9.7 with the dispatch disabled
+  and 4.0 for the pure-CPU baseline), because these operators are small enough
+  that one dispatch each costs what the CPU work cost. One defect found while
+  verifying is recorded because it silently invalidated the first attempt: a node
+  whose dispatch was rejected after the structural match had already been passed
+  by the graph walk, so the stock pass never computed it and it vanished from the
+  graph while the dispatch counters stayed healthy.
+- **A delivery must carry executed checks to be accepted.** The iteration that
+  committed this dispatch was delivered as an incremental checkpoint with an empty
+  verification plan, and Batch acceptance refused it with "Missing actual
+  candidate verification receipt": acceptance requires the candidate's
+  verification receipt to contain the results of the check plan executed at its
+  own revision. Checkpoints remain valid committed states, but the slice that is
+  to be accepted must be delivered under a check plan.
 - **Exactness and speed are mutually exclusive on this hardware, measured.**
   The multi-threaded token stream matches the CPU baseline only with lossless
   weights, and two independent lossless paths were measured: the harness's own
