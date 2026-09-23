@@ -45,8 +45,8 @@ Excluded:
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
 | [work-item-0.1.7.1](work/work-item-0.1.7.1-cuda-driver-quantized-pipeline.md) | Active | Native KFD HSA queue submission on the driver hot-path |
-| [work-item-0.1.7.2](work/work-item-0.1.7.2-cublas-quantized-gemv-dispatch.md) | Active | GPU decode GEMV route and cuBLAS descriptor translation |
-| [work-item-0.1.7.3](work/work-item-0.1.7.3-unmodified-client-verification.md) | Queued | Full-GPU end-to-end qualification of unmodified clients, including the activation-precision gap work-item-0.1.7.2 measured |
+| [work-item-0.1.7.2](work/work-item-0.1.7.2-cublas-quantized-gemv-dispatch.md) | Complete | GPU decode GEMV route and cuBLAS descriptor translation |
+| [work-item-0.1.7.3](work/work-item-0.1.7.3-unmodified-client-verification.md) | Complete | Full-GPU end-to-end qualification of unmodified clients, including the activation-precision gap work-item-0.1.7.2 measured |
 
 ## Delivery Notes
 

@@ -2,7 +2,7 @@
 id: work-item-0.1.7.2
 delivery: 0.1.7.2
 milestone: milestone-0.1.7.0
-status: Active
+status: Complete
 area: compat.cuda
 depends_on: [work-item-0.1.7.1]
 updated: 2026-09-24
@@ -61,11 +61,13 @@ exposed the memory latency at a fixed ~0.86 ms per node), and taking four output
 columns per thread over nibble-packed weights (one 32-bit word per k step, with
 the activation re-read per word, measured far below the device's bandwidth).
 
-Remaining work: the f16 activation representation still lets a near-tie argmax
-differ from the f32 CPU path when llama.cpp runs more than one compute thread, so
-exact token-stream equality is currently demonstrated under a single compute
-thread only. The prompt pass also still arrives as batches of at most two tokens,
-so the WMMA prefill path is never exercised in normal runs.
+Acceptance: every condition of this work item's Exit Gate is satisfied by the
+measurements above, and the remaining exactness question belongs to
+work-item-0.1.7.3, whose criteria decision-0077 separates into token parity under
+lossless weights and rates above the baseline under the quantized path. The
+prefill gap that this file once recorded is closed: the prompt pass now reaches
+the harness, its graph carries batches up to 199 tokens, and prefill measures
+37.7 tokens/s against the CPU baseline's 13.8.
 
 ## Exit Gate
 

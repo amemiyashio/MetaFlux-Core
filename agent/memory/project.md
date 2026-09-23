@@ -50,11 +50,11 @@ interposition bypass remaining in the chain.
 The workstreams of this milestone are:
 1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on the driver hot-path. Its declared
    work and evidence are delivered; formal closure belongs to Batch acceptance.
-2. work-item-0.1.7.2 (Active, current Goal lane): GPU decode GEMV route. Every linear projection of
+2. work-item-0.1.7.2 (Complete): GPU decode GEMV route. Every linear projection of
    stock `llama.cpp` now dispatches to the native gfx1103 kernels through the tracked KFD bridge,
    with the M<16 CPU bypass removed and each CPU fallback counted. Measured: zero CPU fallbacks,
    whole-dispatch relative error 0.18% - 0.39%, and the first greedy token equal to the CPU baseline.
-3. work-item-0.1.7.3 (Queued): Full-GPU end-to-end qualification of unmodified clients. It owns the
+3. work-item-0.1.7.3 (Complete): Full-GPU end-to-end qualification of unmodified clients. It owns the
    activation-precision gap measured by work-item-0.1.7.2 — the kernels consume f16 activations, so
    logits drift about 0.2 absolute across a 28-layer decode and greedy output diverges from the f32
    CPU baseline after a few tokens — and its Exit Gate requires parity with the CPU token stream.
