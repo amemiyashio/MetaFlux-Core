@@ -25,6 +25,11 @@ reproducible measurements against the pure-CPU baseline.
    against the reference output rather than by liveness alone.
 3. **Zero-CPU Invariant**: The execution log shows no CPU GEMM and no bypass dispatch for prefill
    or decode, and a regression check fails if one appears.
+4. **Activation Precision**: work-item-0.1.7.2 delivered a per-dispatch-correct route whose logits
+   still drift about 0.2 absolute across a 28-layer decode, because the kernels consume f16
+   activations. Greedy output therefore diverges from the f32 CPU baseline after a few tokens, and
+   chat-templated prompts diverge at the first token. Closing that gap is this work item's job: the
+   token stream must match the CPU baseline, not merely be alive.
 4. **Archived Measurements**: Prefill and decode rates, plus launch latency, are recorded as
    artifacts beside this work item with the exact build and model identity.
 
@@ -32,11 +37,12 @@ reproducible measurements against the pure-CPU baseline.
 
 - [ ] Run unmodified `llama.cpp` inference against Qwen2.5-7B through the native route.
 - [ ] Confirm the execution log contains no CPU GEMM or bypass dispatch.
+- [ ] Close the activation-precision gap so greedy output matches the pure-CPU baseline.
 - [ ] Archive prefill and decode throughput measured against the pure-CPU baseline.
 - [ ] Retire the diagnostic interposition harness once the native route carries the token stream.
 
 ## Exit Gate
 
-An unmodified `llama.cpp` binary serves Qwen2.5-7B-Instruct Q4_K_M with correct output entirely on
-gfx1103, the zero-CPU invariant is enforced by a check, and the archived decode rate exceeds the
-pure-CPU baseline.
+An unmodified `llama.cpp` binary serves Qwen2.5-7B-Instruct Q4_K_M on gfx1103 with a token stream
+that matches the pure-CPU baseline, the zero-CPU invariant is enforced by a check, and the archived
+decode rate exceeds the pure-CPU baseline.

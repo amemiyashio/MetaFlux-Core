@@ -47,14 +47,20 @@ physical AMD Radeon 780M APU (gfx1103) through `/dev/kfd` HSA queues, with prefi
 dispatching to native quantized kernels and no CPU compute path, padded-tile shortcut or
 interposition bypass remaining in the chain.
 
-The active workstreams are:
+The workstreams of this milestone are:
 1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on the driver hot-path. Its declared
    work and evidence are delivered; formal closure belongs to Batch acceptance.
-2. work-item-0.1.7.2 (Active): GPU decode GEMV route and cuBLAS descriptor translation. Single- and
-   few-token projections dispatch to the native Split-K quantized GEMV kernels instead of a padded
-   256-row WMMA tile, and every CPU fallback and M<16 bypass is removed.
-3. work-item-0.1.7.3 (Queued): Full-GPU end-to-end qualification of unmodified clients, enforcing
-   the zero-CPU invariant and archiving prefill and decode throughput against the pure-CPU baseline.
+2. work-item-0.1.7.2 (Active, current Goal lane): GPU decode GEMV route. Every linear projection of
+   stock `llama.cpp` now dispatches to the native gfx1103 kernels through the tracked KFD bridge,
+   with the M<16 CPU bypass removed and each CPU fallback counted. Measured: zero CPU fallbacks,
+   whole-dispatch relative error 0.18% - 0.39%, and the first greedy token equal to the CPU baseline.
+3. work-item-0.1.7.3 (Queued): Full-GPU end-to-end qualification of unmodified clients. It owns the
+   activation-precision gap measured by work-item-0.1.7.2 — the kernels consume f16 activations, so
+   logits drift about 0.2 absolute across a 28-layer decode and greedy output diverges from the f32
+   CPU baseline after a few tokens — and its Exit Gate requires parity with the CPU token stream.
+
+Only a dependency-ready lane is declared in the Goal: a lane whose dependency is still unmet stays in
+this plan and re-enters the Goal once its dependency is integrated.
 
 ## Execution Architecture
 

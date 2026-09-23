@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0046",
+  "epoch": "epoch-0047",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -17,27 +17,12 @@
       "work_item": "work-item-0.1.7.2",
       "iteration": "iteration-0001",
       "outcome": "Route M<=4 quantized decode projections to the native split-K GEMV kernels on gfx1103 instead of padding them to a WMMA tile, and remove the CPU decode bypass from the execution chain.",
-      "status": "active",
+      "status": "planned",
       "depends_on": [],
       "acceptance": [
         "Dispatch decode GEMV straight to the native split-K quantized kernels without M padding.",
         "Remove every M<16 CPU bypass from the harness and the execution routes.",
         "Record decode latency and throughput measured on gfx1103."
-      ]
-    },
-    {
-      "id": "lane-zero-cpu-execution-invariant",
-      "work_item": "work-item-0.1.7.3",
-      "iteration": "iteration-0002",
-      "outcome": "Qualify the full-GPU chain end to end: a stock llama.cpp token stream produced entirely on gfx1103 with the zero-CPU invariant observable and the decode rate above the pure-CPU baseline.",
-      "status": "planned",
-      "depends_on": [
-        "lane-gpu-decode-gemv"
-      ],
-      "acceptance": [
-        "Stock llama.cpp returns correct text for a Qwen2.5-7B prompt through the MetaFlux native route.",
-        "No CPU GEMM or bypass dispatch appears in the execution log for either prefill or decode.",
-        "Measured decode rate exceeds the pure-CPU baseline and the measurement is archived."
       ]
     }
   ]
