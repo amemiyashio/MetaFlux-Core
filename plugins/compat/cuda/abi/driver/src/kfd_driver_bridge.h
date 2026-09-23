@@ -21,6 +21,9 @@ void mf_kfd_bridge_shutdown(void);
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
 
+/* Loads an additional code object searched after the embedded kernel blob */
+int mf_kfd_bridge_load_extra_code_object(const char* path);
+
 /* Kernel object symbol resolution */
 uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name);
 

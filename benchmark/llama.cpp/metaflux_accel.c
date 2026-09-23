@@ -164,6 +164,8 @@ static uint32_t g_wmma_f16_lds = 0;
 static uint32_t g_gemv_f16_lds = 0;
 static uint64_t g_wmma_kernel = 0;
 static uint64_t g_gemv_kernel = 0;
+static uint64_t g_nibble_kernel = 0;
+static bool g_nibble_mode = false;
 static uint64_t g_reduce_kernel = 0;
 static uint32_t g_reduce_lds = 0;
 static void* g_partials_cpu = NULL;
@@ -607,6 +609,14 @@ static void init_accel(void) {
         const char* format = getenv("MF_HARNESS_WEIGHTS");
         g_f16_weights = (format != NULL && strcmp(format, "f16") == 0);
     }
+    {
+        const char* extra = getenv("MF_NIBBLE_KERNEL");
+        if (extra != NULL && extra[0] != '\0' && mf_kfd_bridge_init() == 0) {
+            if (mf_kfd_bridge_load_extra_code_object(extra) == 0) {
+                g_nibble_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_split_k");
+            }
+        }
+    }
     if (mf_kfd_bridge_init() == 0) {
         if (g_f16_weights) {
             g_wmma_f16_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_128");
@@ -622,6 +632,7 @@ static void init_accel(void) {
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
         g_gpu_ready = g_f16_weights ? ((g_wmma_f16_kernel != 0) && (g_gemv_f16_kernel != 0))
                                     : ((g_wmma_kernel != 0) && (g_gemv_kernel != 0));
+        g_nibble_mode = (g_nibble_kernel != 0) && !g_f16_weights;
     }
 
     fprintf(stderr, "\n================================================================================\n");
@@ -675,6 +686,36 @@ static void fill_packed_row(const float* values, uint32_t k, uint32_t n, uint32_
     }
 }
 
+/* Nibble packing: two signed 4-bit values per byte, offset by 8 so the nibble
+ * stays unsigned, with one f16 scale per group as before. */
+static void fill_nibble_row(const float* values, uint32_t k, uint32_t n, uint32_t col,
+                            uint32_t* packed, uint16_t* scales) {
+    for (uint32_t g = 0; g < k / MF_GROUP_SIZE; ++g) {
+        const uint32_t base = g * MF_GROUP_SIZE;
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < MF_GROUP_SIZE; ++i) {
+            const float magnitude = fabsf(values[base + i]);
+            if (magnitude > max_abs) {
+                max_abs = magnitude;
+            }
+        }
+        const float scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
+        scales[(size_t)g * n + col] = f32_to_f16_bits(scale);
+
+        for (uint32_t i = 0; i < MF_GROUP_SIZE; i += 8) {
+            uint32_t word = 0;
+            for (uint32_t p = 0; p < 8; ++p) {
+                long quantized = lroundf(values[base + i + p] / scale);
+                if (quantized > 7) quantized = 7;
+                if (quantized < -8) quantized = -8;
+                const uint32_t nibble = (uint32_t)(quantized + 8) & 0x0FU;
+                word |= nibble << (4U * p);
+            }
+            packed[(size_t)((base + i) / 8U) * n + col] = word;
+        }
+    }
+}
+
 static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, uint32_t n) {
     void* src_data = src0->data;
     for (size_t i = 0; i < g_weight_cache_count; ++i) {
@@ -700,7 +741,8 @@ static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, ui
     entry.type = src0->type;
 
     const size_t b_bytes = g_f16_weights ? ((size_t)k * n * sizeof(uint16_t))
-                                        : ((size_t)(k / 4U) * n * sizeof(uint32_t));
+                          : g_nibble_mode ? ((size_t)(k / 8U) * n * sizeof(uint32_t))
+                                          : ((size_t)(k / 4U) * n * sizeof(uint32_t));
     const size_t scale_bytes = g_f16_weights ? 0U : ((size_t)(k / MF_GROUP_SIZE) * n * sizeof(uint16_t));
     if (!gpu_alloc(b_bytes, &entry.b_cpu, &entry.b_va) ||
         (scale_bytes != 0U && !gpu_alloc(scale_bytes, &entry.scales_cpu, &entry.scales_va))) {
@@ -761,6 +803,8 @@ static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, ui
             for (uint32_t t2 = 0; t2 < k; ++t2) {
                 half[(size_t)t2 * n + col] = f32_to_f16_bits(row[t2]);
             }
+        } else if (g_nibble_mode) {
+            fill_nibble_row(row, k, n, col, packed, scales);
         } else {
             fill_packed_row(row, k, n, col, packed, scales);
         }
@@ -1157,7 +1201,7 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         const char* value = getenv("MF_WMMA_MIN_M");
         wmma_min_m = (value != NULL) ? atol(value) : 16;
     }
-    const bool use_wmma = (int)m >= (int)wmma_min_m;
+    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode;
     const uint32_t tiled_m = use_wmma ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
 
     struct WeightEntry* weight = weight_entry(src0, k, n);
@@ -1267,8 +1311,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
                 args.split_k = split_k;
                 args.group_size = MF_GROUP_SIZE;
                 dispatch_id = mf_kfd_bridge_launch_kernel(
-                    g_gemv_kernel, &args, sizeof(args), gx_gemv, split_k, 1U,
-                    (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_lds, 1);
+                    g_nibble_mode ? g_nibble_kernel : g_gemv_kernel, &args, sizeof(args),
+                    gx_gemv, split_k, 1U, (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_lds, 1);
             }
             dispatched = dispatch_id != 0;
             if (dispatched) {

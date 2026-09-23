@@ -72,6 +72,20 @@ guessed:
 - The prompt pass still arrives as small batches: every observed dispatch has
   `m <= 2` regardless of prompt length, so `prefill` stays zero and the WMMA
   path is not exercised in normal runs.
+- Halving the weight volume does not help, which locates the real limit. A
+  nibble-packed decode kernel (`gemv_w4a16_nibble_split_k`, added to the tracked
+  kernel library and compiled by `build_accel.sh` into a second code object that
+  the bridge loads on request) reproduces the CPU continuation exactly under a
+  single compute thread and halves the packed weight footprint to 3.25 GB, yet
+  measured 4.7 tokens/s against 4.5 for the byte-per-value kernel. The kernel
+  therefore is not limited by how many bytes it reads: it reads the weight one
+  k step at a time, each step a row stride away from the last, so DRAM row
+  locality is poor and only about a third of the streaming bandwidth is reached.
+  Restaging the weights into LDS in contiguous tiles is the next step.
+
+Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
+decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,
+`MF_HARNESS_WEIGHTS` and `MF_HARNESS_PASSTHROUGH` expose the other knobs.
 
 ## Invocation
 

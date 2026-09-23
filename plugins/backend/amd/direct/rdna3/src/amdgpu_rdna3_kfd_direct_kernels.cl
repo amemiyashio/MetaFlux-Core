@@ -1877,6 +1877,88 @@ void gemm_wmma_w4a16(
     gemm_wmma_w4a16_128_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b);
 }
 
+// 16b. Split-K W4A16 GEMV with Nibble-Packed Weights (M=1 decode phase)
+//
+// The byte-per-value GEMV kernels read one byte per weight, so a decode token
+// still moves the full int8 weight volume. Packing two signed 4-bit values per
+// byte halves that traffic while keeping the same per-group f16 scales.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_nibble_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint n,
+    uint k,
+    uint split_k,
+    uint group_size) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    __local _Float16 lds_a[1024];
+
+    float acc = 0.0f;
+
+    for (uint chunk_start = k_start; chunk_start < k_end; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k_end) ? next_chunk : k_end;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        const uint a_base_idx = chunk_start + tid * 4U;
+        if (a_base_idx + 3U < chunk_end) {
+            *(__local short4*)(&lds_a[tid * 4U]) = *(__global const short4*)(a + a_base_idx);
+        } else {
+            #pragma unroll
+            for (uint p = 0; p < 4U; ++p) {
+                uint a_idx = a_base_idx + p;
+                lds_a[tid * 4U + p] = (a_idx < chunk_end) ? *(__global const _Float16*)(a + a_idx) : 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            for (uint g_start = chunk_start; g_start < chunk_end; g_start += group_size) {
+                const uint g_end = (g_start + group_size < chunk_end) ? (g_start + group_size) : chunk_end;
+                const uint g_len = g_end - g_start;
+                const uint g_words = (g_len + 7U) / 8U;
+
+                const ulong s_idx = (group_size > 0U) ?
+                    ((ulong)(g_start / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+                float sc = (scales != 0) ? (float)(*(__global const _Float16*)(scales + s_idx)) : 1.0f;
+
+                float g_acc = 0.0f;
+
+                for (uint gw = 0; gw < g_words; ++gw) {
+                    const uint cur_k = g_start + gw * 8U;
+                    const ulong b_idx = (ulong)(cur_k / 8U) * (ulong)n + (ulong)col;
+                    const uint packed_val = b_packed[b_idx];
+                    const uint elem_base = cur_k - chunk_start;
+
+                    #pragma unroll
+                    for (uint nib = 0; nib < 8U; ++nib) {
+                        if (cur_k + nib < k && elem_base + nib < chunk_len) {
+                            const int value = (int)((packed_val >> (nib * 4U)) & 0x0FU) - 8;
+                            g_acc += (float)lds_a[elem_base + nib] * (float)value;
+                        }
+                    }
+                }
+                acc += g_acc * sc;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        c_partial[(ulong)split_idx * (ulong)n + (ulong)col] = acc;
+    }
+}
+
 // 17. Native RDNA3 WMMA W8A16 GEMM with On-Chip Dequantization (128x128 tile)
 static inline __attribute__((always_inline))
 void gemm_wmma_w8a16_128_core(

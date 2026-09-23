@@ -71,6 +71,18 @@ target.write_text(
 print(f"    {size} bytes -> {target}")
 PY
 
+KERNEL_SOURCE="$REPO_ROOT/plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl"
+NIBBLE_BLOB="$BUILD_DIR/kernels_nibble.hsaco"
+CLANG_RAW="$(find /nix/store -maxdepth 4 -name 'clang-22' -type f 2>/dev/null | head -n 1)"
+if [ -n "$CLANG_RAW" ] && [ -f "$KERNEL_SOURCE" ]; then
+  echo "=== Compiling the kernel library (nibble decode kernel) ==="
+  "$CLANG_RAW" -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa -mcpu=gfx1103 -O3 \
+    -Xclang -finclude-default-header -c "$KERNEL_SOURCE" -o "$NIBBLE_BLOB" 2>/dev/null
+  if [ -f "$NIBBLE_BLOB" ]; then
+    echo "    $NIBBLE_BLOB"
+  fi
+fi
+
 echo "=== Building MetaFlux 780M full-GPU harness ==="
 echo "    HSA headers : $HSA_INCLUDE"
 echo "    HSA runtime : $HSA_LIB_DIR"

@@ -156,6 +156,7 @@ int mf_kfd_bridge_init(void) {
   }
   close(kfd_fd);
 
+  (void)0;
   /* Try multiple DSO names for ROCm runtime */
   const char* lib_candidates[] = {
       "libhsa-runtime64.so.1",
@@ -287,6 +288,59 @@ int mf_kfd_bridge_init(void) {
 
   s_kfd_active = 1;
   return 0;
+}
+
+/* Additional code objects supplied at runtime, kept separate from the embedded
+ * blob so a caller can exercise kernels that are not part of it. */
+static hsa_executable_t s_extra_executable = {0};
+
+int mf_kfd_bridge_load_extra_code_object(const char* path) {
+  if (!s_kfd_active || path == NULL) {
+    return -1;
+  }
+  FILE* stream = fopen(path, "rb");
+  if (stream == NULL) {
+    return -1;
+  }
+  if (fseek(stream, 0, SEEK_END) != 0) {
+    fclose(stream);
+    return -1;
+  }
+  const long size = ftell(stream);
+  if (size <= 0) {
+    fclose(stream);
+    return -1;
+  }
+  rewind(stream);
+  void* image = malloc((size_t)size);
+  if (image == NULL) {
+    fclose(stream);
+    return -1;
+  }
+  const size_t read_bytes = fread(image, 1, (size_t)size, stream);
+  fclose(stream);
+  if (read_bytes != (size_t)size) {
+    free(image);
+    return -1;
+  }
+
+  hsa_code_object_reader_t reader = {0};
+  hsa_status_t status =
+      s_fn.code_object_reader_create_from_memory(image, (size_t)size, &reader);
+  if (status == HSA_STATUS_SUCCESS) {
+    status = s_fn.executable_create_alt(
+        HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &s_extra_executable);
+    if (status == HSA_STATUS_SUCCESS) {
+      status = s_fn.executable_load_agent_code_object(
+          s_extra_executable, s_gpu_agent, reader, NULL, NULL);
+      if (status == HSA_STATUS_SUCCESS) {
+        (void)s_fn.executable_freeze(s_extra_executable, NULL);
+      }
+    }
+    (void)s_fn.code_object_reader_destroy(reader);
+  }
+  free(image);
+  return status == HSA_STATUS_SUCCESS ? 0 : -1;
 }
 
 void mf_kfd_bridge_shutdown(void) {
@@ -429,6 +483,12 @@ static int resolve_kernel_symbol(const char* symbol_name, hsa_executable_symbol_
   }
   if (st != HSA_STATUS_SUCCESS && target_name != symbol_name) {
     st = s_fn.executable_get_symbol_by_name(s_executable, symbol_name, &s_gpu_agent, out_symbol);
+  }
+  if (st != HSA_STATUS_SUCCESS && s_extra_executable.handle != 0) {
+    st = s_fn.executable_get_symbol_by_name(s_extra_executable, kd_name, &s_gpu_agent, out_symbol);
+    if (st != HSA_STATUS_SUCCESS) {
+      st = s_fn.executable_get_symbol_by_name(s_extra_executable, target_name, &s_gpu_agent, out_symbol);
+    }
   }
   return st == HSA_STATUS_SUCCESS ? 0 : -1;
 }
