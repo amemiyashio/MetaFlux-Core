@@ -1959,6 +1959,166 @@ void gemv_w4a16_nibble_split_k(
     }
 }
 
+// 16c. Split-K W4A16 GEMV over a Column-Major Nibble Layout (M=1 decode phase)
+//
+// The row-major GEMV kernels read one row stride between successive k values, so
+// every 128-byte warp read lands in a different DRAM row and the measured
+// throughput stays near a third of the streaming rate. Storing each output
+// column's weights contiguously lets a thread stream its own column instead,
+// which is the access pattern the bandwidth benchmark exercises.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_nibble_nt_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const uint *b_col,      // [n][k/8] nibble pairs, one column per row
+    __global const short *scales,    // [k/group][n]
+    uint n,
+    uint k,
+    uint split_k,
+    uint group_size) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    float acc = 0.0f;
+
+    if (col < n) {
+        const ulong words_per_column = (ulong)(k / 8U);
+        const __global uint *column = b_col + (ulong)col * words_per_column;
+
+        for (uint g_start = k_start; g_start < k_end; g_start += group_size) {
+            const uint g_end = (g_start + group_size < k_end) ? (g_start + group_size) : k_end;
+            const uint g_words = (g_end - g_start) / 8U;
+
+            const ulong s_idx = (group_size > 0U) ?
+                ((ulong)(g_start / group_size) * (ulong)n + (ulong)col) : (ulong)col;
+            const float sc = (scales != 0) ? (float)(*(__global const _Float16*)(scales + s_idx)) : 1.0f;
+
+            const __global uint *group_words = column + (ulong)(g_start / 8U);
+            float g_acc = 0.0f;
+
+            for (uint w = 0; w < g_words; ++w) {
+                const uint packed_val = group_words[w];
+                const uint k_base = g_start + w * 8U;
+                const _Float16 av0 = *(__global const _Float16*)(a + k_base);
+                (void)av0;
+                #pragma unroll
+                for (uint nib = 0; nib < 8U; ++nib) {
+                    const int value = (int)((packed_val >> (nib * 4U)) & 0x0FU) - 8;
+                    g_acc += (float)(*(__global const _Float16*)(a + k_base + nib)) * (float)value;
+                }
+            }
+            acc += g_acc * sc;
+        }
+    }
+
+    if (col < n) {
+        c_partial[(ulong)split_idx * (ulong)n + (ulong)col] = acc;
+    }
+}
+
+// 16d. Split-K W4A16 GEMV, Four Output Columns per Thread (M=1 decode phase)
+//
+// Reading one 32-bit weight word per k step leaves a thread with a single load
+// in flight and re-reads the activation for every word, which measures far
+// below the streaming bandwidth this device reaches on the same memory. Taking
+// four adjacent columns per thread makes each weight read a 16-byte vector and
+// each activation read a 16-byte vector shared by those four columns, so the
+// load count per weight byte drops by an order of magnitude.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_nibble_x4_split_k(
+    __global float *c_partial,
+    __global const short *a,
+    __global const uint *b_packed,   // [(k/8)][n] nibble pairs, row major
+    __global const short *scales,    // [k/group][n]
+    uint n,
+    uint k,
+    uint split_k,
+    uint group_size) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col0 = (__builtin_amdgcn_workgroup_id_x() * 256U + tid) * 4U;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_y();
+
+    if (col0 >= n) {
+        return;
+    }
+
+    const uint k_per_split = (k + split_k - 1U) / split_k;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = (k_start + k_per_split < k) ? (k_start + k_per_split) : k;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint g_start = k_start; g_start < k_end; g_start += group_size) {
+        const uint g_end = (g_start + group_size < k_end) ? (g_start + group_size) : k_end;
+
+        const __global _Float16 *group_scales =
+            (__global const _Float16 *)(scales + (ulong)(g_start / group_size) * (ulong)n + (ulong)col0);
+        float sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f;
+        if (scales != 0) {
+            sc0 = (float)group_scales[0];
+            sc1 = (col0 + 1U < n) ? (float)group_scales[1] : 0.0f;
+            sc2 = (col0 + 2U < n) ? (float)group_scales[2] : 0.0f;
+            sc3 = (col0 + 3U < n) ? (float)group_scales[3] : 0.0f;
+        }
+
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+
+        for (uint k_base = g_start; k_base < g_end; k_base += 8U) {
+            const uint4 weights = *(__global const uint4 *)(b_packed + (ulong)(k_base / 8U) * (ulong)n + (ulong)col0);
+            const uint4 acts = *(__global const uint4 *)(a + k_base);
+
+            #pragma unroll
+            for (uint s = 0; s < 8U; ++s) {
+                /* acts holds eight halves as four 32-bit words, two halves each */
+                const uint act_word = (s < 2U) ? acts.x : (s < 4U) ? acts.y
+                                     : (s < 6U) ? acts.z : acts.w;
+                const uint half_bits = (act_word >> ((s & 1U) * 16U)) & 0xFFFFU;
+                const _Float16 hv = as_half((ushort)half_bits);
+                const float av = (float)hv;
+                g0 += av * (float)((int)((weights.x >> (4U * s)) & 0x0FU) - 8);
+                g1 += av * (float)((int)((weights.y >> (4U * s)) & 0x0FU) - 8);
+                g2 += av * (float)((int)((weights.z >> (4U * s)) & 0x0FU) - 8);
+                g3 += av * (float)((int)((weights.w >> (4U * s)) & 0x0FU) - 8);
+            }
+        }
+
+        acc0 += g0 * sc0;
+        acc1 += g1 * sc1;
+        acc2 += g2 * sc2;
+        acc3 += g3 * sc3;
+    }
+
+    if (col0 + 0U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 0U] = acc0;
+    if (col0 + 1U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 1U] = acc1;
+    if (col0 + 2U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 2U] = acc2;
+    if (col0 + 3U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 3U] = acc3;
+}
+
+// Diagnostic streaming probe: measures the read bandwidth this device reaches
+// over the same buffers the decode kernels read, with no dequantization work.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void mf_stream_probe_u32(
+    __global const uint *src,
+    __global uint *sink,
+    uint words_per_thread) {
+    const uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    uint acc = 0;
+    const ulong base = (ulong)gid * (ulong)words_per_thread;
+    for (uint i = 0; i < words_per_thread; ++i) {
+        acc ^= src[base + i];
+    }
+    if (acc == 0xDEADBEEFU) {
+        sink[0] = acc;
+    }
+}
+
 // 17. Native RDNA3 WMMA W8A16 GEMM with On-Chip Dequantization (128x128 tile)
 static inline __attribute__((always_inline))
 void gemm_wmma_w8a16_128_core(

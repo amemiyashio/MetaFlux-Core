@@ -165,7 +165,11 @@ static uint32_t g_gemv_f16_lds = 0;
 static uint64_t g_wmma_kernel = 0;
 static uint64_t g_gemv_kernel = 0;
 static uint64_t g_nibble_kernel = 0;
+static uint64_t g_nibble_nt_kernel = 0;
+static uint64_t g_nibble_x4_kernel = 0;
+static uint64_t g_stream_kernel = 0;
 static bool g_nibble_mode = false;
+static bool g_nibble_nt_mode = false;
 static uint64_t g_reduce_kernel = 0;
 static uint32_t g_reduce_lds = 0;
 static void* g_partials_cpu = NULL;
@@ -611,9 +615,20 @@ static void init_accel(void) {
     }
     {
         const char* extra = getenv("MF_NIBBLE_KERNEL");
+        if (extra != NULL && extra[0] != '\0') {
+            fprintf(stderr, "[MetaFlux-780M] loading extra code object: %s (bridge=%d)\n",
+                    extra, mf_kfd_bridge_init());
+        }
         if (extra != NULL && extra[0] != '\0' && mf_kfd_bridge_init() == 0) {
             if (mf_kfd_bridge_load_extra_code_object(extra) == 0) {
                 g_nibble_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_split_k");
+                g_nibble_nt_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_nt_split_k");
+                g_nibble_x4_kernel = mf_kfd_bridge_get_kernel_object("gemv_w4a16_nibble_x4_split_k");
+                g_stream_kernel = mf_kfd_bridge_get_kernel_object("mf_stream_probe_u32");
+                fprintf(stderr, "[MetaFlux-780M] extra code object %s: nibble=%llu x4=%llu stream=%llu\n",
+                        extra, (unsigned long long)g_nibble_kernel,
+                        (unsigned long long)g_nibble_x4_kernel,
+                        (unsigned long long)g_stream_kernel);
             }
         }
     }
@@ -633,8 +648,38 @@ static void init_accel(void) {
         g_gpu_ready = g_f16_weights ? ((g_wmma_f16_kernel != 0) && (g_gemv_f16_kernel != 0))
                                     : ((g_wmma_kernel != 0) && (g_gemv_kernel != 0));
         g_nibble_mode = (g_nibble_kernel != 0) && !g_f16_weights;
+        g_nibble_nt_mode = false;
     }
 
+    if (g_stream_kernel != 0 && getenv("MF_STREAM_TEST") != NULL) {
+        const size_t bytes = 64u * 1024u * 1024u;
+        void* src_cpu = NULL;
+        void* sink_cpu = NULL;
+        uint64_t src_va = 0;
+        uint64_t sink_va = 0;
+        if (gpu_alloc(bytes, &src_cpu, &src_va) && gpu_alloc(4096, &sink_cpu, &sink_va)) {
+            memset(src_cpu, 0x5A, bytes);
+            struct { uint64_t src; uint64_t sink; uint32_t words_per_thread; } args;
+            memset(&args, 0, sizeof(args));
+            args.src = src_va;
+            args.sink = sink_va;
+            const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("mf_stream_probe_u32");
+            for (uint32_t wpt = 1; wpt <= 64; wpt *= 8) {
+                const uint64_t items = (bytes / 4u) / wpt;
+                const uint32_t gx = (uint32_t)(((items + 255u) / 256u) * 256u);
+                args.words_per_thread = wpt;
+                (void)mf_kfd_bridge_launch_kernel(g_stream_kernel, &args, sizeof(args), gx, 1, 1, 256, 1, 1, lds, 1);
+                const double start = now_seconds();
+                for (int i = 0; i < 5; ++i) {
+                    (void)mf_kfd_bridge_launch_kernel(g_stream_kernel, &args, sizeof(args), gx, 1, 1, 256, 1, 1, lds, 1);
+                }
+                const double seconds = (now_seconds() - start) / 5.0;
+                fprintf(stderr, "[MetaFlux-780M] stream probe: words/thread=%-3u grid=%-8u %.6f s %.1f GB/s\n",
+                        wpt, gx, seconds, (double)bytes / 1e9 / seconds);
+            }
+            fflush(stderr);
+        }
+    }
     fprintf(stderr, "\n================================================================================\n");
     fprintf(stderr, ">>> MetaFlux full-GPU inference harness (tracked KFD bridge) <<<\n");
     fprintf(stderr, "    Target           : AMD Radeon 780M (gfx1103) via /dev/kfd AQL queues\n");
@@ -712,6 +757,35 @@ static void fill_nibble_row(const float* values, uint32_t k, uint32_t n, uint32_
                 word |= nibble << (4U * p);
             }
             packed[(size_t)((base + i) / 8U) * n + col] = word;
+        }
+    }
+}
+
+/* Column-major nibble packing: one output column's k values occupy a
+ * contiguous run of (k/8) words, so a thread streams its own column. */
+static void fill_nibble_column(const float* values, uint32_t k, uint32_t n, uint32_t col,
+                               uint32_t* packed, uint16_t* scales) {
+    uint32_t* column = packed + (size_t)col * (k / 8U);
+    for (uint32_t g = 0; g < k / MF_GROUP_SIZE; ++g) {
+        const uint32_t base = g * MF_GROUP_SIZE;
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < MF_GROUP_SIZE; ++i) {
+            const float magnitude = fabsf(values[base + i]);
+            if (magnitude > max_abs) {
+                max_abs = magnitude;
+            }
+        }
+        const float scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
+        scales[(size_t)g * n + col] = f32_to_f16_bits(scale);
+        for (uint32_t i = 0; i < MF_GROUP_SIZE; i += 8) {
+            uint32_t word = 0;
+            for (uint32_t p = 0; p < 8; ++p) {
+                long quantized = lroundf(values[base + i + p] / scale);
+                if (quantized > 7) quantized = 7;
+                if (quantized < -8) quantized = -8;
+                word |= ((uint32_t)(quantized + 8) & 0x0FU) << (4U * p);
+            }
+            column[(base + i) / 8U] = word;
         }
     }
 }
@@ -803,6 +877,8 @@ static struct WeightEntry* weight_entry(struct ggml_tensor* src0, uint32_t k, ui
             for (uint32_t t2 = 0; t2 < k; ++t2) {
                 half[(size_t)t2 * n + col] = f32_to_f16_bits(row[t2]);
             }
+        } else if (g_nibble_nt_mode) {
+            fill_nibble_column(row, k, n, col, packed, scales);
         } else if (g_nibble_mode) {
             fill_nibble_row(row, k, n, col, packed, scales);
         } else {
@@ -1201,7 +1277,7 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         const char* value = getenv("MF_WMMA_MIN_M");
         wmma_min_m = (value != NULL) ? atol(value) : 16;
     }
-    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode;
+    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode && !g_nibble_nt_mode;
     const uint32_t tiled_m = use_wmma ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
 
     struct WeightEntry* weight = weight_entry(src0, k, n);
@@ -1277,7 +1353,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         /* Split-K decode: more workgroups hide the memory latency that a narrow
          * row would otherwise expose, and the partials are reduced in place. */
         const uint32_t split_k = choose_split_k(n, k);
-        const uint32_t gx_gemv = ((n + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
+        const uint32_t columns_per_thread = g_nibble_x4_kernel != 0 ? 4U : 1U;
+        const uint32_t gx_gemv = (((n / columns_per_thread) + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
         const uint32_t gx_reduce = ((((n + 3U) / 4U) + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
         if (split_k > 1U && (g_reduce_kernel == 0 || !ensure_partials((size_t)split_k * n * m))) {
             dispatched = false;
@@ -1311,8 +1388,12 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
                 args.split_k = split_k;
                 args.group_size = MF_GROUP_SIZE;
                 dispatch_id = mf_kfd_bridge_launch_kernel(
-                    g_nibble_mode ? g_nibble_kernel : g_gemv_kernel, &args, sizeof(args),
-                    gx_gemv, split_k, 1U, (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_lds, 1);
+                    (g_nibble_mode && g_nibble_x4_kernel != 0) ? g_nibble_x4_kernel
+                                     : (g_nibble_nt_mode ? g_nibble_nt_kernel
+                                     : (g_nibble_mode ? g_nibble_kernel : g_gemv_kernel)),
+                    &args, sizeof(args), gx_gemv, split_k, 1U,
+                    (uint16_t)MF_GEMV_THREADS, 1U, 1U,
+                    g_nibble_nt_mode ? 0U : g_gemv_lds, 1);
             }
             dispatched = dispatch_id != 0;
             if (dispatched) {

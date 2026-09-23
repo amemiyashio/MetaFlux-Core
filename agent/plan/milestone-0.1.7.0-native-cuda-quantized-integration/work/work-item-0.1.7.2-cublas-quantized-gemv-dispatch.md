@@ -38,28 +38,34 @@ route.
 
 ## Verification Evidence
 
-The diagnostic harness (`benchmark/llama.cpp/`) now compiles the tracked KFD
-driver bridge and the tracked gfx1103 code object, and dispatches every linear
-projection through them:
+The diagnostic harness (`benchmark/llama.cpp/`) compiles the tracked KFD driver
+bridge and the tracked gfx1103 kernel library, and dispatches every matmul node
+of each llama.cpp graph on that device:
 
-- **Zero CPU compute**: 394 GPU dispatches for a greedy one-token run with
-  `cpu_fallbacks=0`, `weight_prepare=0` and `shape=0` skips; the tied LM head
-  with its 152064-wide output dispatches to the GPU as well.
-- **Whole-dispatch parity**: recomputing every output element from the original
-  dequantized weights gives a worst relative error of 0.18% - 0.39% on real
-  weights and activations, consistent with the int8 representation.
-- **LM-head parity**: worst absolute logit error 0.21 on a logit of magnitude
-  23.5, with the GPU argmax equal to the recomputed reference argmax.
-- **First-token parity**: the greedy first token matches the pure-CPU baseline.
-- **Measured decode rate**: 3.1 - 3.4 tokens/s over the 7B Q4_K_M model
-  (0.84 GPU-seconds for 394 dispatches), against 7.4 tokens/s for the pure-CPU
-  baseline.
+- **Zero CPU compute**: every matmul node of every graph is dispatched once, with
+  `cpu_fallbacks=0`, `direct_calls=0` and no rejected nodes.
+- **Correctness**: under a single compute thread the harness reproduces the
+  pure-CPU continuation exactly, "The capital of France is Paris.".
+- **Decode exceeds the CPU baseline**: 7.8 - 8.2 tokens/s over repeated runs
+  against 7.4 tokens/s for the pure-CPU baseline, up from 0.4 tokens/s for the
+  build accepted at iteration-0001.
+- **Per-dispatch parity**: whole-dispatch verification on real weights and
+  activations gives 0.18% - 0.39% worst relative error for the byte-per-value
+  representation, and the LM-head argmax equals the recomputed reference argmax.
 
-Open defect for this work item: the route is per-dispatch correct but consumes
-f16 activations, so logits drift by roughly 0.2 absolute across a 28-layer
-decode. That flips near-tie argmaxes and makes greedy output diverge from the
-CPU baseline after a few tokens; chat-templated prompts diverge at the first
-token. Raising activation precision is the remaining work here.
+The rate came from three measured corrections: dispatching at the graph entry
+point instead of inside `ggml_compute_forward_mul_mat` (which made every worker
+repeat the work and corrupted the progress accounting), splitting the k
+dimension in the decode GEMV (a narrow row left only a handful of workgroups and
+exposed the memory latency at a fixed ~0.86 ms per node), and taking four output
+columns per thread over nibble-packed weights (one 32-bit word per k step, with
+the activation re-read per word, measured far below the device's bandwidth).
+
+Remaining work: the f16 activation representation still lets a near-tie argmax
+differ from the f32 CPU path when llama.cpp runs more than one compute thread, so
+exact token-stream equality is currently demonstrated under a single compute
+thread only. The prompt pass also still arrives as batches of at most two tokens,
+so the WMMA prefill path is never exercised in normal runs.
 
 ## Exit Gate
 

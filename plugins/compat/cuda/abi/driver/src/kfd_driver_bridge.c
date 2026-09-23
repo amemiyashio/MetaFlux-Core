@@ -327,13 +327,19 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
   hsa_code_object_reader_t reader = {0};
   hsa_status_t status =
       s_fn.code_object_reader_create_from_memory(image, (size_t)size, &reader);
-  if (status == HSA_STATUS_SUCCESS) {
+  if (status != HSA_STATUS_SUCCESS) {
+    fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: reader failed (%d)\n", (int)status);
+  } else {
     status = s_fn.executable_create_alt(
         HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &s_extra_executable);
-    if (status == HSA_STATUS_SUCCESS) {
+    if (status != HSA_STATUS_SUCCESS) {
+      fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: executable failed (%d)\n", (int)status);
+    } else {
       status = s_fn.executable_load_agent_code_object(
           s_extra_executable, s_gpu_agent, reader, NULL, NULL);
-      if (status == HSA_STATUS_SUCCESS) {
+      if (status != HSA_STATUS_SUCCESS) {
+        fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: load failed (%d)\n", (int)status);
+      } else {
         (void)s_fn.executable_freeze(s_extra_executable, NULL);
       }
     }

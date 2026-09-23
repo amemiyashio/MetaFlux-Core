@@ -76,8 +76,10 @@ NIBBLE_BLOB="$BUILD_DIR/kernels_nibble.hsaco"
 CLANG_RAW="$(find /nix/store -maxdepth 4 -name 'clang-22' -type f 2>/dev/null | head -n 1)"
 if [ -n "$CLANG_RAW" ] && [ -f "$KERNEL_SOURCE" ]; then
   echo "=== Compiling the kernel library (nibble decode kernel) ==="
+  # -shared is required: a bare -c object carries no kernel descriptors and the
+  # runtime rejects it as an invalid code object.
   "$CLANG_RAW" -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa -mcpu=gfx1103 -O3 \
-    -Xclang -finclude-default-header -c "$KERNEL_SOURCE" -o "$NIBBLE_BLOB" 2>/dev/null
+    -Xclang -finclude-default-header -shared "$KERNEL_SOURCE" -o "$NIBBLE_BLOB" 2>/dev/null
   if [ -f "$NIBBLE_BLOB" ]; then
     echo "    $NIBBLE_BLOB"
   fi

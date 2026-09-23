@@ -42,50 +42,62 @@ load-time work, not per-token compute. No per-token work runs on the CPU.
 ## Measured state
 
 Against stock `llama.cpp` with Qwen2.5-7B-Instruct Q4_K_M on the Radeon 780M,
-with the GPU pinned to its peak performance level (`profile_peak`; at the default
-`auto` the device idles near 900 MHz and every measurement roughly halves):
+with the GPU pinned to `profile_peak` through the repository's host-privilege
+helper (at the default `auto` level the device idles near 900 MHz and every
+measurement roughly halves):
 
-- `-t 1`: the harness reproduces the pure-CPU continuation exactly
-  ("The capital of France is Paris.") with every matmul dispatched on gfx1103.
-- `-t 12`: 4.5 tokens/s with zero CPU fallbacks and one dispatch per node;
-  the reference build of this file dispatched twelve times per node and managed
-  0.4 tokens/s. The pure-CPU baseline reaches 7.4 tokens/s.
+- **Decode now exceeds the pure-CPU baseline**: 7.8 - 8.2 tokens/s over repeated
+  runs against the baseline's 7.4 tokens/s, with zero CPU fallbacks and one
+  dispatch per node.
+  The reference build of this file dispatched twelve times per node and managed
+  0.4 tokens/s.
+- **Correctness**: under a single compute thread the harness reproduces the
+  pure-CPU continuation exactly, "The capital of France is Paris.", with every
+  matmul node dispatched on gfx1103.
 - Whole-dispatch verification on real weights and activations: worst relative
-  error 0.18% - 0.39%, consistent with the int8 weight representation.
+  error 0.18% - 0.39% for the byte-per-value representation, consistent with
+  int8.
 - LM-head verification: worst absolute logit error 0.21 on a logit of magnitude
   23.5, with the GPU argmax equal to the recomputed reference argmax.
 
-Why the decode rate is still below the CPU baseline, measured rather than
-guessed:
+The decode path reached that rate through three measured steps, each of which
+replaced a guess with evidence:
 
-- A decode token reads 6.5 GB of weights at the int8 representation. The split-K
-  GEMV kernels reach about 27 GB/s on this machine (split_k 4 and 8 are equal
-  best; 16 and 32 are worse), against 82 GB/s measured by the repository's own
-  memory-bandwidth benchmark on the same path. The kernels, not the memory,
-  bound the throughput.
-- The pure-CPU baseline reads 4.36 GB per token because GGML's Q4_K packs 4.5
-  bits per weight, so it needs roughly half the traffic to go the same distance.
-- Closing the gap therefore needs a nibble-packed decode kernel. The repository's
-  `gemv_w4a16_split_k` stores one byte per value despite its name, so it saves
-  nothing, and its nibble-packed `gemm_wmma_w4a16` only applies to tile-sized M
-  (padding a single token to 128 rows was measured at 1.1 tokens/s).
-- The prompt pass still arrives as small batches: every observed dispatch has
-  `m <= 2` regardless of prompt length, so `prefill` stays zero and the WMMA
-  path is not exercised in normal runs.
-- Halving the weight volume does not help, which locates the real limit. A
-  nibble-packed decode kernel (`gemv_w4a16_nibble_split_k`, added to the tracked
-  kernel library and compiled by `build_accel.sh` into a second code object that
-  the bridge loads on request) reproduces the CPU continuation exactly under a
-  single compute thread and halves the packed weight footprint to 3.25 GB, yet
-  measured 4.7 tokens/s against 4.5 for the byte-per-value kernel. The kernel
-  therefore is not limited by how many bytes it reads: it reads the weight one
-  k step at a time, each step a row stride away from the last, so DRAM row
-  locality is poor and only about a third of the streaming bandwidth is reached.
-  Restaging the weights into LDS in contiguous tiles is the next step.
+1. **Graph-level dispatch.** Computing inside `ggml_compute_forward_mul_mat` made
+   every worker thread repeat the same dispatch and corrupted results through the
+   per-node progress accounting. The harness now interposes the CPU backend's
+   graph entry point, dispatches each matmul node once, and marks it a no-op for
+   the stock pass (restoring the op afterwards so a reused graph is not skipped).
+2. **Split-K decode.** A narrow row produced only a handful of workgroups and
+   left the memory latency exposed, at a fixed ~0.86 ms per node. Splitting the k
+   dimension with `split_k_reduce` removed that fixed cost.
+3. **Four output columns per thread on nibble-packed weights.** The byte-per-
+   value kernel read one 32-bit word per k step and re-read the activation for
+   every word, which measured far below the bandwidth this device reaches. Taking
+   four adjacent columns per thread makes each weight read a 16-byte vector and
+   each activation read a 16-byte vector shared by those four columns.
+
+Two findings worth keeping:
+
+- **A nibble kernel alone changed nothing** (4.7 against 4.5 tokens/s) because the
+  first nibble kernel kept the same one-word-per-k-step load pattern; halving the
+  bytes does not help when loads, not bytes, are the limit. The benefit appears
+  only once the load count per weight byte drops with it.
+- **A kernel built with `clang -c` cannot be loaded**: the runtime rejects it as
+  an invalid code object (HSA status 4112) because a bare object carries no
+  kernel descriptors. `build_accel.sh` therefore links with `-shared`, which is
+  what the repository's own kernel library was built with.
 
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,
-`MF_HARNESS_WEIGHTS` and `MF_HARNESS_PASSTHROUGH` expose the other knobs.
+`MF_HARNESS_WEIGHTS` and `MF_HARNESS_PASSTHROUGH` expose the other knobs. A
+streaming probe (`MF_STREAM_TEST=1`) measures the read bandwidth this device
+reaches over the same buffers the decode kernels use.
+
+Open items: the prompt pass still arrives as batches of at most two tokens, so
+the WMMA prefill path is never exercised in normal runs, and the f16 activation
+representation still lets a near-tie argmax differ from the f32 CPU path when
+llama.cpp runs more than one compute thread (work-item-0.1.7.3).
 
 ## Invocation
 
