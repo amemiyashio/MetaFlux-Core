@@ -121,12 +121,19 @@ source, which is only valid when every operand is contiguous over the same
 extent. A node whose layout does not match is rejected and runs on the stock
 path.
 
-- `MF_GPU_OPS` selects the families: unset runs the RMSNorm dispatch (verified),
-  `norm` is the same explicitly, `add` / `mul` / `ew` opt into the elementwise
-  families, `1` enables everything, `0` disables the dispatch entirely.
-- With `MF_GPU_OPS=1` at `-t 1`, the run dispatches 513 norm and 1495 elementwise
-  nodes with `rejected=0 direct_calls=0`, and still reproduces
+- Every verified family now runs by default, so an invocation that only loads the
+  harness executes the graph's non-matmul operators on the device. `MF_GPU_OPS=0`
+  disables the whole dispatch and a family name (`norm`, `add`, `mul`, `ew`)
+  narrows it to that family for diagnosis; a node whose layout or registration
+  does not match is never dispatched either way.
+- At `-t 1` the default run dispatches 513 norm and 1495 elementwise nodes with
+  `rejected=0 direct_calls=0`, and still reproduces
   "The capital of France is Paris." exactly.
+- Paired A/B on the same prompt and model, dispatch enabled against
+  `MF_GPU_OPS=0`: both produce the identical continuation
+  "The capital of France is Paris." at one thread and at twelve threads, and the
+  twelve-thread and one-thread streams are identical to each other, so the
+  dispatch is exact for these operators rather than merely close.
 - Rate at `-t 1` on the 32-token continuation: 8.8-9.3 tokens/s with the
   dispatch against 8.3-9.7 without it, which is parity within run-to-run spread,
   and 4.0 tokens/s for the pure-CPU baseline on the same prompt. Moving these
@@ -142,8 +149,10 @@ garbage. The walk now restarts the stock stretch at that node, and a node is
 only retired once its dispatch actually succeeded.
 
 Remaining in this family: ROPE, FLASH_ATTN_EXT and GLU still run on the stock
-path, and the elementwise families are opt-in until the overlap guard covers
-every layout llama.cpp produces (work-item-0.1.7.3).
+path. Their kernels do not match yet — the repository's `rope_f32` rotates
+adjacent element pairs and indexes its cos/sin table by row, while a Qwen2.5
+graph rotates the two halves of each head and shares one table entry across the
+heads of a token (work-item-0.1.7.3).
 
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,

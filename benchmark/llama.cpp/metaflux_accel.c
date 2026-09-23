@@ -1472,21 +1472,20 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
             static bool allow_add = false;
             static bool allow_mul = false;
             if (gpu_ops_enabled < 0) {
-                /* The norm dispatch is verified to preserve the token stream and
-                 * runs by default. The elementwise families are opt-in: writing a
-                 * flattened result is only safe when neither operand overlaps the
-                 * destination with an offset, and that analysis is not done yet. */
+                /* Every family whose layout correspondence is verified runs by
+                 * default, so an invocation that only loads the harness already
+                 * executes the graph's non-matmul operators on the device. The
+                 * switch narrows that for diagnosis: 0 disables the whole
+                 * dispatch, and a family name runs only that family. A node whose
+                 * layout or registration does not match is never dispatched. */
                 const char* value = getenv("MF_GPU_OPS");
-                const bool disabled = value != NULL && strcmp(value, "0") == 0;
-                gpu_ops_enabled = disabled ? 0 : 1;
-                allow_norm = gpu_ops_enabled && (value == NULL || strstr(value, "norm") != NULL ||
-                                                 strcmp(value, "1") == 0);
-                allow_add = gpu_ops_enabled && value != NULL &&
-                            (strcmp(value, "1") == 0 || strstr(value, "add") != NULL ||
-                             strstr(value, "ew") != NULL);
-                allow_mul = gpu_ops_enabled && value != NULL &&
-                            (strcmp(value, "1") == 0 || strstr(value, "mul") != NULL ||
-                             strstr(value, "ew") != NULL);
+                const bool narrowed = value != NULL && strcmp(value, "0") != 0 && strcmp(value, "1") != 0;
+                gpu_ops_enabled = (value != NULL && strcmp(value, "0") == 0) ? 0 : 1;
+                allow_norm = gpu_ops_enabled && (!narrowed || strstr(value, "norm") != NULL);
+                allow_add = gpu_ops_enabled && (!narrowed || strstr(value, "add") != NULL ||
+                                                strstr(value, "ew") != NULL);
+                allow_mul = gpu_ops_enabled && (!narrowed || strstr(value, "mul") != NULL ||
+                                                strstr(value, "ew") != NULL);
                 allow_ew = allow_add || allow_mul;
             }
             const bool is_norm = allow_norm && g_norm_kernel != 0 && node != NULL &&

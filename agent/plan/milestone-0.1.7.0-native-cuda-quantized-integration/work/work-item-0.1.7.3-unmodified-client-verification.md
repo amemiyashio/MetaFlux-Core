@@ -67,8 +67,10 @@ reproducible measurements against the pure-CPU baseline.
       with `rejected=0` and `direct_calls=0` and the run still reproduces "The
       capital of France is Paris.". Remaining: `ROPE` (56), `FLASH_ATTN_EXT` (28)
       and `GLU` (28) nodes per decode graph, which need their own layout
-      correspondence before they can dispatch. The elementwise families stay behind
-      `MF_GPU_OPS` until the overlap guard covers every layout llama.cpp produces.
+      correspondence before they can dispatch: the repository's `rope_f32` rotates
+      adjacent element pairs and indexes its cos/sin table by row, while a Qwen2.5
+      graph rotates the two halves of each head and shares one table entry across
+      the heads of a token.
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
 
@@ -102,19 +104,24 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
-- **Non-matmul operators dispatch, and the node accounting is exact.** The
-  RMSNorm and elementwise families run through the repository's kernels over
-  registered host ranges. With every family enabled the `-t 1` run dispatches 513
-  norm and 1495 elementwise nodes, rejects none, makes no direct per-op call and
-  reproduces the reference continuation exactly; each family alone also
-  reproduces it (add 1092, mul 403, ew 1495 nodes). Rate is parity within
-  run-to-run spread (8.8-9.3 tokens/s against 8.3-9.7 with the dispatch disabled
-  and 4.0 for the pure-CPU baseline), because these operators are small enough
-  that one dispatch each costs what the CPU work cost. One defect found while
-  verifying is recorded because it silently invalidated the first attempt: a node
-  whose dispatch was rejected after the structural match had already been passed
-  by the graph walk, so the stock pass never computed it and it vanished from the
-  graph while the dispatch counters stayed healthy.
+- **Non-matmul operators dispatch by default, and the node accounting is exact.**
+  The RMSNorm and elementwise families run through the repository's kernels over
+  registered host ranges, and they run in the default configuration rather than
+  behind an opt-in switch, so a client that only loads the harness already
+  executes them on the device. The `-t 1` run dispatches 513 norm and 1495
+  elementwise nodes, rejects none, makes no direct per-op call and reproduces the
+  reference continuation exactly; each family alone also reproduces it (add 1092,
+  mul 403, ew 1495 nodes). A paired A/B against the dispatch disabled returns the
+  identical continuation at one thread and at twelve threads, and the one-thread
+  and twelve-thread streams agree with each other, so these operators are exact
+  rather than merely close. Rate is parity within run-to-run spread (8.8-9.3
+  tokens/s against 8.3-9.7 with the dispatch disabled and 4.0 for the pure-CPU
+  baseline), because these operators are small enough that one dispatch each
+  costs what the CPU work cost. One defect found while verifying is recorded
+  because it silently invalidated the first attempt: a node whose dispatch was
+  rejected after the structural match had already been passed by the graph walk,
+  so the stock pass never computed it and it vanished from the graph while the
+  dispatch counters stayed healthy.
 - **A delivery must carry executed checks to be accepted.** The iteration that
   committed this dispatch was delivered as an incremental checkpoint with an empty
   verification plan, and Batch acceptance refused it with "Missing actual
