@@ -170,6 +170,12 @@ static uint64_t g_wmma_nibble_kernel = 0;
 static uint64_t g_nibble_nt_kernel = 0;
 static uint64_t g_nibble_x4_kernel = 0;
 static uint64_t g_stream_kernel = 0;
+static uint64_t g_norm_kernel = 0;
+static uint32_t g_norm_lds = 0;
+static uint64_t g_ew_add_kernel = 0;
+static uint64_t g_ew_mul_kernel = 0;
+static uint64_t g_norm_dispatches = 0;
+static uint64_t g_ew_dispatches = 0;
 static uint64_t g_f16_col_kernel = 0;
 static bool g_nibble_mode = false;
 static bool g_nibble_nt_mode = false;
@@ -288,9 +294,11 @@ static void report_summary(void) {
             (unsigned long long)g_skipped_gpu,
             (unsigned long long)g_skipped_weight);
     fprintf(stderr,
-            "[MetaFlux-780M] graph nodes: dispatched=%llu rejected=%llu direct_calls=%llu\n",
+            "[MetaFlux-780M] graph nodes: dispatched=%llu rejected=%llu direct_calls=%llu "
+            "norm=%llu elementwise=%llu\n",
             (unsigned long long)g_graph_dispatches, (unsigned long long)g_graph_rejections,
-            (unsigned long long)g_direct_calls);
+            (unsigned long long)g_direct_calls,
+            (unsigned long long)g_norm_dispatches, (unsigned long long)g_ew_dispatches);
     fprintf(stderr,
             "[MetaFlux-780M] parity probe: checks=%llu max_rel_err=%.4g\n",
             (unsigned long long)g_probe_checks, g_probe_max_rel_error);
@@ -652,6 +660,10 @@ static void init_accel(void) {
         /* The embedded W4A16 WMMA kernel reads the same nibble layout the
          * harness packs, so a batched prompt pass needs no second copy. */
         g_wmma_nibble_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16");
+        g_norm_kernel = mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
+        g_norm_lds = mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
+        g_ew_add_kernel = mf_kfd_bridge_get_kernel_object("elementwise_add_f32");
+        g_ew_mul_kernel = mf_kfd_bridge_get_kernel_object("elementwise_mul_f32");
         g_reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         g_wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
@@ -1113,6 +1125,159 @@ static bool node_is_gpu_mul_mat(struct ggml_tensor* node, struct ggml_tensor** w
 
 static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr);
 
+/* ------------------------------------------------------------------------- *
+ * Non-matmul operators.
+ *
+ * The graph carries RMSNorm, residual add and elementwise multiply nodes whose
+ * layouts the repository's kernels already match. Dispatching them keeps the
+ * CPU backend out of the data path instead of leaving those operators on the
+ * host while only the matmuls run on the GPU.
+ * ------------------------------------------------------------------------- */
+#define MF_OP_ADD 2U
+#define MF_OP_MUL 7U
+#define MF_OP_RMS_NORM 25U
+#define MF_EW_ELEMENTS_PER_THREAD 4U
+
+static void trace_op_family(const char* family, struct ggml_tensor* node, const char* detail) {
+    static int budget = -2;
+    if (budget == -2) {
+        const char* value = getenv("MF_TRACE_OPS");
+        budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (budget <= 0) {
+        return;
+    }
+    budget--;
+    fprintf(stderr, "[MetaFlux-780M] %s: %s\n", family, detail);
+    fflush(stderr);
+}
+
+static bool node_is_gpu_norm(struct ggml_tensor* node, uint32_t* rows, uint32_t* hidden, float* eps) {
+    if (node == NULL || node->op != MF_OP_RMS_NORM || node->src[0] == NULL || node->src[1] == NULL) {
+        return false;
+    }
+    struct ggml_tensor* x = node->src[0];
+    struct ggml_tensor* gamma = node->src[1];
+    if (node->type != 0U || x->type != 0U || gamma->type != 0U) {
+        return false;
+    }
+    if (x->ne[0] <= 0 || x->ne[1] <= 0 || gamma->ne[0] != x->ne[0] || gamma->ne[1] != 1) {
+        return false;
+    }
+    if (node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] || node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    /* the kernels read contiguous rows */
+    if ((size_t)x->nb[1] != (size_t)x->ne[0] * sizeof(float) ||
+        (size_t)node->nb[1] != (size_t)node->ne[0] * sizeof(float) ||
+        (size_t)gamma->nb[0] != sizeof(float)) {
+        return false;
+    }
+    float value = 0.0f;
+    memcpy(&value, &node->op_params[0], sizeof(value));
+    *rows = (uint32_t)x->ne[1];
+    *hidden = (uint32_t)x->ne[0];
+    *eps = value;
+    return true;
+}
+
+static bool node_is_gpu_elementwise(struct ggml_tensor* node, struct ggml_tensor* expected_a,
+                                    struct ggml_tensor* expected_b, uint32_t* elements) {
+    if (node == NULL || node->src[0] == NULL || node->src[1] == NULL) {
+        return false;
+    }
+    if (node->op != expected_a->op) {
+        return false;
+    }
+    const struct ggml_tensor* a = node->src[0];
+    const struct ggml_tensor* b = node->src[1];
+    if (node->type != 0U || a->type != 0U || b->type != 0U) {
+        return false;
+    }
+    if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || node->ne[0] != a->ne[0] || node->ne[1] != a->ne[1]) {
+        return false;
+    }
+    if (a->ne[2] != 1 || a->ne[3] != 1) {
+        return false;
+    }
+    const size_t row_bytes = (size_t)a->ne[0] * sizeof(float);
+    if ((size_t)a->nb[1] != row_bytes || (size_t)b->nb[1] != row_bytes ||
+        (size_t)node->nb[1] != row_bytes) {
+        return false;
+    }
+    *elements = (uint32_t)(a->ne[0] * a->ne[1]);
+    return true;
+}
+
+/* Records a node the stock pass must not recompute. */
+static bool mark_node_skipped(struct ggml_tensor* node) {
+    if (node == NULL || g_marked_count >= MF_MAX_MARKED) {
+        return false;
+    }
+    g_marked_nodes[g_marked_count] = node;
+    g_marked_ops[g_marked_count] = (int32_t)node->op;
+    g_marked_count++;
+    node->op = 0; /* GGML_OP_NONE */
+    return true;
+}
+
+static bool dispatch_gpu_norm(struct ggml_tensor* node) {
+    uint32_t rows = 0;
+    uint32_t hidden = 0;
+    float eps = 0.0f;
+    if (g_norm_kernel == 0 || !node_is_gpu_norm(node, &rows, &hidden, &eps)) {
+        return false;
+    }
+    struct {
+        uint64_t y;
+        uint64_t x;
+        uint64_t gamma;
+        uint32_t rows;
+        uint32_t hidden;
+        float eps;
+        uint32_t pad;
+    } args;
+    memset(&args, 0, sizeof(args));
+    args.y = (uint64_t)(uintptr_t)node->data;
+    args.x = (uint64_t)(uintptr_t)node->src[0]->data;
+    args.gamma = (uint64_t)(uintptr_t)node->src[1]->data;
+    args.rows = rows;
+    args.hidden = hidden;
+    args.eps = eps;
+    (void)hidden;
+    return mf_kfd_bridge_launch_kernel(g_norm_kernel, &args, sizeof(args), rows * 256U, 1U, 1U,
+                                       256U, 1U, 1U, g_norm_lds, 1) != 0;
+}
+
+static bool dispatch_gpu_elementwise(struct ggml_tensor* node) {
+    struct ggml_tensor probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.op = node != NULL ? node->op : 0U;
+    uint32_t elements = 0;
+    if (node == NULL || !node_is_gpu_elementwise(node, &probe, &probe, &elements)) {
+        return false;
+    }
+    const uint64_t kernel = (node->op == MF_OP_ADD) ? g_ew_add_kernel : g_ew_mul_kernel;
+    if (kernel == 0 || elements == 0) {
+        return false;
+    }
+    struct {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b;
+        uint32_t n;
+        uint32_t pad;
+    } args;
+    memset(&args, 0, sizeof(args));
+    args.c = (uint64_t)(uintptr_t)node->data;
+    args.a = (uint64_t)(uintptr_t)node->src[0]->data;
+    args.b = (uint64_t)(uintptr_t)node->src[1]->data;
+    args.n = elements;
+    const uint32_t groups = ((elements / MF_EW_ELEMENTS_PER_THREAD) + 255U) / 256U;
+    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U,
+                                       256U, 1U, 1U, 0U, 1) != 0;
+}
+
 int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
     if (!g_initialized) {
         pthread_mutex_lock(&g_mutex);
@@ -1161,6 +1326,22 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                 }
             }
         }
+        if (getenv("MF_TRACE_OPS") != NULL) {
+            uint32_t op_hist[128];
+            memset(op_hist, 0, sizeof(op_hist));
+            for (int i = 0; i < total; ++i) {
+                const uint32_t op = nodes[i]->op;
+                op_hist[op < 128U ? op : 127U]++;
+            }
+            fprintf(stderr, "[MetaFlux-780M] op histogram:");
+            for (uint32_t op = 0; op < 128U; ++op) {
+                if (op_hist[op] != 0) {
+                    fprintf(stderr, " op%u=%u", op, op_hist[op]);
+                }
+            }
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
         fprintf(stderr, "[MetaFlux-780M] graph nodes=%d mulmats=%d max_m=%u batches:", total, mul_mats, max_m);
         for (int b = 0; b < batch_count; ++b) {
             fprintf(stderr, " %u", batches[b]);
@@ -1178,6 +1359,42 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
         struct ggml_tensor* activation = NULL;
         uint32_t m = 0, n = 0, k = 0;
         if (!node_is_gpu_mul_mat(node, &weight, &activation, &m, &n, &k)) {
+            /* Not a matmul: try the operator families whose layouts the
+             * repository's kernels already match. */
+            /* Opt-in: these kernels need their operand buffers registered for
+             * the GPU first. llama.cpp's tensors are plain host allocations that
+             * the device cannot read, so enabling them without a registration
+             * path faults the queue. */
+            static int gpu_ops_enabled = -1;
+            if (gpu_ops_enabled < 0) {
+                gpu_ops_enabled = (getenv("MF_GPU_OPS") != NULL) ? 1 : 0;
+            }
+            const bool is_norm = gpu_ops_enabled && g_norm_kernel != 0 && node != NULL &&
+                                 node->op == MF_OP_RMS_NORM;
+            const bool is_ew = gpu_ops_enabled && !is_norm && node != NULL &&
+                               (node->op == MF_OP_ADD || node->op == MF_OP_MUL) &&
+                               (g_ew_add_kernel != 0 || g_ew_mul_kernel != 0);
+            if (is_norm || is_ew) {
+                if (batch_length > 0) {
+                    cgraph->nodes = batch;
+                    cgraph->n_nodes = batch_length;
+                    status = real_graph_compute(cgraph, cplan);
+                }
+                const bool dispatched = is_norm ? dispatch_gpu_norm(node) : dispatch_gpu_elementwise(node);
+                if (dispatched && mark_node_skipped(node)) {
+                    if (is_norm) {
+                        g_norm_dispatches++;
+                    } else {
+                        g_ew_dispatches++;
+                    }
+                    batch = nodes + index + 1;
+                    batch_length = 0;
+                    continue;
+                }
+                batch = nodes + index + 1;
+                batch_length = 0;
+                continue;
+            }
             batch_length++;
             continue;
         }

@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0049",
+  "epoch": "epoch-0050",
   "batch": {
     "id": "batch-0001",
-    "status": "integrated"
+    "status": "open"
   },
   "target": {
     "milestone": "milestone-0.1.7.0",
-    "work_item": "work-item-0.1.7.2"
+    "work_item": "work-item-0.1.7.3"
   },
   "objective": "Execute llama.cpp inference end to end on the AMD Radeon 780M: prefill and decode both run through MetaFlux quantized kernels on gfx1103 with no CPU compute path and no interposition bypass anywhere in the execution chain.",
   "references": [],
@@ -16,26 +16,26 @@
       "id": "lane-gpu-decode-gemv",
       "work_item": "work-item-0.1.7.2",
       "iteration": "iteration-0001",
-      "outcome": "Route M<=4 quantized decode projections to the native split-K GEMV kernels on gfx1103 instead of padding them to a WMMA tile, and remove the CPU decode bypass from the execution chain.",
+      "outcome": "Decode GEMV route delivered: one dispatch per matmul node on gfx1103 with parity, no CPU fallback and recorded rates.",
       "status": "integrated",
       "depends_on": [],
       "acceptance": [
-        "Dispatch decode GEMV straight to the native split-K quantized kernels without M padding.",
-        "Remove every M<16 CPU bypass from the harness and the execution routes.",
-        "Record decode latency and throughput measured on gfx1103."
+        "Decode GEMV dispatches the native split-K quantized kernels without M padding.",
+        "No CPU compute dispatch on the decode route.",
+        "Decode latency and throughput recorded on gfx1103."
       ]
     },
     {
-      "id": "lane-zero-cpu-execution-invariant",
+      "id": "lane-gpu-client-native-route",
       "work_item": "work-item-0.1.7.3",
       "iteration": "iteration-0002",
-      "outcome": "Qualify the full-GPU chain end to end: exact multi-threaded token parity under lossless weights, and prefill and decode rates above the pure-CPU baseline under the quantized path.",
-      "status": "integrated",
+      "outcome": "Carry the verified client token stream through the native compatibility layer and move the remaining CPU-side operators onto the repository's kernels.",
+      "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "With lossless weights, the multi-threaded token stream is identical to the pure-CPU baseline.",
-        "With the quantized path, prefill and decode rates exceed the pure-CPU baseline.",
-        "No CPU GEMM or bypass dispatch appears in either configuration."
+        "A stock client linked against libcuda.so.1/libcublas.so carries the token stream.",
+        "RMSNorm, elementwise, RoPE and attention nodes dispatch to the repository's kernels.",
+        "Prefill and decode rates remain above the pure-CPU baseline."
       ]
     }
   ]

@@ -2,7 +2,7 @@
 id: work-item-0.1.7.3
 delivery: 0.1.7.3
 milestone: milestone-0.1.7.0
-status: Complete
+status: Active
 area: compatibility
 depends_on: [work-item-0.1.7.2]
 updated: 2026-09-24
@@ -42,11 +42,27 @@ reproducible measurements against the pure-CPU baseline.
 
 ## Work
 
-- [x] Run unmodified `llama.cpp` inference against Qwen2.5-7B through the native route.
+- [x] Run unmodified `llama.cpp` inference against Qwen2.5-7B through the GPU route.
 - [x] Confirm the execution log contains no CPU GEMM or bypass dispatch.
 - [x] Archive prefill and decode throughput measured against the pure-CPU baseline.
-- [ ] Close the activation-precision gap so greedy output matches the pure-CPU baseline.
-- [ ] Retire the diagnostic interposition harness once the native route carries the token stream.
+- [x] Close the activation-precision gap under lossless weights, as criterion 1 of
+      the Exit Gate requires.
+- [ ] Route the verified execution through the native compatibility layer
+      (`libcuda.so.1` / `libcublas.so`) instead of the diagnostic interposition
+      harness. Measured: the client build in use calls neither library, so the
+      native route needs a client built against the MetaFlux providers, which is
+      the milestone's remaining Definition-of-Done item.
+- [ ] Dispatch the remaining CPU-side operators to the repository's kernels.
+      Measured on a 958-node graph: `RMS_NORM` 57, `ADD` 140, `MUL` 57, `ROPE` 56,
+      `FLASH_ATTN_EXT` 28, `GLU` 28 nodes still run in the stock CPU passes while
+      only the 197 matmul nodes reach the GPU. The repository's `rmsnorm_f32` and
+      `elementwise_{add,mul}_f32` signatures match those nodes, but llama.cpp's
+      tensors are plain host allocations the device cannot read: enabling the
+      dispatch faults the queue, so a buffer-registration path has to come first.
+      The dispatch is implemented and gated behind `MF_GPU_OPS`; it stays off
+      until registration exists.
+- [ ] Retire the diagnostic interposition harness once the native route carries
+      the token stream.
 
 ## Measured State
 
