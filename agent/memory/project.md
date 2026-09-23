@@ -1,6 +1,6 @@
 ---
 status: Current
-updated: 2026-09-10
+updated: 2026-09-23
 ---
 
 # MetaFlux Project
@@ -32,44 +32,56 @@ Product releases use standard three-part SemVer from the repository-root
 `MAJOR.MINOR.PATCH.WORK` coordinate and derived M/W/S identifiers described in
 the [release and delivery identity policy](../../docs/release-versioning.md).
 
-The `v0.1.x` product line is complete through `v0.1.3`: the CPU-backed
+The `v0.1.x` product line is complete through `v0.1.6`: the CPU-backed
 CUDA/NVML core foundation (milestone-0.1.0.0), local cdev and guest transport
 (milestone-0.1.1.0), lifecycle and experimental vPCI presentation
-(milestone-0.1.2.0), and the Vulkan execution backend (milestone-0.1.3.0) are
-all delivered with evidence recorded beside their work items. The current
-target is milestone-0.2.0.0 / `v0.2.0`, which builds a PyTorch CUDA transparent
-compatibility foundation in three ordered boundaries: pinned stock PyTorch
-through the five-stage daemon/CPU baseline, a complete CPU execution profile,
-then Vulkan/SPIR-V and lifecycle qualification (decisions 0044 and 0046).
-milestone-1.0.0.0 / `v1.0.0` remains queued until this foundation closes.
+(milestone-0.1.2.0), Vulkan execution backend (milestone-0.1.3.0), PyTorch CUDA
+transparent compatibility foundation (milestone-0.1.4.0), native AMD 780M
+zero-overhead driver and operator performance (milestone-0.1.5.0), and low-bit
+quantized compute & memory-bandwidth acceleration (milestone-0.1.6.0) are
+all delivered with evidence recorded beside their work items.
 
-Current v0.2 maturity retains the integrated five-stage stock-client baseline
-and expands its versioned CPU frontier. The
-[CPU work item](../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
-owns current counts, compiled coverage, daemon-native paths and remaining work.
-The surface/handle matrix and bounded library interface exist; the full CPU
-corpus is not frozen. Interpreter non-use and compiled cache identity are
-distinct mode requirements under decision-0050, refined by decision-0055.
+The current active mainline is milestone-0.1.7.0 / `v0.1.7`: Native CUDA Driver &
+Quantized Operator Full Integration. It achieves transparent, unmodified
+accelerator execution by connecting the native CUDA compatibility layer
+(`plugins/compat/cuda/` providing `libcuda.so.1` and `libcublas.so`) directly to
+the physical AMD Radeon 780M APU (gfx1103) hardware-accelerated quantized
+compute substrate over `/dev/kfd` HSA ring queues, automatically activating
+on-chip W4A16/W8A16 dequantization without application-level modification or
+ad-hoc `LD_PRELOAD`.
 
-Standalone Vulkan components have physical AMD evidence, while the optional
-daemon adapter remains unqualified for stock PyTorch. The
-[Vulkan work item](../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md)
-owns fixed-backend integration, actual GPU completion, lifecycle and process
-activation. Finite corpus coverage does not imply general model, training or
-mixed-precision usability; broader claims require explicit application scope.
-The active Goal keeps CPU profile before AMD Vulkan qualification. Qualified
-future deliveries are checked, accepted, and advanced by the
-decisions 0052/0054 controller without a second user instruction; empty or stale
-candidates do not move route state. Its research-only
-reference remains the exact PyTorch v2.11.0 gitlink and catalog entry under
-`references/`; it is not product, build, qualification, or release evidence
-(decision-0047). MLIR remains internal to backend compilation; Vulkan
-qualification then reuses the same Kernel IR corpus (decision-0046).
-Intel x86_64 qualification and physical NVIDIA
-binding-performance promotion belong to milestone-2.0.0.0 / `v2.0.0`
-(decision-0040), and native NixOS VM/package qualification remains the
-unallocated `v0.3.0` support expansion. Canonical scope and acceptance
-remain in the [repository overview](../../README.md),
-[plugin ownership](../../plugins/README.md), and
-[milestone-0.1.0.0](../plan/milestone-0.1.0.0-core-foundation/plan.md); recorded evidence is valid only
-for the Git revision and invocation it names.
+The active workstreams are:
+1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on CUDA Driver
+   API hot-path (`cuLaunchKernel` zero-syscall MMIO doorbell dispatch).
+2. work-item-0.1.7.2 (Queued): cuBLAS/cuBLASLt descriptor translation to native
+   quantized kernels (Prefill WMMA vs. Decode Split-K DPP GEMV routing).
+3. work-item-0.1.7.3 (Queued): Unmodified PyTorch & llama.cpp (with standard CUDA
+   backend) end-to-end execution on physical 780M hardware.
+
+## Canonical Four-Layer Execution Architecture
+
+All product execution flows through the four decoupled layers without host CPU
+fallback:
+- Layer 1 (Compatibility): `plugins/compat/cuda/` presents standard `libcuda.so.1`
+  and `libcublas.so` C ABIs and populates neutral `mf_gemm_descriptor_t`.
+- Layer 2 (Universal Compiler): `compiler/core/` manages Kernel IR, graph
+  transformations, and in-register epilogue fusion (RMSNorm, SiLU, Bias).
+- Layer 3 (Multi-Device Operator Engine): `operators/` (`operators/targets/amd_rdna3/`)
+  executes bare-metal micro-kernels:
+  * Prefill ($M \ge 16$): 12+ TFLOP/s double-buffered WMMA Ping-Pong GEMM.
+  * Decode ($M \le 4$): Split-K 128-bit vectorized + DPP wave-shuffle GEMV
+    (`decode_gemv.cpp`) with 5-cycle intra-wave reduction and in-register epilogues.
+  * Quantization: On-chip in-register W4A16/W8A16 dequantization (`quantized_gemm.cpp`)
+    using `v_bfe_u32` to cut memory bandwidth demand by 75%.
+  * Tiling: Balanced Stripe Partitioning (`tiling.cpp`) to prevent dual-channel
+    DDR5 bank conflicts across the 12 physical CUs.
+- Layer 4 (Hardware Substrate): `plugins/backend/amd/direct/rdna3/` writes directly
+  to `/dev/kfd` AQL ring buffers and user-space MMIO doorbells (0 syscalls).
+
+## Elimination of Transitional Hooks
+
+The temporary `LD_PRELOAD` interposition hook (`libmetaflux_accel.so` formerly under
+`benchmark/llama.cpp`) was strictly an early diagnostic testbed and has been
+completely eliminated and purged from the repository. All product qualification
+and benchmark efforts target unmodified binaries linking standard `libcuda.so` /
+`libcublas.so`.

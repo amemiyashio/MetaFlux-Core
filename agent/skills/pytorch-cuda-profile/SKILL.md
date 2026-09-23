@@ -29,7 +29,7 @@ Keep these invariants visible:
 
 - The selected stock source, wheel and public API remain unchanged. Pin client
   observations; do not infer stable internal layouts from a different release.
-- This is a finite profile. Its [current work item](../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+- This is a finite profile. Its [current work item](../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
   and corpus own coverage and remaining gaps; a supported row is not a complete
   profile freeze, general CUDA support or Vulkan qualification.
 - Providers decode metadata and submit neutral requests in C17. Actual math

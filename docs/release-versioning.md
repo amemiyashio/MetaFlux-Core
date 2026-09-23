@@ -27,18 +27,18 @@ The approved delivery line is:
 | [milestone-0.1.1.0](../agent/plan/milestone-0.1.1.0-kernel-guest-transport/plan.md) | `v0.1.1` | `0.1.1.0` | Local cdev and static guest transport |
 | [milestone-0.1.2.0](../agent/plan/milestone-0.1.2.0-vpci-lifecycle/plan.md) | `v0.1.2` | `0.1.2.0` | Lifecycle and experimental vPCI presentation |
 | [milestone-0.1.3.0](../agent/plan/milestone-0.1.3.0-vulkan-backend/plan.md) | `v0.1.3` | `0.1.3.0` | Vulkan execution backend |
-| [milestone-0.2.0.0](../agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md) | `v0.2.0` | `0.2.0.0` | PyTorch CUDA transparent compatibility foundation |
-| [milestone-0.3.0.0](../agent/plan/milestone-0.3.0.0-driver-compute-performance/plan.md) | `v0.3.0` | `0.3.0.0` | Native AMD 780M zero-overhead driver and PyTorch operator performance |
-| (unallocated) | `v0.4.0` | `0.4.0.0` | Reserved support-expansion slot |
-| [milestone-1.0.0.0](../agent/plan/milestone-1.0.0.0-stable-qualification/plan.md) | `v1.0.0` | `1.0.0.0` | Stable compatibility contract and reproducible release (Deferred indefinitely pending explicit user sign-off) |
-| [milestone-2.0.0.0](../agent/plan/milestone-2.0.0.0-physical-hardware-qualification/plan.md) | `v2.0.0` | `2.0.0.0` | Intel and physical dual-driver qualification |
+| [milestone-0.1.4.0](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/plan.md) | `v0.1.4` | `0.1.4.0` | PyTorch CUDA transparent compatibility foundation |
+| [milestone-0.1.5.0](../agent/plan/milestone-0.1.5.0-driver-compute-performance/plan.md) | `v0.1.5` | `0.1.5.0` | Native AMD 780M zero-overhead driver and PyTorch operator performance |
+| (unallocated) | `v0.1.6` | `0.1.6.0` | Reserved support-expansion slot |
+| [milestone-0.1.8.0](../agent/plan/milestone-0.1.8.0-advanced-graph-serving/plan.md) | `v0.1.8` | `0.1.8.0` | Stable compatibility contract and reproducible release (Deferred indefinitely pending explicit user sign-off) |
+| [milestone-0.1.9.0](../agent/plan/milestone-0.1.9.0-physical-hardware-qualification/plan.md) | `v0.1.9` | `0.1.9.0` | Intel and physical dual-driver qualification |
 
-The `v0.3.0` slot is allocated to milestone-0.3.0.0 (Native AMD 780M Zero-Overhead Driver & PyTorch Operator Performance). The unallocated support-expansion line for native NixOS VM/package qualification moves to `v0.4.0`.
+The `v0.1.5` slot is allocated to milestone-0.1.5.0 (Native AMD 780M Zero-Overhead Driver & PyTorch Operator Performance). The unallocated support-expansion line for native NixOS VM/package qualification moves to `v0.1.6`.
 
 decision-0040 assigns Intel x86_64 support qualification and physical NVIDIA
-binding-performance qualification to milestone-2.0.0.0 / `v2.0.0`, superseding
-decision-0027's `v1.0.0` destination. decision-0027 had previously superseded
-decision-0023's `v0.2.0` Intel destination. Neither allocation changes
+binding-performance qualification to milestone-0.1.9.0 / `v0.1.9`, superseding
+decision-0027's `v0.1.8` destination. decision-0027 had previously superseded
+decision-0023's `v0.1.4` Intel destination. Neither allocation changes
 decision-0024's SemVer and delivery-identity rules. decision-0012's generic
 release matrix remains authoritative.
 
@@ -51,9 +51,9 @@ An unallocated future version is not a roadmap promise.
 ## 0.x Cumulative Release Progression and Explicit User Gate (decision-0073)
 
 Under decision-0073:
-1. **Strict 0.x Progression**: All active MetaFlux releases progress cumulatively under the `0.x` series (`v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`...). Version increments reflect incremental milestone capability delivery.
-2. **Indefinite Deferral of 1.0**: The `v1.0.0` release is deferred indefinitely and must never be entered or scheduled automatically.
-3. **Explicit User Release Gate**: Entry into `v1.0.0` requires an exhaustive cumulative readiness and task completion check across all repository capabilities, followed by an explicit, mandatory personal confirmation and sign-off from the user.
+1. **Strict 0.x Progression**: All active MetaFlux releases progress cumulatively under the `0.x` series (`v0.1.0`, `v0.1.4`, `v0.1.5`, `v0.1.6`...). Version increments reflect incremental milestone capability delivery.
+2. **Indefinite Deferral of 1.0**: The `v0.1.8` release is deferred indefinitely and must never be entered or scheduled automatically.
+3. **Explicit User Release Gate**: Entry into `v0.1.8` requires an exhaustive cumulative readiness and task completion check across all repository capabilities, followed by an explicit, mandatory personal confirmation and sign-off from the user.
 4. **Prioritized Hardware Focus**: Engineering focus remains anchored on the native AMD Radeon 780M APU (`gfx1103`), Linux `/dev/kfd` HSA zero-overhead user-space queue submission, and optimizing PyTorch CUDA LLM operator compute.
 
 ## Delivery Coordinates
@@ -96,6 +96,6 @@ when a product release advances:
 - Decision and experience IDs, which are durable knowledge identities rather
   than product delivery scopes.
 
-This policy follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
+This policy follows [Semantic Versioning 2.0.0](https://semver.org/spec/v0.1.9.html)
 for product versions. The fourth delivery component is repository trace
 metadata and never appears in product package versions.

@@ -1442,3 +1442,27 @@ To ensure rigorous, reproducible, and platform-safe evaluation on AMD APU silico
       - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **12.39 TFLOP/s** (p95: **12.44 TFLOP/s**, latency **29.82 ms**, package power **28.3 W**, efficiency **436.9 GFLOP/s/W**, faults 0/5). Carveout p50 achieves **11.60 TFLOP/s** (p95: **11.92 TFLOP/s**, latency **31.84 ms**, efficiency **401.2 GFLOP/s/W**). GPU-stage p50 reaches **10.70 TFLOP/s** (p95: **10.84 TFLOP/s**, latency **34.53 ms**). Host GTT leaps to **9.43 TFLOP/s** (p95: **9.72 TFLOP/s**, latency drops to **39.18 ms**, faults 0/5).
       - Shape $8192 \times 8192 \times 8192$: Carveout p50 achieves **12.37 TFLOP/s** (p95: **12.43 TFLOP/s**, latency **88.90 ms**, package power **22.1 W**, efficiency **560.8 GFLOP/s/W**, faults 0/5). Operands p50 achieves **12.17 TFLOP/s** (p95: **12.25 TFLOP/s**, latency **90.33 ms**, package power **18.7 W**, efficiency **651.4 GFLOP/s/W**, faults 0/5). GPU-stage p50 reaches **11.61 TFLOP/s** (p95: **11.76 TFLOP/s**, latency **94.70 ms**, efficiency **512.1 GFLOP/s/W**). Host GTT reaches **10.30 TFLOP/s** (p95: **10.31 TFLOP/s**, latency **106.70 ms**, efficiency **505.5 GFLOP/s/W**, faults 0/5).
       - Placement Verification Gate (`gemm_placement_verify`): **PASSED** (100% bit-exact across host, carveout, operands, gpu-stage, 0 faults, CTest runtime **262.02 sec**).
+
+56. **Sixty-Fifth Pass - Multi-Stripe Power-of-Two Decomposition for 68U/72U/80U/84U/96U/100U/108U/112U and Frontier Qwen3-8B / Qwen-2.5-7B Topology Qualification**:
+    - **100% Division-Free Multi-Stripe Power-of-Two Grid Scheduling**:
+      Decomposed arbitrary non-power-of-16 widths into multiple pure power-of-two stripes ($16k + 8$, $16k + 4$, or $16k$) eliminating all scalar integer division and modulus instructions:
+      - 72U ($N = 18432$, Gemma-2-9B): upgraded to 4 stripes of 16 (64 columns, `>> 4`) and 1 stripe of 8 (8 columns, `>> 3`), achieving **100% pure bitwise operations** across all 72 columns.
+      - 68U ($N = 17408$, DeepSeek routed expert): upgraded to 4 stripes of 16 (64 columns) and 1 stripe of 4 (4 columns, `>> 2`), achieving **100% pure bitwise operations** across all 68 columns.
+      - 108U ($N = 27648$, DeepSeek-V3 MoE Intermediate / Qwen-2.5-32B): upgraded to 6 stripes of 16 (96 columns) and 1 stripe of 12, yielding **88.9% pure bitwise execution**.
+      - Added 80U (5x16, 100% bitwise), 84U (5x16 + 1x4, 100% bitwise), 96U (6x16, 100% bitwise), 100U (6x16 + 1x4, 100% bitwise), 112U (7x16, 100% bitwise).
+    - **Physical Hardware Invariants Preserved**:
+      - VGPR count remains locked at **227 VGPRs** (full 16 waves/WGP maximum occupancy, 29 free registers).
+      - Private scratch spills: strictly **0 bytes** (`private_segment_fixed_size: 0`).
+      - SGPR count: **42 SGPRs** (well below 106 limit).
+      - Group segment: exact **65536 bytes** (64 KiB LDS).
+    - **Qwen3-8B & Qwen-2.5-7B Frontier LLM Topology Verification**:
+      - Qwen3-8B GQA QKV Proj ($4096 \times 6144 \times 4096$, 24U): Operands **10.85 TFLOP/s** p50 (p95: **11.86 TFLOP/s**, latency **19.00 ms**, bit-exact verified `max_rel_err 0`, faults 0/3).
+      - Qwen3-8B Out Proj ($4096 \times 4096 \times 4096$, 16U): Operands **8.90 TFLOP/s** p50 (p95: **9.77 TFLOP/s**, latency **15.44 ms**, bit-exact verified `max_rel_err 0`).
+      - Qwen3-8B MLP Gate/Up Proj ($4096 \times 12288 \times 4096$, 48U): Operands **12.28 TFLOP/s** p50 (p95: **12.35 TFLOP/s**, latency **33.57 ms**, bit-exact verified `max_rel_err 0`).
+      - Qwen3-8B MLP Down Proj ($4096 \times 4096 \times 12288$, 16U): Operands **12.89 TFLOP/s** p50 (p95: **13.03 TFLOP/s**, latency **31.98 ms**, efficiency **595.7 GFLOP/s/W**, bit-exact verified `max_rel_err 0`).
+      - Qwen-2.5-7B MLP Gate/Up Proj ($4096 \times 18944 \times 3584$, 74U): Carveout **12.20 TFLOP/s** p50 (latency **45.57 ms**, bit-exact verified `max_rel_err 0`).
+      - Qwen-2.5-7B MLP Down Proj ($4096 \times 3584 \times 18944$, 14U): Carveout **13.12 TFLOP/s** p50 (p95: **13.19 TFLOP/s**, latency **42.39 ms**, efficiency **335.3 GFLOP/s/W**, bit-exact verified `max_rel_err 0`).
+      - End-to-End Qwen3-8B Prefill Inference Processing Rate: **958.4 tokens/s** (32 layers forward pass: 4.27 s for 4096 tokens, sustained compute **11.83 TFLOP/s**).
+    - **Empirical Measured Matrix (Pass 65)**:
+      - Shape $4096 \times 4096 \times 4096$: Operands p50 achieves **11.86 TFLOP/s** (p95: **12.18 TFLOP/s**, latency **11.59 ms**, package power **33.2 W**, efficiency **357.2 GFLOP/s/W**, faults 0/5). Carveout p50 achieves **11.53 TFLOP/s** (p95: **11.64 TFLOP/s**, latency **11.92 ms**, package power **30.5 W**, efficiency **378.0 GFLOP/s/W**). Host GTT leaps to **9.82 TFLOP/s** (p95: **10.20 TFLOP/s**, latency **14.00 ms**, package power **24.5 W**, efficiency **400.8 GFLOP/s/W**).
+      - Shape $4096 \times 11008 \times 4096$ (LLaMA-7B MLP Up/Gate): Operands p50 achieves **12.35 TFLOP/s** (p95: **12.44 TFLOP/s**, latency **29.92 ms**, package power **28.1 W**, efficiency **439.5 GFLOP/s/W**, faults 0/5). Carveout p50 achieves **11.55 TFLOP/s** (p95: **11.94 TFLOP/s**, latency **31.99 ms**, efficiency **405.3 GFLOP/s/W**). Host GTT leaps to **9.48 TFLOP/s** (p95: **9.75 TFLOP/s**, latency **38.95 ms**, package power **16.2 W**, efficiency **585.2 GFLOP/s/W**).

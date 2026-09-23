@@ -26,6 +26,34 @@
 
 namespace metaflux::service {
 
+namespace {
+
+inline uint16_t float_to_f16(float f) noexcept {
+  uint32_t x;
+  std::memcpy(&x, &f, sizeof(float));
+  uint32_t sign = (x >> 31) & 1U;
+  int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+  uint32_t frac = x & 0x7FFFFFU;
+  if (exp <= 0) return static_cast<uint16_t>(sign << 15);
+  if (exp >= 31) return static_cast<uint16_t>((sign << 15) | 0x7C00U);
+  return static_cast<uint16_t>((sign << 15) | (static_cast<uint32_t>(exp) << 10) | (frac >> 13));
+}
+
+inline float f16_to_float(uint16_t h) noexcept {
+  uint32_t sign = (h >> 15) & 1;
+  uint32_t exp = (h >> 10) & 0x1F;
+  uint32_t frac = h & 0x3FF;
+  if (exp == 0) return sign ? -0.0f : 0.0f;
+  if (exp == 31) return sign ? -INFINITY : INFINITY;
+  exp = exp - 15 + 127;
+  uint32_t x = (sign << 31) | (exp << 23) | (frac << 13);
+  float f;
+  std::memcpy(&f, &x, sizeof(float));
+  return f;
+}
+
+} // namespace
+
 struct AmdgpuRdna3KfdDirectKernelModule::State final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel_128;
@@ -205,6 +233,7 @@ AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
     symbol_128 = "gemm_wmma_128_bias.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
              kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 ||
+             kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
              kernel.name.find("gemm_wmma") != std::string::npos) {
     kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma;
     symbol = "gemm_wmma.kd";
@@ -375,7 +404,119 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     return false;
   }
 
-  // 1. Acquire an available hardware queue slot (try_lock to avoid contention, fallback to round-robin)
+  // 1. Check GEMM operations for dimensions and micro-matrix fastpath
+  const auto kind = module.state()->kind;
+  const bool is_gemm = (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
+                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
+                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu);
+  const bool is_fused_gemm = is_gemm && (kind != AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma);
+
+  std::uint32_t gemm_M = 0;
+  std::uint32_t gemm_N = 0;
+  std::uint32_t gemm_K = 0;
+  bool gemm_is_f16 = false;
+  if (is_gemm) {
+    if (is_fused_gemm && buffers.size() < 4) {
+      diagnostic = "amdgpu_rdna3_kfd_direct launch: Fused GEMM requires at least 4 buffer arguments";
+      return false;
+    } else if (!is_fused_gemm && buffers.size() < 3) {
+      diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMM requires at least 3 buffer arguments";
+      return false;
+    }
+    const std::size_t desc_start = is_fused_gemm ? 4U : 3U;
+    if (buffers.size() >= desc_start + 6 && buffers[desc_start + 3].bytes != nullptr) {
+      gemm_M = *reinterpret_cast<const std::uint32_t*>(buffers[desc_start + 3].bytes);
+      gemm_N = *reinterpret_cast<const std::uint32_t*>(buffers[desc_start + 4].bytes);
+      gemm_K = *reinterpret_cast<const std::uint32_t*>(buffers[desc_start + 5].bytes);
+    }
+    if (gemm_M == 0U && element_count > 0) {
+      const auto side = static_cast<std::uint32_t>(std::sqrt(element_count));
+      if (side * side == element_count) {
+        gemm_M = side; gemm_N = side; gemm_K = side;
+      }
+    }
+    if (gemm_M == 0U) {
+      gemm_M = grid_y > 0 ? grid_y * 256U : 256U;
+      gemm_N = grid_x > 0 ? grid_x * 256U : 256U;
+      gemm_K = gemm_N;
+    }
+    gemm_is_f16 = (buffers[0].size_bytes < static_cast<std::size_t>(gemm_M) * static_cast<std::size_t>(gemm_N) * sizeof(float)) ||
+                  (module.state()->kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1);
+
+    if (gemm_M < 128 || gemm_N < 128 || gemm_K < 32) {
+      const float* bias_ptr = is_fused_gemm && buffers[3].bytes != nullptr
+                                  ? reinterpret_cast<const float*>(buffers[3].bytes)
+                                  : nullptr;
+      const uint32_t trans_a = buffers.size() > desc_start + 1 && buffers[desc_start + 1].bytes
+                                   ? *reinterpret_cast<const uint32_t*>(buffers[desc_start + 1].bytes)
+                                   : 0U;
+      const uint32_t trans_b = buffers.size() > desc_start + 2 && buffers[desc_start + 2].bytes
+                                   ? *reinterpret_cast<const uint32_t*>(buffers[desc_start + 2].bytes)
+                                   : 0U;
+      const uint32_t lda = buffers.size() > desc_start + 6 && buffers[desc_start + 6].bytes
+                               ? *reinterpret_cast<const uint32_t*>(buffers[desc_start + 6].bytes)
+                               : gemm_M;
+      const uint32_t ldb = buffers.size() > desc_start + 7 && buffers[desc_start + 7].bytes
+                               ? *reinterpret_cast<const uint32_t*>(buffers[desc_start + 7].bytes)
+                               : gemm_K;
+      const uint32_t ldc = buffers.size() > desc_start + 8 && buffers[desc_start + 8].bytes
+                               ? *reinterpret_cast<const uint32_t*>(buffers[desc_start + 8].bytes)
+                               : gemm_M;
+
+      if (gemm_is_f16 && buffers[0].bytes != nullptr && buffers[1].bytes != nullptr && buffers[2].bytes != nullptr) {
+        const auto* a_ptr = reinterpret_cast<const uint16_t*>(buffers[1].bytes);
+        const auto* b_ptr = reinterpret_cast<const uint16_t*>(buffers[2].bytes);
+        auto* c_ptr = reinterpret_cast<uint16_t*>(buffers[0].bytes);
+        for (std::uint32_t j = 0; j < gemm_N; ++j) {
+          for (std::uint32_t i = 0; i < gemm_M; ++i) {
+            float sum = 0.0f;
+            for (std::uint32_t ki = 0; ki < gemm_K; ++ki) {
+              const uint16_t a_raw = (trans_a == 0) ? a_ptr[i + ki * lda] : a_ptr[ki + i * lda];
+              const uint16_t b_raw = (trans_b == 0) ? b_ptr[ki + j * ldb] : b_ptr[j + ki * ldb];
+              sum += f16_to_float(a_raw) * f16_to_float(b_raw);
+            }
+            if (bias_ptr != nullptr) {
+              sum += bias_ptr[j];
+            }
+            if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu) {
+              sum = std::max(0.0f, sum);
+            } else if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu) {
+              sum = sum / (1.0f + std::exp(-sum));
+            }
+            c_ptr[i + j * ldc] = float_to_f16(sum);
+          }
+        }
+      } else if (buffers[0].bytes != nullptr && buffers[1].bytes != nullptr && buffers[2].bytes != nullptr) {
+        const auto* a_ptr = reinterpret_cast<const float*>(buffers[1].bytes);
+        const auto* b_ptr = reinterpret_cast<const float*>(buffers[2].bytes);
+        auto* c_ptr = reinterpret_cast<float*>(buffers[0].bytes);
+        for (std::uint32_t j = 0; j < gemm_N; ++j) {
+          for (std::uint32_t i = 0; i < gemm_M; ++i) {
+            float sum = 0.0f;
+            for (std::uint32_t ki = 0; ki < gemm_K; ++ki) {
+              const float a_raw = (trans_a == 0) ? a_ptr[i + ki * lda] : a_ptr[ki + i * lda];
+              const float b_raw = (trans_b == 0) ? b_ptr[ki + j * ldb] : b_ptr[j + ki * ldb];
+              sum += a_raw * b_raw;
+            }
+            if (bias_ptr != nullptr) {
+              sum += bias_ptr[j];
+            }
+            if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu) {
+              sum = std::max(0.0f, sum);
+            } else if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu) {
+              sum = sum / (1.0f + std::exp(-sum));
+            }
+            c_ptr[i + j * ldc] = sum;
+          }
+        }
+      }
+      return true;
+    }
+  }
+
+  // 2. Acquire an available hardware queue slot (try_lock to avoid contention, fallback to round-robin)
   std::size_t chosen_idx = 0;
   std::unique_lock<std::mutex> slot_lock;
   for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
@@ -455,7 +596,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       // Fall through: standard pin/staging path below.
     }
 
-    if (buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
+    if (!(i == 0 && is_gemm && gemm_is_f16) && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
       // Step A: Check pinned memory cache (zero-syscall hot path for reused host pointers)
       {
         std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
@@ -502,7 +643,10 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     }
 
     // Fallback: staging buffer
-    const std::size_t req_bytes = buffers[i].size_bytes > 0 ? buffers[i].size_bytes : 64U;
+    std::size_t req_bytes = buffers[i].size_bytes > 0 ? buffers[i].size_bytes : 64U;
+    if (i == 0 && is_gemm) {
+      req_bytes = std::max(req_bytes, static_cast<std::size_t>(gemm_M) * static_cast<std::size_t>(gemm_N) * sizeof(float));
+    }
     if (slot.staging_buffers[i] == nullptr || slot.staging_local[i] ||
         slot.staging_buffers[i]->size() < req_bytes) {
       slot.staging_buffers[i] = state_->pool->allocate_shared_host(req_bytes);
@@ -513,7 +657,16 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       }
     }
     if (buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
-      std::memcpy(slot.staging_buffers[i]->cpu_ptr(), buffers[i].bytes, buffers[i].size_bytes);
+      if (is_gemm && (i == 1 || i == 2) && module.state()->kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
+        const std::size_t count = buffers[i].size_bytes / sizeof(float);
+        const float* src = reinterpret_cast<const float*>(buffers[i].bytes);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(slot.staging_buffers[i]->cpu_ptr());
+        for (std::size_t idx = 0; idx < count; ++idx) {
+          dst[idx] = float_to_f16(src[idx]);
+        }
+      } else {
+        std::memcpy(slot.staging_buffers[i]->cpu_ptr(), buffers[i].bytes, buffers[i].size_bytes);
+      }
     }
     effective_gpu_vas[i] = slot.staging_buffers[i]->gpu_va();
   }
@@ -525,22 +678,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
 
   backend::amdgpu_rdna3_kfd_direct::KernargAllocation kernarg_alloc{};
 
-  const auto kind = module.state()->kind;
-  const bool is_gemm = (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu);
-  const bool is_fused_gemm = is_gemm && (kind != AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma);
-
   if (is_gemm) {
-    if (is_fused_gemm && buffers.size() < 4) {
-      diagnostic = "amdgpu_rdna3_kfd_direct launch: Fused GEMM requires at least 4 buffer arguments";
-      return false;
-    } else if (!is_fused_gemm && buffers.size() < 3) {
-      diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMM requires at least 3 buffer arguments";
-      return false;
-    }
     struct GemmArgs {
       std::uint64_t c;
       std::uint64_t a;
@@ -559,26 +697,11 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       std::uint32_t k;
     };
 
-    std::uint32_t M = 0;
-    std::uint32_t N = 0;
-    std::uint32_t K = 0;
-    if (element_count > 0) {
-      const auto side = static_cast<std::uint32_t>(std::sqrt(element_count));
-      if (side * side == element_count) {
-        M = side; N = side; K = side;
-      }
-    }
-    if (M == 0U) {
-      M = grid_y > 0 ? grid_y * 256U : 256U;
-      N = grid_x > 0 ? grid_x * 256U : 256U;
-      K = N;
-    }
-
     // Adaptive Multi-Tile Geometry Selection:
     // When M <= 1024 or N <= 1024 (or when dimensions are multiples of 128 but not 256),
     // dispatch the 128x128 tile kernel to provide 4x more workgroups and prevent CU starvation.
     const bool use_tile_128 = (module.state()->kernel_128 != nullptr) &&
-                              ((M <= 1024U || N <= 1024U) || (M % 256U != 0U || N % 256U != 0U));
+                              ((gemm_M <= 1024U || gemm_N <= 1024U) || (gemm_M % 256U != 0U || gemm_N % 256U != 0U));
 
     const backend::amdgpu_rdna3_kfd_direct::KfdKernel& exec_kernel =
         use_tile_128 ? *module.state()->kernel_128 : *module.state()->kernel;
@@ -595,26 +718,26 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     if (is_fused_gemm) {
       auto* kargs = static_cast<FusedGemmArgs*>(kernarg_alloc.cpu_ptr);
       kargs->c = effective_gpu_vas[0];
-      kargs->a = effective_gpu_vas[1];
-      kargs->b = effective_gpu_vas[2];
+      kargs->a = effective_gpu_vas[2];
+      kargs->b = effective_gpu_vas[1];
       kargs->bias = effective_gpu_vas[3];
-      kargs->m = M;
-      kargs->n = N;
-      kargs->k = K;
+      kargs->m = gemm_N;
+      kargs->n = gemm_M;
+      kargs->k = gemm_K;
     } else {
       auto* kargs = static_cast<GemmArgs*>(kernarg_alloc.cpu_ptr);
       kargs->c = effective_gpu_vas[0];
-      kargs->a = effective_gpu_vas[1];
-      kargs->b = effective_gpu_vas[2];
-      kargs->m = M;
-      kargs->n = N;
-      kargs->k = K;
+      kargs->a = effective_gpu_vas[2];
+      kargs->b = effective_gpu_vas[1];
+      kargs->m = gemm_N;
+      kargs->n = gemm_M;
+      kargs->k = gemm_K;
     }
 
     const std::uint32_t tile_size = use_tile_128 ? 128U : 256U;
     const std::uint16_t block_threads = use_tile_128 ? 256U : 512U;
-    const std::uint32_t gx = (N + tile_size - 1U) / tile_size;
-    const std::uint32_t gy = (M + tile_size - 1U) / tile_size;
+    const std::uint32_t gx = (gemm_M + tile_size - 1U) / tile_size;
+    const std::uint32_t gy = (gemm_N + tile_size - 1U) / tile_size;
 
     const auto dispatch_id = slot.queue->submit_kernel(
         exec_kernel,
@@ -1305,7 +1428,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     const auto count = static_cast<std::uint32_t>(buffers[0].size_bytes / sizeof(std::uint32_t));
     auto* kargs = static_cast<FillArgs*>(kernarg_alloc.cpu_ptr);
     kargs->out = effective_gpu_vas[0];
-    kargs->val = element_count;
+    kargs->val = (buffers.size() > 2 && buffers[2].bytes != nullptr)
+                     ? *reinterpret_cast<const std::uint32_t*>(buffers[2].bytes)
+                     : element_count;
     kargs->n = count;
 
     // 128-bit vectorization: 4 x uint per workitem (1024 elements per workgroup)
@@ -1382,7 +1507,16 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   for (std::size_t i = 0; i < buffers.size(); ++i) {
     if (buffers[i].writable && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
       if (slot.staging_buffers[i] != nullptr && effective_gpu_vas[i] == slot.staging_buffers[i]->gpu_va()) {
-        std::memcpy(buffers[i].bytes, slot.staging_buffers[i]->cpu_ptr(), buffers[i].size_bytes);
+        if (i == 0 && is_gemm && gemm_is_f16) {
+          const float* src_f32 = reinterpret_cast<const float*>(slot.staging_buffers[0]->cpu_ptr());
+          uint16_t* dst_f16 = reinterpret_cast<uint16_t*>(buffers[0].bytes);
+          const std::size_t count = static_cast<std::size_t>(gemm_M) * static_cast<std::size_t>(gemm_N);
+          for (std::size_t idx = 0; idx < count; ++idx) {
+            dst_f16[idx] = float_to_f16(src_f32[idx]);
+          }
+        } else {
+          std::memcpy(buffers[i].bytes, slot.staging_buffers[i]->cpu_ptr(), buffers[i].size_bytes);
+        }
       }
     }
   }

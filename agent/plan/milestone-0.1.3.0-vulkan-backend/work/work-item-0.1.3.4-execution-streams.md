@@ -56,7 +56,7 @@ a capability diagnostic and never switch an established context to CPU.
   `metaflux.backend.vulkan-stream-graph` proves identical Add/Copy/barrier
   dependency plans for AMD (`0x1002`) and NVIDIA (`0x10DE`). Physical memfd/
   cdev/vfio-user dual-driver execution and validation-layer soaks are deferred
-  to [work-item-2.0.0.3](../../milestone-2.0.0.0-physical-hardware-qualification/work/work-item-2.0.0.3-dual-driver-physical-qualification.md)
+  to [work-item-0.1.9.3](../../milestone-0.1.9.0-physical-hardware-qualification/work/work-item-0.1.9.3-dual-driver-physical-qualification.md)
   (decision-0040); they do not reopen the packed-argument layout freeze.
 - [x] Verify device-loss injection: after `context.reset()`, the device is not
   ready, `submit_signal` returns `not_ready`, and re-initialization either
@@ -66,7 +66,7 @@ a capability diagnostic and never switch an established context to CPU.
   Host-independent device-loss injection after `context.reset()` is already
   covered in stream/device tests. The physical Vulkan validation-layer and
   synchronization soaks with reset/device-loss on dual-driver hosts are
-  deferred to work-item-2.0.0.3 (decision-0040) and do **not** reopen the
+  deferred to work-item-0.1.9.3 (decision-0040) and do **not** reopen the
   packed-argument freeze.
 - [x] Freeze packed-argument layout after its contract/lowering/model matrix
   passes; keep the later physical qualification separate.
@@ -78,7 +78,7 @@ a capability diagnostic and never switch an established context to CPU.
   stream differential already on AMD/NVIDIA identity fixtures, and
   `tools/validate-vulkan-argument-freeze.py` /
   CTest `metaflux.contract.vulkan-argument-freeze`. Physical dual-driver
-  validation-layer execution is deferred to work-item-2.0.0.3 (decision-0040)
+  validation-layer execution is deferred to work-item-0.1.9.3 (decision-0040)
   for the physical v2 qualification and does **not** reopen the packed layout
   or block the first AMD PyTorch route.
 - [x] Bring the physical execution path up on the reference AMD iGPU. The
@@ -110,6 +110,6 @@ The declared kernel and neutral dependency-graph fixtures pass their independent
 CPU/model checks, synthetic two-family plan comparison and named direct AMD
 component execution. These results do not prove stock PyTorch stream/event
 translation, cross-transport GPU execution or physical two-driver agreement;
-those remain work-item-0.2.0.3 and work-item-2.0.0.3 respectively.
+those remain work-item-0.1.4.3 and work-item-0.1.9.3 respectively.
 The physical dual-driver execution and validation rows are owned by
-milestone-2.0.0.0 (decision-0040).
+milestone-0.1.9.0 (decision-0040).

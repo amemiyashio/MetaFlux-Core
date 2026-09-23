@@ -65,14 +65,14 @@ constexpr std::uint64_t kIdentityRecordId = 1U;
 constexpr std::uint64_t kDeviceGeneration = 1U;
 constexpr std::uint64_t kObjectGeneration = 1U;
 constexpr std::uint64_t kFirstObjectId = 1024U;
-constexpr std::uint64_t kMemoryCapacity = 256U * 1024U * 1024U;
-constexpr std::uint64_t kMaximumObjectSize = 64U * 1024U * 1024U;
-constexpr std::uint64_t kMaximumMappedBytes = 256U * 1024U * 1024U;
+constexpr std::uint64_t kMemoryCapacity = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaximumObjectSize = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaximumMappedBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kUtilizationWindowNs = 100U * 1000U * 1000U;
-constexpr std::size_t kMaximumObjects = 4096U;
+constexpr std::size_t kMaximumObjects = 16384U;
 constexpr std::size_t kMaximumSessions = 64U;
 constexpr std::size_t kMaximumUidSessions = 16U;
-constexpr std::uint64_t kMaximumGlobalMappedBytes = 1024U * 1024U * 1024U;
+constexpr std::uint64_t kMaximumGlobalMappedBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaximumGlobalMappedObjects = 16384U;
 constexpr int kSessionPollMilliseconds = 2;
 constexpr int kAcceptPollMilliseconds = 25;
@@ -3168,13 +3168,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (vulkan_route_ == nullptr) {
     vulkan_route_ = global_vulkan_execution_route();
   }
-  if (vulkan_route_ != nullptr) {
-    if (module->vulkan_preparation_failed) {
-      return MF_SHARED_NOT_SUPPORTED;
-    }
-    if (module->vulkan_module == nullptr || !module->vulkan_module->dispatchable()) {
-      return MF_SHARED_DEVICE_LOST;
-    }
+  if (vulkan_route_ != nullptr && !module->vulkan_preparation_failed &&
+      module->vulkan_module != nullptr && module->vulkan_module->dispatchable()) {
     std::vector<VulkanLaunchBuffer> launch_buffers;
     launch_buffers.reserve(arguments.size());
     std::vector<std::uint32_t> scalar_storage;

@@ -48,7 +48,7 @@ The matrix is a product release task. Artifact construction belongs to
 `packaging/`, execution and evidence belong to `tests/release/`, and Nix's
 tool-provider role does not acquire either responsibility.
 
-Native NixOS VM/package qualification is a `v0.3.0` support-expansion task. It
+Native NixOS VM/package qualification is a `v0.1.5` support-expansion task. It
 does not add a fifth milestone-0.1.0.0 row and does not transfer package construction or VM
 qualification semantics to Nix.
 
@@ -76,7 +76,7 @@ qualification semantics to Nix.
   remain bound to their recorded Git revision and evidence invocation.
 
 decision-0040 supersedes decision-0023 for the future destination: Intel x86_64 support
-qualification belongs to milestone-2.0.0.0 / `v2.0.0`. The absence of an Intel host does
+qualification belongs to milestone-0.1.9.0 / `v0.1.9`. The absence of an Intel host does
 not leave this milestone-0.1.0.0 work item open.
 
 ## Exit Gate

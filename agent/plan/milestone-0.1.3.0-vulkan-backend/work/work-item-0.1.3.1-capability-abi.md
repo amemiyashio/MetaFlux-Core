@@ -62,7 +62,7 @@ Implemented stage:
   (`0x1002`) / NVIDIA (`0x10DE`) via `mf_vulkan_driver_family_from_vendor_id_v1`.
   Host-independent ABI coverage is `metaflux.contract.backend-vulkan-abi.v1`;
   the physical dual-family matrix is deferred to
-  [work-item-2.0.0.3](../../milestone-2.0.0.0-physical-hardware-qualification/work/work-item-2.0.0.3-dual-driver-physical-qualification.md)
+  [work-item-0.1.9.3](../../milestone-0.1.9.0-physical-hardware-qualification/work/work-item-0.1.9.3-dual-driver-physical-qualification.md)
   (decision-0040) and is not a completion gate for this milestone.
 - [x] Draft packed BDA argument layouts and external-memory 0.x fixtures.
 - [x] Define the currently advertised Kernel IR capability subset and stable
@@ -76,12 +76,12 @@ Implemented stage:
   (enqueue → submit → start → completion) with
   `mf_vulkan_execution_timestamps_ordered_v1`. Live GPU sampling still runs under
   the direct component fixtures; physical dual-driver evidence belongs to
-  work-item-2.0.0.3.
+  work-item-0.1.9.3.
 
 ## Exit Gate
 
 Positive/negative target fixtures, packed layouts, cache keys, capability reports,
 and benchmark contracts reproduce on the host-independent dual-family fixtures;
-the physical dual-family matrix is owned by milestone-2.0.0.0 (decision-0040).
+the physical dual-family matrix is owned by milestone-0.1.9.0 (decision-0040).
 Packed arguments are ABI v1 under work-item-0.1.3.4's layout freeze;
 external memory remains ABI 0.x until its physical qualification and promotion.

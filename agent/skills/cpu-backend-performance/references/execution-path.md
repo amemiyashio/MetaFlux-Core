@@ -2,7 +2,7 @@
 
 Use this guide for stock-client coverage, interpreter/compiled launch work or
 the module/cache boundary. Read the active
-[CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+[CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 and affected row in the
 [frontier corpus](../../../../tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json).
 The finite frontier and its explicit gaps are current product evidence; they

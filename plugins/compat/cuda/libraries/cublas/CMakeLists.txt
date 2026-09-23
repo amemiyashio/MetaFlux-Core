@@ -1,7 +1,60 @@
 include(MetaFluxGeneratedFile)
-set(cublas_exports_map "${CMAKE_CURRENT_BINARY_DIR}/exports.map")
+
+set(cublas_exports_map "${CMAKE_CURRENT_BINARY_DIR}/cublas.map")
 string(
   CONCAT cublas_exports_content
+  "libcublas.so.12 {\n  global:\n"
+  "    cublasCreate_v2;\n    cublasDestroy_v2;\n"
+  "    cublasGetVersion_v2;\n    cublasGetProperty;\n    cublasGetCudartVersion;\n"
+  "    cublasSetWorkspace_v2;\n    cublasSetStream_v2;\n    cublasGetStream_v2;\n"
+  "    cublasGetPointerMode_v2;\n    cublasSetPointerMode_v2;\n"
+  "    cublasGetMathMode;\n    cublasSetMathMode;\n"
+  "    cublasGetStatusName;\n    cublasGetStatusString;\n"
+  "    cublasSgemm_v2;\n    cublasHgemm;\n    cublasHgemm_v2;\n"
+  "    cublasGemmEx;\n    cublasSgemmEx;\n    cublasGemmStridedBatchedEx;\n"
+  "    cublasSgemmStridedBatched;\n    cublasSgemv_v2;\n"
+  "    cublasDgemm_v2;\n    cublasCgemm_v2;\n    cublasZgemm_v2;\n"
+  "    cublasDgemv_v2;\n    cublasCgemv_v2;\n    cublasZgemv_v2;\n"
+  "    cublasSdot_v2;\n    cublasDdot_v2;\n    cublasCdotu_v2;\n    cublasCdotc_v2;\n"
+  "    cublasZdotu_v2;\n    cublasZdotc_v2;\n    cublasDotEx;\n"
+  "    cublasStrsm_v2;\n    cublasDtrsm_v2;\n    cublasCtrsm_v2;\n    cublasZtrsm_v2;\n"
+  "    cublasStrsmBatched;\n    cublasDtrsmBatched;\n    cublasCtrsmBatched;\n    cublasZtrsmBatched;\n"
+  "    cublasSgelsBatched;\n    cublasDgelsBatched;\n    cublasCgelsBatched;\n    cublasZgelsBatched;\n"
+  "    cublasSgeqrfBatched;\n    cublasDgeqrfBatched;\n    cublasCgeqrfBatched;\n    cublasZgeqrfBatched;\n"
+  "    cublasSgetrfBatched;\n    cublasDgetrfBatched;\n    cublasCgetrfBatched;\n    cublasZgetrfBatched;\n"
+  "    cublasSgetrsBatched;\n    cublasDgetrsBatched;\n    cublasCgetrsBatched;\n    cublasZgetrsBatched;\n"
+  "    cublasDgemmStridedBatched;\n    cublasCgemmStridedBatched;\n    cublasZgemmStridedBatched;\n"
+  "    cublasSasum_v2;\n    cublasSaxpy_v2;\n    cublasScopy_v2;\n    cublasSnrm2_v2;\n    cublasSscal_v2;\n    cublasSswap_v2;\n"
+  "    cublasDasum_v2;\n    cublasDaxpy_v2;\n    cublasDcopy_v2;\n    cublasDnrm2_v2;\n    cublasDscal_v2;\n    cublasDswap_v2;\n"
+  "    cublasCaxpy_v2;\n    cublasCcopy_v2;\n    cublasCscal_v2;\n    cublasCswap_v2;\n"
+  "    cublasZaxpy_v2;\n    cublasZcopy_v2;\n    cublasZscal_v2;\n    cublasZswap_v2;\n"
+  "    cublasIsamax_v2;\n    cublasIdamax_v2;\n    cublasIcamax_v2;\n    cublasIzamax_v2;\n"
+  "    cublasIsamin_v2;\n    cublasIdamin_v2;\n    cublasIcamin_v2;\n    cublasIzamin_v2;\n"
+  "    cublasSetVectorAsync;\n    cublasGetVectorAsync;\n    cublasSetMatrixAsync;\n    cublasGetMatrixAsync;\n"
+  "    cublasSgemmBatched;\n    cublasDgemmBatched;\n    cublasCgemmBatched;\n    cublasZgemmBatched;\n"
+  "  local:\n    *;\n};\n"
+)
+metaflux_write_if_different("${cublas_exports_map}" "${cublas_exports_content}")
+
+set(cublaslt_exports_map "${CMAKE_CURRENT_BINARY_DIR}/cublaslt.map")
+string(
+  CONCAT cublaslt_exports_content
+  "libcublasLt.so.12 {\n  global:\n"
+  "    cublasLtCreate;\n    cublasLtDestroy;\n"
+  "    cublasLtMatmulDescCreate;\n    cublasLtMatmulDescDestroy;\n"
+  "    cublasLtMatmulDescSetAttribute;\n"
+  "    cublasLtMatrixLayoutCreate;\n    cublasLtMatrixLayoutDestroy;\n"
+  "    cublasLtMatrixLayoutSetAttribute;\n"
+  "    cublasLtMatmulPreferenceCreate;\n    cublasLtMatmulPreferenceDestroy;\n"
+  "    cublasLtMatmulPreferenceSetAttribute;\n"
+  "    cublasLtMatmulAlgoGetHeuristic;\n    cublasLtMatmul;\n"
+  "  local:\n    *;\n};\n"
+)
+metaflux_write_if_different("${cublaslt_exports_map}" "${cublaslt_exports_content}")
+
+set(provider_exports_map "${CMAKE_CURRENT_BINARY_DIR}/exports.map")
+string(
+  CONCAT provider_exports_content
   "METAFLUX_CUBLAS_PROVIDER_1 {\n  global:\n    mf_cublas_provider_bootstrap_abi_version;\n};\n"
   "libcublas.so.12 {\n  global:\n"
   "    cublasCreate_v2;\n    cublasDestroy_v2;\n"
@@ -10,8 +63,23 @@ string(
   "    cublasGetPointerMode_v2;\n    cublasSetPointerMode_v2;\n"
   "    cublasGetMathMode;\n    cublasSetMathMode;\n"
   "    cublasGetStatusName;\n    cublasGetStatusString;\n"
-  "    cublasSgemm_v2;\n    cublasHgemm;\n    cublasHgemm_v2;\n  local:\n    *;\n} METAFLUX_CUBLAS_PROVIDER_1;\n"
+  "    cublasSgemm_v2;\n    cublasHgemm;\n    cublasHgemm_v2;\n"
+  "    cublasGemmEx;\n    cublasSgemmEx;\n    cublasGemmStridedBatchedEx;\n"
+  "    cublasSgemmStridedBatched;\n    cublasSgemv_v2;\n"
+  "    cublasDgemm_v2;\n    cublasCgemm_v2;\n    cublasZgemm_v2;\n"
+  "    cublasDgemv_v2;\n    cublasCgemv_v2;\n    cublasZgemv_v2;\n"
+  "    cublasSdot_v2;\n    cublasDdot_v2;\n    cublasCdotu_v2;\n    cublasCdotc_v2;\n"
+  "    cublasZdotu_v2;\n    cublasZdotc_v2;\n    cublasDotEx;\n"
+  "    cublasStrsm_v2;\n    cublasDtrsm_v2;\n    cublasCtrsm_v2;\n    cublasZtrsm_v2;\n"
+  "    cublasStrsmBatched;\n    cublasDtrsmBatched;\n    cublasCtrsmBatched;\n    cublasZtrsmBatched;\n"
+  "    cublasSgelsBatched;\n    cublasDgelsBatched;\n    cublasCgelsBatched;\n    cublasZgelsBatched;\n"
+  "    cublasSgeqrfBatched;\n    cublasDgeqrfBatched;\n    cublasCgeqrfBatched;\n    cublasZgeqrfBatched;\n"
+  "    cublasSgetrfBatched;\n    cublasDgetrfBatched;\n    cublasCgetrfBatched;\n    cublasZgetrfBatched;\n"
+  "    cublasSgetrsBatched;\n    cublasDgetrsBatched;\n    cublasCgetrsBatched;\n    cublasZgetrsBatched;\n"
+  "    cublasDgemmStridedBatched;\n    cublasCgemmStridedBatched;\n    cublasZgemmStridedBatched;\n"
+  "  local:\n    *;\n} METAFLUX_CUBLAS_PROVIDER_1;\n"
   "libcublasLt.so.12 {\n  global:\n"
+  "    cublasLtCreate;\n    cublasLtDestroy;\n"
   "    cublasLtMatmulDescCreate;\n    cublasLtMatmulDescDestroy;\n"
   "    cublasLtMatmulDescSetAttribute;\n"
   "    cublasLtMatrixLayoutCreate;\n    cublasLtMatrixLayoutDestroy;\n"
@@ -21,7 +89,7 @@ string(
   "    cublasLtMatmulAlgoGetHeuristic;\n    cublasLtMatmul;\n"
   "} METAFLUX_CUBLAS_PROVIDER_1;\n"
 )
-metaflux_write_if_different("${cublas_exports_map}" "${cublas_exports_content}")
+metaflux_write_if_different("${provider_exports_map}" "${provider_exports_content}")
 
 find_package(Threads REQUIRED)
 
@@ -52,18 +120,78 @@ target_link_options(
   metaflux_cublas_provider
   PRIVATE
     "LINKER:--build-id=sha1"
+    "LINKER:--version-script=${provider_exports_map}"
+    "LINKER:--no-undefined-version"
+)
+set_property(TARGET metaflux_cublas_provider APPEND PROPERTY LINK_DEPENDS "${provider_exports_map}")
+metaflux_configure_target(metaflux_cublas_provider C)
+
+add_library(cublas_so SHARED src/provider.c)
+set_target_properties(
+  cublas_so
+  PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    OUTPUT_NAME cublas
+    SOVERSION 12
+    VERSION 12.6.4
+    VISIBILITY_INLINES_HIDDEN YES
+)
+target_include_directories(
+  cublas_so
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+target_link_libraries(
+  cublas_so
+  PRIVATE MetaFlux::ClientProtocol MetaFlux::OperatorContract Threads::Threads "${CMAKE_DL_LIBS}"
+)
+target_link_options(
+  cublas_so
+  PRIVATE
+    "LINKER:--build-id=sha1"
     "LINKER:--version-script=${cublas_exports_map}"
     "LINKER:--no-undefined-version"
 )
-set_property(TARGET metaflux_cublas_provider APPEND PROPERTY LINK_DEPENDS "${cublas_exports_map}")
-metaflux_configure_target(metaflux_cublas_provider C)
+set_property(TARGET cublas_so APPEND PROPERTY LINK_DEPENDS "${cublas_exports_map}")
+metaflux_configure_target(cublas_so C)
+
+add_library(cublaslt_so SHARED src/provider.c)
+set_target_properties(
+  cublaslt_so
+  PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    OUTPUT_NAME cublasLt
+    SOVERSION 12
+    VERSION 12.6.4
+    VISIBILITY_INLINES_HIDDEN YES
+)
+target_include_directories(
+  cublaslt_so
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+target_link_libraries(
+  cublaslt_so
+  PRIVATE MetaFlux::ClientProtocol MetaFlux::OperatorContract Threads::Threads "${CMAKE_DL_LIBS}"
+)
+target_link_options(
+  cublaslt_so
+  PRIVATE
+    "LINKER:--build-id=sha1"
+    "LINKER:--version-script=${cublaslt_exports_map}"
+    "LINKER:--no-undefined-version"
+)
+set_property(TARGET cublaslt_so APPEND PROPERTY LINK_DEPENDS "${cublaslt_exports_map}")
+metaflux_configure_target(cublaslt_so C)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
 install(
-  TARGETS metaflux_cublas_provider
+  TARGETS metaflux_cublas_provider cublas_so cublaslt_so
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/metaflux/providers"
   COMPONENT Provider
 )

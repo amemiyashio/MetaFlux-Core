@@ -9,9 +9,9 @@ executes SPIR-V compute on physical adapters. Measured evidence lives beside
 each owning work item.
 
 Stock PyTorch CUDA support is a bounded profile under
-[milestone-0.2.0.0](agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/plan.md).
+[milestone-0.2.0.0](agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/plan.md).
 The five-stage baseline is integrated and the CPU corpus is expanding; its
-[current coverage](agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+[current coverage](agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 is not a general model or training guarantee. Physical Vulkan component
 execution is separate from the still-unqualified PyTorch daemon GPU route.
 

@@ -200,6 +200,26 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasHgemm_v2(cublasHandle_t handle, cublasOpe
                                                 const void* alpha, const void* a, int lda,
                                                 const void* b, int ldb, const void* beta,
                                                 void* c, int ldc);
+MF_CUBLAS_ABI_API cublasStatus_t cublasLtCreate(cublasLtHandle_t* lightHandle);
+MF_CUBLAS_ABI_API cublasStatus_t cublasLtDestroy(cublasLtHandle_t lightHandle);
+MF_CUBLAS_ABI_API cublasStatus_t cublasGemmEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, const void* alpha, const void* a, cudaDataType_t a_type,
+    int lda, const void* b, cudaDataType_t b_type, int ldb, const void* beta,
+    void* c, cudaDataType_t c_type, int ldc, cublasComputeType_t compute_type,
+    cublasLtMatmulAlgo_t algo);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgemmEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, const float* alpha, const void* a, cudaDataType_t a_type,
+    int lda, const void* b, cudaDataType_t b_type, int ldb, const float* beta,
+    void* c, cudaDataType_t c_type, int ldc);
+MF_CUBLAS_ABI_API cublasStatus_t cublasGemmStridedBatchedEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, const void* alpha, const void* a, cudaDataType_t a_type,
+    int lda, long long int strideA, const void* b, cudaDataType_t b_type, int ldb,
+    long long int strideB, const void* beta, void* c, cudaDataType_t c_type,
+    int ldc, long long int strideC, int batchCount,
+    cublasComputeType_t compute_type, cublasLtMatmulAlgo_t algo);
 
 #ifdef __cplusplus
 }

@@ -6,7 +6,7 @@ tests and direct physical AMD/RADV evidence from
 [milestone-0.1.3.0](../../../agent/plan/milestone-0.1.3.0-vulkan-backend/plan.md).
 Those completed component results are distinct from the unqualified stock
 PyTorch daemon route owned by
-[work-item-0.2.0.3](../../../agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md).
+[work-item-0.2.0.3](../../../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md).
 
 ## Build and activation
 
@@ -84,6 +84,6 @@ their throughput is not PyTorch model performance.
 - The PyTorch Vulkan work item owns fixed-backend daemon integration, actual
   physical AMD submit/completion, the shared CPU corpus, stream/event/allocator
   behavior, daemon loss and process-level activation.
-- [work-item-2.0.0.3](../../../agent/plan/milestone-2.0.0.0-physical-hardware-qualification/work/work-item-2.0.0.3-dual-driver-physical-qualification.md)
+- [work-item-2.0.0.3](../../../agent/plan/milestone-0.1.9.0-physical-hardware-qualification/work/work-item-0.1.9.3-dual-driver-physical-qualification.md)
   owns the physical AMD+NVIDIA matrix, driver-change/validation soak and
   external-memory promotion. It does not block the first AMD PyTorch slice.

@@ -166,7 +166,7 @@ The data-plane UAPI/extension namespace, support matrix, QEMU shared-memory
 ownership, and bounded transport defaults closed with work-item-0.1.1.4 and the
 live transport evidence. Release VID/DID and module-signing/Secure Boot policy
 remain unresolved release concerns and are owned once, by
-milestone-1.0.0.0.
+milestone-0.1.8.0.
 
 ## Definition of Done
 

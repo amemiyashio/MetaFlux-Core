@@ -8,8 +8,8 @@ top-level component directory is currently reserved here.
 
 milestone-0.2.0.0 reuses the established component boundaries while making the
 stock client the observable goal. This diagram is the target qualification
-path; the [CPU work item](../agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
-and [Vulkan work item](../agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md)
+path; the [CPU work item](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
+and [Vulkan work item](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
 own current implementation and remaining qualification:
 
 ```text

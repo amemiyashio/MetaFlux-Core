@@ -22,7 +22,7 @@ to MLIR SPIR-V lowering, packed buffer-device-address arguments, queue batching,
 timeline completion, truthful memory/import tiers, portable and device-bound
 caches, a host-independent two-family target matrix, direct AMD/RADV component
 execution and deterministic lifecycle models. Physical dual-driver execution
-and fault soak are retained by work-item-2.0.0.3 under decision-0040.
+and fault soak are retained by work-item-0.1.9.3 under decision-0040.
 
 Development may begin after [milestone-0.1.1.0](../milestone-0.1.1.0-kernel-guest-transport/plan.md)
 stabilizes the backend and transport ABIs. Release requires the
@@ -109,13 +109,13 @@ Correctness:
 - The host-independent two-family target/model matrix agrees with independent
   CPU results for its declared forms; direct AMD/RADV component fixtures prove
   their named physical execution rows. Physical two-driver agreement remains
-  work-item-2.0.0.3, not a result inferred from synthetic target identities.
+  work-item-0.1.9.3, not a result inferred from synthetic target identities.
 - Model import/staging and lifecycle tests preserve generation, permissions,
   ordering and unregister rules without a transport UAPI change. Physical guest
-  import and cross-transport GPU qualification remain work-item-2.0.0.3.
+  import and cross-transport GPU qualification remain work-item-0.1.9.3.
 - Neutral graph/visibility/loss models pass their declared fixtures. Actual
   stock PyTorch default/PTDS translation and daemon GPU lifecycle are
-  work-item-0.2.0.3 acceptance, not inferred from the graph planner. Unsupported
+  work-item-0.1.4.3 acceptance, not inferred from the graph planner. Unsupported
   semantics continue to require explicit failures.
 - Target environment, actual enabled features/limits, FP behavior, and cache keys
   remain mutually consistent.
@@ -143,9 +143,9 @@ Throughput and memory (provisional targets, not promoted by model tests):
 Fault and release (model and named component scope):
 
 - Declared loss/teardown models and named component fixtures enforce `LOST`
-  and resource isolation. Stock client propagation belongs to work-item-0.2.0.3;
+  and resource isolation. Stock client propagation belongs to work-item-0.1.4.3;
   physical reset/hotplug and cross-driver qualification belong to
-  work-item-2.0.0.3. The deadline promises isolation, not physical cancellation.
+  work-item-0.1.9.3. The deadline promises isolation, not physical cancellation.
 - Cache corruption and compiler rejection have deterministic component tests;
   simulated import failures and driver identity changes establish model/key
   behavior. Physical import and driver-change recovery remain v2 qualification.
@@ -158,7 +158,7 @@ Capability and target serialization, packed arguments, memory tiers, FP and
 unsupported-semantic policy, cache residency, queue topology, and device-loss
 isolation closed with work-item-0.1.3.1 through work-item-0.1.3.6 evidence.
 Physical dual-family capability and external-memory qualification remain owned
-by milestone-2.0.0.0 (decision-0040).
+by milestone-0.1.9.0 (decision-0040).
 
 ## Deferred Cubin Research
 
@@ -187,8 +187,8 @@ host-independent target/stream/memory/cache/loss contract matrix, named direct
 AMD/RADV component execution and warm-path measurements, and generic packaging
 rows recorded by its work items. Synthetic driver identities are model inputs,
 not two physical driver runs. Physical dual-driver, external-memory promotion
-and driver-loss soak remain work-item-2.0.0.3. Stock PyTorch fixed-backend
-integration and application lifecycle remain work-item-0.2.0.3.
+and driver-loss soak remain work-item-0.1.9.3. Stock PyTorch fixed-backend
+integration and application lifecycle remain work-item-0.1.4.3.
 
 work-item-0.1.3.1 through work-item-0.1.3.5 may proceed after milestone-0.1.1.0. Vulkan-specific release
 integration waits for the milestone-0.1.2.0 core DoD and all gates above. Deferred cubin

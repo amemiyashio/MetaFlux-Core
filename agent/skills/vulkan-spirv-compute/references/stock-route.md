@@ -1,7 +1,7 @@
 # Stock Client to Physical AMD Completion
 
 Read the current
-[Vulkan work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md)
+[Vulkan work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
 and [daemon adapter boundary](../../../../services/metafluxd/README.md#optional-vulkan-adapter).
 Its fixed-backend route decision closes before qualifying implementation. The
 optional adapter and completed component evidence do not supply that decision

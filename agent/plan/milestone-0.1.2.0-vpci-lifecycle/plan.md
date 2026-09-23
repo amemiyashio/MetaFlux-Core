@@ -191,7 +191,7 @@ Lifecycle deadlines, old-work isolation, persistent generation identity, and
 the experimental vroot allocation boundary closed with work-item-0.1.2.3 and
 work-item-0.1.2.4 evidence. Released identity, supported kernel/distribution
 rows, namespace aliases, and module-signing/Secure Boot remain unresolved
-release policy and are owned once, by milestone-1.0.0.0. No vroot promotion is
+release policy and are owned once, by milestone-0.1.8.0. No vroot promotion is
 claimed.
 
 ## Definition of Done
@@ -213,7 +213,7 @@ Convergence (2026-09-06): the lifecycle core closed with the bounded model,
 1,000-cycle suites, packaging, and fault gates green on the executing host;
 `mf_admin_lifecycle_v1` is frozen by that qualification evidence. Physical
 presentment of a synthetic device to a stock vendor driver and dual-driver
-coexistence belong to milestone-2.0.0.0 (decision-0040); the experimental
+coexistence belong to milestone-0.1.9.0 (decision-0040); the experimental
 `metaflux-vroot` package stays separate promotion and never gates the core.
 
 ## References

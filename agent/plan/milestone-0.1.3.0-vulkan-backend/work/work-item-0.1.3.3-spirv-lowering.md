@@ -53,8 +53,8 @@ fallback inside a Vulkan context.
   with emission and structural validation. The separate device-present physical
   pipeline test uses an independent shader fixture; it does not establish a
   Kernel IR-to-GPU execution round-trip for every advertised form. Framework
-  corpus differential execution belongs to work-item-0.2.0.3; the broader
-  physical hardware matrix belongs to milestone-2.0.0.0.
+  corpus differential execution belongs to work-item-0.1.4.3; the broader
+  physical hardware matrix belongs to milestone-0.1.9.0.
 - [x] Add SetPredicateGeU32 and SetPredicateEqU32 predicate lowering forms with
   `arith.cmpi uge`/`eq` + `scf.if` emission and SPIR-V binary validation.
 - [x] Add FmaRnF32 as a standalone lowering form with a dedicated validation
@@ -65,7 +65,7 @@ fallback inside a Vulkan context.
 - [x] Add a second synthetic profile fixture (NVIDIA vendor 0x10DE, fixed
   subgroup size 32, distinct UUIDs) and verify the full lowering suite produces
   valid SPIR-V for both profiles — host-independent synthetic target-profile
-  coverage, with physical driver qualification owned by milestone-2.0.0.0.
+  coverage, with physical driver qualification owned by milestone-0.1.9.0.
 - [x] Extend the lowering and differential matrix to the remaining Kernel IR
   arithmetic, wide-integer, and memory forms.
   Added standalone `MultiplyWideU32` (u32 × immediate → u64) emission with a

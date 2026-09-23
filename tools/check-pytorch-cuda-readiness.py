@@ -11,7 +11,7 @@ import sys
 
 
 CORPUS = Path("tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json")
-WORK_ITEM = Path("agent/plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md")
+WORK_ITEM = Path("agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md")
 WORK_ID = "work-item-0.2.0.2"
 
 

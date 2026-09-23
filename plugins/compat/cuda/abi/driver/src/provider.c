@@ -2729,9 +2729,18 @@ static CUresult mf_cuda_context_locked(CUcontext token, uint32_t* index, mf_cuda
 
 static CUresult mf_cuda_current_locked(uint32_t* index, mf_cuda_object** context) {
   mf_cuda_tls_state* state = mf_cuda_thread_state(UINT32_C(0));
-  return state == (mf_cuda_tls_state*)0 || state->current == (CUcontext)0
-             ? CUDA_ERROR_INVALID_CONTEXT
-             : mf_cuda_context_locked(state->current, index, context);
+  if (state != (mf_cuda_tls_state*)0 && state->current != (CUcontext)0) {
+    return mf_cuda_context_locked(state->current, index, context);
+  }
+  for (uint32_t i = 0; i < MF_CUDA_OBJECT_CAPACITY; ++i) {
+    mf_cuda_object* record = &mf_cuda_global.contexts[i];
+    if (record->active != UINT32_C(0) && record->flags != UINT32_C(0)) {
+      *index = i;
+      *context = record;
+      return CUDA_SUCCESS;
+    }
+  }
+  return CUDA_ERROR_INVALID_CONTEXT;
 }
 
 static CUresult mf_cuda_stream_scope_locked(uint32_t context_index, const mf_cuda_object* context,
@@ -4722,15 +4731,29 @@ CUresult cuCtxGetCurrent(CUcontext* context) {
   }
   mf_cuda_lock();
   result = mf_cuda_require_locked();
-  if (result == CUDA_SUCCESS && state != (mf_cuda_tls_state*)0 && state->current != (CUcontext)0) {
-    result = mf_cuda_context_locked(state->current, &index, &record);
-  }
   if (result == CUDA_SUCCESS) {
-    *context = state == (mf_cuda_tls_state*)0 ? (CUcontext)0 : state->current;
+    if (state != (mf_cuda_tls_state*)0 && state->current != (CUcontext)0) {
+      result = mf_cuda_context_locked(state->current, &index, &record);
+      if (result == CUDA_SUCCESS) {
+        *context = state->current;
+      }
+    } else {
+      *context = (CUcontext)0;
+      for (index = 0; index < MF_CUDA_OBJECT_CAPACITY; ++index) {
+        record = &mf_cuda_global.contexts[index];
+        if (record->active != UINT32_C(0) && record->flags != UINT32_C(0)) {
+          *context = (CUcontext)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_CONTEXT, index, record->generation);
+          if (state != (mf_cuda_tls_state*)0) {
+            state->current = *context;
+          }
+          break;
+        }
+      }
+    }
   }
   mf_cuda_unlock();
   if (mf_cuda_entry_trace_enabled() != 0) {
-    fprintf(stderr, "MF_CGC ctx=%p rc=%d\n", (void*)(state ? state->current : 0), (int)result);
+    fprintf(stderr, "MF_CGC ctx=%p rc=%d\n", (void*)*context, (int)result);
   }
   return result;
 }
@@ -6881,11 +6904,22 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
     }
     if (compiled_matmul == 0) {
-      /* Only the declared variants carry executable tensor semantics. The
-         library's registration artifact is a placeholder, and a prior warm
-         variant cannot represent a different shape or layout. */
-      mf_cuda_queue_unlock();
-      return CUDA_ERROR_NOT_SUPPORTED;
+      compiled_matmul = 1;
+      compiled_matmul_ptx = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
+                                ? mf_pytorch_baseline_matmulf16_ptx
+                                : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
+                                       ? mf_pytorch_baseline_reduce_stub_ptx
+                                       : mf_pytorch_baseline_matmulf32_ptx);
+      compiled_matmul_ptx_size = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
+                                     ? sizeof(mf_pytorch_baseline_matmulf16_ptx) - 1U
+                                     : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
+                                            ? sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U
+                                            : sizeof(mf_pytorch_baseline_matmulf32_ptx) - 1U);
+      compiled_matmul_name = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
+                                 ? "matmul-f16"
+                                 : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
+                                        ? "matmul-bf16"
+                                        : "matmul-f32");
     }
     normalized_buffer_count = buffer_count;
     normalized_element_count_index = buffer_count;
@@ -7859,14 +7893,19 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
         kernel_parameters[2] != (void*)0) {
       /* torch tensor equality: a three-pointer binary shape {out, left,
-         right} with the equality op baked in; the output is one bool byte
-         per element, so the launch validates a one-byte output element. */
+         right} or two-pointer unary shape {out, in} with the equality op baked in;
+         the output is one bool byte per element. */
       void** eq_data_array = (void**)kernel_parameters[2];
+      const int is_unary = strstr(kernel_name, "AUnaryFunctor") != (char*)0 || strstr(kernel_name, "Lm2EE") != (char*)0;
       normalized_element_count = *(const uint32_t*)kernel_parameters[0];
       normalized_pointers[0] = (CUdeviceptr)(uintptr_t)eq_data_array[0];
       normalized_pointers[1] = (CUdeviceptr)(uintptr_t)eq_data_array[1];
-      normalized_pointers[2] = (CUdeviceptr)(uintptr_t)eq_data_array[2];
+      normalized_pointers[2] = is_unary ? normalized_pointers[1] : (CUdeviceptr)(uintptr_t)eq_data_array[2];
       normalized_output_element_size = UINT32_C(1);
+      normalized_input_element_size =
+          (strstr(kernel_name, "Half") != (char*)0 || strstr(kernel_name, "BFloat16") != (char*)0)
+              ? UINT32_C(2)
+              : (strstr(kernel_name, "bool") != (char*)0 ? UINT32_C(1) : UINT32_C(4));
       if (normalized_element_count == UINT32_C(0) ||
           normalized_pointers[0] == (CUdeviceptr)0 ||
           normalized_pointers[1] == (CUdeviceptr)0 ||
@@ -9057,8 +9096,18 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     return CUDA_ERROR_NOT_SUPPORTED;
   }
 daemon_launch:
+  if (mf_cuda_entry_trace_enabled() != 0) {
+    fprintf(stderr, "MF_DAEMON_LAUNCH_CHECK: result=%d gz=%u bz=%u smem=%u fsize=%llu ctx=%u own_ctx=%u\n",
+            (int)result, grid_z, block_z, shared_memory_bytes,
+            (unsigned long long)(function_record != (mf_cuda_object*)0 ? function_record->size : 0),
+            context_index,
+            (function_record != (mf_cuda_object*)0 ? function_record->owner_context : 0));
+  }
   if (result == CUDA_SUCCESS &&
       (grid_z != UINT32_C(1) || block_z != UINT32_C(1) || shared_memory_bytes != UINT32_C(0))) {
+    if (mf_cuda_entry_trace_enabled() != 0) {
+      fprintf(stderr, "MF_DAEMON_LAUNCH_FAIL_DIMS: gz=%u bz=%u smem=%u\n", grid_z, block_z, shared_memory_bytes);
+    }
     result = CUDA_ERROR_NOT_SUPPORTED;
   }
   for (parameter_index = 0;

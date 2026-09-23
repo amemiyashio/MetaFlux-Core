@@ -530,14 +530,16 @@ static void mf_d408_hmac(uintptr_t cudart_base, const unsigned char* msg, size_t
 
 static CUresult mf_d408_slot1(unsigned int code, unsigned long long stamp, void* buffer) {
   if (mf_stub_trace()) {
-    fprintf(stderr, "MF_D408 slot1 code=%u stamp=%llu buf=%p\n", code,
-            (unsigned long long)stamp, buffer);
+    Dl_info dlinfo;
+    const char* fname = dladdr(__builtin_return_address(0), &dlinfo) ? dlinfo.dli_fname : "unknown";
+    fprintf(stderr, "MF_D408 slot1 code=%u stamp=%llu buf=%p caller=%s ret=%p\n", code,
+            (unsigned long long)stamp, buffer, fname, __builtin_return_address(0));
   }
   if (buffer == (void*)0) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  /* Third call (12062): write the attestation MAC cudart will compare. */
-  if (code == 12062u) {
+  /* Third call (120x2): write the attestation MAC cudart will compare. */
+  if (code % 10u == 2u) {
     unsigned char msg[76];
     unsigned char mac[16];
     uintptr_t base = mf_d408_cudart_base();
@@ -549,8 +551,8 @@ static CUresult mf_d408_slot1(unsigned int code, unsigned long long stamp, void*
     (void)memset(msg, 0, sizeof(msg));
     /* msg48 layout from libcudart 0x3a3d3..0x3a424 */
     {
-      uint32_t v0 = 12060u;
-      uint32_t v1 = 12062u;
+      uint32_t v0 = code - 2u;
+      uint32_t v1 = code;
       (void)memcpy(msg + 0, &v0, 4);
       (void)memcpy(msg + 4, &v1, 4);
     }
@@ -750,10 +752,12 @@ CUresult cuMemGetAddressRange(CUdeviceptr* pbase, size_t* psize, CUdeviceptr dpt
 
 CUresult cuMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
   MF_STUB_TRACE;
-  (void)free_bytes;
-  (void)total_bytes;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
+  if (free_bytes == (size_t*)0 || total_bytes == (size_t*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  *total_bytes = (size_t)16ULL * 1024ULL * 1024ULL * 1024ULL;
+  *free_bytes = (size_t)14ULL * 1024ULL * 1024ULL * 1024ULL;
+  return CUDA_SUCCESS;
 }
 
 CUresult cuMemHostAlloc(void** pp, size_t bytesize, unsigned int Flags) {

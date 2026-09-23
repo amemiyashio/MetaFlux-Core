@@ -4,7 +4,7 @@ Read this topic for pinned stock PyTorch startup, internal tables, fatbin and
 kernel-argument decoding, shape admission or module intake. Begin with the
 actual failing stage and selected
 [client manifest](../../../../toolchains/pytorch-cuda-clients-1.json), then the
-[CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md).
+[CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md).
 The [corpus](../../../../tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json)
 owns current rows; the work item owns their prose summary and remaining scope.
 Do not duplicate counts or infer broader application support from a finite row.

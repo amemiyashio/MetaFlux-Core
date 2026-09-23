@@ -38,10 +38,10 @@ assigned packaging/privilege scope, and bind evidence to the actual physical
 device/driver. Merely choosing a Vulkan build preset does not select the daemon
 route.
 
-The [Vulkan work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md)
+The [Vulkan work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
 requires persistent ordinary-process corpus activation. Release installation,
 upgrade and removal belong to the
-[stable release work item](../../../plan/milestone-1.0.0.0-stable-qualification/work/work-item-1.0.0.3-stable-release.md).
+[stable release work item](../../../plan/milestone-0.1.8.0-advanced-graph-serving/work/work-item-0.1.8.1-graph-macro-fusion-serving.md).
 The [vroot launcher](../../../../packaging/vroot-launcher/README.md) emits
 presentation plans and performs no compute launch. Preserve these ownership
 boundaries when choosing the first implementation file.

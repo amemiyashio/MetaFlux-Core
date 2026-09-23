@@ -50,7 +50,7 @@ Packaged Add/Copy and socket-activation fixtures do not qualify ordinary
 PyTorch applications. The declared corpus's process entry belongs to
 work-item-0.2.0.3; the installed launcher, backend selection, render-node/socket
 permissions, upgrade, environment restoration and removal journey belong to
-[work-item-1.0.0.3](../agent/plan/milestone-1.0.0.0-stable-qualification/work/work-item-1.0.0.3-stable-release.md).
+[work-item-1.0.0.3](../agent/plan/milestone-0.1.8.0-advanced-graph-serving/work/work-item-0.1.8.1-graph-macro-fusion-serving.md).
 
 Complete DEB and RPM packages apply `metaflux` sysusers and tmpfiles metadata,
 with `useradd`/`groupadd` and explicit directory creation as the minimal-image

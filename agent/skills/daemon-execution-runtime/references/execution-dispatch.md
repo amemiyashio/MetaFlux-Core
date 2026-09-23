@@ -16,9 +16,9 @@ state first and attaches a Vulkan module opportunistically. A missing dispatchab
 Vulkan module still leaves a CPU path. This is implementation evidence of a gap,
 not permission to qualify it as a fixed GPU context.
 
-The [CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+The [CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 owns the finite corpus and required modes. The
-[Vulkan work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.3-framework-qualification.md)
+[Vulkan work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
 owns the prior route decision, CPU dependency and physical execution gate.
 When assigned that route implementation, establish one context selection before
 resource success, propagate its backend identity to buffers/modules/queues, and

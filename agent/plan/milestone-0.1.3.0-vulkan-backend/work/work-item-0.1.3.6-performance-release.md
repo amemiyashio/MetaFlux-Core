@@ -43,7 +43,7 @@ physical cancellation.
   `metaflux.packaging.backend-vulkan` bind package id, no-`/nix/store` runtime
   policy, idle-without-ICD coexistence, and the frozen backend header set.
   Physical dual-driver packaging/coexistence and external-memory promotion are
-  deferred to [work-item-2.0.0.3](../../milestone-2.0.0.0-physical-hardware-qualification/work/work-item-2.0.0.3-dual-driver-physical-qualification.md) (decision-0040).
+  deferred to [work-item-0.1.9.3](../../milestone-0.1.9.0-physical-hardware-qualification/work/work-item-0.1.9.3-dual-driver-physical-qualification.md) (decision-0040).
 - [x] Separate measured model stages from optional Vulkan queue samples;
   report submit work outside the client zero-syscall claim.
   Host-independent stage profile:
@@ -64,14 +64,14 @@ physical cancellation.
   Explicit remaining host rows: physical block mode, multi-queue batching,
   memory-tier/transport variants, and matching direct `vkQueueSubmit2`
   baselines; the dual-driver reference-host rows are deferred to
-  work-item-2.0.0.3 (decision-0040).
+  work-item-0.1.9.3 (decision-0040).
 - [x] Exercise model reset/loss, cache corruption and allocation failures;
   distinguish them from the deferred physical driver-change/loss soak.
   Host-independent device-loss/reset and non-ready submit paths are covered by
   Vulkan device/stream tests; cache invalidation and allocation negative paths
   exist in pipeline/memory unit suites. Explicit non-reopening host blocker:
   physical driver-change and non-completing submission soaks on dual-driver
-  hosts are deferred to work-item-2.0.0.3 (decision-0040).
+  hosts are deferred to work-item-0.1.9.3 (decision-0040).
 - [x] Qualify packaging ownership and the recorded generic container rows;
   retain external-memory ABI 0.x and explicitly defer physical soak/promotion.
   Packaging ownership and idle-without-ICD coexistence are bound by
@@ -87,7 +87,7 @@ physical cancellation.
   containers; image acquisition remains the recorded operator step.
   Explicit non-reopening host blockers: sanitizer/validation-layer soak,
   dual-driver execution evidence, and dual-driver external-memory (all
-  deferred to work-item-2.0.0.3, decision-0040)
+  deferred to work-item-0.1.9.3, decision-0040)
   promotion freeze.
 
 Measured first physical-device compute result (2026-09-06, reference AMD 780M
@@ -134,5 +134,5 @@ packaging gates and recorded generic container rows pass with Vulkan installed
 but idle in cumulative regression. The milestone's throughput/copy/lifecycle
 budgets remain provisional targets; model timing does not prove a physical
 direct-baseline ratio. Physical dual-driver comparisons, driver-change/loss
-soak and external-memory promotion remain work-item-2.0.0.3. These component
+soak and external-memory promotion remain work-item-0.1.9.3. These component
 measurements establish no PyTorch model throughput or GPU-route qualification.

@@ -4,7 +4,7 @@ Read for the framework-kernel request crossing from a compatibility provider to
 the daemon. Start with the actual producer and operation, then inspect the
 [client contract](../../../../contracts/protocol/client/v1/README.md) and
 [protocol definitions](../../../../contracts/protocol/client/v1/include/metaflux/client/protocol.h).
-The [CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+The [CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 owns current accepted scope; a new translation does not automatically expand it.
 
 ## Producer-to-consumer path

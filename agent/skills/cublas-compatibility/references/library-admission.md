@@ -4,7 +4,7 @@ Read for cuBLAS/cuBLASLt calls, fixed profile variants or rejection
 behavior. Begin at `cublasSgemm_v2`, `cublasLtMatmulAlgoGetHeuristic` or
 `cublasLtMatmul` in the [adapter](../../../../plugins/compat/cuda/libraries/cublas/src/provider.c).
 Read the [current library contract](../../../../plugins/compat/cuda/libraries/cublas/README.md)
-and [CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+and [CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 before widening dtype, dimensions, layout, batching, scalar or epilogue admission.
 Those sources own accepted configurations; the profile is not general GEMM.
 

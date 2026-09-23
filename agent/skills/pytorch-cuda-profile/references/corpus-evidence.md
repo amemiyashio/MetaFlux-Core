@@ -5,7 +5,7 @@ qualification or benchmark. Begin at the exact case in the
 [frontier corpus](../../../../tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json),
 then `operation_cases`, `application`, `compiled_ptx_sources` and
 `qualify_executors` in the [runner](../../../../tests/compatibility/run_pytorch_cuda_cpu_frontier.py).
-The [CPU work item](../../../plan/milestone-0.2.0.0-pytorch-cuda-compatibility/work/work-item-0.2.0.2-torch-kernel-intake.md)
+The [CPU work item](../../../plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
 owns current coverage and the remaining Exit Gate; preserve its finite,
 not-yet-frozen status unless the assigned work actually satisfies that gate.
 
