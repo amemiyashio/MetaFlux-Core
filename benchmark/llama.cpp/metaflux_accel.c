@@ -111,6 +111,16 @@ struct GemvF16Args {
     uint32_t split_k;
 };
 
+struct SplitKReduceArgs {
+    uint64_t c;
+    uint64_t c_partial;
+    uint64_t bias;
+    uint32_t total_elements;
+    uint32_t n;
+    uint32_t split_k;
+    uint32_t epilogue_mode;
+};
+
 struct GemvW8A16Args {
     uint64_t c_partial;
     uint64_t a;
@@ -135,6 +145,18 @@ static long g_entry_calls = 0;
 static long g_entry_ith0 = 0;
 static uint64_t g_m_hist[64];
 
+static bool g_last_dispatch_ok = false;
+static uint64_t g_graph_dispatches = 0;
+static uint64_t g_graph_rejections = 0;
+static uint64_t g_direct_calls = 0;
+static int g_latency_samples = 0;
+/* Nodes marked as no-ops for the stock pass, with their original op values, so
+ * a reused graph rebuilds its work next time instead of staying skipped. */
+#define MF_MAX_MARKED 8192
+static struct ggml_tensor* g_marked_nodes[MF_MAX_MARKED];
+static int32_t g_marked_ops[MF_MAX_MARKED];
+static int g_marked_count = 0;
+
 static bool g_f16_weights = false;
 static uint64_t g_wmma_f16_kernel = 0;
 static uint64_t g_gemv_f16_kernel = 0;
@@ -142,6 +164,11 @@ static uint32_t g_wmma_f16_lds = 0;
 static uint32_t g_gemv_f16_lds = 0;
 static uint64_t g_wmma_kernel = 0;
 static uint64_t g_gemv_kernel = 0;
+static uint64_t g_reduce_kernel = 0;
+static uint32_t g_reduce_lds = 0;
+static void* g_partials_cpu = NULL;
+static uint64_t g_partials_va = 0;
+static size_t g_partials_capacity = 0;
 static uint32_t g_wmma_lds = 0;
 static uint32_t g_gemv_lds = 0;
 
@@ -250,6 +277,10 @@ static void report_summary(void) {
             (unsigned long long)g_skipped_dtype,
             (unsigned long long)g_skipped_gpu,
             (unsigned long long)g_skipped_weight);
+    fprintf(stderr,
+            "[MetaFlux-780M] graph nodes: dispatched=%llu rejected=%llu direct_calls=%llu\n",
+            (unsigned long long)g_graph_dispatches, (unsigned long long)g_graph_rejections,
+            (unsigned long long)g_direct_calls);
     fprintf(stderr,
             "[MetaFlux-780M] parity probe: checks=%llu max_rel_err=%.4g\n",
             (unsigned long long)g_probe_checks, g_probe_max_rel_error);
@@ -585,6 +616,8 @@ static void init_accel(void) {
         }
         g_wmma_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w8a16");
         g_gemv_kernel = mf_kfd_bridge_get_kernel_object("gemv_w8a16_split_k");
+        g_reduce_kernel = mf_kfd_bridge_get_kernel_object("split_k_reduce");
+        g_reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         g_wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
         g_gpu_ready = g_f16_weights ? ((g_wmma_f16_kernel != 0) && (g_gemv_f16_kernel != 0))
@@ -772,6 +805,47 @@ static bool ensure_activation(size_t elements) {
     return true;
 }
 
+/* Scratch for the split-K partial sums, kept GPU-visible and grown on demand. */
+static bool ensure_partials(size_t elements) {
+    const size_t bytes = elements * sizeof(float);
+    if (g_partials_cpu != NULL && g_partials_capacity >= bytes) {
+        return true;
+    }
+    if (g_partials_cpu != NULL) {
+        mf_kfd_bridge_free(g_partials_cpu, g_partials_capacity);
+        g_partials_cpu = NULL;
+        g_partials_capacity = 0;
+    }
+    if (!gpu_alloc(bytes, &g_partials_cpu, &g_partials_va)) {
+        return false;
+    }
+    g_partials_capacity = bytes;
+    return true;
+}
+
+/* Decode kernels are latency bound: a narrow weight row produces one workgroup
+ * per 256 columns, so the k dimension is split to fill the device. */
+static uint32_t choose_split_k(uint32_t n, uint32_t k) {
+    static long forced = -2;
+    if (forced == -2) {
+        const char* value = getenv("MF_SPLIT_K");
+        forced = (value != NULL) ? atol(value) : -1;
+    }
+    if (forced > 0) {
+        return (uint32_t)forced;
+    }
+    uint32_t split = 1;
+    if (n < 8192U) {
+        split = 8U;
+    } else if (n < 32768U) {
+        split = 4U;
+    }
+    if (k < 1024U) {
+        split = split > 2U ? split / 2U : split;
+    }
+    return split;
+}
+
 static bool ensure_output(size_t elements) {
     const size_t bytes = elements * sizeof(float);
     if (g_c_cpu != NULL && g_c_capacity >= bytes) {
@@ -796,7 +870,185 @@ static void fall_back_to_cpu(void* params_ptr, void* tensor_ptr) {
     }
 }
 
+/* ------------------------------------------------------------------------- *
+ * Graph-level interception.
+ *
+ * llama.cpp's CPU backend executes a graph with its worker threads, and every
+ * worker calls ggml_compute_forward_mul_mat for each node. Doing the GPU work
+ * inside that call means one dispatch per worker (twelve times the work) and it
+ * interferes with the per-node progress accounting. Interposing the graph entry
+ * point instead lets the harness compute the matmul nodes once, from the
+ * calling thread and before any worker starts, and then hand the graph to the
+ * stock implementation with those nodes marked as no-ops.
+ * ------------------------------------------------------------------------- */
+
+struct mf_cgraph_view {
+    int size;
+    int n_nodes;
+    int n_leafs;
+    struct ggml_tensor** nodes;
+};
+
+/* enum ggml_status ggml_graph_compute(struct ggml_cgraph *, struct ggml_cplan *) */
+typedef int (*graph_compute_fn)(struct mf_cgraph_view* cgraph, void* cplan);
+static graph_compute_fn real_graph_compute = NULL;
+
+/* Recognise a matmul node structurally: a quantized 2D weight times a 2D
+ * activation of a different type. Matching by shape and type instead of the op
+ * enum keeps the harness independent of the ggml op numbering. */
+static bool node_is_gpu_mul_mat(struct ggml_tensor* node, struct ggml_tensor** weight,
+                                struct ggml_tensor** activation, uint32_t* m, uint32_t* n, uint32_t* k) {
+    if (node == NULL || node->src[0] == NULL || node->src[1] == NULL) {
+        return false;
+    }
+    struct ggml_tensor* a = node->src[0];
+    struct ggml_tensor* b = node->src[1];
+    if (node->type != 0U || a->type == b->type) {
+        return false;
+    }
+    if ((b->type != 0U && b->type != 1U) || a->type == 0U || a->type == 1U) {
+        return false;
+    }
+    if (a->ne[0] <= 0 || a->ne[1] <= 0 || b->ne[1] <= 0 || a->ne[0] != b->ne[0]) {
+        return false;
+    }
+    if (node->ne[0] != a->ne[1] || node->ne[1] != b->ne[1]) {
+        return false;
+    }
+    if (a->ne[2] > 1 || a->ne[3] > 1 || b->ne[2] > 1 || b->ne[3] > 1) {
+        return false;
+    }
+    if ((a->ne[0] % 256) != 0 || (a->ne[1] % 128) != 0 || a->ne[1] > 262144) {
+        return false;
+    }
+    *weight = a;
+    *activation = b;
+    *m = (uint32_t)b->ne[1];
+    *n = (uint32_t)a->ne[1];
+    *k = (uint32_t)a->ne[0];
+    return true;
+}
+
+static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr);
+
+int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
+    if (!g_initialized) {
+        pthread_mutex_lock(&g_mutex);
+        init_accel();
+        pthread_mutex_unlock(&g_mutex);
+    }
+    if (real_graph_compute == NULL) {
+        real_graph_compute = (graph_compute_fn)dlsym(RTLD_NEXT, "ggml_graph_compute");
+    }
+    if (cgraph == NULL || cgraph->n_nodes <= 0 || !g_gpu_ready || real_graph_compute == NULL) {
+        return real_graph_compute != NULL ? real_graph_compute(cgraph, cplan) : 0;
+    }
+
+    /* Walk the graph in order. Every stretch of stock nodes is executed before
+     * the matmul that follows it, so a GPU-dispatched node always reads
+     * activations its predecessors have already produced. */
+    struct ggml_tensor** const nodes = cgraph->nodes;
+    const int total = cgraph->n_nodes;
+    struct ggml_tensor** batch = nodes;
+    int batch_length = 0;
+    int status = 0;
+
+    for (int index = 0; index < total; ++index) {
+        struct ggml_tensor* node = nodes[index];
+        struct ggml_tensor* weight = NULL;
+        struct ggml_tensor* activation = NULL;
+        uint32_t m = 0, n = 0, k = 0;
+        if (!node_is_gpu_mul_mat(node, &weight, &activation, &m, &n, &k)) {
+            batch_length++;
+            continue;
+        }
+
+        static const char* batch_mode = NULL;
+        if (batch_mode == NULL) {
+            batch_mode = getenv("MF_BATCH_SINGLE");
+        }
+        if (batch_mode != NULL) {
+            /* Diagnostic: hand the stock backend one node per call. */
+            cgraph->nodes = nodes + index;
+            cgraph->n_nodes = 1;
+            status = real_graph_compute(cgraph, cplan);
+            batch_length = 0;
+        } else if (batch_length > 0) {
+            cgraph->nodes = batch;
+            cgraph->n_nodes = batch_length;
+            status = real_graph_compute(cgraph, cplan);
+        }
+
+        if (getenv("MF_TRACE_ACT") != NULL && g_graph_dispatches < 10) {
+            const float* preview = (const float*)activation->data;
+            fprintf(stderr,
+                    "[MetaFlux-780M] node pre: m=%u n=%u k=%u flushed=%d act=%.4f,%.4f,%.4f,%.4f\n",
+                    m, n, k, batch_length, (double)preview[0], (double)preview[1],
+                    (double)preview[2], (double)preview[3]);
+            fflush(stderr);
+        }
+        struct ggml_compute_params single;
+        memset(&single, 0, sizeof(single));
+        single.ith = 0;
+        single.nth = 1;
+        g_last_dispatch_ok = false;
+        mf_gpu_compute_op(&single, node);
+
+        static int no_mark = -1;
+        if (no_mark < 0) {
+            no_mark = (getenv("MF_NO_MARK") != NULL) ? 1 : 0;
+        }
+        if (g_last_dispatch_ok && !no_mark && g_marked_count < MF_MAX_MARKED) {
+            g_marked_nodes[g_marked_count] = node;
+            g_marked_ops[g_marked_count] = (int32_t)node->op;
+            g_marked_count++;
+            node->op = 0; /* the stock batches must not recompute it */
+            g_graph_dispatches++;
+        } else {
+            g_graph_rejections++;
+        }
+
+        batch = nodes + index + 1;
+        batch_length = 0;
+    }
+
+    if (batch_length > 0) {
+        cgraph->nodes = batch;
+        cgraph->n_nodes = batch_length;
+        status = real_graph_compute(cgraph, cplan);
+    }
+
+    for (int index = 0; index < g_marked_count; ++index) {
+        g_marked_nodes[index]->op = (uint32_t)g_marked_ops[index];
+    }
+    g_marked_count = 0;
+    cgraph->nodes = nodes;
+    cgraph->n_nodes = total;
+    return status;
+}
+
+/* Every GPU dispatch happens at graph level; a direct per-op call (outside a
+ * graph, or a node the graph pass rejected) runs on the stock backend. */
 void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
+    if (real_mul_mat == NULL) {
+        if (!g_initialized) {
+            pthread_mutex_lock(&g_mutex);
+            init_accel();
+            pthread_mutex_unlock(&g_mutex);
+        }
+        if (real_mul_mat == NULL) {
+            real_mul_mat = (forward_mul_mat_fn)dlsym(RTLD_NEXT, "ggml_compute_forward_mul_mat");
+        }
+    }
+    if (real_mul_mat != NULL) {
+        real_mul_mat(params_ptr, tensor_ptr);
+        g_direct_calls++;
+        return;
+    }
+    fall_back_to_cpu(params_ptr, tensor_ptr);
+}
+
+static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
     if (!g_initialized) {
         pthread_mutex_lock(&g_mutex);
         init_accel();
@@ -900,7 +1152,13 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
     const uint32_t k = (uint32_t)raw_k;
     const uint32_t n = (uint32_t)raw_n;
     const uint32_t m = (uint32_t)raw_m;
-    const uint32_t tiled_m = (m >= 16U) ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
+    static long wmma_min_m = -2;
+    if (wmma_min_m == -2) {
+        const char* value = getenv("MF_WMMA_MIN_M");
+        wmma_min_m = (value != NULL) ? atol(value) : 16;
+    }
+    const bool use_wmma = (int)m >= (int)wmma_min_m;
+    const uint32_t tiled_m = use_wmma ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
 
     struct WeightEntry* weight = weight_entry(src0, k, n);
     if (weight == NULL) {
@@ -938,7 +1196,7 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
     const double started = now_seconds();
     bool dispatched = true;
 
-    if (m >= 16U) {
+    if (use_wmma) {
         const uint32_t gx = ((n + MF_ROW_TILE - 1U) / MF_ROW_TILE) * 256U;
         const uint32_t gy = tiled_m / MF_ROW_TILE;
         uint64_t dispatch_id = 0;
@@ -972,34 +1230,44 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
             g_prefill_dispatches++;
         }
     } else {
-        const uint32_t gx = ((n + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
+        /* Split-K decode: more workgroups hide the memory latency that a narrow
+         * row would otherwise expose, and the partials are reduced in place. */
+        const uint32_t split_k = choose_split_k(n, k);
+        const uint32_t gx_gemv = ((n + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
+        const uint32_t gx_reduce = ((((n + 3U) / 4U) + MF_GEMV_THREADS - 1U) / MF_GEMV_THREADS) * MF_GEMV_THREADS;
+        if (split_k > 1U && (g_reduce_kernel == 0 || !ensure_partials((size_t)split_k * n * m))) {
+            dispatched = false;
+        }
         for (uint32_t r = 0; r < m && dispatched; ++r) {
+            const uint64_t row_partials = (split_k > 1U)
+                ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float)
+                : g_c_va + (uint64_t)r * n * sizeof(float);
             uint64_t dispatch_id = 0;
             if (g_f16_weights) {
                 struct GemvF16Args args;
                 memset(&args, 0, sizeof(args));
-                args.c_partial = g_c_va + (uint64_t)r * n * sizeof(float);
+                args.c_partial = row_partials;
                 args.a = g_a_va + (uint64_t)r * k * sizeof(uint16_t);
                 args.b = weight->b_va;
                 args.n = n;
                 args.k = k;
-                args.split_k = 1U;
+                args.split_k = split_k;
                 dispatch_id = mf_kfd_bridge_launch_kernel(
-                    g_gemv_f16_kernel, &args, sizeof(args), gx, 1U, 1U,
+                    g_gemv_f16_kernel, &args, sizeof(args), gx_gemv, split_k, 1U,
                     (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_f16_lds, 1);
             } else {
                 struct GemvW8A16Args args;
                 memset(&args, 0, sizeof(args));
-                args.c_partial = g_c_va + (uint64_t)r * n * sizeof(float);
+                args.c_partial = row_partials;
                 args.a = g_a_va + (uint64_t)r * k * sizeof(uint16_t);
                 args.b_packed = weight->b_va;
                 args.scales = weight->scales_va;
                 args.n = n;
                 args.k = k;
-                args.split_k = 1U;
+                args.split_k = split_k;
                 args.group_size = MF_GROUP_SIZE;
                 dispatch_id = mf_kfd_bridge_launch_kernel(
-                    g_gemv_kernel, &args, sizeof(args), gx, 1U, 1U,
+                    g_gemv_kernel, &args, sizeof(args), gx_gemv, split_k, 1U,
                     (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_gemv_lds, 1);
             }
             dispatched = dispatch_id != 0;
@@ -1007,9 +1275,35 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
                 g_decode_dispatches++;
             }
         }
+        for (uint32_t r = 0; r < m && dispatched && split_k > 1U; ++r) {
+            struct SplitKReduceArgs args;
+            memset(&args, 0, sizeof(args));
+            args.c = g_c_va + (uint64_t)r * n * sizeof(float);
+            args.c_partial = g_partials_va + (uint64_t)r * split_k * n * sizeof(float);
+            args.bias = 0;
+            args.total_elements = n;
+            args.n = n;
+            args.split_k = split_k;
+            args.epilogue_mode = 0U;
+            const uint64_t dispatch_id = mf_kfd_bridge_launch_kernel(
+                g_reduce_kernel, &args, sizeof(args), gx_reduce, 1U, 1U,
+                (uint16_t)MF_GEMV_THREADS, 1U, 1U, g_reduce_lds, 1);
+            dispatched = dispatch_id != 0;
+            if (dispatched) {
+                g_decode_dispatches++;
+            }
+        }
     }
 
-    g_gpu_seconds += now_seconds() - started;
+    const double op_seconds = now_seconds() - started;
+    g_gpu_seconds += op_seconds;
+    if (getenv("MF_TRACE_LATENCY") != NULL && g_latency_samples < 12) {
+        g_latency_samples++;
+        const double mb = (double)k * (double)n / (1024.0 * 1024.0);
+        fprintf(stderr, "[MetaFlux-780M] latency m=%u n=%u k=%u bytes=%.2f MB seconds=%.6f GB/s=%.2f\n",
+                m, n, k, mb, op_seconds, op_seconds > 0.0 ? mb / 1024.0 / op_seconds : 0.0);
+        fflush(stderr);
+    }
 
     if (dispatched) {
         trace_op(dst, src0, src1, params, m, n, k);
@@ -1030,6 +1324,7 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
                     g_gpu_seconds,
                     (unsigned long long)g_cpu_fallbacks);
         }
+        g_last_dispatch_ok = true;
         pthread_mutex_unlock(&g_mutex);
         return;
     }

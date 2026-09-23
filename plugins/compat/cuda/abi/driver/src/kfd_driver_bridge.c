@@ -548,8 +548,18 @@ uint64_t mf_kfd_bridge_launch_kernel(
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
   if (wait_completion) {
-    (void)s_fn.signal_wait_scacquire(
-        s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+    /* Poll the completion signal directly before handing control to the runtime
+     * wait: a single-dispatch round trip is otherwise dominated by the runtime's
+     * wait granularity, which costs milliseconds per launch. */
+    int spins = 0;
+    while (s_fn.signal_load_scacquire(s_completion_signal) >= 1) {
+      if (++spins > 20000000) {
+        (void)s_fn.signal_wait_scacquire(
+            s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+        break;
+      }
+      __builtin_ia32_pause();
+    }
   }
 
   return index + 1U;

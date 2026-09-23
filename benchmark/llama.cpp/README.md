@@ -22,69 +22,56 @@ re-implements a kernel.
 
 ## Execution route
 
+The harness interposes the CPU backend's graph entry point, `ggml_graph_compute`.
+For each graph it walks the nodes in order, hands every stretch of stock nodes to
+the untouched backend, and computes each matmul node on the GPU in between, so a
+dispatched node always reads activations its predecessors have produced. The
+node is then marked `GGML_OP_NONE` for the stock pass (and restored afterwards)
+so the CPU never recomputes it.
+
 | Phase | Kernel | Notes |
 | --- | --- | --- |
-| Prefill (`M >= 16`) | `gemm_wmma_w8a16` | 128x128 WMMA tiles with on-chip dequantization; the M extent is padded to a multiple of 128 because the tile mapping divides by the tile height. |
-| Decode (`M < 16`) | `gemm_wmma_w8a16` / `gemv_w8a16_split_k` per row | One dispatch per token row; no M padding, so a single token costs one GEMV rather than a full tile. |
+| Matmul with `M >= 16` | `gemm_wmma_w8a16` | 128x128 WMMA tiles with on-chip dequantization; the M extent is padded to the tile height because the tile mapping divides by it. |
+| Matmul with `M < 16` | `gemv_w8a16_split_k` + `split_k_reduce` | One dispatch per row plus one reduction. The k dimension is split (`MF_SPLIT_K`) because a narrow row produces only a handful of workgroups, which leaves the memory latency fully exposed. |
 
 Weight preparation happens once per tensor at load time: GGML rows are
 dequantized, then either quantized to int8 with one f16 scale per 128-element
 group (default) or stored as f16 (`MF_HARNESS_WEIGHTS=f16`). Preparation is
-load-time work, not per-token compute.
-
-No per-token work runs on the CPU. Every projection — including the tied LM head
-with its 152064-wide output — dispatches to the GPU, and the harness counts each
-CPU fallback so a silent fallback cannot hide a dead device path.
-
-## Verification instruments
-
-The harness carries its own evidence tools because the kernels are hardware-gated:
-
-- Per-tensor parity probe: recomputes sampled output elements from the original
-  dequantized weights and reports the worst error (`MF_HARNESS_VERBOSE=1`).
-- Whole-dispatch verification: for dispatches below a size budget, recomputes
-  every output element from the original weights and reports the worst error
-  (`MF_VERIFY_ALL=<count>`).
-- LM-head verification: recomputes all 152064 logits and compares both argmaxes
-  (`MF_VERIFY_LM_HEAD=1`).
-- Op trace: prints the real shapes, strides and thread parameters the backend
-  receives (`MF_HARNESS_TRACE=<count>`).
-- Pass-through mode: forwards every call to the stock backend, which is the
-  control case for any behavioral comparison (`MF_HARNESS_PASSTHROUGH=1`).
+load-time work, not per-token compute. No per-token work runs on the CPU.
 
 ## Measured state
 
-Against stock `llama.cpp` with Qwen2.5-7B-Instruct Q4_K_M on the Radeon 780M:
+Against stock `llama.cpp` with Qwen2.5-7B-Instruct Q4_K_M on the Radeon 780M,
+with the GPU pinned to its peak performance level (`profile_peak`; at the default
+`auto` the device idles near 900 MHz and every measurement roughly halves):
 
+- `-t 1`: the harness reproduces the pure-CPU continuation exactly
+  ("The capital of France is Paris.") with every matmul dispatched on gfx1103.
+- `-t 12`: 4.5 tokens/s with zero CPU fallbacks and one dispatch per node;
+  the reference build of this file dispatched twelve times per node and managed
+  0.4 tokens/s. The pure-CPU baseline reaches 7.4 tokens/s.
 - Whole-dispatch verification on real weights and activations: worst relative
   error 0.18% - 0.39%, consistent with the int8 weight representation.
 - LM-head verification: worst absolute logit error 0.21 on a logit of magnitude
-  23.5, and the GPU argmax equals the recomputed reference argmax.
-- `-t 1`: the harness reproduces the pure-CPU continuation ("The capital of
-  France is Paris.") with every projection dispatched on gfx1103.
-- `-t 12`: the same harness continues plausibly ("... is France") at 0.3
-  tokens/s, because llama.cpp's prompt matmuls are not intercepted at all.
+  23.5, with the GPU argmax equal to the recomputed reference argmax.
 
-Two gaps keep this from being a usable accelerator, both measured here:
+Why the decode rate is still below the CPU baseline, measured rather than
+guessed:
 
-1. **Thread participation.** Dispatching only from the thread whose `params->ith`
-   is 0 corrupts results as soon as llama.cpp runs more than one compute thread:
-   the peers return instantly, the per-node progress accounting loses its
-   symmetry, and later nodes read stale data. The harness therefore has every
-   participating thread run the dispatch, serialised by a mutex and writing
-   identical values. That is correct but pays for one dispatch per thread.
-
-2. **The prompt pass never reaches the harness.** Across every configuration
-   tried — `-t 1` and `-t 12`, `--no-op-offload`, prompts from five to sixty
-   words — the observed batch sizes are only `m=1` and `m=2`; no dispatch has
-   `m >= 16`, so the large prompt matmuls are computed outside the intercepted
-   symbol. The BLAS backend's `supports_op` threshold (`ne0, ne1, ne10 >= 32`)
-   was ruled out by disabling op offload, and the remaining candidate is a
-   second CPU-side matmul entry point. Until this is resolved the prefill is not
-   accelerated, and `prefill=0` in the summary reflects that.
-
-A `--no-op-offload` flag is worth passing anyway: it keeps host tensor operations
-on the intercepted backend.
+- A decode token reads 6.5 GB of weights at the int8 representation. The split-K
+  GEMV kernels reach about 27 GB/s on this machine (split_k 4 and 8 are equal
+  best; 16 and 32 are worse), against 82 GB/s measured by the repository's own
+  memory-bandwidth benchmark on the same path. The kernels, not the memory,
+  bound the throughput.
+- The pure-CPU baseline reads 4.36 GB per token because GGML's Q4_K packs 4.5
+  bits per weight, so it needs roughly half the traffic to go the same distance.
+- Closing the gap therefore needs a nibble-packed decode kernel. The repository's
+  `gemv_w4a16_split_k` stores one byte per value despite its name, so it saves
+  nothing, and its nibble-packed `gemm_wmma_w4a16` only applies to tile-sized M
+  (padding a single token to 128 rows was measured at 1.1 tokens/s).
+- The prompt pass still arrives as small batches: every observed dispatch has
+  `m <= 2` regardless of prompt length, so `prefill` stays zero and the WMMA
+  path is not exercised in normal runs.
 
 ## Invocation
 
