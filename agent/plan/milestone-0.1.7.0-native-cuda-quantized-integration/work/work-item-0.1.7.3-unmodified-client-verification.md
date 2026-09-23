@@ -57,20 +57,17 @@ reproducible measurements against the pure-CPU baseline.
 - [ ] Dispatch the remaining CPU-side operators to the repository's kernels.
       Measured on a 958-node graph: `RMS_NORM` 57, `ADD` 140, `MUL` 57, `ROPE` 56,
       `FLASH_ATTN_EXT` 28, `GLU` 28 nodes still run in the stock CPU passes while
-      only the 197 matmul nodes reach the GPU. Progress: `rmsnorm_f32` and
-      `elementwise_{add,mul}_f32` now dispatch through the repository's kernels.
-      The host-allocation cause is closed by
-      `mf_kfd_bridge_register_host_range()`, which pins a caller-owned host range
-      with `hsa_amd_memory_lock` and caches the device address by `(ptr, len)`, so
-      a tensor is registered once and reused by every graph execution. Verified at
-      `-t 1` on Qwen2.5-7B Q4_K_M: 513 norm and 1495 elementwise nodes dispatch
-      with `rejected=0` and `direct_calls=0` and the run still reproduces "The
-      capital of France is Paris.". Remaining: `ROPE` (56), `FLASH_ATTN_EXT` (28)
-      and `GLU` (28) nodes per decode graph, which need their own layout
-      correspondence before they can dispatch: the repository's `rope_f32` rotates
-      adjacent element pairs and indexes its cos/sin table by row, while a Qwen2.5
-      graph rotates the two halves of each head and shares one table entry across
-      the heads of a token.
+      only the 197 matmul nodes reach the GPU. Progress: four families now
+      dispatch through the repository's kernels - `rmsnorm_f32`,
+      `elementwise_{add,mul}_f32`, `glu_silu_mul_f32` and `rope_neox_f32`. The
+      host-allocation cause is closed by `mf_kfd_bridge_register_host_range()`,
+      which pins a caller-owned host range with `hsa_amd_memory_lock` and caches
+      the device address by `(ptr, len)`. The rotation kernel builds its cosine
+      and sine table on the host with ggml's own formula, so the device rotates by
+      exactly the same angles. Remaining: `FLASH_ATTN_EXT` (28 nodes per decode
+      graph), which needs the attention layout rather than an elementwise one.
+      The four families stay opt-in behind `MF_GPU_OPS`; see the measured reason
+      below.
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
 
@@ -104,7 +101,21 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
-- **Non-matmul operators dispatch by default, and the node accounting is exact.**
+- **The non-matmul dispatch is numerically equivalent, not bit-identical, and is
+  therefore opt-in.** Against the same run with the dispatch disabled, the
+  device's rounding differs from the stock kernels' in the last place, which is
+  enough to flip a near-tie argmax in a long greedy run. On a 120-token prompt
+  that degenerates into a list, the first differing character was 113 for the norm
+  family alone, 453 for the rotation alone, and 196 with every family enabled
+  under lossless weights at twelve threads; short runs agree exactly, and the
+  one-thread and twelve-thread streams agree with each other. The default
+  configuration keeps the stock passes for these families, which is what the
+  exactness criterion above (criterion 1) was measured on; `MF_GPU_OPS=1` moves
+  them to the device and reproduces the reference continuation exactly at the
+  short horizons, at parity rate. Closing this last-place gap, so the dispatch and
+  the stock path agree bit for bit over long runs, is the remaining work of this
+  family.
+- **Non-matmul operators dispatch on the device, and the node accounting is exact.**
   The RMSNorm and elementwise families run through the repository's kernels over
   registered host ranges, and they run in the default configuration rather than
   behind an opt-in switch, so a client that only loads the harness already

@@ -2818,6 +2818,54 @@ void flash_attention_2_f16_hd128(
     }
 }
 
+// Gated linear unit, two-source form: dst = silu(a) * b over contiguous rows.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void glu_silu_mul_f32(
+    __global float *c,
+    __global const float *a,
+    __global const float *b,
+    uint n) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (gid >= n) return;
+    float x = a[gid];
+    c[gid] = (x / (1.0f + exp(-x))) * b[gid];
+}
+
+// Rotary position embedding in the halved-pair convention: element j rotates with
+// element j + n_dims/2 inside each head, and the cosine and sine table is indexed
+// by the token, so every head of one token shares it. One workitem handles one
+// (row, pair); a pair is fully read before either element is written, so an
+// in-place rotation is safe.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_neox_f32(
+    __global float *dst,
+    __global const float *src,
+    __global const float *table,
+    uint rows,
+    uint n_head,
+    uint head_dim,
+    uint n_dims) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    uint pairs = n_dims / 2U;
+    if (pairs == 0U || gid >= rows * pairs) return;
+
+    uint row = gid / pairs;
+    uint j = gid % pairs;
+    uint token = row / n_head;
+
+    __global const float *row_in = src + (ulong)row * (ulong)head_dim;
+    __global float *row_out = dst + (ulong)row * (ulong)head_dim;
+    __global const float *entry = table + (ulong)token * (ulong)n_dims + (ulong)(2U * j);
+
+    float x0 = row_in[j];
+    float x1 = row_in[j + pairs];
+    float cos_theta = entry[0];
+    float sin_theta = entry[1];
+
+    row_out[j] = x0 * cos_theta - x1 * sin_theta;
+    row_out[j + pairs] = x0 * sin_theta + x1 * cos_theta;
+}
+
 // 10. Rotary Position Embedding (RoPE)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void rope_f32(

@@ -105,8 +105,9 @@ Two findings worth keeping:
 Matmuls are not the whole graph. A census of the decode graph counts 197 matmuls
 against 57 RMS_NORM, 140 ADD, 57 MUL, 56 ROPE, 28 FLASH_ATTN_EXT and 28 GLU
 nodes, so leaving those on the CPU only releases part of the repository's
-kernels. Two families now dispatch through the repository's tracked kernels:
-`rmsnorm_f32` and `elementwise_{add,mul}_f32`.
+kernels. Four families now dispatch through the repository's tracked kernels:
+`rmsnorm_f32`, `elementwise_{add,mul}_f32`, `glu_silu_mul_f32` and
+`rope_neox_f32`.
 
 llama.cpp allocates its tensors as plain host memory. The device cannot read
 those pages, so the first dispatch attempt faulted the queue with a page-not-
@@ -115,44 +116,52 @@ present error. The gap was closed in the bridge rather than the harness:
 `hsa_amd_memory_lock`, caches it by `(ptr, len)` and hands back the device
 address, so a tensor is registered once and reused for every later dispatch.
 
-Correspondence between the two operand layouts is what makes the dispatch exact:
-the kernel writes element `i` of the destination from element `i` of each
-source, which is only valid when every operand is contiguous over the same
-extent. A node whose layout does not match is rejected and runs on the stock
-path.
+Correspondence between the operand layouts is what makes a dispatch exact: a
+kernel is only used when every operand is contiguous over the same extent, and
+an elementwise destination is rejected unless it shares an operand's base address
+or the ranges are pairwise disjoint. A few families carry their own rule:
 
-- Every verified family now runs by default, so an invocation that only loads the
-  harness executes the graph's non-matmul operators on the device. `MF_GPU_OPS=0`
-  disables the whole dispatch and a family name (`norm`, `add`, `mul`, `ew`)
-  narrows it to that family for diagnosis; a node whose layout or registration
-  does not match is never dispatched either way.
-- At `-t 1` the default run dispatches 513 norm and 1495 elementwise nodes with
-  `rejected=0 direct_calls=0`, and still reproduces
-  "The capital of France is Paris." exactly.
-- Paired A/B on the same prompt and model, dispatch enabled against
-  `MF_GPU_OPS=0`: both produce the identical continuation
-  "The capital of France is Paris." at one thread and at twelve threads, and the
-  twelve-thread and one-thread streams are identical to each other, so the
-  dispatch is exact for these operators rather than merely close.
-- Rate at `-t 1` on the 32-token continuation: 8.8-9.3 tokens/s with the
-  dispatch against 8.3-9.7 without it, which is parity within run-to-run spread,
-  and 4.0 tokens/s for the pure-CPU baseline on the same prompt. Moving these
-  small operators costs one dispatch each, so the gain is in coverage, not
-  throughput; the throughput comes from the matmul path.
+- The gated linear unit is matched in its two-source form only,
+  `dst = silu(src0) * src1`, which is what the measured graph produces; the
+  single-source split form has a different indexing rule and is left to the stock
+  pass.
+- The rotation is matched for the halved-pair convention with a full rotation,
+  no frequency factors and no YaRN extrapolation. Its cosine and sine table is
+  built on the host with ggml's own formula (`theta` starts at the position and
+  is multiplied by `freq_base^(-2/n_dims)` after each pair), so the device
+  rotates by exactly the same angles rather than by its own approximation. One
+  workitem rotates one pair and reads both elements before writing either, so an
+  in-place rotation is safe.
+
+**The dispatch is opt-in, and the reason is measured.** Against the same run with
+the dispatch disabled, the device's rounding differs from the stock kernels' in
+the last place, which is enough to flip a near-tie argmax in a long greedy run.
+On a 120-token prompt that degenerates into a list, the first differing character
+was 113 for the norm family alone, 453 for the rotation alone, and 196 with every
+family enabled under lossless weights at twelve threads; short runs agree
+exactly, and the one-thread and twelve-thread streams agree with each other. The
+default therefore keeps the stock passes for these four families, which is the
+configuration the harness's token-stream exactness was measured on, and
+`MF_GPU_OPS` selects them explicitly: `1` for all of them, or one of `norm`,
+`add`, `mul`, `ew`, `glu`, `rope`. `0` is the default spelled out.
+
+With `MF_GPU_OPS=1` at `-t 1` the run dispatches 513 norm, 1495 elementwise, 252
+gated-linear-unit and 504 rotation nodes with `rejected=0 direct_calls=0`, and
+reproduces "The capital of France is Paris." exactly. Rate is parity within
+run-to-run spread, because these operators are small enough that one dispatch
+each costs what the CPU work cost; the throughput comes from the matmul path.
 
 One defect found while verifying is worth recording, because it invalidated the
 first attempt silently. When a node passed the cheap structural match but the
 full layout or registration check then rejected it, the graph walk had already
-advanced past the node, so the stock pass never computed it and the node
-vanished from the graph. The dispatch counts looked healthy while the output was
-garbage. The walk now restarts the stock stretch at that node, and a node is
-only retired once its dispatch actually succeeded.
+advanced past the node, so the stock pass never computed it and the node vanished
+from the graph. The dispatch counts looked healthy while the output was garbage.
+The walk now restarts the stock stretch at that node, and a node is only retired
+once its dispatch actually succeeded.
 
-Remaining in this family: ROPE, FLASH_ATTN_EXT and GLU still run on the stock
-path. Their kernels do not match yet — the repository's `rope_f32` rotates
-adjacent element pairs and indexes its cos/sin table by row, while a Qwen2.5
-graph rotates the two halves of each head and shares one table entry across the
-heads of a token (work-item-0.1.7.3).
+Remaining in this family: FLASH_ATTN_EXT (28 nodes per decode graph), which
+needs the attention layout rather than an elementwise one, and the flash-attention
+path that supplies its own accumulator.
 
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,

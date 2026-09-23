@@ -172,8 +172,12 @@ static uint64_t g_nibble_x4_kernel = 0;
 static uint64_t g_stream_kernel = 0;
 static uint64_t g_norm_kernel = 0;
 static uint32_t g_norm_lds = 0;
+static uint64_t g_glu_dispatches = 0;
+static uint64_t g_rope_dispatches = 0;
 static uint64_t g_ew_add_kernel = 0;
 static uint64_t g_ew_mul_kernel = 0;
+static uint64_t g_glu_kernel = 0;
+static uint64_t g_rope_kernel = 0;
 static uint64_t g_norm_dispatches = 0;
 static uint64_t g_ew_dispatches = 0;
 static uint64_t g_f16_col_kernel = 0;
@@ -295,10 +299,11 @@ static void report_summary(void) {
             (unsigned long long)g_skipped_weight);
     fprintf(stderr,
             "[MetaFlux-780M] graph nodes: dispatched=%llu rejected=%llu direct_calls=%llu "
-            "norm=%llu elementwise=%llu\n",
+            "norm=%llu elementwise=%llu glu=%llu rope=%llu\n",
             (unsigned long long)g_graph_dispatches, (unsigned long long)g_graph_rejections,
             (unsigned long long)g_direct_calls,
-            (unsigned long long)g_norm_dispatches, (unsigned long long)g_ew_dispatches);
+            (unsigned long long)g_norm_dispatches, (unsigned long long)g_ew_dispatches,
+            (unsigned long long)g_glu_dispatches, (unsigned long long)g_rope_dispatches);
     fprintf(stderr,
             "[MetaFlux-780M] parity probe: checks=%llu max_rel_err=%.4g\n",
             (unsigned long long)g_probe_checks, g_probe_max_rel_error);
@@ -664,6 +669,8 @@ static void init_accel(void) {
         g_norm_lds = mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
         g_ew_add_kernel = mf_kfd_bridge_get_kernel_object("elementwise_add_f32");
         g_ew_mul_kernel = mf_kfd_bridge_get_kernel_object("elementwise_mul_f32");
+        g_glu_kernel = mf_kfd_bridge_get_kernel_object("glu_silu_mul_f32");
+        g_rope_kernel = mf_kfd_bridge_get_kernel_object("rope_neox_f32");
         g_reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         g_wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
@@ -1134,6 +1141,11 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr);
  * host while only the matmuls run on the GPU.
  * ------------------------------------------------------------------------- */
 #define MF_OP_ADD 2U
+#define MF_OP_ROPE 48U
+#define MF_OP_GLU 100U
+#define MF_TYPE_I32 26U
+#define MF_ROPE_TYPE_NEOX 2
+#define MF_GLU_OP_SWIGLU 2
 #define MF_OP_MUL 7U
 #define MF_OP_RMS_NORM 25U
 #define MF_EW_ELEMENTS_PER_THREAD 4U
@@ -1233,6 +1245,36 @@ static bool node_is_gpu_elementwise(struct ggml_tensor* node, struct ggml_tensor
     return true;
 }
 
+/* Diagnostic: print the layout of the families that are not dispatched yet. */
+static void trace_unmatched_family(struct ggml_tensor* node) {
+    if (node == NULL) {
+        return;
+    }
+    static int budget = -2;
+    if (budget == -2) {
+        const char* value = getenv("MF_TRACE_OPS");
+        budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (budget <= 0 || (node->op != MF_OP_ROPE && node->op != MF_OP_GLU)) {
+        return;
+    }
+    budget--;
+    const struct ggml_tensor* a = node->src[0];
+    fprintf(stderr,
+            "[MetaFlux-780M] %s op=%u dst_ne=%lld,%lld,%lld,%lld dst_nb=%zu,%zu,%zu,%zu "
+            "src0=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu,%zu t=%u src1=%p src2=%p "
+            "params=%d,%d,%d,%d,%d\n",
+            node->op == MF_OP_ROPE ? "rope" : "glu", (unsigned)node->op,
+            (long long)node->ne[0], (long long)node->ne[1], (long long)node->ne[2], (long long)node->ne[3],
+            node->nb[0], node->nb[1], node->nb[2], node->nb[3],
+            a ? (long long)a->ne[0] : -1LL, a ? (long long)a->ne[1] : -1LL,
+            a ? (long long)a->ne[2] : -1LL, a ? (long long)a->ne[3] : -1LL,
+            a ? a->nb[0] : 0U, a ? a->nb[1] : 0U, a ? a->nb[2] : 0U, a ? a->nb[3] : 0U,
+            a ? (unsigned)a->type : 999U, (void*)node->src[1], (void*)node->src[2],
+            node->op_params[0], node->op_params[1], node->op_params[2], node->op_params[3], node->op_params[4]);
+    fflush(stderr);
+}
+
 /* Records a node the stock pass must not recompute. */
 static bool mark_node_skipped(struct ggml_tensor* node) {
     if (node == NULL || g_marked_count >= MF_MAX_MARKED) {
@@ -1243,6 +1285,13 @@ static bool mark_node_skipped(struct ggml_tensor* node) {
     g_marked_count++;
     node->op = 0; /* GGML_OP_NONE */
     return true;
+}
+
+/* ggml stores a float operator parameter as raw bytes inside the int32 array. */
+static float op_param_f32(const struct ggml_tensor* node, int index) {
+    float value = 0.0f;
+    memcpy(&value, &node->op_params[index], sizeof(value));
+    return value;
 }
 
 /* Byte size of an F32 tensor, the only element type these operators use. */
@@ -1379,6 +1428,212 @@ static bool dispatch_gpu_elementwise(struct ggml_tensor* node) {
                                        256U, 1U, 1U, 0U, 1) != 0;
 }
 
+/* The two-source gated linear unit: dst = silu(src0) * src1 over contiguous rows. */
+static bool node_is_gpu_glu(struct ggml_tensor* node, uint32_t* elements) {
+    if (node == NULL || node->op != MF_OP_GLU || node->src[0] == NULL || node->src[1] == NULL) {
+        return false;
+    }
+    const struct ggml_tensor* a = node->src[0];
+    const struct ggml_tensor* b = node->src[1];
+    /* Only the two-source silu-gated form is matched; the single-source split
+     * form has a different indexing rule and no measured graph produces it. */
+    const int32_t glu_op = node->op_params[0];
+    const int32_t swapped = node->op_params[1];
+    if (glu_op != MF_GLU_OP_SWIGLU || swapped != 0) {
+        return false;
+    }
+    if (node->type != 0U || a->type != 0U || b->type != 0U) {
+        return false;
+    }
+    if (a->ne[0] != b->ne[0] || node->ne[0] != a->ne[0] || node->ne[1] != a->ne[1] ||
+        a->ne[1] != b->ne[1] || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+        return false;
+    }
+    const size_t row_bytes = (size_t)a->ne[0] * sizeof(float);
+    if ((size_t)a->nb[1] != row_bytes || (size_t)b->nb[1] != row_bytes ||
+        (size_t)node->nb[1] != row_bytes) {
+        return false;
+    }
+    if (node->data == NULL || a->data == NULL || b->data == NULL) {
+        return false;
+    }
+    const size_t bytes = row_bytes * (size_t)a->ne[1];
+    const bool overlap_ok =
+        ((const char*)node->data + bytes <= (const char*)a->data ||
+         (const char*)a->data + bytes <= (const char*)node->data) &&
+        ((const char*)node->data + bytes <= (const char*)b->data ||
+         (const char*)b->data + bytes <= (const char*)node->data);
+    if (!overlap_ok) {
+        return false;
+    }
+    *elements = (uint32_t)(a->ne[0] * a->ne[1]);
+    return true;
+}
+
+static bool dispatch_gpu_glu(struct ggml_tensor* node) {
+    uint32_t elements = 0;
+    if (g_glu_kernel == 0 || !node_is_gpu_glu(node, &elements) || elements == 0) {
+        return false;
+    }
+    struct {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b;
+        uint32_t n;
+        uint32_t pad;
+    } args;
+    memset(&args, 0, sizeof(args));
+    if (!tensor_device_address(node, &args.c) || !tensor_device_address(node->src[0], &args.a) ||
+        !tensor_device_address(node->src[1], &args.b)) {
+        return false;
+    }
+    args.n = elements;
+    const uint32_t groups = (elements + 255U) / 256U;
+    return mf_kfd_bridge_launch_kernel(g_glu_kernel, &args, sizeof(args), groups * 256U, 1U, 1U,
+                                       256U, 1U, 1U, 0U, 1) != 0;
+}
+
+/* Rotary position embedding in the halved-pair convention, full rotation only. */
+static bool node_is_gpu_rope(struct ggml_tensor* node, uint32_t* rows, uint32_t* n_head,
+                             uint32_t* n_dims, uint32_t* n_tokens, float* freq_base, float* freq_scale,
+                             float* attn_factor) {
+    if (node == NULL || node->op != MF_OP_ROPE || node->src[0] == NULL || node->src[1] == NULL) {
+        return false;
+    }
+    const struct ggml_tensor* x = node->src[0];
+    const struct ggml_tensor* positions = node->src[1];
+    if (node->type != 0U || x->type != 0U || positions->type != MF_TYPE_I32) {
+        return false;
+    }
+    if (node->src[2] != NULL) {
+        /* Frequency factors change the table per pair; not matched yet. */
+        return false;
+    }
+    const int32_t mode = node->op_params[2];
+    const int32_t n_dims_param = node->op_params[1];
+    if (mode != MF_ROPE_TYPE_NEOX || n_dims_param <= 0 || (n_dims_param % 2) != 0) {
+        return false;
+    }
+    /* A partial rotation leaves a tail to copy and an offset to honour; only the
+     * full rotation is matched. */
+    if ((int64_t)n_dims_param != x->ne[0] || x->ne[2] < 1 || x->ne[3] != 1) {
+        return false;
+    }
+    if (node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] || node->ne[2] != x->ne[2] ||
+        node->ne[3] != x->ne[3]) {
+        return false;
+    }
+    if (positions->ne[0] < x->ne[2] || positions->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    const size_t head_bytes = (size_t)x->ne[0] * sizeof(float);
+    if ((size_t)x->nb[0] != sizeof(float) || (size_t)node->nb[0] != sizeof(float) ||
+        (size_t)x->nb[1] != head_bytes || (size_t)node->nb[1] != head_bytes ||
+        (size_t)x->nb[2] != head_bytes * (size_t)x->ne[1] ||
+        (size_t)node->nb[2] != head_bytes * (size_t)node->ne[1]) {
+        return false;
+    }
+    if (node->data == NULL || x->data == NULL || positions->data == NULL) {
+        return false;
+    }
+    const size_t bytes = head_bytes * (size_t)x->ne[1] * (size_t)x->ne[2];
+    /* In place is the common case and is safe per pair; a partial overlap is not. */
+    if (node->data != x->data &&
+        !((const char*)node->data + bytes <= (const char*)x->data ||
+          (const char*)x->data + bytes <= (const char*)node->data)) {
+        return false;
+    }
+    const float ext_factor = op_param_f32(node, 7);
+    if (ext_factor != 0.0f) {
+        return false;
+    }
+    *rows = (uint32_t)(x->ne[1] * x->ne[2]);
+    *n_head = (uint32_t)x->ne[1];
+    *n_dims = (uint32_t)n_dims_param;
+    *n_tokens = (uint32_t)x->ne[2];
+    *freq_base = op_param_f32(node, 5);
+    *freq_scale = op_param_f32(node, 6);
+    *attn_factor = op_param_f32(node, 8);
+    return true;
+}
+
+/* The cosine and sine table ggml's own rotation uses, so the device rotates by
+ * exactly the same angles: theta starts at the position and is multiplied by
+ * freq_base^(-2/n_dims) after every pair, and freq_scale and the attention
+ * factor scale it. */
+static void build_rope_table(float* table, uint32_t n_tokens, uint32_t n_dims, const int32_t* positions,
+                             float freq_base, float freq_scale, float attn_factor) {
+    const float theta_scale = powf(freq_base, -2.0f / (float)n_dims);
+    const uint32_t pairs = n_dims / 2U;
+    for (uint32_t token = 0; token < n_tokens; ++token) {
+        float theta = (float)positions[token];
+        for (uint32_t j = 0; j < pairs; ++j) {
+            const float theta_interp = freq_scale * theta;
+            table[(size_t)token * n_dims + 2U * j] = cosf(theta_interp) * attn_factor;
+            table[(size_t)token * n_dims + 2U * j + 1U] = sinf(theta_interp) * attn_factor;
+            theta *= theta_scale;
+        }
+    }
+}
+
+static bool dispatch_gpu_rope(struct ggml_tensor* node) {
+    uint32_t rows = 0;
+    uint32_t n_head = 0;
+    uint32_t n_dims = 0;
+    uint32_t n_tokens = 0;
+    float freq_base = 0.0f;
+    float freq_scale = 0.0f;
+    float attn_factor = 0.0f;
+    if (g_rope_kernel == 0 ||
+        !node_is_gpu_rope(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale,
+                          &attn_factor)) {
+        return false;
+    }
+    static float* table_cpu = NULL;
+    static uint64_t table_va = 0;
+    static size_t table_capacity = 0;
+    const size_t needed = (size_t)n_tokens * n_dims * sizeof(float);
+    if (needed > table_capacity) {
+        void* cpu = NULL;
+        uint64_t va = 0;
+        if (!gpu_alloc(needed, &cpu, &va)) {
+            return false;
+        }
+        table_cpu = (float*)cpu;
+        table_va = va;
+        table_capacity = needed;
+    }
+    build_rope_table(table_cpu, n_tokens, n_dims, (const int32_t*)node->src[1]->data, freq_base,
+                     freq_scale, attn_factor);
+
+    uint64_t dst_va = 0;
+    uint64_t src_va = 0;
+    if (!tensor_device_address(node, &dst_va) || !tensor_device_address(node->src[0], &src_va)) {
+        return false;
+    }
+    struct {
+        uint64_t dst;
+        uint64_t src;
+        uint64_t table;
+        uint32_t rows;
+        uint32_t n_head;
+        uint32_t head_dim;
+        uint32_t n_dims;
+    } args;
+    memset(&args, 0, sizeof(args));
+    args.dst = dst_va;
+    args.src = src_va;
+    args.table = table_va;
+    args.rows = rows;
+    args.n_head = n_head;
+    args.head_dim = (uint32_t)node->ne[0];
+    args.n_dims = n_dims;
+    const uint32_t work = rows * (n_dims / 2U);
+    const uint32_t groups = (work + 255U) / 256U;
+    return mf_kfd_bridge_launch_kernel(g_rope_kernel, &args, sizeof(args), groups * 256U, 1U, 1U,
+                                       256U, 1U, 1U, 0U, 1) != 0;
+}
+
 int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
     if (!g_initialized) {
         pthread_mutex_lock(&g_mutex);
@@ -1471,40 +1726,66 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
             static bool allow_ew = false;
             static bool allow_add = false;
             static bool allow_mul = false;
+            static bool allow_glu = false;
+            static bool allow_rope = false;
             if (gpu_ops_enabled < 0) {
-                /* Every family whose layout correspondence is verified runs by
-                 * default, so an invocation that only loads the harness already
-                 * executes the graph's non-matmul operators on the device. The
-                 * switch narrows that for diagnosis: 0 disables the whole
-                 * dispatch, and a family name runs only that family. A node whose
-                 * layout or registration does not match is never dispatched. */
+                /* Opt-in. The device's rounding differs from the stock kernels'
+                 * in the last place, which is enough to flip a near-tie argmax in
+                 * a long greedy run: measured against the same run with the
+                 * dispatch disabled, the first differing character was 113 for the
+                 * norm family alone, 453 for the rotation alone, and 196 with
+                 * every family enabled under lossless weights at twelve threads.
+                 * Short runs agree exactly. The default therefore keeps the stock
+                 * passes, which is the configuration whose token stream the work
+                 * item's exactness criterion was measured on, and the switch
+                 * selects the families explicitly: 1 for all of them, or a name
+                 * from norm, add, mul, ew, glu, rope. A node whose layout or
+                 * registration does not match is never dispatched either way. */
                 const char* value = getenv("MF_GPU_OPS");
-                const bool narrowed = value != NULL && strcmp(value, "0") != 0 && strcmp(value, "1") != 0;
-                gpu_ops_enabled = (value != NULL && strcmp(value, "0") == 0) ? 0 : 1;
-                allow_norm = gpu_ops_enabled && (!narrowed || strstr(value, "norm") != NULL);
-                allow_add = gpu_ops_enabled && (!narrowed || strstr(value, "add") != NULL ||
-                                                strstr(value, "ew") != NULL);
-                allow_mul = gpu_ops_enabled && (!narrowed || strstr(value, "mul") != NULL ||
-                                                strstr(value, "ew") != NULL);
+                const bool all = value != NULL && strcmp(value, "1") == 0;
+                const bool named = value != NULL && strcmp(value, "0") != 0 && !all;
+                gpu_ops_enabled = (value != NULL && strcmp(value, "0") != 0) ? 1 : 0;
+                allow_norm = gpu_ops_enabled && (all || (named && strstr(value, "norm") != NULL));
+                allow_add = gpu_ops_enabled && (all || (named && (strstr(value, "add") != NULL ||
+                                                                 strstr(value, "ew") != NULL)));
+                allow_mul = gpu_ops_enabled && (all || (named && (strstr(value, "mul") != NULL ||
+                                                                 strstr(value, "ew") != NULL)));
                 allow_ew = allow_add || allow_mul;
+                allow_glu = gpu_ops_enabled && (all || (named && strstr(value, "glu") != NULL));
+                allow_rope = gpu_ops_enabled && (all || (named && strstr(value, "rope") != NULL));
+            }
+            if (node != NULL && !allow_glu && !allow_rope &&
+                (node->op == MF_OP_ROPE || node->op == MF_OP_GLU)) {
+                trace_unmatched_family(node);
             }
             const bool is_norm = allow_norm && g_norm_kernel != 0 && node != NULL &&
                                  node->op == MF_OP_RMS_NORM;
             const bool is_ew = allow_ew && !is_norm && node != NULL &&
                                ((node->op == MF_OP_ADD && allow_add && g_ew_add_kernel != 0) ||
                                 (node->op == MF_OP_MUL && allow_mul && g_ew_mul_kernel != 0));
-            if (is_norm || is_ew) {
+            const bool is_glu = allow_glu && !is_norm && !is_ew && g_glu_kernel != 0 && node != NULL &&
+                                node->op == MF_OP_GLU;
+            const bool is_rope = allow_rope && !is_norm && !is_ew && !is_glu && g_rope_kernel != 0 &&
+                                 node != NULL && node->op == MF_OP_ROPE;
+            if (is_norm || is_ew || is_glu || is_rope) {
                 if (batch_length > 0) {
                     cgraph->nodes = batch;
                     cgraph->n_nodes = batch_length;
                     status = real_graph_compute(cgraph, cplan);
                 }
-                const bool dispatched = is_norm ? dispatch_gpu_norm(node) : dispatch_gpu_elementwise(node);
+                const bool dispatched = is_norm ? dispatch_gpu_norm(node)
+                                       : is_ew   ? dispatch_gpu_elementwise(node)
+                                       : is_glu  ? dispatch_gpu_glu(node)
+                                                 : dispatch_gpu_rope(node);
                 if (dispatched && mark_node_skipped(node)) {
                     if (is_norm) {
                         g_norm_dispatches++;
-                    } else {
+                    } else if (is_ew) {
                         g_ew_dispatches++;
+                    } else if (is_glu) {
+                        g_glu_dispatches++;
+                    } else {
+                        g_rope_dispatches++;
                     }
                     batch = nodes + index + 1;
                     batch_length = 0;
