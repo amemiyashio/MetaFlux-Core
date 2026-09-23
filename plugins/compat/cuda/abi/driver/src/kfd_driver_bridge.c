@@ -357,6 +357,52 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
   return 0;
 }
 
+typedef struct SymbolAlias {
+  const char* alias;
+  const char* native_symbol;
+} SymbolAlias;
+
+static const SymbolAlias s_symbol_aliases[] = {
+  {"metaflux_cublas_sgemm_f32", "gemm_wmma_128"},
+  {"metaflux_cublas_hgemm_f16", "gemm_wmma_128"},
+  {"metaflux_cublas_lt_matmul_bias_f32", "gemm_wmma_128_bias"},
+  {"matmul_f32", "gemm_wmma_128"},
+  {"matmul_rect_f32", "gemm_wmma_128"},
+  {"matmul_f16", "gemm_wmma_128"},
+  {"matmul_rect_f16", "gemm_wmma_128"},
+  {"linear_f32", "gemm_wmma_128"},
+  {"linear_f16", "gemm_wmma_128"},
+  {"addmm_f32", "gemm_wmma_128"},
+  {"addmm_f16", "gemm_wmma_128"},
+  {"linear_bias_f32", "gemm_wmma_128_bias"},
+  {"linear_bias_f16", "gemm_wmma_128_bias"},
+  {"rmsnorm_f16", "rmsnorm_f16"},
+  {"rmsnorm_f32", "rmsnorm_f32"},
+  {"rmsnorm_bf16", "rmsnorm_bf16"},
+  {"rope_f16", "rope_f16"},
+  {"rope_f32", "rope_f32"},
+  {"rope_bf16", "rope_bf16"},
+  {"sdpa_f16", "flash_attention_2_f16"},
+  {"sdpa_bf16", "flash_attention_2_f16"},
+  {"add_f32", "elementwise_add_f32"},
+  {"mul_f32", "elementwise_mul_f32"},
+  {"add_f16", "elementwise_add_f16"},
+  {"mul_f16", "elementwise_mul_f16"},
+  {"fill_i32", "fill_u32"},
+  {"gemv_split_k", "gemv_split_k"},
+  {"gemv_w4a16_split_k", "gemv_w4a16_split_k"},
+  {"gemv_w8a16_split_k", "gemv_w8a16_split_k"},
+  {"gemm_wmma_w4a16", "gemm_wmma_w4a16"},
+  {"gemm_wmma_w8a16", "gemm_wmma_w8a16"},
+  {"split_k_reduce", "split_k_reduce"},
+  {"paged_attention_gqa_f16", "paged_attention_gqa_f16"},
+  {"swiglu_gemv_f16", "swiglu_gemv_f16"},
+  {"swiglu_gemv_bf16", "swiglu_gemv_bf16"},
+  {"swiglu_ffn_macro_f16", "swiglu_ffn_macro_f16"},
+  {"gemv_rope_f16", "gemv_rope_f16"},
+  {NULL, NULL}
+};
+
 uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
   if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0) {
     return 0;
@@ -368,16 +414,27 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
     }
   }
 
+  const char* target_name = symbol_name;
+  for (size_t i = 0; s_symbol_aliases[i].alias != NULL; ++i) {
+    if (strcmp(s_symbol_aliases[i].alias, symbol_name) == 0) {
+      target_name = s_symbol_aliases[i].native_symbol;
+      break;
+    }
+  }
+
   char kd_name[256];
-  if (strstr(symbol_name, ".kd") == NULL) {
-    (void)snprintf(kd_name, sizeof(kd_name), "%s.kd", symbol_name);
+  if (strstr(target_name, ".kd") == NULL) {
+    (void)snprintf(kd_name, sizeof(kd_name), "%s.kd", target_name);
   } else {
-    (void)snprintf(kd_name, sizeof(kd_name), "%s", symbol_name);
+    (void)snprintf(kd_name, sizeof(kd_name), "%s", target_name);
   }
 
   hsa_executable_symbol_t symbol = {0};
   hsa_status_t st = s_fn.executable_get_symbol_by_name(s_executable, kd_name, &s_gpu_agent, &symbol);
   if (st != HSA_STATUS_SUCCESS) {
+    st = s_fn.executable_get_symbol_by_name(s_executable, target_name, &s_gpu_agent, &symbol);
+  }
+  if (st != HSA_STATUS_SUCCESS && target_name != symbol_name) {
     st = s_fn.executable_get_symbol_by_name(s_executable, symbol_name, &s_gpu_agent, &symbol);
   }
   if (st != HSA_STATUS_SUCCESS) {
@@ -426,16 +483,33 @@ uint64_t mf_kfd_bridge_launch_kernel(
     karg_gpu_va = s_kernarg_gpu_va + wrapped_off;
   }
 
+  const uint32_t wg_x = block_x > 0 ? (uint32_t)block_x : 1U;
+  const uint32_t wg_y = block_y > 0 ? (uint32_t)block_y : 1U;
+  const uint32_t wg_z = block_z > 0 ? (uint32_t)block_z : 1U;
+
+  uint32_t aql_grid_x = grid_x > 0 ? grid_x : 1U;
+  if (aql_grid_x < wg_x || (aql_grid_x % wg_x != 0)) {
+    aql_grid_x *= wg_x;
+  }
+  uint32_t aql_grid_y = grid_y > 0 ? grid_y : 1U;
+  if (block_y > 1 && (aql_grid_y < wg_y || (aql_grid_y % wg_y != 0))) {
+    aql_grid_y *= wg_y;
+  }
+  uint32_t aql_grid_z = grid_z > 0 ? grid_z : 1U;
+  if (block_z > 1 && (aql_grid_z < wg_z || (aql_grid_z % wg_z != 0))) {
+    aql_grid_z *= wg_z;
+  }
+
   /* Formulate 64-byte AQL packet directly in hardware queue memory ring */
   AqlKernelDispatchPacket* pkt = &s_ring_packets[slot];
-  pkt->setup = (uint16_t)(grid_z > 1 ? 3 : (grid_y > 1 ? 2 : 1));
-  pkt->workgroup_size_x = block_x > 0 ? block_x : 1U;
-  pkt->workgroup_size_y = block_y > 0 ? block_y : 1U;
-  pkt->workgroup_size_z = block_z > 0 ? block_z : 1U;
+  pkt->setup = (uint16_t)(aql_grid_z > 1 ? 3 : (aql_grid_y > 1 ? 2 : 1));
+  pkt->workgroup_size_x = (uint16_t)wg_x;
+  pkt->workgroup_size_y = (uint16_t)wg_y;
+  pkt->workgroup_size_z = (uint16_t)wg_z;
   pkt->reserved0 = 0;
-  pkt->grid_size_x = grid_x > 0 ? grid_x : 1U;
-  pkt->grid_size_y = grid_y > 0 ? grid_y : 1U;
-  pkt->grid_size_z = grid_z > 0 ? grid_z : 1U;
+  pkt->grid_size_x = aql_grid_x;
+  pkt->grid_size_y = aql_grid_y;
+  pkt->grid_size_z = aql_grid_z;
   pkt->private_segment_size = 0;
   pkt->group_segment_size = group_segment_size;
   pkt->kernel_object = kernel_object;

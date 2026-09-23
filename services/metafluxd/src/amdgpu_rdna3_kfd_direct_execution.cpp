@@ -743,7 +743,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       const auto dispatch_id = slot.queue->submit_kernel(
           *module.state()->kernel_gemv,
           kernarg_alloc.gpu_va,
-          gemm_N, 1U, 1U,
+          ((gemm_N + 255U) / 256U) * 256U, 1U, 1U,
           256U, 1U, 1U,
           slot.launch_fence.get());
 

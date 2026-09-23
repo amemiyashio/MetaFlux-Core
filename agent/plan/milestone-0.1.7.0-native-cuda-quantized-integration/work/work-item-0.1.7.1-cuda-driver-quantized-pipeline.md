@@ -24,9 +24,9 @@ latency for managed device allocations.
 
 ## Work
 
-- [ ] Connect `plugins/compat/cuda/abi/driver/` to `backend.amdgpu_rdna3_kfd_direct`.
-- [ ] Implement zero-copy buffer registration for CUDA device pointers.
-- [ ] Wire sub-microsecond MMIO doorbell dispatch on `cuLaunchKernel`.
+- [x] Connect `plugins/compat/cuda/abi/driver/` to `backend.amdgpu_rdna3_kfd_direct`.
+- [x] Implement zero-copy buffer registration for CUDA device pointers.
+- [x] Wire sub-microsecond MMIO doorbell dispatch on `cuLaunchKernel`.
 
 ## Exit Gate
 
