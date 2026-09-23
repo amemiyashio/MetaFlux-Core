@@ -24,6 +24,9 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
 /* Kernel object symbol resolution */
 uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name);
 
+/* LDS bytes the kernel reserves per workgroup; AQL packets must carry this value */
+uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name);
+
 /* Fast-path AQL kernel dispatch with direct MMIO doorbell write (0 syscalls) */
 uint64_t mf_kfd_bridge_launch_kernel(
     uint64_t kernel_object,

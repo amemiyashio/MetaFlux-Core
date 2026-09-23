@@ -6751,7 +6751,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 &gemv_args, sizeof(gemv_args),
                 gx, 1U, 1U,
                 256U, 1U, 1U,
-                0U, 0);
+                mf_kfd_bridge_get_kernel_group_segment_size("gemv_split_k"), 0);
             mf_cuda_queue_unlock();
             return CUDA_SUCCESS;
           }
@@ -6780,7 +6780,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 &gemm_args, sizeof(gemm_args),
                 gx, gy, 1U,
                 256U, 1U, 1U,
-                0U, 0);
+                mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_128"), 0);
             mf_cuda_queue_unlock();
             return CUDA_SUCCESS;
           }
@@ -6813,7 +6813,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               &rms_args, sizeof(rms_args),
               gx, 1U, 1U,
               256U, 1U, 1U,
-              0U, 0);
+              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
           mf_cuda_queue_unlock();
           return CUDA_SUCCESS;
         }
@@ -6844,7 +6844,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               &elt_args, sizeof(elt_args),
               gx, 1U, 1U,
               256U, 1U, 1U,
-              0U, 0);
+              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
           mf_cuda_queue_unlock();
           return CUDA_SUCCESS;
         }

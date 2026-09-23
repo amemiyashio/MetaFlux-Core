@@ -403,15 +403,9 @@ static const SymbolAlias s_symbol_aliases[] = {
   {NULL, NULL}
 };
 
-uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
-  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0) {
-    return 0;
-  }
-  /* Check cache first */
-  for (size_t i = 0; i < s_kernel_cache_count; ++i) {
-    if (strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
-      return s_kernel_cache[i].kernel_object;
-    }
+static int resolve_kernel_symbol(const char* symbol_name, hsa_executable_symbol_t* out_symbol) {
+  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0 || out_symbol == NULL) {
+    return -1;
   }
 
   const char* target_name = symbol_name;
@@ -429,20 +423,34 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
     (void)snprintf(kd_name, sizeof(kd_name), "%s", target_name);
   }
 
-  hsa_executable_symbol_t symbol = {0};
-  hsa_status_t st = s_fn.executable_get_symbol_by_name(s_executable, kd_name, &s_gpu_agent, &symbol);
+  hsa_status_t st = s_fn.executable_get_symbol_by_name(s_executable, kd_name, &s_gpu_agent, out_symbol);
   if (st != HSA_STATUS_SUCCESS) {
-    st = s_fn.executable_get_symbol_by_name(s_executable, target_name, &s_gpu_agent, &symbol);
+    st = s_fn.executable_get_symbol_by_name(s_executable, target_name, &s_gpu_agent, out_symbol);
   }
   if (st != HSA_STATUS_SUCCESS && target_name != symbol_name) {
-    st = s_fn.executable_get_symbol_by_name(s_executable, symbol_name, &s_gpu_agent, &symbol);
+    st = s_fn.executable_get_symbol_by_name(s_executable, symbol_name, &s_gpu_agent, out_symbol);
   }
-  if (st != HSA_STATUS_SUCCESS) {
+  return st == HSA_STATUS_SUCCESS ? 0 : -1;
+}
+
+uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
+  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0) {
+    return 0;
+  }
+  /* Check cache first */
+  for (size_t i = 0; i < s_kernel_cache_count; ++i) {
+    if (strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
+      return s_kernel_cache[i].kernel_object;
+    }
+  }
+
+  hsa_executable_symbol_t symbol = {0};
+  if (resolve_kernel_symbol(symbol_name, &symbol) != 0) {
     return 0;
   }
 
   uint64_t kernel_object = 0;
-  st = s_fn.executable_symbol_get_info(
+  hsa_status_t st = s_fn.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &kernel_object);
   if (st != HSA_STATUS_SUCCESS || kernel_object == 0) {
     return 0;
@@ -455,6 +463,17 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
   }
 
   return kernel_object;
+}
+
+uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name) {
+  hsa_executable_symbol_t symbol = {0};
+  if (resolve_kernel_symbol(symbol_name, &symbol) != 0) {
+    return 0;
+  }
+  uint32_t group_segment_size = 0;
+  hsa_status_t st = s_fn.executable_symbol_get_info(
+      symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &group_segment_size);
+  return st == HSA_STATUS_SUCCESS ? group_segment_size : 0;
 }
 
 uint64_t mf_kfd_bridge_launch_kernel(
