@@ -344,6 +344,18 @@ def test_plan_and_legacy(root: Path) -> None:
     assert has_fragment(errors(root), "legacy execution marker")
 
 
+def test_workspace_scratch(root: Path) -> None:
+    create_fixture(root)
+    # decision-0042: gitignored root tmp/ holds workspace scratch, so third-party
+    # material checked out there is never committed authority and must not be
+    # scanned for legacy record identifiers.
+    upstream = "# DGX Spark " + "d" + "4096" + " measurements\n"
+    write(root / "tmp/llama.cpp/benches/nemotron/nemotron-dgx-spark.md", upstream)
+    assert not errors(root)
+    write(root / "upstream.md", upstream)
+    assert has_fragment(errors(root), "legacy abbreviated record id")
+
+
 def test_plan_semantic_drift(root: Path) -> None:
     create_fixture(root)
     work = root / "agent/plan/milestone-0.1.0.0-core/work/work-item-0.1.0.1-one.md"
@@ -547,6 +559,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="metaflux-agent-state-") as temp:
         test_goal_variants(Path(temp) / "goal")
         test_plan_and_legacy(Path(temp) / "plan")
+        test_workspace_scratch(Path(temp) / "scratch")
         test_plan_semantic_drift(Path(temp) / "semantic")
         test_open_decision_coverage(Path(temp) / "open-decisions")
         test_broken_link(Path(temp) / "link")
@@ -556,7 +569,7 @@ def main() -> int:
         test_foreign_git_environment_isolation(Path(temp) / "isolation")
         test_temporary_state(Path(temp) / "temporary")
         test_skill_references(Path(temp) / "skill-references")
-    print("agent state self-tests: 15 groups passed")
+    print("agent state self-tests: 16 groups passed")
     return 0
 
 

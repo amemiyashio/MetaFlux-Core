@@ -12,6 +12,7 @@ import argparse
 import ctypes
 import json
 import os
+import socket
 import sys
 import time
 from http import HTTPStatus
@@ -550,14 +551,26 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass  # Suppress default noisy access logs
 
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.end_headers()
+
     def do_GET(self) -> None:
         if self.path == "/" or self.path.startswith("/?"):
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(HTML_PAGE.encode("utf-8"))
         elif self.path == "/api/status":
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             status_data = {
@@ -569,6 +582,7 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(status_data).encode("utf-8"))
         else:
             self.send_response(HTTPStatus.NOT_FOUND)
+            self._send_cors_headers()
             self.end_headers()
 
     def do_POST(self) -> None:
@@ -583,6 +597,7 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
             ctx_len = int(req.get("context_length", 4096))
             res = g_engine.run_qwen_layer(ctx_len)
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(res).encode("utf-8"))
@@ -662,11 +677,13 @@ class QwenRequestHandler(BaseHTTPRequestHandler):
             }
 
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(resp_payload).encode("utf-8"))
         else:
             self.send_response(HTTPStatus.NOT_FOUND)
+            self._send_cors_headers()
             self.end_headers()
 
 
@@ -676,12 +693,22 @@ def main() -> int:
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Listen host (default: 0.0.0.0)")
     args = parser.parse_args()
 
+    local_ip = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+
     server_address = (args.host, args.port)
     httpd = ThreadingHTTPServer(server_address, QwenRequestHandler)
     print("=" * 80)
     print(f"  MetaFlux-Core Qwen Architecture Acceleration Web Server Active!")
     print(f"  Local Web UI:       http://localhost:{args.port}/")
-    print(f"  API Endpoint:       http://localhost:{args.port}/api/chat")
+    print(f"  LAN Network UI:     http://{local_ip}:{args.port}/")
+    print(f"  API Endpoint:       http://{local_ip}:{args.port}/api/chat")
     print(f"  Hardware Engine:    {'READY (AMD 780M / gfx1103)' if g_engine.available else 'FALLBACK'}")
     print("=" * 80)
 

@@ -110,6 +110,9 @@ FORBIDDEN_PATHS = (
     / ("test_commit_as_" + "harness.py"),
 )
 REFERENCE_SOURCE_ROOT = Path("references") / "sources"
+# decision-0042: root tmp/ is gitignored workspace scratch alongside agent/tmp,
+# so its bytes are never committed authority and must not be scanned as records.
+WORKSPACE_SCRATCH_ROOT = Path("tmp")
 
 
 def parse_scalar(raw: str) -> Any:
@@ -253,6 +256,13 @@ class Checker:
     def is_agent_temporary(self, path: Path) -> bool:
         relative = path.relative_to(self.root)
         return relative.parts[:2] == ("agent", "tmp")
+
+    def is_workspace_scratch(self, path: Path) -> bool:
+        try:
+            relative = path.relative_to(self.root)
+        except ValueError:
+            return False
+        return relative == WORKSPACE_SCRATCH_ROOT or WORKSPACE_SCRATCH_ROOT in relative.parents
 
     def validate_temporary_state(self, *, exported: bool) -> None:
         path = self.root / "agent/tmp"
@@ -1145,6 +1155,7 @@ class Checker:
             and not any(part.startswith("build") for part in path.parts)
             and not self.is_reference_source(path)
             and not self.is_agent_temporary(path)
+            and not self.is_workspace_scratch(path)
         ]
 
     def text_files(self) -> list[Path]:
@@ -1157,6 +1168,7 @@ class Checker:
                 or any(part.startswith("build") for part in path.parts)
                 or self.is_reference_source(path)
                 or self.is_agent_temporary(path)
+                or self.is_workspace_scratch(path)
             ):
                 continue
             if path.suffix.lower() in allowed or path.name in {"AGENTS.md", "CMakeLists.txt", "CLAUDE.md"}:
@@ -1190,6 +1202,7 @@ class Checker:
                 or any(part.startswith("build") for part in path.parts)
                 or self.is_reference_source(path)
                 or self.is_agent_temporary(path)
+                or self.is_workspace_scratch(path)
             ):
                 continue
             relative = path.relative_to(self.root)
