@@ -1153,15 +1153,20 @@ static void trace_op_family(const char* family, struct ggml_tensor* node, const 
 }
 
 static bool node_is_gpu_norm(struct ggml_tensor* node, uint32_t* rows, uint32_t* hidden, float* eps) {
-    if (node == NULL || node->op != MF_OP_RMS_NORM || node->src[0] == NULL || node->src[1] == NULL) {
+    if (node == NULL || node->op != MF_OP_RMS_NORM || node->src[0] == NULL) {
         return false;
     }
     struct ggml_tensor* x = node->src[0];
+    /* llama.cpp applies the norm weight as a separate multiply, so a norm node
+     * usually carries no second source at all. */
     struct ggml_tensor* gamma = node->src[1];
-    if (node->type != 0U || x->type != 0U || gamma->type != 0U) {
+    if (node->type != 0U || x->type != 0U) {
         return false;
     }
-    if (x->ne[0] <= 0 || x->ne[1] <= 0 || gamma->ne[0] != x->ne[0] || gamma->ne[1] != 1) {
+    if (x->ne[0] <= 0 || x->ne[1] <= 0) {
+        return false;
+    }
+    if (gamma != NULL && (gamma->type != 0U || gamma->ne[0] != x->ne[0] || gamma->ne[1] != 1)) {
         return false;
     }
     if (node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] || node->ne[2] != 1 || node->ne[3] != 1) {
@@ -1169,10 +1174,10 @@ static bool node_is_gpu_norm(struct ggml_tensor* node, uint32_t* rows, uint32_t*
     }
     /* the kernels read contiguous rows */
     if ((size_t)x->nb[1] != (size_t)x->ne[0] * sizeof(float) ||
-        (size_t)node->nb[1] != (size_t)node->ne[0] * sizeof(float) ||
-        (size_t)gamma->nb[0] != sizeof(float)) {
+        (size_t)node->nb[1] != (size_t)node->ne[0] * sizeof(float)) {
         return false;
     }
+    (void)gamma;
     float value = 0.0f;
     memcpy(&value, &node->op_params[0], sizeof(value));
     *rows = (uint32_t)x->ne[1];
@@ -1205,6 +1210,25 @@ static bool node_is_gpu_elementwise(struct ggml_tensor* node, struct ggml_tensor
         (size_t)node->nb[1] != row_bytes) {
         return false;
     }
+    if (node->data == NULL || a->data == NULL || b->data == NULL) {
+        return false;
+    }
+    const size_t bytes = (size_t)a->ne[0] * (size_t)a->ne[1] * sizeof(float);
+    /* A single flat pass reads element i then writes element i. Overlapping
+     * buffers are safe only when the write shares an operand's base address, so
+     * every store lands on an element that was already read. A partial overlap
+     * (a shifted view) would let a store clobber an element still to be read. */
+    const bool overlap_ok =
+        (node->data == a->data || node->data == b->data) ? true
+        : ((const char*)node->data + bytes <= (const char*)a->data ||
+           (const char*)a->data + bytes <= (const char*)node->data) &&
+              ((const char*)node->data + bytes <= (const char*)b->data ||
+               (const char*)b->data + bytes <= (const char*)node->data) &&
+              ((const char*)a->data + bytes <= (const char*)b->data ||
+               (const char*)b->data + bytes <= (const char*)a->data);
+    if (!overlap_ok) {
+        return false;
+    }
     *elements = (uint32_t)(a->ne[0] * a->ne[1]);
     return true;
 }
@@ -1221,11 +1245,79 @@ static bool mark_node_skipped(struct ggml_tensor* node) {
     return true;
 }
 
+/* Byte size of an F32 tensor, the only element type these operators use. */
+static size_t tensor_bytes_f32(const struct ggml_tensor* tensor) {
+    size_t elements = 1;
+    for (int dim = 0; dim < 4; ++dim) {
+        if (tensor->ne[dim] <= 0) {
+            return 0;
+        }
+        elements *= (size_t)tensor->ne[dim];
+    }
+    return elements * sizeof(float);
+}
+
+/* Device address of a host tensor, registered on first use. */
+static bool tensor_device_address(const struct ggml_tensor* tensor, uint64_t* out_va) {
+    if (tensor == NULL || tensor->data == NULL || out_va == NULL) {
+        return false;
+    }
+    const size_t bytes = tensor_bytes_f32(tensor);
+    if (bytes == 0) {
+        return false;
+    }
+    return mf_kfd_bridge_register_host_range(tensor->data, bytes, out_va) == 0;
+}
+
+/* A unit norm weight, allocated once per hidden size. */
+static bool unit_weight_address(uint32_t hidden, uint64_t* out_va) {
+    static uint64_t cached_va = 0;
+    static uint32_t cached_hidden = 0;
+    if (cached_va != 0 && cached_hidden == hidden) {
+        *out_va = cached_va;
+        return true;
+    }
+    void* cpu = NULL;
+    uint64_t va = 0;
+    if (!gpu_alloc((size_t)hidden * sizeof(float), &cpu, &va)) {
+        return false;
+    }
+    float* values = (float*)cpu;
+    for (uint32_t i = 0; i < hidden; ++i) {
+        values[i] = 1.0f;
+    }
+    cached_va = va;
+    cached_hidden = hidden;
+    *out_va = va;
+    return true;
+}
+
 static bool dispatch_gpu_norm(struct ggml_tensor* node) {
     uint32_t rows = 0;
     uint32_t hidden = 0;
     float eps = 0.0f;
-    if (g_norm_kernel == 0 || !node_is_gpu_norm(node, &rows, &hidden, &eps)) {
+    if (!node_is_gpu_norm(node, &rows, &hidden, &eps)) {
+        static int reject_budget = -2;
+        if (reject_budget == -2) {
+            const char* value = getenv("MF_TRACE_OPS");
+            reject_budget = (value != NULL) ? atol(value) : 0;
+        }
+        if (reject_budget > 0 && node != NULL) {
+            reject_budget--;
+            fprintf(stderr,
+                    "[MetaFlux-780M] norm skip: op=%u type=%u x_type=%u g_type=%u x_ne=%lld,%lld "
+                    "x_nb1=%zu dst_nb1=%zu g_ne=%lld,%lld\n",
+                    (unsigned)node->op, (unsigned)node->type,
+                    node->src[0] ? (unsigned)node->src[0]->type : 999U,
+                    node->src[1] ? (unsigned)node->src[1]->type : 999U,
+                    node->src[0] ? (long long)node->src[0]->ne[0] : -1LL,
+                    node->src[0] ? (long long)node->src[0]->ne[1] : -1LL,
+                    node->src[0] ? node->src[0]->nb[1] : 0U,
+                    node->nb[1],
+                    node->src[1] ? (long long)node->src[1]->ne[0] : -1LL,
+                    node->src[1] ? (long long)node->src[1]->ne[1] : -1LL);
+            fflush(stderr);
+        }
         return false;
     }
     struct {
@@ -1238,9 +1330,16 @@ static bool dispatch_gpu_norm(struct ggml_tensor* node) {
         uint32_t pad;
     } args;
     memset(&args, 0, sizeof(args));
-    args.y = (uint64_t)(uintptr_t)node->data;
-    args.x = (uint64_t)(uintptr_t)node->src[0]->data;
-    args.gamma = (uint64_t)(uintptr_t)node->src[1]->data;
+    if (!tensor_device_address(node, &args.y) || !tensor_device_address(node->src[0], &args.x)) {
+        return false;
+    }
+    if (node->src[1] != NULL) {
+        if (!tensor_device_address(node->src[1], &args.gamma)) {
+            return false;
+        }
+    } else if (!unit_weight_address(hidden, &args.gamma)) {
+        return false;
+    }
     args.rows = rows;
     args.hidden = hidden;
     args.eps = eps;
@@ -1269,11 +1368,13 @@ static bool dispatch_gpu_elementwise(struct ggml_tensor* node) {
         uint32_t pad;
     } args;
     memset(&args, 0, sizeof(args));
-    args.c = (uint64_t)(uintptr_t)node->data;
-    args.a = (uint64_t)(uintptr_t)node->src[0]->data;
-    args.b = (uint64_t)(uintptr_t)node->src[1]->data;
+    if (!tensor_device_address(node, &args.c) || !tensor_device_address(node->src[0], &args.a) ||
+        !tensor_device_address(node->src[1], &args.b)) {
+        return false;
+    }
     args.n = elements;
-    const uint32_t groups = ((elements / MF_EW_ELEMENTS_PER_THREAD) + 255U) / 256U;
+    const uint32_t quads = (elements + MF_EW_ELEMENTS_PER_THREAD - 1U) / MF_EW_ELEMENTS_PER_THREAD;
+    const uint32_t groups = (quads + 255U) / 256U;
     return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U,
                                        256U, 1U, 1U, 0U, 1) != 0;
 }
@@ -1366,14 +1467,33 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
              * the device cannot read, so enabling them without a registration
              * path faults the queue. */
             static int gpu_ops_enabled = -1;
+            static bool allow_norm = false;
+            static bool allow_ew = false;
+            static bool allow_add = false;
+            static bool allow_mul = false;
             if (gpu_ops_enabled < 0) {
-                gpu_ops_enabled = (getenv("MF_GPU_OPS") != NULL) ? 1 : 0;
+                /* The norm dispatch is verified to preserve the token stream and
+                 * runs by default. The elementwise families are opt-in: writing a
+                 * flattened result is only safe when neither operand overlaps the
+                 * destination with an offset, and that analysis is not done yet. */
+                const char* value = getenv("MF_GPU_OPS");
+                const bool disabled = value != NULL && strcmp(value, "0") == 0;
+                gpu_ops_enabled = disabled ? 0 : 1;
+                allow_norm = gpu_ops_enabled && (value == NULL || strstr(value, "norm") != NULL ||
+                                                 strcmp(value, "1") == 0);
+                allow_add = gpu_ops_enabled && value != NULL &&
+                            (strcmp(value, "1") == 0 || strstr(value, "add") != NULL ||
+                             strstr(value, "ew") != NULL);
+                allow_mul = gpu_ops_enabled && value != NULL &&
+                            (strcmp(value, "1") == 0 || strstr(value, "mul") != NULL ||
+                             strstr(value, "ew") != NULL);
+                allow_ew = allow_add || allow_mul;
             }
-            const bool is_norm = gpu_ops_enabled && g_norm_kernel != 0 && node != NULL &&
+            const bool is_norm = allow_norm && g_norm_kernel != 0 && node != NULL &&
                                  node->op == MF_OP_RMS_NORM;
-            const bool is_ew = gpu_ops_enabled && !is_norm && node != NULL &&
-                               (node->op == MF_OP_ADD || node->op == MF_OP_MUL) &&
-                               (g_ew_add_kernel != 0 || g_ew_mul_kernel != 0);
+            const bool is_ew = allow_ew && !is_norm && node != NULL &&
+                               ((node->op == MF_OP_ADD && allow_add && g_ew_add_kernel != 0) ||
+                                (node->op == MF_OP_MUL && allow_mul && g_ew_mul_kernel != 0));
             if (is_norm || is_ew) {
                 if (batch_length > 0) {
                     cgraph->nodes = batch;
@@ -1391,8 +1511,10 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                     batch_length = 0;
                     continue;
                 }
-                batch = nodes + index + 1;
-                batch_length = 0;
+                /* The dispatch did not happen, so this node still has to run on
+                 * the stock path: restart the stretch at it instead of skipping. */
+                batch = nodes + index;
+                batch_length = 1;
                 continue;
             }
             batch_length++;

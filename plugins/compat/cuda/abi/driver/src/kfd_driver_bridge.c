@@ -417,6 +417,61 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
   return 0;
 }
 
+/* ------------------------------------------------------------------------- *
+ * Host range registration.
+ *
+ * A client's tensors are ordinary host allocations, which the device cannot
+ * read: dispatching an operator over them faults the queue unless the range is
+ * pinned and mapped first. Registration pins the covering pages once and caches
+ * the resulting device address by (pointer, length), because the same tensor is
+ * reused across every graph execution.
+ * ------------------------------------------------------------------------- */
+typedef struct RegisteredRange {
+  void* host_ptr;
+  size_t bytes;
+  uint64_t gpu_va;
+} RegisteredRange;
+
+#define MAX_REGISTERED_RANGES 1024
+static RegisteredRange s_registered[MAX_REGISTERED_RANGES];
+static size_t s_registered_count = 0;
+
+int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
+  if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
+    return -1;
+  }
+  for (size_t i = 0; i < s_registered_count; ++i) {
+    if (s_registered[i].host_ptr == ptr && s_registered[i].bytes == bytes) {
+      *out_gpu_va = s_registered[i].gpu_va;
+      return 0;
+    }
+  }
+  if (s_registered_count >= MAX_REGISTERED_RANGES) {
+    return -1;
+  }
+
+  /* hsa_amd_memory_lock wants a page-aligned range; the caller keeps its own
+   * pointer, so the device address is rebased by the same amount. */
+  const size_t page = 4096U;
+  const uintptr_t raw = (uintptr_t)ptr;
+  const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
+  const size_t offset = (size_t)(raw - base);
+  const size_t span = ((offset + bytes + page - 1U) / page) * page;
+
+  void* locked_gpu_va = NULL;
+  if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &locked_gpu_va) != HSA_STATUS_SUCCESS ||
+      locked_gpu_va == NULL) {
+    return -1;
+  }
+
+  s_registered[s_registered_count].host_ptr = ptr;
+  s_registered[s_registered_count].bytes = bytes;
+  s_registered[s_registered_count].gpu_va = (uint64_t)(uintptr_t)locked_gpu_va + offset;
+  s_registered_count++;
+  *out_gpu_va = s_registered[s_registered_count - 1].gpu_va;
+  return 0;
+}
+
 typedef struct SymbolAlias {
   const char* alias;
   const char* native_symbol;

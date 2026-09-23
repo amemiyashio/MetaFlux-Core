@@ -100,6 +100,51 @@ Two findings worth keeping:
   kernel descriptors. `build_accel.sh` therefore links with `-shared`, which is
   what the repository's own kernel library was built with.
 
+## Non-matmul operators
+
+Matmuls are not the whole graph. A census of the decode graph counts 197 matmuls
+against 57 RMS_NORM, 140 ADD, 57 MUL, 56 ROPE, 28 FLASH_ATTN_EXT and 28 GLU
+nodes, so leaving those on the CPU only releases part of the repository's
+kernels. Two families now dispatch through the repository's tracked kernels:
+`rmsnorm_f32` and `elementwise_{add,mul}_f32`.
+
+llama.cpp allocates its tensors as plain host memory. The device cannot read
+those pages, so the first dispatch attempt faulted the queue with a page-not-
+present error. The gap was closed in the bridge rather than the harness:
+`mf_kfd_bridge_register_host_range()` locks a host range with
+`hsa_amd_memory_lock`, caches it by `(ptr, len)` and hands back the device
+address, so a tensor is registered once and reused for every later dispatch.
+
+Correspondence between the two operand layouts is what makes the dispatch exact:
+the kernel writes element `i` of the destination from element `i` of each
+source, which is only valid when every operand is contiguous over the same
+extent. A node whose layout does not match is rejected and runs on the stock
+path.
+
+- `MF_GPU_OPS` selects the families: unset runs the RMSNorm dispatch (verified),
+  `norm` is the same explicitly, `add` / `mul` / `ew` opt into the elementwise
+  families, `1` enables everything, `0` disables the dispatch entirely.
+- With `MF_GPU_OPS=1` at `-t 1`, the run dispatches 513 norm and 1495 elementwise
+  nodes with `rejected=0 direct_calls=0`, and still reproduces
+  "The capital of France is Paris." exactly.
+- Rate at `-t 1` on the 32-token continuation: 8.8-9.3 tokens/s with the
+  dispatch against 8.3-9.7 without it, which is parity within run-to-run spread,
+  and 4.0 tokens/s for the pure-CPU baseline on the same prompt. Moving these
+  small operators costs one dispatch each, so the gain is in coverage, not
+  throughput; the throughput comes from the matmul path.
+
+One defect found while verifying is worth recording, because it invalidated the
+first attempt silently. When a node passed the cheap structural match but the
+full layout or registration check then rejected it, the graph walk had already
+advanced past the node, so the stock pass never computed it and the node
+vanished from the graph. The dispatch counts looked healthy while the output was
+garbage. The walk now restarts the stock stretch at that node, and a node is
+only retired once its dispatch actually succeeded.
+
+Remaining in this family: ROPE, FLASH_ATTN_EXT and GLU still run on the stock
+path, and the elementwise families are opt-in until the overlap guard covers
+every layout llama.cpp produces (work-item-0.1.7.3).
+
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,
 `MF_HARNESS_WEIGHTS` and `MF_HARNESS_PASSTHROUGH` expose the other knobs. A
