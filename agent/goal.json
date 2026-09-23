@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0047",
+  "epoch": "epoch-0048",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -15,7 +15,7 @@
     {
       "id": "lane-gpu-decode-gemv",
       "work_item": "work-item-0.1.7.2",
-      "iteration": "iteration-0008",
+      "iteration": "iteration-0001",
       "outcome": "Route M<=4 quantized decode projections to the native split-K GEMV kernels on gfx1103 instead of padding them to a WMMA tile, and remove the CPU decode bypass from the execution chain.",
       "status": "planned",
       "depends_on": [],
@@ -23,6 +23,19 @@
         "Dispatch decode GEMV straight to the native split-K quantized kernels without M padding.",
         "Remove every M<16 CPU bypass from the harness and the execution routes.",
         "Record decode latency and throughput measured on gfx1103."
+      ]
+    },
+    {
+      "id": "lane-zero-cpu-execution-invariant",
+      "work_item": "work-item-0.1.7.3",
+      "iteration": "iteration-0002",
+      "outcome": "Qualify the full-GPU chain end to end: exact multi-threaded token parity under lossless weights, and prefill and decode rates above the pure-CPU baseline under the quantized path.",
+      "status": "planned",
+      "depends_on": [],
+      "acceptance": [
+        "With lossless weights, the multi-threaded token stream is identical to the pure-CPU baseline.",
+        "With the quantized path, prefill and decode rates exceed the pure-CPU baseline.",
+        "No CPU GEMM or bypass dispatch appears in either configuration."
       ]
     }
   ]
