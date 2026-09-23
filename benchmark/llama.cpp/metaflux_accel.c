@@ -131,6 +131,10 @@ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_initialized = false;
 static bool g_gpu_ready = false;
 
+static long g_entry_calls = 0;
+static long g_entry_ith0 = 0;
+static uint64_t g_m_hist[64];
+
 static bool g_f16_weights = false;
 static uint64_t g_wmma_f16_kernel = 0;
 static uint64_t g_gemv_f16_kernel = 0;
@@ -249,6 +253,13 @@ static void report_summary(void) {
     fprintf(stderr,
             "[MetaFlux-780M] parity probe: checks=%llu max_rel_err=%.4g\n",
             (unsigned long long)g_probe_checks, g_probe_max_rel_error);
+    fprintf(stderr, "[MetaFlux-780M] entries=%ld ith0=%ld m_hist:", g_entry_calls, g_entry_ith0);
+    for (uint32_t bucket = 1; bucket < 64U; ++bucket) {
+        if (g_m_hist[bucket] != 0) {
+            fprintf(stderr, " m%u=%llu", bucket, (unsigned long long)g_m_hist[bucket]);
+        }
+    }
+    fprintf(stderr, "\n");
     if (g_cpu_fallbacks != 0) {
         fprintf(stderr,
                 "[MetaFlux-780M] WARNING: %llu projection(s) fell back to CPU; "
@@ -813,6 +824,13 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
     struct ggml_tensor* src0 = dst->src[0];
     struct ggml_tensor* src1 = dst->src[1];
 
+    g_entry_calls++;
+    if (params != NULL && params->ith == 0 && src0->ne[0] > 0 && src0->ne[1] > 0 && src1->ne[1] > 0) {
+        g_entry_ith0++;
+        const uint32_t bucket = (uint32_t)src1->ne[1];
+        g_m_hist[bucket < 64U ? bucket : 63U]++;
+    }
+
     static long thread_budget = -2;
     if (thread_budget == -2) {
         const char* value = getenv("MF_TRACE_THREADS");
@@ -864,10 +882,12 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
         fall_back_to_cpu(params_ptr, tensor_ptr);
         return;
     }
-    if (params->ith > 0) {
-        /* Thread 0 issues the whole dispatch; peers must not touch dst. */
-        return;
-    }
+    /* Every participating thread runs the dispatch so the node's progress
+     * accounting stays symmetric; the mutex serialises them and the writes are
+     * identical, so the last writer leaves the correct result. Restricting the
+     * work to thread 0 corrupts results as soon as llama.cpp runs more than one
+     * compute thread. */
+
     if (!g_gpu_ready) {
         g_skipped_gpu++;
         report_rejection(dst, src0, src1, "gpu-unavailable");

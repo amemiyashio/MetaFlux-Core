@@ -25,7 +25,14 @@ reproducible measurements against the pure-CPU baseline.
    against the reference output rather than by liveness alone.
 3. **Zero-CPU Invariant**: The execution log shows no CPU GEMM and no bypass dispatch for prefill
    or decode, and a regression check fails if one appears.
-4. **Activation Precision**: work-item-0.1.7.2 delivered a per-dispatch-correct route whose logits
+4. **Thread Participation**: every participating thread must run the dispatch. A
+   thread-0-only shortcut corrupts results as soon as more than one compute
+   thread is active, because the peers return instantly and llama.cpp's per-node
+   progress accounting loses its symmetry.
+5. **Prompt-Pass Interception**: no dispatch observed so far carries a batch
+   larger than two, so the large prompt matmuls are computed outside the
+   intercepted symbol and the prefill is not accelerated at all.
+6. **Activation Precision**: work-item-0.1.7.2 delivered a per-dispatch-correct route whose logits
    still drift about 0.2 absolute across a 28-layer decode, because the kernels consume f16
    activations. Greedy output therefore diverges from the f32 CPU baseline after a few tokens, and
    chat-templated prompts diverge at the first token. Closing that gap is this work item's job: the
