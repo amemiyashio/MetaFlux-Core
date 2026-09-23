@@ -15,7 +15,7 @@
     {
       "id": "lane-gpu-decode-gemv",
       "work_item": "work-item-0.1.7.2",
-      "iteration": "iteration-0007",
+      "iteration": "iteration-0008",
       "outcome": "Route M<=4 quantized decode projections to the native split-K GEMV kernels on gfx1103 instead of padding them to a WMMA tile, and remove the CPU decode bypass from the execution chain.",
       "status": "planned",
       "depends_on": [],
