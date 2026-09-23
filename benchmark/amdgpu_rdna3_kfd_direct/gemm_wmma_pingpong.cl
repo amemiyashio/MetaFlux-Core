@@ -293,68 +293,72 @@ void gemm_wmma(
                 swizzled_x = 48U + (s_idx - 3U) * 15U + x_off;
             }
         } else if (num_wg_x == 43U && num_wg_y == 16U) {
-            /* LLaMA-7B MLP Up/Gate fast path (compile-time constant division) */
-            const uint boundary = 240U; // 15 * 16
+            /* LLaMA-7B MLP Up/Gate fast path: 2 stripes of 16 (pure bitwise), 1 stripe of 11 */
+            const uint boundary = 512U; // 2 * 16 * 16
             if (linear_wg < boundary) {
-                swizzled_y = linear_wg / 15U;
-                const uint in_row = linear_wg % 15U;
-                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                const uint s_idx = linear_wg >> 8;
+                const uint in_stripe = linear_wg & 255U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
             } else {
                 const uint lin2 = linear_wg - boundary;
-                const uint s_idx = 1U + (lin2 / 224U);
-                const uint in_stripe = lin2 % 224U;
-                swizzled_y = in_stripe / 14U;
-                const uint in_row = in_stripe % 14U;
-                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
-                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 32U + x_off;
             }
         } else if (num_wg_x == 43U && num_wg_y == 8U) {
-            /* LLaMA-7B MLP Up/Gate seq_len=2048 fast path (compile-time constant division) */
-            const uint boundary = 120U; // 15 * 8
+            /* LLaMA-7B MLP Up/Gate seq_len=2048 fast path: 2 stripes of 16 (pure bitwise), 1 stripe of 11 */
+            const uint boundary = 256U; // 2 * 16 * 8
             if (linear_wg < boundary) {
-                swizzled_y = linear_wg / 15U;
-                const uint in_row = linear_wg % 15U;
-                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                const uint s_idx = linear_wg >> 7;
+                const uint in_stripe = linear_wg & 127U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
             } else {
                 const uint lin2 = linear_wg - boundary;
-                const uint s_idx = 1U + (lin2 / 112U);
-                const uint in_stripe = lin2 % 112U;
-                swizzled_y = in_stripe / 14U;
-                const uint in_row = in_stripe % 14U;
-                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
-                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 32U + x_off;
             }
         } else if (num_wg_x == 43U && num_wg_y == 32U) {
-            /* LLaMA-7B MLP Up/Gate seq_len=8192 fast path (compile-time constant division) */
-            const uint boundary = 480U; // 15 * 32
+            /* LLaMA-7B MLP Up/Gate seq_len=8192 fast path: 2 stripes of 16 (pure bitwise), 1 stripe of 11 */
+            const uint boundary = 1024U; // 2 * 16 * 32
             if (linear_wg < boundary) {
-                swizzled_y = linear_wg / 15U;
-                const uint in_row = linear_wg % 15U;
-                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                const uint s_idx = linear_wg >> 9;
+                const uint in_stripe = linear_wg & 511U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
             } else {
                 const uint lin2 = linear_wg - boundary;
-                const uint s_idx = 1U + (lin2 / 448U);
-                const uint in_stripe = lin2 % 448U;
-                swizzled_y = in_stripe / 14U;
-                const uint in_row = in_stripe % 14U;
-                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
-                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 32U + x_off;
             }
         } else if (num_wg_x == 43U && num_wg_y == 4U) {
-            /* LLaMA-7B MLP Up/Gate seq_len=1024 fast path (compile-time constant division) */
-            const uint boundary = 60U; // 15 * 4
+            /* LLaMA-7B MLP Up/Gate seq_len=1024 fast path: 2 stripes of 16 (pure bitwise), 1 stripe of 11 */
+            const uint boundary = 128U; // 2 * 16 * 4
             if (linear_wg < boundary) {
-                swizzled_y = linear_wg / 15U;
-                const uint in_row = linear_wg % 15U;
-                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                const uint s_idx = linear_wg >> 6;
+                const uint in_stripe = linear_wg & 63U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
             } else {
                 const uint lin2 = linear_wg - boundary;
-                const uint s_idx = 1U + (lin2 / 56U);
-                const uint in_stripe = lin2 % 56U;
-                swizzled_y = in_stripe / 14U;
-                const uint in_row = in_stripe % 14U;
-                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
-                swizzled_x = 15U + (s_idx - 1U) * 14U + x_off;
+                swizzled_y = lin2 / 11U;
+                const uint in_row = lin2 % 11U;
+                const uint x_off = (swizzled_y & 1U) ? (10U - in_row) : in_row;
+                swizzled_x = 32U + x_off;
             }
         } else if (num_wg_x == 56U && num_wg_y == 16U) {
             /* LLaMA-3-8B / Mistral-7B MLP Up/Gate fast path: 4 balanced stripes of width 14 */
@@ -2344,6 +2348,598 @@ void gemm_wmma(
                 const uint in_row = lin2 & 7U;
                 const uint x_off = (swizzled_y & 1U) ? (7U - in_row) : in_row;
                 swizzled_x = 9U + x_off;
+            }
+        } else if (num_wg_x == 37U && num_wg_y == 16U) {
+            /* 37-col fast path: 1 stripe of 13, 2 uniform stripes of 12 */
+            const uint boundary = 208U; // 13 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 192U;
+                const uint in_stripe = lin2 % 192U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 37U && num_wg_y == 8U) {
+            /* 37-col seq_len=2048 fast path: 1 stripe of 13, 2 uniform stripes of 12 */
+            const uint boundary = 104U; // 13 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 96U;
+                const uint in_stripe = lin2 % 96U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 37U && num_wg_y == 32U) {
+            /* 37-col seq_len=8192 fast path: 1 stripe of 13, 2 uniform stripes of 12 */
+            const uint boundary = 416U; // 13 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 384U;
+                const uint in_stripe = lin2 % 384U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 37U && num_wg_y == 4U) {
+            /* 37-col seq_len=1024 fast path: 1 stripe of 13, 2 uniform stripes of 12 */
+            const uint boundary = 52U; // 13 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 48U;
+                const uint in_stripe = lin2 % 48U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 41U && num_wg_y == 16U) {
+            /* 41-col fast path: 2 uniform stripes of 14, 1 stripe of 13 */
+            const uint boundary = 448U; // 2 * 14 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 224U;
+                const uint in_stripe = linear_wg % 224U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = s_idx * 14U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 13U;
+                const uint in_row = lin2 % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 28U + x_off;
+            }
+        } else if (num_wg_x == 41U && num_wg_y == 8U) {
+            /* 41-col seq_len=2048 fast path: 2 uniform stripes of 14, 1 stripe of 13 */
+            const uint boundary = 224U; // 2 * 14 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 112U;
+                const uint in_stripe = linear_wg % 112U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = s_idx * 14U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 13U;
+                const uint in_row = lin2 % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 28U + x_off;
+            }
+        } else if (num_wg_x == 41U && num_wg_y == 32U) {
+            /* 41-col seq_len=8192 fast path: 2 uniform stripes of 14, 1 stripe of 13 */
+            const uint boundary = 896U; // 2 * 14 * 32
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 448U;
+                const uint in_stripe = linear_wg % 448U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = s_idx * 14U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 13U;
+                const uint in_row = lin2 % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 28U + x_off;
+            }
+        } else if (num_wg_x == 41U && num_wg_y == 4U) {
+            /* 41-col seq_len=1024 fast path: 2 uniform stripes of 14, 1 stripe of 13 */
+            const uint boundary = 112U; // 2 * 14 * 4
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 56U;
+                const uint in_stripe = linear_wg % 56U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = s_idx * 14U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 13U;
+                const uint in_row = lin2 % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 28U + x_off;
+            }
+        } else if (num_wg_x == 49U && num_wg_y == 16U) {
+            /* 49-col fast path: 1 stripe of 13, 3 uniform stripes of 12 */
+            const uint boundary = 208U; // 13 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 192U;
+                const uint in_stripe = lin2 % 192U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 49U && num_wg_y == 8U) {
+            /* 49-col seq_len=2048 fast path: 1 stripe of 13, 3 uniform stripes of 12 */
+            const uint boundary = 104U; // 13 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 96U;
+                const uint in_stripe = lin2 % 96U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 49U && num_wg_y == 32U) {
+            /* 49-col seq_len=8192 fast path: 1 stripe of 13, 3 uniform stripes of 12 */
+            const uint boundary = 416U; // 13 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 384U;
+                const uint in_stripe = lin2 % 384U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 49U && num_wg_y == 4U) {
+            /* 49-col seq_len=1024 fast path: 1 stripe of 13, 3 uniform stripes of 12 */
+            const uint boundary = 52U; // 13 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 13U;
+                const uint in_row = linear_wg % 13U;
+                swizzled_x = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 48U;
+                const uint in_stripe = lin2 % 48U;
+                swizzled_y = in_stripe / 12U;
+                const uint in_row = in_stripe % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 13U + s_idx * 12U + x_off;
+            }
+        } else if (num_wg_x == 51U && num_wg_y == 16U) {
+            /* 51-col fast path: 3 uniform stripes of 13, 1 stripe of 12 */
+            const uint boundary = 624U; // 3 * 13 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 208U;
+                const uint in_stripe = linear_wg % 208U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = s_idx * 13U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 12U;
+                const uint in_row = lin2 % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 39U + x_off;
+            }
+        } else if (num_wg_x == 51U && num_wg_y == 8U) {
+            /* 51-col seq_len=2048 fast path: 3 uniform stripes of 13, 1 stripe of 12 */
+            const uint boundary = 312U; // 3 * 13 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 104U;
+                const uint in_stripe = linear_wg % 104U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = s_idx * 13U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 12U;
+                const uint in_row = lin2 % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 39U + x_off;
+            }
+        } else if (num_wg_x == 51U && num_wg_y == 32U) {
+            /* 51-col seq_len=8192 fast path: 3 uniform stripes of 13, 1 stripe of 12 */
+            const uint boundary = 1248U; // 3 * 13 * 32
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 416U;
+                const uint in_stripe = linear_wg % 416U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = s_idx * 13U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 12U;
+                const uint in_row = lin2 % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 39U + x_off;
+            }
+        } else if (num_wg_x == 51U && num_wg_y == 4U) {
+            /* 51-col seq_len=1024 fast path: 3 uniform stripes of 13, 1 stripe of 12 */
+            const uint boundary = 156U; // 3 * 13 * 4
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 52U;
+                const uint in_stripe = linear_wg % 52U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = s_idx * 13U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 12U;
+                const uint in_row = lin2 % 12U;
+                const uint x_off = (swizzled_y & 1U) ? (11U - in_row) : in_row;
+                swizzled_x = 39U + x_off;
+            }
+        } else if (num_wg_x == 53U && num_wg_y == 16U) {
+            /* 53-col fast path: 1 stripe of 14, 3 uniform stripes of 13 */
+            const uint boundary = 224U; // 14 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 208U;
+                const uint in_stripe = lin2 % 208U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + s_idx * 13U + x_off;
+            }
+        } else if (num_wg_x == 53U && num_wg_y == 8U) {
+            /* 53-col seq_len=2048 fast path: 1 stripe of 14, 3 uniform stripes of 13 */
+            const uint boundary = 112U; // 14 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 104U;
+                const uint in_stripe = lin2 % 104U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + s_idx * 13U + x_off;
+            }
+        } else if (num_wg_x == 53U && num_wg_y == 32U) {
+            /* 53-col seq_len=8192 fast path: 1 stripe of 14, 3 uniform stripes of 13 */
+            const uint boundary = 448U; // 14 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 416U;
+                const uint in_stripe = lin2 % 416U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + s_idx * 13U + x_off;
+            }
+        } else if (num_wg_x == 53U && num_wg_y == 4U) {
+            /* 53-col seq_len=1024 fast path: 1 stripe of 14, 3 uniform stripes of 13 */
+            const uint boundary = 56U; // 14 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 14U;
+                const uint in_row = linear_wg % 14U;
+                swizzled_x = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 52U;
+                const uint in_stripe = lin2 % 52U;
+                swizzled_y = in_stripe / 13U;
+                const uint in_row = in_stripe % 13U;
+                const uint x_off = (swizzled_y & 1U) ? (12U - in_row) : in_row;
+                swizzled_x = 14U + s_idx * 13U + x_off;
+            }
+        } else if (num_wg_x == 57U && num_wg_y == 16U) {
+            /* 57-col fast path: 1 stripe of 15, 3 uniform stripes of 14 */
+            const uint boundary = 240U; // 15 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 224U;
+                const uint in_stripe = lin2 % 224U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + s_idx * 14U + x_off;
+            }
+        } else if (num_wg_x == 57U && num_wg_y == 8U) {
+            /* 57-col seq_len=2048 fast path: 1 stripe of 15, 3 uniform stripes of 14 */
+            const uint boundary = 120U; // 15 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 112U;
+                const uint in_stripe = lin2 % 112U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + s_idx * 14U + x_off;
+            }
+        } else if (num_wg_x == 57U && num_wg_y == 32U) {
+            /* 57-col seq_len=8192 fast path: 1 stripe of 15, 3 uniform stripes of 14 */
+            const uint boundary = 480U; // 15 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 448U;
+                const uint in_stripe = lin2 % 448U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + s_idx * 14U + x_off;
+            }
+        } else if (num_wg_x == 57U && num_wg_y == 4U) {
+            /* 57-col seq_len=1024 fast path: 1 stripe of 15, 3 uniform stripes of 14 */
+            const uint boundary = 60U; // 15 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg / 15U;
+                const uint in_row = linear_wg % 15U;
+                swizzled_x = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 56U;
+                const uint in_stripe = lin2 % 56U;
+                swizzled_y = in_stripe / 14U;
+                const uint in_row = in_stripe % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 15U + s_idx * 14U + x_off;
+            }
+        } else if (num_wg_x == 59U && num_wg_y == 16U) {
+            /* 59-col fast path: 3 uniform stripes of 15, 1 stripe of 14 */
+            const uint boundary = 720U; // 3 * 15 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 240U;
+                const uint in_stripe = linear_wg % 240U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 45U + x_off;
+            }
+        } else if (num_wg_x == 59U && num_wg_y == 8U) {
+            /* 59-col seq_len=2048 fast path: 3 uniform stripes of 15, 1 stripe of 14 */
+            const uint boundary = 360U; // 3 * 15 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 120U;
+                const uint in_stripe = linear_wg % 120U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 45U + x_off;
+            }
+        } else if (num_wg_x == 59U && num_wg_y == 32U) {
+            /* 59-col seq_len=8192 fast path: 3 uniform stripes of 15, 1 stripe of 14 */
+            const uint boundary = 1440U; // 3 * 15 * 32
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 480U;
+                const uint in_stripe = linear_wg % 480U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 45U + x_off;
+            }
+        } else if (num_wg_x == 59U && num_wg_y == 4U) {
+            /* 59-col seq_len=1024 fast path: 3 uniform stripes of 15, 1 stripe of 14 */
+            const uint boundary = 180U; // 3 * 15 * 4
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg / 60U;
+                const uint in_stripe = linear_wg % 60U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = s_idx * 15U + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 14U;
+                const uint in_row = lin2 % 14U;
+                const uint x_off = (swizzled_y & 1U) ? (13U - in_row) : in_row;
+                swizzled_x = 45U + x_off;
+            }
+        } else if (num_wg_x == 61U && num_wg_y == 16U) {
+            /* 61-col fast path: 1 stripe of 16 (pure bitwise), 3 uniform stripes of 15 */
+            const uint boundary = 256U; // 16 * 16
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg >> 4;
+                const uint in_row = linear_wg & 15U;
+                swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 240U;
+                const uint in_stripe = lin2 % 240U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 16U + s_idx * 15U + x_off;
+            }
+        } else if (num_wg_x == 61U && num_wg_y == 8U) {
+            /* 61-col seq_len=2048 fast path: 1 stripe of 16 (pure bitwise), 3 uniform stripes of 15 */
+            const uint boundary = 128U; // 16 * 8
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg >> 4;
+                const uint in_row = linear_wg & 15U;
+                swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 120U;
+                const uint in_stripe = lin2 % 120U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 16U + s_idx * 15U + x_off;
+            }
+        } else if (num_wg_x == 61U && num_wg_y == 32U) {
+            /* 61-col seq_len=8192 fast path: 1 stripe of 16 (pure bitwise), 3 uniform stripes of 15 */
+            const uint boundary = 512U; // 16 * 32
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg >> 4;
+                const uint in_row = linear_wg & 15U;
+                swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 480U;
+                const uint in_stripe = lin2 % 480U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 16U + s_idx * 15U + x_off;
+            }
+        } else if (num_wg_x == 61U && num_wg_y == 4U) {
+            /* 61-col seq_len=1024 fast path: 1 stripe of 16 (pure bitwise), 3 uniform stripes of 15 */
+            const uint boundary = 64U; // 16 * 4
+            if (linear_wg < boundary) {
+                swizzled_y = linear_wg >> 4;
+                const uint in_row = linear_wg & 15U;
+                swizzled_x = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                const uint s_idx = lin2 / 60U;
+                const uint in_stripe = lin2 % 60U;
+                swizzled_y = in_stripe / 15U;
+                const uint in_row = in_stripe % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 16U + s_idx * 15U + x_off;
+            }
+        } else if (num_wg_x == 63U && num_wg_y == 16U) {
+            /* 63-col fast path: 3 stripes of 16 (pure bitwise), 1 stripe of 15 */
+            const uint boundary = 768U; // 3 * 16 * 16
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 8;
+                const uint in_stripe = linear_wg & 255U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 15U;
+                const uint in_row = lin2 % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + x_off;
+            }
+        } else if (num_wg_x == 63U && num_wg_y == 8U) {
+            /* 63-col seq_len=2048 fast path: 3 stripes of 16 (pure bitwise), 1 stripe of 15 */
+            const uint boundary = 384U; // 3 * 16 * 8
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 7;
+                const uint in_stripe = linear_wg & 127U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 15U;
+                const uint in_row = lin2 % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + x_off;
+            }
+        } else if (num_wg_x == 63U && num_wg_y == 32U) {
+            /* 63-col seq_len=8192 fast path: 3 stripes of 16 (pure bitwise), 1 stripe of 15 */
+            const uint boundary = 1536U; // 3 * 16 * 32
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 9;
+                const uint in_stripe = linear_wg & 511U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 15U;
+                const uint in_row = lin2 % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + x_off;
+            }
+        } else if (num_wg_x == 63U && num_wg_y == 4U) {
+            /* 63-col seq_len=1024 fast path: 3 stripes of 16 (pure bitwise), 1 stripe of 15 */
+            const uint boundary = 192U; // 3 * 16 * 4
+            if (linear_wg < boundary) {
+                const uint s_idx = linear_wg >> 6;
+                const uint in_stripe = linear_wg & 63U;
+                swizzled_y = in_stripe >> 4;
+                const uint in_row = in_stripe & 15U;
+                const uint x_off = (swizzled_y & 1U) ? (15U - in_row) : in_row;
+                swizzled_x = (s_idx << 4) + x_off;
+            } else {
+                const uint lin2 = linear_wg - boundary;
+                swizzled_y = lin2 / 15U;
+                const uint in_row = lin2 % 15U;
+                const uint x_off = (swizzled_y & 1U) ? (14U - in_row) : in_row;
+                swizzled_x = 48U + x_off;
             }
         } else {
             /* Unified balanced stripe partitioning for rectangular topologies (num_wg_x > 16) */
