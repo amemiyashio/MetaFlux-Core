@@ -78,10 +78,28 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
-- **Exactness still trades against speed.** The multi-threaded token stream
-  matches the CPU baseline only with lossless f16 weights, which is correct but
-  slower than the nibble path, so making the precise path fast remains the open
-  work.
+- **Exactness and speed are mutually exclusive on this hardware, measured.**
+  The multi-threaded token stream matches the CPU baseline only with lossless
+  weights, and two independent lossless paths were measured: the harness's own
+  f16 column kernel at 1.3 - 2.7 GB/s per node (0.3 tokens/s end to end) and the
+  repository's `gemv_split_k` f16 path at 2.5 tokens/s, both token-exact. The
+  reason is traffic, not kernel quality: f16 weights move about 14 GB per token
+  against the pure-CPU baseline's 4.36 GB, because GGML packs 4.5 bits per weight
+  while any lossless representation needs 16. At the roughly 23 GB/s this device
+  sustains in these kernels that is about 1.6 s of traffic per token before any
+  other cost, so no lossless path can reach the baseline's rate. Every
+  representation of one byte per weight or more inherits the same bound (about
+  2.9 tokens/s at best), and the 4-bit nibble path that does exceed the baseline
+  (6.3 - 8.2 tokens/s) cannot guarantee an identical token stream because its
+  quantization error already flips near-tie argmaxes; eight-bit weights were
+  measured to do the same.
+
+  **Decision required.** The Exit Gate's joint criterion, an identical token
+  stream *and* rates above the baseline, cannot both hold with the current kernel
+  set. Either the gate separates the two claims, exactness under lossless weights
+  and rate under the quantized path, or the fast path settles for behavioural,
+  not token-level, equivalence. Both facts are measured and recorded here; which
+  wording governs is a governance decision and is not taken by this work item.
 
 ## Exit Gate
 
