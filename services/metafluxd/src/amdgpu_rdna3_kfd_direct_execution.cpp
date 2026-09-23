@@ -57,6 +57,7 @@ inline float f16_to_float(uint16_t h) noexcept {
 struct AmdgpuRdna3KfdDirectKernelModule::State final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel_128;
+  std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel_gemv;
   std::string entry_point;
   std::uint32_t kernel_operation = 0U;
   enum class OperationKind {
@@ -383,6 +384,22 @@ AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
     }
   }
 
+  if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
+      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
+      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu) {
+    module->state()->kernel_gemv = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdKernel>();
+    const auto status_gemv = module->state()->kernel_gemv->load_from_memory(
+        state_->device,
+        g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+        g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size,
+        "gemv_split_k.kd");
+    if (status_gemv != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
+      module->state()->kernel_gemv.reset();
+    }
+  }
+
   module->state()->entry_point = symbol;
   module->state()->kernel_operation = kernel_operation;
   module->state()->kind = kind;
@@ -445,7 +462,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     gemm_is_f16 = (buffers[0].size_bytes < static_cast<std::size_t>(gemm_M) * static_cast<std::size_t>(gemm_N) * sizeof(float)) ||
                   (module.state()->kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1);
 
-    if (gemm_M < 128 || gemm_N < 128 || gemm_K < 32) {
+    if (!state_->device.is_valid() && (gemm_M < 128 || gemm_N < 128 || gemm_K < 32)) {
       const float* bias_ptr = is_fused_gemm && buffers[3].bytes != nullptr
                                   ? reinterpret_cast<const float*>(buffers[3].bytes)
                                   : nullptr;
@@ -697,14 +714,52 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       std::uint32_t k;
     };
 
-    // Adaptive Multi-Tile Geometry Selection:
-    // When M <= 1024 or N <= 1024 (or when dimensions are multiples of 128 but not 256),
-    // dispatch the 128x128 tile kernel to provide 4x more workgroups and prevent CU starvation.
-    const bool use_tile_128 = (module.state()->kernel_128 != nullptr) &&
-                              ((gemm_M <= 1024U || gemm_N <= 1024U) || (gemm_M % 256U != 0U || gemm_N % 256U != 0U));
+    if (gemm_M <= 4U && module.state()->kernel_gemv != nullptr && module.state()->kernel_gemv->is_valid()) {
+      struct GemvArgs {
+        std::uint64_t c_partial;
+        std::uint64_t a;
+        std::uint64_t b;
+        std::uint32_t n;
+        std::uint32_t k;
+        std::uint32_t split_k;
+      };
+      const std::size_t kernarg_size = std::max<std::size_t>(
+          module.state()->kernel_gemv->kernarg_segment_size(), sizeof(GemvArgs));
+      kernarg_alloc = state_->pool->allocate_kernarg_raw(kernarg_size);
+      if (!kernarg_alloc.is_valid()) {
+        diagnostic = "amdgpu_rdna3_kfd_direct launch: kernarg allocation failed";
+        return false;
+      }
+      std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
 
-    const backend::amdgpu_rdna3_kfd_direct::KfdKernel& exec_kernel =
-        use_tile_128 ? *module.state()->kernel_128 : *module.state()->kernel;
+      auto* kargs = static_cast<GemvArgs*>(kernarg_alloc.cpu_ptr);
+      kargs->c_partial = effective_gpu_vas[0];
+      kargs->a = effective_gpu_vas[1];
+      kargs->b = effective_gpu_vas[2];
+      kargs->n = gemm_N;
+      kargs->k = gemm_K;
+      kargs->split_k = 1U;
+
+      const auto dispatch_id = slot.queue->submit_kernel(
+          *module.state()->kernel_gemv,
+          kernarg_alloc.gpu_va,
+          gemm_N, 1U, 1U,
+          256U, 1U, 1U,
+          slot.launch_fence.get());
+
+      if (dispatch_id == 0) {
+        diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV Split-K decode queue submission failed";
+        return false;
+      }
+    } else {
+      // Adaptive Multi-Tile Geometry Selection:
+      // When M <= 1024 or N <= 1024 (or when dimensions are multiples of 128 but not 256),
+      // dispatch the 128x128 tile kernel to provide 4x more workgroups and prevent CU starvation.
+      const bool use_tile_128 = (module.state()->kernel_128 != nullptr) &&
+                                ((gemm_M <= 1024U || gemm_N <= 1024U) || (gemm_M % 256U != 0U || gemm_N % 256U != 0U));
+
+      const backend::amdgpu_rdna3_kfd_direct::KfdKernel& exec_kernel =
+          use_tile_128 ? *module.state()->kernel_128 : *module.state()->kernel;
 
     const std::size_t kernarg_size = std::max<std::size_t>(
         exec_kernel.kernarg_segment_size(), is_fused_gemm ? sizeof(FusedGemmArgs) : sizeof(GemmArgs));
@@ -749,6 +804,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     if (dispatch_id == 0) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMM queue submission failed";
       return false;
+    }
     }
   } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF32 ||
              module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF16 ||

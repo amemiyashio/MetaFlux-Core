@@ -5,6 +5,7 @@ add_executable(
   ../src/provider_stubs.c
   ../src/provider_gap_stubs.c
   ../src/dispatch.c
+  ../src/kfd_driver_bridge.c
   "${cuda_managed_renames}"
 )
 target_compile_definitions(
@@ -17,10 +18,11 @@ target_include_directories(
     ../include
     "${CMAKE_CURRENT_BINARY_DIR}/.."
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../passthrough/src"
+    ${HSA_HEADER_DIR}
 )
 target_link_libraries(
   metaflux_cuda_provider_semantics_test
-  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads
+  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads ${CMAKE_DL_LIBS}
 )
 if(METAFLUX_BUILD_CDEV_TRANSPORT)
   target_link_libraries(metaflux_cuda_provider_semantics_test PRIVATE MetaFlux::TransportCdevClient)
@@ -37,6 +39,7 @@ add_library(
     ../src/provider_stubs.c
     ../src/provider_gap_stubs.c
     ../src/dispatch.c
+    ../src/kfd_driver_bridge.c
     "${cuda_managed_renames}"
 )
 target_compile_definitions(
@@ -49,10 +52,11 @@ target_include_directories(
     ../include
     "${CMAKE_CURRENT_BINARY_DIR}/.."
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../passthrough/src"
+    ${HSA_HEADER_DIR}
 )
 target_link_libraries(
   metaflux_cuda_provider_mode_fixture
-  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads
+  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads ${CMAKE_DL_LIBS}
 )
 if(METAFLUX_BUILD_CDEV_TRANSPORT)
   target_link_libraries(metaflux_cuda_provider_mode_fixture PRIVATE MetaFlux::TransportCdevClient)

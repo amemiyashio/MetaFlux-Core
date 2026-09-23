@@ -1,0 +1,43 @@
+#ifndef METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
+#define METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Checks whether KFD direct hardware execution is currently initialized and active */
+int mf_kfd_bridge_is_active(void);
+
+/* Attempts to initialize direct KFD / HSA queue execution; returns 0 on success, -1 on failure */
+int mf_kfd_bridge_init(void);
+
+/* Shuts down direct KFD / HSA queue execution */
+void mf_kfd_bridge_shutdown(void);
+
+/* Zero-copy host-registered memory allocation and freeing for unified APU memory */
+int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
+int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
+
+/* Kernel object symbol resolution */
+uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name);
+
+/* Fast-path AQL kernel dispatch with direct MMIO doorbell write (0 syscalls) */
+uint64_t mf_kfd_bridge_launch_kernel(
+    uint64_t kernel_object,
+    const void* kernarg_data, size_t kernarg_size,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint16_t block_x, uint16_t block_y, uint16_t block_z,
+    uint32_t group_segment_size,
+    int wait_completion);
+
+/* Synchronization with hardware completion fence */
+int mf_kfd_bridge_sync(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H */

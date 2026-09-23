@@ -135,6 +135,32 @@ string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n")
 metaflux_write_if_different("${cuda_pytorch_cpu_kernels}" "${cuda_pytorch_cpu_kernels_content}")
 
+find_path(
+  HSA_HEADER_DIR
+  NAMES hsa/hsa.h
+  PATHS
+    $ENV{ROCM_PATH}/include
+    /opt/rocm/include
+)
+
+set(kfd_blob_source "${PROJECT_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp")
+set(kfd_kernels_c_header "${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
+if(EXISTS "${kfd_blob_source}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kfd_blob_source}")
+  file(READ "${kfd_blob_source}" _kfd_blob_text)
+  string(FIND "${_kfd_blob_text}" "g_amdgpu_rdna3_kfd_direct_kernels_hsaco[629984] = {" _idx)
+  if(_idx GREATER -1)
+    string(SUBSTRING "${_kfd_blob_text}" ${_idx} -1 _tail)
+    string(FIND "${_tail}" "{" _brace_idx)
+    math(EXPR _brace_idx "${_brace_idx} + 1")
+    string(SUBSTRING "${_tail}" ${_brace_idx} -1 _tail2)
+    string(FIND "${_tail2}" "};" _end_idx)
+    string(SUBSTRING "${_tail2}" 0 ${_end_idx} _array_bytes)
+    set(_kfd_c_content "#ifndef METAFLUX_CUDA_KFD_KERNELS_BLOB_H\n#define METAFLUX_CUDA_KFD_KERNELS_BLOB_H\n#include <stddef.h>\nstatic const size_t g_kfd_kernels_hsaco_size = 629984;\nstatic const unsigned char g_kfd_kernels_hsaco[629984] = {${_array_bytes}};\n#endif\n")
+    metaflux_write_if_different("${kfd_kernels_c_header}" "${_kfd_c_content}")
+  endif()
+endif()
+
 add_library(
   metaflux_cuda_provider
   SHARED
@@ -142,9 +168,11 @@ add_library(
     src/provider_stubs.c
     src/provider_gap_stubs.c
     src/dispatch.c
+    src/kfd_driver_bridge.c
     "${cuda_symbol_manifest}"
     "${cuda_managed_renames}"
     "${cuda_pytorch_cpu_kernels}"
+    "${kfd_kernels_c_header}"
 )
 add_library(MetaFlux::CudaProvider ALIAS metaflux_cuda_provider)
 
@@ -163,11 +191,13 @@ target_include_directories(
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
-  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
+  PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${HSA_HEADER_DIR}
 )
 target_link_libraries(
   metaflux_cuda_provider
-  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads
+  PRIVATE MetaFlux::ClientFastpath MetaFlux::CudaPassthrough Threads::Threads ${CMAKE_DL_LIBS}
 )
 if(METAFLUX_BUILD_CDEV_TRANSPORT)
   target_link_libraries(metaflux_cuda_provider PRIVATE MetaFlux::TransportCdevClient)

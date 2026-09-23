@@ -1,0 +1,472 @@
+#define _GNU_SOURCE
+
+#include "kfd_driver_bridge.h"
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+
+#if __has_include("kfd-kernels-blob.h")
+#include "kfd-kernels-blob.h"
+#define HAVE_KFD_KERNELS_BLOB 1
+#else
+#define HAVE_KFD_KERNELS_BLOB 0
+static const size_t g_kfd_kernels_hsaco_size = 0;
+static const unsigned char g_kfd_kernels_hsaco[1] = {0};
+#endif
+
+/* Standard AMD Queue Hardware Layout expected by CP microcode */
+typedef struct AmdQueueHw {
+  uint32_t type;
+  uint32_t features;
+  uint64_t base_address;
+  uint64_t doorbell_signal;
+  uint32_t size;
+  uint32_t reserved1;
+  uint64_t id;
+  uint32_t caps;
+  uint32_t reserved2[3];
+  volatile uint64_t write_dispatch_id; /* offset 0x38 */
+  uint32_t group_segment_aperture_base_hi;
+  uint32_t private_segment_aperture_base_hi;
+  uint32_t max_cu_id;
+  uint32_t max_wave_id;
+  volatile uint64_t max_legacy_doorbell_dispatch_id_plus_1;
+  volatile uint32_t legacy_doorbell_lock;
+  uint32_t reserved3[9];
+  volatile uint64_t read_dispatch_id;  /* offset 0x80 */
+} AmdQueueHw;
+
+/* Standard 64-byte AQL Kernel Dispatch Packet */
+typedef struct __attribute__((aligned(64))) AqlKernelDispatchPacket {
+  uint16_t header;
+  uint16_t setup;
+  uint16_t workgroup_size_x;
+  uint16_t workgroup_size_y;
+  uint16_t workgroup_size_z;
+  uint16_t reserved0;
+  uint32_t grid_size_x;
+  uint32_t grid_size_y;
+  uint32_t grid_size_z;
+  uint32_t private_segment_size;
+  uint32_t group_segment_size;
+  uint64_t kernel_object;
+  uint64_t kernarg_address;
+  uint64_t reserved2;
+  uint64_t completion_signal;
+} AqlKernelDispatchPacket;
+
+#define AQL_PACKET_TYPE_KERNEL_DISPATCH 2
+#define AQL_HEADER_BARRIER_BIT (1U << 8)
+#define AQL_HEADER_SCACQUIRE_SYSTEM (2U << 9)
+#define AQL_HEADER_SCRELEASE_SYSTEM (2U << 11)
+
+typedef struct HsaFunctions {
+  hsa_status_t (*init)(void);
+  hsa_status_t (*shut_down)(void);
+  hsa_status_t (*iterate_agents)(hsa_status_t (*callback)(hsa_agent_t agent, void* data), void* data);
+  hsa_status_t (*agent_get_info)(hsa_agent_t agent, hsa_agent_info_t attribute, void* value);
+  hsa_status_t (*queue_create)(hsa_agent_t agent, uint32_t size, hsa_queue_type32_t type,
+                               void (*callback)(hsa_status_t status, hsa_queue_t* source, void* data),
+                               void* data, uint32_t private_segment_size, uint32_t group_segment_size,
+                               hsa_queue_t** queue);
+  hsa_status_t (*queue_destroy)(hsa_queue_t* queue);
+  hsa_status_t (*signal_create)(hsa_signal_value_t initial_value, uint32_t num_consumers,
+                                const hsa_agent_t* consumers, hsa_signal_t* signal);
+  hsa_status_t (*signal_destroy)(hsa_signal_t signal);
+  hsa_signal_value_t (*signal_load_scacquire)(hsa_signal_t signal);
+  void (*signal_store_screlease)(hsa_signal_t signal, hsa_signal_value_t value);
+  hsa_signal_value_t (*signal_wait_scacquire)(hsa_signal_t signal, hsa_signal_condition_t condition,
+                                             hsa_signal_value_t compare_value, uint64_t timeout_hint,
+                                             hsa_wait_state_t wait_state_hint);
+  hsa_status_t (*memory_lock)(void* host_ptr, size_t size, hsa_agent_t* agents, int num_agents, void** agent_ptr);
+  hsa_status_t (*memory_unlock)(void* host_ptr);
+  hsa_status_t (*code_object_reader_create_from_memory)(const void* mem, size_t size, hsa_code_object_reader_t* reader);
+  hsa_status_t (*code_object_reader_destroy)(hsa_code_object_reader_t reader);
+  hsa_status_t (*executable_create_alt)(hsa_profile_t profile, hsa_default_float_rounding_mode_t default_float_rounding_mode,
+                                        const char* options, hsa_executable_t* executable);
+  hsa_status_t (*executable_destroy)(hsa_executable_t executable);
+  hsa_status_t (*executable_load_agent_code_object)(hsa_executable_t executable, hsa_agent_t agent,
+                                                    hsa_code_object_reader_t code_object_reader,
+                                                    const char* options, hsa_loaded_code_object_t* loaded_code_object);
+  hsa_status_t (*executable_freeze)(hsa_executable_t executable, const char* options);
+  hsa_status_t (*executable_get_symbol_by_name)(hsa_executable_t executable, const char* symbol_name,
+                                                const hsa_agent_t* agent, hsa_executable_symbol_t* symbol);
+  hsa_status_t (*executable_symbol_get_info)(hsa_executable_symbol_t symbol, hsa_executable_symbol_info_t attribute, void* value);
+} HsaFunctions;
+
+typedef struct KernelSymbolEntry {
+  const char* name;
+  uint64_t kernel_object;
+} KernelSymbolEntry;
+
+static void* s_hsa_lib = NULL;
+static HsaFunctions s_fn;
+static int s_kfd_active = 0;
+static hsa_agent_t s_gpu_agent = {0};
+static hsa_queue_t* s_hsa_queue = NULL;
+static AmdQueueHw* s_queue_hw = NULL;
+static AqlKernelDispatchPacket* s_ring_packets = NULL;
+static uint32_t s_ring_packet_count = 1024;
+static hsa_signal_t s_completion_signal = {0};
+
+/* Kernarg ring buffer */
+#define KFD_KERNARG_RING_SIZE (4ULL * 1024ULL * 1024ULL)
+static void* s_kernarg_cpu = NULL;
+static uint64_t s_kernarg_gpu_va = 0;
+static volatile uint64_t s_kernarg_offset = 0;
+
+static hsa_executable_t s_executable = {0};
+static hsa_code_object_reader_t s_reader = {0};
+
+#define MAX_CACHED_KERNELS 48
+static KernelSymbolEntry s_kernel_cache[MAX_CACHED_KERNELS];
+static size_t s_kernel_cache_count = 0;
+
+static hsa_status_t find_gpu_agent_callback(hsa_agent_t agent, void* data) {
+  hsa_device_type_t dev_type;
+  if (s_fn.agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) == HSA_STATUS_SUCCESS) {
+    if (dev_type == HSA_DEVICE_TYPE_GPU) {
+      *(hsa_agent_t*)data = agent;
+      return HSA_STATUS_INFO_BREAK;
+    }
+  }
+  return HSA_STATUS_SUCCESS;
+}
+
+int mf_kfd_bridge_is_active(void) {
+  return s_kfd_active;
+}
+
+int mf_kfd_bridge_init(void) {
+  if (s_kfd_active) return 0;
+
+  /* Check device permissions before loading library */
+  int kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
+  if (kfd_fd < 0) {
+    return -1;
+  }
+  close(kfd_fd);
+
+  /* Try multiple DSO names for ROCm runtime */
+  const char* lib_candidates[] = {
+      "libhsa-runtime64.so.1",
+      "libhsa-runtime64.so",
+      "/opt/rocm/lib/libhsa-runtime64.so.1",
+      "/opt/rocm/lib/libhsa-runtime64.so",
+      NULL
+  };
+
+  void* lib = NULL;
+  for (size_t i = 0; lib_candidates[i] != NULL; ++i) {
+    lib = dlopen(lib_candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib != NULL) break;
+  }
+  if (!lib) {
+    return -1;
+  }
+
+  s_hsa_lib = lib;
+
+  #define LOAD_SYM(name, field) \
+    do { \
+      *(void**)(&s_fn.field) = dlsym(s_hsa_lib, name); \
+      if (!s_fn.field) { \
+        dlclose(s_hsa_lib); \
+        s_hsa_lib = NULL; \
+        return -1; \
+      } \
+    } while (0)
+
+  LOAD_SYM("hsa_init", init);
+  LOAD_SYM("hsa_shut_down", shut_down);
+  LOAD_SYM("hsa_iterate_agents", iterate_agents);
+  LOAD_SYM("hsa_agent_get_info", agent_get_info);
+  LOAD_SYM("hsa_queue_create", queue_create);
+  LOAD_SYM("hsa_queue_destroy", queue_destroy);
+  LOAD_SYM("hsa_signal_create", signal_create);
+  LOAD_SYM("hsa_signal_destroy", signal_destroy);
+  LOAD_SYM("hsa_signal_load_scacquire", signal_load_scacquire);
+  LOAD_SYM("hsa_signal_store_screlease", signal_store_screlease);
+  LOAD_SYM("hsa_signal_wait_scacquire", signal_wait_scacquire);
+  LOAD_SYM("hsa_amd_memory_lock", memory_lock);
+  LOAD_SYM("hsa_amd_memory_unlock", memory_unlock);
+  LOAD_SYM("hsa_code_object_reader_create_from_memory", code_object_reader_create_from_memory);
+  LOAD_SYM("hsa_code_object_reader_destroy", code_object_reader_destroy);
+  LOAD_SYM("hsa_executable_create_alt", executable_create_alt);
+  LOAD_SYM("hsa_executable_destroy", executable_destroy);
+  LOAD_SYM("hsa_executable_load_agent_code_object", executable_load_agent_code_object);
+  LOAD_SYM("hsa_executable_freeze", executable_freeze);
+  LOAD_SYM("hsa_executable_get_symbol_by_name", executable_get_symbol_by_name);
+  LOAD_SYM("hsa_executable_symbol_get_info", executable_symbol_get_info);
+  #undef LOAD_SYM
+
+  if (s_fn.init() != HSA_STATUS_SUCCESS) {
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+    return -1;
+  }
+
+  /* Discover AMD GPU agent */
+  s_gpu_agent.handle = 0;
+  s_fn.iterate_agents(find_gpu_agent_callback, &s_gpu_agent);
+  if (s_gpu_agent.handle == 0) {
+    s_fn.shut_down();
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+    return -1;
+  }
+
+  /* Create hardware AQL queue with 1024 packets */
+  hsa_queue_t* q = NULL;
+  hsa_status_t q_status = s_fn.queue_create(
+      s_gpu_agent, 1024, HSA_QUEUE_TYPE_MULTI, NULL, NULL, UINT32_MAX, UINT32_MAX, &q);
+  if (q_status != HSA_STATUS_SUCCESS || q == NULL) {
+    s_fn.shut_down();
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+    return -1;
+  }
+
+  s_hsa_queue = q;
+  s_ring_packet_count = q->size;
+  s_ring_packets = (AqlKernelDispatchPacket*)q->base_address;
+  s_queue_hw = (AmdQueueHw*)q;
+
+  /* Create completion signal */
+  if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
+    s_fn.queue_destroy(s_hsa_queue);
+    s_hsa_queue = NULL;
+    s_fn.shut_down();
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+    return -1;
+  }
+
+  /* Allocate and lock kernarg ring buffer */
+  s_kernarg_cpu = mmap(NULL, (size_t)KFD_KERNARG_RING_SIZE,
+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (s_kernarg_cpu == MAP_FAILED) {
+    s_kernarg_cpu = NULL;
+  } else {
+    void* gpu_va_ptr = NULL;
+    if (s_fn.memory_lock(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE, &s_gpu_agent, 1, &gpu_va_ptr) == HSA_STATUS_SUCCESS) {
+      s_kernarg_gpu_va = (uint64_t)(uintptr_t)gpu_va_ptr;
+    } else {
+      munmap(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE);
+      s_kernarg_cpu = NULL;
+      s_kernarg_gpu_va = 0;
+    }
+  }
+
+  /* Load embedded native RDNA3 code object */
+  #if HAVE_KFD_KERNELS_BLOB
+  if (g_kfd_kernels_hsaco_size > 0) {
+    hsa_status_t st = s_fn.code_object_reader_create_from_memory(
+        g_kfd_kernels_hsaco, g_kfd_kernels_hsaco_size, &s_reader);
+    if (st == HSA_STATUS_SUCCESS) {
+      st = s_fn.executable_create_alt(
+          HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &s_executable);
+      if (st == HSA_STATUS_SUCCESS) {
+        st = s_fn.executable_load_agent_code_object(s_executable, s_gpu_agent, s_reader, NULL, NULL);
+        if (st == HSA_STATUS_SUCCESS) {
+          (void)s_fn.executable_freeze(s_executable, NULL);
+        }
+      }
+    }
+  }
+  #endif
+
+  s_kfd_active = 1;
+  return 0;
+}
+
+void mf_kfd_bridge_shutdown(void) {
+  if (!s_kfd_active) return;
+  s_kfd_active = 0;
+
+  if (s_executable.handle != 0 && s_fn.executable_destroy) {
+    s_fn.executable_destroy(s_executable);
+    s_executable.handle = 0;
+  }
+  if (s_reader.handle != 0 && s_fn.code_object_reader_destroy) {
+    s_fn.code_object_reader_destroy(s_reader);
+    s_reader.handle = 0;
+  }
+  if (s_kernarg_cpu != NULL && s_fn.memory_unlock) {
+    s_fn.memory_unlock(s_kernarg_cpu);
+    munmap(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE);
+    s_kernarg_cpu = NULL;
+    s_kernarg_gpu_va = 0;
+  }
+  if (s_completion_signal.handle != 0 && s_fn.signal_destroy) {
+    s_fn.signal_destroy(s_completion_signal);
+    s_completion_signal.handle = 0;
+  }
+  if (s_hsa_queue != NULL && s_fn.queue_destroy) {
+    s_fn.queue_destroy(s_hsa_queue);
+    s_hsa_queue = NULL;
+    s_queue_hw = NULL;
+    s_ring_packets = NULL;
+  }
+  if (s_fn.shut_down) {
+    s_fn.shut_down();
+  }
+  if (s_hsa_lib) {
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+  }
+}
+
+int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
+  if (!s_kfd_active || bytes == 0 || out_cpu_ptr == NULL || out_gpu_va == NULL) {
+    return -1;
+  }
+  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+  void* cpu_ptr = mmap(NULL, aligned_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (cpu_ptr == MAP_FAILED) {
+    return -1;
+  }
+  void* locked_gpu_va = NULL;
+  if (s_fn.memory_lock(cpu_ptr, aligned_bytes, &s_gpu_agent, 1, &locked_gpu_va) != HSA_STATUS_SUCCESS ||
+      locked_gpu_va == NULL) {
+    munmap(cpu_ptr, aligned_bytes);
+    return -1;
+  }
+  *out_cpu_ptr = cpu_ptr;
+  *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
+  return 0;
+}
+
+int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
+  if (!s_kfd_active || cpu_ptr == NULL) {
+    return -1;
+  }
+  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+  s_fn.memory_unlock(cpu_ptr);
+  munmap(cpu_ptr, aligned_bytes);
+  return 0;
+}
+
+uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
+  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0) {
+    return 0;
+  }
+  /* Check cache first */
+  for (size_t i = 0; i < s_kernel_cache_count; ++i) {
+    if (strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
+      return s_kernel_cache[i].kernel_object;
+    }
+  }
+
+  char kd_name[256];
+  if (strstr(symbol_name, ".kd") == NULL) {
+    (void)snprintf(kd_name, sizeof(kd_name), "%s.kd", symbol_name);
+  } else {
+    (void)snprintf(kd_name, sizeof(kd_name), "%s", symbol_name);
+  }
+
+  hsa_executable_symbol_t symbol = {0};
+  hsa_status_t st = s_fn.executable_get_symbol_by_name(s_executable, kd_name, &s_gpu_agent, &symbol);
+  if (st != HSA_STATUS_SUCCESS) {
+    st = s_fn.executable_get_symbol_by_name(s_executable, symbol_name, &s_gpu_agent, &symbol);
+  }
+  if (st != HSA_STATUS_SUCCESS) {
+    return 0;
+  }
+
+  uint64_t kernel_object = 0;
+  st = s_fn.executable_symbol_get_info(
+      symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &kernel_object);
+  if (st != HSA_STATUS_SUCCESS || kernel_object == 0) {
+    return 0;
+  }
+
+  if (s_kernel_cache_count < MAX_CACHED_KERNELS) {
+    s_kernel_cache[s_kernel_cache_count].name = symbol_name;
+    s_kernel_cache[s_kernel_cache_count].kernel_object = kernel_object;
+    s_kernel_cache_count++;
+  }
+
+  return kernel_object;
+}
+
+uint64_t mf_kfd_bridge_launch_kernel(
+    uint64_t kernel_object,
+    const void* kernarg_data, size_t kernarg_size,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint16_t block_x, uint16_t block_y, uint16_t block_z,
+    uint32_t group_segment_size,
+    int wait_completion) {
+  if (!s_kfd_active || kernel_object == 0 || s_hsa_queue == NULL || s_queue_hw == NULL) {
+    return 0;
+  }
+
+  /* Direct lock-free atomic release increment on hardware queue descriptor */
+  const uint64_t index = __atomic_fetch_add(
+      &s_queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
+  const uint32_t slot = (uint32_t)(index % s_ring_packet_count);
+
+  /* Allocate slot in kernarg ring */
+  uint64_t karg_gpu_va = 0;
+  if (kernarg_data != NULL && kernarg_size > 0 && s_kernarg_cpu != NULL) {
+    const size_t aligned_karg = (kernarg_size + 15U) & ~15U;
+    const uint64_t off = __atomic_fetch_add(&s_kernarg_offset, (uint64_t)aligned_karg, __ATOMIC_RELAXED);
+    const uint64_t wrapped_off = off % (KFD_KERNARG_RING_SIZE - 4096U);
+    memcpy((char*)s_kernarg_cpu + wrapped_off, kernarg_data, kernarg_size);
+    karg_gpu_va = s_kernarg_gpu_va + wrapped_off;
+  }
+
+  /* Formulate 64-byte AQL packet directly in hardware queue memory ring */
+  AqlKernelDispatchPacket* pkt = &s_ring_packets[slot];
+  pkt->setup = (uint16_t)(grid_z > 1 ? 3 : (grid_y > 1 ? 2 : 1));
+  pkt->workgroup_size_x = block_x > 0 ? block_x : 1U;
+  pkt->workgroup_size_y = block_y > 0 ? block_y : 1U;
+  pkt->workgroup_size_z = block_z > 0 ? block_z : 1U;
+  pkt->reserved0 = 0;
+  pkt->grid_size_x = grid_x > 0 ? grid_x : 1U;
+  pkt->grid_size_y = grid_y > 0 ? grid_y : 1U;
+  pkt->grid_size_z = grid_z > 0 ? grid_z : 1U;
+  pkt->private_segment_size = 0;
+  pkt->group_segment_size = group_segment_size;
+  pkt->kernel_object = kernel_object;
+  pkt->kernarg_address = karg_gpu_va;
+  pkt->reserved2 = 0;
+  pkt->completion_signal = s_completion_signal.handle;
+
+  const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
+                                     AQL_HEADER_BARRIER_BIT |
+                                     AQL_HEADER_SCACQUIRE_SYSTEM |
+                                     AQL_HEADER_SCRELEASE_SYSTEM);
+
+  __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
+
+  /* Reset signal and trigger MMIO doorbell write (0 syscalls) */
+  s_fn.signal_store_screlease(s_completion_signal, 1);
+  s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
+
+  if (wait_completion) {
+    (void)s_fn.signal_wait_scacquire(
+        s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+  }
+
+  return index + 1U;
+}
+
+int mf_kfd_bridge_sync(void) {
+  if (!s_kfd_active || s_completion_signal.handle == 0) {
+    return 0;
+  }
+  hsa_signal_value_t val = s_fn.signal_wait_scacquire(
+      s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+  return val <= 0 ? 0 : -1;
+}
