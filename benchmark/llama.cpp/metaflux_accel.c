@@ -166,6 +166,7 @@ static uint32_t g_gemv_f16_lds = 0;
 static uint64_t g_wmma_kernel = 0;
 static uint64_t g_gemv_kernel = 0;
 static uint64_t g_nibble_kernel = 0;
+static uint64_t g_wmma_nibble_kernel = 0;
 static uint64_t g_nibble_nt_kernel = 0;
 static uint64_t g_nibble_x4_kernel = 0;
 static uint64_t g_stream_kernel = 0;
@@ -648,6 +649,9 @@ static void init_accel(void) {
         g_wmma_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w8a16");
         g_gemv_kernel = mf_kfd_bridge_get_kernel_object("gemv_w8a16_split_k");
         g_reduce_kernel = mf_kfd_bridge_get_kernel_object("split_k_reduce");
+        /* The embedded W4A16 WMMA kernel reads the same nibble layout the
+         * harness packs, so a batched prompt pass needs no second copy. */
+        g_wmma_nibble_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16");
         g_reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         g_wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
@@ -694,6 +698,37 @@ static void init_accel(void) {
             fflush(stderr);
         }
     }
+    if (getenv("MF_TRACE_LIBS") != NULL) {
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps != NULL) {
+            char line[8192];
+            char seen[16][4096];
+            int seen_count = 0;
+            while (fgets(line, sizeof(line), maps) != NULL) {
+                char* path = strchr(line, '/');
+                if (path == NULL || strstr(path, "libggml") == NULL) {
+                    continue;
+                }
+                const size_t length = strcspn(path, "\n");
+                if (length == 0 || length >= sizeof(line)) {
+                    continue;
+                }
+                path[length] = '\0';
+                bool duplicate = false;
+                for (int i = 0; i < seen_count; ++i) {
+                    if (strcmp(seen[i], path) == 0) { duplicate = true; break; }
+                }
+                if (!duplicate && seen_count < 16) {
+                    snprintf(seen[seen_count], sizeof(seen[0]), "%s", path);
+                    seen_count++;
+                    fprintf(stderr, "[MetaFlux-780M] loaded: %s\n", path);
+                }
+            }
+            fclose(maps);
+            fflush(stderr);
+        }
+    }
+
     fprintf(stderr, "\n================================================================================\n");
     fprintf(stderr, ">>> MetaFlux full-GPU inference harness (tracked KFD bridge) <<<\n");
     fprintf(stderr, "    Target           : AMD Radeon 780M (gfx1103) via /dev/kfd AQL queues\n");
@@ -1096,6 +1131,43 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
      * activations its predecessors have already produced. */
     struct ggml_tensor** const nodes = cgraph->nodes;
     const int total = cgraph->n_nodes;
+
+    static long graph_log_budget = -2;
+    if (graph_log_budget == -2) {
+        const char* value = getenv("MF_TRACE_GRAPHS");
+        graph_log_budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (graph_log_budget > 0) {
+        graph_log_budget--;
+        uint32_t batches[16];
+        int batch_count = 0;
+        uint32_t max_m = 0;
+        int mul_mats = 0;
+        for (int i = 0; i < total; ++i) {
+            struct ggml_tensor* weight = NULL;
+            struct ggml_tensor* activation = NULL;
+            uint32_t mm = 0, nn = 0, kk = 0;
+            if (node_is_gpu_mul_mat(nodes[i], &weight, &activation, &mm, &nn, &kk)) {
+                mul_mats++;
+                if (mm > max_m) {
+                    max_m = mm;
+                }
+                bool seen = false;
+                for (int b = 0; b < batch_count; ++b) {
+                    if (batches[b] == mm) { seen = true; break; }
+                }
+                if (!seen && batch_count < 16) {
+                    batches[batch_count++] = mm;
+                }
+            }
+        }
+        fprintf(stderr, "[MetaFlux-780M] graph nodes=%d mulmats=%d max_m=%u batches:", total, mul_mats, max_m);
+        for (int b = 0; b < batch_count; ++b) {
+            fprintf(stderr, " %u", batches[b]);
+        }
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
     struct ggml_tensor** batch = nodes;
     int batch_length = 0;
     int status = 0;
@@ -1193,6 +1265,39 @@ void ggml_compute_forward_mul_mat(void* params_ptr, void* tensor_ptr) {
         return;
     }
     fall_back_to_cpu(params_ptr, tensor_ptr);
+}
+
+/* ------------------------------------------------------------------------- *
+ * Keep the OpenBLAS offload away from the matmuls.
+ *
+ * llama.cpp registers a BLAS backend whose supports_op claims any matmul whose
+ * dimensions reach 32, and it computes those on the CPU outside the symbol this
+ * harness intercepts. That is why the prompt pass was never accelerated: the
+ * large prompt matmuls never reached the CPU backend's graph at all. Reporting
+ * the device as unable to run an op keeps them on the CPU backend, where the
+ * harness dispatches them on the GPU. The backend itself is registered
+ * statically, so this replacement is the only lever available.
+ * ------------------------------------------------------------------------- */
+typedef bool (*dev_supports_op_fn)(void* dev, const void* op);
+typedef const char* (*dev_name_fn)(void* dev);
+static dev_supports_op_fn real_dev_supports_op = NULL;
+static dev_name_fn bound_dev_name = NULL;
+
+bool ggml_backend_dev_supports_op(void* dev, const void* op) {
+    if (real_dev_supports_op == NULL) {
+        real_dev_supports_op = (dev_supports_op_fn)dlsym(RTLD_NEXT, "ggml_backend_dev_supports_op");
+    }
+    if (bound_dev_name == NULL) {
+        bound_dev_name = (dev_name_fn)dlsym(RTLD_NEXT, "ggml_backend_dev_name");
+    }
+    if (dev != NULL && bound_dev_name != NULL &&
+        getenv("MF_ALLOW_BLAS") == NULL) {
+        const char* name = bound_dev_name(dev);
+        if (name != NULL && strstr(name, "BLAS") != NULL) {
+            return false;
+        }
+    }
+    return real_dev_supports_op != NULL ? real_dev_supports_op(dev, op) : false;
 }
 
 static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
@@ -1304,7 +1409,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
         const char* value = getenv("MF_WMMA_MIN_M");
         wmma_min_m = (value != NULL) ? atol(value) : 16;
     }
-    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_mode && !g_nibble_nt_mode && !g_f16_col_mode;
+    const bool use_wmma = ((int)m >= (int)wmma_min_m) && !g_nibble_nt_mode && !g_f16_col_mode &&
+                          (!g_nibble_mode || g_wmma_nibble_kernel != 0);
     const uint32_t tiled_m = use_wmma ? ((m + MF_ROW_TILE - 1U) / MF_ROW_TILE) * MF_ROW_TILE : m;
 
     struct WeightEntry* weight = weight_entry(src0, k, n);
@@ -1370,7 +1476,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr) {
             args.k = k;
             args.group_size = MF_GROUP_SIZE;
             dispatch_id = mf_kfd_bridge_launch_kernel(
-                g_wmma_kernel, &args, sizeof(args), gx, gy, 1U, 256U, 1U, 1U, g_wmma_lds, 1);
+                (g_nibble_mode && g_wmma_nibble_kernel != 0) ? g_wmma_nibble_kernel : g_wmma_kernel,
+                &args, sizeof(args), gx, gy, 1U, 256U, 1U, 1U, g_wmma_lds, 1);
         }
         dispatched = dispatch_id != 0;
         if (dispatched) {

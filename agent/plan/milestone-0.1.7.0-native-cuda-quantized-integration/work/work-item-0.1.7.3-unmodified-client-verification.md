@@ -69,14 +69,22 @@ reproducible measurements against the pure-CPU baseline.
   representation and the kernel's own efficiency is not yet tuned. Closing the
   gap therefore means making the precise path fast, not making the fast path
   precise.
-- **Prefill is not accelerated yet.** Every observed dispatch carries a batch of
-  at most two tokens regardless of prompt length, so `prefill` stays zero and the
-  WMMA path is never exercised; the prompt pass currently measures about 2.0
-  tokens/s against 3.8 for the pure-CPU baseline. Establishing why the prompt pass
-  arrives as two-token batches is the prerequisite for accelerating it.
+- **Prefill is accelerated.** The prompt pass never reached the harness because
+  llama.cpp's OpenBLAS backend claims every matmul whose dimensions reach 32 and
+  computes it on the CPU outside the intercepted symbol. Interposing the device
+  query so the BLAS device declines an op keeps those matmuls on the CPU backend,
+  where the harness dispatches them: the graph for a 60-token prompt now carries
+  batches up to 199 instead of two, 193 nodes dispatch through the WMMA kernel,
+  and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
+  13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
+  runs and clock states).
+- **Exactness still trades against speed.** The multi-threaded token stream
+  matches the CPU baseline only with lossless f16 weights, which is correct but
+  slower than the nibble path, so making the precise path fast remains the open
+  work.
 
 ## Exit Gate
 
 An unmodified `llama.cpp` binary serves Qwen2.5-7B-Instruct Q4_K_M on gfx1103 with a token stream
 that matches the pure-CPU baseline, the zero-CPU invariant is enforced by a check, and the archived
-decode rate exceeds the pure-CPU baseline.
+prefill and decode rates exceed the pure-CPU baseline.

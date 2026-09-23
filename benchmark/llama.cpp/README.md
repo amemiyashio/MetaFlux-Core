@@ -106,10 +106,29 @@ decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,
 streaming probe (`MF_STREAM_TEST=1`) measures the read bandwidth this device
 reaches over the same buffers the decode kernels use.
 
-Open items: the prompt pass still arrives as batches of at most two tokens, so
-the WMMA prefill path is never exercised in normal runs, and the f16 activation
-representation still lets a near-tie argmax differ from the f32 CPU path when
-llama.cpp runs more than one compute thread (work-item-0.1.7.3).
+## Prefill
+
+The prompt pass was not accelerated because it never reached the harness at all.
+llama.cpp registers an OpenBLAS backend whose `supports_op` claims any matmul
+whose dimensions reach 32, and that backend computes those on the CPU outside the
+symbol this harness intercepts. The only lever is the device query itself, so the
+harness interposes `ggml_backend_dev_supports_op` and reports the BLAS device as
+unable to run an op (`MF_ALLOW_BLAS=1` restores the stock behaviour). Prompt
+matmuls then stay on the CPU backend, where the harness dispatches them:
+
+- The graph for a 60-token prompt now carries batches up to `max_m=199` instead
+  of two, and the prefill dispatches 193 nodes through the WMMA kernel.
+- With nibble-packed weights the harness routes a batched matmul to the embedded
+  `gemm_wmma_w4a16`, which reads exactly the layout the harness packs, so prefill
+  needs no second weight copy.
+- Measured against the pure-CPU baseline on the same 60-token prompt:
+  **37.7 tokens/s against 13.8** for prompt processing (about 2.7x), with decode
+  at parity (6.1-8.2 against 6.8-8.2 depending on run and clock state).
+
+Remaining: the multi-threaded token stream matches the CPU baseline only with
+lossless f16 weights (`MF_F16_COL=1`), which is correct but slower than the
+nibble path, so exactness and peak speed do not yet hold together
+(work-item-0.1.7.3).
 
 ## Invocation
 
