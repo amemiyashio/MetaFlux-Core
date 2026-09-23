@@ -15,7 +15,7 @@
     {
       "id": "lane-cuda-driver-quantized-pipeline",
       "work_item": "work-item-0.1.7.1",
-      "iteration": "iteration-0003",
+      "iteration": "iteration-0004",
       "outcome": "Route CUDA Driver API kernel dispatches and memory bindings directly to KFD HSA user-space queues for quantized LLM kernels.",
       "status": "active",
       "depends_on": [],
