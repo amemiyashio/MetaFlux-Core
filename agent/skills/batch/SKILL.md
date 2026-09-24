@@ -11,8 +11,8 @@ First action: `scripts/batch.py check DELIVERY --root .` through clean Nix.
 A validated prior acceptance is a no-op; report its exact publication state.
 Read-only checks create no operation. Ambient patches are never delivery inputs.
 
-For a new delivery, use [$prepare](../prepare/SKILL.md) skill:
-begin a Batch request with checks omitted → load preparation rules → prepared
+For a new delivery, declare it through the [$main](../main/SKILL.md) skill:
+begin a Batch request with checks omitted; it delivers the rules in that call
 → load implementation rules. The fixed final plan is acceptance
 metadata/Agent-state/routing; product checks belong to integration.
 

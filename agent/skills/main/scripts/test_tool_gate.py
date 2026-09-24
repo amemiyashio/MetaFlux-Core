@@ -128,7 +128,7 @@ class ToolGateScenarios(unittest.TestCase):
         for event in (self.controller("inspect"), self.controller("begin", "--request-json", "{}"),
                       self.controller("preflight"), self.controller("preflight", "--checks", "agent/tmp/main/checks.json"),
                       self.controller("load-rules"), self.controller("resume"),
-                      self.shell(["python3", "-B", "agent/skills/prepare/scripts/detect_agent_tool.py", "--agent-tool", "codex", "--json"])):
+                      self.shell(["python3", "-B", "agent/skills/main/scripts/detect_agent_tool.py", "--agent-tool", "codex", "--json"])):
             self.assertEqual(self.invoke(event), {})
         self.denied(self.event())
         self.denied(self.event("Bash", "python3 agent/skills/main/scripts/main.py inspect"))

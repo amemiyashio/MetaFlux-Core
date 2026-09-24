@@ -1,7 +1,7 @@
 # MetaFlux Skills
 
 Enter through [$main](main/SKILL.md) skill, then read only the workflows and domain
-skills that own the task. The 31 packages remain in this single directory;
+skills that own the task. The 30 packages remain in this single directory;
 `.agents/skills` links here. Shared mechanisms live in `agent/lib/`; stage
 helpers and references live with their owning skill. The main entry owns the
 [skill-reference convention](main/SKILL.md#skill-references).
@@ -12,7 +12,7 @@ The roster and explicit-only policy have one owner in
 
 | Skill | Status | Use when |
 | --- | --- | --- |
-| [$main](main/SKILL.md) skill | Active | Read-only entry, task routing and current action card |
+| [$main](main/SKILL.md) skill | Active | Read-only entry, task routing, current action card, exact request declaration and scoped readiness |
 
 ## Orchestration
 
@@ -26,7 +26,6 @@ The roster and explicit-only policy have one owner in
 
 | Skill | Status | Use when |
 | --- | --- | --- |
-| [$prepare](prepare/SKILL.md) skill | Active | Exact request, initial preparation, identity or scoped readiness |
 | [$review](review/SKILL.md) skill | Active | Parent semantic review and material knowledge promotion |
 | [$verify](verify/SKILL.md) skill | Active | Covering plan, actual verification and live evidence |
 | [$deliver](deliver/SKILL.md) skill | Active | Exact guarded commit and candidate/activation delivery |

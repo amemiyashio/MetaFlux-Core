@@ -267,7 +267,7 @@ def argv_operation(root: Path, cwd: Path, argv: list[str], *, nix: bool) -> Oper
             if len(local_args) >= 2 and local_args[0] in {"load-rules", "verify", "advance"}:
                 return Operation("integration", argv=argv, action=local_args[0],
                                  delivery=str((cwd / local_args[1]).resolve()), nix=nix)
-        if name in {"agent/skills/prepare/scripts/detect_agent_tool.py", "agent/skills/prepare/scripts/check_git_topology.py"}:
+        if name in {"agent/skills/main/scripts/detect_agent_tool.py", "agent/skills/main/scripts/check_git_topology.py"}:
             return Operation("bootstrap", argv=argv, nix=nix)
         if name == "agent/skills/deliver/scripts/commit_as_agent_tool.py":
             return Operation("commit", argv=argv, nix=nix)

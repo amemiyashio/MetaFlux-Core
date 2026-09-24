@@ -18,8 +18,8 @@ governance. Read-only subagents may audit/review; no coding-worker dispatch.
   first actions, required readings and transitions. Do not invent a new product
   objective or require a product-route DAG report.
 
-Once confirmed, use [$prepare](../prepare/SKILL.md) skill:
-begin → load preparation rules → prepared → load implementation rules.
+Once confirmed, declare it through the [$main](../main/SKILL.md) skill:
+`begin` delivers the implementation modules and the work may proceed.
 Then read [cutover](references/cutover.md) before rewriting authority.
 An unfinished pre-commit operation uses [$recover](../recover/SKILL.md) skill's
 supersede after preserving unrelated edits.

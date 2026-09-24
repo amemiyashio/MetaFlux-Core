@@ -19,7 +19,7 @@ DETECTOR_SCRIPT = (
     SCRIPT.parents[1]
     / "agent"
     / "skills"
-    / "prepare"
+    / "main"
     / "scripts"
     / "detect_agent_tool.py"
 )
@@ -189,7 +189,7 @@ Pass.
           '  default_prompt: "Use $prepare skill to prepare."\n')
     write(
         root
-        / "agent/skills/prepare/scripts/detect_agent_tool.py",
+        / "agent/skills/main/scripts/detect_agent_tool.py",
         DETECTOR_SCRIPT.read_text(encoding="utf-8"),
     )
     write(

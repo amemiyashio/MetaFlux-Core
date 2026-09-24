@@ -14,7 +14,6 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/skills/main/scripts"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "agent/skills/prepare/scripts"))
 import workflow_state as ws
 import rule_loading as rules
 import verification

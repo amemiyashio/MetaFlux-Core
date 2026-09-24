@@ -9,7 +9,7 @@ Every application invocation uses the clean Nix entry in
 | `inspect [--agent-tool NAME]` | Action card with inline topology and tool detection; never replaces active work |
 | `fast-patch --objective "..."` | Atomic single-step verified maintenance delivery |
 | `slice --objective "..."` | Atomic single-step verified product iteration slice delivery |
-| `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request; delivers the operation's implementation modules in the same call |
+| `begin --request-json JSON` | The bounded request; delivers the operation's implementation modules and makes the tree editable in the same call |
 | `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions; unchanged bodies from this operation are identified by mode and blob |
 | `step review --payload-json JSON` | [$review](../../review/SKILL.md) skill's parent conclusion → evaluation |
 | `preflight`, `step verify` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → `verified`; `step verify` preflights the plan itself |

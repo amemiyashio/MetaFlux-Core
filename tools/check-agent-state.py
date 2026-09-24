@@ -78,7 +78,7 @@ DOMAIN_SKILL_SLUGS = {
 WORKFLOW_SKILL_GROUPS = {
     "control": {"main"},
     "orchestration": {"epoch", "batch", "iteration"},
-    "stage": {"prepare", "review", "verify", "deliver", "publish", "recover"},
+    "stage": {"review", "verify", "deliver", "publish", "recover"},
 }
 WORKFLOW_SKILL_SLUGS = set().union(*WORKFLOW_SKILL_GROUPS.values())
 EXPLICIT_ONLY_SKILLS = {"epoch"}
@@ -817,7 +817,7 @@ class Checker:
             self.root
             / "agent"
             / "skills"
-            / "prepare"
+            / "main"
             / "scripts"
             / "detect_agent_tool.py"
         )

@@ -11,7 +11,7 @@ Input: exact application-supplied Epoch/Batch/Iteration/lane and base, active wo
 item, Exit Gate and user objective. Never allocate a context or sibling lane.
 
 First action: read the assigned Exit Gate and relevant source/owners, then use
-[$prepare](../prepare/SKILL.md) skill: begin → load preparation rules → prepared
+[$main](../main/SKILL.md) skill declares it: `begin` delivers the rules and the tree is editable
 → load implementation rules. A declared reference prerequisite is materialized
 and verified through `references/tools/reference.py` only on demand.
 

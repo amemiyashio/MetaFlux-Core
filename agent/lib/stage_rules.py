@@ -13,7 +13,7 @@ STATE_ACTION = {"prepared": "implement", "reviewed": "verify",
                 "verified": "deliver", "delivered": "publish"}
 EVENT_ACTION = {"review": "review", "verify": "verify",
                 "deliver": "deliver", "publish": "publish"}
-ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", "verify"),
+ACTION_SKILLS = {"prepare": (), "implement": (), "review": ("review", "verify"),
                  "verify": ("verify",), "deliver": ("deliver",), "publish": ("publish",),
                  "recover": ("recover",), "integration": ("review", "verify")}
 COVERS = {action: {action} for action in ACTIONS}
@@ -50,7 +50,7 @@ def action_for(kind: str, state: dict | None = None) -> str | None:
 def references(action: str, kind: str) -> list[str]:
     shared = "agent/skills/"
     names = {
-        "prepare": ["prepare/references/request.md"],
+        "prepare": ["main/references/request.md"],
         "implement": ["review/references/implementation-guidance.md"],
         "review": ["review/references/implementation-guidance.md", "verify/references/verification.md"],
         "verify": ["verify/references/verification.md"],

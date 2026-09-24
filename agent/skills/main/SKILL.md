@@ -7,7 +7,8 @@ description: Route MetaFlux tasks to the current workflow and stage, report the 
 
 Role: controlling parent. Input: the user's task and existing repository state.
 First action: bootstrap below, then run `main.py inspect`. For a new mutation,
-select its workflow and follow [$prepare](../prepare/SKILL.md) skill.
+declare it with `main.py begin`; that call delivers the rules for the work and
+makes the tree editable.
 Output: one action card; call its stage skill and continue within existing scope.
 
 ## Bootstrap
@@ -27,6 +28,24 @@ Read `agent/README.md` and `agent/goal.json`, then only the relevant memory and
 authority owners. Product work also reads its assigned work item and Exit Gate.
 Missing tools use [$manage-toolchain](../manage-toolchain/SKILL.md) skill;
 confirmed host gaps compose [$manage-host-privilege](../manage-host-privilege/SKILL.md) skill.
+
+## Mutation Entry
+
+Identity and topology helpers live in `scripts/`; identity uses only the
+conversation-emitted harness name. Read-only identity or readiness work creates
+no operation. A full readiness review additionally reads
+[evidence framework](references/evidence-framework.md); ordinary implementation
+needs only the prerequisites that affect its first edit.
+
+A bounded request is declared with `main.py begin --request-json REQUEST_JSON` at
+the exact current base; its schema is [request](references/request.md). That call
+delivers the operation's implementation modules and makes the tree editable, so
+declaring the request and starting work are one step, and the declared scope
+still bounds every edit. Existing edits belong to the user. Product candidates
+require the exact application assignment and governance its existing
+confirmation; the controller validates scope and evidence, not user intent. A
+necessary omitted file uses [$recover](../recover/SKILL.md) skill's rescope rather
+than a fabricated new assignment.
 
 ## Dispatch
 

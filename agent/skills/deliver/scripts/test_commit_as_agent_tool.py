@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).with_name("commit_as_agent_tool.py").resolve()
-TOPOLOGY_SCRIPT = SCRIPT.parents[2] / "prepare/scripts/check_git_topology.py"
+TOPOLOGY_SCRIPT = SCRIPT.parents[2] / "main/scripts/check_git_topology.py"
 SKILL = SCRIPT.parents[1] / "SKILL.md"
 SOURCE_ROOT = SCRIPT.parents[4]
 

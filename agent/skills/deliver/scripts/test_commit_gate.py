@@ -31,7 +31,7 @@ class CommitGateTests(unittest.TestCase):
         self.environment = fixture.environment()
         for name in (*fixture.HELPER.COMMIT_GATE_ENVIRONMENT.values(), "METAFLUX_MAIN_LOCK_FD"):
             self.environment.pop(name, None)
-        for folder in ("agent/lib", "agent/skills/main/scripts", "agent/skills/prepare/scripts",
+        for folder in ("agent/lib", "agent/skills/main/scripts",
                        "agent/skills/deliver/scripts", "agent/skills/publish/scripts"):
             destination = self.root / folder
             destination.mkdir(parents=True, exist_ok=True)

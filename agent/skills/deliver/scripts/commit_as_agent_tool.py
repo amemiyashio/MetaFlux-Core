@@ -47,11 +47,11 @@ INPUT_REPAIR_ACTION = (
 SCRIPT = Path(__file__).resolve()
 DETECTOR_SCRIPT = (
     SCRIPT.parents[2]
-    / "prepare"
+    / "main"
     / "scripts"
     / "detect_agent_tool.py"
 )
-TOPOLOGY_CHECKER_SCRIPT = SCRIPT.parents[2] / "prepare/scripts/check_git_topology.py"
+TOPOLOGY_CHECKER_SCRIPT = SCRIPT.parents[2] / "main/scripts/check_git_topology.py"
 
 
 def helper_error(

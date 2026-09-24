@@ -93,7 +93,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     NAME metaflux.architecture.agent-tool-detection-selftest
     COMMAND
       "${Python3_EXECUTABLE}" -B
-      "${CMAKE_CURRENT_SOURCE_DIR}/../agent/skills/prepare/scripts/test_detect_agent_tool.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../agent/skills/main/scripts/test_detect_agent_tool.py"
   )
   set_tests_properties(
     metaflux.architecture.agent-tool-detection-selftest
