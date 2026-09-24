@@ -450,15 +450,6 @@ int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) 
   return 0;
 }
 
-int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
-  if (!s_kfd_active || cpu_ptr == NULL) {
-    return -1;
-  }
-  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
-  s_fn.memory_unlock(cpu_ptr);
-  munmap(cpu_ptr, aligned_bytes);
-  return 0;
-}
 
 /* ------------------------------------------------------------------------- *
  * Host range registration.
@@ -479,6 +470,28 @@ typedef struct RegisteredRange {
 #define MAX_REGISTERED_RANGES 1024
 static RegisteredRange s_registered[MAX_REGISTERED_RANGES];
 static size_t s_registered_count = 0;
+
+/* Diagnostic: locks the range without consulting or updating the cache. Used
+ * to distinguish a stale cached device address from a kernel fault: if results
+ * become correct under fresh locks every time, the cached mapping - not the
+ * kernel - was what went stale. */
+int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
+  if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
+    return -1;
+  }
+  const size_t page = 4096U;
+  const uintptr_t raw = (uintptr_t)ptr;
+  const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
+  const size_t offset = (size_t)(raw - base);
+  const size_t span = ((offset + bytes + page - 1U) / page) * page;
+  void* locked = NULL;
+  if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &locked) != HSA_STATUS_SUCCESS ||
+      locked == NULL) {
+    return -1;
+  }
+  *out_gpu_va = (uint64_t)(uintptr_t)locked + offset;
+  return 0;
+}
 
 int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
@@ -537,6 +550,36 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   s_registered[s_registered_count].gpu_base = (uint64_t)(uintptr_t)locked_gpu_va;
   s_registered_count++;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va + offset;
+  return 0;
+}
+
+int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
+  if (!s_kfd_active || cpu_ptr == NULL) {
+    return -1;
+  }
+  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+
+  /* Drop every registration that points into the range being freed. The
+   * allocator reuses a just-unmapped address immediately, so a stale entry would
+   * hand a later tensor at the same pointer the old, now-unlocked device
+   * address: kernels would then read and write through a dead mapping, measured
+   * as an abruptly corrupt forward pass that poisons the rest of a conversation,
+   * or as a silent stall when the fault lands on an instruction fetch. */
+  size_t out = 0;
+  for (size_t i = 0; i < s_registered_count; ++i) {
+    const uintptr_t range_begin = (uintptr_t)cpu_ptr;
+    const uintptr_t range_end = range_begin + aligned_bytes;
+    const uintptr_t entry_begin = (uintptr_t)s_registered[i].host_ptr;
+    const uintptr_t entry_end = entry_begin + s_registered[i].locked_span;
+    const bool inside = entry_begin < range_end && range_begin < entry_end;
+    if (!inside) {
+      s_registered[out++] = s_registered[i];
+    }
+  }
+  s_registered_count = out;
+
+  s_fn.memory_unlock(cpu_ptr);
+  munmap(cpu_ptr, aligned_bytes);
   return 0;
 }
 

@@ -2933,6 +2933,16 @@ void flash_attn_f32(
     __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
+    /* Local memory carries whatever the previous kernel on this compute unit
+     * left there, so the scratch is defined before any lane can read it. */
+    for (uint i = lid; i < MFA_MAX_KV; i += MFA_RED) {
+        scores[i] = 0.0f;
+    }
+    for (uint i = lid; i < 2U * MFA_RED; i += MFA_RED) {
+        red[i] = 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
     /* Score pass. Several workitems share one key row so that the reads of a
      * wave stay consecutive instead of each thread walking a row of its own,
      * which is what made this pass slower than the stock path: one workitem per

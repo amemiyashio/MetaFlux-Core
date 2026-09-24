@@ -324,6 +324,29 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
     if (!metaflux_bridge_up() || mf_kfd_bridge_is_wedged()) {
         return false;
     }
+    /* Diagnostic filter: MF_METAFLUX_ONLY=<family> claims that one family alone
+     * and leaves the rest to the CPU, so a corruption can be attributed to the
+     * family whose presence causes it. Families: matmul, norm, ew, glu, rope,
+     * attn. */
+    static const char * only = NULL;
+    if (only == NULL) {
+        only = getenv("MF_METAFLUX_ONLY");
+        if (only != NULL && only[0] == '\0') {
+            only = NULL;
+        }
+    }
+    if (only != NULL) {
+        const char * family = (op->op == GGML_OP_MUL_MAT) ? "matmul"
+                            : (op->op == GGML_OP_RMS_NORM) ? "norm"
+                            : (op->op == GGML_OP_ADD || op->op == GGML_OP_MUL) ? "ew"
+                            : (op->op == GGML_OP_GLU) ? "glu"
+                            : (op->op == GGML_OP_ROPE) ? "rope"
+                            : (op->op == GGML_OP_FLASH_ATTN_EXT) ? "attn"
+                            : NULL;
+        if (family == NULL || strstr(only, family) == NULL) {
+            return false;
+        }
+    }
     /* Claim exactly what the dispatch below executes, so the client only routes
      * nodes this backend can actually run. */
     uint32_t rows = 0, hidden = 0, elements = 0;

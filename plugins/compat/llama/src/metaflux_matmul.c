@@ -55,6 +55,8 @@ typedef struct {
     uint64_t scales_va;
     size_t packed_bytes;
     size_t scales_bytes;
+    void * packed_host;   /* kept for auditing what the device actually reads */
+    void * scales_host;
 } mf_weight_t;
 
 static mf_weight_t g_weights[MF_W_MAX_WEIGHTS];
@@ -91,6 +93,12 @@ static void mf_register_stats(void) {
         g_stats_registered = 1;
         atexit(mf_report_stats);
     }
+}
+
+static inline float f16_bits(uint16_t bits) {
+    _Float16 half;
+    memcpy(&half, &bits, sizeof(half));
+    return (float) half;
 }
 
 static mf_dequant_fn mf_dequant_for(uint32_t type) {
@@ -290,6 +298,8 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     }
     free(row);
 
+    entry.packed_host = packed_cpu;
+    entry.scales_host = scales_cpu;
     g_weights[g_weight_count] = entry;
     g_weight_count++;
     g_packed_weights++;
@@ -480,6 +490,72 @@ static void mf_trace_dispatch(const char * what, uint32_t m, uint32_t n, uint32_
     fflush(stderr);
 }
 
+/* Audit probe for the decode path: after a GEMV dispatch, recompute a few
+ * output elements from the packed weights on the CPU. A mismatch under the
+ * interacting configuration localizes the corruption to this kernel's results;
+ * a match passes the suspicion to whatever consumes them. */
+static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * weight, uint32_t m) {
+    static long budget = -2;
+    if (budget == -2) {
+        const char * value = getenv("MF_GEMV_AUDIT");
+        budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (budget <= 0) {
+        return;
+    }
+    budget--;
+    const struct ggml_tensor * activation = node->src[1];
+    const uint32_t k = weight->k;
+    const uint32_t n = weight->n;
+    const uint16_t * scales = (const uint16_t *) weight->scales_host;
+    const uint32_t * packed = (const uint32_t *) weight->packed_host;
+    const bool w4 = mf_weights_are_w4();
+    const size_t row_floats = (size_t) node->ne[0];
+    float worst = 0.0f;
+    for (uint32_t probe = 0; probe < 2U && probe < n; probe += (n > 1U) ? n / 2U : 1U) {
+        float acc = 0.0f;
+        for (uint32_t g = 0; g < k / MF_W_GROUP_SIZE; ++g) {
+            const float scale = f16_bits(scales[(size_t) g * n + probe]);
+            /* the probe reads the last row's result, so its reference uses the
+             * last row of the activation */
+            const float * act = (const float *) activation->data + (size_t) (m - 1U) * activation->nb[1] / sizeof(float);
+            float group = 0.0f;
+            for (uint32_t i = 0; i < MF_W_GROUP_SIZE; ++i) {
+                const uint32_t index = g * MF_W_GROUP_SIZE + i;
+                int quantized;
+                if (w4) {
+                    const uint32_t word = packed[(size_t) (index / 8U) * n + probe];
+                    quantized = (int) ((word >> (4U * (index % 8U))) & 0x0FU) - 8;
+                } else {
+                    const uint32_t word = packed[(size_t) (index / 4U) * n + probe];
+                    const uint32_t byte = (word >> (8U * (index % 4U))) & 0xFFU;
+                    quantized = (int) (uint8_t) byte;
+                    if (quantized > 127) {
+                        quantized -= 256;
+                    }
+                }
+                /* the kernel reads the activation as halves, so the reference
+                 * rounds the same way before multiplying */
+                const _Float16 half_act = (_Float16) act[index];
+                group += (float) half_act * (float) quantized * scale;
+            }
+            acc += group;
+        }
+        const float want = acc;
+        const float got = ((const float *) node->data)[(size_t) m * row_floats - row_floats + probe];
+        const float rel = (fabsf(want) > 1e-6f) ? fabsf(got - want) / fabsf(want) : fabsf(got - want);
+        if (rel > worst) {
+            worst = rel;
+        }
+    }
+    if (worst > 2e-2f) {
+        fprintf(stderr,
+                "MetaFlux backend: GEMV AUDIT MISMATCH n=%u k=%u m=%u worst rel=%.4g (w4=%d)\n", n, k, m,
+                (double) worst, (int) w4);
+        fflush(stderr);
+    }
+}
+
 bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     struct ggml_tensor * weight_tensor = node->src[0];
     struct ggml_tensor * activation = node->src[1];
@@ -504,9 +580,9 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     }
     uint64_t activation_va = 0;
     uint64_t node_va = 0;
-    if (mf_kfd_bridge_register_host_range(activation->data, (size_t) m * k * sizeof(float),
+    if (mf_kfd_bridge_register_host_range(activation->data, ggml_nbytes(activation),
                                           &activation_va) != 0 ||
-        mf_kfd_bridge_register_host_range(node->data, (size_t) m * n * sizeof(float), &node_va) != 0) {
+        mf_kfd_bridge_register_host_range(node->data, ggml_nbytes(node), &node_va) != 0) {
         return false;
     }
     struct mf_cast_args {
@@ -623,6 +699,8 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
                 }
             }
         }
+        mf_queue_flush();
+        mf_gemv_audit(node, weight, m);
     }
     return true;
 }
