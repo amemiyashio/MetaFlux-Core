@@ -15,6 +15,7 @@
 #include "metaflux_matmul.h"
 
 #include "kfd_driver_bridge.h"
+#include "metaflux_queue.h"
 
 #include "ggml-backend.h"
 
@@ -78,9 +79,11 @@ static double mf_now(void) {
 static void mf_report_stats(void) {
     fprintf(stderr,
             "MetaFlux backend: packed_weights=%llu prefill=%llu decode=%llu gpu_seconds=%.3f "
-            "pack_seconds=%.3f\n",
+            "pack_seconds=%.3f | queued=%llu flushes=%llu wait_seconds=%.3f\n",
             (unsigned long long) g_packed_weights, (unsigned long long) g_prefill_dispatches,
-            (unsigned long long) g_decode_dispatches, g_gpu_seconds, g_pack_seconds);
+            (unsigned long long) g_decode_dispatches, g_gpu_seconds, g_pack_seconds,
+            (unsigned long long) mf_queue_queued(), (unsigned long long) mf_queue_flushes(),
+            mf_queue_wait_seconds());
 }
 
 static void mf_register_stats(void) {
@@ -319,6 +322,13 @@ bool mf_mul_mat_supported(const struct ggml_tensor * node) {
         mf_trace_decision(node, "the dimensions miss the kernel granularity");
         return false;
     }
+    /* Both the activation and the result are read and written by the kernels
+     * directly, so both must be laid out as the kernels expect. */
+    if ((size_t) activation->nb[1] != (size_t) k * sizeof(float) ||
+        (size_t) node->nb[1] != (size_t) n * sizeof(float)) {
+        mf_trace_decision(node, "the rows are not contiguous");
+        return false;
+    }
     return true;
 }
 
@@ -418,7 +428,7 @@ static void mf_trace_dispatch(const char * what, uint32_t m, uint32_t n, uint32_
 
 bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     struct ggml_tensor * weight_tensor = node->src[0];
-    const struct ggml_tensor * activation = node->src[1];
+    struct ggml_tensor * activation = node->src[1];
     mf_weight_t * weight = mf_weight_get(weight_tensor);
     if (weight == NULL) {
         return false;
@@ -426,45 +436,53 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     const uint32_t k = weight->k;
     const uint32_t n = weight->n;
     const uint32_t m = (uint32_t) activation->ne[1];
-    const uint32_t tiled_m = ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE;
 
-    if (!mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, (size_t) tiled_m * k * sizeof(uint16_t)) ||
-        !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity, (size_t) tiled_m * n * sizeof(float))) {
+    /* The activation arrives as f32 and the kernels read halves. The cast runs on
+     * the device, so nothing has to come back to the host between two nodes and a
+     * whole graph can be queued. */
+    /* The tiled kernels read whole tiles, so the scratch covers the padded row
+     * count and the padding rows stay zero. */
+    const uint32_t tiled_m = ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE;
+    const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
+    if (cast == 0 || !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
+                                        (size_t) tiled_m * k * sizeof(uint16_t))) {
+        return false;
+    }
+    uint64_t activation_va = 0;
+    uint64_t node_va = 0;
+    if (mf_kfd_bridge_register_host_range(activation->data, (size_t) m * k * sizeof(float),
+                                          &activation_va) != 0 ||
+        mf_kfd_bridge_register_host_range(node->data, (size_t) m * n * sizeof(float), &node_va) != 0) {
+        return false;
+    }
+    struct mf_cast_args {
+        uint64_t dst;
+        uint64_t src;
+        uint32_t n;
+        uint32_t pad;
+    } cast_args;
+    memset(&cast_args, 0, sizeof(cast_args));
+    cast_args.dst = g_a_va;
+    cast_args.src = activation_va;
+    cast_args.n = m * k;
+    const uint32_t cast_groups = ((m * k) + 1023U) / 1024U;
+    if (!mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U)) {
         return false;
     }
 
-    /* The activation is read back through ggml's buffer API, so its placement is
-     * the scheduler's business, and converted to the halves the kernels read. */
-    const size_t activation_bytes = (size_t) (m - 1U) * activation->nb[1] + (size_t) k * sizeof(float);
-    if (g_activation_cpu == NULL || g_activation_capacity < activation_bytes) {
-        free(g_activation_cpu);
-        g_activation_cpu = (float *) malloc(activation_bytes);
-        if (g_activation_cpu == NULL) {
-            g_activation_capacity = 0;
-            return false;
-        }
-        g_activation_capacity = activation_bytes;
-    }
-    ggml_backend_tensor_get(activation, g_activation_cpu, 0, activation_bytes);
-    uint16_t * activation_half = (uint16_t *) g_a_cpu;
-    for (uint32_t r = 0; r < m; ++r) {
-        const float * source = (const float *) ((const char *) g_activation_cpu + (size_t) r * activation->nb[1]);
-        uint16_t * target = activation_half + (size_t) r * k;
-        for (uint32_t i = 0; i < k; ++i) {
-            target[i] = f32_to_f16_bits(source[i]);
-        }
-    }
-    if (tiled_m > m) {
-        memset(activation_half + (size_t) m * k, 0, (size_t) (tiled_m - m) * k * sizeof(uint16_t));
-    }
-
-    const double dispatch_started = mf_now();
-    if (m >= MF_W_WMMA_MIN_M) {
-        mf_trace_dispatch("wmma", tiled_m, n, k, ((n + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_GEMV_THREADS,
-                          tiled_m / MF_W_ROW_TILE);
+    /* A batched pass covers a whole tile block, so it is used whenever the row
+     * count reaches one tile: the kernel writes the padded tile into scratch, and
+     * after the graph's single wait the m real rows are copied out. A prompt pass
+     * is one graph, so that copy happens once per prompt rather than per node. */
+    const bool batched = m >= MF_W_WMMA_MIN_M;
+    if (batched) {
         const uint64_t kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w8a16");
         const uint32_t wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         if (kernel == 0) {
+            return false;
+        }
+        if (!mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
+                               (size_t) tiled_m * n * sizeof(float))) {
             return false;
         }
         struct mf_wmma_args args;
@@ -479,9 +497,18 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         args.group_size = MF_W_GROUP_SIZE;
         const uint32_t gx = ((n + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_GEMV_THREADS;
         const uint32_t gy = tiled_m / MF_W_ROW_TILE;
-        if (mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), gx, gy, 1U, MF_W_GEMV_THREADS, 1U, 1U,
-                                        wmma_lds, 1) == 0) {
+        if (!mf_queue_launch(kernel, &args, sizeof(args), gx, gy, 1U, MF_W_GEMV_THREADS, 1U, 1U, wmma_lds)) {
             return false;
+        }
+        /* The padded tile lives until the graph's wait; only then may it be read.
+         * The copy below runs in graph order after that wait - the queue's flush
+         * happens once at the end of the graph, so this copy must wait with it.
+         * Registering the copy as a second pass keeps the ordering explicit. */
+        mf_queue_flush();
+        const float * tile = (const float *) g_c_cpu;
+        for (uint32_t r = 0; r < m; ++r) {
+            memcpy((char *) node->data + (size_t) r * node->nb[1], tile + (size_t) r * n,
+                   (size_t) n * sizeof(float));
         }
     } else {
         const uint64_t kernel = mf_kfd_bridge_get_kernel_object("gemv_w8a16_split_k");
@@ -492,21 +519,20 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         if (kernel == 0 || split_k == 0) {
             return false;
         }
-        const size_t partial_bytes = (size_t) split_k * n * m * sizeof(float);
         if (split_k > 1U) {
             if (reduce == 0 || !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
-                                                  partial_bytes)) {
+                                                  (size_t) split_k * n * m * sizeof(float))) {
                 return false;
             }
         }
-        const uint32_t gx = (((n + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS)) * MF_W_GEMV_THREADS;
+        const uint32_t gx = ((n + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
         const uint32_t gx_reduce = (((n + 3U) / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) *
                                    MF_W_GEMV_THREADS;
-        mf_trace_dispatch("gemv", m, n, k, gx, split_k);
         for (uint32_t r = 0; r < m; ++r) {
+            const uint64_t row_out = node_va + (uint64_t) r * n * sizeof(float);
             const uint64_t row_partials = (split_k > 1U)
                 ? g_partials_va + (uint64_t) r * split_k * n * sizeof(float)
-                : g_c_va + (uint64_t) r * n * sizeof(float);
+                : row_out;
             struct mf_gemv_args args;
             memset(&args, 0, sizeof(args));
             args.c_partial = row_partials;
@@ -517,39 +543,25 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
             args.k = k;
             args.split_k = split_k;
             args.group_size = MF_W_GROUP_SIZE;
-            if (mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), gx, split_k, 1U, MF_W_GEMV_THREADS,
-                                            1U, 1U, gemv_lds, 1) == 0) {
+            if (!mf_queue_launch(kernel, &args, sizeof(args), gx, split_k, 1U, MF_W_GEMV_THREADS, 1U, 1U,
+                                 gemv_lds)) {
                 return false;
             }
             if (split_k > 1U) {
                 struct mf_reduce_args reduce_args;
                 memset(&reduce_args, 0, sizeof(reduce_args));
-                reduce_args.c = g_c_va + (uint64_t) r * n * sizeof(float);
+                reduce_args.c = row_out;
                 reduce_args.c_partial = row_partials;
                 reduce_args.bias = 0;
                 reduce_args.total_elements = n;
                 reduce_args.n = n;
                 reduce_args.split_k = split_k;
-                if (mf_kfd_bridge_launch_kernel(reduce, &reduce_args, sizeof(reduce_args), gx_reduce, 1U, 1U,
-                                                MF_W_GEMV_THREADS, 1U, 1U, reduce_lds, 1) == 0) {
+                if (!mf_queue_launch(reduce, &reduce_args, sizeof(reduce_args), gx_reduce, 1U, 1U,
+                                     MF_W_GEMV_THREADS, 1U, 1U, reduce_lds)) {
                     return false;
                 }
             }
         }
     }
-
-    /* The kernels write a contiguous [m][n] f32 tile; the node's rows are its own
-     * stride, so each row is written back through the node's own buffer. */
-    const float * tile = (const float *) g_c_cpu;
-    for (uint32_t r = 0; r < m; ++r) {
-        ggml_backend_tensor_set(node, tile + (size_t) r * n, (size_t) r * node->nb[1],
-                                (size_t) n * sizeof(float));
-    }
-    if (m >= MF_W_WMMA_MIN_M) {
-        g_prefill_dispatches++;
-    } else {
-        g_decode_dispatches++;
-    }
-    g_gpu_seconds += mf_now() - dispatch_started;
     return true;
 }

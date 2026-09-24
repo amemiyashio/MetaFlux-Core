@@ -42,8 +42,15 @@ uint64_t mf_kfd_bridge_launch_kernel(
     uint32_t group_segment_size,
     int wait_completion);
 
-/* Synchronization with hardware completion fence */
+/* Synchronization with hardware completion fence: waits for the most recently
+ * queued dispatch, which proves every earlier queued one finished */
 int mf_kfd_bridge_sync(void);
+
+/* Dispatches that may be queued before their completion signals wrap */
+uint32_t mf_kfd_bridge_queue_depth(void);
+
+/* Whether a dispatch timed out and the queue is no longer usable */
+int mf_kfd_bridge_is_wedged(void);
 
 #ifdef __cplusplus
 }

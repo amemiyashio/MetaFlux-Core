@@ -17,6 +17,7 @@
 #include "metaflux_ops.h"
 
 #include "kfd_driver_bridge.h"
+#include "metaflux_queue.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -168,8 +169,7 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
     args.n_dims = n_dims;
     const uint32_t work = rows * (n_dims / 2U);
     const uint32_t groups = (work + 255U) / 256U;
-    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U,
-                                       0U, 1) != 0;
+    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
 }
 
 /* ------------------------------------------------------- gated linear unit */
@@ -382,8 +382,7 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     args.out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
     args.mask_pass = mask_pass;
     const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32");
-    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), n_q * n_head * 256U, 1U, 1U, 256U, 1U, 1U,
-                                       lds, 1) != 0;
+    return mf_queue_launch(kernel, &args, sizeof(args), n_q * n_head * 256U, 1U, 1U, 256U, 1U, 1U, lds);
 }
 
 /* ----------------------------------------------------------- metadata ops */

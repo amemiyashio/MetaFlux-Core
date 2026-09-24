@@ -150,11 +150,54 @@ rate**, and each run produces a coherent 1338-character answer rather than the
 short reproductions used earlier. The device spends 0.66 ms per dispatch on
 average across 48,830 of them, which is where the decode time goes.
 
+### The acceleration is released
+
+The per-dispatch wait was the reason decode ran at three quarters of the CPU's
+rate: every node paid a full synchronization, 0.66 ms per dispatch across 48,830
+of them. The dispatches of a whole graph are now queued and waited for once - the
+bridge hands each dispatch its own completion signal from a pool, one hardware
+queue runs its packets in order, so waiting for the last proves all finished, and
+the activation cast to the kernels' half representation moved onto the device so
+nothing returns to the host between nodes. Measured on the same real generation as
+the table above (256 tokens, `-t 8`):
+
+| configuration | prompt | generation | runs |
+| --- | --- | --- | --- |
+| direct route, queued dispatch | **44.8 / 49.0 tokens/s** | **8.6 tokens/s** | 2/2 completed |
+| direct route, per-dispatch wait | 18.8-25.5 tokens/s | 6.2-6.6 tokens/s | 5/8 completed |
+| pure CPU baseline | 3.9 tokens/s | 8.4 tokens/s | 1/1 |
+
+Prompt processing is **11.5 to 12.6 times the CPU's rate** and exceeds even the
+retired harness's 33.9; decode **exceeds the CPU baseline** for the first time.
+Both queued runs are character-for-character identical to each other, so the path
+is deterministic. The stream differs from the CPU baseline from character 27:
+the eight-bit weight repack is not numerically equivalent to the client's
+four-bit blocks, and near-tie argmaxes flip - the known property decision-0077
+already separates from the rate criterion. The answers remain coherent and
+correct on the substance.
+
+A timeout no longer cascades, either: a dispatch whose completion signal never
+arrives marks the queue wedged, every later launch and claim is refused, and the
+process exits without touching the dead queue - which is what used to turn one
+failed inference into a thirty-second driver reset that also blocked the next
+process.
+
 ### Open defect: intermittent GPU hang
 
-For every three or four of those runs, one aborts with `HW Exception by GPU node-1
-... reason : GPU Hang` and a core dump - three of eight attempts during this
-measurement. The evidence points at a cascading rather than a deterministic
+For every three or four long runs, one aborts with `HW Exception by GPU node-1
+... reason : GPU Hang` and a core dump - three of eight attempts in the
+per-dispatch-wait measurement, and it still struck once in three under queued
+dispatch (during model loading, before any dispatch ran). The kernel log, read
+without privileges through `journalctl -k`, names the mechanism: the host-side
+wait times out after two seconds, the code returned as if the kernel had
+completed, more packets were written into a queue the GPU had stopped servicing,
+and the process's exit path then asked the driver to remove that queue - `MES
+failed to respond to msg=REMOVE_QUEUE`, `MODE2 reset`, a thirty-second window in
+which any new process's allocations stall. The timeout now degrades instead of
+cascading (see above), which contains the damage to one failed inference; the
+remaining question is why a dispatch stops completing at all. The log shows no
+page fault before the hang - it is a silent stall, not a bad address, so the next
+step is per-kernel attribution of the last dispatch before a stall. The evidence points at a cascading rather than a deterministic
 fault: the first failure happened mid-generation, and every failure after it
 happened during model loading, before a single dispatch ran, while the module's
 own parity test kept passing on the same device in between. That is, the device

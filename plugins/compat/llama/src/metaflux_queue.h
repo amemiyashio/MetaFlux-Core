@@ -1,0 +1,37 @@
+/* Dispatch queueing for the MetaFlux ggml backend.
+ *
+ * A dispatch is worth more than the wait that used to follow it: the backend's
+ * per-dispatch cost was dominated by synchronizing after every node, so a whole
+ * graph's dispatches are queued here and synchronized once. One hardware queue
+ * runs its packets in order, so waiting for the last queued dispatch proves every
+ * earlier one finished, and a node's result is written by its kernel straight
+ * into the tensor the client reads, with no host round trip in between.
+ *
+ * The bridge hands out one completion signal per dispatch from a pool; this
+ * module never queues more than half the pool before draining, so a signal is
+ * never reused while its dispatch is still in flight.
+ */
+
+#ifndef METAFLUX_LLAMA_QUEUE_H
+#define METAFLUX_LLAMA_QUEUE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Queues a dispatch, draining first when the signal pool is nearly spent. */
+bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t grid_x, uint32_t grid_y,
+                     uint32_t grid_z, uint16_t block_x, uint16_t block_y, uint16_t block_z,
+                     uint32_t group_segment_size);
+
+/* Waits for everything queued so far. Called once at the end of a graph. */
+void mf_queue_flush(void);
+
+/* Monotonic seconds, shared so every timing in this module uses one clock. */
+double mf_queue_now(void);
+
+uint64_t mf_queue_queued(void);
+uint64_t mf_queue_flushes(void);
+double mf_queue_wait_seconds(void);
+
+#endif /* METAFLUX_LLAMA_QUEUE_H */

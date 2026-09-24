@@ -609,6 +609,20 @@ void gemm_wmma_bias_gelu(
     gemm_wmma_256_core(c, a, b, bias, m, n, k, 4, lds_a, lds_b);
 }
 
+// Cast f32 values to the half representation the matmul kernels read. Doing it on
+// the device keeps the activation inside the queue, so a caller can queue a
+// whole graph without reading a tensor back to the host in between.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void cast_f32_to_f16(
+    __global _Float16 *dst,
+    __global const float *src,
+    uint n) {
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    for (uint i = gid; i < n && i < gid + 4U; ++i) {
+        dst[i] = (_Float16)src[i];
+    }
+}
+
 // 2. Elementwise Add I32 (128-bit burst: 4 x uint per workitem)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void elementwise_add_i32(

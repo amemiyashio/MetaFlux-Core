@@ -26,6 +26,7 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux_matmul.h"
 #include "metaflux_ops.h"
+#include "metaflux_queue.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -209,8 +210,7 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
     args.hidden = hidden;
     args.eps = eps;
     const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
-    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), rows * 256U, 1U, 1U, 256U, 1U, 1U, lds,
-                                       1) != 0;
+    return mf_queue_launch(kernel, &args, sizeof(args), rows * 256U, 1U, 1U, 256U, 1U, 1U, lds);
 }
 
 static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
@@ -240,8 +240,7 @@ static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
     /* Four elements per workitem, rounded up so a tail is never dropped. */
     const uint32_t quads = (elements + 3U) / 4U;
     const uint32_t groups = (quads + 255U) / 256U;
-    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U,
-                                       1) != 0;
+    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
 }
 
 /* ------------------------------------------------------------------ device */
@@ -320,7 +319,9 @@ static void metaflux_trace_unclaimed(const struct ggml_tensor * op) {
 
 static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     (void) dev;
-    if (!metaflux_bridge_up()) {
+    /* A wedged queue stops being claimed: the client routes new graphs to the CPU
+     * rather than sending them to a device that will not answer. */
+    if (!metaflux_bridge_up() || mf_kfd_bridge_is_wedged()) {
         return false;
     }
     /* Claim exactly what the dispatch below executes, so the client only routes
@@ -518,6 +519,9 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         return GGML_STATUS_FAILED;
     }
+    /* One wait per graph: the queue runs its packets in order, so waiting for the
+     * last of them proves every dispatch of this graph finished. */
+    mf_queue_flush();
     return GGML_STATUS_SUCCESS;
 }
 

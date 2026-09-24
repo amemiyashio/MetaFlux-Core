@@ -118,6 +118,28 @@ static AqlKernelDispatchPacket* s_ring_packets = NULL;
 static uint32_t s_ring_packet_count = 1024;
 static hsa_signal_t s_completion_signal = {0};
 
+/* A dispatch whose completion signal never arrives leaves the queue wedged: the
+ * only safe thing after that is to stop dispatching. Waiting harder does not
+ * help, and writing more packets into a wedged queue is what turns one failed
+ * dispatch into a driver-level reset that also blocks the next process. Every
+ * launch and sync therefore checks this flag first, and the first timeout sets
+ * it for the life of the process. */
+static int s_queue_wedged = 0;
+
+/* A dispatch packet signals its own completion, and waiting for a dispatch that
+ * shares a signal with others returns as soon as the first of them finishes.
+ * A pool therefore gives each queued dispatch a signal of its own, which is what
+ * lets a caller queue a whole graph and synchronize once: the last queued
+ * dispatch's signal also proves every earlier one finished, because one hardware
+ * queue executes packets in order. The pool is large relative to the depth a
+ * caller may queue; reusing a signal while its previous dispatch is still in
+ * flight is what the flush bound in the caller prevents. */
+#define MF_KFD_SIGNAL_POOL 256U
+static hsa_signal_t s_signal_pool[MF_KFD_SIGNAL_POOL];
+static uint32_t s_signal_pool_count = 0;
+static uint32_t s_signal_cursor = 0;
+static hsa_signal_t s_last_signal = {0};
+
 /* Kernarg ring buffer */
 #define KFD_KERNARG_RING_SIZE (4ULL * 1024ULL * 1024ULL)
 static void* s_kernarg_cpu = NULL;
@@ -243,6 +265,17 @@ int mf_kfd_bridge_init(void) {
   s_queue_hw = (AmdQueueHw*)q;
 
   /* Create completion signal */
+  for (uint32_t i = 0; i < MF_KFD_SIGNAL_POOL; ++i) {
+    if (s_fn.signal_create(1, 0, NULL, &s_signal_pool[i]) != HSA_STATUS_SUCCESS) {
+      s_signal_pool_count = i;
+      break;
+    }
+    s_signal_pool_count = i + 1U;
+  }
+  if (s_signal_pool_count == 0) {
+    return -1;
+  }
+  s_last_signal = s_signal_pool[0];
   if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
     s_fn.queue_destroy(s_hsa_queue);
     s_hsa_queue = NULL;
@@ -366,6 +399,16 @@ void mf_kfd_bridge_shutdown(void) {
     munmap(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE);
     s_kernarg_cpu = NULL;
     s_kernarg_gpu_va = 0;
+  }
+  if (s_fn.signal_destroy) {
+    for (uint32_t i = 0; i < s_signal_pool_count; ++i) {
+      if (s_signal_pool[i].handle != 0) {
+        s_fn.signal_destroy(s_signal_pool[i]);
+      }
+    }
+    s_signal_pool_count = 0;
+    s_signal_cursor = 0;
+    s_last_signal.handle = 0;
   }
   if (s_completion_signal.handle != 0 && s_fn.signal_destroy) {
     s_fn.signal_destroy(s_completion_signal);
@@ -604,7 +647,8 @@ uint64_t mf_kfd_bridge_launch_kernel(
     uint16_t block_x, uint16_t block_y, uint16_t block_z,
     uint32_t group_segment_size,
     int wait_completion) {
-  if (!s_kfd_active || kernel_object == 0 || s_hsa_queue == NULL || s_queue_hw == NULL) {
+  if (!s_kfd_active || s_queue_wedged || kernel_object == 0 || s_hsa_queue == NULL ||
+      s_queue_hw == NULL) {
     return 0;
   }
 
@@ -655,7 +699,10 @@ uint64_t mf_kfd_bridge_launch_kernel(
   pkt->kernel_object = kernel_object;
   pkt->kernarg_address = karg_gpu_va;
   pkt->reserved2 = 0;
-  pkt->completion_signal = s_completion_signal.handle;
+  const hsa_signal_t completion = s_signal_pool[s_signal_cursor % s_signal_pool_count];
+  s_signal_cursor++;
+  s_last_signal = completion;
+  pkt->completion_signal = completion.handle;
 
   const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
                                      AQL_HEADER_BARRIER_BIT |
@@ -664,8 +711,8 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
 
-  /* Reset signal and trigger MMIO doorbell write (0 syscalls) */
-  s_fn.signal_store_screlease(s_completion_signal, 1);
+  /* Reset this dispatch's signal and trigger MMIO doorbell write (0 syscalls) */
+  s_fn.signal_store_screlease(completion, 1);
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
   if (wait_completion) {
@@ -673,10 +720,17 @@ uint64_t mf_kfd_bridge_launch_kernel(
      * wait: a single-dispatch round trip is otherwise dominated by the runtime's
      * wait granularity, which costs milliseconds per launch. */
     int spins = 0;
-    while (s_fn.signal_load_scacquire(s_completion_signal) >= 1) {
+    while (s_fn.signal_load_scacquire(completion) >= 1) {
       if (++spins > 20000000) {
-        (void)s_fn.signal_wait_scacquire(
-            s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+        const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
+            completion, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+        if (settled >= 1) {
+          /* The dispatch did not finish within the timeout: the queue is wedged.
+           * Report failure so the caller stops, rather than continuing as if the
+           * kernel had run. */
+          s_queue_wedged = 1;
+          return 0;
+        }
         break;
       }
       __builtin_ia32_pause();
@@ -686,11 +740,31 @@ uint64_t mf_kfd_bridge_launch_kernel(
   return index + 1U;
 }
 
+/* Waits for the most recently queued dispatch. Because one hardware queue runs
+ * its packets in order, that dispatch finishing proves every earlier queued one
+ * finished too, so a caller may queue a whole graph and call this once. */
 int mf_kfd_bridge_sync(void) {
-  if (!s_kfd_active || s_completion_signal.handle == 0) {
+  if (!s_kfd_active || s_last_signal.handle == 0) {
     return 0;
   }
   hsa_signal_value_t val = s_fn.signal_wait_scacquire(
-      s_completion_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
-  return val <= 0 ? 0 : -1;
+      s_last_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+  if (val >= 1) {
+    s_queue_wedged = 1;
+    return -1;
+  }
+  return 0;
+}
+
+/* Whether a dispatch has timed out and the queue is no longer usable. A caller
+ * that sees this stops dispatching; the process can still exit cleanly, which
+ * keeps one failed inference from wedging the driver for everyone after it. */
+int mf_kfd_bridge_is_wedged(void) {
+  return s_queue_wedged;
+}
+
+/* How many dispatches may be queued before their signals would wrap. A caller
+ * that queues more than this must synchronize in between. */
+uint32_t mf_kfd_bridge_queue_depth(void) {
+  return s_signal_pool_count > 0 ? s_signal_pool_count : 1;
 }
