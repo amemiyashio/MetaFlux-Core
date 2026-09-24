@@ -36,6 +36,10 @@ from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
 WAITING_STAGE = "waiting-for-context"
 PRECOMMIT_STAGES = {"preparation", "implementation", "review", "evaluation", "delivery"}
 
+# The stage that owns the next transition, so a card derives its command from
+# where the operation is rather than from which modules its action reads.
+STAGE_TRANSITIONS = {"preparation": "prepared", "evaluation": "evaluate", "publication": "publish"}
+
 NEXT = {"preparation": "identify the requested behavior, affected owners and supplied context; load rules and prepare",
         "implementation": "complete the requested behavior, then obtain parent review",
         "review": "parent reviews the behavior change, reachable boundaries and covering check plan",
@@ -356,8 +360,10 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
         elif state["stage"] != "complete":
             if not loaded and action != "integration":
                 command = [*executable, "load-rules", "--for", action]
-            elif action in {"prepare", "verify", "publish"}:
-                command = [*executable, "step", {"prepare": "prepared", "verify": "evaluate", "publish": "publish"}[action]]
+            elif state["stage"] in STAGE_TRANSITIONS and action == stage_rules.action_for(kind, state):
+                # Only the stage's own action advances it; a repair or metadata
+                # condition keeps its own guidance and no unchanged rerun command.
+                command = [*executable, "step", STAGE_TRANSITIONS[state["stage"]]]
     if attempt and attempt.get("lock_busy"):
         command = None
     return {"action": action, "role": stage_rules.role(kind), "objective": task.get("objective"),
@@ -482,14 +488,31 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         state["stage"] = "implementation"
     ws.atomic_json(path, state)
     if previous is not None and previous.get("stage") in {WAITING_STAGE, "handoff", "complete"}:
-        for name in ("rules.json", "hook-context.json"):
-            ws.local_path(root, name).unlink(missing_ok=True)
+        clear_rule_state(root)
+    # The operation's implementation modules are delivered here, so declaring
+    # the request and reading its rules are one call. Preparation remains the
+    # explicit boundary between declaring the request and touching the tree.
+    rules.load(root, request["kind"], request["base_revision"],
+               skills=request.get("skills", []), paths=request["allowed_paths"],
+               action="implement")
     return inspect(root)
+
+
+def clear_rule_state(root: Path) -> None:
+    """Drop loaded-rule evidence so the next action reloads complete bodies.
+
+    The loaded-rule receipt, the hook's context binding and the run-scoped
+    emission ledger are one fact: which bodies this operation has delivered.
+    Nothing may clear one of them alone.
+    """
+    for name in ("rules.json", "hook-context.json", rules.LEDGER):
+        ws.local_path(root, name).unlink(missing_ok=True)
 
 
 def discard_superseded_state(root: Path) -> None:
     """Drop ignored bookkeeping from the operation replaced by Epoch."""
-    for name in ("state.json", "rules.json", "hook-context.json", "acceptance.json", "verification.json"):
+    clear_rule_state(root)
+    for name in ("state.json", "acceptance.json", "verification.json"):
         ws.local_path(root, name).unlink(missing_ok=True)
     receipts = ws.local_path(root, "receipts")
     if receipts.is_dir():
@@ -563,8 +586,7 @@ def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
     # Publish the new request first. An interruption leaves old certificates
     # bound to a different run, so no old review/receipt can enable a commit.
     ws.atomic_json(path, updated)
-    for name in ("rules.json", "hook-context.json"):
-        ws.local_path(root, name).unlink(missing_ok=True)
+    clear_rule_state(root)
     return inspect(root)
 
 
@@ -665,9 +687,7 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
         return inspect(root)
     ws.require(ws.oid(root) == state["request"]["base_revision"], "Unrelated HEAD change invalidated the execution baseline; obtain a fresh context")
     ws.recover_transaction(root)
-    rules_path = ws.local_path(root, "rules.json")
-    if rules_path.exists():
-        rules_path.unlink()
+    clear_rule_state(root)
     if state.get("input") != ws.snapshot(root) or state["stage"] in {"evaluation", "delivery"}:
         state["stage"] = "review"
         state.pop("receipt", None)
@@ -873,8 +893,7 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         state.pop("receipt", None)
         state.pop("review", None)
         # A repair selects implementation again, never a prior review action.
-        for name in ("rules.json", "hook-context.json"):
-            ws.local_path(root, name).unlink(missing_ok=True)
+        clear_rule_state(root)
     else:
         raise ws.WorkflowError("Unknown workflow event: " + event)
     ws.atomic_json(path, state)

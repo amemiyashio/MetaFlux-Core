@@ -19,10 +19,12 @@ needs only the prerequisites that affect its first edit.
 
 For a new mutation, use these adjacent steps through the clean Nix entry:
 
-1. `main.py begin --request-json REQUEST_JSON` at the exact current base.
-2. `main.py load-rules`; read every emitted preparation module completely.
-3. `main.py step prepared`; then load the returned implementation card's rules
-   before the first edit.
+1. `main.py begin --request-json REQUEST_JSON` at the exact current base; it
+   delivers the operation's implementation modules in the same call.
+2. Read those modules completely. Reload with `main.py load-rules --for implement`
+   only when the certificate is missing or a rule version changed.
+3. `main.py step prepared`; the card then carries the implementation action and
+   the first edit may proceed.
 
 Include necessary source, tests, manifests and canonical summaries in scope.
 Keep existing edits; changes after begin and before prepared invalidate

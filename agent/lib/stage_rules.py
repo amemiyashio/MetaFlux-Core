@@ -4,10 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 
 ACTIONS = ("prepare", "implement", "review", "verify", "deliver", "publish", "recover", "handoff", "integration")
-STATE_ACTION = {"preparation": "prepare", "implementation": "implement", "review": "review",
+# `begin` delivers the operation's implementation modules, so a declared
+# operation requires them from that point on; `prepare` remains the action of
+# the pre-operation card that composes the request.
+STATE_ACTION = {"preparation": "implement", "implementation": "implement", "review": "review",
                 "evaluation": "verify", "delivery": "deliver", "publication": "publish",
                 "handoff": "handoff", "waiting-for-context": "handoff", "complete": "handoff"}
-EVENT_ACTION = {"prepared": "prepare", "review": "review", "evaluate": "verify",
+EVENT_ACTION = {"prepared": "implement", "review": "review", "evaluate": "verify",
                 "deliver": "deliver", "publish": "publish", "handoff": "handoff"}
 ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", "verify"),
                  "verify": ("verify",), "deliver": ("deliver",), "publish": ("publish",),

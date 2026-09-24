@@ -397,8 +397,11 @@ def ensure_rules(root: Path, event: dict[str, Any], state: dict[str, Any], actio
     if valid and binding == expected:
         return None
     body = ContextBuffer()
+    # This gate exists to place the bodies in the current tool context, so it
+    # always asks for full text: the run-scoped emission ledger must never
+    # satisfy a context that lost the earlier delivery.
     certificate = rule_loading.load(root, kind, expected_base, skills=request.get("skills", ()),
-                                    paths=paths, action=action, output=body)
+                                    paths=paths, action=action, full=True, output=body)
     ws.atomic_json(binding_path, {"schema_version": 1, "context": key, "run": state["run"], "rules": certificate["digest"]})
     return result("Read the full injected rule bodies before retrying this tool call; this invocation has not run.", body.getvalue())
 
@@ -416,9 +419,11 @@ def lifecycle(root: Path, event: dict[str, Any]) -> dict[str, Any]:
             state = ws.read_json(state_path)
             if (state.get("request", {}).get("kind") in {"maintenance", "iteration", "batch", "epoch"}
                     and state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery", "publication", "handoff", "waiting-for-context"}):
-                binding = ws.local_path(root, "hook-context.json")
-                if binding.exists():
-                    binding.unlink()
+                # The context lost whatever it had read, so the binding and the
+                # emission ledger are both invalid: the next write reloads
+                # complete bodies instead of trusting an earlier delivery.
+                for invalidated in ("hook-context.json", rule_loading.LEDGER):
+                    ws.local_path(root, invalidated).unlink(missing_ok=True)
         return {"systemMessage": "MetaFlux context compacted. The next repository write reloads current rules; task and publication state are preserved."}
     return {}
 

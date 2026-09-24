@@ -215,6 +215,20 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertFalse(ws.local_path(self.root, "hook-context.json").exists())
         self.assertIn("additionalContext", self.denied(self.event()))
 
+    def test_compaction_invalidates_the_emission_ledger(self) -> None:
+        self.activate()
+        self.prime()
+        ledger = ws.local_path(self.root, gate.rule_loading.LEDGER)
+        self.assertTrue(ledger.exists(), "the first delivery records what it emitted")
+        self.invoke({"hook_event_name": "PostCompact"})
+        self.assertFalse(ledger.exists())
+        self.assertFalse(ws.local_path(self.root, "hook-context.json").exists())
+        # The next write must re-deliver complete bodies, never identities.
+        response = self.denied(self.event())
+        for name in ("AGENTS.md", "agent/skills/main/SKILL.md"):
+            self.assertIn((self.root / name).read_text(), response["additionalContext"])
+        self.assertNotIn("already emitted at this version", response["additionalContext"])
+
     def test_compaction_preserves_no_state_read_only_and_complete_records(self) -> None:
         self.invoke({"hook_event_name": "PostCompact"})
         self.assertFalse((self.root / "agent/tmp").exists())
@@ -304,7 +318,9 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertIn("additionalContext", self.denied(self.controller("step", "prepared")))
         self.assertEqual(self.invoke(self.controller("step", "prepared")), {})
         gate.controller.step(self.root, "prepared", {})
-        self.assertIn("MetaFlux action: implement", self.denied(self.event())["additionalContext"])
+        # The implementation bodies were delivered before this boundary, so the
+        # first write proceeds without another injection; the recovery-parser
+        # exception still granted nothing.
         self.assertEqual(self.invoke(self.event()), {})
 
     def test_exact_check_plan_and_delivery_commands_remain_available(self) -> None:

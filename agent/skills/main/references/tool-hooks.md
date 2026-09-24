@@ -26,7 +26,10 @@ complete current-stage bodies, including semantic owners during implementation
 and review. Delivery and publication load their own mechanisms; they do not
 reissue passed product checks. If rules are missing, changed, or associated with another
 context, it calls the shared rule loader, returns the full bodies as
-`hookSpecificOutput.additionalContext`, and denies that invocation. The next
+`hookSpecificOutput.additionalContext`, and denies that invocation. This gate
+always requests complete bodies: the run-scoped emission ledger that lets a
+later action identify unchanged modules must never be able to satisfy a tool
+context that lost the earlier delivery. The next
 invocation revalidates those facts. `rules.json` records the emitted bodies and
 versions. One ignored `agent/tmp/main/hook-context.json` binds their digest and
 the operation digest to an irreversible context digest. It stores no raw
@@ -39,7 +42,9 @@ rule text exceeding 128 KiB before the loader writes a receipt. Narrow an
 oversized operation to its actual required scope; do not truncate the rules.
 
 `PostCompact` invalidates an existing binding for any active mutable operation,
-including committed publication and `waiting-for-context` handoff. It emits the supported
+including committed publication and `waiting-for-context` handoff. It clears both
+the binding and the run-scoped emission ledger, because the compacted context no
+longer holds what was read; it emits the supported
 `systemMessage`; the next write or publication reloads the bodies. It leaves
 the controller's stage, Goal, commit, receipt, and publication recovery intact.
 Ordinary read-only tools never create temporary state or reset an active task.

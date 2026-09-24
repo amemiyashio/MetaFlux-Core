@@ -9,9 +9,9 @@ Every application invocation uses the clean Nix entry in
 | `inspect [--agent-tool NAME]` | Action card with inline topology and tool detection; never replaces active work |
 | `fast-patch --objective "..."` | Atomic single-step verified maintenance delivery |
 | `slice --objective "..."` | Atomic single-step verified product iteration slice delivery |
-| `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request |
-| `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions |
-| `step prepared` | Preparation → implementation |
+| `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request; delivers the operation's implementation modules in the same call |
+| `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions; unchanged bodies from this operation are identified by mode and blob |
+| `step prepared` | Preparation → implementation (requires the delivered implementation certificate) |
 | `step review --payload-json JSON` | [$review](../../review/SKILL.md) skill's parent conclusion → evaluation |
 | `preflight`, `step evaluate` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → delivery |
 | `step deliver --payload-json JSON` | [$deliver](../../deliver/SKILL.md) skill's exact guarded commit |
@@ -32,9 +32,16 @@ authorization. The controller validates the actual event separately.
 The schema-2 rule certificate binds action, workflow, request/run, full HEAD,
 operation or integration base, selected skills and exact module modes/blobs.
 The complete module set is derived from `agent/lib/stage_rules.py`; action cards,
-the loader and hooks share it. References declared for that action are emitted
-in full. Conditional deep references remain discoverable from the owning skill;
-no arbitrary excerpt or truncated body qualifies as a complete module.
+the loader and hooks share it. Delivery is run-scoped: every declared module is
+emitted in full at least once in the current operation at its current bytes, and
+a later action identifies an unchanged module by its mode and blob instead of
+repeating the same text. A newly required module or one whose bytes changed is
+always emitted in full, and the covered-write hook always requests complete
+bodies because its purpose is to place them in the current tool context. The
+run-scoped ledger recording that delivery is cleared wherever the loaded-rule
+receipt is cleared. Conditional deep references remain discoverable from the
+owning skill; no arbitrary excerpt or truncated body qualifies as a complete
+module.
 
 Schema-3 verification receipts retain immutable review and verification
 certificates, tested input/plan/toolchain and actual execution evidence.

@@ -15,6 +15,12 @@ from typing import Any, Iterable, TextIO
 import workflow_state as ws
 import stage_rules
 
+# The current operation's rule-emission ledger. It records which modules were
+# already delivered in full, so a later action re-sends an identity instead of
+# repeating unchanged bodies. It is cleared wherever the loaded-rule receipt is
+# cleared, and the covered-write hook never consults it.
+LEDGER = "emitted.json"
+
 # Ownership requirements, not another skill roster. Available names come from
 # the skill packages themselves; the existing state gate validates that roster.
 # Deliberately unmapped: agent/ workflow content (owned by the main workflow and
@@ -126,8 +132,38 @@ def covers(certificate: dict, action: str) -> bool:
     return action in stage_rules.COVERS.get(certificate.get("action"), set())
 
 
+def ledger(root: Path, run: str | None) -> dict[str, list[str]]:
+    """Return the modules already emitted in full for this exact operation.
+
+    The ledger records delivery of rule text, not authority: certificates still
+    bind every declared module's mode and blob. A ledger that belongs to another
+    operation is ignored, so a replaced or manually cleared operation cannot
+    leave earlier deliveries standing in for text this one never received. It is
+    cleared wherever the loaded-rule receipt is cleared, so a new operation, a
+    scope amendment, a repair or a compacted context reloads complete bodies.
+    """
+    path = ws.local_path(root, LEDGER)
+    if not path.exists():
+        return {}
+    document = ws.read_json(path)
+    ws.require(isinstance(document, dict) and document.get("schema_version") == 1 and
+               isinstance(document.get("files"), dict),
+               "Rule-emission ledger is invalid; use $main skill (main.py load-rules)")
+    files = document["files"]
+    ws.require(all(isinstance(name, str) and isinstance(value, list) and len(value) == 2
+                   for name, value in files.items()),
+               "Rule-emission ledger entries must be mode and blob pairs")
+    if document.get("run") != run:
+        return {}
+    return files
+
+
 def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (),
-         paths: Iterable[str] = (), action: str | None = None, output: TextIO = sys.stdout) -> dict[str, Any]:
+         paths: Iterable[str] = (), action: str | None = None, full: bool = False,
+         output: TextIO | None = None) -> dict[str, Any]:
+    # Resolve the default at call time: a default bound at import time would
+    # ignore a redirected stdout for every caller that does not pass a sink.
+    sink = sys.stdout if output is None else output
     ws.exact_commit(root, base_revision)
     state_path = ws.local_path(root, "state.json")
     state = ws.read_json(state_path) if state_path.exists() else {}
@@ -136,15 +172,25 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
                "Rule action does not match the workflow")
     selected = required(root, kind, paths, skills, action)
     values = ws.entries(root)
+    emitted = {} if full else ledger(root, None if state.get("commit") else state.get("run"))
     files = {}
     bodies = []
+    repeated = 0
     for name in rule_paths(root, selected, action, kind):
         path = root / name
         ws.require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root.resolve()),
                    "Rule must be a repository-owned regular file: " + name)
         ws.require(name in values, "Rule is missing from candidate inputs: " + name)
         files[name] = list(values[name])
-        bodies.append("\n--- " + name + " ---\n" + path.read_text(encoding="utf-8"))
+        if emitted.get(name) == files[name]:
+            # These exact bytes were already delivered in this operation, so
+            # identify the module instead of repeating the same text.
+            repeated += 1
+            bodies.append("\n--- " + name + " ---\nmodule " + " ".join(files[name]) + " (" +
+                          str(len(path.read_text(encoding="utf-8").splitlines())) +
+                          " lines, already emitted at this version in the current operation)\n")
+        else:
+            bodies.append("\n--- " + name + " ---\n" + path.read_text(encoding="utf-8"))
     state_path = ws.local_path(root, "state.json")
     state = ws.read_json(state_path) if state_path.exists() else {}
     scope = tuple(paths or ())
@@ -156,16 +202,22 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
     certificate["digest"] = ws.digest(certificate)
     header = ("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
               "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] + "\n")
+    if repeated:
+        header += ("Every declared module is emitted in full at least once in the current operation; " +
+                   str(repeated) + " of " + str(len(files)) +
+                   " are identified by identity because their bytes are unchanged.\n")
     previous_path = ws.local_path(root, "rules.json")
     previous_cert = ws.read_json(previous_path) if previous_path.exists() else None
-    if previous_cert and previous_cert.get("digest") == certificate["digest"]:
-        output.write(header + f"Rule certificate {certificate['digest']} and content digests match active loaded rules.\n")
+    if previous_cert and previous_cert.get("digest") == certificate["digest"] and not full:
+        sink.write(header + f"Rule certificate {certificate['digest']} and content digests match active loaded rules.\n")
     else:
-        output.write(header + "".join(bodies) + "\n")
-    output.flush()
+        sink.write(header + "".join(bodies) + "\n")
+    sink.flush()
     # Failed output or concurrent edits must not leave a successful receipt.
     validate(root, certificate, kind=kind)
     ws.require(ws.oid(root) == certificate["head"], "HEAD changed while loading rules")
+    document = {"schema_version": 1, "run": certificate["request"], "files": {**emitted, **files}}
+    ws.atomic_json(ws.local_path(root, LEDGER), document)
     ws.atomic_json(ws.local_path(root, "rules.json"), certificate)
     return certificate
 

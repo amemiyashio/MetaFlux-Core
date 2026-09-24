@@ -30,29 +30,74 @@ class RuleLoadingTests(unittest.TestCase):
     def load(self, kind="maintenance", **kwargs):
         self.output = io.StringIO()
         state = ws.read_json(ws.local_path(self.root, "state.json")) if ws.local_path(self.root, "state.json").exists() else {}
-        kwargs.setdefault("action", "prepare" if state.get("stage") == "preparation" else "review")
+        kwargs.setdefault("action", "implement" if state.get("stage") == "preparation" else "review")
         return rules.load(self.root, kind, self.base, output=self.output, **kwargs)
 
-    def test_prepared_requires_emitted_current_bodies(self):
-        controller.begin(self.root, fixture.request(self.root))
+    def test_begin_delivers_bodies_and_a_missing_certificate_still_blocks(self):
         before = ws.snapshot(self.root)
-        with self.assertRaisesRegex(ws.WorkflowError, "Load rule bodies"):
-            controller.step(self.root, "prepared", {})
-        self.assertEqual(ws.snapshot(self.root), before)
+        with contextlib.redirect_stdout(io.StringIO()) as delivered:
+            controller.begin(self.root, fixture.request(self.root))
         certificate = self.load()
         for name in certificate["files"]:
-            self.assertIn((self.root / name).read_text(), self.output.getvalue())
+            self.assertIn((self.root / name).read_text(), delivered.getvalue())
+        self.assertEqual(ws.snapshot(self.root), before)
+        # Declaring the request delivers its modules, but the gate itself stays:
+        # a missing certificate still blocks the edit boundary.
+        ws.local_path(self.root, "rules.json").unlink()
+        with self.assertRaisesRegex(ws.WorkflowError, "Load rule bodies"):
+            controller.step(self.root, "prepared", {})
+        self.load()
         self.assertEqual(controller.step(self.root, "prepared", {})["stage"], "implementation")
+
+    def test_repeated_emission_identifies_unchanged_modules(self):
+        with contextlib.redirect_stdout(io.StringIO()) as delivered:
+            controller.begin(self.root, fixture.request(self.root))
+        self.assertIn("implementation-guidance.md", delivered.getvalue())
+        controller.step(self.root, "prepared", {})
+        second = self.load(action="review")
+        emitted = self.output.getvalue()
+        self.assertIn("already emitted at this version in the current operation", emitted)
+        for name in ("AGENTS.md", "agent/skills/main/SKILL.md",
+                     "agent/skills/review/references/implementation-guidance.md"):
+            self.assertNotIn((self.root / name).read_text(), emitted)
+        for name in set(second["files"]) - {"AGENTS.md", "agent/skills/main/SKILL.md",
+                                            "agent/skills/review/references/implementation-guidance.md"}:
+            self.assertIn((self.root / name).read_text(), emitted)
+
+    def test_changed_module_is_emitted_in_full_again(self):
+        task = fixture.request(self.root)
+        task["allowed_paths"].append("AGENTS.md")
+        with contextlib.redirect_stdout(io.StringIO()):
+            controller.begin(self.root, task)
+        path = self.root / "AGENTS.md"
+        path.write_text(path.read_text() + "In-scope rule update.\n")
+        certificate = self.load(action="implement")
+        self.assertEqual(certificate["action"], "implement")
+        self.assertIn("In-scope rule update.", self.output.getvalue())
+
+    def test_full_delivery_and_a_cleared_ledger_restore_complete_bodies(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            controller.begin(self.root, fixture.request(self.root))
+        forced = self.load(action="implement", full=True)
+        for name in forced["files"]:
+            self.assertIn((self.root / name).read_text(), self.output.getvalue())
+        controller.clear_rule_state(self.root)
+        self.assertFalse(ws.local_path(self.root, rules.LEDGER).exists())
+        restored = self.load(action="implement")
+        for name in restored["files"]:
+            self.assertIn((self.root / name).read_text(), self.output.getvalue())
 
     def test_stage_modules_enforce_reading_without_discarding_passed_evidence(self):
         controller.begin(self.root, fixture.request(self.root))
         certificate = self.load()
-        self.assertIn("prepare", certificate["skills"])
+        self.assertIn("main", certificate["skills"])
         self.assertNotIn("review", certificate["skills"])
         controller.step(self.root, "prepared", {})
         card = controller.inspect(self.root)["action_card"]
         self.assertEqual(card["action"], "implement")
-        self.assertFalse(card["rules_current"])
+        # begin delivered the implementation modules, so the edit boundary is
+        # already covered; the next stage still has to bring its own modules.
+        self.assertTrue(card["rules_current"])
         fixture.load_operation_rules(self.root, action="implement")
         self.assertTrue(controller.inspect(self.root)["action_card"]["rules_current"])
         (self.root / "product.txt").write_text("implemented behavior\\n")
@@ -141,10 +186,11 @@ class RuleLoadingTests(unittest.TestCase):
             rules.current(self.root)
 
     def test_repeated_load_confirms_unseen_bodies_by_digest(self):
-        controller.begin(self.root, fixture.request(self.root))
+        with contextlib.redirect_stdout(io.StringIO()) as delivered:
+            controller.begin(self.root, fixture.request(self.root))
         first = self.load()
         for name in first["files"]:
-            self.assertIn((self.root / name).read_text(), self.output.getvalue())
+            self.assertIn((self.root / name).read_text(), delivered.getvalue())
         second = self.load()
         self.assertIn("content digests match", self.output.getvalue())
         for name in second["files"]:
@@ -174,11 +220,14 @@ class RuleLoadingTests(unittest.TestCase):
 
     def test_new_request_at_same_head_needs_its_own_load(self):
         controller.begin(self.root, fixture.request(self.root))
-        self.load()
+        stale = rules.current(self.root, kind="maintenance", action="implement")
         ws.local_path(self.root, "state.json").unlink()
         task = fixture.request(self.root)
         task["objective"] = "A different bounded request"
         controller.begin(self.root, task)
+        # A certificate from the previous operation must not authorize this one,
+        # however it reached the loaded-rule slot.
+        ws.atomic_json(ws.local_path(self.root, "rules.json"), stale)
         with self.assertRaisesRegex(ws.WorkflowError, "another operation"):
             controller.step(self.root, "prepared", {})
         fixture.prepare(self.root)
@@ -314,8 +363,13 @@ class RuleLoadingTests(unittest.TestCase):
                                  "begin", "--request-json", json.dumps(fixture.request(self.root))],
                                 env=ws.environment(self.root), capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["stage"], "preparation")
-        self.assertEqual([p.name for p in (self.root / "agent/tmp/main").iterdir()], ["state.json"])
+        # begin writes the delivered modules before its action card, exactly as
+        # load-rules does; the card is the final output line.
+        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["stage"], "preparation")
+        created = sorted(p.name for p in (self.root / "agent/tmp/main").iterdir())
+        self.assertIn("state.json", created)
+        self.assertFalse([name for name in created if name.startswith("request")],
+                         "inline bootstrap must not write a request file")
 
 
 if __name__ == "__main__":
