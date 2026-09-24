@@ -1,0 +1,24 @@
+/* Matmul support for the MetaFlux ggml backend.
+ *
+ * A client hands this backend the model's weights by allocating them in its
+ * buffer type and writing them there, so the packing happens where the data
+ * arrives: the weight is dequantized with the client's own dequantizer, requantized
+ * to the layout the repository's kernels read, and kept in the device arena. The
+ * dispatch then runs a graph node against those buffers with no further copying
+ * of the weight.
+ */
+
+#ifndef METAFLUX_LLAMA_MATMUL_H
+#define METAFLUX_LLAMA_MATMUL_H
+
+#include "ggml.h"
+
+#include <stdbool.h>
+
+/* Whether the node is a matmul this backend can execute. */
+bool mf_mul_mat_supported(const struct ggml_tensor * node);
+
+/* Executes the node, returning false if it could not be dispatched. */
+bool mf_mul_mat_dispatch(struct ggml_tensor * node);
+
+#endif /* METAFLUX_LLAMA_MATMUL_H */

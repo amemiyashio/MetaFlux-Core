@@ -67,13 +67,53 @@ backend_parity: row 0 scale device 2.4739325 host 2.47393274 (relative 9.64e-08)
 backend_parity: PASS
 ```
 
+## The model's weights
+
+A client hands this backend the model's weights by allocating them in its buffer
+type and writing them there, so the packing happens where the data arrives: a
+weight is dequantized with the client's own row dequantizer
+(`dequantize_row_q4_K` and friends, resolved from the client this module is
+loaded into), requantized to the layout the repository's kernels read (one scale
+per 128-value group followed by one byte per value) and kept in the device arena.
+The matmul then runs against those buffers: `gemm_wmma_w8a16` for a batched
+graph and `gemv_w8a16_split_k` with `split_k_reduce` for a narrow one.
+
+Two things the client's shape forces, and both are measured rather than assumed:
+
+- The scheduler asks a backend whether it supports a node **before** it allocates
+  the graph's tensors, so a weight it is about to place still has no data. The
+  packability check therefore reads shape and type only, and the packing happens
+  on first dispatch.
+- A client that writes weights straight into a host buffer never calls that
+  buffer's `set_tensor`, so packing cannot depend on that hook.
+
+`plugins/compat/llama/` therefore carries the token stream of an unmodified
+client with the model's projections on the device. Measured with Qwen2.5-7B
+Q4_K_M and the client's `--device MetaFlux0 -ngl N`:
+
+| layers | weights packed | prefill | decode | device seconds | pack seconds | prompt | generation |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 | 8 | 4 | 68 | 0.13 | 3.2 | 1.6 | 6.6 |
+| 4 | 22 | 18 | 180 | 0.23 | 5.0 | 1.7 | 6.7 |
+| 8 | 50 | 46 | 404 | 0.47 | 8.1 | 2.3 | 5.8 |
+
+Every configuration reproduces "The capital of France is Paris." through the
+direct route, and the packing is a one-off cost of about one second per layer at
+load time. **The prompt rate is the honest problem here**: it is far below what
+the diagnostic harness measures (33.9 tokens/s), and the counts say the device is
+not the reason - 46 prefill dispatches cost 0.47 s in total. The cost is the split
+itself: the attention, rotation and gated-linear-unit nodes of an offloaded layer
+still run on the CPU, so llama.cpp copies state across the backend boundary
+several times per layer. Claiming those families is what closes that, and it is
+the next step on this route.
+
 ## Scope
 
-The remaining operator families — the matmul that carries the model's weights,
-and the rotation, gated-linear-unit and attention families — arrive along this
-same route, each verified before it is claimed; the dispatch the diagnostic
-interposition harness prototypes under `benchmark/llama.cpp/` moves here, and
-that harness retires once this route carries the verified token stream.
+The remaining operator families - the rotation, gated-linear-unit and attention
+families - arrive along this same route, each verified before it is claimed; the
+dispatch the diagnostic interposition harness prototypes under
+`benchmark/llama.cpp/` moves here, and that harness retires once this route
+carries the verified token stream at a rate worth keeping.
 
 Operator execution arrives along this route family by family, each verified
 against the reference arithmetic before it is claimed: the dispatch the

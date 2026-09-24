@@ -95,7 +95,29 @@ compares the module's backend `api_version` with its own constant and refuses a
 module built from a different revision; it resolves ggml's ABI from the client's
 own `libggml-base.so`.
 
-The module now executes as well as registers. It brings the repository's KFD
+**The direct route carries the token stream.** With an unmodified client,
+`--device MetaFlux0 -ngl N` and Qwen2.5-7B Q4_K_M, the model's projections run on
+the device through the repository's kernels: the weights are dequantized with the
+client's own row dequantizer, requantized to the kernel layout and kept in the
+device arena, and the matmul dispatches `gemm_wmma_w8a16` or
+`gemv_w8a16_split_k` with `split_k_reduce`. Measured: 8 layers offloaded, 50
+weights packed, 46 prefill and 404 decode dispatches, 0.47 device seconds, 8.1
+seconds of one-off packing, and the run reproduces "The capital of France is
+Paris.". Two properties of the client's shape are recorded because they are not
+obvious: the scheduler asks whether a node is supported *before* it allocates the
+graph's tensors, so a weight about to be placed still has no data and the
+packability check must read shape and type only; and a client that writes weights
+straight into a host buffer never calls that buffer's `set_tensor`, so packing
+cannot depend on that hook.
+
+The prompt rate of that configuration is 2.3 tokens/s against the diagnostic
+harness's 33.9, and the dispatch counts show the device is not the cause: 46
+prefill dispatches cost 0.47 s in total. The cost is the split - the attention,
+rotation and gated-linear-unit nodes of an offloaded layer still run on the CPU,
+so llama.cpp copies state across the backend boundary several times per layer.
+Claiming those families is the next step on this route.
+
+The module also executes as well as registers. It brings the repository's KFD
 bridge up inside the process that loads it, embeds the tracked kernel code
 object, allocates tensors in the bridge's device arena so a kernel reads a client
 tensor without a copy, and claims the RMSNorm and elementwise families through

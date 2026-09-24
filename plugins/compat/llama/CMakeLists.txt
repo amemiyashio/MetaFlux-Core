@@ -44,6 +44,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
   add_library(metaflux_ggml_backend MODULE
     src/ggml_metaflux_backend.c
+    src/metaflux_matmul.c
     "${_kfd_bridge_dir}/kfd_driver_bridge.c"
   )
   # The bridge loads the runtime with dlopen, so the module carries the search

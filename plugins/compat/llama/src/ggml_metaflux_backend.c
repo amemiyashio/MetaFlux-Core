@@ -24,6 +24,7 @@
 #include "ggml-backend-impl.h"
 
 #include "kfd_driver_bridge.h"
+#include "metaflux_matmul.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -301,7 +302,8 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
      * nodes this backend can actually run. */
     uint32_t rows = 0, hidden = 0, elements = 0;
     float eps = 0.0f;
-    return metaflux_norm_shape(op, &rows, &hidden, &eps) || metaflux_elementwise_shape(op, &elements);
+    return metaflux_norm_shape(op, &rows, &hidden, &eps) || metaflux_elementwise_shape(op, &elements) ||
+           mf_mul_mat_supported(op);
 }
 
 static bool metaflux_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -468,7 +470,8 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     const int n_nodes = ggml_graph_n_nodes(cgraph);
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
-        if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node)) {
+        if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node) ||
+            mf_mul_mat_dispatch(node)) {
             continue;
         }
         /* The client routed a node this backend does not execute. Saying so is
