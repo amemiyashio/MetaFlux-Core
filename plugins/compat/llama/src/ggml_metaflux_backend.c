@@ -25,6 +25,7 @@
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_matmul.h"
+#include "metaflux_ops.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -147,32 +148,37 @@ static bool metaflux_elementwise_shape(const struct ggml_tensor * node, uint32_t
         (size_t) node->nb[1] != row_bytes) {
         return false;
     }
+    /* Whether the bytes are placed and whether the ranges overlap is decided at
+     * dispatch: the scheduler asks about a node before it allocates the graph. */
+    *elements = (uint32_t) (a->ne[0] * a->ne[1]);
+    return true;
+}
+
+/* A single flat pass reads element i then writes element i, so overlapping
+ * buffers are only safe when the destination shares an operand's address. */
+static bool metaflux_elementwise_ranges_ok(const struct ggml_tensor * node) {
+    const struct ggml_tensor * a = node->src[0];
+    const struct ggml_tensor * b = node->src[1];
     if (node->data == NULL || a->data == NULL || b->data == NULL) {
         return false;
     }
-    /* A single flat pass reads element i then writes element i, so overlapping
-     * buffers are only safe when the destination shares an operand's address. */
-    const size_t bytes = row_bytes * (size_t) a->ne[1];
-    const bool overlap_ok =
-        (node->data == a->data || node->data == b->data)
-            ? true
-            : ((const char *) node->data + bytes <= (const char *) a->data ||
-               (const char *) a->data + bytes <= (const char *) node->data) &&
-              ((const char *) node->data + bytes <= (const char *) b->data ||
-               (const char *) b->data + bytes <= (const char *) node->data) &&
-              ((const char *) a->data + bytes <= (const char *) b->data ||
-               (const char *) b->data + bytes <= (const char *) a->data);
-    if (!overlap_ok) {
-        return false;
-    }
-    *elements = (uint32_t) (a->ne[0] * a->ne[1]);
-    return true;
+    const size_t bytes = (size_t) a->ne[0] * (size_t) a->ne[1] * sizeof(float);
+    return (node->data == a->data || node->data == b->data)
+               ? true
+               : ((const char *) node->data + bytes <= (const char *) a->data ||
+                  (const char *) a->data + bytes <= (const char *) node->data) &&
+                 ((const char *) node->data + bytes <= (const char *) b->data ||
+                  (const char *) b->data + bytes <= (const char *) node->data) &&
+                 ((const char *) a->data + bytes <= (const char *) b->data ||
+                  (const char *) b->data + bytes <= (const char *) a->data);
 }
 
 static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
     uint32_t rows = 0, hidden = 0;
     float eps = 0.0f;
-    if (!metaflux_norm_shape(node, &rows, &hidden, &eps)) {
+    if (!metaflux_norm_shape(node, &rows, &hidden, &eps) || node->data == NULL ||
+        node->src[0]->data == NULL ||
+        (node->src[1] != NULL && node->src[1]->data == NULL)) {
         return false;
     }
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
@@ -209,7 +215,8 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
 
 static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
     uint32_t elements = 0;
-    if (!metaflux_elementwise_shape(node, &elements) || elements == 0) {
+    if (!metaflux_elementwise_shape(node, &elements) || elements == 0 ||
+        !metaflux_elementwise_ranges_ok(node)) {
         return false;
     }
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object(
@@ -293,6 +300,24 @@ static void metaflux_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_p
 static ggml_backend_t metaflux_backend_create(ggml_backend_dev_t dev, const char * params);
 static ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);
 
+/* Diagnostic: names the operators this backend does not claim, once each, so a
+ * graph split can be attributed rather than guessed at. */
+static void metaflux_trace_unclaimed(const struct ggml_tensor * op) {
+    static long budget = -2;
+    if (budget == -2) {
+        const char * value = getenv("MF_BACKEND_TRACE_OPS");
+        budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (budget <= 0 || op == NULL) {
+        return;
+    }
+    budget--;
+    fprintf(stderr, "MetaFlux backend: unclaimed op=%d type=%d ne=%lld,%lld,%lld,%lld\n", (int) op->op,
+            (int) op->type, (long long) op->ne[0], (long long) op->ne[1], (long long) op->ne[2],
+            (long long) op->ne[3]);
+    fflush(stderr);
+}
+
 static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     (void) dev;
     if (!metaflux_bridge_up()) {
@@ -302,8 +327,13 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
      * nodes this backend can actually run. */
     uint32_t rows = 0, hidden = 0, elements = 0;
     float eps = 0.0f;
-    return metaflux_norm_shape(op, &rows, &hidden, &eps) || metaflux_elementwise_shape(op, &elements) ||
-           mf_mul_mat_supported(op);
+    const bool claimed = metaflux_norm_shape(op, &rows, &hidden, &eps) ||
+                         metaflux_elementwise_shape(op, &elements) || mf_ops_supported(op) ||
+                         mf_mul_mat_supported(op);
+    if (!claimed) {
+        metaflux_trace_unclaimed(op);
+    }
+    return claimed;
 }
 
 static bool metaflux_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -471,11 +501,21 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node) ||
-            mf_mul_mat_dispatch(node)) {
+            mf_ops_dispatch(node) || mf_mul_mat_dispatch(node)) {
             continue;
         }
         /* The client routed a node this backend does not execute. Saying so is
          * the honest answer: silence would leave the tensor stale. */
+        if (getenv("MF_BACKEND_TRACE_OPS") != NULL) {
+            fprintf(stderr,
+                    "MetaFlux backend: cannot dispatch op=%d type=%d ne=%lld,%lld,%lld,%lld "
+                    "src0=%d src1=%d data=%p src0_data=%p\n",
+                    (int) node->op, (int) node->type, (long long) node->ne[0], (long long) node->ne[1],
+                    (long long) node->ne[2], (long long) node->ne[3], node->src[0] ? (int) node->src[0]->type : -1,
+                    node->src[1] ? (int) node->src[1]->type : -1, node->data,
+                    node->src[0] ? node->src[0]->data : NULL);
+            fflush(stderr);
+        }
         return GGML_STATUS_FAILED;
     }
     return GGML_STATUS_SUCCESS;

@@ -1,4 +1,0 @@
-# Built interposition library and transient logs stay untracked; build_accel.sh
-# regenerates the shared object from metaflux_accel.c.
-*.so
-*.log

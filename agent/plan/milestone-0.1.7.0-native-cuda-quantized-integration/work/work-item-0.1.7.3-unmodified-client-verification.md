@@ -110,12 +110,33 @@ packability check must read shape and type only; and a client that writes weight
 straight into a host buffer never calls that buffer's `set_tensor`, so packing
 cannot depend on that hook.
 
-The prompt rate of that configuration is 2.3 tokens/s against the diagnostic
-harness's 33.9, and the dispatch counts show the device is not the cause: 46
-prefill dispatches cost 0.47 s in total. The cost is the split - the attention,
-rotation and gated-linear-unit nodes of an offloaded layer still run on the CPU,
-so llama.cpp copies state across the backend boundary several times per layer.
-Claiming those families is the next step on this route.
+**The whole operator set runs on the device.** The rotation, gated-linear-unit and
+attention families joined the module, along with the metadata nodes a client's
+scheduler places on whichever backend holds their source (reshape, view, permute,
+transpose - they move no data). The kernel code object was regenerated from the
+tracked kernel source, so the module embeds the current kernels instead of a stale
+build, and `plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py` now
+owns that step.
+
+Measured with the unmodified client at full offload (`--device MetaFlux0 -ngl 28`,
+Qwen2.5-7B Q4_K_M, `-t 8`): 190 weights packed, 186 prefill and 1524 decode
+dispatches, 2.5 s of device time, 24 s of one-off packing at load, and the run
+reproduces "The capital of France is Paris.". Prompt processing is **17.2
+tokens/s** and generation **6.7 tokens/s** - the same generation rate the harness
+measured (6.9), and above the pure-CPU baseline's 13.8 for prompt processing. The
+earlier 2.3 tokens/s figure was not a split inside the layer: at `-ngl 8` the
+remaining twenty layers were simply being computed by the CPU, and offloading all
+of them is what moves the rate. The remaining prompt gap against the harness's
+33.9 comes from two measured causes: this route keeps the weights in the eight-bit
+kernel layout, which is twice the traffic of the four-bit one the harness used,
+and a small-batch prompt takes the per-row GEMV path rather than the tiled one.
+
+**The diagnostic harness retired.** `benchmark/llama.cpp/` is removed: the route it
+existed to prototype is now the product path, which is what the Exit Gate asked
+for. Its last measured numbers are kept above and in the harness history below,
+but the vehicle itself is gone rather than left as a second implementation.
+
+The module executes as well as registers.
 
 The module also executes as well as registers. It brings the repository's KFD
 bridge up inside the process that loads it, embeds the tracked kernel code

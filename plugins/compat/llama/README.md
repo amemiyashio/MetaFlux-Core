@@ -107,13 +107,28 @@ still run on the CPU, so llama.cpp copies state across the backend boundary
 several times per layer. Claiming those families is what closes that, and it is
 the next step on this route.
 
-## Scope
+## The whole layer, not part of it
 
-The remaining operator families - the rotation, gated-linear-unit and attention
-families - arrive along this same route, each verified before it is claimed; the
-dispatch the diagnostic interposition harness prototypes under
-`benchmark/llama.cpp/` moves here, and that harness retires once this route
-carries the verified token stream at a rate worth keeping.
+The rotation, gated-linear-unit and attention families dispatch here too, along
+with the metadata nodes a client's scheduler places on whichever backend holds
+their source (reshape, view, permute, transpose - they move no data). With those,
+an offloaded layer has no node left on the CPU, so the client stops copying state
+across a backend boundary inside every layer.
+
+Measured with the unmodified client at full offload, `--device MetaFlux0 -ngl 28`
+on Qwen2.5-7B Q4_K_M with `-t 8`: 190 weights packed, 186 prefill and 1524 decode
+dispatches, 2.5 s of device time, 24 s of one-off packing at load, "The capital of
+France is Paris." reproduced, **17.2 tokens/s prompt processing and 6.7 tokens/s
+generation**. Generation matches what the diagnostic harness measured (6.9) and
+prompt processing is above the pure-CPU baseline (13.8). What is left against the
+harness's 33.9 is weight traffic and kernel selection, not the graph: this route
+keeps weights in the eight-bit kernel layout, twice the four-bit traffic the
+harness packed, and a small-batch prompt takes the per-row GEMV path rather than
+the tiled one.
+
+The diagnostic interposition harness that prototyped this route is gone:
+`benchmark/llama.cpp/` is removed, because the route it existed to prototype is
+now the product path.
 
 Operator execution arrives along this route family by family, each verified
 against the reference arithmetic before it is claimed: the dispatch the

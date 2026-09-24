@@ -54,9 +54,10 @@ Excluded:
   its formal closure remains a Batch acceptance act and no further iterations are allocated to it
   under this objective. Its native queue hot path and measurement artifacts are prerequisites of
   work-item-0.1.7.2.
-- The diagnostic interposition harness under `benchmark/llama.cpp/` is a test vehicle only. It must
-  run the same GPU routes as the native path, and it retires once the native route carries the
-  verified token stream.
+- The diagnostic interposition harness under `benchmark/llama.cpp/` was a test vehicle only, and it
+  has retired: the direct route now carries the verified token stream with every operator family on
+  the device, so the vehicle was removed rather than kept as a second implementation. Its final
+  measurements are recorded on work-item-0.1.7.3.
 - **epoch-0052 route.** The client reaches the GPU through the repository's own ggml backend plugin
   loaded by an unmodified llama.cpp: the installed client resolves backends dynamically and its plugin
   contract is `ggml_backend_score` plus `ggml_backend_init`, so no CUDA compatibility layer and no

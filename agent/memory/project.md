@@ -89,14 +89,16 @@ objective explicitly re-homes it.
 
 ## Transitional Hooks and the Diagnostic Harness
 
-The product path is the compatibility layer: stock clients reach the substrate through
-`libcuda.so.1` and `libcublas.so` from `plugins/compat/cuda/`, with no `LD_PRELOAD` interposition.
+A client reaches the substrate through the compatibility layer
+(`libcuda.so.1`/`libcublas.so` from `plugins/compat/cuda/`), or directly through the repository's
+own backend: `plugins/compat/llama/` builds `libggml-metaflux.so`, a ggml backend module that an
+unmodified `llama.cpp` loads from its backend path, with no `LD_PRELOAD` and no interposed symbol.
+That direct route is the product path for llama.cpp and carries the Qwen token stream with every
+operator family on the device.
 
-`benchmark/llama.cpp/` carries an interposition harness that is a **diagnostic test vehicle only**,
-committed so that its behaviour is reviewable while the native route is completed. It is not a
-product surface, it must exercise the same GPU routes as the native path, and it retires once the
-native route carries the verified token stream. Its current M<16 decode bypass to the CPU backend is
-an open defect tracked by work-item-0.1.7.2, not a supported configuration.
+`benchmark/llama.cpp/` held an interposition harness that was a **diagnostic test vehicle only**. It
+has retired: the route it existed to prototype is now the product path, so it was removed rather than
+left as a second implementation.
 
 No CPU compute may remain inside a GPU execution route: a fallback that silently computes on the CPU
 while reporting GPU success masks a dead device path and is treated as a correctness defect.
