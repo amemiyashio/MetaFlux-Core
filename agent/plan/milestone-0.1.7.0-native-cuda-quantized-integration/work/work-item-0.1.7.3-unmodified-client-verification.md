@@ -194,10 +194,26 @@ completed, more packets were written into a queue the GPU had stopped servicing,
 and the process's exit path then asked the driver to remove that queue - `MES
 failed to respond to msg=REMOVE_QUEUE`, `MODE2 reset`, a thirty-second window in
 which any new process's allocations stall. The timeout now degrades instead of
-cascading (see above), which contains the damage to one failed inference; the
-remaining question is why a dispatch stops completing at all. The log shows no
-page fault before the hang - it is a silent stall, not a bad address, so the next
-step is per-kernel attribution of the last dispatch before a stall. The evidence points at a cascading rather than a deterministic
+cascading (see above), which contains the damage to one failed inference.
+
+**Attribution outcome, and why the stall is no longer reproducing.** Ten
+consecutive long generations on the current code - four with every dispatch
+traced (`MF_BACKEND_TRACE_DISPATCH`, kernel name and grid per dispatch) and four
+without as a control, plus the two that closed the previous slice - completed
+with zero aborts, zero wedge detections, prompt 41.2-55.0 and generation steady
+at 8.7 tokens/s, and the kernel log recorded no MES failure or reset during the
+window. The one abort that did occur after the containment build (during model
+loading, immediately after the previous run) coincides with the tail of the
+reset window documented above, and the device core dump the kernel announced for
+it had already been reclaimed, so no per-kernel attribution of that event was
+possible. What is established: the amplification chain - wait timeout treated as
+success, more packets into a dead queue, exit cleanup wedging the MES - was real,
+is fixed, and since its fix no new reset has been triggered; every observed stall
+predates the fix or sits inside another reset's recovery window. What is not
+established: that no independent stall cause exists. The honest statement is a
+containment with a ten-run clean record, not a proof of absence; the per-kernel
+trace stays in the module so the first stall that recurs is attributed by
+evidence rather than inference. The evidence points at a cascading rather than a deterministic
 fault: the first failure happened mid-generation, and every failure after it
 happened during model loading, before a single dispatch ran, while the module's
 own parity test kept passing on the same device in between. That is, the device
