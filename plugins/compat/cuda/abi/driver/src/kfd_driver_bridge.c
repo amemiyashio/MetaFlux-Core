@@ -470,9 +470,10 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
  * reused across every graph execution.
  * ------------------------------------------------------------------------- */
 typedef struct RegisteredRange {
-  void* host_ptr;
-  size_t bytes;
-  uint64_t gpu_va;
+  void* host_ptr;   /* the caller's pointer, the cache key */
+  void* lock_base;  /* the page-aligned base that was locked */
+  size_t locked_span; /* the page-aligned span that was locked */
+  uint64_t gpu_base; /* the device address of lock_base */
 } RegisteredRange;
 
 #define MAX_REGISTERED_RANGES 1024
@@ -483,23 +484,46 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
+
+  /* A growing tensor - a key/value cache is the everyday case - must not lock
+   * its pages again on every growth: the ranges overlap, so repeated locks pile
+   * up driver mappings that are never released, and long generations have
+   * observed that pressure turning into silent device faults. The cache is
+   * therefore keyed by the pointer alone and grows in place: a request that fits
+   * inside an already-locked span reuses it, a larger one releases that span and
+   * locks the bigger range once. */
+  const size_t page = 4096U;
+  const uintptr_t raw = (uintptr_t)ptr;
+  const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
+  const size_t offset = (size_t)(raw - base);
+  const size_t span = ((offset + bytes + page - 1U) / page) * page;
+
   for (size_t i = 0; i < s_registered_count; ++i) {
-    if (s_registered[i].host_ptr == ptr && s_registered[i].bytes == bytes) {
-      *out_gpu_va = s_registered[i].gpu_va;
+    if (s_registered[i].host_ptr == ptr) {
+      if (offset + bytes <= s_registered[i].locked_span) {
+        *out_gpu_va = s_registered[i].gpu_base + offset;
+        return 0;
+      }
+      if (s_fn.memory_unlock != NULL) {
+        (void)s_fn.memory_unlock(s_registered[i].lock_base);
+      }
+      void* regrown = NULL;
+      if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &regrown) != HSA_STATUS_SUCCESS ||
+          regrown == NULL) {
+        s_registered[i] = s_registered[s_registered_count - 1];
+        s_registered_count--;
+        return -1;
+      }
+      s_registered[i].lock_base = (void*)base;
+      s_registered[i].locked_span = span;
+      s_registered[i].gpu_base = (uint64_t)(uintptr_t)regrown;
+      *out_gpu_va = (uint64_t)(uintptr_t)regrown + offset;
       return 0;
     }
   }
   if (s_registered_count >= MAX_REGISTERED_RANGES) {
     return -1;
   }
-
-  /* hsa_amd_memory_lock wants a page-aligned range; the caller keeps its own
-   * pointer, so the device address is rebased by the same amount. */
-  const size_t page = 4096U;
-  const uintptr_t raw = (uintptr_t)ptr;
-  const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
-  const size_t offset = (size_t)(raw - base);
-  const size_t span = ((offset + bytes + page - 1U) / page) * page;
 
   void* locked_gpu_va = NULL;
   if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &locked_gpu_va) != HSA_STATUS_SUCCESS ||
@@ -508,10 +532,11 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   }
 
   s_registered[s_registered_count].host_ptr = ptr;
-  s_registered[s_registered_count].bytes = bytes;
-  s_registered[s_registered_count].gpu_va = (uint64_t)(uintptr_t)locked_gpu_va + offset;
+  s_registered[s_registered_count].lock_base = (void*)base;
+  s_registered[s_registered_count].locked_span = span;
+  s_registered[s_registered_count].gpu_base = (uint64_t)(uintptr_t)locked_gpu_va;
   s_registered_count++;
-  *out_gpu_va = s_registered[s_registered_count - 1].gpu_va;
+  *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va + offset;
   return 0;
 }
 

@@ -150,6 +150,52 @@ static void mf_pack_column(const float * values, uint32_t k, uint32_t n, uint32_
     }
 }
 
+/* The four-bit layout the repository's nibble kernels read: one scale per
+ * 128-value group (half bits), then each group's values quantized to a nibble in
+ * offset binary, eight per word, words row-major over [k/8][n]. */
+static void mf_pack_column_w4(const float * values, uint32_t k, uint32_t n, uint32_t col,
+                              uint32_t * packed, uint16_t * scales) {
+    for (uint32_t g = 0; g < k / MF_W_GROUP_SIZE; ++g) {
+        const uint32_t base = g * MF_W_GROUP_SIZE;
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < MF_W_GROUP_SIZE; ++i) {
+            const float magnitude = fabsf(values[base + i]);
+            if (magnitude > max_abs) {
+                max_abs = magnitude;
+            }
+        }
+        const float scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
+        scales[(size_t) g * n + col] = f32_to_f16_bits(scale);
+
+        for (uint32_t i = 0; i < MF_W_GROUP_SIZE; i += 8) {
+            uint32_t word = 0;
+            for (uint32_t p = 0; p < 8; ++p) {
+                long quantized = lroundf(values[base + i + p] / scale);
+                if (quantized > 7) {
+                    quantized = 7;
+                }
+                if (quantized < -8) {
+                    quantized = -8;
+                }
+                word |= ((uint32_t) (quantized + 8) & 0x0FU) << (4U * p);
+            }
+            packed[(size_t) ((base + i) / 8U) * n + col] = word;
+        }
+    }
+}
+
+/* Which kernel family the packed weights target. Four-bit is the default: it
+ * halves the weight traffic and the resident size; MF_METAFLUX_WEIGHTS=w8 keeps
+ * the byte layout for comparison. */
+static bool mf_weights_are_w4(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * value = getenv("MF_METAFLUX_WEIGHTS");
+        cached = (value != NULL && strcmp(value, "w8") == 0) ? 0 : 1;
+    }
+    return cached == 1;
+}
+
 static mf_weight_t * mf_weight_lookup(const void * src_data) {
     if (src_data == NULL) {
         return NULL;
@@ -208,7 +254,9 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     entry.k = (uint32_t) k;
     entry.n = (uint32_t) n;
     entry.type = (uint32_t) tensor->type;
-    entry.packed_bytes = (size_t) (k / 4) * (size_t) n * sizeof(uint32_t);
+    const bool w4 = mf_weights_are_w4();
+    entry.packed_bytes = w4 ? (size_t) (k / 8) * (size_t) n * sizeof(uint32_t)
+                            : (size_t) (k / 4) * (size_t) n * sizeof(uint32_t);
     entry.scales_bytes = (size_t) (k / MF_W_GROUP_SIZE) * (size_t) n * sizeof(uint16_t);
 
     void * packed_cpu = NULL;
@@ -232,7 +280,13 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     for (uint32_t col = 0; col < entry.n; ++col) {
         const char * row_src = (const char *) tensor->data + (size_t) col * tensor->nb[1];
         dequant(row_src, row, k);
-        mf_pack_column(row, entry.k, entry.n, col, (uint32_t *) packed_cpu, (uint16_t *) scales_cpu);
+        if (w4) {
+            mf_pack_column_w4(row, entry.k, entry.n, col, (uint32_t *) packed_cpu,
+                              (uint16_t *) scales_cpu);
+        } else {
+            mf_pack_column(row, entry.k, entry.n, col, (uint32_t *) packed_cpu,
+                           (uint16_t *) scales_cpu);
+        }
     }
     free(row);
 
@@ -475,9 +529,11 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
      * after the graph's single wait the m real rows are copied out. A prompt pass
      * is one graph, so that copy happens once per prompt rather than per node. */
     const bool batched = m >= MF_W_WMMA_MIN_M;
+    const bool w4 = mf_weights_are_w4();
     if (batched) {
-        const uint64_t kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w8a16");
-        const uint32_t wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
+        const char * const kernel_name = w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16";
+        const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
+        const uint32_t wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
         if (kernel == 0) {
             return false;
         }
@@ -511,9 +567,12 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
                    (size_t) n * sizeof(float));
         }
     } else {
-        const uint64_t kernel = mf_kfd_bridge_get_kernel_object("gemv_w8a16_split_k");
+        /* The nibble decode kernel covers four columns per thread, so its grid is
+         * a quarter as wide as the byte kernel's. */
+        const char * const kernel_name = w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k";
+        const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
         const uint64_t reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce");
-        const uint32_t gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
+        const uint32_t gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
         const uint32_t reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         const uint32_t split_k = mf_choose_split_k(n, k);
         if (kernel == 0 || split_k == 0) {
@@ -525,7 +584,9 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
                 return false;
             }
         }
-        const uint32_t gx = ((n + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        const uint32_t columns_per_thread = w4 ? 4U : 1U;
+        const uint32_t gx = (((n + columns_per_thread - 1U) / columns_per_thread +
+                              MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
         const uint32_t gx_reduce = (((n + 3U) / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) *
                                    MF_W_GEMV_THREADS;
         for (uint32_t r = 0; r < m; ++r) {

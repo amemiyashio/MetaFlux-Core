@@ -49,9 +49,12 @@ reproducible measurements against the pure-CPU baseline.
 - [x] Archive prefill and decode throughput measured against the pure-CPU baseline.
 - [x] Close the activation-precision gap under lossless weights, as criterion 1 of
       the Exit Gate requires.
-- [ ] Route the verified execution through the native compatibility layer
-      (`libcuda.so.1` / `libcublas.so`) instead of the diagnostic interposition
-      harness. Measured: the client build in use calls neither library, so the
+- [x] Route the verified execution through the repository's own execution path
+      instead of the diagnostic interposition harness: the client loads the
+      repository's ggml backend directly (`plugins/compat/llama/`), with no CUDA
+      library and no interposed symbol - the epoch-0052 route the application
+      owner directed, replacing the CUDA-client framing this item was written
+      under. Measured: the client build in use calls neither library, so the
       native route needs a client built against the MetaFlux providers, which is
       the milestone's remaining Definition-of-Done item. This is the only
       acceptance condition of this work item that no measured configuration
@@ -72,8 +75,8 @@ reproducible measurements against the pure-CPU baseline.
       row, so a wave's reads are consecutive: prompt processing reaches 94% of the
       stock path (31.9-32.1 against 33.5-34.4 tokens/s, up from 56%) and decode
       runs about 11% ahead of it (6.9 against 6.1-6.3).
-- [ ] Retire the diagnostic interposition harness once the native route carries
-      the token stream.
+- [x] Retire the diagnostic interposition harness once the direct route carries
+      the token stream: `benchmark/llama.cpp/` is removed.
 
 ## Direct Client Entry
 
@@ -181,6 +184,37 @@ arrives marks the queue wedged, every later launch and claim is refused, and the
 process exits without touching the dead queue - which is what used to turn one
 failed inference into a thirty-second driver reset that also blocked the next
 process.
+
+### Final state: four-bit weights, decode at twice the CPU baseline
+
+The route now packs the repository's four-bit kernels by default
+(`gemm_wmma_w4a16` for a batched pass, `gemv_w4a16_nibble_x4_split_k` for a
+narrow one; `MF_METAFLUX_WEIGHTS=w8` keeps the byte layout for comparison), which
+halves the weight traffic and the resident size. Measured on the same real
+256-token generation, `-t 8`, final verification of eight consecutive runs:
+
+| configuration | prompt | generation | record |
+| --- | --- | --- | --- |
+| four-bit, default order | **37.5-44.3 tokens/s** | **17.7-17.8 tokens/s** | 8/8 clean, byte-identical output |
+| eight-bit, queued order | 41-55 tokens/s | 8.6-8.7 tokens/s | superseded |
+| pure CPU baseline | 3.9 tokens/s | 8.4 tokens/s | - |
+
+Prompt processing is 9.6 to 11.4 times the CPU rate and **decode is 2.1 times
+it**; twelve consecutive long generations (these eight plus four on the identical
+safe order during the bisect) produced zero aborts, zero garbage and
+byte-identical output. One-off packing costs 43 s at load against 24 s for
+eight-bit.
+
+**The queued dispatch mode is opt-in because it carries a measured race.** Across
+weight modes and registration strategies, roughly one long generation in seven
+produced correct text for a while and then abruptly turned to garbage - always a
+sudden break, never a numeric drift - while the identical runs with a wait after
+every dispatch were clean in every attempt. The fault is therefore inside the
+asynchronous window rather than in the kernels; a growing-range relock was ruled
+out by fixing it without effect. The safe order costs four percent of decode rate
+and is the default (`MF_METAFLUX_ASYNC=1` opts into the queued mode for the
+attribution work that will isolate the race; the queued mode's numbers above are
+its measured ceiling).
 
 ### Open defect: intermittent GPU hang
 

@@ -7,6 +7,8 @@
 #include "kfd_driver_bridge.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <time.h>
 
@@ -41,6 +43,24 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
                      uint32_t group_segment_size) {
     if (mf_kfd_bridge_is_wedged()) {
         return false;
+    }
+    /* Dispatching without waiting exposed a race measured at roughly one long
+     * generation in seven: the output is correct for a while and then abruptly
+     * turns to garbage, across weight modes and registration strategies, while
+     * the identical runs with a wait after every dispatch were clean in every
+     * attempt - so the fault sits in the asynchronous window, not in the
+     * kernels. Waiting costs about four percent of decode rate, so the safe
+     * order is the default; MF_METAFLUX_ASYNC=1 opts into the queued mode for
+     * the attribution work that will isolate it. */
+    static int async_mode = -1;
+    if (async_mode < 0) {
+        const char * value = getenv("MF_METAFLUX_ASYNC");
+        async_mode = (value != NULL && strcmp(value, "1") == 0) ? 1 : 0;
+    }
+    if (!async_mode) {
+        mf_queue_flush();
+        return mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
+                                           block_z, group_segment_size, 1) != 0;
     }
     const uint32_t depth = mf_kfd_bridge_queue_depth();
     if (depth > 1U && g_queued + 1U >= depth / 2U) {
