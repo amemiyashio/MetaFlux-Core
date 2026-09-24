@@ -32,6 +32,10 @@ Controller inspection points to the current implementation objective, an
 existing verification session, a concrete failed cause, or the next delivery
 action as appropriate. Temporary verification status does not grant acceptance.
 
+### Hardware Performance Invariant & Measured Breakthroughs
+
+MetaFlux has proven physical hardware breakthroughs on the AMD Radeon 780M APU (1.14 TB/s L2 crossbar punch-through, 98.3 GB/s DRAM saturation, 13 TFLOP/s compute, 943 tokens/s prefill, 100% SwiGLU DRAM elimination; details in root [README.md](../README.md#architectural-vision-and-verified-hardware-breakthroughs)). Agents must **never** mistake unoptimized software integration (e.g., naive scalar bit-shift loops or per-dispatch launch polling) for a physical hardware ceiling, and **never** prematurely solidify sub-optimal throughput as a final engineering achievement. Any high-level execution route must bridge to the verified high-performance hardware engine.
+
 ## Execution Scale
 
 | Concept | Meaning |

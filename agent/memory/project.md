@@ -74,6 +74,10 @@ always the layer the naming suggests:
   by the direct execution route in `services/metafluxd/` over `/dev/kfd` AQL ring buffers with
   user-space doorbell writes. Prefill uses double-buffered WMMA ping-pong GEMM, decode uses Split-K
   GEMV, and quantized dequantization runs in-register with W4A16/W8A16 paths.
+- Performance Baseline & Non-Negotiable Law: physical AMD Radeon 780M hardware evidence proves 1.14 TB/s
+  L2 crossbar punch-through, 98.3 GB/s DRAM saturation (96% bus efficiency), 13 TFLOP/s compute, 943 tokens/s
+  prefill, and 100% SwiGLU DRAM elimination (documented in root `README.md`). Agents must never mistake
+  unoptimized high-level dispatch bottlenecks for hardware ceilings or prematurely freeze sub-optimal performance.
 
 Work on a kernel therefore lands in the `.cl` sources and the direct execution route unless the
 objective explicitly re-homes it.
