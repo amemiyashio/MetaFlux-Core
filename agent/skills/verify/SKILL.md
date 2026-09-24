@@ -10,8 +10,9 @@ Input: current parent review, exact base/tree, checks and toolchain inputs.
 First action: load the verification card's rules and preflight the plan.
 Read [verification contract](references/verification.md) for plan and receipt fields.
 
-Use the clean Nix entry for `main.py preflight`, then `main.py step evaluate`
-only when the request contains an explicit check plan. An empty plan is a
+`step verify` performs the plan preflight itself and refuses an unusable plan
+before running anything, so it runs only when the request contains an explicit
+check plan; the explicit `main.py preflight` remains available for a heavy plan. An empty plan is a
 reviewed checkpoint for incremental work and proceeds directly to delivery.
 A plan may configure/build first. CTest is selected only by that plan; there is
 no automatic full-suite run for a small change. Preserve distinct modes/devices and required fixtures. Declared

@@ -11,12 +11,11 @@ Every application invocation uses the clean Nix entry in
 | `slice --objective "..."` | Atomic single-step verified product iteration slice delivery |
 | `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request; delivers the operation's implementation modules in the same call |
 | `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions; unchanged bodies from this operation are identified by mode and blob |
-| `step prepared` | Preparation → implementation (requires the delivered implementation certificate) |
+| `step prepared` | `declared` → `prepared` (requires the delivered implementation certificate) |
 | `step review --payload-json JSON` | [$review](../../review/SKILL.md) skill's parent conclusion → evaluation |
-| `preflight`, `step evaluate` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → delivery |
+| `preflight`, `step verify` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → `verified`; `step verify` preflights the plan itself |
 | `step deliver --payload-json JSON` | [$deliver](../../deliver/SKILL.md) skill's exact guarded commit |
 | `step publish` | [$publish](../../publish/SKILL.md) skill's exact commit → waiting-for-context |
-| `step handoff --payload-json JSON` | Record or validate the structured handoff; keep the operation waiting-for-context |
 | `resume`, `rescope`, `supersede`, `step repair` | [$recover](../../recover/SKILL.md) skill |
 
 Load the card's current modules before its action. Before parent review, use

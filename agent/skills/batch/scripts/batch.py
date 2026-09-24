@@ -368,7 +368,7 @@ def integration_context(root: Path, document: Any) -> tuple[dict, dict]:
     ws.require(not ws.local_path(root, "acceptance.json").exists(), "Recover pending acceptance before another integration")
     state = ws.read_json(ws.local_path(root, "state.json"))
     controller.validate_state(root, state)
-    ws.require(state["request"]["kind"] == "batch" and state["stage"] == "implementation" and not state.get("commit"),
+    ws.require(state["request"]["kind"] == "batch" and state["stage"] == "prepared" and not state.get("commit"),
                "Integration verification requires the prepared Batch implementation stage")
     controller.scope(root, state["request"])
     expected = {key: document[key] for key in ("epoch", "batch", "iteration", "lane")}

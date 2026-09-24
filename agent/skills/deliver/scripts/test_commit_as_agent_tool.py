@@ -113,11 +113,11 @@ def evidence_arguments(root: Path) -> list[str]:
     assert task["base_revision"] == WS.oid(root)
     rule_loading.load(root, task["kind"], task["base_revision"], paths=task["allowed_paths"],
                       skills=task.get("skills", []), output=io.StringIO())
-    if state["stage"] == "preparation":
+    if state["stage"] == "declared":
         controller.step(root, "prepared", {})
     rule_loading.load(root, task["kind"], task["base_revision"], paths=task["allowed_paths"], action="review", output=io.StringIO())
     controller.step(root, "review", {"summary": "Fixture content reviewed"})
-    controller.step(root, "evaluate", {})
+    controller.step(root, "verify", {})
     rule_loading.load(root, task["kind"], task["base_revision"], action="deliver", output=io.StringIO())
     receipt = WS.read_json(state_path)["receipt"]
     return ["--expected-head", WS.oid(root), "--expected-tree", WS.oid(root, ":"),

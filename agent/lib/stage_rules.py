@@ -3,43 +3,48 @@ from __future__ import annotations
 
 from pathlib import Path
 
-ACTIONS = ("prepare", "implement", "review", "verify", "deliver", "publish", "recover", "handoff", "integration")
-# `begin` delivers the operation's implementation modules, so a declared
-# operation requires them from that point on; `prepare` remains the action of
-# the pre-operation card that composes the request.
-STATE_ACTION = {"preparation": "implement", "implementation": "implement", "review": "review",
-                "evaluation": "verify", "delivery": "deliver", "publication": "publish",
-                "handoff": "handoff", "waiting-for-context": "handoff", "complete": "handoff"}
-EVENT_ACTION = {"prepared": "implement", "review": "review", "evaluate": "verify",
-                "deliver": "deliver", "publish": "publish", "handoff": "handoff"}
+ACTIONS = ("prepare", "implement", "review", "verify", "deliver", "publish", "recover", "integration")
+# States are named for what the stage has achieved; each stage's action names
+# the work still pending, whose modules a card reports and a transition loads.
+# `begin` delivers the operation's implementation modules, so `declared` and
+# `prepared` both hold them; `prepare` is the pre-operation and declaration
+# action that owns the request schema.
+STATE_ACTION = {"declared": "implement", "prepared": "implement", "reviewed": "verify",
+                "verified": "deliver", "delivered": "publish"}
+EVENT_ACTION = {"prepared": "implement", "review": "review", "verify": "verify",
+                "deliver": "deliver", "publish": "publish"}
 ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", "verify"),
                  "verify": ("verify",), "deliver": ("deliver",), "publish": ("publish",),
-                 "recover": ("recover",), "handoff": (), "integration": ("review", "verify")}
+                 "recover": ("recover",), "integration": ("review", "verify")}
 COVERS = {action: {action} for action in ACTIONS}
 COVERS["review"].add("verify")
 COVERS["integration"].update(("review", "verify"))
-# Preparation and implementation may edit the rule files inside their declared
-# scope without reloading: that drift is the governed work itself. Review and
-# every later action stay bound to the exact versions they actually use.
+# Preparing and implementing may edit the rule files inside their declared scope
+# without reloading: that drift is the governed work itself. Review and every
+# later action stay bound to the exact versions they actually use.
 TOLERANT_ACTIONS = frozenset({"prepare", "implement"})
 DOMAIN_ACTIONS = {"implement", "review", "integration"}
 DONE = {
-    "prepare": "The exact request is prepared; load implementation rules before editing.",
+    "prepare": "The exact request is composed; begin it to declare the operation.",
     "implement": "The requested coherent behavior is implemented and ready for parent review.",
-    "review": "The parent accepts the actual diff and covering check plan; enter evaluation.",
-    "verify": "The reviewed plan has an actual passing receipt; proceed to delivery.",
+    "review": "The parent accepts the actual diff and covering check plan; enter verification.",
+    "verify": "The reviewed plan has an actual passing receipt; proceed to the guarded commit.",
     "deliver": "The exact reviewed tree has a guarded commit and its delivery identity.",
     "publish": "The exact commit is published with remote equality or ancestry proof.",
     "recover": "The concrete cause is resolved and the next action has valid inputs.",
-    "handoff": "The exact next assignment is reused or requested from the application; the operation remains waiting-for-context until that context arrives.",
     "integration": "Fresh combined evidence permits the exact Batch acceptance transaction.",
 }
 
 
-def action_for(kind: str, state: dict | None = None) -> str:
+def action_for(kind: str, state: dict | None = None) -> str | None:
+    """The action whose modules the operation holds, or None when it holds none.
+
+    A settled operation loads no rule modules; its next move comes from the
+    recorded handoff context instead.
+    """
     if kind == "integration":
         return "integration"
-    return STATE_ACTION.get((state or {}).get("stage"), "prepare")
+    return STATE_ACTION.get((state or {}).get("stage"))
 
 
 def references(action: str, kind: str) -> list[str]:
@@ -51,7 +56,6 @@ def references(action: str, kind: str) -> list[str]:
         "verify": ["verify/references/verification.md"],
         "deliver": [], "publish": ["publish/references/transport.md"],
         "recover": ["recover/references/diagnostics.md", "recover/references/recovery.md"],
-        "handoff": ["main/references/handoff.md"],
         "integration": ["batch/references/integration.md", "iteration/references/delivery.md",
                         "review/references/implementation-guidance.md", "verify/references/verification.md"],
     }[action].copy()

@@ -58,7 +58,7 @@ class ToolGateScenarios(unittest.TestCase):
         ws.git(self.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                "commit", "--allow-empty", "-qm", message)
 
-    def activate(self, stage: str = "implementation", **changes) -> dict:
+    def activate(self, stage: str = "prepared", **changes) -> dict:
         request = {"schema_version": 1, "kind": "maintenance", "objective": "Fixture bounded change",
                    "base_revision": self.base, "allowed_paths": ["product.txt", "docs/", "agent/skills/main/"],
                    "checks": [{"id": "fixture", "argv": ["python3", "-B", "tests/fixture.py"]}],
@@ -120,7 +120,7 @@ class ToolGateScenarios(unittest.TestCase):
         self.denied(self.shell(["python3", "-B", scripts[0], "check", "DELIVERY.json", "--root", ".."]))
         self.denied(self.shell(["bash", "-c", "python3 -B " + scripts[0] + " check DELIVERY.json; touch product.txt"]))
         self.assertFalse((self.root / "agent/tmp").exists())
-        state = self.activate("complete")
+        state = self.activate("waiting-for-context")
         self.assertEqual(self.invoke(self.shell(["python3", "-B", scripts[0], "check", "DELIVERY.json"])), {})
         self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json")), state)
 
@@ -165,12 +165,12 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertEqual(set(json.loads(binding)), {"schema_version", "context", "run", "rules"})
 
     def test_preparation_and_later_stages_do_not_admit_edits(self) -> None:
-        self.activate("preparation")
+        self.activate("declared")
         self.denied(self.event())
         self.assertFalse(ws.local_path(self.root, "rules.json").exists())
         self.assertIn("additionalContext", self.denied(self.controller("step", "prepared")))
         self.assertEqual(self.invoke(self.controller("step", "prepared")), {})
-        for stage in ("review", "evaluation", "delivery", "waiting-for-context", "complete"):
+        for stage in ("reviewed", "verified", "waiting-for-context"):
             self.activate(stage)
             self.denied(self.event())
 
@@ -257,8 +257,7 @@ class ToolGateScenarios(unittest.TestCase):
     def test_compaction_preserves_no_state_read_only_and_complete_records(self) -> None:
         self.invoke({"hook_event_name": "PostCompact"})
         self.assertFalse((self.root / "agent/tmp").exists())
-        for stage, kind in (("implementation", "read-only"), ("waiting-for-context", "maintenance"),
-                            ("complete", "maintenance")):
+        for stage, kind in (("prepared", "read-only"), ("waiting-for-context", "maintenance")):
             state = self.activate(stage, kind=kind)
             binding_path = ws.local_path(self.root, "hook-context.json")
             ws.atomic_json(binding_path, {"fixture": "untouched"})
@@ -336,7 +335,7 @@ class ToolGateScenarios(unittest.TestCase):
             gate.controller.replace_precommit(self.root, token, "Same-task companion",
                 paths=[*state["request"]["allowed_paths"], "outside.txt"])
         self.denied(self.event())
-        self.denied(self.controller("step", "evaluate"))
+        self.denied(self.controller("step", "verify"))
         self.denied(self.controller("step", "deliver", "--payload-json", "{}"))
         with contextlib.redirect_stdout(io.StringIO()):
             gate.controller.load_rules(self.root)
@@ -351,13 +350,13 @@ class ToolGateScenarios(unittest.TestCase):
     def test_exact_check_plan_and_delivery_commands_remain_available(self) -> None:
         self.activate()
         self.prime()
-        self.activate("evaluation")
+        self.activate("reviewed")
         self.assertEqual(self.invoke(self.shell(["python3", "-B", "tests/fixture.py"])), {})
         self.denied(self.shell(["python3", "-B", "tests/another.py"]))
-        self.assertIn("MetaFlux action: verify", self.denied(self.controller("step", "evaluate"))["additionalContext"])
-        self.assertEqual(self.invoke(self.controller("step", "evaluate")), {})
+        self.assertIn("MetaFlux action: verify", self.denied(self.controller("step", "verify"))["additionalContext"])
+        self.assertEqual(self.invoke(self.controller("step", "verify")), {})
         self.denied(self.controller("step", "publish"))
-        self.activate("delivery")
+        self.activate("verified")
         self.assertIn("MetaFlux action: deliver", self.denied(self.shell(["git", "add", "--", "product.txt"]))["additionalContext"])
         self.assertEqual(self.invoke(self.shell(["git", "add", "--", "product.txt"])), {})
         self.assertEqual(self.invoke(self.shell(["git", "add", "--", "agent/skills/main/"])), {})
@@ -370,7 +369,7 @@ class ToolGateScenarios(unittest.TestCase):
 
     def test_compound_declared_check_uses_the_exact_planned_argv(self) -> None:
         argv = ["bash", "-c", "set -e; for fixture in product.txt; do test -f \"$fixture\"; done"]
-        self.activate("evaluation", checks=[{"id": "loop", "argv": argv}])
+        self.activate("reviewed", checks=[{"id": "loop", "argv": argv}])
         event = self.shell(argv)
         self.assertIn("additionalContext", self.denied(event))
         self.assertEqual(self.invoke(event), {})
@@ -378,7 +377,7 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertEqual(self.invoke(self.shell(["bash", "-c", "python3 -B agent/skills/main/scripts/main.py --root . inspect"])), {})
 
     def test_bash_working_directory_is_part_of_target_resolution(self) -> None:
-        self.activate("delivery")
+        self.activate("verified")
         event = self.shell(["git", "add", "--", "product.txt"])
         event["tool_input"]["workdir"] = str(self.root.parent)
         self.denied(event)
@@ -409,7 +408,7 @@ class ToolGateScenarios(unittest.TestCase):
         record = {"schema_version": 1, "kind": "maintenance", "publication": "auto", "run": state["run"],
                   "head": self.base, "tree": tree, "receipt": "a" * 64}
         self.commit("Fixture delivery\n\nMetaFlux-Workflow: " + json.dumps(record))
-        state.update(commit=ws.oid(self.root), stage="publication", receipt={"fixture": "preserved receipt"})
+        state.update(commit=ws.oid(self.root), stage="delivered", receipt={"fixture": "preserved receipt"})
         ws.atomic_json(ws.local_path(self.root, "state.json"), state)
         event = self.shell(["python3", "-B", "agent/skills/publish/scripts/push_repository.py", "--root", ".", "push", "--revision", state["commit"]])
         self.assertIn("additionalContext", self.denied(event))
@@ -426,17 +425,19 @@ class ToolGateScenarios(unittest.TestCase):
         gate.controller.require_rules(self.root, state)
         self.assertEqual(self.invoke(event), {})
         self.denied(self.shell(["python3", "-B", "agent/skills/publish/scripts/push_repository.py", "push", "--revision", self.base]))
-        state["stage"] = "handoff"
+        # The boundary record is written by delivery and publication, so the
+        # settled stage is reached without an explicit handoff event.
+        state["stage"] = "waiting-for-context"
+        state["handoff"] = {"schema_version": 1, "status": "waiting-for-context",
+                            "source": {"kind": "maintenance", "base_revision": self.base,
+                                       "tip_revision": state["commit"]},
+                            "required_context": {"kind": "application", "base_revision": state["commit"],
+                                                 "owner": "application", "reason": "Fixture boundary"},
+                            "assignment_request": None}
         ws.atomic_json(ws.local_path(self.root, "state.json"), state)
         self.invoke({"hook_event_name": "PostCompact"})
         self.assertFalse(ws.local_path(self.root, "hook-context.json").exists())
         self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json")), state)
-        handoff = self.controller("step", "handoff", "--payload-json", "{}")
-        self.assertIn("additionalContext", self.denied(handoff))
-        gate.controller.require_rules(self.root, state)
-        self.assertEqual(self.invoke(handoff), {})
-        gate.controller.step(self.root, "handoff", {})
-        self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json"))["stage"], "waiting-for-context")
 
     def test_output_limit_issues_no_partial_receipt(self) -> None:
         self.activate()

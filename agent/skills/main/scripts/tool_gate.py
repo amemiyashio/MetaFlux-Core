@@ -64,14 +64,18 @@ FILE_TOOLS = {
     "mcp__filesystem__create_directory": ("path",),
     "mcp__filesystem__move_file": ("source", "destination"),
 }
+# Each transition is legal in the stage that precedes it: a state names what
+# the operation has achieved, and its action names the work still pending.
+PRECOMMIT_WORKING = {"declared", "prepared", "reviewed", "verified"}
+# Every stage whose context may hold rule bodies: compaction invalidates them all.
+HOLDING_RULES = PRECOMMIT_WORKING | {"delivered", "waiting-for-context"}
 EVENT_STAGES = {
-    "prepared": {"preparation"},
-    "review": {"implementation", "review", "evaluation", "delivery"},
-    "evaluate": {"evaluation"},
-    "deliver": {"delivery"},
-    "publish": {"publication"},
-    "handoff": {"handoff", "waiting-for-context"},
-    "repair": {"implementation", "review", "evaluation", "delivery"},
+    "prepared": {"declared"},
+    "review": {"declared", "prepared", "reviewed", "verified"},
+    "verify": {"reviewed"},
+    "deliver": {"verified"},
+    "publish": {"delivered"},
+    "repair": {"declared", "prepared", "reviewed", "verified"},
 }
 
 
@@ -458,7 +462,7 @@ def lifecycle(root: Path, event: dict[str, Any]) -> dict[str, Any]:
         if state_path.is_file():
             state = ws.read_json(state_path)
             if (state.get("request", {}).get("kind") in {"maintenance", "iteration", "batch", "epoch"}
-                    and state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery", "publication", "handoff", "waiting-for-context"}):
+                    and state.get("stage") in HOLDING_RULES):
                 # The context lost whatever it had read, so the binding, the
                 # emission ledger and the delivery claim are all invalid: the
                 # next write reloads complete bodies instead of trusting an
@@ -501,15 +505,15 @@ def pre_tool(root: Path, event: dict[str, Any]) -> dict[str, Any]:
     if op.kind == "controller":
         ws.require(stage in EVENT_STAGES[op.action], "Controller operation does not match the current stage")
     elif op.kind in {"stage", "commit"}:
-        ws.require(stage == "delivery", "Staging and guarded commits require the delivery stage")
+        ws.require(stage == "verified", "Staging and guarded commits require the verified stage")
     elif op.kind == "publish":
-        ws.require(stage == "publication" and bool(state.get("commit")), "Publication requires the exact committed operation")
+        ws.require(stage == "delivered" and bool(state.get("commit")), "Publication requires the exact committed operation")
         args = op.argv or []
         ws.require("--revision" in args and args[args.index("--revision") + 1:] == [state["commit"]], "Publish only the current full commit revision")
     elif op.kind == "shell" and any(x["argv"] in (op.argv, op.wrapper) for x in request.get("checks", [])):
-        ws.require(stage in {"implementation", "review", "evaluation"}, "Planned checks require a pre-delivery working stage")
+        ws.require(stage in PRECOMMIT_WORKING, "Planned checks require a pre-commit working stage")
     else:
-        ws.require(stage == "implementation", "Repository mutation requires implementation; use $main skill (main.py step repair) after review")
+        ws.require(stage == "prepared", "Repository mutation requires the prepared stage; use $main skill (main.py step repair) after review")
     if op.paths:
         check_paths(root, cwd, op.paths, request, staging=op.kind == "stage")
     action = stage_rules.EVENT_ACTION.get(op.action, "recover") if op.kind == "controller" else (

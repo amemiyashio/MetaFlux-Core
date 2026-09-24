@@ -34,28 +34,25 @@ sys.path.insert(0, str(ROOT / "tools"))
 from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
 
 WAITING_STAGE = "waiting-for-context"
-PRECOMMIT_STAGES = {"preparation", "implementation", "review", "evaluation", "delivery"}
+PRECOMMIT_STAGES = {"declared", "prepared", "reviewed", "verified"}
 
 # The stage that owns the next transition, so a card derives its command from
 # where the operation is rather than from which modules its action reads.
-STAGE_TRANSITIONS = {"preparation": "prepared", "evaluation": "evaluate", "publication": "publish"}
+STAGE_TRANSITIONS = {"declared": "prepared", "reviewed": "verify", "delivered": "publish"}
 
 # The actions a card may report as current for one stage: the stage's own action,
 # plus the next documented move whose modules a parent loads first. Review rules
 # are loaded while the state is still implementation, and one certificate slot
 # then holds them, so reporting only the stage's action used to advise a reload
 # that displaced the review certificate.
-CARD_CANDIDATE_ACTIONS = {"implementation": ("implement", "review")}
+CARD_CANDIDATE_ACTIONS = {"prepared": ("implement", "review")}
 
-NEXT = {"preparation": "identify the requested behavior, affected owners and supplied context; load rules and prepare",
-        "implementation": "complete the requested behavior, then obtain parent review",
-        "review": "parent reviews the behavior change, reachable boundaries and covering check plan",
-        "evaluation": "execute the reviewed check plan once; retain its live tool session",
-        "delivery": "stage the reviewed paths and create one guarded commit",
-        "publication": "publish the exact commit through the governed transport",
-        "handoff": "supply or reuse the exact next execution context",
-        WAITING_STAGE: "wait for the application to supply or reuse the exact next execution context",
-        "complete": "report the exact delivery"}
+NEXT = {"declared": "identify the requested behavior, affected owners and supplied context; enter prepared",
+        "prepared": "complete the requested behavior, then obtain parent review",
+        "reviewed": "execute the reviewed check plan once; retain its live tool session",
+        "verified": "stage the reviewed paths and create one guarded commit",
+        "delivered": "publish the exact commit through the governed transport",
+        WAITING_STAGE: "wait for the application to supply or reuse the exact next execution context"}
 
 
 def compact_json(value: Any) -> str:
@@ -208,24 +205,24 @@ def handoff_guidance(state: dict[str, Any]) -> str:
 
 def operation_condition(root: Path, state: dict | None, attempt: dict | None) -> str:
     """Classify actionable facts once for prose and the stage reading card."""
-    precommit = state is None or state["stage"] in {"preparation", "implementation", "review", "evaluation", "delivery"}
+    precommit = state is None or state["stage"] in PRECOMMIT_STAGES
     current = bool(state and attempt and attempt.get("request") == state["run"])
     if precommit and attempt and attempt.get("lock_busy"):
         return "own-running" if current and attempt.get("status") == "running" else "shared-running"
     if state is None:
         return "ordinary"
     stage = state["stage"]
-    failed_evaluation = (stage == "evaluation" and current and
+    failed_verification = (stage == "reviewed" and current and
                          attempt.get("input") == ws.snapshot(root) and
                          attempt.get("plan") == state.get("review", {}).get("plan"))
-    if current and (stage == "implementation" or failed_evaluation) and attempt.get("status") in {"failed", "interrupted"}:
+    if current and (stage == "prepared" or failed_verification) and attempt.get("status") in {"failed", "interrupted"}:
         return "repair"
-    if stage == "implementation" and state["request"]["kind"] == "batch":
+    if stage == "prepared" and state["request"]["kind"] == "batch":
         if ws.local_path(root, "acceptance.json").is_file():
             return "metadata"
         if current and attempt.get("kind") == "integration" and attempt.get("status") == "passed":
             return "integrated" if attempt["input"] == ws.snapshot(root) else "changed-integration"
-    if stage == "implementation" and review_ready(root, state):
+    if stage == "prepared" and review_ready(root, state):
         return "review-ready"
     return "ordinary"
 
@@ -255,7 +252,7 @@ def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> 
         if condition == "shared-running":
             return "verification is running in the shared repository; inspect its owning session before editing or starting checks"
         return "read the request and dispatch $main skill, $epoch skill, $batch skill, or $iteration skill"
-    if state["stage"] == WAITING_STAGE or (state["stage"] == "handoff" and state.get("handoff")):
+    if state["stage"] == WAITING_STAGE:
         return handoff_guidance(state)
     if condition == "own-running":
         return ("continue the existing verification tool session; inspect check " + attempt.get("check", "preflight") +
@@ -278,7 +275,7 @@ def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> 
         return ("review " + task["objective"] + ": the review and verification modules are loaded for this "
                 "operation; record the parent conclusion and its covering plan with step review, or reload "
                 "--for implement to keep editing")
-    if state["stage"] == "implementation":
+    if state["stage"] == "prepared":
         return ("implement " + task["objective"] +
                 "; complete its observable behavior before parent review; use focused checks only to resolve a specific uncertainty")
     return NEXT[state["stage"]]
@@ -303,7 +300,7 @@ def preflight(root: Path, checks: list[dict[str, Any]] | None = None) -> dict[st
     state = ws.read_json(path) if path.exists() else {}
     request = state.get("request", {})
     selected = request.get("checks") if checks is None else checks
-    if checks is None or state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery"}:
+    if checks is None or state.get("stage") in PRECOMMIT_STAGES:
         require_batch_metadata_checks({**request, "checks": selected})
     return {"checks": verification.preflight(root, selected, defer_unconfigured=True)}
 
@@ -323,20 +320,20 @@ def inspect(root: Path, agent_tool: str | None = None, check_topology: bool = Tr
     state = ws.read_json(path) if path.exists() else None
     goal_path = root / "agent/goal.json"
     goal = ws.read_json(goal_path) if goal_path.exists() else {}
-    raw_stage = state["stage"] if state else "preparation"
+    raw_stage = state["stage"] if state else "declared"
+    stage = raw_stage
     # Older ignored state may have completed the handoff before this state was
     # introduced. Expose that record as waiting without mutating it.
-    stage = WAITING_STAGE if state and raw_stage == "complete" and isinstance(state.get("handoff"), dict) else raw_stage
     target: Any = state["request"]["kind"] if state else None
     running = verification.status(root)
     next_operation = operation_guidance(root, state, running)
-    if state and raw_stage in {"handoff", WAITING_STAGE, "complete"} and isinstance(state.get("handoff"), dict):
+    if state and raw_stage == WAITING_STAGE and isinstance(state.get("handoff"), dict):
         target = state["handoff"].get("required_context")
         next_operation = handoff_guidance(state)
-    elif state and raw_stage == "handoff" and state.get("context_refresh_required"):
+    elif state and raw_stage == WAITING_STAGE and state.get("context_refresh_required"):
         target = {"operation": state["request"]["kind"], "required_base_revision": state["remote_main_revision"]}
         next_operation = "application supplies a context at remote main; reread its Goal before selecting work"
-    elif state and raw_stage == "handoff" and state["request"]["kind"] == "batch":
+    elif state and raw_stage == WAITING_STAGE and state["request"]["kind"] == "batch":
         statuses = {lane["id"]: lane["status"] for lane in goal.get("lanes", [])}
         lane = next((x for x in goal.get("lanes", []) if x["status"] == "planned" and
                      all(statuses.get(d) == "integrated" for d in x["depends_on"])), None)
@@ -375,8 +372,9 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
     # already selected, or the sibling a parent loaded ahead of its documented
     # move. Integration keeps its single composed action.
     loaded = False
+    reads: list[str] = []
     candidates = [action]
-    if state:
+    if state and action is not None:
         if action != "integration":
             candidates += [name for name in CARD_CANDIDATE_ACTIONS.get(state["stage"], ()) if name != action]
         for candidate in candidates:
@@ -387,8 +385,9 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
                 continue
             action, loaded = candidate, True
             break
-    selected = rules.required(root, card_kind, paths, task.get("skills", []), action)
-    reads = rules.rule_paths(root, selected, action, card_kind)
+    if not state or action is not None:
+        selected = rules.required(root, card_kind, paths, task.get("skills", []), action)
+        reads = rules.rule_paths(root, selected, action, card_kind)
     executable = ["python3", "-B", "agent/skills/main/scripts/main.py"]
     command = None
     if state:
@@ -406,7 +405,7 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
                         "assignment": req["assignment"],
                     }
                     command = [*executable, "begin", "--request-json", json.dumps(batch_req, sort_keys=True, separators=(",", ":"))]
-        elif state["stage"] != "complete":
+        else:
             if not loaded and action != "integration":
                 command = [*executable, "load-rules", "--for", action]
             elif state["stage"] in STAGE_TRANSITIONS and action == stage_rules.action_for(kind, state):
@@ -418,7 +417,8 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
     return {"action": action, "role": stage_rules.role(kind), "objective": task.get("objective"),
             "required_reads": reads, "rules_current": loaded, "next_action": next_operation,
             "next_command": command, "command_environment": "nix develop . --ignore-environment --keep HOME --keep USER --command",
-            "done_when": stage_rules.DONE[action]}
+            "done_when": stage_rules.DONE[action] if action else
+                         "consume the recorded context or begin the next bounded request"}
 
 
 def recovery_token(root: Path, state: dict[str, Any]) -> str:
@@ -511,7 +511,7 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
     previous = ws.read_json(path) if path.exists() else None
     if path.exists() and request.get("kind") != "epoch":
         previous_stage = previous.get("stage")
-        if previous_stage in {WAITING_STAGE, "complete"} and isinstance(previous.get("handoff"), dict):
+        if previous_stage == WAITING_STAGE and isinstance(previous.get("handoff"), dict):
             validate_handoff(root, previous)
             required = previous["handoff"]["required_context"]
             if request.get("kind") != "epoch":
@@ -522,21 +522,21 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
                 if required.get("assignment") is not None:
                     ws.require(request.get("assignment") == required["assignment"],
                                "The supplied context does not match the handoff assignment")
-        elif previous_stage == "handoff":
+        elif previous_stage == "delivered":
             ws.require(request.get("kind") == "epoch",
-                       "Finish the current handoff or use an explicitly confirmed Epoch governance request")
+                       "Publish the committed delivery, or use an explicitly confirmed Epoch governance request")
         else:
-            ws.require(previous_stage == "complete",
+            ws.require(False,
                        "An active operation exists; inspect, rescope same-task paths, resume delivery, or supersede for explicit Epoch governance")
     state = {"schema_version": 1, "request": request, "run": ws.digest(request),
-             "stage": "preparation", "input": ws.snapshot(root)}
+             "stage": "declared", "input": ws.snapshot(root)}
     if request.get("kind") == "epoch":
         # Epoch is the explicit force-switch path. Keep source edits, discard
         # only ignored workflow bookkeeping from the previous operation.
         discard_superseded_state(root)
-        state["stage"] = "implementation"
+        state["stage"] = "prepared"
     ws.atomic_json(path, state)
-    if previous is not None and previous.get("stage") in {WAITING_STAGE, "handoff", "complete"}:
+    if previous is not None and previous.get("stage") == WAITING_STAGE:
         clear_rule_state(root)
     # The operation's implementation modules are delivered here, so declaring
     # the request and reading its rules are one call. Preparation remains the
@@ -590,7 +590,7 @@ def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
         validate_request(root, request)
         ws.require(ws.digest(request) != state.get("run"), "Unchanged request uses resume; no replacement is needed")
         updated = {"schema_version": 1, "request": request, "run": ws.digest(request),
-                   "stage": "implementation", "input": ws.snapshot(root),
+                   "stage": "prepared", "input": ws.snapshot(root),
                    "revision_reason": reason}
         discard_superseded_state(root)
         ws.atomic_json(path, updated)
@@ -629,7 +629,7 @@ def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
     validate_request(root, request)
     ws.require(ws.digest(request) != state["run"], "Unchanged request uses resume; no replacement is needed")
     updated = {"schema_version": 1, "request": request, "run": ws.digest(request),
-               "stage": "implementation" if request.get("kind") == "epoch" else "preparation", "input": ws.snapshot(root),
+               "stage": "prepared" if request.get("kind") == "epoch" else "declared", "input": ws.snapshot(root),
                "revision_reason": reason}
     ws.require(expected_state == recovery_token(root, ws.read_json(path)),
                "Recovery input changed during validation; inspect before retrying")
@@ -647,10 +647,12 @@ def load_rules(root: Path, skills: list[str] | None = None, action: str | None =
     validate_state(root, state)
     request = state["request"]
     committed = bool(state.get("commit"))
+    action = action or stage_rules.action_for(request["kind"], state)
+    ws.require(action is not None,
+               "The waiting-for-context stage loads no rule modules; consume its recorded context")
     rules.load(root, request["kind"], ws.oid(root) if committed else request["base_revision"],
                skills=[*request.get("skills", []), *(skills or [])],
-               paths=[] if committed else request["allowed_paths"],
-               action=action or stage_rules.action_for(request["kind"], state))
+               paths=[] if committed else request["allowed_paths"], action=action)
     return inspect(root)
 
 
@@ -659,6 +661,8 @@ def require_rules(root: Path, state: dict[str, Any], action: str | None = None, 
     request = state["request"]
     committed = bool(state.get("commit"))
     action = action or stage_rules.action_for(request["kind"], state)
+    ws.require(action is not None,
+               "The waiting-for-context stage loads no rule modules; consume its recorded context")
     kind = kind or request["kind"]
     loaded = rules.current(root, kind=kind, action=action)
     paths = [] if committed else request["allowed_paths"]
@@ -704,7 +708,7 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
         if record.get("assignment") is not None:
             request["assignment"] = record["assignment"]
         recovered = {"schema_version": 1, "request": request, "run": record["run"],
-                     "commit": revision, "stage": "publication"}
+                     "commit": revision, "stage": "delivered"}
         if record["publication"] == "local" or record["kind"] == "iteration":
             recovered["handoff"] = {"schema_version": 1, "status": WAITING_STAGE,
                                      "source": {"kind": record["kind"], "base_revision": request["base_revision"],
@@ -731,15 +735,15 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
             state["handoff"] = build_handoff(root, state, {})
             state["stage"] = WAITING_STAGE
         else:
-            state["stage"] = "publication"
+            state["stage"] = "delivered"
         ws.atomic_json(path, state)
         clear_committed_transaction(root, candidate)
         return inspect(root)
     ws.require(ws.oid(root) == state["request"]["base_revision"], "Unrelated HEAD change invalidated the execution baseline; obtain a fresh context")
     ws.recover_transaction(root)
     clear_rule_state(root)
-    if state.get("input") != ws.snapshot(root) or state["stage"] in {"evaluation", "delivery"}:
-        state["stage"] = "review"
+    if state.get("input") != ws.snapshot(root) or state["stage"] in {"reviewed", "verified"}:
+        state["stage"] = "declared"
         state.pop("receipt", None)
         state.pop("review", None)
         state["input"] = ws.snapshot(root)
@@ -782,16 +786,16 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     state = ws.read_json(path)
     validate_state(root, state)
     stage, request = state["stage"], state["request"]
-    if event not in {"repair", "handoff"} and not (request.get("kind") == "epoch" and event == "deliver"):
+    if event != "repair" and not (request.get("kind") == "epoch" and event == "deliver"):
         require_rules(root, state, action=stage_rules.EVENT_ACTION[event])
     if event == "prepared":
-        ws.require(stage == "preparation", "prepared requires preparation")
+        ws.require(stage == "declared", "prepared requires the declared stage")
         scope(root, request)
         ws.require(state["input"] == ws.snapshot(root),
                    "Files changed after begin but before preparation; preserve changes and re-review with $main skill (main.py resume)")
-        state["stage"] = "implementation"
+        state["stage"] = "prepared"
     elif event == "review":
-        ws.require(stage in {"implementation", "review", "evaluation", "delivery"}, "Review is only a pre-commit operation")
+        ws.require(stage in PRECOMMIT_STAGES, "Review is only a pre-commit operation")
         scope(root, request)
         reviewed = ws.review(root, payload.get("summary", ""), request["checks"])
         if state.get("review") == reviewed and state.get("receipt") is not None:
@@ -800,7 +804,7 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
             return inspect(root)
         state["review"] = reviewed
         state["input"] = ws.snapshot(root)
-        state["stage"] = "evaluation"
+        state["stage"] = "reviewed"
         state.pop("receipt", None)
         if not request["checks"]:
             receipt = {"schema_version": 3, "attempt": __import__("uuid").uuid4().hex,
@@ -810,22 +814,23 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
             receipt["digest"] = ws.digest(receipt)
             ws.atomic_json(ws.local_path(root, "receipts/" + receipt["digest"] + ".json"), receipt)
             state["receipt"] = receipt
-            state["stage"] = "delivery"
-    elif event == "evaluate":
-        ws.require(stage == "evaluation", "evaluate requires a current parent review")
+            state["stage"] = "verified"
+    elif event == "verify":
+        ws.require(stage == "reviewed", "verify requires a current parent review")
         scope(root, request)
+        preflight(root)
         try:
             if request["kind"] == "batch":
                 ws.validate_acceptance(root)
             state["receipt"] = ws.evaluate(root, request["kind"], request["base_revision"], request["checks"], state["review"])
         except BaseException:
-            state["stage"] = "implementation"
+            state["stage"] = "prepared"
             state.pop("receipt", None)
             ws.atomic_json(path, state)
             raise
-        state["stage"] = "delivery"
+        state["stage"] = "verified"
     elif event == "deliver":
-        if request.get("kind") == "epoch" and stage == "implementation":
+        if request.get("kind") == "epoch" and stage == "prepared":
             # Epoch absorbs the whole current worktree.  The superseded
             # operation's rules, receipt and verification state have no
             # authority at this boundary, so create only a tiny checkpoint
@@ -844,12 +849,12 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
             receipt["digest"] = ws.digest(receipt)
             ws.atomic_json(ws.local_path(root, "receipts/" + receipt["digest"] + ".json"), receipt)
             state["receipt"] = receipt
-            state["stage"] = "delivery"
-            stage = "delivery"
+            state["stage"] = "verified"
+            stage = "verified"
             # commit_guard reloads state from disk; publish the force-switch
             # delivery stage before invoking it.
             ws.atomic_json(path, state)
-        ws.require(stage == "delivery", "deliver requires a reviewed checkpoint")
+        ws.require(stage == "verified", "deliver requires a reviewed checkpoint")
         scope(root, request)
         tree = ws.oid(root, ":")
         ws.commit_guard(root, state["receipt"]["input"]["head"], tree, state["receipt"], kind=request["kind"])
@@ -893,9 +898,9 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
             state["handoff"] = build_handoff(root, state, {})
             state["stage"] = WAITING_STAGE
         else:
-            state["stage"] = "publication"
+            state["stage"] = "delivered"
     elif event == "publish":
-        ws.require(stage == "publication", "publish requires an exact committed delivery")
+        ws.require(stage == "delivered", "publish requires an exact committed delivery")
         commit_record(root, state["commit"], state["run"])
         helper = ROOT / "agent/skills/publish/scripts/push_repository.py"
         result = subprocess.run([sys.executable, "-B", str(helper), "--root", str(root), "push", "--revision", state["commit"]],
@@ -910,19 +915,8 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
         state["context_refresh_required"] = reports[0]["context_refresh_required"]
         state["handoff"] = build_handoff(root, state, {})
         state["stage"] = WAITING_STAGE
-    elif event == "handoff":
-        ws.require(stage in {"handoff", WAITING_STAGE},
-                   "handoff requires delivery and its publication boundary")
-        if stage == WAITING_STAGE:
-            validate_handoff(root, state)
-            if payload:
-                ws.require(payload == {"assignment_request": state["handoff"]["assignment_request"]},
-                           "A waiting handoff is immutable; reuse its exact application request")
-        else:
-            state["handoff"] = build_handoff(root, state, payload)
-            state["stage"] = WAITING_STAGE
     elif event == "repair":
-        ws.require(stage in {"implementation", "review", "evaluation", "delivery"}, "Committed operations recover publication instead of reimplementation")
+        ws.require(stage in PRECOMMIT_STAGES, "Committed operations recover publication instead of reimplementation")
         ws.require(set(payload) <= {"checks"}, "Repair may revise checks only; it preserves scope, baseline, and publication")
         if "checks" in payload:
             checks = payload["checks"]
@@ -939,7 +933,7 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
                            "Repair must not allow additional CTest skips")
             state["request"] = {**request, "checks": checks}
             state["run"] = ws.digest(state["request"])
-        state["stage"] = "implementation"
+        state["stage"] = "prepared"
         state.pop("receipt", None)
         state.pop("review", None)
         # A repair selects implementation again, never a prior review action.
@@ -1012,7 +1006,7 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
         "schema_version": 1,
         "request": request,
         "run": ws.digest(request),
-        "stage": "implementation",
+        "stage": "prepared",
         "input": snapshot,
     }
     ws.atomic_json(path, state)
@@ -1022,7 +1016,7 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
     review_prefix = "Fast-patch: " if kind == "maintenance" else "Slice: "
     review = ws.review(root, review_prefix + objective, checks)
     state["review"] = review
-    state["stage"] = "evaluation"
+    state["stage"] = "reviewed"
     ws.atomic_json(path, state)
 
     # Load verify rules and execute checks via verification engine
@@ -1030,10 +1024,10 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
     try:
         receipt = ws.evaluate(root, kind, base, checks, review)
         state["receipt"] = receipt
-        state["stage"] = "delivery"
+        state["stage"] = "verified"
         ws.atomic_json(path, state)
     except BaseException:
-        state["stage"] = "implementation"
+        state["stage"] = "prepared"
         state.pop("receipt", None)
         ws.atomic_json(path, state)
         raise
@@ -1117,7 +1111,7 @@ def main() -> int:
     loading.add_argument("--skill", action="append", default=[])
     loading.add_argument("--for", dest="rule_action", choices=[x for x in stage_rules.ACTIONS if x != "integration"])
     event = sub.add_parser("step")
-    event.add_argument("event", choices=("prepared", "review", "evaluate", "deliver", "publish", "handoff", "repair"))
+    event.add_argument("event", choices=("prepared", "review", "verify", "deliver", "publish", "repair"))
     payload = event.add_mutually_exclusive_group()
     payload.add_argument("--payload", type=Path)
     payload.add_argument("--payload-json")

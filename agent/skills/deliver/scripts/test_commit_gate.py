@@ -180,7 +180,7 @@ class CommitGateTests(unittest.TestCase):
                           paths=task["allowed_paths"], output=io.StringIO())
         result = self.helper(arguments)
         self.assert_rejected(result, "commit-helper.input-changed")
-        self.assertIn("current $main skill delivery stage", result.stderr)
+        self.assertIn("current $main skill verified stage", result.stderr)
 
     def test_new_request_same_head_rejects_previous_receipt(self) -> None:
         arguments = self.evidence()

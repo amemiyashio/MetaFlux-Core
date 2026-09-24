@@ -18,8 +18,8 @@ user limit or revocation ends that loop. The controller never manufactures a
 branch, worktree, clone, application task or agent context. A Batch close does
 not complete its milestone or advance Epoch.
 
-`main.py step handoff --payload-json '{}'` validates or records the structured
-handoff. A waiting record is immutable and does not run checks, compile, edit
+The boundary record is written by delivery and publication, so no explicit event
+records it; `inspect` validates and reports the structured handoff. A waiting record is immutable and does not run checks, compile, edit
 the repository, change Goal, or schedule external work. A matching
 `main.py begin --request-json ...` consumes it: a batch or iteration context
 requires the exact kind, base and assignment; an application context accepts

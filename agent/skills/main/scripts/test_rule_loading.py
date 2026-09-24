@@ -30,7 +30,7 @@ class RuleLoadingTests(unittest.TestCase):
     def load(self, kind="maintenance", **kwargs):
         self.output = io.StringIO()
         state = ws.read_json(ws.local_path(self.root, "state.json")) if ws.local_path(self.root, "state.json").exists() else {}
-        kwargs.setdefault("action", "implement" if state.get("stage") == "preparation" else "review")
+        kwargs.setdefault("action", "implement" if state.get("stage") == "declared" else "review")
         return rules.load(self.root, kind, self.base, output=self.output, **kwargs)
 
     def test_begin_delivers_bodies_and_a_missing_certificate_still_blocks(self):
@@ -47,7 +47,7 @@ class RuleLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ws.WorkflowError, "Load rule bodies"):
             controller.step(self.root, "prepared", {})
         self.load()
-        self.assertEqual(controller.step(self.root, "prepared", {})["stage"], "implementation")
+        self.assertEqual(controller.step(self.root, "prepared", {})["stage"], "prepared")
 
     def test_repeated_emission_identifies_unchanged_modules(self):
         with contextlib.redirect_stdout(io.StringIO()) as delivered:
@@ -116,7 +116,7 @@ class RuleLoadingTests(unittest.TestCase):
         controller.step(self.root, "review", {"summary": "Review implemented behavior and check plan"})
         # Explicit verification reload keeps the immutable parent's review.
         fixture.load_operation_rules(self.root, action="verify")
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         state = ws.read_json(ws.local_path(self.root, "state.json"))
         evidence = state["receipt"]
         self.assertEqual(evidence["review"]["rules"]["action"], "review")
@@ -139,10 +139,11 @@ class RuleLoadingTests(unittest.TestCase):
         self.assertEqual(repaired["action_card"]["action"], "implement")
         self.assertFalse(repaired["action_card"]["rules_current"])
 
-    def test_waiting_handoff_is_a_stage_action_without_an_implementation_command(self):
-        self.assertEqual(stage_rules.action_for("maintenance", {"stage": "waiting-for-context"}), "handoff")
-        self.assertEqual(stage_rules.DONE["handoff"].split(";")[0],
-                         "The exact next assignment is reused or requested from the application")
+    def test_settled_stage_holds_no_rule_action(self):
+        # A settled operation loads no modules: its next move is its recorded context.
+        self.assertIsNone(stage_rules.action_for("maintenance", {"stage": "waiting-for-context"}))
+        self.assertNotIn("handoff", stage_rules.ACTIONS)
+        self.assertNotIn("handoff", stage_rules.DONE)
 
     def test_boolean_marker_is_not_rule_evidence(self):
         controller.begin(self.root, fixture.request(self.root))
@@ -159,12 +160,12 @@ class RuleLoadingTests(unittest.TestCase):
         path = self.root / "AGENTS.md"
         path.write_text(path.read_text() + "\nUpdated fixture rule.\n")
         with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         self.load()
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         controller.step(self.root, "review", {"summary": "Reviewed changed fixture rule"})
-        self.assertEqual(controller.step(self.root, "evaluate", {})["stage"], "delivery")
+        self.assertEqual(controller.step(self.root, "verify", {})["stage"], "verified")
 
     def test_in_scope_rule_drift_tolerated_only_before_review(self):
         task = fixture.request(self.root)
@@ -276,7 +277,7 @@ class RuleLoadingTests(unittest.TestCase):
         old.unlink()
         fixture.load_operation_rules(self.root)
         controller.step(self.root, "review", {"summary": "Reviewed package creation and removal"})
-        self.assertEqual(controller.step(self.root, "evaluate", {})["stage"], "delivery")
+        self.assertEqual(controller.step(self.root, "verify", {})["stage"], "verified")
 
     def test_specialist_selection_follows_execution_owners(self):
         cases = (
@@ -370,7 +371,7 @@ class RuleLoadingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # begin writes the delivered modules before its action card, exactly as
         # load-rules does; the card is the final output line.
-        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["stage"], "preparation")
+        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["stage"], "declared")
         created = sorted(p.name for p in (self.root / "agent/tmp/main").iterdir())
         self.assertIn("state.json", created)
         self.assertFalse([name for name in created if name.startswith("request")],

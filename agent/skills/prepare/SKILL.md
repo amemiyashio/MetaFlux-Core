@@ -23,8 +23,8 @@ For a new mutation, use these adjacent steps through the clean Nix entry:
    delivers the operation's implementation modules in the same call.
 2. Read those modules completely. Reload with `main.py load-rules --for implement`
    only when the certificate is missing or a rule version changed.
-3. `main.py step prepared`; the card then carries the implementation action and
-   the first edit may proceed.
+3. `main.py step prepared`; the operation reaches the `prepared` stage and the
+   first edit may proceed.
 
 Include necessary source, tests, manifests and canonical summaries in scope.
 Keep existing edits; changes after begin and before prepared invalidate

@@ -108,7 +108,7 @@ def load_operation_rules(root: Path, action: str | None = None) -> None:
     committed = bool(state.get("commit"))
     rules.load(root, task["kind"], ws.oid(root) if committed else task["base_revision"],
                skills=task.get("skills", []), paths=[] if committed else task["allowed_paths"],
-               action=action or ("review" if state["stage"] in {"implementation", "review", "evaluation"} else None),
+               action=action or ("review" if state["stage"] in {"prepared", "reviewed"} else None),
                output=io.StringIO())
 
 
@@ -124,7 +124,7 @@ def commit_operation(root: Path, kind: str = "maintenance") -> str:
     with ws.lock(root):
         load_operation_rules(root)
         controller.step(root, "review", {"summary": "Fixture reviewed against bounded behavior"})
-        controller.step(root, "evaluate", {})
+        controller.step(root, "verify", {})
         load_operation_rules(root, action="deliver")
         ws.git(root, "add", "product.txt", "agent/goal.json", "agent/plan")
         controller.step(root, "deliver", {"agent_tool": "fixture-agent", "message": "Verified fixture delivery"})
@@ -177,9 +177,9 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         controller.step(self.root, "review", {"summary": "Reviewed failure fixture"})
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         observed = controller.inspect(self.root)
-        self.assertEqual(observed["stage"], "implementation")
+        self.assertEqual(observed["stage"], "prepared")
         attempt = observed["evidence"]["verification"]
         self.assertEqual(attempt["request"], ws.read_json(ws.local_path(self.root, "state.json"))["run"])
         self.assertIn(task["objective"], observed["next_operation"])
@@ -202,7 +202,6 @@ class WorkflowScenarios(unittest.TestCase):
         card = controller.inspect(self.root)["action_card"]
         self.assertEqual(card["action"], "recover")
         self.assertIn("original-live-log", card["next_action"])
-        self.assertNotIn("evaluate", card["next_command"])
         load_operation_rules(self.root, action="recover")
         self.assertIsNone(controller.inspect(self.root)["action_card"]["next_command"])
         self.assertEqual(state_path.read_bytes(), before)
@@ -217,7 +216,7 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertFalse(observed["action_card"]["rules_current"])
         self.assertIn("load-rules", observed["action_card"]["next_command"])
         with self.assertRaisesRegex(ws.WorkflowError, "different operation baseline"):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
 
     def test_old_attempt_does_not_redirect_new_objective(self):
         task = request(self.root)
@@ -254,7 +253,7 @@ class WorkflowScenarios(unittest.TestCase):
                                ws.review(self.root, "Review integration input and behavior", plan))
         before = ws.local_path(self.root, "state.json").read_bytes()
         observed = controller.inspect(self.root)
-        self.assertEqual(observed["stage"], "implementation")
+        self.assertEqual(observed["stage"], "prepared")
         self.assertIn(evidence["digest"], observed["next_operation"])
         self.assertEqual(observed["action_card"]["action"], "integration")
         self.assertTrue(observed["action_card"]["rules_current"])
@@ -278,7 +277,7 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         (self.root / "product.txt").write_text("reviewed update\n")
         controller.step(self.root, "review", {"summary": "Review staging recovery behavior"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         load_operation_rules(self.root, action="deliver")
         state_path = ws.local_path(self.root, "state.json")
         self.assertIn("guarded commit", controller.inspect(self.root)["next_operation"])
@@ -314,7 +313,7 @@ class WorkflowScenarios(unittest.TestCase):
             ws.git(self.root, "add", "--", "product.txt")
             with ws.lock(self.root):
                 controller.step(self.root, "deliver", {"agent_tool": "fixture-agent", "message": "Deliver staged content"})
-        self.assertEqual(controller.inspect(self.root)["stage"], "publication")
+        self.assertEqual(controller.inspect(self.root)["stage"], "delivered")
         self.assertEqual(ws.read_json(state_path)["receipt"], evidence)
         self.assertEqual(verification_path.read_bytes(), before_verification)
         self.assertTrue(all(Path(path).read_bytes() == data for path, data in logs.items()))
@@ -324,7 +323,7 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         (self.root / "product.txt").write_text("reviewed update\n")
         controller.step(self.root, "review", {"summary": "Review index isolation"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         load_operation_rules(self.root, action="deliver")
         bad_blob = ws.git(self.root, "hash-object", "-w", "--stdin", data=b"unreviewed staged content\n").decode().strip()
         ws.git(self.root, "update-index", "--cacheinfo", "100644", bad_blob, "product.txt")
@@ -340,7 +339,7 @@ class WorkflowScenarios(unittest.TestCase):
         product = self.root / "product.txt"
         product.write_text("reviewed update\n")
         controller.step(self.root, "review", {"summary": "Review stale content rejection"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         load_operation_rules(self.root, action="deliver")
         for mutation in (lambda: product.write_text("unreviewed update\n"), lambda: product.chmod(0o755)):
             mutation()
@@ -356,16 +355,16 @@ class WorkflowScenarios(unittest.TestCase):
         (self.root / "product.txt").write_text("maintained\n")
         revision = commit_operation(self.root)
         self.assertNotEqual(revision, self.base)
-        self.assertEqual(controller.inspect(self.root)["stage"], "publication")
+        self.assertEqual(controller.inspect(self.root)["stage"], "delivered")
         self.assertEqual((self.root / "agent/goal.json").read_bytes(), goal)
         # Interruption after commit but before updating the cache recovers from Git.
         state = ws.read_json(ws.local_path(self.root, "state.json"))
         state.pop("commit")
-        state["stage"] = "delivery"
+        state["stage"] = "verified"
         ws.atomic_json(ws.local_path(self.root, "state.json"), state)
-        self.assertEqual(controller.recover(self.root)["stage"], "publication")
+        self.assertEqual(controller.recover(self.root)["stage"], "delivered")
         shutil.rmtree(self.root / "agent/tmp")
-        self.assertEqual(controller.recover(self.root, revision)["stage"], "publication")
+        self.assertEqual(controller.recover(self.root, revision)["stage"], "delivered")
         load_operation_rules(self.root)
         real_run = subprocess.run
         calls = []
@@ -383,7 +382,8 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertEqual(state["stage"], "waiting-for-context")
         self.assertEqual(state["handoff"]["status"], "waiting-for-context")
         self.assertEqual(state["handoff"]["required_context"]["kind"], "application")
-        controller.step(self.root, "handoff", {"assignment_request": None})
+        # The boundary record is written by publication; inspection is read-only.
+        self.assertEqual(controller.inspect(self.root)["stage"], "waiting-for-context")
         self.assertEqual(ws.oid(self.root), revision)
 
     def test_delivery_enters_waiting_context_and_matching_batch_resumes(self):
@@ -409,12 +409,12 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertEqual(observed["action_card"]["next_command"][:4], ["python3", "-B", "agent/skills/main/scripts/main.py", "begin"])
         self.assertEqual(observed["action_card"]["next_command"][4], "--request-json")
         before = state_path.read_bytes()
-        controller.step(self.root, "handoff", {})
+        controller.inspect(self.root)
         self.assertEqual(json.loads(state_path.read_text()), json.loads(before.decode()))
 
         next_request = request(self.root, "batch")
         resumed = controller.begin(self.root, next_request)
-        self.assertEqual(resumed["stage"], "preparation")
+        self.assertEqual(resumed["stage"], "declared")
         self.assertFalse("handoff" in ws.read_json(state_path))
 
     def test_batch_begin_defaults_allowed_paths_and_objective(self):
@@ -430,7 +430,7 @@ class WorkflowScenarios(unittest.TestCase):
             "assignment": task["assignment"],
         }
         resumed = controller.begin(self.root, minimal_batch)
-        self.assertEqual(resumed["stage"], "preparation")
+        self.assertEqual(resumed["stage"], "declared")
         state = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(state["request"]["allowed_paths"], ["agent/goal.json"])
         self.assertIn("Integrate", state["request"]["objective"])
@@ -482,7 +482,7 @@ class WorkflowScenarios(unittest.TestCase):
         state["handoff"]["required_context"]["base_revision"] = advanced
         ws.atomic_json(state_path, state)
         resumed = controller.begin(self.root, request(self.root))
-        self.assertEqual(resumed["stage"], "preparation")
+        self.assertEqual(resumed["stage"], "declared")
         self.assertFalse("handoff" in ws.read_json(state_path))
 
     def test_entries_reject_non_regular_filesystem_objects(self):
@@ -499,7 +499,7 @@ class WorkflowScenarios(unittest.TestCase):
         controller.begin(self.root, task)
         prepare(self.root)
         controller.step(self.root, "review", {"summary": "Original check coverage reviewed"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         path = ws.local_path(self.root, "state.json")
         original = ws.read_json(path)
         revised = copy.deepcopy(task["checks"])
@@ -514,9 +514,9 @@ class WorkflowScenarios(unittest.TestCase):
             controller.step(self.root, "review", {"summary": "Old rules must fail"})
         load_operation_rules(self.root)
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         controller.step(self.root, "review", {"summary": "Revised coverage reviewed"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         self.assertNotEqual(ws.read_json(path)["receipt"]["digest"], original["receipt"]["digest"])
         saved = path.read_bytes()
         for invalid in ({"checks": []}, {"checks": [{"id": "replacement", "argv": ["true"]}]},
@@ -562,8 +562,8 @@ class WorkflowScenarios(unittest.TestCase):
         (self.root / "product.txt").write_text("expanded\n")
         controller.step(self.root, "review", {"summary": "Review product and coverage consistency"})
         with self.assertRaisesRegex(ws.WorkflowError, "Required verification failed"):
-            controller.step(self.root, "evaluate", {})
-        self.assertEqual(self.revise(paths=["product.txt", companion])["stage"], "preparation")
+            controller.step(self.root, "verify", {})
+        self.assertEqual(self.revise(paths=["product.txt", companion])["stage"], "declared")
         current = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(current["request"], {**task, "allowed_paths": ["product.txt", companion]})
         self.assertNotIn("review", current)
@@ -607,7 +607,7 @@ class WorkflowScenarios(unittest.TestCase):
         controller.begin(self.root, task)
         prepare(self.root)
         controller.step(self.root, "review", {"summary": "Original candidate"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         old = ws.read_json(ws.local_path(self.root, "state.json"))
         self.revise(paths=[*task["allowed_paths"], "contracts/protocol/companion.txt"])
         for name in ("rules.json", "hook-context.json"):
@@ -617,7 +617,7 @@ class WorkflowScenarios(unittest.TestCase):
         prepare(self.root)
         self.assertIn("runtime-contracts-registry", ws.read_json(ws.local_path(self.root, "rules.json"))["skills"])
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
 
     def test_recovery_token_rejects_stale_index_content_state_and_replay(self):
         task = request(self.root)
@@ -689,7 +689,7 @@ class WorkflowScenarios(unittest.TestCase):
         governance = {**request(self.root, "epoch"), "allowed_paths": ["AGENTS.md", "agent/goal.json"],
                       "confirmation": "User explicitly requested governance"}
         self.revise(request=governance)
-        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
+        self.assertEqual(controller.inspect(self.root)["stage"], "prepared")
         current = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(current["request"], governance)
         self.assertNotIn("assignment", current["request"])
@@ -715,7 +715,7 @@ class WorkflowScenarios(unittest.TestCase):
         # Leave the residual file unstaged to exercise Epoch absorption.
         controller.step(self.root, "review", {"summary": "Review the superseded failed candidate"})
         with self.assertRaisesRegex(ws.WorkflowError, "Required verification failed: old-failure"):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         self.assertEqual(ws.read_json(ws.local_path(self.root, "verification.json"))["status"], "failed")
         ws.local_path(self.root, "rules.json").write_text("{broken rules fixture", encoding="utf-8")
         goal_path = self.root / "agent/goal.json"
@@ -726,7 +726,7 @@ class WorkflowScenarios(unittest.TestCase):
         goal_path.write_text(json.dumps(goal, indent=2) + "\n")
         governance = {**request(self.root, "epoch"), "confirmation": "Explicit Epoch force-switch"}
         self.revise(request=governance)
-        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
+        self.assertEqual(controller.inspect(self.root)["stage"], "prepared")
         self.assertFalse(ws.local_path(self.root, "verification.json").exists())
         self.assertFalse(ws.local_path(self.root, "acceptance.json").exists())
         self.assertFalse((ws.local_path(self.root, "receipts") / "old.json").exists())
@@ -776,7 +776,7 @@ class WorkflowScenarios(unittest.TestCase):
         with patch.object(Path, "unlink", interrupted), self.assertRaises(OSError):
             self.revise(paths=[*task["allowed_paths"], "summary.txt"])
         self.assertEqual(ws.read_json(ws.local_path(self.root, "rules.json")), old)
-        self.assertEqual(controller.inspect(self.root)["stage"], "preparation")
+        self.assertEqual(controller.inspect(self.root)["stage"], "declared")
         with self.assertRaises(ws.WorkflowError):
             controller.step(self.root, "prepared", {})
         prepare(self.root)
@@ -787,7 +787,7 @@ class WorkflowScenarios(unittest.TestCase):
         (self.root / "product.txt").write_text("partial active operation\n")
         governance = {**request(self.root, "epoch"), "confirmation": "Govern"}
         self.revise(request=governance)
-        self.assertEqual(controller.inspect(self.root)["stage"], "implementation")
+        self.assertEqual(controller.inspect(self.root)["stage"], "prepared")
         self.assertEqual(ws.read_json(ws.local_path(self.root, "state.json"))["request"], governance)
 
     def test_stale_head_and_staging_reject_delivery(self):

@@ -167,7 +167,8 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
     ws.exact_commit(root, base_revision)
     state_path = ws.local_path(root, "state.json")
     state = ws.read_json(state_path) if state_path.exists() else {}
-    action = action or stage_rules.action_for(kind, state)
+    # A load before any operation declares one: fall back to the declaration action.
+    action = action or stage_rules.action_for(kind, state) or "prepare"
     ws.require(action in stage_rules.ACTIONS and (action == "integration") == (kind == "integration"),
                "Rule action does not match the workflow")
     selected = required(root, kind, paths, skills, action)

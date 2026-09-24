@@ -217,9 +217,9 @@ set_tests_properties(consumer PROPERTIES DEPENDS producer)
             return original(*args)
 
         with patch.object(verification, "junit_result", side_effect=observe):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         self.assertEqual(len(observations), 1)
-        self.assertEqual(controller.inspect(self.root)["stage"], "delivery")
+        self.assertEqual(controller.inspect(self.root)["stage"], "verified")
         self.assertIn("guarded commit", controller.inspect(self.root)["next_operation"])
         self.assertEqual(len(list(ws.local_path(self.root, "receipts").glob("*.json"))), 1)
 
@@ -274,7 +274,7 @@ set_tests_properties(consumer PROPERTIES DEPENDS producer)
         fixture.prepare(self.root)
         controller.step(self.root, "review", {"summary": "Review strict post-configuration preflight"})
         with self.assertRaisesRegex(ws.WorkflowError, "Repeated CTest coverage"):
-            controller.step(self.root, "evaluate", {})
+            controller.step(self.root, "verify", {})
         observed = controller.inspect(self.root)
         attempt = observed["evidence"]["verification"]
         self.assertEqual(attempt["completed_checks"], 1)
@@ -291,7 +291,7 @@ set_tests_properties(consumer PROPERTIES DEPENDS producer)
         controller.step(self.root, "review", {"summary": "Review interrupted-attempt guidance"})
         with patch.object(verification, "junit_result", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                controller.step(self.root, "evaluate", {})
+                controller.step(self.root, "verify", {})
         path = ws.local_path(self.root, "verification.json")
         value = ws.read_json(path)
         value["status"] = "running"
@@ -310,7 +310,7 @@ set_tests_properties(consumer PROPERTIES DEPENDS producer)
         ws.atomic_json(path, value)
         operation_path = ws.local_path(self.root, "state.json")
         operation = ws.read_json(operation_path)
-        operation["stage"] = "evaluation"
+        operation["stage"] = "reviewed"
         ws.atomic_json(operation_path, operation)
         self.assertIn(value["error"], controller.inspect(self.root)["next_operation"])
 

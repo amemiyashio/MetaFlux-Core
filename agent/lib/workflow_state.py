@@ -444,8 +444,8 @@ def commit_guard(root: Path, expected_head: str, expected_tree: str, receipt: di
     require(state_path.is_file(), "A guarded commit requires an active $main skill delivery")
     state = read_json(state_path)
     require(isinstance(state, dict) and state.get("schema_version") == 1 and
-            state.get("stage") == "delivery" and not state.get("commit"),
-            "A guarded commit requires the current $main skill delivery stage")
+            state.get("stage") == "verified" and not state.get("commit"),
+            "A guarded commit requires the current $main skill verified stage")
     controller.validate_state(root, state)
     request = state["request"]
     require(request["kind"] == kind and request["base_revision"] == expected_head and

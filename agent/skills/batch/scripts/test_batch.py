@@ -60,12 +60,15 @@ class BatchScenarios(unittest.TestCase):
         self.assertEqual(gate.handle(self.root, event("load-rules")), {})
         with contextlib.redirect_stdout(io.StringIO()):
             batch.load_integration_rules(self.root, self.delivery)
-        injected = gate.handle(self.root, event("verify"))["hookSpecificOutput"]
-        self.assertEqual(injected["permissionDecision"], "deny")
-        self.assertIn("MetaFlux action: integration", injected["additionalContext"])
+        # The loader returned the integration bodies in this context's own call,
+        # so the first covered call binds that certificate without re-injecting.
+        self.assertEqual(gate.handle(self.root, event("verify")), {})
         self.assertEqual(ws.read_json(ws.local_path(self.root, "rules.json"))["base_revision"], self.base)
         self.assertNotEqual(self.base, self.tip)
-        self.assertEqual(gate.handle(self.root, event("verify")), {})
+        # A context that did not claim the delivery still receives the bodies.
+        injected = gate.handle(self.root, dict(event("verify"), turn_id="unclaimed-turn"))["hookSpecificOutput"]
+        self.assertEqual(injected["permissionDecision"], "deny")
+        self.assertIn("MetaFlux action: integration", injected["additionalContext"])
         result = batch.verify_delivery(self.root, self.delivery, fixture.checks(), "Review exact combined behavior")
         evidence = ws.read_json(Path(result["receipt"]))
         self.assertEqual(evidence["base_revision"], self.base)
@@ -137,7 +140,7 @@ class BatchScenarios(unittest.TestCase):
         # explicit read-only preflight (even before the next begin).
         state_path = ws.local_path(self.root, "state.json")
         state = ws.read_json(state_path)
-        state["stage"] = "complete"
+        state["stage"] = "delivered"
         ws.atomic_json(state_path, state)
         before_preflight = state_path.read_bytes()
         self.assertIn("checks", controller.preflight(self.root, fixture.checks()))
@@ -286,7 +289,7 @@ class BatchScenarios(unittest.TestCase):
         # sentinel must not execute again, including at guarded delivery.
         fixture.load_operation_rules(self.root)
         controller.step(self.root, "review", {"summary": "Review exact metadata-only transition"})
-        controller.step(self.root, "evaluate", {})
+        controller.step(self.root, "verify", {})
         final = ws.read_json(ws.local_path(self.root, "state.json"))["receipt"]
         self.assertEqual(final["checks"], controller.batch_metadata_checks())
         self.assertEqual(len(final["results"]), 3)
@@ -297,7 +300,7 @@ class BatchScenarios(unittest.TestCase):
         with ws.lock(self.root):
             controller.step(self.root, "deliver", {"agent_tool": "fixture-agent", "message": "Accept metadata only"})
         self.assertEqual(before, marker.stat().st_mtime_ns)
-        self.assertEqual(controller.inspect(self.root)["stage"], "publication")
+        self.assertEqual(controller.inspect(self.root)["stage"], "delivered")
 
     def test_bad_candidate_and_missing_transaction_fail_before_checks(self):
         controller.begin(self.root, fixture.request(self.root, "batch"))
@@ -309,7 +312,7 @@ class BatchScenarios(unittest.TestCase):
                 batch.verify_delivery(self.root, broken, fixture.checks(), "Review")
             controller.step(self.root, "review", {"summary": "Review final transaction"})
             with self.assertRaisesRegex(ws.WorkflowError, "Missing acceptance transaction"):
-                controller.step(self.root, "evaluate", {})
+                controller.step(self.root, "verify", {})
 
     def test_metadata_gate_rejects_source_mode_and_exit_gate_changes(self):
         self.advance()
@@ -343,7 +346,7 @@ class BatchScenarios(unittest.TestCase):
                 controller.step(self.root, "review", {"summary": "Review final gate rejection fixture"})
                 with patch.object(ws, "evaluate", side_effect=AssertionError("final commands started")):
                     with self.assertRaises(ws.WorkflowError):
-                        controller.step(self.root, "evaluate", {})
+                        controller.step(self.root, "verify", {})
                 path.write_bytes(before)
                 path.chmod(0o644)
         batch.check_metadata(self.root)
