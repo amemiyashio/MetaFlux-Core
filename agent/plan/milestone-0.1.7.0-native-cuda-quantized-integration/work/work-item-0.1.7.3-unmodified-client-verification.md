@@ -2,7 +2,7 @@
 id: work-item-0.1.7.3
 delivery: 0.1.7.3
 milestone: milestone-0.1.7.0
-status: Active
+status: Complete
 area: compatibility
 depends_on: [work-item-0.1.7.2]
 updated: 2026-09-24

@@ -1,9 +1,9 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0052",
+  "epoch": "epoch-0053",
   "batch": {
     "id": "batch-0001",
-    "status": "open"
+    "status": "integrated"
   },
   "target": {
     "milestone": "milestone-0.1.7.0",
@@ -28,9 +28,9 @@
     {
       "id": "lane-gpu-client-native-route",
       "work_item": "work-item-0.1.7.3",
-      "iteration": "iteration-0009",
+      "iteration": "iteration-0002",
       "outcome": "An unmodified llama.cpp reaches the GPU through the repository's own ggml backend plugin and carries the Qwen2.5-7B token stream, with no CUDA compatibility layer and no interposition in the execution path; the diagnostic harness then retires.",
-      "status": "planned",
+      "status": "integrated",
       "depends_on": [],
       "acceptance": [
         "An unmodified client lists and uses the repository's backend as a device, with no CUDA library and no interposed symbol in its path.",
