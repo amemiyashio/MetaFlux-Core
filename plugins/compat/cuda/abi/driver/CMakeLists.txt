@@ -143,23 +143,9 @@ find_path(
     /opt/rocm/include
 )
 
-set(kfd_blob_source "${PROJECT_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp")
+include(MetaFluxKfdKernels)
 set(kfd_kernels_c_header "${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
-if(EXISTS "${kfd_blob_source}")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${kfd_blob_source}")
-  file(READ "${kfd_blob_source}" _kfd_blob_text)
-  string(FIND "${_kfd_blob_text}" "g_amdgpu_rdna3_kfd_direct_kernels_hsaco[629984] = {" _idx)
-  if(_idx GREATER -1)
-    string(SUBSTRING "${_kfd_blob_text}" ${_idx} -1 _tail)
-    string(FIND "${_tail}" "{" _brace_idx)
-    math(EXPR _brace_idx "${_brace_idx} + 1")
-    string(SUBSTRING "${_tail}" ${_brace_idx} -1 _tail2)
-    string(FIND "${_tail2}" "};" _end_idx)
-    string(SUBSTRING "${_tail2}" 0 ${_end_idx} _array_bytes)
-    set(_kfd_c_content "#ifndef METAFLUX_CUDA_KFD_KERNELS_BLOB_H\n#define METAFLUX_CUDA_KFD_KERNELS_BLOB_H\n#include <stddef.h>\nstatic const size_t g_kfd_kernels_hsaco_size = 629984;\nstatic const unsigned char g_kfd_kernels_hsaco[629984] = {${_array_bytes}};\n#endif\n")
-    metaflux_write_if_different("${kfd_kernels_c_header}" "${_kfd_c_content}")
-  endif()
-endif()
+metaflux_embed_kfd_kernels("${kfd_kernels_c_header}")
 
 add_library(
   metaflux_cuda_provider

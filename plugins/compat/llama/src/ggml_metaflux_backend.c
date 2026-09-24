@@ -23,6 +23,9 @@
 
 #include "ggml-backend-impl.h"
 
+#include "kfd_driver_bridge.h"
+
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,207 @@
 #define METAFLUX_BACKEND_NAME "MetaFlux"
 #define METAFLUX_DEVICE_NAME  "MetaFlux0"
 #define METAFLUX_DEVICE_DESC  "MetaFlux direct KFD execution on gfx1103"
+
+/* -------------------------------------------------------------- execution */
+
+/* The bridge owns the device queue and the kernel code object; a client process
+ * brings it up once and every node the backend claims runs through it. Nothing
+ * here is CUDA: the bridge talks to /dev/kfd directly. */
+static int metaflux_bridge_state = -1; /* -1 unknown, 1 up, 0 unavailable */
+
+static bool metaflux_bridge_up(void) {
+    if (metaflux_bridge_state < 0) {
+        metaflux_bridge_state = (mf_kfd_bridge_init() == 0) ? 1 : 0;
+        if (metaflux_bridge_state == 0) {
+            fprintf(stderr, "MetaFlux backend: the KFD bridge is unavailable, so no operator is "
+                            "claimed and the client keeps the graph where it is\n");
+        }
+    }
+    return metaflux_bridge_state == 1;
+}
+
+/* A device address for a client tensor. The bridge pins the range once and
+ * caches it by (pointer, length), so a tensor reused by every graph execution
+ * is registered once. */
+static bool metaflux_tensor_address(const struct ggml_tensor * tensor, uint64_t * out_va) {
+    if (tensor == NULL || tensor->data == NULL || out_va == NULL) {
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(tensor);
+    if (bytes == 0) {
+        return false;
+    }
+    return mf_kfd_bridge_register_host_range(tensor->data, bytes, out_va) == 0;
+}
+
+static float metaflux_op_param_f32(const struct ggml_tensor * node, int index) {
+    float value = 0.0f;
+    memcpy(&value, &node->op_params[index], sizeof(value));
+    return value;
+}
+
+/* A unit norm weight, allocated once per hidden size, for the RMSNorm nodes the
+ * client builds without one. */
+static bool metaflux_unit_weight(uint32_t hidden, uint64_t * out_va) {
+    static uint64_t cached_va = 0;
+    static uint32_t cached_hidden = 0;
+    if (cached_va != 0 && cached_hidden == hidden) {
+        *out_va = cached_va;
+        return true;
+    }
+    void * cpu = NULL;
+    uint64_t va = 0;
+    if (mf_kfd_bridge_alloc((size_t) hidden * sizeof(float), &cpu, &va) != 0) {
+        return false;
+    }
+    float * values = (float *) cpu;
+    for (uint32_t i = 0; i < hidden; ++i) {
+        values[i] = 1.0f;
+    }
+    cached_va = va;
+    cached_hidden = hidden;
+    *out_va = va;
+    return true;
+}
+
+/* RMSNorm over contiguous rows of an F32 tensor, as the repository's kernel
+ * implements it. */
+static bool metaflux_norm_shape(const struct ggml_tensor * node, uint32_t * rows, uint32_t * hidden,
+                               float * eps) {
+    if (node == NULL || node->op != GGML_OP_RMS_NORM || node->src[0] == NULL) {
+        return false;
+    }
+    const struct ggml_tensor * x = node->src[0];
+    const struct ggml_tensor * gamma = node->src[1];
+    if (node->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x->ne[0] <= 0 || x->ne[1] <= 0 || node->ne[0] != x->ne[0] || node->ne[1] != x->ne[1] ||
+        node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    if (gamma != NULL && (gamma->type != GGML_TYPE_F32 || gamma->ne[0] != x->ne[0] || gamma->ne[1] != 1)) {
+        return false;
+    }
+    if ((size_t) x->nb[1] != (size_t) x->ne[0] * sizeof(float) ||
+        (size_t) node->nb[1] != (size_t) node->ne[0] * sizeof(float)) {
+        return false;
+    }
+    *rows = (uint32_t) x->ne[1];
+    *hidden = (uint32_t) x->ne[0];
+    *eps = metaflux_op_param_f32(node, 0);
+    return true;
+}
+
+/* Elementwise add or multiply over three identically shaped contiguous tensors. */
+static bool metaflux_elementwise_shape(const struct ggml_tensor * node, uint32_t * elements) {
+    if (node == NULL || (node->op != GGML_OP_ADD && node->op != GGML_OP_MUL) || node->src[0] == NULL ||
+        node->src[1] == NULL) {
+        return false;
+    }
+    const struct ggml_tensor * a = node->src[0];
+    const struct ggml_tensor * b = node->src[1];
+    if (node->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || node->ne[0] != a->ne[0] || node->ne[1] != a->ne[1] ||
+        a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) a->ne[0] * sizeof(float);
+    if ((size_t) a->nb[1] != row_bytes || (size_t) b->nb[1] != row_bytes ||
+        (size_t) node->nb[1] != row_bytes) {
+        return false;
+    }
+    if (node->data == NULL || a->data == NULL || b->data == NULL) {
+        return false;
+    }
+    /* A single flat pass reads element i then writes element i, so overlapping
+     * buffers are only safe when the destination shares an operand's address. */
+    const size_t bytes = row_bytes * (size_t) a->ne[1];
+    const bool overlap_ok =
+        (node->data == a->data || node->data == b->data)
+            ? true
+            : ((const char *) node->data + bytes <= (const char *) a->data ||
+               (const char *) a->data + bytes <= (const char *) node->data) &&
+              ((const char *) node->data + bytes <= (const char *) b->data ||
+               (const char *) b->data + bytes <= (const char *) node->data) &&
+              ((const char *) a->data + bytes <= (const char *) b->data ||
+               (const char *) b->data + bytes <= (const char *) a->data);
+    if (!overlap_ok) {
+        return false;
+    }
+    *elements = (uint32_t) (a->ne[0] * a->ne[1]);
+    return true;
+}
+
+static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
+    uint32_t rows = 0, hidden = 0;
+    float eps = 0.0f;
+    if (!metaflux_norm_shape(node, &rows, &hidden, &eps)) {
+        return false;
+    }
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
+    if (kernel == 0) {
+        return false;
+    }
+    struct {
+        uint64_t y;
+        uint64_t x;
+        uint64_t gamma;
+        uint32_t rows;
+        uint32_t hidden;
+        float eps;
+        uint32_t pad;
+    } args;
+    memset(&args, 0, sizeof(args));
+    if (!metaflux_tensor_address(node, &args.y) || !metaflux_tensor_address(node->src[0], &args.x)) {
+        return false;
+    }
+    if (node->src[1] != NULL) {
+        if (!metaflux_tensor_address(node->src[1], &args.gamma)) {
+            return false;
+        }
+    } else if (!metaflux_unit_weight(hidden, &args.gamma)) {
+        return false;
+    }
+    args.rows = rows;
+    args.hidden = hidden;
+    args.eps = eps;
+    const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
+    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), rows * 256U, 1U, 1U, 256U, 1U, 1U, lds,
+                                       1) != 0;
+}
+
+static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
+    uint32_t elements = 0;
+    if (!metaflux_elementwise_shape(node, &elements) || elements == 0) {
+        return false;
+    }
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object(
+        node->op == GGML_OP_ADD ? "elementwise_add_f32" : "elementwise_mul_f32");
+    if (kernel == 0) {
+        return false;
+    }
+    struct {
+        uint64_t c;
+        uint64_t a;
+        uint64_t b;
+        uint32_t n;
+        uint32_t pad;
+    } args;
+    memset(&args, 0, sizeof(args));
+    if (!metaflux_tensor_address(node, &args.c) || !metaflux_tensor_address(node->src[0], &args.a) ||
+        !metaflux_tensor_address(node->src[1], &args.b)) {
+        return false;
+    }
+    args.n = elements;
+    /* Four elements per workitem, rounded up so a tail is never dropped. */
+    const uint32_t quads = (elements + 3U) / 4U;
+    const uint32_t groups = (quads + 255U) / 256U;
+    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U,
+                                       1) != 0;
+}
 
 /* ------------------------------------------------------------------ device */
 
@@ -90,9 +294,14 @@ static ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);
 
 static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     (void) dev;
-    (void) op;
-    /* No family is claimed yet, so the client keeps every node where it is. */
-    return false;
+    if (!metaflux_bridge_up()) {
+        return false;
+    }
+    /* Claim exactly what the dispatch below executes, so the client only routes
+     * nodes this backend can actually run. */
+    uint32_t rows = 0, hidden = 0, elements = 0;
+    float eps = 0.0f;
+    return metaflux_norm_shape(op, &rows, &hidden, &eps) || metaflux_elementwise_shape(op, &elements);
 }
 
 static bool metaflux_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -150,7 +359,12 @@ static bool metaflux_buft_is_host(ggml_backend_buffer_type_t buft) {
 /* ---------------------------------------------------------------- buffers */
 
 static void metaflux_buffer_free(ggml_backend_buffer_t buffer) {
-    free(buffer->context);
+    if (buffer->context == NULL) {
+        return;
+    }
+    if (mf_kfd_bridge_free(buffer->context, buffer->size) != 0) {
+        free(buffer->context);
+    }
 }
 
 static void * metaflux_buffer_base(ggml_backend_buffer_t buffer) {
@@ -200,8 +414,18 @@ static const struct ggml_backend_buffer_i metaflux_buffer_iface = {
 };
 
 static ggml_backend_buffer_t metaflux_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
     void * base = NULL;
-    if (size == 0 || posix_memalign(&base, 4096, size) != 0) {
+    uint64_t va = 0;
+    /* The bridge's arena is host memory the device can address, so a tensor in
+     * this buffer is readable by a kernel without a copy. */
+    if (metaflux_bridge_up() && mf_kfd_bridge_alloc(size, &base, &va) == 0) {
+        memset(base, 0, size);
+        return ggml_backend_buffer_init(buft, metaflux_buffer_iface, base, size);
+    }
+    if (posix_memalign(&base, 4096, size) != 0) {
         return NULL;
     }
     memset(base, 0, size);
@@ -238,10 +462,20 @@ static void metaflux_backend_free(ggml_backend_t backend) {
 
 static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     (void) backend;
-    (void) cgraph;
-    /* Unreachable while no operator is claimed: the client only routes a graph
-     * to this backend for nodes that supports_op accepted. */
-    return GGML_STATUS_FAILED;
+    if (!metaflux_bridge_up()) {
+        return GGML_STATUS_FAILED;
+    }
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    for (int i = 0; i < n_nodes; ++i) {
+        struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node)) {
+            continue;
+        }
+        /* The client routed a node this backend does not execute. Saying so is
+         * the honest answer: silence would leave the tensor stale. */
+        return GGML_STATUS_FAILED;
+    }
+    return GGML_STATUS_SUCCESS;
 }
 
 static const struct ggml_backend_i metaflux_backend_iface = {

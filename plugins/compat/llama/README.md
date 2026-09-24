@@ -36,12 +36,44 @@ and `materialize_client_headers.py` fetches and verifies it. The module resolves
 ggml's ABI from the client's own `libggml-base.so` rather than carrying a second
 copy of it.
 
+## What it executes
+
+The module brings the repository's KFD bridge up inside the process that loads
+it (nothing here is CUDA; the bridge talks to `/dev/kfd` directly), embeds the
+tracked kernel code object, and claims exactly the operators it can dispatch:
+
+- **RMSNorm** over contiguous F32 rows, through the repository's `rmsnorm_f32`.
+- **Elementwise add and multiply** over three identically shaped contiguous F32
+  tensors, through `elementwise_add_f32` and `elementwise_mul_f32`. A node whose
+  operands overlap with an offset is refused rather than dispatched.
+
+Tensors live in the bridge's arena, which the device can address, so a kernel
+reads a client tensor without a copy. `supports_op` accepts what the dispatch
+executes and nothing else, so the client only routes nodes this backend can
+actually run; a node that arrives anyway makes the graph report failure instead
+of leaving the tensor stale.
+
+`tests/backend_parity.c` is the verification vehicle: `build.sh` compiles it and
+runs it after the module, and it loads the module the way the client does
+(dlopen, then `ggml_backend_init`), takes the registered device, allocates
+tensors in this backend's buffer type and computes a norm → multiply → add graph
+through the client's own ggml API. It compares against the same arithmetic
+written out independently, and reports both bounds, because a value that lands
+near zero through cancellation says nothing about the reduction:
+
+```text
+backend_parity: 2048 elements, worst absolute 4.768e-07 (want 2.63429 got 2.63429)
+backend_parity: row 0 scale device 2.4739325 host 2.47393274 (relative 9.64e-08)
+backend_parity: PASS
+```
+
 ## Scope
 
-Today the module registers the device, reports its properties and provides a
-buffer type whose allocations are page-aligned host ranges. It claims no
-operator, so the client keeps every node where it is and the run above is the
-client's own CPU path.
+The remaining operator families — the matmul that carries the model's weights,
+and the rotation, gated-linear-unit and attention families — arrive along this
+same route, each verified before it is claimed; the dispatch the diagnostic
+interposition harness prototypes under `benchmark/llama.cpp/` moves here, and
+that harness retires once this route carries the verified token stream.
 
 Operator execution arrives along this route family by family, each verified
 against the reference arithmetic before it is claimed: the dispatch the

@@ -95,12 +95,25 @@ compares the module's backend `api_version` with its own constant and refuses a
 module built from a different revision; it resolves ggml's ABI from the client's
 own `libggml-base.so`.
 
-The module registers the device, its properties and a buffer type today, and
-claims no operator, so the run above is still the client's own CPU path. The
-remaining work of this criterion is the dispatch: the operator families move here
-from the diagnostic harness one at a time, each verified against the reference
-arithmetic before it is claimed, and the harness retires once this route carries
-the verified token stream.
+The module now executes as well as registers. It brings the repository's KFD
+bridge up inside the process that loads it, embeds the tracked kernel code
+object, allocates tensors in the bridge's device arena so a kernel reads a client
+tensor without a copy, and claims the RMSNorm and elementwise families through
+`rmsnorm_f32`, `elementwise_add_f32` and `elementwise_mul_f32`;
+`supports_op` accepts exactly what the dispatch executes, and a node that arrives
+without being claimed makes the graph report failure rather than leaving a stale
+tensor.
+
+`plugins/compat/llama/tests/backend_parity.c` verifies it through the client's own
+API: it loads the module the way the client does, takes the registered device,
+allocates tensors in this backend's buffer type, computes a norm - multiply - add
+graph and compares against the same arithmetic written out independently.
+Measured: worst absolute difference 4.768e-07 over 2048 elements, and the
+device's own scale for a row matches the host's to 9.64e-08, which is a different
+reduction order rather than different arithmetic. The harness's dispatch moved
+here for these families; the remaining families - the matmul carrying the model's
+weights, and the rotation, gated-linear-unit and attention families - follow the
+same route, and the harness retires once it carries the verified token stream.
 
 ## Native Client Route Investigation
 

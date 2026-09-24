@@ -33,7 +33,8 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
   -DMETAFLUX_LLAMA_CPP_SOURCE="${SOURCE_DIR}" \
   -DMETAFLUX_LLAMA_CPP_LIBRARY="${CLIENT_LIB}" \
   > "${BUILD_DIR}/configure.log" 2>&1
-cmake --build "${BUILD_DIR}" --target metaflux_ggml_backend -j "$(nproc)" 2>&1 | tail -4
+cmake --build "${BUILD_DIR}" --target metaflux_ggml_backend metaflux_ggml_backend_parity \
+  -j "$(nproc)" 2>&1 | tail -4
 
 MODULE="$(find "${BUILD_DIR}" -name 'libggml-metaflux.so' | head -1)"
 if [[ -z "${MODULE}" ]]; then
@@ -42,3 +43,8 @@ if [[ -z "${MODULE}" ]]; then
 fi
 ls -la "${MODULE}"
 echo "llama-backend-build: module ${MODULE}"
+
+# The parity test loads the module the way the client does and compares what the
+# device produced against the same arithmetic written out independently.
+PARITY="$(find "${BUILD_DIR}" -name 'metaflux_ggml_backend_parity' -type f | head -1)"
+"${PARITY}" "${MODULE}"
