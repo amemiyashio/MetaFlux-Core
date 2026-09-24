@@ -337,6 +337,40 @@ def context_key(event: dict[str, Any]) -> str:
     return ws.digest(["metaflux-rule-context-v1", *values, event.get("agent_id")])
 
 
+def claim_delivery(root: Path, event: dict[str, Any]) -> None:
+    """Record that this context is about to run a delivering controller call.
+
+    A context the host cannot identify makes no claim, and the write path then
+    injects as before.
+    """
+    try:
+        key = context_key(event)
+    except (ws.WorkflowError, OSError, ValueError, KeyError):
+        return
+    ws.atomic_json(ws.delivery_claim_path(root), {"schema_version": 1, "context": key})
+
+
+def delivery_claim(root: Path, key: str) -> bool:
+    """True when this context claimed a call that wrote the loaded certificate.
+
+    The claim is written immediately before a delivering controller command runs,
+    so a certificate written at or after that claim came back in the same call's
+    result. A missing claim, another context's claim, or a certificate older than
+    the claim all report False: injection stays the conservative default.
+    """
+    claim = ws.delivery_claim_path(root)
+    rules_path = ws.local_path(root, "rules.json")
+    if not claim.is_file() or not rules_path.is_file():
+        return False
+    try:
+        document = ws.read_json(claim)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(document, dict) or document.get("context") != key:
+        return False
+    return rules_path.stat().st_mtime >= claim.stat().st_mtime
+
+
 def result(reason: str | None = None, context: str | None = None) -> dict[str, Any]:
     if reason is None and context is None:
         return {}
@@ -396,6 +430,12 @@ def ensure_rules(root: Path, event: dict[str, Any], state: dict[str, Any], actio
     expected = {"schema_version": 1, "context": key, "run": state["run"], "rules": certificate.get("digest")}
     if valid and binding == expected:
         return None
+    if valid and delivery_claim(root, key):
+        # This context claimed the controller call that wrote this certificate,
+        # so it already received the bodies in that call's result: bind without
+        # a second injection. Any doubt falls through to the injection below.
+        ws.atomic_json(binding_path, expected)
+        return None
     body = ContextBuffer()
     # This gate exists to place the bodies in the current tool context, so it
     # always asks for full text: the run-scoped emission ledger must never
@@ -419,11 +459,13 @@ def lifecycle(root: Path, event: dict[str, Any]) -> dict[str, Any]:
             state = ws.read_json(state_path)
             if (state.get("request", {}).get("kind") in {"maintenance", "iteration", "batch", "epoch"}
                     and state.get("stage") in {"preparation", "implementation", "review", "evaluation", "delivery", "publication", "handoff", "waiting-for-context"}):
-                # The context lost whatever it had read, so the binding and the
-                # emission ledger are both invalid: the next write reloads
-                # complete bodies instead of trusting an earlier delivery.
+                # The context lost whatever it had read, so the binding, the
+                # emission ledger and the delivery claim are all invalid: the
+                # next write reloads complete bodies instead of trusting an
+                # earlier delivery.
                 for invalidated in ("hook-context.json", rule_loading.LEDGER):
                     ws.local_path(root, invalidated).unlink(missing_ok=True)
+                ws.delivery_claim_path(root).unlink(missing_ok=True)
         return {"systemMessage": "MetaFlux context compacted. The next repository write reloads current rules; task and publication state are preserved."}
     return {}
 
@@ -439,9 +481,14 @@ def pre_tool(root: Path, event: dict[str, Any]) -> dict[str, Any]:
     if op.kind == "bootstrap" or (op.kind == "controller" and op.action in {"inspect", "preflight", "begin", "load-rules", "resume", "rescope", "supersede"}):
         # These exact parsers own bootstrap/recovery validation; no general
         # shell compound receives this exception.
+        if op.kind == "controller" and op.action in {"begin", "load-rules"}:
+            # These commands deliver rule bodies into their own result, so this
+            # context's first covered write needs no second injection.
+            claim_delivery(root, event)
         return {}
     if op.kind == "integration" and op.action == "load-rules":
         # This exact parser checks the delivery/context and owns body emission.
+        claim_delivery(root, event)
         return {}
     ws.require(op.kind != "ungoverned-git", "Use $main skill with main.py step deliver or main.py step publish and the guarded helpers")
     state_path = ws.local_path(root, "state.json")

@@ -139,6 +139,21 @@ def local_path(root: Path, name: str) -> Path:
     return root / "agent/tmp/main" / name
 
 
+def git_common_dir(root: Path) -> Path:
+    return Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+
+
+def delivery_claim_path(root: Path) -> Path:
+    """Hook bookkeeping for one claimed rule delivery.
+
+    It lives with the workflow lock in the Git directory rather than in the
+    operation's ignored state, because the covered-write hook's bootstrap paths
+    must create no operation state. The claim is self-invalidating: it is only
+    honoured while the loaded certificate is at least as new as the claim.
+    """
+    return git_common_dir(root) / "metaflux-delivery-claim.json"
+
+
 def atomic_json(path: Path, document: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=path.parent)

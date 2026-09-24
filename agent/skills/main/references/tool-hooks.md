@@ -29,7 +29,12 @@ context, it calls the shared rule loader, returns the full bodies as
 `hookSpecificOutput.additionalContext`, and denies that invocation. This gate
 always requests complete bodies: the run-scoped emission ledger that lets a
 later action identify unchanged modules must never be able to satisfy a tool
-context that lost the earlier delivery. The next
+context that lost the earlier delivery. A context that claimed the delivering
+call — the hook records that claim in the Git directory immediately before
+`begin`, `load-rules` or the Batch loader runs — binds that call's certificate
+without a second injection, because those bodies arrived in the same call's
+result. Another context's claim, a missing claim, or a certificate older than
+the claim all still receive the full bodies. The next
 invocation revalidates those facts. `rules.json` records the emitted bodies and
 versions. One ignored `agent/tmp/main/hook-context.json` binds their digest and
 the operation digest to an irreversible context digest. It stores no raw

@@ -26,8 +26,13 @@ Loading review rules prepares the parent review surface but does not select the
 review action or start evaluation. The implementation action remains active
 until the parent records an explicit `step review` conclusion for a coherent
 slice; focused checks during that interval address named uncertainties only.
-The action selector does not advance state, permit an illegal event or confer
-authorization. The controller validates the actual event separately.
+Because one certificate slot serves the operation, a card reports the action
+whose modules that slot actually holds: while the state is implementation and
+the loaded certificate is the review one, the card reports the review action as
+current and advises no reload, which would displace the certificate that
+`step review` needs. The action selector does not advance state, permit an
+illegal event or confer authorization. The controller validates the actual event
+separately.
 
 The schema-2 rule certificate binds action, workflow, request/run, full HEAD,
 operation or integration base, selected skills and exact module modes/blobs.

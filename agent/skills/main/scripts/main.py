@@ -40,6 +40,13 @@ PRECOMMIT_STAGES = {"preparation", "implementation", "review", "evaluation", "de
 # where the operation is rather than from which modules its action reads.
 STAGE_TRANSITIONS = {"preparation": "prepared", "evaluation": "evaluate", "publication": "publish"}
 
+# The actions a card may report as current for one stage: the stage's own action,
+# plus the next documented move whose modules a parent loads first. Review rules
+# are loaded while the state is still implementation, and one certificate slot
+# then holds them, so reporting only the stage's action used to advise a reload
+# that displaced the review certificate.
+CARD_CANDIDATE_ACTIONS = {"implementation": ("implement", "review")}
+
 NEXT = {"preparation": "identify the requested behavior, affected owners and supplied context; load rules and prepare",
         "implementation": "complete the requested behavior, then obtain parent review",
         "review": "parent reviews the behavior change, reachable boundaries and covering check plan",
@@ -218,7 +225,25 @@ def operation_condition(root: Path, state: dict | None, attempt: dict | None) ->
             return "metadata"
         if current and attempt.get("kind") == "integration" and attempt.get("status") == "passed":
             return "integrated" if attempt["input"] == ws.snapshot(root) else "changed-integration"
+    if stage == "implementation" and review_ready(root, state):
+        return "review-ready"
     return "ordinary"
+
+
+def review_ready(root: Path, state: dict[str, Any]) -> bool:
+    """True when the loaded certificate covers the parent's review action.
+
+    One certificate slot serves the operation, so loading review rules while the
+    state is still implementation replaces the implementation certificate. That
+    is a documented, legitimate state, so a card reports the readiness instead of
+    advising a reload that would displace the certificate review needs.
+    """
+    try:
+        certificate = rules.current(root, kind=state["request"]["kind"])
+    except (ws.WorkflowError, OSError, ValueError, KeyError):
+        return False
+    return rules.covers(certificate, "review") and not rules.covers(
+        certificate, stage_rules.action_for(state["request"]["kind"], state))
 
 
 def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> str:
@@ -249,6 +274,10 @@ def operation_guidance(root: Path, state: dict | None, attempt: dict | None) -> 
                 "; advance revalidates the exact delivery and evidence")
     if condition == "changed-integration":
         return "the integrated content changed; finish the repair and review the changed tree before fresh integration checks"
+    if condition == "review-ready":
+        return ("review " + task["objective"] + ": the review and verification modules are loaded for this "
+                "operation; record the parent conclusion and its covering plan with step review, or reload "
+                "--for implement to keep editing")
     if state["stage"] == "implementation":
         return ("implement " + task["objective"] +
                 "; complete its observable behavior before parent review; use focused checks only to resolve a specific uncertainty")
@@ -342,16 +371,24 @@ def action_card(root: Path, state: dict | None, attempt: dict | None, next_opera
     paths = [] if (state or {}).get("commit") else task.get("allowed_paths", [])
     if action == "integration":
         paths = changed_paths(root, attempt["base_revision"])
+    # Report the action whose modules this operation actually holds: the action
+    # already selected, or the sibling a parent loaded ahead of its documented
+    # move. Integration keeps its single composed action.
+    loaded = False
+    candidates = [action]
+    if state:
+        if action != "integration":
+            candidates += [name for name in CARD_CANDIDATE_ACTIONS.get(state["stage"], ()) if name != action]
+        for candidate in candidates:
+            try:
+                require_rules(root, state, action=candidate, kind=card_kind,
+                              base_revision=attempt["base_revision"] if candidate == "integration" else None)
+            except (ws.WorkflowError, OSError, ValueError, KeyError):
+                continue
+            action, loaded = candidate, True
+            break
     selected = rules.required(root, card_kind, paths, task.get("skills", []), action)
     reads = rules.rule_paths(root, selected, action, card_kind)
-    loaded = False
-    if state:
-        try:
-            certificate = require_rules(root, state, action=action, kind=card_kind,
-                                        base_revision=attempt["base_revision"] if action == "integration" else None)
-            loaded = set(reads) <= set(certificate["files"])
-        except (ws.WorkflowError, OSError, ValueError, KeyError):
-            pass
     executable = ["python3", "-B", "agent/skills/main/scripts/main.py"]
     command = None
     if state:
@@ -513,12 +550,13 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
 def clear_rule_state(root: Path) -> None:
     """Drop loaded-rule evidence so the next action reloads complete bodies.
 
-    The loaded-rule receipt, the hook's context binding and the run-scoped
-    emission ledger are one fact: which bodies this operation has delivered.
-    Nothing may clear one of them alone.
+    The loaded-rule receipt, the hook's context binding, the hook's delivery
+    claim and the run-scoped emission ledger are one fact: which bodies this
+    operation has delivered. Nothing may clear one of them alone.
     """
     for name in ("rules.json", "hook-context.json", rules.LEDGER):
         ws.local_path(root, name).unlink(missing_ok=True)
+    ws.delivery_claim_path(root).unlink(missing_ok=True)
 
 
 def discard_superseded_state(root: Path) -> None:

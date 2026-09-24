@@ -215,6 +215,31 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertFalse(ws.local_path(self.root, "hook-context.json").exists())
         self.assertIn("additionalContext", self.denied(self.event()))
 
+    def test_delivering_controller_call_satisfies_the_binding(self) -> None:
+        self.activate()
+        # The hook claims the delivering call; the controller writes the
+        # certificate it returns in that same call's result.
+        self.assertEqual(self.invoke(self.controller("load-rules")), {})
+        with contextlib.redirect_stdout(io.StringIO()):
+            gate.controller.load_rules(self.root)
+        self.assertFalse(ws.local_path(self.root, "hook-context.json").exists())
+        # The first covered write binds that certificate without a second
+        # injection of the same bodies.
+        self.assertEqual(self.invoke(self.event()), {})
+        self.assertTrue(ws.local_path(self.root, "hook-context.json").exists())
+
+    def test_unclaimed_or_foreign_context_still_receives_the_bodies(self) -> None:
+        self.activate()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gate.controller.load_rules(self.root)
+        # No claim: the certificate was written by nobody's delivering call.
+        self.assertIn("additionalContext", self.denied(self.event()))
+        # Another context's claim never covers this context.
+        ws.atomic_json(ws.delivery_claim_path(self.root),
+                       {"schema_version": 1, "context": "some-other-context"})
+        ws.local_path(self.root, "hook-context.json").unlink(missing_ok=True)
+        self.assertIn("additionalContext", self.denied(self.event()))
+
     def test_compaction_invalidates_the_emission_ledger(self) -> None:
         self.activate()
         self.prime()
