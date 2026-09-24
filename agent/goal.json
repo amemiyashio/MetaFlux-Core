@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0054",
+  "epoch": "epoch-0055",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -9,20 +9,20 @@
     "milestone": "milestone-0.1.8.0",
     "work_item": "work-item-0.1.8.1"
   },
-  "objective": "Deliver the v0.1.8 stable-compatibility release: an explicit public compatibility surface, a proven upgrade path, reproducible no-Nix packages, and regression closure for every accepted v0.x release, including the milestone-0.1.4.0 client and execution corpus.",
+  "objective": "Deliver the v0.1.8 high-throughput serving and macro-fusion execution pipeline: vectorized RDNA3 bit-unpacking, SwiGLU DRAM-eliminating macro-fusion, chained AQL queue submission, and decode throughput scaling towards DDR5 bus saturation (>50 tokens/s).",
   "references": [],
   "lanes": [
     {
-      "id": "lane-stable-release-qualification",
+      "id": "lane-macro-fusion-serving",
       "work_item": "work-item-0.1.8.1",
       "iteration": "iteration-0001",
-      "outcome": "Stable compatibility manifest is frozen, reproducible .deb and .rpm packages are generated without Nix runtime dependencies, and the v0.1.8 public C ABI is verified against the cumulative product line.",
+      "outcome": "Vectorized W4A16 unpacking, SwiGLU macro-fusion kernel, and chained AQL submission are integrated into the direct serving route with end-to-end decode scaling beyond 50 tokens/s.",
       "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "The v0.1.8 stable public compatibility surface (C APIs, CLI, configuration, cache schemas) and 12-month deprecation policy are frozen.",
-        "Reproducible .deb, .rpm, and standalone tar packages build from clean Git revisions with zero Nix runtime dependencies.",
-        "Cumulative regression closure passes for all accepted v0.x releases, including the milestone-0.1.4.0 PyTorch CUDA client corpus."
+        "gemv_w4a16 uses RDNA3 vector bit-unpacking and in-register scaling.",
+        "SwiGLU macro-fusion executes on gfx1103 with zero intermediate DRAM roundtrips.",
+        "End-to-end token generation on AMD Radeon 780M scales beyond the 17.8 tokens/s software bottleneck towards memory bus saturation."
       ]
     }
   ]

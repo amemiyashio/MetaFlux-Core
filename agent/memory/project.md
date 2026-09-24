@@ -42,13 +42,13 @@ quantized compute & memory-bandwidth acceleration (milestone-0.1.6.0), and
 full-GPU transparent execution on the Radeon 780M (milestone-0.1.7.0) are
 all delivered with evidence recorded beside their work items.
 
-The current active mainline is milestone-0.1.8.0 / `v0.1.8`: Stable Compatibility Release
-Qualification. It delivers an explicit public compatibility surface, a proven upgrade path,
-reproducible no-Nix packages, and regression closure for every accepted v0.x release,
-including the milestone-0.1.4.0 client and execution corpus.
+The current active mainline is milestone-0.1.8.0 / `v0.1.8`: High-Throughput Serving & Macro-Fusion
+Execution Pipeline. It delivers vectorized RDNA3 bit-unpacking (`v_perm_b32`), on-chip SwiGLU
+macro-fusion, chained AQL queue barrier submission, and end-to-end decode throughput scaling
+towards physical DDR5 bus saturation (>50 tokens/s) on the AMD Radeon 780M APU.
 
 The workstream of this milestone is:
-1. work-item-0.1.8.1 (Active): Stable compatibility contract and reproducible v0.1.8 release.
+1. work-item-0.1.8.1 (Active): Graph macro-fusion serving, vectorized GEMV, and chained barrier dispatch.
 
 Only a dependency-ready lane is declared in the Goal: a lane whose dependency is still unmet stays in
 this plan and re-enters the Goal once its dependency is integrated.

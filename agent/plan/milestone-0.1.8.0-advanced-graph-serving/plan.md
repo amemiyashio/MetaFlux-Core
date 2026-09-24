@@ -9,36 +9,28 @@ areas: [release]
 updated: 2026-09-24
 ---
 
-# milestone-0.1.8.0: Stable Compatibility Release Qualification
+# milestone-0.1.8.0: High-Throughput Serving & Macro-Fusion Execution Pipeline
 
 ## Outcome
 
-Deliver the `v0.1.8` stable-compatibility release: an explicit public
-compatibility surface, a proven upgrade path, reproducible no-Nix packages,
-and regression closure for every accepted `v0.x` release, including the
-milestone-0.1.4.0 client and execution corpus.
+Deliver the `v0.1.8` high-throughput serving and macro-fusion execution
+pipeline on the AMD Radeon 780M APU (gfx1103): vectorized RDNA3 bit-unpacking
+(`v_perm_b32`) in `gemv_w4a16`, on-chip SwiGLU macro-fusion eliminating 100% of
+intermediate DRAM traffic, chained AQL queue barrier submission eliminating
+per-token CPU dispatch stalls, and sustained decode throughput scaling towards
+DDR5 memory bus saturation (>50 tokens/s).
 
-The stable commitment covers only declared and measured client/workload
-profiles. A `v0.1.8` label does not imply universal PyTorch, model training,
-mixed precision or framework-compiled execution. The stable-surface decision
-must name any such supported application scope and its end-to-end evidence.
-
-This milestone remains queued until the milestone-0.1.4.0 PyTorch CUDA
-transparent compatibility foundation closes (decisions 0044 and 0046);
-passing a bounded operator corpus does not accelerate or imply the stable
-compatibility commitment.
+Physical hardware evidence (1.14 TB/s L2 crossbar punch-through, 98.3 GB/s
+DRAM saturation, 13 TFLOP/s compute, 943 tokens/s prefill) proves that the
+previous 17.8 tokens/s decode rate was purely caused by naive software dispatch
+bottlenecks (scalar bit-shift loops in `gemv_w4a16_nibble_x4_split_k`, 500+
+uncoalesced host-device ring synchronizations per token, and separate SwiGLU
+kernels staging through memory). This milestone directly replaces those
+bottlenecks with native GPU hardware-saturating paths.
 
 decision-0040 moves the Intel x86_64 host qualification and the physical
 NVIDIA binding-performance promotion into milestone-0.1.9.0 / `v0.1.9`; this
-milestone no longer gates on physical hardware the executing fleet cannot
-guarantee. The declared performance budgets stay `provisional` through
-`v0.1.8` and become `binding` only through milestone-0.1.9.0.
-
-Native NixOS VM/package qualification remains an independent `v0.1.5` support
-expansion. Intel x86_64 means the host CPU, topology, placement, compiler,
-runtime, and release path; it does not mean an Intel GPU backend. Physical
-NVIDIA hardware supplies reference evidence only; it does not turn SASS,
-private RM/UVM, or direct NVIDIA execution into a MetaFlux backend.
+milestone gates strictly on verified AMD gfx1103 APU performance saturation.
 
 ## Release Boundary (decision-0040)
 
@@ -56,44 +48,38 @@ change.
 
 Included:
 
-- An explicit stable public compatibility surface, prior-release upgrade path,
-  reproducible packages, provenance, and regression closure for the cumulative
-  product line.
-- The stable release installs and qualifies on the existing AMD x86_64
-  reference host without Nix.
+- Vectorized RDNA3 bit-unpacking using `v_perm_b32` byte shuffling and deferred
+  in-register scaling to replace the scalar bit-shift unpacking loop in
+  `gemv_w4a16_nibble_x4_split_k`.
+- On-chip SwiGLU macro-fusion (`gate * silu(up)` combined in LDS/VGPRs),
+  eliminating 100% of intermediate DRAM activation traffic.
+- Chained AQL queue submission with barrier packets, eliminating per-dispatch
+  CPU thread polling and synchronization overhead in `ggml_metaflux_backend.c`.
+- Physical AMD Radeon 780M hardware benchmark qualification ensuring decode
+  scales beyond the previous 17.8 tokens/s software bottleneck towards memory
+  bus saturation (>50 tokens/s).
 
 Excluded:
 
-- Intel x86_64 support qualification and physical NVIDIA binding promotion,
+- Premature release packaging freeze without hardware saturation.
+- Intel x86_64 host qualification and physical NVIDIA binding promotion,
   which are milestone-0.1.9.0 scope (decision-0040).
-- Native NixOS VM/package qualification, which remains `v0.1.5` scope.
-- Intel GPU execution, a new MetaFlux CUDA Runtime replacement, unrestricted SASS/cubin execution, private NVIDIA
-  RM/UVM compatibility, or a new execution backend.
-
-This exclusion preserves stock PyTorch's own libcudart and its existing Driver
-calls; it does not exclude the accepted PyTorch CUDA route.
+- Unrestricted SASS/cubin execution or proprietary vendor driver emulation.
 
 ## Workstreams
 
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
-| [work-item-0.1.8.1](work/work-item-0.1.8.1-graph-macro-fusion-serving.md) | Active | Stable compatibility contract and reproducible v0.1.8 release |
+| [work-item-0.1.8.1](work/work-item-0.1.8.1-graph-macro-fusion-serving.md) | Active | Graph macro-fusion serving, vectorized GEMV, and chained barrier dispatch |
 | milestone-0.1.9.0 work items | Queued | Intel host and physical NVIDIA/dual-driver qualification (decision-0040) |
 
 ## Milestone Acceptance
 
-- The exact stable public compatibility surface and upgrade/deprecation policy
-  are frozen before release. Provider-private implementation details and
-  third-party version namespaces are not accidentally promoted to public API.
-- The released manifest names supported PyTorch client versions, application
-  or corpus scope, inference/training modes, dtype/shape/layout and compiler/
-  library dependencies. Its installed activation entry and CPU/GPU selection
-  reproduce those claims; the full corpus alone grants no unnamed model claim.
-- One clean Git revision reproduces the accepted generic artifacts, passes the
-  declared release matrices and provenance checks, and upgrades from every
-  declared supported prior release without replacing vendor-owned files.
-- The declared performance budgets remain `provisional` at `v0.1.8`;
-  milestone-0.1.9.0 owns their promotion to `binding`.
+- Vectorized bit-unpacking in `gemv_w4a16` runs on gfx1103 with zero scalar shift loops.
+- SwiGLU macro-fusion executes entirely on-chip without DRAM activation staging.
+- Chained AQL submission replaces synchronous per-token ring polling.
+- Measured decode throughput on AMD Radeon 780M APU scales from 17.8 tokens/s up towards physical memory bus saturation (>50 tokens/s).
+- Physical performance adheres strictly to the non-negotiable performance law defined in root `README.md`.
 
 ### Exact v1.0 stable public compatibility surface, upgrade window, and deprecation policy (decision-0068)
 
@@ -129,11 +115,13 @@ To maintain process hygiene and prevent accidental system-wide namespace contami
 1. Canonical Launcher: `/usr/bin/metaflux-run` is the single canonical process supervisor responsible for configuring `LD_LIBRARY_PATH`, loading driver compatibility shims, and verifying daemon socket connectivity.
 2. Released Alias Allowlist: Optional shell aliases and wrapper symlinks are restricted strictly to declared machine-learning environments (`python3`, `python`, `torchrun`, `pytest`). System-wide substitution of general-purpose system binaries or global dynamic linker paths (`/etc/ld.so.conf.d/`) is explicitly prohibited.
 
+### Milestone-0.1.8.0 scope restoration and non-negotiable performance law (decision-0084)
+
+Under decision-0084, milestone-0.1.8.0 is restored to its primary engineering purpose: delivering the High-Throughput Serving & Macro-Fusion Execution Pipeline. The 1.14 TB/s L2 punch-through and 98.3 GB/s DRAM saturation proved that the previous 17.8 tokens/s decode throughput was purely a software dispatch defect rather than a hardware ceiling. Milestone-0.1.8.0 directly tackles this bottleneck through RDNA3 vector bit-unpacking (`v_perm_b32`), on-chip SwiGLU macro-fusion, and chained AQL queue barrier submission, driving decode throughput towards physical bus saturation (>50 tokens/s).
+
 ## Definition of Done
 
-milestone-0.1.8.0 / `v0.1.8` is complete only when work-item-0.1.8.1 passes
-its exit gate from a named Git revision, the stable compatibility surface is
-explicit, and the reproducible release is installable without Nix on the
-reference host. Intel and physical NVIDIA evidence is owned by
-milestone-0.1.9.0 and is not part of this DoD. Native NixOS qualification
-remains outside this DoD and does not silently move from `v0.1.5`.
+milestone-0.1.8.0 / `v0.1.8` is complete only when work-item-0.1.8.1 passes its
+exit gate from a named Git revision, vectorized GEMV and SwiGLU macro-fusion are
+verified in the direct serving route, and physical throughput confirms end-to-end
+decode exceeds 50 tokens/s on the AMD Radeon 780M APU.
