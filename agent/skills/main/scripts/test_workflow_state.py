@@ -853,11 +853,27 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertEqual(receipt["kind"], "maintenance")
         self.assertEqual(receipt["results"][0]["returncode"], 0)
 
+    def test_slice_requires_an_issued_application_assignment(self):
+        (self.root / "product.txt").write_text("unassigned work\n")
+        # No assignment: the slice names its dependency-ready candidates and stops.
+        with self.assertRaisesRegex(ws.WorkflowError, "application-supplied assignment"):
+            controller.slice(self.root, "Unassigned slice", checks=[])
+        self.assertFalse(ws.local_path(self.root, "state.json").exists())
+        goal = ws.read_json(self.root / "agent/goal.json")
+        self.assertEqual([x["lane"] for x in controller.dependency_ready_lanes(goal)], ["lane-one"],
+                         "lane-two depends on lane-one, which is not integrated")
+        # An assignment Goal never issued is rejected rather than recorded.
+        with self.assertRaisesRegex(ws.WorkflowError, "unissued coordinate|exact application-supplied lane"):
+            controller.slice(self.root, "Unissued slice", checks=[],
+                             assignment={"epoch": "epoch-0001", "batch": "batch-0001",
+                                         "iteration": "iteration-0001", "lane": "lane-a"})
+        self.assertFalse(ws.local_path(self.root, "state.json").exists())
+
     def test_slice_single_step_delivery(self):
         (self.root / "product.txt").write_text("slice applied\n")
         check_plan = [{"id": "slice-check", "argv": [sys.executable, "-B", "-c",
                        "from pathlib import Path; assert Path('product.txt').read_text().strip() == 'slice applied'"]}]
-        assignment = {"epoch": "epoch-0001", "batch": "batch-0001", "iteration": "iteration-0001", "lane": "lane-a"}
+        assignment = {"epoch": "epoch-0001", "batch": "batch-0001", "iteration": "iteration-0002", "lane": "lane-one"}
         with ws.lock(self.root):
             result = controller.slice(self.root, "Slice product update", checks=check_plan,
                                       message="Slice product update", agent_tool="fixture-agent",

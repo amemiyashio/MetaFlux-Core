@@ -86,6 +86,21 @@ def exact_assignment(goal: dict[str, Any], assignment: Any) -> dict[str, Any]:
     return expected
 
 
+def dependency_ready_lanes(goal: dict[str, Any]) -> list[dict[str, str]]:
+    """Name the lanes the application may assign; never select one for it.
+
+    One owner for what "dependency ready" means: a planned lane whose declared
+    dependencies are all integrated. Selecting among these stays the
+    application's decision.
+    """
+    statuses = {lane["id"]: lane["status"] for lane in goal.get("lanes", [])}
+    return [{"epoch": goal["epoch"], "batch": goal["batch"]["id"],
+             "iteration": lane["iteration"], "lane": lane["id"]}
+            for lane in goal.get("lanes", [])
+            if lane.get("status") == "planned" and
+            all(statuses.get(dep) == "integrated" for dep in lane.get("depends_on", []))]
+
+
 def next_context(root: Path, state: dict[str, Any]) -> dict[str, Any]:
     """Describe constraints for the next context; never create that context."""
     request = state["request"]
@@ -97,13 +112,10 @@ def next_context(root: Path, state: dict[str, Any]) -> dict[str, Any]:
                 "assignment": request["assignment"], "owner": "application"}
     if kind == "batch":
         goal = ws.read_json(root / "agent/goal.json")
-        statuses = {lane["id"]: lane["status"] for lane in goal.get("lanes", [])}
-        lane = next((x for x in goal.get("lanes", []) if x.get("status") == "planned" and
-                     all(statuses.get(dep) == "integrated" for dep in x.get("depends_on", []))), None)
-        if lane is not None:
-            assignment = {"epoch": goal["epoch"], "batch": goal["batch"]["id"],
-                          "iteration": lane["iteration"], "lane": lane["id"]}
-            return {"kind": "iteration", "base_revision": tip, "assignment": assignment,
+        ready = dependency_ready_lanes(goal)
+        if ready:
+            lane = next(x for x in goal["lanes"] if x["id"] == ready[0]["lane"])
+            return {"kind": "iteration", "base_revision": tip, "assignment": ready[0],
                     "objective": lane["outcome"], "acceptance": lane["acceptance"],
                     "owner": "application"}
     if kind == "epoch":
@@ -926,13 +938,15 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
     ws.validate_plan(checks)
 
     if kind == "iteration":
-        if assignment is None:
-            goal = ws.read_json(root / "agent/goal.json")
-            lane = next((x for x in goal.get("lanes", []) if x.get("status") in {"planned", "active", "in-progress"}), None)
-            ws.require(lane is not None, "No active or planned lane found in goal.json for slice delivery")
-            assignment = {"epoch": goal["epoch"], "batch": goal["batch"]["id"], "lane": lane["id"], "iteration": lane["iteration"]}
-        else:
-            assignment = assignment_shape(assignment)
+        # The assignment is application-owned: a slice binds the lane it was
+        # given and never allocates one, and the coordinates must be the ones
+        # Goal actually issued. Name the dependency-ready candidates so the
+        # application can choose.
+        ws.require(assignment is not None,
+                   "An iteration slice requires the exact application-supplied assignment; pass --assignment. "
+                   "Dependency-ready lanes: " +
+                   compact_json(dependency_ready_lanes(ws.read_json(root / "agent/goal.json"))))
+        assignment = exact_assignment(ws.read_json(root / "agent/goal.json"), assignment)
         publication = "auto"
     else:
         assignment = None
