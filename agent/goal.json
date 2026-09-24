@@ -28,7 +28,7 @@
     {
       "id": "lane-gpu-client-native-route",
       "work_item": "work-item-0.1.7.3",
-      "iteration": "iteration-0004",
+      "iteration": "iteration-0005",
       "outcome": "Re-deliver the verified non-matmul operator dispatch under the lane's standard check plan so Batch acceptance advances it, then carry the client token stream through the native compatibility layer and move the remaining CPU-side operators (RoPE, attention, GLU) onto the repository's kernels.",
       "status": "planned",
       "depends_on": [],
