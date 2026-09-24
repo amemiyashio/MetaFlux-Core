@@ -6,12 +6,12 @@ from pathlib import Path
 ACTIONS = ("prepare", "implement", "review", "verify", "deliver", "publish", "recover", "integration")
 # States are named for what the stage has achieved; each stage's action names
 # the work still pending, whose modules a card reports and a transition loads.
-# `begin` delivers the operation's implementation modules, so `declared` and
-# `prepared` both hold them; `prepare` is the pre-operation and declaration
-# action that owns the request schema.
-STATE_ACTION = {"declared": "implement", "prepared": "implement", "reviewed": "verify",
+# `begin` delivers the implementation modules and makes the tree editable, so
+# declaring a request and starting work are one call; `prepare` is the
+# pre-operation action that owns the request schema.
+STATE_ACTION = {"prepared": "implement", "reviewed": "verify",
                 "verified": "deliver", "delivered": "publish"}
-EVENT_ACTION = {"prepared": "implement", "review": "review", "verify": "verify",
+EVENT_ACTION = {"review": "review", "verify": "verify",
                 "deliver": "deliver", "publish": "publish"}
 ACTION_SKILLS = {"prepare": ("prepare",), "implement": (), "review": ("review", "verify"),
                  "verify": ("verify",), "deliver": ("deliver",), "publish": ("publish",),

@@ -30,7 +30,7 @@ class RuleLoadingTests(unittest.TestCase):
     def load(self, kind="maintenance", **kwargs):
         self.output = io.StringIO()
         state = ws.read_json(ws.local_path(self.root, "state.json")) if ws.local_path(self.root, "state.json").exists() else {}
-        kwargs.setdefault("action", "implement" if state.get("stage") == "declared" else "review")
+        kwargs.setdefault("action", "review" if state.get("stage") in {"reviewed", "verified"} else "implement")
         return rules.load(self.root, kind, self.base, output=self.output, **kwargs)
 
     def test_begin_delivers_bodies_and_a_missing_certificate_still_blocks(self):
@@ -42,18 +42,18 @@ class RuleLoadingTests(unittest.TestCase):
             self.assertIn((self.root / name).read_text(), delivered.getvalue())
         self.assertEqual(ws.snapshot(self.root), before)
         # Declaring the request delivers its modules, but the gate itself stays:
-        # a missing certificate still blocks the edit boundary.
+        # a cleared certificate blocks the next transition until it is reloaded.
         ws.local_path(self.root, "rules.json").unlink()
         with self.assertRaisesRegex(ws.WorkflowError, "Load rule bodies"):
-            controller.step(self.root, "prepared", {})
-        self.load()
-        self.assertEqual(controller.step(self.root, "prepared", {})["stage"], "prepared")
+            controller.step(self.root, "review", {"summary": "Reviewed after a cleared certificate"})
+        self.load(action="review")
+        self.assertEqual(controller.step(self.root, "review",
+                                         {"summary": "Reviewed with the delivered certificate"})["stage"], "reviewed")
 
     def test_repeated_emission_identifies_unchanged_modules(self):
         with contextlib.redirect_stdout(io.StringIO()) as delivered:
             controller.begin(self.root, fixture.request(self.root))
         self.assertIn("implementation-guidance.md", delivered.getvalue())
-        controller.step(self.root, "prepared", {})
         second = self.load(action="review")
         emitted = self.output.getvalue()
         self.assertIn("already emitted at this version in the current operation", emitted)
@@ -92,7 +92,6 @@ class RuleLoadingTests(unittest.TestCase):
         certificate = self.load()
         self.assertIn("main", certificate["skills"])
         self.assertNotIn("review", certificate["skills"])
-        controller.step(self.root, "prepared", {})
         card = controller.inspect(self.root)["action_card"]
         self.assertEqual(card["action"], "implement")
         # begin delivered the implementation modules, so the edit boundary is
@@ -149,7 +148,7 @@ class RuleLoadingTests(unittest.TestCase):
         controller.begin(self.root, fixture.request(self.root))
         ws.atomic_json(ws.local_path(self.root, "rules.json"), {"loaded": True})
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "prepared", {})
+            controller.step(self.root, "review", {"summary": "Reviewed with a boolean marker"})
 
     def test_changed_rule_requires_reload_and_fresh_review(self):
         task = fixture.request(self.root)
@@ -208,14 +207,20 @@ class RuleLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
             rules.current(self.root)
 
-    def test_edit_between_begin_and_prepare_preserved_but_rejected(self):
+    def test_immediate_edit_is_the_work_and_scope_still_bounds_it(self):
+        # Declaring the request is the edit boundary: an immediate write is the
+        # work itself and stays. An undeclared companion is what gets refused,
+        # at the next transition, by the declared scope.
         controller.begin(self.root, fixture.request(self.root))
-        self.load()
         path = self.root / "product.txt"
-        path.write_text("premature write\n")
-        with self.assertRaisesRegex(ws.WorkflowError, "before preparation"):
-            controller.step(self.root, "prepared", {})
-        self.assertEqual(path.read_text(), "premature write\n")
+        path.write_text("immediate write\n")
+        self.assertEqual(path.read_text(), "immediate write\n")
+        (self.root / "outside.txt").write_text("undiscovered companion\n")
+        self.load(action="review")
+        with self.assertRaisesRegex(ws.WorkflowError, "outside the declared file scope"):
+            controller.step(self.root, "review", {"summary": "Review with an undeclared companion"})
+        outside = self.root / "outside.txt"
+        outside.unlink()
 
     def test_existing_user_edit_at_begin_is_preserved(self):
         path = self.root / "product.txt"
@@ -235,7 +240,7 @@ class RuleLoadingTests(unittest.TestCase):
         # however it reached the loaded-rule slot.
         ws.atomic_json(ws.local_path(self.root, "rules.json"), stale)
         with self.assertRaisesRegex(ws.WorkflowError, "another operation"):
-            controller.step(self.root, "prepared", {})
+            controller.require_rules(self.root, ws.read_json(ws.local_path(self.root, "state.json")))
         fixture.prepare(self.root)
 
     def test_domain_selection_uses_actual_repository_owners(self):
@@ -312,9 +317,8 @@ class RuleLoadingTests(unittest.TestCase):
         controller.begin(self.root, fixture.request(self.root, "iteration"))
         self.load()
         with self.assertRaisesRegex(ws.WorkflowError, "another workflow"):
-            controller.step(self.root, "prepared", {})
+            controller.step(self.root, "review", {"summary": "Review under another workflow's rules"})
         self.load("iteration")
-        controller.step(self.root, "prepared", {})
         self.load("iteration")
         path = self.root / "plugins/compat/cuda/abi/unloaded.cpp"
         path.parent.mkdir(parents=True)
@@ -343,7 +347,7 @@ class RuleLoadingTests(unittest.TestCase):
         self.assertFalse(ws.local_path(self.root, "rules.json").exists())
         (self.root / "agent/skills/review/SKILL.md").unlink()
         with self.assertRaises(ws.WorkflowError):
-            self.load()
+            self.load(action="review")
         self.assertFalse(ws.local_path(self.root, "rules.json").exists())
 
     def test_rule_symlink_is_rejected(self):
@@ -361,7 +365,7 @@ class RuleLoadingTests(unittest.TestCase):
         controller.recover(self.root)
         with self.assertRaisesRegex(ws.WorkflowError, "Load rule bodies"):
             controller.step(self.root, "review", {"summary": "Resumed review"})
-        self.load()
+        self.load(action="review")
         controller.step(self.root, "review", {"summary": "Reviewed after reloading rules"})
 
     def test_inline_bootstrap_creates_no_request_file(self):
@@ -371,7 +375,7 @@ class RuleLoadingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # begin writes the delivered modules before its action card, exactly as
         # load-rules does; the card is the final output line.
-        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["stage"], "declared")
+        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["stage"], "prepared")
         created = sorted(p.name for p in (self.root / "agent/tmp/main").iterdir())
         self.assertIn("state.json", created)
         self.assertFalse([name for name in created if name.startswith("request")],

@@ -200,7 +200,8 @@ preparation and reloading protocol is owned by
 [controller interface](../../agent/skills/main/references/controller.md).
 
 The project PreToolUse hook supplies missing rule bodies to the current context
-and denies the current covered write until preparation succeeds. The
+and denies the current covered write until the loaded rules cover the stage's
+action. The
 user/application activates trust in its exact definition; a tracked hook file
 does not establish host trust. This tool boundary does not sandbox arbitrary
 shell execution. [Tool Hooks](../../agent/skills/main/references/tool-hooks.md) owns coverage and activation.
@@ -385,6 +386,52 @@ friction stalls momentum on fully planned and approved tracks. Making standing
 continuation active by default eliminates gratuitous conversational interrupts
 while preserving strict crash-recovery, exact context matching, and guarded
 delivery invariants.
+
+## Process-Named Stages And One Vocabulary (decision-0085)
+
+A stage is named for what the operation has achieved: `prepared`, `reviewed`,
+`verified`, `delivered`, and `waiting-for-context` once the boundary record is
+written. An event is the transition into a stage and shares its word (`review`,
+`verify`, `deliver`, `publish`, plus `repair` as the amendment back-edge), and a
+rule-loading action names the work still pending in the stage it serves. The
+stages are derived from the work itself rather than from the coincidence of two
+stages permitting the same operations, so a card can answer where the operation
+is and what it needs without re-deriving the phase from fields.
+
+Declaring a request is the edit boundary. `begin` delivers the operation's
+implementation modules and makes the tree editable in one call; the separate
+preparation step, its snapshot check, and the `declared` stage are gone. The
+declared scope still bounds every edit, and an undeclared change is refused at
+the next transition. A settled operation holds no rule action at all, so its card
+reports no action, no required modules and no completion sentence, and the loader
+refuses with a message naming the recorded context.
+
+Rationale: the same moment was previously named three ways (a stage, an event and
+an action), states existed that no flow reached, and one action carried an empty
+module set. A stage that only separates "declared" from "ready to edit" cost a
+round trip and a snapshot check that `begin`'s own delivery had already made
+redundant.
+
+Verification: the harness suites cover the transitions and the hook's per-event
+stage gates; the agent-harness end-to-end walk reaches every stage with the card
+naming the pending action, and the settled stage reports no action.
+
+## One Publication Policy (decision-0086)
+
+Maintenance, Batch acceptance and Epoch activation publish their exact guarded
+commit unless the user limits publication, and the atomic maintenance path now
+follows that same rule instead of forcing a local delivery. A user limit is
+expressed in the request (`publication: local`) or by the atomic path's
+`--publication local`, not by a path-specific default. An iteration candidate is
+never published: it hands off to Batch.
+
+Rationale: the same maintenance work reached the remote through the governed
+steps but stayed local through the atomic path, so two paths disagreed about the
+documented policy instead of one rule governing both.
+
+Verification: the atomic path's publication parameter is exercised by its
+self-test, and the delivery record's trailer carries the request's publication
+value for both paths.
 
 ## Scope Recovery (decision-0058)
 

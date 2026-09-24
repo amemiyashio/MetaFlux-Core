@@ -11,7 +11,6 @@ Every application invocation uses the clean Nix entry in
 | `slice --objective "..."` | Atomic single-step verified product iteration slice delivery |
 | `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request; delivers the operation's implementation modules in the same call |
 | `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions; unchanged bodies from this operation are identified by mode and blob |
-| `step prepared` | `declared` → `prepared` (requires the delivered implementation certificate) |
 | `step review --payload-json JSON` | [$review](../../review/SKILL.md) skill's parent conclusion → evaluation |
 | `preflight`, `step verify` | [$verify](../../verify/SKILL.md) skill's actual reviewed plan → `verified`; `step verify` preflights the plan itself |
 | `step deliver --payload-json JSON` | [$deliver](../../deliver/SKILL.md) skill's exact guarded commit |

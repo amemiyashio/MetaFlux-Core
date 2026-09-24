@@ -113,11 +113,11 @@ def load_operation_rules(root: Path, action: str | None = None) -> None:
 
 
 def prepare(root: Path) -> dict:
+    """Declaring the request delivers its rules and makes the tree editable."""
     load_operation_rules(root)
-    result = controller.step(root, "prepared", {})
     # Most fixtures directly edit their source before calling parent review.
     load_operation_rules(root, action="review")
-    return result
+    return controller.inspect(root)
 
 
 def commit_operation(root: Path, kind: str = "maintenance") -> str:
@@ -414,7 +414,7 @@ class WorkflowScenarios(unittest.TestCase):
 
         next_request = request(self.root, "batch")
         resumed = controller.begin(self.root, next_request)
-        self.assertEqual(resumed["stage"], "declared")
+        self.assertEqual(resumed["stage"], "prepared")
         self.assertFalse("handoff" in ws.read_json(state_path))
 
     def test_batch_begin_defaults_allowed_paths_and_objective(self):
@@ -430,7 +430,7 @@ class WorkflowScenarios(unittest.TestCase):
             "assignment": task["assignment"],
         }
         resumed = controller.begin(self.root, minimal_batch)
-        self.assertEqual(resumed["stage"], "declared")
+        self.assertEqual(resumed["stage"], "prepared")
         state = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(state["request"]["allowed_paths"], ["agent/goal.json"])
         self.assertIn("Integrate", state["request"]["objective"])
@@ -482,7 +482,7 @@ class WorkflowScenarios(unittest.TestCase):
         state["handoff"]["required_context"]["base_revision"] = advanced
         ws.atomic_json(state_path, state)
         resumed = controller.begin(self.root, request(self.root))
-        self.assertEqual(resumed["stage"], "declared")
+        self.assertEqual(resumed["stage"], "prepared")
         self.assertFalse("handoff" in ws.read_json(state_path))
 
     def test_entries_reject_non_regular_filesystem_objects(self):
@@ -563,13 +563,15 @@ class WorkflowScenarios(unittest.TestCase):
         controller.step(self.root, "review", {"summary": "Review product and coverage consistency"})
         with self.assertRaisesRegex(ws.WorkflowError, "Required verification failed"):
             controller.step(self.root, "verify", {})
-        self.assertEqual(self.revise(paths=["product.txt", companion])["stage"], "declared")
+        self.assertEqual(self.revise(paths=["product.txt", companion])["stage"], "prepared")
         current = ws.read_json(ws.local_path(self.root, "state.json"))
         self.assertEqual(current["request"], {**task, "allowed_paths": ["product.txt", companion]})
         self.assertNotIn("review", current)
         self.assertNotIn("receipt", current)
+        # The rescope cleared the loaded-rule state: the next transition waits
+        # for a fresh load rather than trusting the previous certificate.
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "prepared", {})
+            controller.step(self.root, "review", {"summary": "Review after a cleared rescope"})
         prepare(self.root)
         doc.write_text(doc.read_text().replace("Coverage: baseline", "Coverage: expanded"))
         revision = commit_operation(self.root, "iteration")
@@ -776,9 +778,10 @@ class WorkflowScenarios(unittest.TestCase):
         with patch.object(Path, "unlink", interrupted), self.assertRaises(OSError):
             self.revise(paths=[*task["allowed_paths"], "summary.txt"])
         self.assertEqual(ws.read_json(ws.local_path(self.root, "rules.json")), old)
-        self.assertEqual(controller.inspect(self.root)["stage"], "declared")
+        self.assertEqual(controller.inspect(self.root)["stage"], "prepared")
+        # The interrupted rescope cleared the loaded-rule state.
         with self.assertRaises(ws.WorkflowError):
-            controller.step(self.root, "prepared", {})
+            controller.step(self.root, "review", {"summary": "Review after an interrupted rescope"})
         prepare(self.root)
 
     def test_epoch_replacement_can_supersede_an_active_operation(self):

@@ -164,12 +164,12 @@ class ToolGateScenarios(unittest.TestCase):
         self.assertNotIn("fixture-turn", binding)
         self.assertEqual(set(json.loads(binding)), {"schema_version", "context", "run", "rules"})
 
-    def test_preparation_and_later_stages_do_not_admit_edits(self) -> None:
-        self.activate("declared")
-        self.denied(self.event())
-        self.assertFalse(ws.local_path(self.root, "rules.json").exists())
-        self.assertIn("additionalContext", self.denied(self.controller("step", "prepared")))
-        self.assertEqual(self.invoke(self.controller("step", "prepared")), {})
+    def test_only_the_prepared_stage_admits_edits(self) -> None:
+        # Declaring a request makes the tree editable in the same call, and no
+        # later pre-commit stage reopens it.
+        self.activate("prepared")
+        self.prime()
+        self.assertEqual(self.invoke(self.event()), {})
         for stage in ("reviewed", "verified", "waiting-for-context"):
             self.activate(stage)
             self.denied(self.event())
@@ -339,12 +339,12 @@ class ToolGateScenarios(unittest.TestCase):
         self.denied(self.controller("step", "deliver", "--payload-json", "{}"))
         with contextlib.redirect_stdout(io.StringIO()):
             gate.controller.load_rules(self.root)
-        self.assertIn("additionalContext", self.denied(self.controller("step", "prepared")))
-        self.assertEqual(self.invoke(self.controller("step", "prepared")), {})
-        gate.controller.step(self.root, "prepared", {})
-        # The implementation bodies were delivered before this boundary, so the
-        # first write proceeds without another injection; the recovery-parser
-        # exception still granted nothing.
+        self.assertIn("additionalContext", self.denied(self.controller("step", "review")))
+        self.assertEqual(self.invoke(self.controller("step", "review")), {})
+        # Holding the review certificate is not enough to edit again: the write
+        # is refused and the implementation bodies are injected once. The
+        # recovery-parser exception granted nothing of its own.
+        self.assertIn("additionalContext", self.denied(self.event()))
         self.assertEqual(self.invoke(self.event()), {})
 
     def test_exact_check_plan_and_delivery_commands_remain_available(self) -> None:

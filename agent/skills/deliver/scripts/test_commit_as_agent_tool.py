@@ -113,8 +113,6 @@ def evidence_arguments(root: Path) -> list[str]:
     assert task["base_revision"] == WS.oid(root)
     rule_loading.load(root, task["kind"], task["base_revision"], paths=task["allowed_paths"],
                       skills=task.get("skills", []), output=io.StringIO())
-    if state["stage"] == "declared":
-        controller.step(root, "prepared", {})
     rule_loading.load(root, task["kind"], task["base_revision"], paths=task["allowed_paths"], action="review", output=io.StringIO())
     controller.step(root, "review", {"summary": "Fixture content reviewed"})
     controller.step(root, "verify", {})

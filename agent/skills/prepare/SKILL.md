@@ -20,11 +20,12 @@ needs only the prerequisites that affect its first edit.
 For a new mutation, use these adjacent steps through the clean Nix entry:
 
 1. `main.py begin --request-json REQUEST_JSON` at the exact current base; it
-   delivers the operation's implementation modules in the same call.
+   delivers the implementation modules and makes the tree editable in that same
+   call, so declaring the request and starting work are one step.
 2. Read those modules completely. Reload with `main.py load-rules --for implement`
-   only when the certificate is missing or a rule version changed.
-3. `main.py step prepared`; the operation reaches the `prepared` stage and the
-   first edit may proceed.
+   only when the certificate is missing or a rule version changed. The declared
+   scope still bounds every edit; an undeclared change is refused at the next
+   transition.
 
 Include necessary source, tests, manifests and canonical summaries in scope.
 Keep existing edits; changes after begin and before prepared invalidate

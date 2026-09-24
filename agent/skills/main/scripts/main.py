@@ -34,11 +34,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 from agent_diagnostics import emit_diagnostics, task_stop_error  # noqa: E402
 
 WAITING_STAGE = "waiting-for-context"
-PRECOMMIT_STAGES = {"declared", "prepared", "reviewed", "verified"}
+PRECOMMIT_STAGES = {"prepared", "reviewed", "verified"}
 
 # The stage that owns the next transition, so a card derives its command from
 # where the operation is rather than from which modules its action reads.
-STAGE_TRANSITIONS = {"declared": "prepared", "reviewed": "verify", "delivered": "publish"}
+STAGE_TRANSITIONS = {"reviewed": "verify", "delivered": "publish"}
 
 # The actions a card may report as current for one stage: the stage's own action,
 # plus the next documented move whose modules a parent loads first. Review rules
@@ -47,8 +47,7 @@ STAGE_TRANSITIONS = {"declared": "prepared", "reviewed": "verify", "delivered": 
 # that displaced the review certificate.
 CARD_CANDIDATE_ACTIONS = {"prepared": ("implement", "review")}
 
-NEXT = {"declared": "identify the requested behavior, affected owners and supplied context; enter prepared",
-        "prepared": "complete the requested behavior, then obtain parent review",
+NEXT = {"prepared": "complete the requested behavior, then obtain parent review",
         "reviewed": "execute the reviewed check plan once; retain its live tool session",
         "verified": "stage the reviewed paths and create one guarded commit",
         "delivered": "publish the exact commit through the governed transport",
@@ -320,7 +319,7 @@ def inspect(root: Path, agent_tool: str | None = None, check_topology: bool = Tr
     state = ws.read_json(path) if path.exists() else None
     goal_path = root / "agent/goal.json"
     goal = ws.read_json(goal_path) if goal_path.exists() else {}
-    raw_stage = state["stage"] if state else "declared"
+    raw_stage = state["stage"] if state else None
     stage = raw_stage
     # Older ignored state may have completed the handoff before this state was
     # introduced. Expose that record as waiting without mutating it.
@@ -528,13 +527,12 @@ def begin(root: Path, request: dict[str, Any]) -> dict[str, Any]:
         else:
             ws.require(False,
                        "An active operation exists; inspect, rescope same-task paths, resume delivery, or supersede for explicit Epoch governance")
-    state = {"schema_version": 1, "request": request, "run": ws.digest(request),
-             "stage": "declared", "input": ws.snapshot(root)}
     if request.get("kind") == "epoch":
         # Epoch is the explicit force-switch path. Keep source edits, discard
         # only ignored workflow bookkeeping from the previous operation.
         discard_superseded_state(root)
-        state["stage"] = "prepared"
+    state = {"schema_version": 1, "request": request, "run": ws.digest(request),
+             "stage": "prepared", "input": ws.snapshot(root)}
     ws.atomic_json(path, state)
     if previous is not None and previous.get("stage") == WAITING_STAGE:
         clear_rule_state(root)
@@ -629,7 +627,7 @@ def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
     validate_request(root, request)
     ws.require(ws.digest(request) != state["run"], "Unchanged request uses resume; no replacement is needed")
     updated = {"schema_version": 1, "request": request, "run": ws.digest(request),
-               "stage": "prepared" if request.get("kind") == "epoch" else "declared", "input": ws.snapshot(root),
+               "stage": "prepared", "input": ws.snapshot(root),
                "revision_reason": reason}
     ws.require(expected_state == recovery_token(root, ws.read_json(path)),
                "Recovery input changed during validation; inspect before retrying")
@@ -743,7 +741,7 @@ def recover(root: Path, revision: str | None = None) -> dict[str, Any]:
     ws.recover_transaction(root)
     clear_rule_state(root)
     if state.get("input") != ws.snapshot(root) or state["stage"] in {"reviewed", "verified"}:
-        state["stage"] = "declared"
+        state["stage"] = "prepared"
         state.pop("receipt", None)
         state.pop("review", None)
         state["input"] = ws.snapshot(root)
@@ -788,13 +786,7 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
     stage, request = state["stage"], state["request"]
     if event != "repair" and not (request.get("kind") == "epoch" and event == "deliver"):
         require_rules(root, state, action=stage_rules.EVENT_ACTION[event])
-    if event == "prepared":
-        ws.require(stage == "declared", "prepared requires the declared stage")
-        scope(root, request)
-        ws.require(state["input"] == ws.snapshot(root),
-                   "Files changed after begin but before preparation; preserve changes and re-review with $main skill (main.py resume)")
-        state["stage"] = "prepared"
-    elif event == "review":
+    if event == "review":
         ws.require(stage in PRECOMMIT_STAGES, "Review is only a pre-commit operation")
         scope(root, request)
         reviewed = ws.review(root, payload.get("summary", ""), request["checks"])
@@ -947,7 +939,8 @@ def step(root: Path, event: str, payload: dict[str, Any]) -> dict[str, Any]:
 def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str, Any]] | None = None,
                    message: str | None = None, agent_tool: str = "",
                    allowed_paths: list[str] | None = None,
-                   assignment: dict[str, str] | None = None) -> dict[str, Any]:
+                   assignment: dict[str, str] | None = None,
+                   publication: str | None = None) -> dict[str, Any]:
     """Execute a single-step verified delivery for maintenance or product iteration slices.
 
     Bypasses interactive prepare/review ceremonies while strictly preserving:
@@ -973,16 +966,16 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
         # The assignment is application-owned: a slice binds the lane it was
         # given and never allocates one, and the coordinates must be the ones
         # Goal actually issued. Name the dependency-ready candidates so the
-        # application can choose.
+        # application can choose. Publication follows AGENTS.md rule 11 for
+        # maintenance and hands a candidate to Batch for iteration.
         ws.require(assignment is not None,
                    "An iteration slice requires the exact application-supplied assignment; pass --assignment. "
                    "Dependency-ready lanes: " +
                    compact_json(dependency_ready_lanes(ws.read_json(root / "agent/goal.json"))))
         assignment = exact_assignment(ws.read_json(root / "agent/goal.json"), assignment)
-        publication = "auto"
     else:
         assignment = None
-        publication = "local"
+    publication = publication or "auto"
 
     request: dict[str, Any] = {
         "schema_version": 1,
@@ -1082,9 +1075,11 @@ def atomic_deliver(root: Path, kind: str, objective: str, checks: list[dict[str,
 
 def fast_patch(root: Path, objective: str, checks: list[dict[str, Any]] | None = None,
                message: str | None = None, agent_tool: str = "",
-               allowed_paths: list[str] | None = None) -> dict[str, Any]:
+               allowed_paths: list[str] | None = None,
+               publication: str | None = None) -> dict[str, Any]:
     return atomic_deliver(root, "maintenance", objective, checks=checks, message=message,
-                          agent_tool=agent_tool, allowed_paths=allowed_paths)
+                          agent_tool=agent_tool, allowed_paths=allowed_paths,
+                          publication=publication)
 
 
 def slice(root: Path, objective: str, checks: list[dict[str, Any]] | None = None,
@@ -1111,7 +1106,7 @@ def main() -> int:
     loading.add_argument("--skill", action="append", default=[])
     loading.add_argument("--for", dest="rule_action", choices=[x for x in stage_rules.ACTIONS if x != "integration"])
     event = sub.add_parser("step")
-    event.add_argument("event", choices=("prepared", "review", "verify", "deliver", "publish", "repair"))
+    event.add_argument("event", choices=("review", "verify", "deliver", "publish", "repair"))
     payload = event.add_mutually_exclusive_group()
     payload.add_argument("--payload", type=Path)
     payload.add_argument("--payload-json")
@@ -1129,6 +1124,7 @@ def main() -> int:
     fast.add_argument("--check-cmd", action="append", default=[])
     fast.add_argument("--agent-tool", default=os.environ.get("METAFLUX_AGENT_TOOL", ""))
     fast.add_argument("--paths", nargs="*", default=None)
+    fast.add_argument("--publication", choices=("auto", "local"), default="auto")
     slc = sub.add_parser("slice")
     slc.add_argument("--objective", required=True)
     slc.add_argument("--message")
@@ -1166,7 +1162,8 @@ def main() -> int:
                         import shlex
                         checks = [{"id": f"check-{i}", "argv": shlex.split(cmd)} for i, cmd in enumerate(args.check_cmd)]
                     result = fast_patch(root, args.objective, checks=checks, message=args.message,
-                                        agent_tool=args.agent_tool, allowed_paths=args.paths)
+                                        agent_tool=args.agent_tool, allowed_paths=args.paths,
+                                        publication=args.publication)
                 elif args.action == "slice":
                     checks = []
                     if args.checks:

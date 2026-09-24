@@ -24,9 +24,9 @@ An Epoch request is the force-switch path. It may replace an active operation,
 retain unfinished source edits and use the current route without waiting for
 lane dependencies or a product test plan.
 
-Begin captures existing edits and delivers the operation's implementation
-modules in the same call. Read them and enter prepared before further edits;
-reload with `load-rules --for implement` only when that certificate is missing
-or a rule version changed. Paths must stay
+Begin captures existing edits, delivers the operation's implementation modules
+and makes the tree editable in the same call. Read them before editing; reload
+with `load-rules --for implement` only when that certificate is missing or a
+rule version changed. Paths must stay
 within the repository, outside Git and ignored Agent state. Necessary omitted
 companions use the recovery skill's rescope with renewed preparation/review.

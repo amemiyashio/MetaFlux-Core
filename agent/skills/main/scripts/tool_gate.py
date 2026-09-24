@@ -66,16 +66,15 @@ FILE_TOOLS = {
 }
 # Each transition is legal in the stage that precedes it: a state names what
 # the operation has achieved, and its action names the work still pending.
-PRECOMMIT_WORKING = {"declared", "prepared", "reviewed", "verified"}
+PRECOMMIT_WORKING = {"prepared", "reviewed", "verified"}
 # Every stage whose context may hold rule bodies: compaction invalidates them all.
 HOLDING_RULES = PRECOMMIT_WORKING | {"delivered", "waiting-for-context"}
 EVENT_STAGES = {
-    "prepared": {"declared"},
-    "review": {"declared", "prepared", "reviewed", "verified"},
+    "review": {"prepared", "reviewed", "verified"},
     "verify": {"reviewed"},
     "deliver": {"verified"},
     "publish": {"delivered"},
-    "repair": {"declared", "prepared", "reviewed", "verified"},
+    "repair": {"prepared", "reviewed", "verified"},
 }
 
 
