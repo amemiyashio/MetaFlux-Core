@@ -57,6 +57,13 @@ Excluded:
 - The diagnostic interposition harness under `benchmark/llama.cpp/` is a test vehicle only. It must
   run the same GPU routes as the native path, and it retires once the native route carries the
   verified token stream.
+- **epoch-0052 route.** The client reaches the GPU through the repository's own ggml backend plugin
+  loaded by an unmodified llama.cpp: the installed client resolves backends dynamically and its plugin
+  contract is `ggml_backend_score` plus `ggml_backend_init`, so no CUDA compatibility layer and no
+  interposed symbol sits in the path, and the diagnostic harness retires instead of becoming the
+  product. This replaced the milestone's earlier framing, under which the client had to link the CUDA
+  providers; that route needed an unfree CUDA toolkit and provider-side admission of ggml-cuda's kernel
+  families, and no pinnable prebuilt Linux CUDA client exists.
 - **epoch-0051 route.** The Batch operation that refused the iteration-0002 checkpoint is closed by
   this Epoch: the checkpoint carried an empty verification plan, and acceptance requires the
   candidate's receipt to hold the executed results of a declared check plan. The lane re-delivers the

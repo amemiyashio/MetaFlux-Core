@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0051",
+  "epoch": "epoch-0052",
   "batch": {
     "id": "batch-0001",
     "status": "open"
@@ -28,14 +28,14 @@
     {
       "id": "lane-gpu-client-native-route",
       "work_item": "work-item-0.1.7.3",
-      "iteration": "iteration-0006",
-      "outcome": "Re-deliver the verified non-matmul operator dispatch under the lane's standard check plan so Batch acceptance advances it, then carry the client token stream through the native compatibility layer and move the remaining CPU-side operators (RoPE, attention, GLU) onto the repository's kernels.",
+      "iteration": "iteration-0002",
+      "outcome": "An unmodified llama.cpp reaches the GPU through the repository's own ggml backend plugin and carries the Qwen2.5-7B token stream, with no CUDA compatibility layer and no interposition in the execution path; the diagnostic harness then retires.",
       "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "A stock client linked against libcuda.so.1/libcublas.so carries the token stream.",
-        "RMSNorm, elementwise, RoPE and attention nodes dispatch to the repository's kernels.",
-        "Prefill and decode rates remain above the pure-CPU baseline."
+        "An unmodified client lists and uses the repository's backend as a device, with no CUDA library and no interposed symbol in its path.",
+        "RMSNorm, elementwise, rotary, gated-linear-unit, attention and matmul nodes execute on the repository's kernels through that backend.",
+        "Prefill and decode rates remain at or above the pure-CPU baseline and the harness retires."
       ]
     }
   ]

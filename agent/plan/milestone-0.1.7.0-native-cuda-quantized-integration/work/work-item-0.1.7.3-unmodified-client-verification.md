@@ -19,8 +19,10 @@ reproducible measurements against the pure-CPU baseline.
 
 ## Implementation Scope
 
-1. **Native Client Entry**: Stock `llama.cpp` links `libcuda.so.1` and `libcublas.so` from the
-   MetaFlux providers with no `LD_PRELOAD` and no application modification.
+1. **Direct Client Entry**: an unmodified `llama.cpp` loads the repository's own ggml backend
+   plugin and uses it as a device, with no `LD_PRELOAD`, no interposed symbol and no CUDA library in
+   its path. The installed client (build 10964) resolves backends dynamically, which is the
+   extension point this route uses; it needs no CUDA toolkit and no unfree package.
 2. **Token-Stream Verification**: A Qwen2.5-7B-Instruct Q4_K_M prompt returns correct text, checked
    against the reference output rather than by liveness alone.
 3. **Zero-CPU Invariant**: The execution log shows no CPU GEMM and no bypass dispatch for prefill
@@ -216,26 +218,35 @@ linked against `libcuda.so.1`/`libcublas.so` carries the token stream"):
 
 ## Exit Gate
 
-The work item is complete when both of the following hold, each measured on
+The work item is complete when all of the following hold, each measured on
 gfx1103 against the pure-CPU baseline on the same prompt and host state:
 
-1. **Exactness under lossless weights**: with lossless weights the
-   multi-threaded token stream is identical to the pure-CPU baseline. Verified
-   with `MF_HARNESS_WEIGHTS=f16` (the repository's `gemv_split_k` path, 2.5
-   tokens/s) and with `MF_F16_COL=1` (the harness's own f16 kernel), both
-   reproducing "The capital of France is Paris." at twelve threads.
-2. **Rate above the baseline under the quantized path**: prefill and decode
-   throughput exceed the pure-CPU baseline. Verified with the nibble path at
-   37.7 against 13.8 tokens/s for prefill, and 6.3-7.0 against 4.4-5.0 for
-   decode in a paired peak-clock run.
-
-The two are separate criteria because they are measured on separate weight
-representations. A lossless representation needs sixteen bits per weight against
-GGML's 4.5, so it moves about 14 GB per token against the baseline's 4.36 GB and
-cannot reach the baseline's rate on this device, while the 4-bit representation
-that does exceed it cannot guarantee an identical token stream because its
-quantization error flips near-tie argmaxes. Requiring both from one
-configuration was measured to be infeasible and is not what this gate asks.
+1. **Direct client entry**: an unmodified `llama.cpp` lists the repository's
+   backend as a device and runs Qwen2.5-7B-Instruct Q4_K_M through it, with no
+   `LD_PRELOAD`, no interposed ggml symbol and no CUDA library in the path.
+2. **Every operator family on the repository's kernels**: matmul, RMSNorm,
+   elementwise, rotary, gated-linear-unit and attention nodes execute through that
+   backend, verified per family against the reference arithmetic and end to end
+   by the token stream.
+3. **Rate no worse than the baseline**: prefill and decode throughput at or above
+   the pure-CPU baseline, or the shortfall measured and recorded with its cause.
+4. **The harness retires**: the diagnostic interposition harness under
+   `benchmark/llama.cpp/` is removed once the direct route carries the verified
+   token stream, because the route it existed to prototype is then the product
+   path.
 
 The zero-CPU invariant and the archived rates from the measured state below
-remain prerequisites of both criteria.
+remain prerequisites of every criterion.
+
+### Route history
+
+Criterion 1 replaced the epoch-0051 wording, which required a stock client linked
+against `libcuda.so.1`/`libcublas.so`. That route needs a client built with its
+CUDA backend enabled, and therefore an unfree multi-gigabyte CUDA toolkit that
+this repository does not provision; the larger half of it is provider-side
+admission of ggml-cuda's kernel families one at a time, and no distributable
+Linux CUDA build of llama.cpp exists to pin as an intake artifact instead. The
+application owner directed the change to the direct route (epoch-0052), which
+uses the backend-extension point the client already has, keeps the repository's
+own kernels and accelerator in the path, and lets the diagnostic harness retire
+rather than becoming the product.
