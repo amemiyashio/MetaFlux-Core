@@ -28,7 +28,10 @@ and derives the exact candidate baseline; final Batch review is metadata only.
 
 For Batch acceptance, Epoch governance or explicit knowledge work, read
 [knowledge promotion](references/knowledge-promotion.md) and update the unique
-owner before final review. Do not produce a review archive or progress diary.
+owner before final review. For competitive multi-agent lane implementation,
+apply the [3-tier roast protocol](references/roast-protocol.md) (Light, Medium,
+Dark Roast) to interrogate winning implementations before final delivery.
+Do not produce a review archive or progress diary.
 
 After parent approval, run
 `main.py step review --payload-json '{"summary":"Actual semantic conclusion"}'`.

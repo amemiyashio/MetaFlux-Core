@@ -35,6 +35,7 @@ confirmed host gaps compose [$manage-host-privilege](../manage-host-privilege/SK
 | Inspect, explain, status, readiness | Read-only here; `main.py inspect --agent-tool HARNESS_NAME` |
 | Bounded maintenance / fast fix | Fast-path: `main.py fast-patch --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
 | Atomic product slice delivery | Fast-path: `main.py slice --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
+| Saturated competition & roast | Ingest/Judge/Roast: `python3 -B agent/skills/main/scripts/tournament.py` (multi-agent competition & 3-tier roast) |
 | Assigned multi-stage product change | [$iteration](../iteration/SKILL.md) skill → exact candidate → [$batch](../batch/SKILL.md) skill |
 | Explicit governance or route change | [$epoch](../epoch/SKILL.md) skill |
 | Interrupted work or concrete failure | [$recover](../recover/SKILL.md) skill |
@@ -60,6 +61,15 @@ without pausing to ask conversational confirmation; an explicit user limit or
 revocation stops that loop. Without it, do not infer an unassigned lane or start
 checks while waiting. An explicit confirmed Epoch request may supersede a stale
 waiting record through the recovery path.
+
+## Saturation Competition & 3-Tier Roast
+
+For competitive product lane implementation:
+1. Ingest lane objective and hardware invariants via `tournament.py ingest`.
+2. Spawn competitor subagents in parallel isolated worktrees (`Workspace: "branch"`).
+3. Competitor agents implement distinct hypotheses and consult domain expert skills (`vulkan-spirv-compute`, `mlir-compiler-engineering`, `ptx-simt-semantics`, etc.).
+4. Adjudicate results via `tournament.py judge --candidates-json ...` with zero-trust victory verification (zero CPU fallback, physical throughput and bandwidth thresholds).
+5. Interrogate winning implementation through the [3-tier roast protocol](../review/references/roast-protocol.md) (Light, Medium, Dark roast), remediate findings, and deliver via `main.py slice`.
 
 ## Skill References
 
