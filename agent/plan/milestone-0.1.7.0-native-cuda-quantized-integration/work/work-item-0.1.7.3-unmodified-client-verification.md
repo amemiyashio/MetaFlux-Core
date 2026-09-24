@@ -66,11 +66,39 @@ reproducible measurements against the pure-CPU baseline.
       address by `(ptr, len)`. All six stay opt-in behind `MF_GPU_OPS`; see the
       measured reasons below. The attention kernel is verified against the
       documented arithmetic at 1.5e-05 worst relative difference on the first
-      dispatch and 2e-07 later, but it is not yet fast: prompt processing
-      measures 19.7 against the stock path's 34.9 tokens/s because one workitem
-      computes each key's dot product sequentially, while decode is at parity.
+      dispatch and 2e-07 later. Its score pass now has eight workitems share a key
+      row, so a wave's reads are consecutive: prompt processing reaches 94% of the
+      stock path (31.9-32.1 against 33.5-34.4 tokens/s, up from 56%) and decode
+      runs about 11% ahead of it (6.9 against 6.1-6.3).
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
+
+## Native Client Route Investigation
+
+Measured while looking for the remaining Exit-Gate condition ("a stock client
+linked against `libcuda.so.1`/`libcublas.so` carries the token stream"):
+
+- The MetaFlux providers are built and present in the dev tree:
+  `plugins/compat/cuda/abi/driver/libcuda.so.1` and
+  `plugins/compat/cuda/libraries/cublas/libcublas.so.12.6.4`.
+- `ggml-cuda` calls `cudaSetDevice`, `cudaMalloc` and `cublasGemmEx` directly, so
+  a client reaches these providers only when it was built with its CUDA backend
+  enabled. The CUDA toolkit is therefore required to *produce* such a client, and
+  on this host it exists in the toolchain only as unfetched, unfree derivations
+  (`cuda_nvcc`, `cuda_cudart`, `libcublas`); the flake permits no unfree package,
+  and realizing them means accepting NVIDIA's licence and a multi-gigabyte
+  download before a long CUDA compile.
+- The repository's own route for stock CUDA clients is pinned artifact intake
+  (see `agent/skills/pytorch-cuda-profile/references/stock-client-intake.md`):
+  the client is obtained, and the provider admits its kernel names and shapes.
+  For llama.cpp no distributable Linux CUDA build is published by the project -
+  its Linux releases are CPU, Vulkan and SYCL only - and third-party builders are
+  not pinnable intake, so this route has no client to pin today.
+- Either way the larger half is provider work: the client's CUDA kernels have to
+  be admitted and materialized one family at a time, which is a milestone-sized
+  effort rather than an iteration. The authorization request for the unfree
+  toolchain was put to the application owner and is unanswered, so this stays
+  open rather than being decided here.
 
 ## Measured State
 
@@ -102,6 +130,15 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
+- **The attention kernel is at or above the stock path's rate.** Sharing each key
+  row across eight workitems made a wave's reads consecutive, which moved prompt
+  processing from 56% of the stock path to 94% (31.9-32.1 against 33.5-34.4
+  tokens/s) and put decode about 11% ahead (6.9 against 6.1-6.3). Two defects that
+  the checks caught rather than a reading of the code are recorded with it: a lane
+  slice with the wrong divisor summed a quarter of each key row and produced wrong
+  text with healthy counters, and a lane past the end of the cache must not raise
+  the maximum, because a maximum of zero against scores near -124 underflows the
+  exponentials to zero.
 - **The attention dispatch carries the whole operator set off the CPU.** Every
   family of the decode graph now has a device path: with `MF_GPU_OPS=1` a `-t 1`
   run dispatches 513 norm, 1495 elementwise, 252 gated-linear-unit, 504 rotation

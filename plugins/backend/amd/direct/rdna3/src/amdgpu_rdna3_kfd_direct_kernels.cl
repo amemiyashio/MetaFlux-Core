@@ -2876,6 +2876,8 @@ void rope_neox_f32(
 // f16 cache.
 #define MFA_MAX_KV 4096U
 #define MFA_RED 256U
+#define MFA_RED_PER_KEY 8U
+#define MFA_SCORE_LANES (MFA_RED / MFA_RED_PER_KEY)
 
 __kernel __attribute__((amdgpu_flat_work_group_size(MFA_RED, MFA_RED)))
 void flash_attn_f32(
@@ -2908,25 +2910,51 @@ void flash_attn_f32(
     const uint head = wg % n_head;
     const uint group = n_head / n_head_kv;
     const uint kv_head = head / group;
+    if ((dv % MFA_RED_PER_KEY) != 0U) {
+        return;
+    }
 
     __global const float *q_row = q + (ulong)token * (ulong)q_st_t + (ulong)head * (ulong)q_st_h;
     __global const short *k_base = k + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
+    /* Score pass. Several workitems share one key row so that the reads of a
+     * wave stay consecutive instead of each thread walking a row of its own,
+     * which is what made this pass slower than the stock path: one workitem per
+     * key means every thread in a wave touches a different row, so every access
+     * lands on a different cache line. Each lane sums one slice of the row and
+     * the lane sums are combined in local memory. */
     float local_max = -INFINITY;
-    for (uint kv = lid; kv < n_kv; kv += MFA_RED) {
-        __global const short *k_row = k_base + (ulong)kv * (ulong)kv_st_k;
-        float s = 0.0f;
-        for (uint d = 0; d < dv; ++d) {
-            s += q_row[d] * (float)as_half((ushort)k_row[d]);
+    const uint n_batches = (n_kv + MFA_SCORE_LANES - 1U) / MFA_SCORE_LANES;
+    const uint chunk = (dv + MFA_RED_PER_KEY - 1U) / MFA_RED_PER_KEY;
+    for (uint batch = 0; batch < n_batches; ++batch) {
+        const uint key = batch * MFA_SCORE_LANES + lid / MFA_RED_PER_KEY;
+        const uint lane = lid % MFA_RED_PER_KEY;
+        float partial = 0.0f;
+        if (key < n_kv) {
+            __global const short *k_row = k_base + (ulong)key * (ulong)kv_st_k;
+            const uint begin = lane * chunk;
+            const uint end = min(begin + chunk, dv);
+            for (uint d = begin; d < end; ++d) {
+                partial += q_row[d] * (float)as_half((ushort)k_row[d]);
+            }
         }
-        s *= scale;
-        if (mask_pass != 0U) {
-            s += (float)as_half((ushort)mask_row[kv]);
+        red[lid] = partial;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane == 0U && key < n_kv) {
+            float s = 0.0f;
+            for (uint i = 0U; i < MFA_RED_PER_KEY; ++i) {
+                s += red[lid + i];
+            }
+            s *= scale;
+            if (mask_pass != 0U) {
+                s += (float)as_half((ushort)mask_row[key]);
+            }
+            scores[key] = s;
+            local_max = fmax(local_max, s);
         }
-        scores[kv] = s;
-        local_max = fmax(local_max, s);
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
     red[lid] = local_max;
     barrier(CLK_LOCAL_MEM_FENCE);

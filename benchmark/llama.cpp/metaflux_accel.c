@@ -1711,6 +1711,10 @@ static bool node_is_gpu_attn(struct ggml_tensor* node, uint32_t* d, uint32_t* n_
     if (dk <= 0 || k->ne[0] != dk || v->ne[0] != dk || node->ne[0] != dk) {
         return false;
     }
+    /* The kernel splits a key row across eight lanes. */
+    if ((dk % 8) != 0) {
+        return false;
+    }
     if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || node->ne[3] != 1) {
         return false;
     }

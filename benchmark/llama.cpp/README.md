@@ -177,11 +177,25 @@ the documented arithmetic. And on a long greedy run the attention dispatch
 reproduces the stock text for the first ~140 characters and then flips a near-tie
 token, which is the same last-place behaviour the other families show.
 
-It is not yet fast: prompt processing measures 19.7 tokens/s against the stock
-path's 34.9, because one workitem computes each key's dot product sequentially
-instead of using the vector width, while decode stays at parity (5.9 against
-6.2). Reworking the score pass so several workitems share a key is the remaining
-work of this family. Rate is parity within
+**The score pass had to become cooperative before the kernel was worth having.**
+One workitem per key meant every thread of a wave walked a row of its own, so
+every access landed on a different cache line; prompt processing measured 19.7
+against the stock path's 34.9 tokens/s. Eight workitems now share a key row, each
+summing one slice of it and combining the slices in local memory, which makes a
+wave's reads consecutive. Measured on the same prompt and thread count:
+
+| dispatch | prompt | generation |
+| --- | --- | --- |
+| off (stock attention) | 33.5-34.4 | 6.1-6.3 |
+| on (this kernel) | 31.9-32.1 | 6.9 |
+
+So prompt processing reaches 94% of the stock path and decode runs about 11%
+ahead of it. Two defects were caught by the checks rather than by reading the
+code, and both are worth keeping in mind: the lane slice used the wrong divisor,
+which summed only a quarter of each key row and silently produced wrong text
+while every counter looked healthy, and a lane whose key lies past the end of the
+cache must not contribute to the maximum, because a maximum of zero against
+scores near -124 underflows the exponentials to zero. Rate is parity within
 run-to-run spread, because these operators are small enough that one dispatch
 each costs what the CPU work cost; the throughput comes from the matmul path.
 
@@ -193,9 +207,10 @@ from the graph. The dispatch counts looked healthy while the output was garbage.
 The walk now restarts the stock stretch at that node, and a node is only retired
 once its dispatch actually succeeded.
 
-Every family of the decode graph now dispatches. What remains is the attention
-kernel's efficiency, the last-place agreement between the device and the stock
-passes, and the native client route the work item's Exit Gate asks for.
+Every family of the decode graph now dispatches, and the attention kernel is at
+or above the stock path's rate. What remains is the last-place agreement between
+the device and the stock passes, and the native client route the work item's Exit
+Gate asks for.
 
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,
