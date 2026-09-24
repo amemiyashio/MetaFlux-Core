@@ -1,0 +1,24 @@
+{
+ "schema_version": 1,
+ "client": "llama.cpp",
+ "purpose": "Client headers the MetaFlux ggml backend plugin builds against. The installed client resolves ggml backends dynamically and compares the plugin's api_version against its own compile-time constant, so the plugin must be built from the same revision the client was; the plugin only uses pointer-typed entry points and links the client's own libggml-base.",
+ "installed_client": {
+  "package": "llama-cpp-0.4.1",
+  "reported_version": "0.4.1 (build 10964)",
+  "commit": "b29c606e28a01b1bc8c1351026a0fa6e616bf6c4",
+  "commit_subject": "llama.cpp : bump version to 0.4.1",
+  "backend_api_version": 2
+ },
+ "source": {
+  "url": "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/b29c606e28a01b1bc8c1351026a0fa6e616bf6c4",
+  "sha256": "03fb04316eb32a7b7347004a79a8dd60531c02f5a064d853fed3b53828951723",
+  "size_bytes": 37437459,
+  "license": "MIT"
+ },
+ "required_paths": [
+  "ggml/include/",
+  "ggml/src/ggml-backend-impl.h"
+ ],
+ "materialize": "curl -sL <url> -o src.tar.gz && sha256sum -c <sha256> && tar xzf src.tar.gz --wildcards '*/ggml/include/*.h' '*/ggml/src/ggml-backend-impl.h' && export METAFLUX_LLAMA_CPP_SOURCE=<extracted directory>",
+ "required_paths_note": "The module includes ggml-backend-impl.h, which pulls the client's public ggml headers, so the whole include directory is taken rather than a list that has to be extended every time the client adds one."
+}

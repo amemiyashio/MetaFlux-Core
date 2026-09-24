@@ -75,6 +75,33 @@ reproducible measurements against the pure-CPU baseline.
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
 
+## Direct Client Entry
+
+The route epoch-0052 selected is in place and measured. `plugins/compat/llama/`
+builds a ggml backend module that an unmodified client loads from its own backend
+path, and the client reports:
+
+```text
+Available devices:
+  BLAS: BLAS (0 MiB, 0 MiB free)
+  MetaFlux0: MetaFlux direct KFD execution on gfx1103 (25586 MiB, 25586 MiB free)
+```
+
+No CUDA library takes part (`ldd` finds none in the module or in the client) and
+no client symbol is interposed; the client still reproduces "The capital of
+France is Paris." with the module loaded. The module is built against the client
+revision pinned in `toolchains/llama-cpp-client-1.json`, because the client
+compares the module's backend `api_version` with its own constant and refuses a
+module built from a different revision; it resolves ggml's ABI from the client's
+own `libggml-base.so`.
+
+The module registers the device, its properties and a buffer type today, and
+claims no operator, so the run above is still the client's own CPU path. The
+remaining work of this criterion is the dispatch: the operator families move here
+from the diagnostic harness one at a time, each verified against the reference
+arithmetic before it is claimed, and the harness retires once this route carries
+the verified token stream.
+
 ## Native Client Route Investigation
 
 Measured while looking for the remaining Exit-Gate condition ("a stock client
