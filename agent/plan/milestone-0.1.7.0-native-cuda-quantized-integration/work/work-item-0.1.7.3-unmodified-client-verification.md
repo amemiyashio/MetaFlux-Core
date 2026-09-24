@@ -54,20 +54,21 @@ reproducible measurements against the pure-CPU baseline.
       the milestone's remaining Definition-of-Done item. This is the only
       acceptance condition of this work item that no measured configuration
       satisfies yet.
-- [ ] Dispatch the remaining CPU-side operators to the repository's kernels.
+- [x] Dispatch the remaining CPU-side operators to the repository's kernels.
       Measured on a 958-node graph: `RMS_NORM` 57, `ADD` 140, `MUL` 57, `ROPE` 56,
-      `FLASH_ATTN_EXT` 28, `GLU` 28 nodes still run in the stock CPU passes while
-      only the 197 matmul nodes reach the GPU. Progress: four families now
-      dispatch through the repository's kernels - `rmsnorm_f32`,
-      `elementwise_{add,mul}_f32`, `glu_silu_mul_f32` and `rope_neox_f32`. The
-      host-allocation cause is closed by `mf_kfd_bridge_register_host_range()`,
-      which pins a caller-owned host range with `hsa_amd_memory_lock` and caches
-      the device address by `(ptr, len)`. The rotation kernel builds its cosine
-      and sine table on the host with ggml's own formula, so the device rotates by
-      exactly the same angles. Remaining: `FLASH_ATTN_EXT` (28 nodes per decode
-      graph), which needs the attention layout rather than an elementwise one.
-      The four families stay opt-in behind `MF_GPU_OPS`; see the measured reason
-      below.
+      `FLASH_ATTN_EXT` 28, `GLU` 28 nodes ran in the stock CPU passes while only
+      the 197 matmul nodes reached the GPU. All six families now dispatch:
+      `rmsnorm_f32`, `elementwise_{add,mul}_f32`, `glu_silu_mul_f32`,
+      `rope_neox_f32` and `flash_attn_f32`, the last one carrying grouped-query
+      heads, the f16 cache and its own softmax accumulator. The host-allocation
+      cause is closed by `mf_kfd_bridge_register_host_range()`, which pins a
+      caller-owned host range with `hsa_amd_memory_lock` and caches the device
+      address by `(ptr, len)`. All six stay opt-in behind `MF_GPU_OPS`; see the
+      measured reasons below. The attention kernel is verified against the
+      documented arithmetic at 1.5e-05 worst relative difference on the first
+      dispatch and 2e-07 later, but it is not yet fast: prompt processing
+      measures 19.7 against the stock path's 34.9 tokens/s because one workitem
+      computes each key's dot product sequentially, while decode is at parity.
 - [ ] Retire the diagnostic interposition harness once the native route carries
       the token stream.
 
@@ -101,6 +102,19 @@ reproducible measurements against the pure-CPU baseline.
   and prompt processing measures 37.7 tokens/s against the pure-CPU baseline's
   13.8 on the same prompt. Decode stays at parity (6.1-8.2 against 6.8-8.2 across
   runs and clock states).
+- **The attention dispatch carries the whole operator set off the CPU.** Every
+  family of the decode graph now has a device path: with `MF_GPU_OPS=1` a `-t 1`
+  run dispatches 513 norm, 1495 elementwise, 252 gated-linear-unit, 504 rotation
+  and 252 attention nodes with no rejection and no direct per-op call, and
+  reproduces the reference continuation. The attention kernel matches the
+  arithmetic the stock implementation documents to 1.5e-05 worst relative
+  difference on the first dispatch and 2e-07 later. Two measurement facts are
+  recorded with it: the device result cannot be checked against a stock pass
+  restricted to the single node, because the stock implementation plans its tiled
+  path for the whole graph and returns a wrong result for a one-node plan, and the
+  kernel reads an f16 cache with `as_half((ushort)...)` because casting the stored
+  bits through an integer converts the value instead of reinterpreting it, which
+  produced 1e4-scale garbage before it was fixed.
 - **The non-matmul dispatch is numerically equivalent, not bit-identical, and is
   therefore opt-in.** Against the same run with the dispatch disabled, the
   device's rounding differs from the stock kernels' in the last place, which is

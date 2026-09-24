@@ -105,9 +105,10 @@ Two findings worth keeping:
 Matmuls are not the whole graph. A census of the decode graph counts 197 matmuls
 against 57 RMS_NORM, 140 ADD, 57 MUL, 56 ROPE, 28 FLASH_ATTN_EXT and 28 GLU
 nodes, so leaving those on the CPU only releases part of the repository's
-kernels. Four families now dispatch through the repository's tracked kernels:
-`rmsnorm_f32`, `elementwise_{add,mul}_f32`, `glu_silu_mul_f32` and
-`rope_neox_f32`.
+kernels. Five families now dispatch through the repository's tracked kernels:
+`rmsnorm_f32`, `elementwise_{add,mul}_f32`, `glu_silu_mul_f32`,
+`rope_neox_f32` and `flash_attn_f32`, which covers every operator family of the
+decode graph; only the matmul path used the device before.
 
 llama.cpp allocates its tensors as plain host memory. The device cannot read
 those pages, so the first dispatch attempt faulted the queue with a page-not-
@@ -125,6 +126,20 @@ or the ranges are pairwise disjoint. A few families carry their own rule:
   `dst = silu(src0) * src1`, which is what the measured graph produces; the
   single-source split form has a different indexing rule and is left to the stock
   pass.
+- The attention node is matched for the shape the graph produces: grouped-query
+  heads, an f16 key/value cache, an additive f16 mask, no sink, no bias, no
+  softcap and F32 score precision. Its kernel gives one workgroup per (query
+  token, query head): the score pass keeps each key's score in local memory, the
+  workgroup reduces the maximum and then the sum, and the value pass walks the
+  keys once per output element. A key the mask excludes scores minus infinity and
+  contributes nothing. The value accumulator is rounded to f16 after every step,
+  because that is what the stock implementation does for an f16 cache.
+- **f16 storage must be reinterpreted, not converted.** Reading a cached f16
+  value as an integer and casting it to a float converts the integer value
+  instead of the bits it stands for, which produced 1e4-scale garbage in the
+  attention output while the addressing and the dispatch were correct. The
+  library's `as_half((ushort)...)` idiom is what reinterprets the bits, and the
+  same mistake is worth remembering wherever a kernel reads f16 tensors.
 - The rotation is matched for the halved-pair convention with a full rotation,
   no frequency factors and no YaRN extrapolation. Its cosine and sine table is
   built on the host with ggml's own formula (`theta` starts at the position and
@@ -143,11 +158,30 @@ exactly, and the one-thread and twelve-thread streams agree with each other. The
 default therefore keeps the stock passes for these four families, which is the
 configuration the harness's token-stream exactness was measured on, and
 `MF_GPU_OPS` selects them explicitly: `1` for all of them, or one of `norm`,
-`add`, `mul`, `ew`, `glu`, `rope`. `0` is the default spelled out.
+`add`, `mul`, `ew`, `glu`, `rope`, `attn`. `0` is the default spelled out.
 
 With `MF_GPU_OPS=1` at `-t 1` the run dispatches 513 norm, 1495 elementwise, 252
-gated-linear-unit and 504 rotation nodes with `rejected=0 direct_calls=0`, and
-reproduces "The capital of France is Paris." exactly. Rate is parity within
+gated-linear-unit, 504 rotation and 252 attention nodes with
+`rejected=0 direct_calls=0`, and reproduces "The capital of France is Paris."
+exactly.
+
+The attention kernel is verified against the arithmetic the stock implementation
+documents, swept over every head, query token and a sample of output dimensions
+of the checked dispatches (`MF_ATTN_CHECK=<n>`): the worst relative difference is
+1.5e-05 at the first dispatch and reaches 2e-07 later. Two things are worth
+recording about measuring it. The device result cannot be compared against a
+stock pass restricted to the single node, because for this operator the stock
+implementation's tiled path is planned for the whole graph and produces a wrong
+result when it is handed a one-node plan; the check therefore compares against
+the documented arithmetic. And on a long greedy run the attention dispatch
+reproduces the stock text for the first ~140 characters and then flips a near-tie
+token, which is the same last-place behaviour the other families show.
+
+It is not yet fast: prompt processing measures 19.7 tokens/s against the stock
+path's 34.9, because one workitem computes each key's dot product sequentially
+instead of using the vector width, while decode stays at parity (5.9 against
+6.2). Reworking the score pass so several workitems share a key is the remaining
+work of this family. Rate is parity within
 run-to-run spread, because these operators are small enough that one dispatch
 each costs what the CPU work cost; the throughput comes from the matmul path.
 
@@ -159,9 +193,9 @@ from the graph. The dispatch counts looked healthy while the output was garbage.
 The walk now restarts the stock stretch at that node, and a node is only retired
 once its dispatch actually succeeded.
 
-Remaining in this family: FLASH_ATTN_EXT (28 nodes per decode graph), which
-needs the attention layout rather than an elementwise one, and the flash-attention
-path that supplies its own accumulator.
+Every family of the decode graph now dispatches. What remains is the attention
+kernel's efficiency, the last-place agreement between the device and the stock
+passes, and the native client route the work item's Exit Gate asks for.
 
 Selectable modes: `MF_NIBBLE_KERNEL=<path to the extra code object>` switches
 decode to the nibble kernel, and `MF_WMMA_MIN_M`, `MF_SPLIT_K`,

@@ -174,10 +174,13 @@ static uint64_t g_norm_kernel = 0;
 static uint32_t g_norm_lds = 0;
 static uint64_t g_glu_dispatches = 0;
 static uint64_t g_rope_dispatches = 0;
+static uint64_t g_attn_dispatches = 0;
 static uint64_t g_ew_add_kernel = 0;
 static uint64_t g_ew_mul_kernel = 0;
 static uint64_t g_glu_kernel = 0;
 static uint64_t g_rope_kernel = 0;
+static uint64_t g_attn_kernel = 0;
+static uint32_t g_attn_lds = 0;
 static uint64_t g_norm_dispatches = 0;
 static uint64_t g_ew_dispatches = 0;
 static uint64_t g_f16_col_kernel = 0;
@@ -299,11 +302,12 @@ static void report_summary(void) {
             (unsigned long long)g_skipped_weight);
     fprintf(stderr,
             "[MetaFlux-780M] graph nodes: dispatched=%llu rejected=%llu direct_calls=%llu "
-            "norm=%llu elementwise=%llu glu=%llu rope=%llu\n",
+            "norm=%llu elementwise=%llu glu=%llu rope=%llu attn=%llu\n",
             (unsigned long long)g_graph_dispatches, (unsigned long long)g_graph_rejections,
             (unsigned long long)g_direct_calls,
             (unsigned long long)g_norm_dispatches, (unsigned long long)g_ew_dispatches,
-            (unsigned long long)g_glu_dispatches, (unsigned long long)g_rope_dispatches);
+            (unsigned long long)g_glu_dispatches, (unsigned long long)g_rope_dispatches,
+            (unsigned long long)g_attn_dispatches);
     fprintf(stderr,
             "[MetaFlux-780M] parity probe: checks=%llu max_rel_err=%.4g\n",
             (unsigned long long)g_probe_checks, g_probe_max_rel_error);
@@ -671,6 +675,8 @@ static void init_accel(void) {
         g_ew_mul_kernel = mf_kfd_bridge_get_kernel_object("elementwise_mul_f32");
         g_glu_kernel = mf_kfd_bridge_get_kernel_object("glu_silu_mul_f32");
         g_rope_kernel = mf_kfd_bridge_get_kernel_object("rope_neox_f32");
+        g_attn_kernel = mf_kfd_bridge_get_kernel_object("flash_attn_f32");
+        g_attn_lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32");
         g_reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
         g_wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         g_gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemv_w8a16_split_k");
@@ -1143,6 +1149,8 @@ static void mf_gpu_compute_op(void* params_ptr, void* tensor_ptr);
 #define MF_OP_ADD 2U
 #define MF_OP_ROPE 48U
 #define MF_OP_GLU 100U
+#define MF_OP_FLASH_ATTN_EXT 74U
+#define MF_TYPE_F16 1U
 #define MF_TYPE_I32 26U
 #define MF_ROPE_TYPE_NEOX 2
 #define MF_GLU_OP_SWIGLU 2
@@ -1255,10 +1263,51 @@ static void trace_unmatched_family(struct ggml_tensor* node) {
         const char* value = getenv("MF_TRACE_OPS");
         budget = (value != NULL) ? atol(value) : 0;
     }
-    if (budget <= 0 || (node->op != MF_OP_ROPE && node->op != MF_OP_GLU)) {
+    if (budget <= 0 || (node->op != MF_OP_ROPE && node->op != MF_OP_GLU &&
+                        node->op != MF_OP_FLASH_ATTN_EXT)) {
         return;
     }
     budget--;
+    if (node->op == MF_OP_FLASH_ATTN_EXT) {
+        const struct ggml_tensor* q = node->src[0];
+        const struct ggml_tensor* k = node->src[1];
+        const struct ggml_tensor* v = node->src[2];
+        float scale = 0.0f;
+        float max_bias = 0.0f;
+        float softcap = 0.0f;
+        memcpy(&scale, &node->op_params[0], sizeof(scale));
+        memcpy(&max_bias, &node->op_params[1], sizeof(max_bias));
+        memcpy(&softcap, &node->op_params[2], sizeof(softcap));
+        fprintf(stderr,
+                "[MetaFlux-780M] attn dst=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu,%zu "
+                "q=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu t=%u | k=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu t=%u | "
+                "v=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu t=%u | mask=%p sinks=%p "
+                "scale=%g max_bias=%g softcap=%g prec=%d n_kv_max=%d "
+                "mask=%lld,%lld,%lld,%lld nb=%zu,%zu,%zu t=%d\n",
+                (long long)node->ne[0], (long long)node->ne[1], (long long)node->ne[2], (long long)node->ne[3],
+                node->nb[0], node->nb[1], node->nb[2], node->nb[3],
+                q ? (long long)q->ne[0] : -1LL, q ? (long long)q->ne[1] : -1LL,
+                q ? (long long)q->ne[2] : -1LL, q ? (long long)q->ne[3] : -1LL,
+                q ? q->nb[0] : 0U, q ? q->nb[1] : 0U, q ? q->nb[2] : 0U, q ? (unsigned)q->type : 999U,
+                k ? (long long)k->ne[0] : -1LL, k ? (long long)k->ne[1] : -1LL,
+                k ? (long long)k->ne[2] : -1LL, k ? (long long)k->ne[3] : -1LL,
+                k ? k->nb[0] : 0U, k ? k->nb[1] : 0U, k ? k->nb[2] : 0U, k ? (unsigned)k->type : 999U,
+                v ? (long long)v->ne[0] : -1LL, v ? (long long)v->ne[1] : -1LL,
+                v ? (long long)v->ne[2] : -1LL, v ? (long long)v->ne[3] : -1LL,
+                v ? v->nb[0] : 0U, v ? v->nb[1] : 0U, v ? v->nb[2] : 0U, v ? (unsigned)v->type : 999U,
+                (void*)node->src[3], (void*)node->src[4], (double)scale, (double)max_bias,
+                (double)softcap, node->op_params[3], node->op_params[4],
+                node->src[3] ? (long long)node->src[3]->ne[0] : -1LL,
+                node->src[3] ? (long long)node->src[3]->ne[1] : -1LL,
+                node->src[3] ? (long long)node->src[3]->ne[2] : -1LL,
+                node->src[3] ? (long long)node->src[3]->ne[3] : -1LL,
+                node->src[3] ? node->src[3]->nb[0] : 0U,
+                node->src[3] ? node->src[3]->nb[1] : 0U,
+                node->src[3] ? node->src[3]->nb[2] : 0U,
+                node->src[3] ? (int)node->src[3]->type : -1);
+        fflush(stderr);
+        return;
+    }
     const struct ggml_tensor* a = node->src[0];
     fprintf(stderr,
             "[MetaFlux-780M] %s op=%u dst_ne=%lld,%lld,%lld,%lld dst_nb=%zu,%zu,%zu,%zu "
@@ -1634,6 +1683,220 @@ static bool dispatch_gpu_rope(struct ggml_tensor* node) {
                                        256U, 1U, 1U, 0U, 1) != 0;
 }
 
+/* Flash attention: grouped-query heads, an f16 key/value cache, an additive f16
+ * mask, no attention sink and no bias or softcap, which is the shape the measured
+ * graph produces. */
+#define MF_ATTN_MAX_KV 4096U
+
+static bool node_is_gpu_attn(struct ggml_tensor* node, uint32_t* d, uint32_t* n_kv, uint32_t* n_head,
+                             uint32_t* n_head_kv, uint32_t* n_q, uint32_t* mask_pass, float* scale) {
+    if (node == NULL || node->op != MF_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    struct ggml_tensor* q = node->src[0];
+    struct ggml_tensor* k = node->src[1];
+    struct ggml_tensor* v = node->src[2];
+    struct ggml_tensor* mask = node->src[3];
+    if (q == NULL || k == NULL || v == NULL || node->src[4] != NULL) {
+        return false;
+    }
+    if (node->type != 0U || q->type != 0U || k->type != MF_TYPE_F16 || v->type != MF_TYPE_F16) {
+        return false;
+    }
+    if ((size_t)q->nb[0] != sizeof(float) || (size_t)node->nb[0] != sizeof(float) ||
+        (size_t)k->nb[0] != sizeof(uint16_t) || (size_t)v->nb[0] != sizeof(uint16_t)) {
+        return false;
+    }
+    const int64_t dk = q->ne[0];
+    if (dk <= 0 || k->ne[0] != dk || v->ne[0] != dk || node->ne[0] != dk) {
+        return false;
+    }
+    if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    if (q->ne[1] != node->ne[2] || q->ne[2] != node->ne[1] || k->ne[1] != v->ne[1] ||
+        k->ne[2] != v->ne[2] || q->ne[2] != node->ne[1]) {
+        return false;
+    }
+    if (q->ne[2] < 1 || k->ne[1] < 1 || k->ne[2] < 1 || (q->ne[2] % k->ne[2]) != 0) {
+        return false;
+    }
+    if (k->ne[1] > (int64_t)MF_ATTN_MAX_KV) {
+        return false;
+    }
+    /* The measured graph carries no bias, no softcap and an F32 score precision. */
+    if (op_param_f32(node, 1) != 0.0f || op_param_f32(node, 2) != 0.0f || node->op_params[3] != 10) {
+        return false;
+    }
+    if (mask != NULL) {
+        if (mask->type != MF_TYPE_F16 || (size_t)mask->nb[0] != sizeof(uint16_t) ||
+            mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1]) {
+            return false;
+        }
+    }
+    if (q->data == NULL || k->data == NULL || v->data == NULL || node->data == NULL ||
+        (mask != NULL && mask->data == NULL)) {
+        return false;
+    }
+    const size_t out_bytes = (size_t)dk * (size_t)q->ne[1] * (size_t)q->ne[2] * sizeof(float);
+    const char* out = (const char*)node->data;
+    /* The result is a fresh tensor; an overlapping one would race with the reads. */
+    if (!((out + out_bytes <= (const char*)q->data || (const char*)q->data < out) &&
+          (out + out_bytes <= (const char*)k->data || (const char*)k->data < out) &&
+          (out + out_bytes <= (const char*)v->data || (const char*)v->data < out))) {
+        return false;
+    }
+    *d = (uint32_t)dk;
+    *n_kv = (uint32_t)k->ne[1];
+    *n_head = (uint32_t)q->ne[2];
+    *n_head_kv = (uint32_t)k->ne[2];
+    *n_q = (uint32_t)q->ne[1];
+    *mask_pass = (mask != NULL) ? 1U : 0U;
+    *scale = op_param_f32(node, 0);
+    return true;
+}
+
+static bool dispatch_gpu_attn(struct ggml_tensor* node) {
+    uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
+    float scale = 0.0f;
+    if (g_attn_kernel == 0 ||
+        !node_is_gpu_attn(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale)) {
+        return false;
+    }
+    struct ggml_tensor* q = node->src[0];
+    struct ggml_tensor* k = node->src[1];
+    struct ggml_tensor* v = node->src[2];
+    struct ggml_tensor* mask = node->src[3];
+    uint64_t out_va = 0, q_va = 0, k_va = 0, v_va = 0, mask_va = 0;
+    if (!tensor_device_address(node, &out_va) || !tensor_device_address(q, &q_va) ||
+        !tensor_device_address(k, &k_va) || !tensor_device_address(v, &v_va)) {
+        return false;
+    }
+    if (mask != NULL && !tensor_device_address(mask, &mask_va)) {
+        return false;
+    }
+    struct {
+        uint64_t out;
+        uint64_t q;
+        uint64_t k;
+        uint64_t v;
+        uint64_t mask;
+        uint32_t dv;
+        uint32_t n_kv;
+        uint32_t n_head;
+        uint32_t n_head_kv;
+        uint32_t n_q;
+        float scale;
+        uint32_t q_st_t;
+        uint32_t q_st_h;
+        uint32_t kv_st_k;
+        uint32_t kv_st_g;
+        uint32_t mask_st_t;
+        uint32_t out_st_h;
+        uint32_t out_st_t;
+        uint32_t mask_pass;
+    } args;
+    memset(&args, 0, sizeof(args));
+    args.out = out_va;
+    args.q = q_va;
+    args.k = k_va;
+    args.v = v_va;
+    args.mask = mask_va;
+    args.dv = d;
+    args.n_kv = n_kv;
+    args.n_head = n_head;
+    args.n_head_kv = n_head_kv;
+    args.n_q = n_q;
+    args.scale = scale;
+    args.q_st_t = (uint32_t)(q->nb[1] / sizeof(float));
+    args.q_st_h = (uint32_t)(q->nb[2] / sizeof(float));
+    args.kv_st_k = (uint32_t)(k->nb[1] / sizeof(uint16_t));
+    args.kv_st_g = (uint32_t)(k->nb[2] / sizeof(uint16_t));
+    args.mask_st_t = (mask != NULL) ? (uint32_t)(mask->nb[1] / sizeof(uint16_t)) : 0U;
+    args.out_st_h = (uint32_t)(node->nb[1] / sizeof(float));
+    args.out_st_t = (uint32_t)(node->nb[2] / sizeof(float));
+    args.mask_pass = mask_pass;
+    const uint32_t groups = n_q * n_head;
+    const bool launched = mf_kfd_bridge_launch_kernel(g_attn_kernel, &args, sizeof(args),
+                                                      groups * 256U, 1U, 1U, 256U, 1U, 1U,
+                                                      g_attn_lds, 1) != 0;
+    /* Diagnostic: compare the device result against the arithmetic the stock
+     * implementation documents (halved-pair softmax over the keys the mask
+     * admits, f16-rounded value accumulation), swept over every head, query
+     * token and a sample of output dimensions. */
+    static int check_budget = -2;
+    if (check_budget == -2) {
+        const char* value = getenv("MF_ATTN_CHECK");
+        check_budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (launched && check_budget > 0 && mask_pass == 1U) {
+        check_budget--;
+        const float* qf = (const float*)q->data;
+        const _Float16* kf = (const _Float16*)k->data;
+        const _Float16* vf = (const _Float16*)v->data;
+        const _Float16* mf = (const _Float16*)mask->data;
+        const size_t q_st_t = q->nb[1] / sizeof(float);
+        const size_t q_st_h = q->nb[2] / sizeof(float);
+        const size_t kv_st_k = k->nb[1] / sizeof(uint16_t);
+        const size_t kv_st_g = k->nb[2] / sizeof(uint16_t);
+        const size_t mask_st_t = mask->nb[1] / sizeof(uint16_t);
+        const size_t out_st_h = node->nb[1] / sizeof(float);
+        const size_t out_st_t = node->nb[2] / sizeof(float);
+        const uint32_t group = n_head / n_head_kv;
+        const float* dev = (const float*)node->data;
+        float worst_rel = 0.0f;
+        for (uint32_t head = 0; head < n_head; ++head) {
+            const uint32_t kv_head = head / group;
+            for (uint32_t token = 0; token < n_q; ++token) {
+                const float* q_row = qf + (size_t)token * q_st_t + (size_t)head * q_st_h;
+                for (uint32_t d0 = 0; d0 < d; d0 = (d0 < 8U) ? d0 + 1U : (d0 < 64U ? 64U : d0 + 32U)) {
+                    float m = -INFINITY;
+                    for (uint32_t kv = 0; kv < n_kv; ++kv) {
+                        const float mv = (float)mf[(size_t)kv + (size_t)token * mask_st_t];
+                        if (mv == -INFINITY) {
+                            continue;
+                        }
+                        const _Float16* k_row = kf + (size_t)kv_head * kv_st_g + (size_t)kv * kv_st_k;
+                        float s = 0.0f;
+                        for (uint32_t i = 0; i < d; ++i) {
+                            s += q_row[i] * (float)k_row[i];
+                        }
+                        m = fmaxf(m, s * scale + mv);
+                    }
+                    float sum = 0.0f;
+                    float acc = 0.0f;
+                    for (uint32_t kv = 0; kv < n_kv; ++kv) {
+                        const float mv = (float)mf[(size_t)kv + (size_t)token * mask_st_t];
+                        if (mv == -INFINITY) {
+                            continue;
+                        }
+                        const _Float16* k_row = kf + (size_t)kv_head * kv_st_g + (size_t)kv * kv_st_k;
+                        float s = 0.0f;
+                        for (uint32_t i = 0; i < d; ++i) {
+                            s += q_row[i] * (float)k_row[i];
+                        }
+                        const float pr = expf(s * scale + mv - m);
+                        sum += pr;
+                        acc = (float)(_Float16)(acc + pr *
+                              (float)vf[(size_t)kv_head * kv_st_g + (size_t)kv * kv_st_k + d0]);
+                    }
+                    const float want = (sum == 0.0f) ? 0.0f : acc / sum;
+                    const float got = dev[(size_t)token * out_st_t + (size_t)head * out_st_h + d0];
+                    const float rel = (fabsf(want) > 1e-6f) ? fabsf(got - want) / fabsf(want)
+                                                            : fabsf(got - want);
+                    if (rel > worst_rel) {
+                        worst_rel = rel;
+                    }
+                }
+            }
+        }
+        fprintf(stderr, "[MetaFlux-780M] attn parity: n_q=%u n_kv=%u worst rel=%.4g\n", n_q, n_kv,
+                (double)worst_rel);
+        fflush(stderr);
+    }
+    return launched;
+}
+
 int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
     if (!g_initialized) {
         pthread_mutex_lock(&g_mutex);
@@ -1728,6 +1991,7 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
             static bool allow_mul = false;
             static bool allow_glu = false;
             static bool allow_rope = false;
+            static bool allow_attn = false;
             if (gpu_ops_enabled < 0) {
                 /* Opt-in. The device's rounding differs from the stock kernels'
                  * in the last place, which is enough to flip a near-tie argmax in
@@ -1753,9 +2017,11 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                 allow_ew = allow_add || allow_mul;
                 allow_glu = gpu_ops_enabled && (all || (named && strstr(value, "glu") != NULL));
                 allow_rope = gpu_ops_enabled && (all || (named && strstr(value, "rope") != NULL));
+                allow_attn = gpu_ops_enabled && (all || (named && strstr(value, "attn") != NULL));
             }
-            if (node != NULL && !allow_glu && !allow_rope &&
-                (node->op == MF_OP_ROPE || node->op == MF_OP_GLU)) {
+            if (node != NULL && !allow_glu && !allow_rope && !allow_attn &&
+                (node->op == MF_OP_ROPE || node->op == MF_OP_GLU ||
+                 node->op == MF_OP_FLASH_ATTN_EXT)) {
                 trace_unmatched_family(node);
             }
             const bool is_norm = allow_norm && g_norm_kernel != 0 && node != NULL &&
@@ -1767,7 +2033,10 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                                 node->op == MF_OP_GLU;
             const bool is_rope = allow_rope && !is_norm && !is_ew && !is_glu && g_rope_kernel != 0 &&
                                  node != NULL && node->op == MF_OP_ROPE;
-            if (is_norm || is_ew || is_glu || is_rope) {
+            const bool is_attn = allow_attn && !is_norm && !is_ew && !is_glu && !is_rope &&
+                                 g_attn_kernel != 0 && node != NULL &&
+                                 node->op == MF_OP_FLASH_ATTN_EXT;
+            if (is_norm || is_ew || is_glu || is_rope || is_attn) {
                 if (batch_length > 0) {
                     cgraph->nodes = batch;
                     cgraph->n_nodes = batch_length;
@@ -1776,7 +2045,8 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                 const bool dispatched = is_norm ? dispatch_gpu_norm(node)
                                        : is_ew   ? dispatch_gpu_elementwise(node)
                                        : is_glu  ? dispatch_gpu_glu(node)
-                                                 : dispatch_gpu_rope(node);
+                                       : is_rope ? dispatch_gpu_rope(node)
+                                                 : dispatch_gpu_attn(node);
                 if (dispatched && mark_node_skipped(node)) {
                     if (is_norm) {
                         g_norm_dispatches++;
@@ -1784,8 +2054,10 @@ int ggml_graph_compute(struct mf_cgraph_view* cgraph, void* cplan) {
                         g_ew_dispatches++;
                     } else if (is_glu) {
                         g_glu_dispatches++;
-                    } else {
+                    } else if (is_rope) {
                         g_rope_dispatches++;
+                    } else {
+                        g_attn_dispatches++;
                     }
                     batch = nodes + index + 1;
                     batch_length = 0;

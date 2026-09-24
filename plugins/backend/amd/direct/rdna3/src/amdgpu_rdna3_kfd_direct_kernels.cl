@@ -2866,6 +2866,104 @@ void rope_neox_f32(
     row_out[j + pairs] = x0 * sin_theta + x1 * cos_theta;
 }
 
+// Flash attention for grouped-query heads with its own softmax accumulator. One
+// workgroup handles one (query token, query head): the score pass computes each
+// key's dot product once and keeps the scores in local memory, the maximum and
+// the sum are reduced across the workgroup, and the value pass then walks the
+// keys once per output element. A key the mask marks as excluded scores minus
+// infinity and therefore contributes nothing. The value accumulator is rounded
+// to f16 after every step, which is what the stock implementation does for an
+// f16 cache.
+#define MFA_MAX_KV 4096U
+#define MFA_RED 256U
+
+__kernel __attribute__((amdgpu_flat_work_group_size(MFA_RED, MFA_RED)))
+void flash_attn_f32(
+    __global float *out,
+    __global const float *q,
+    __global const short *k,
+    __global const short *v,
+    __global const short *mask,
+    uint dv,
+    uint n_kv,
+    uint n_head,
+    uint n_head_kv,
+    uint n_q,
+    float scale,
+    uint q_st_t,
+    uint q_st_h,
+    uint kv_st_k,
+    uint kv_st_g,
+    uint mask_st_t,
+    uint out_st_h,
+    uint out_st_t,
+    uint mask_pass) {
+    __local float lds[MFA_MAX_KV + 2U * MFA_RED];
+    __local float *scores = lds;
+    __local float *red = lds + MFA_MAX_KV;
+
+    const uint wg = __builtin_amdgcn_workgroup_id_x();
+    const uint lid = __builtin_amdgcn_workitem_id_x();
+    const uint token = wg / n_head;
+    const uint head = wg % n_head;
+    const uint group = n_head / n_head_kv;
+    const uint kv_head = head / group;
+
+    __global const float *q_row = q + (ulong)token * (ulong)q_st_t + (ulong)head * (ulong)q_st_h;
+    __global const short *k_base = k + (ulong)kv_head * (ulong)kv_st_g;
+    __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
+    __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
+
+    float local_max = -INFINITY;
+    for (uint kv = lid; kv < n_kv; kv += MFA_RED) {
+        __global const short *k_row = k_base + (ulong)kv * (ulong)kv_st_k;
+        float s = 0.0f;
+        for (uint d = 0; d < dv; ++d) {
+            s += q_row[d] * (float)as_half((ushort)k_row[d]);
+        }
+        s *= scale;
+        if (mask_pass != 0U) {
+            s += (float)as_half((ushort)mask_row[kv]);
+        }
+        scores[kv] = s;
+        local_max = fmax(local_max, s);
+    }
+    red[lid] = local_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = MFA_RED / 2U; stride > 0U; stride >>= 1U) {
+        if (lid < stride) red[lid] = fmax(red[lid], red[lid + stride]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float m = red[0];
+
+    float local_sum = 0.0f;
+    for (uint kv = lid; kv < n_kv; kv += MFA_RED) {
+        const float p = exp(scores[kv] - m);
+        scores[kv] = p;
+        local_sum += p;
+    }
+    red[lid] = local_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = MFA_RED / 2U; stride > 0U; stride >>= 1U) {
+        if (lid < stride) red[lid] += red[lid + stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float total = red[0];
+    const float inverse = (total == 0.0f) ? 0.0f : (1.0f / total);
+
+    for (uint d = lid; d < dv; d += MFA_RED) {
+        float acc = 0.0f;
+        for (uint kv = 0; kv < n_kv; ++kv) {
+            const float p = scores[kv];
+            if (p == 0.0f) {
+                continue;
+            }
+            acc = (float)(_Float16)(acc + p * (float)as_half((ushort)v_base[(ulong)kv * (ulong)kv_st_k + d]));
+        }
+        out[(ulong)token * (ulong)out_st_t + (ulong)head * (ulong)out_st_h + d] = acc * inverse;
+    }
+}
+
 // 10. Rotary Position Embedding (RoPE)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void rope_f32(
