@@ -131,6 +131,39 @@ of them is what moves the rate. The remaining prompt gap against the harness's
 kernel layout, which is twice the traffic of the four-bit one the harness used,
 and a small-batch prompt takes the per-row GEMV path rather than the tiled one.
 
+### Real long-generation measurements
+
+The numbers below are from the unmodified client with the module loaded, prompt
+"Explain how rotary position embeddings work in a transformer and why they are
+preferred over absolute positional encodings.", `-n 256`, `-t 8`, `-c 512`,
+greedy, on Qwen2.5-7B Q4_K_M. Token counts are the client's own: 35 prompt tokens
+and 256 generated in each run.
+
+| configuration | prompt | generation | device dispatches | device seconds | packing |
+| --- | --- | --- | --- | --- | --- |
+| direct route, `--device MetaFlux0 -ngl 28` | 18.8 / 20.0 / 25.5 t/s | 6.2 / 6.3 / 6.6 t/s | 186 prefill + 48,644 decode | 32-34 | 24 s once |
+| pure CPU, `-ngl 0`, same client | 3.9 t/s | 8.4 t/s | - | - | - |
+
+So on actual long generations the direct route processes the prompt **5 to 6.5
+times faster than the CPU** and generates about **three quarters of the CPU's
+rate**, and each run produces a coherent 1338-character answer rather than the
+short reproductions used earlier. The device spends 0.66 ms per dispatch on
+average across 48,830 of them, which is where the decode time goes.
+
+### Open defect: intermittent GPU hang
+
+For every three or four of those runs, one aborts with `HW Exception by GPU node-1
+... reason : GPU Hang` and a core dump - three of eight attempts during this
+measurement. The evidence points at a cascading rather than a deterministic
+fault: the first failure happened mid-generation, and every failure after it
+happened during model loading, before a single dispatch ran, while the module's
+own parity test kept passing on the same device in between. That is, the device
+appears to be left partly wedged by the first hang, and a later process's
+allocation pass (190 weights, 24 s of packing) is then what stalls. Reading the
+kernel log needs privileges and belongs to the host-privilege skill; bisecting the
+allocation path against the dispatch path is the next step, and this defect blocks
+calling the route reliable rather than merely working.
+
 **The diagnostic harness retired.** `benchmark/llama.cpp/` is removed: the route it
 existed to prototype is now the product path, which is what the Exit Gate asked
 for. Its last measured numbers are kept above and in the harness history below,

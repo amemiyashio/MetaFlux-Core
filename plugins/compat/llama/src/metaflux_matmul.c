@@ -398,6 +398,24 @@ struct mf_reduce_args {
     uint32_t epilogue_mode;
 };
 
+/* Diagnostic: names the dispatch that is about to run, so a hang can be placed
+ * at the last line printed rather than guessed at. */
+static void mf_trace_dispatch(const char * what, uint32_t m, uint32_t n, uint32_t k, uint32_t grid_x,
+                              uint32_t grid_y) {
+    static long budget = -2;
+    if (budget == -2) {
+        const char * value = getenv("MF_BACKEND_TRACE_DISPATCH");
+        budget = (value != NULL) ? atol(value) : 0;
+    }
+    if (budget <= 0) {
+        return;
+    }
+    budget--;
+    fprintf(stderr, "MetaFlux backend: dispatch %s m=%u n=%u k=%u grid=%ux%u\n", what, m, n, k, grid_x,
+            grid_y);
+    fflush(stderr);
+}
+
 bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     struct ggml_tensor * weight_tensor = node->src[0];
     const struct ggml_tensor * activation = node->src[1];
@@ -442,6 +460,8 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
 
     const double dispatch_started = mf_now();
     if (m >= MF_W_WMMA_MIN_M) {
+        mf_trace_dispatch("wmma", tiled_m, n, k, ((n + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_GEMV_THREADS,
+                          tiled_m / MF_W_ROW_TILE);
         const uint64_t kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_w8a16");
         const uint32_t wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w8a16");
         if (kernel == 0) {
@@ -482,6 +502,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         const uint32_t gx = (((n + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS)) * MF_W_GEMV_THREADS;
         const uint32_t gx_reduce = (((n + 3U) / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) *
                                    MF_W_GEMV_THREADS;
+        mf_trace_dispatch("gemv", m, n, k, gx, split_k);
         for (uint32_t r = 0; r < m; ++r) {
             const uint64_t row_partials = (split_k > 1U)
                 ? g_partials_va + (uint64_t) r * split_k * n * sizeof(float)
