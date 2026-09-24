@@ -2,11 +2,11 @@
 id: milestone-0.1.8.0
 delivery: 0.1.8.0
 release: v0.1.8
-status: Queued
+status: Active
 budgets: provisional
-depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.1.4.0]
+depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.1.4.0, milestone-0.1.5.0, milestone-0.1.6.0, milestone-0.1.7.0]
 areas: [release]
-updated: 2026-09-18
+updated: 2026-09-24
 ---
 
 # milestone-0.1.8.0: Stable Compatibility Release Qualification

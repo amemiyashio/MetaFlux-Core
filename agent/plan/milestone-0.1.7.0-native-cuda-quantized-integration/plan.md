@@ -2,7 +2,7 @@
 id: milestone-0.1.7.0
 delivery: 0.1.7.0
 release: v0.1.7
-status: Active
+status: Complete
 budgets: provisional
 depends_on: [milestone-0.1.0.0, milestone-0.1.1.0, milestone-0.1.2.0, milestone-0.1.3.0, milestone-0.1.4.0, milestone-0.1.5.0, milestone-0.1.6.0]
 areas: [compat.cuda, backend.amdgpu_rdna3_kfd_direct, driver, operators, performance]
@@ -36,15 +36,11 @@ Excluded:
 - Application-level model fine-tuning or quantization retraining.
 - cuBLASLt surface breadth beyond the profiles exercised by the verified client corpora.
 
-## Decisions to Close
-
-- None (governed by decision-0075 and decision-0076).
-
 ## Workstreams
 
 | Workstream | Status | Deliverable |
 | --- | --- | --- |
-| [work-item-0.1.7.1](work/work-item-0.1.7.1-cuda-driver-quantized-pipeline.md) | Active | Native KFD HSA queue submission on the driver hot-path |
+| [work-item-0.1.7.1](work/work-item-0.1.7.1-cuda-driver-quantized-pipeline.md) | Complete | Native KFD HSA queue submission on the driver hot-path |
 | [work-item-0.1.7.2](work/work-item-0.1.7.2-cublas-quantized-gemv-dispatch.md) | Complete | GPU decode GEMV route and cuBLAS descriptor translation |
 | [work-item-0.1.7.3](work/work-item-0.1.7.3-unmodified-client-verification.md) | Complete | Direct-route qualification: an unmodified client loads the repository's ggml backend, every operator family runs on the repository's kernels, decode at 2.1x and prompt at 9.6-11.4x the CPU baseline, harness retired |
 

@@ -1,41 +1,28 @@
 {
   "schema_version": 4,
-  "epoch": "epoch-0053",
+  "epoch": "epoch-0054",
   "batch": {
     "id": "batch-0001",
-    "status": "integrated"
+    "status": "open"
   },
   "target": {
-    "milestone": "milestone-0.1.7.0",
-    "work_item": "work-item-0.1.7.3"
+    "milestone": "milestone-0.1.8.0",
+    "work_item": "work-item-0.1.8.1"
   },
-  "objective": "Execute llama.cpp inference end to end on the AMD Radeon 780M: prefill and decode both run through MetaFlux quantized kernels on gfx1103 with no CPU compute path and no interposition bypass anywhere in the execution chain.",
+  "objective": "Deliver the v0.1.8 stable-compatibility release: an explicit public compatibility surface, a proven upgrade path, reproducible no-Nix packages, and regression closure for every accepted v0.x release, including the milestone-0.1.4.0 client and execution corpus.",
   "references": [],
   "lanes": [
     {
-      "id": "lane-gpu-decode-gemv",
-      "work_item": "work-item-0.1.7.2",
+      "id": "lane-stable-release-qualification",
+      "work_item": "work-item-0.1.8.1",
       "iteration": "iteration-0001",
-      "outcome": "Decode GEMV route delivered: one dispatch per matmul node on gfx1103 with parity, no CPU fallback and recorded rates.",
-      "status": "integrated",
+      "outcome": "Stable compatibility manifest is frozen, reproducible .deb and .rpm packages are generated without Nix runtime dependencies, and the v0.1.8 public C ABI is verified against the cumulative product line.",
+      "status": "planned",
       "depends_on": [],
       "acceptance": [
-        "Decode GEMV dispatches the native split-K quantized kernels without M padding.",
-        "No CPU compute dispatch on the decode route.",
-        "Decode latency and throughput recorded on gfx1103."
-      ]
-    },
-    {
-      "id": "lane-gpu-client-native-route",
-      "work_item": "work-item-0.1.7.3",
-      "iteration": "iteration-0002",
-      "outcome": "An unmodified llama.cpp reaches the GPU through the repository's own ggml backend plugin and carries the Qwen2.5-7B token stream, with no CUDA compatibility layer and no interposition in the execution path; the diagnostic harness then retires.",
-      "status": "integrated",
-      "depends_on": [],
-      "acceptance": [
-        "An unmodified client lists and uses the repository's backend as a device, with no CUDA library and no interposed symbol in its path.",
-        "RMSNorm, elementwise, rotary, gated-linear-unit, attention and matmul nodes execute on the repository's kernels through that backend.",
-        "Prefill and decode rates remain at or above the pure-CPU baseline and the harness retires."
+        "The v0.1.8 stable public compatibility surface (C APIs, CLI, configuration, cache schemas) and 12-month deprecation policy are frozen.",
+        "Reproducible .deb, .rpm, and standalone tar packages build from clean Git revisions with zero Nix runtime dependencies.",
+        "Cumulative regression closure passes for all accepted v0.x releases, including the milestone-0.1.4.0 PyTorch CUDA client corpus."
       ]
     }
   ]

@@ -2,10 +2,10 @@
 id: work-item-0.1.7.1
 delivery: 0.1.7.1
 milestone: milestone-0.1.7.0
-status: Active
+status: Complete
 area: compat.cuda
 depends_on: [work-item-0.1.6.3]
-updated: 2026-09-23
+updated: 2026-09-24
 ---
 
 # Native KFD HSA Queue Submission on CUDA Driver API Hot-Path

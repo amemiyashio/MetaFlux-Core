@@ -15,8 +15,8 @@ arbitrary serials. Under project governance, all development progresses cumulati
 | [milestone-0.1.4.0](milestone-0.1.4.0-pytorch-cuda-compatibility/plan.md) | 0.1.4.0 | v0.1.4 | Complete | PyTorch CUDA transparent compatibility foundation |
 | [milestone-0.1.5.0](milestone-0.1.5.0-driver-compute-performance/plan.md) | 0.1.5.0 | v0.1.5 | Complete | Native AMD 780M zero-overhead driver and PyTorch operator performance |
 | [milestone-0.1.6.0](milestone-0.1.6.0-quantized-compute-acceleration/plan.md) | 0.1.6.0 | v0.1.6 | Complete | Low-bit quantized compute & memory-bandwidth acceleration |
-| [milestone-0.1.7.0](milestone-0.1.7.0-native-cuda-quantized-integration/plan.md) | 0.1.7.0 | v0.1.7 | Active | Native CUDA driver transparency & quantized operator integration |
-| [milestone-0.1.8.0](milestone-0.1.8.0-advanced-graph-serving/plan.md) | 0.1.8.0 | v0.1.8 | Queued | High-throughput serving & macro-fusion execution pipeline |
+| [milestone-0.1.7.0](milestone-0.1.7.0-native-cuda-quantized-integration/plan.md) | 0.1.7.0 | v0.1.7 | Complete | Native CUDA driver transparency & quantized operator integration |
+| [milestone-0.1.8.0](milestone-0.1.8.0-advanced-graph-serving/plan.md) | 0.1.8.0 | v0.1.8 | Active | High-throughput serving & macro-fusion execution pipeline |
 | [milestone-0.1.9.0](milestone-0.1.9.0-physical-hardware-qualification/plan.md) | 0.1.9.0 | v0.1.9 | Queued | Extended hardware matrix & physical dual-driver qualification |
 
 Cross-release research: [PyTorch compatibility](pytorch-compatibility-roadmap.md)

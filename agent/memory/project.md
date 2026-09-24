@@ -32,32 +32,23 @@ Product releases use standard three-part SemVer from the repository-root
 `MAJOR.MINOR.PATCH.WORK` coordinate and derived M/W/S identifiers described in
 the [release and delivery identity policy](../../docs/release-versioning.md).
 
-The `v0.1.x` product line is complete through `v0.1.6`: the CPU-backed
+The `v0.1.x` product line is complete through `v0.1.7`: the CPU-backed
 CUDA/NVML core foundation (milestone-0.1.0.0), local cdev and guest transport
 (milestone-0.1.1.0), lifecycle and experimental vPCI presentation
 (milestone-0.1.2.0), Vulkan execution backend (milestone-0.1.3.0), PyTorch CUDA
 transparent compatibility foundation (milestone-0.1.4.0), native AMD 780M
-zero-overhead driver and operator performance (milestone-0.1.5.0), and low-bit
-quantized compute & memory-bandwidth acceleration (milestone-0.1.6.0) are
+zero-overhead driver and operator performance (milestone-0.1.5.0), low-bit
+quantized compute & memory-bandwidth acceleration (milestone-0.1.6.0), and
+full-GPU transparent execution on the Radeon 780M (milestone-0.1.7.0) are
 all delivered with evidence recorded beside their work items.
 
-The current active mainline is milestone-0.1.7.0 / `v0.1.7`: Full-GPU Transparent Execution on the
-Radeon 780M. It requires unmodified accelerator applications to run their complete workload on the
-physical AMD Radeon 780M APU (gfx1103) through `/dev/kfd` HSA queues, with prefill and decode both
-dispatching to native quantized kernels and no CPU compute path, padded-tile shortcut or
-interposition bypass remaining in the chain.
+The current active mainline is milestone-0.1.8.0 / `v0.1.8`: Stable Compatibility Release
+Qualification. It delivers an explicit public compatibility surface, a proven upgrade path,
+reproducible no-Nix packages, and regression closure for every accepted v0.x release,
+including the milestone-0.1.4.0 client and execution corpus.
 
-The workstreams of this milestone are:
-1. work-item-0.1.7.1 (Active): Native KFD HSA queue submission on the driver hot-path. Its declared
-   work and evidence are delivered; formal closure belongs to Batch acceptance.
-2. work-item-0.1.7.2 (Complete): GPU decode GEMV route. Every linear projection of
-   stock `llama.cpp` now dispatches to the native gfx1103 kernels through the tracked KFD bridge,
-   with the M<16 CPU bypass removed and each CPU fallback counted. Measured: zero CPU fallbacks,
-   whole-dispatch relative error 0.18% - 0.39%, and the first greedy token equal to the CPU baseline.
-3. work-item-0.1.7.3 (Active): Full-GPU end-to-end qualification of unmodified clients. Delivered: token exactness under lossless weights and rates above the pure-CPU baseline under the quantized path. Remaining: the native compatibility-layer route and the CPU-side operators (RMSNorm, elementwise, RoPE, attention), which the graph still runs on the host. It owns the
-   activation-precision gap measured by work-item-0.1.7.2 — the kernels consume f16 activations, so
-   logits drift about 0.2 absolute across a 28-layer decode and greedy output diverges from the f32
-   CPU baseline after a few tokens — and its Exit Gate requires parity with the CPU token stream.
+The workstream of this milestone is:
+1. work-item-0.1.8.1 (Active): Stable compatibility contract and reproducible v0.1.8 release.
 
 Only a dependency-ready lane is declared in the Goal: a lane whose dependency is still unmet stays in
 this plan and re-enters the Goal once its dependency is integrated.
