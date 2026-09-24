@@ -6,7 +6,9 @@ Every application invocation uses the clean Nix entry in
 
 | Operation | Owner and input |
 | --- | --- |
-| `inspect` | Read-only action card; never replaces active work |
+| `inspect [--agent-tool NAME]` | Action card with inline topology and tool detection; never replaces active work |
+| `fast-patch --objective "..."` | Atomic single-step verified maintenance delivery |
+| `slice --objective "..."` | Atomic single-step verified product iteration slice delivery |
 | `begin --request-json JSON` | [$prepare](../../prepare/SKILL.md) skill's bounded request |
 | `load-rules [--for ACTION] [--skill NAME]` | Emit complete action modules and bind actual versions |
 | `step prepared` | Preparation → implementation |

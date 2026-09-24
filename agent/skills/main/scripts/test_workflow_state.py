@@ -853,6 +853,24 @@ class WorkflowScenarios(unittest.TestCase):
         self.assertEqual(receipt["kind"], "maintenance")
         self.assertEqual(receipt["results"][0]["returncode"], 0)
 
+    def test_slice_single_step_delivery(self):
+        (self.root / "product.txt").write_text("slice applied\n")
+        check_plan = [{"id": "slice-check", "argv": [sys.executable, "-B", "-c",
+                       "from pathlib import Path; assert Path('product.txt').read_text().strip() == 'slice applied'"]}]
+        assignment = {"epoch": "epoch-0001", "batch": "batch-0001", "iteration": "iteration-0001", "lane": "lane-a"}
+        with ws.lock(self.root):
+            result = controller.slice(self.root, "Slice product update", checks=check_plan,
+                                      message="Slice product update", agent_tool="fixture-agent",
+                                      assignment=assignment)
+        self.assertEqual(result["stage"], "waiting-for-context")
+        tip = ws.oid(self.root)
+        self.assertNotEqual(tip, self.base)
+        self.assertEqual(ws.oid(self.root, ":"), ws.oid(self.root, "HEAD^{tree}"))
+        receipt = ws.read_json(ws.local_path(self.root, "receipts/" + result["evidence"]["verification"]["receipt"] + ".json"))
+        self.assertEqual(receipt["kind"], "iteration")
+        self.assertEqual(receipt["results"][0]["returncode"], 0)
+        self.assertEqual(result["delivery_target"]["kind"], "batch")
+
 
 if __name__ == "__main__":
     unittest.main()

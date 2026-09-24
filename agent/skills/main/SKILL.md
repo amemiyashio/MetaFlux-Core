@@ -15,12 +15,12 @@ Output: one action card; call its stage skill and continue within existing scope
 Every application command uses
 `nix develop . --ignore-environment --keep HOME --keep USER --command ...`.
 Shell grammar uses its `--command bash -c '...'`; keep only HOME/USER.
-Use the conversation-emitted harness name, never model/process/probe facts:
+Use the conversation-emitted harness name, never model/process/probe facts.
+A single inspect invocation validates git topology, binds agent identity, and returns the current Action Card:
 
 ```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B agent/skills/prepare/scripts/detect_agent_tool.py --agent-tool HARNESS_NAME --json
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B agent/skills/prepare/scripts/check_git_topology.py --json
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B agent/skills/main/scripts/main.py inspect
+nix develop . --ignore-environment --keep HOME --keep USER --command \
+  python3 -B agent/skills/main/scripts/main.py inspect --agent-tool HARNESS_NAME
 ```
 
 Read `agent/README.md` and `agent/goal.json`, then only the relevant memory and
@@ -32,10 +32,10 @@ confirmed host gaps compose [$manage-host-privilege](../manage-host-privilege/SK
 
 | Request | Owner |
 | --- | --- |
-| Inspect, explain, status, readiness | Read-only here; full readiness uses [$prepare](../prepare/SKILL.md) skill |
-| Bounded maintenance | Preparation → implementation → review → verification → delivery → publication |
-| Fast maintenance / localized fix | Fast-path: `main.py fast-patch --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
-| Assigned product change | [$iteration](../iteration/SKILL.md) skill → exact candidate → [$batch](../batch/SKILL.md) skill |
+| Inspect, explain, status, readiness | Read-only here; `main.py inspect --agent-tool HARNESS_NAME` |
+| Bounded maintenance / fast fix | Fast-path: `main.py fast-patch --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
+| Atomic product slice delivery | Fast-path: `main.py slice --objective "..." [--check-cmd "..."]` (single-step verified delivery) |
+| Assigned multi-stage product change | [$iteration](../iteration/SKILL.md) skill → exact candidate → [$batch](../batch/SKILL.md) skill |
 | Explicit governance or route change | [$epoch](../epoch/SKILL.md) skill |
 | Interrupted work or concrete failure | [$recover](../recover/SKILL.md) skill |
 | Exact publication or transport diagnosis | [$publish](../publish/SKILL.md) skill |
