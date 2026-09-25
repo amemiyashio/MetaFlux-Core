@@ -35,7 +35,9 @@ separately.
 The schema-2 rule certificate binds action, workflow, request/run, full HEAD,
 operation or integration base, selected skills and exact module modes/blobs.
 The complete module set is derived from `agent/lib/stage_rules.py`; action cards,
-the loader and hooks share it. Delivery is run-scoped: every declared module is
+the loader and hooks share it. A load registers the declared modules' versions by default: the certificate binds each mode and blob, and
+the reader takes the text from the repository. The covered-write hook asks for complete bodies because
+placing them in the tool context is its job, and `--bodies` does the same on request. Delivery is run-scoped: every declared module is
 emitted in full at least once in the current operation at its current bytes, and
 a later action identifies an unchanged module by its mode and blob instead of
 repeating the same text. A newly required module or one whose bytes changed is

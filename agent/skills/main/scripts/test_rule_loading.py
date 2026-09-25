@@ -33,13 +33,14 @@ class RuleLoadingTests(unittest.TestCase):
         kwargs.setdefault("action", "review" if state.get("stage") in {"reviewed", "verified"} else "implement")
         return rules.load(self.root, kind, self.base, output=self.output, **kwargs)
 
-    def test_begin_delivers_bodies_and_a_missing_certificate_still_blocks(self):
+    def test_begin_registers_modules_and_a_missing_certificate_still_blocks(self):
         before = ws.snapshot(self.root)
         with contextlib.redirect_stdout(io.StringIO()) as delivered:
             controller.begin(self.root, fixture.request(self.root))
         certificate = self.load()
-        for name in certificate["files"]:
-            self.assertIn((self.root / name).read_text(), delivered.getvalue())
+        for name, value in certificate["files"].items():
+            self.assertIn("module " + " ".join(value), delivered.getvalue())
+            self.assertIn(name, delivered.getvalue())
         self.assertEqual(ws.snapshot(self.root), before)
         # Declaring the request delivers its modules, but the gate itself stays:
         # a cleared certificate blocks the next transition until it is reloaded.
@@ -51,17 +52,20 @@ class RuleLoadingTests(unittest.TestCase):
                                          {"summary": "Reviewed with the delivered certificate"})["stage"], "reviewed")
 
     def test_repeated_emission_identifies_unchanged_modules(self):
-        with contextlib.redirect_stdout(io.StringIO()) as delivered:
+        with contextlib.redirect_stdout(io.StringIO()):
             controller.begin(self.root, fixture.request(self.root))
-        self.assertIn("implementation-guidance.md", delivered.getvalue())
-        second = self.load(action="review")
+        # Two different actions in full-body mode: the second identifies the
+        # modules the first already delivered instead of repeating them.
+        first = self.load(action="implement", bodies=True)
+        for name in first["files"]:
+            self.assertIn((self.root / name).read_text(), self.output.getvalue())
+        delivered = set(first["files"])
+        second = self.load(action="review", bodies=True)
         emitted = self.output.getvalue()
-        self.assertIn("already emitted at this version in the current operation", emitted)
-        for name in ("AGENTS.md", "agent/skills/main/SKILL.md",
-                     "agent/skills/review/references/implementation-guidance.md"):
+        self.assertIn("already delivered at this version", emitted)
+        for name in delivered:
             self.assertNotIn((self.root / name).read_text(), emitted)
-        for name in set(second["files"]) - {"AGENTS.md", "agent/skills/main/SKILL.md",
-                                            "agent/skills/review/references/implementation-guidance.md"}:
+        for name in set(second["files"]) - delivered:
             self.assertIn((self.root / name).read_text(), emitted)
 
     def test_changed_module_is_emitted_in_full_again(self):
@@ -71,19 +75,19 @@ class RuleLoadingTests(unittest.TestCase):
             controller.begin(self.root, task)
         path = self.root / "AGENTS.md"
         path.write_text(path.read_text() + "In-scope rule update.\n")
-        certificate = self.load(action="implement")
+        certificate = self.load(action="implement", bodies=True)
         self.assertEqual(certificate["action"], "implement")
         self.assertIn("In-scope rule update.", self.output.getvalue())
 
     def test_full_delivery_and_a_cleared_ledger_restore_complete_bodies(self):
         with contextlib.redirect_stdout(io.StringIO()):
             controller.begin(self.root, fixture.request(self.root))
-        forced = self.load(action="implement", full=True)
+        forced = self.load(action="implement", full=True, bodies=True)
         for name in forced["files"]:
             self.assertIn((self.root / name).read_text(), self.output.getvalue())
         controller.clear_rule_state(self.root)
         self.assertFalse(ws.local_path(self.root, rules.LEDGER).exists())
-        restored = self.load(action="implement")
+        restored = self.load(action="implement", bodies=True)
         for name in restored["files"]:
             self.assertIn((self.root / name).read_text(), self.output.getvalue())
 
@@ -190,15 +194,15 @@ class RuleLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ws.WorkflowError, "rule version changed"):
             rules.current(self.root)
 
-    def test_repeated_load_confirms_unseen_bodies_by_digest(self):
+    def test_a_repeated_load_registers_versions_without_reprinting_bodies(self):
         with contextlib.redirect_stdout(io.StringIO()) as delivered:
             controller.begin(self.root, fixture.request(self.root))
         first = self.load()
-        for name in first["files"]:
-            self.assertIn((self.root / name).read_text(), delivered.getvalue())
+        for name, value in first["files"].items():
+            self.assertIn("module " + " ".join(value), self.output.getvalue())
         second = self.load()
-        self.assertIn("content digests match", self.output.getvalue())
         for name in second["files"]:
+            self.assertIn(name, self.output.getvalue())
             self.assertNotIn((self.root / name).read_text(), self.output.getvalue())
 
     def test_mode_change_invalidates_loaded_rule(self):

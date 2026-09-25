@@ -637,7 +637,8 @@ def replace_precommit(root: Path, expected_state: str | None, reason: str, *,
     return inspect(root)
 
 
-def load_rules(root: Path, skills: list[str] | None = None, action: str | None = None) -> dict[str, Any]:
+def load_rules(root: Path, skills: list[str] | None = None, action: str | None = None,
+               bodies: bool = False) -> dict[str, Any]:
     path = ws.local_path(root, "state.json")
     ws.require(path.exists(), "Begin the bounded request before loading operation rules")
     state = ws.read_json(path)
@@ -649,7 +650,8 @@ def load_rules(root: Path, skills: list[str] | None = None, action: str | None =
                "The waiting-for-context stage loads no rule modules; consume its recorded context")
     rules.load(root, request["kind"], ws.oid(root) if committed else request["base_revision"],
                skills=[*request.get("skills", []), *(skills or [])],
-               paths=[] if committed else request["allowed_paths"], action=action)
+               paths=[] if committed else request["allowed_paths"], action=action,
+               bodies=bodies)
     return inspect(root)
 
 
@@ -1106,6 +1108,8 @@ def main() -> int:
     loading = sub.add_parser("load-rules")
     loading.add_argument("--skill", action="append", default=[])
     loading.add_argument("--for", dest="rule_action", choices=[x for x in stage_rules.ACTIONS if x != "integration"])
+    loading.add_argument("--bodies", action="store_true", default=False,
+                         help="print the module bodies instead of registering their versions")
     event = sub.add_parser("step")
     event.add_argument("event", choices=("review", "verify", "deliver", "publish", "repair"))
     payload = event.add_mutually_exclusive_group()
@@ -1154,7 +1158,7 @@ def main() -> int:
                                              for i, cmd in enumerate(args.check_cmd)]
                     result = begin(root, request)
                 elif args.action == "load-rules":
-                    result = load_rules(root, args.skill, args.rule_action)
+                    result = load_rules(root, args.skill, args.rule_action, bodies=args.bodies)
                 elif args.action == "resume":
                     result = recover(root, args.revision)
                 elif args.action in {"rescope", "supersede"}:

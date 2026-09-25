@@ -444,7 +444,7 @@ def ensure_rules(root: Path, event: dict[str, Any], state: dict[str, Any], actio
     # always asks for full text: the run-scoped emission ledger must never
     # satisfy a context that lost the earlier delivery.
     certificate = rule_loading.load(root, kind, expected_base, skills=request.get("skills", ()),
-                                    paths=paths, action=action, full=True, output=body)
+                                    paths=paths, action=action, full=True, bodies=True, output=body)
     ws.atomic_json(binding_path, {"schema_version": 1, "context": key, "run": state["run"], "rules": certificate["digest"]})
     return result("Read the full injected rule bodies before retrying this tool call; this invocation has not run.", body.getvalue())
 

@@ -160,7 +160,7 @@ def ledger(root: Path, run: str | None) -> dict[str, list[str]]:
 
 def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (),
          paths: Iterable[str] = (), action: str | None = None, full: bool = False,
-         output: TextIO | None = None) -> dict[str, Any]:
+         bodies: bool = False, output: TextIO | None = None) -> dict[str, Any]:
     # Resolve the default at call time: a default bound at import time would
     # ignore a redirected stdout for every caller that does not pass a sink.
     sink = sys.stdout if output is None else output
@@ -175,7 +175,7 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
     values = ws.entries(root)
     emitted = {} if full else ledger(root, None if state.get("commit") else state.get("run"))
     files = {}
-    bodies = []
+    rows = []
     repeated = 0
     for name in rule_paths(root, selected, action, kind):
         path = root / name
@@ -183,15 +183,20 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
                    "Rule must be a repository-owned regular file: " + name)
         ws.require(name in values, "Rule is missing from candidate inputs: " + name)
         files[name] = list(values[name])
+        lines = str(len(path.read_text(encoding="utf-8").splitlines()))
         if emitted.get(name) == files[name]:
-            # These exact bytes were already delivered in this operation, so
+            # These exact bytes were already delivered to this context, so
             # identify the module instead of repeating the same text.
             repeated += 1
-            bodies.append("\n--- " + name + " ---\nmodule " + " ".join(files[name]) + " (" +
-                          str(len(path.read_text(encoding="utf-8").splitlines())) +
-                          " lines, already emitted at this version in the current operation)\n")
+            rows.append("\n--- " + name + " ---\nmodule " + " ".join(files[name]) + " (" + lines +
+                        " lines, already delivered at this version)\n")
+        elif bodies:
+            rows.append("\n--- " + name + " ---\n" + path.read_text(encoding="utf-8"))
         else:
-            bodies.append("\n--- " + name + " ---\n" + path.read_text(encoding="utf-8"))
+            # Registration by default: the certificate binds these exact versions
+            # and the reader takes the text from the repository.
+            rows.append("\n--- " + name + " ---\nmodule " + " ".join(files[name]) + " (" + lines +
+                        " lines, current version for this operation)\n")
     state_path = ws.local_path(root, "state.json")
     state = ws.read_json(state_path) if state_path.exists() else {}
     scope = tuple(paths or ())
@@ -202,22 +207,23 @@ def load(root: Path, kind: str, base_revision: str, *, skills: Iterable[str] = (
                    "skills": selected, "files": files, "tolerated": tolerated}
     certificate["digest"] = ws.digest(certificate)
     header = ("MetaFlux action: " + action + "; role: " + stage_rules.role(kind) + "\n" +
-              "Read these complete modules before the action. Done when: " + stage_rules.DONE[action] + "\n")
+              ("Read these complete modules before the action. " if bodies else
+               "These modules are current for the operation; read each from the repository. ") +
+              "Done when: " + stage_rules.DONE[action] + "\n")
     if repeated:
-        header += ("Every declared module is emitted in full at least once in the current operation; " +
-                   str(repeated) + " of " + str(len(files)) +
-                   " are identified by identity because their bytes are unchanged.\n")
-    previous_path = ws.local_path(root, "rules.json")
-    previous_cert = ws.read_json(previous_path) if previous_path.exists() else None
-    if previous_cert and previous_cert.get("digest") == certificate["digest"] and not full:
-        sink.write(header + f"Rule certificate {certificate['digest']} and content digests match active loaded rules.\n")
-    else:
-        sink.write(header + "".join(bodies) + "\n")
+        header += (str(repeated) + " of " + str(len(files)) +
+                   " modules were already delivered to this context at their current bytes.\n")
+    # No "already loaded" shortcut: an identical certificate says nothing about
+    # whether this context received the text, so the rows always print.
+    sink.write(header + "".join(rows) + "\n")
     sink.flush()
     # Failed output or concurrent edits must not leave a successful receipt.
     validate(root, certificate, kind=kind)
     ws.require(ws.oid(root) == certificate["head"], "HEAD changed while loading rules")
-    document = {"schema_version": 1, "run": certificate["request"], "files": {**emitted, **files}}
+    # Only bodies actually delivered to a context count as delivered: a
+    # registration load leaves the ledger alone.
+    document = {"schema_version": 1, "run": certificate["request"],
+                "files": {**emitted, **files} if bodies else dict(emitted)}
     ws.atomic_json(ws.local_path(root, LEDGER), document)
     ws.atomic_json(ws.local_path(root, "rules.json"), certificate)
     return certificate
