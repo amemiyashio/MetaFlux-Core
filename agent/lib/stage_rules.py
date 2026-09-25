@@ -13,11 +13,13 @@ STATE_ACTION = {"prepared": "implement", "reviewed": "verify",
                 "verified": "deliver", "delivered": "publish"}
 EVENT_ACTION = {"review": "review", "verify": "verify",
                 "deliver": "deliver", "publish": "publish"}
-ACTION_SKILLS = {"prepare": (), "implement": (), "review": ("review", "verify"),
+ACTION_SKILLS = {"prepare": (), "implement": (), "review": ("review", "verify", "deliver"),
                  "verify": ("verify",), "deliver": ("deliver",), "publish": ("publish",),
                  "recover": ("recover",), "integration": ("review", "verify")}
 COVERS = {action: {action} for action in ACTIONS}
-COVERS["review"].add("verify")
+# The qualification phase reads one set: a review certificate also carries the
+# verification contract and the commit guidance that follow from its plan.
+COVERS["review"].update(("verify", "deliver"))
 COVERS["integration"].update(("review", "verify"))
 # Preparing and implementing may edit the rule files inside their declared scope
 # without reloading: that drift is the governed work itself. Review and every
@@ -65,7 +67,7 @@ def references(action: str, kind: str) -> list[str]:
         names.append("epoch/references/cutover.md")
     if action == "implement" and kind == "batch":
         names.extend(("batch/references/integration.md", "iteration/references/delivery.md"))
-    if action == "deliver" and kind == "iteration":
+    if action in {"review", "deliver"} and kind == "iteration":
         names.append("iteration/references/delivery.md")
     return [shared + name for name in names]
 

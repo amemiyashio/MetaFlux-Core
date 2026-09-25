@@ -1101,6 +1101,8 @@ def main() -> int:
     start = sub.add_parser("begin")
     start.add_argument("request", type=Path, nargs="?")
     start.add_argument("--request-json")
+    start.add_argument("--check-cmd", action="append", default=[],
+                       help="bounded check command for the request plan (repeatable)")
     loading = sub.add_parser("load-rules")
     loading.add_argument("--skill", action="append", default=[])
     loading.add_argument("--for", dest="rule_action", choices=[x for x in stage_rules.ACTIONS if x != "integration"])
@@ -1145,7 +1147,12 @@ def main() -> int:
             with ws.lock(root):
                 if args.action == "begin":
                     ws.require(bool(args.request) != bool(args.request_json), "Supply one request file or --request-json")
-                    result = begin(root, ws.read_json(args.request) if args.request else json.loads(args.request_json))
+                    request = ws.read_json(args.request) if args.request else json.loads(args.request_json)
+                    if args.check_cmd and not request.get("checks"):
+                        import shlex
+                        request["checks"] = [{"id": f"check-{i}", "argv": shlex.split(cmd)}
+                                             for i, cmd in enumerate(args.check_cmd)]
+                    result = begin(root, request)
                 elif args.action == "load-rules":
                     result = load_rules(root, args.skill, args.rule_action)
                 elif args.action == "resume":
