@@ -1,0 +1,1 @@
+"""Project profile contract tests."""

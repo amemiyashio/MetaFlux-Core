@@ -47,7 +47,7 @@ struct Shape3 {
 
 void set_dpm_profile(const char* profile) {
   char cmd[256];
-  std::snprintf(cmd, sizeof(cmd), "python3 agent/skills/manage-host-privilege/scripts/host_privilege.py driver dpm-set %s >/dev/null 2>&1", profile);
+  std::snprintf(cmd, sizeof(cmd), "python3 agent/entry/host_privilege.py driver dpm-set %s >/dev/null 2>&1", profile);
   (void)std::system(cmd);
 }
 

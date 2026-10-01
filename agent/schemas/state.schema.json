@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/state.schema.json",
+  "title": "MetaFlux Harness Work State",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "objective", "scope", "owner", "task_id", "next_action", "blockers", "findings", "evidence", "challenge_complete"],
+  "properties": {
+    "status": {"enum": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"]},
+    "objective": {"type": "string"},
+    "scope": {"type": "array", "items": {"type": "string"}},
+    "owner": {"type": "string"},
+    "task_id": {"type": "string"},
+    "next_action": {"type": "string", "minLength": 1},
+    "blockers": {"type": "array", "items": {"type": "string"}},
+    "findings": {"type": "array", "items": {"$ref": "finding.schema.json"}},
+    "evidence": {"type": "array", "items": {"type": "object"}},
+    "base_revision": {"type": ["string", "null"]},
+    "head_revision": {"type": ["string", "null"]},
+    "challenge_complete": {"type": "boolean"}
+  }
+}

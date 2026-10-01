@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "metaflux",
+  "name": "MetaFlux Core",
+  "description": "Compatibility and execution substrate for unmodified accelerator applications.",
+  "goal_source": "../goal.json",
+  "authority": {
+    "objective": "../goal.json",
+    "product_facts": "product-facts.md",
+    "constraints": "constraints/",
+    "owners": "owners/",
+    "roadmap": "roadmap/"
+  },
+  "source_roots": {
+    "contracts": "contracts/",
+    "runtime": "runtime/",
+    "compiler": "compiler/",
+    "compatibility": "plugins/compat/",
+    "backends": "plugins/backend/",
+    "services": "services/",
+    "transports": "transports/",
+    "drivers": "linux-kernel-drivers/",
+    "tests": "tests/",
+    "toolchains": "toolchains/"
+  },
+  "default_flow": ["orient", "implement", "verify", "challenge", "deliver"],
+  "recovery_flow": ["recover", "implement"],
+  "state_vocabulary": [
+    "ready",
+    "implementing",
+    "checking",
+    "repair-required",
+    "blocked",
+    "delivered"
+  ],
+  "rules": {
+    "one_next_action": true,
+    "evidence_required_for_delivery": true,
+    "blocking_findings_stop_delivery": true,
+    "project_goal_is_read_only_to_workers": true,
+    "adapter_policy_isolation": true
+  }
+}

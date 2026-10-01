@@ -1,0 +1,10 @@
+{
+  "id": "compiler",
+  "label": "Compiler and IR",
+  "source_roots": ["compiler/", "operators/core/"],
+  "owns": ["Kernel IR", "Graph IR", "legality", "diagnostics", "compiler/cache identity"],
+  "required_checks": ["IR verifier", "negative diagnostics", "compiler epoch or cache tests"],
+  "must_not_own": ["provider ABI", "worker process isolation", "device lifecycle"],
+  "escalate_to": ["compiler-worker", "artifact-cache", "backend"],
+  "evidence": ["IR dump", "diagnostic output", "artifact identity"]
+}

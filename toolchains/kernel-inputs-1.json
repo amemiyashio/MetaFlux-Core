@@ -48,8 +48,8 @@
     ]
   },
   "references": [
-    "agent/plan/milestone-0.1.1.0-kernel-guest-transport/plan.md",
-    "agent/memory/constraints.md",
+    "agent/project/roadmap/README.md",
+    "agent/project/constraints/README.md",
     "toolchains/vfio-user-1.json"
   ]
 }

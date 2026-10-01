@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/evidence.schema.json",
+  "title": "MetaFlux Harness Evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["results", "passed", "failed", "digest"],
+  "properties": {
+    "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+    "base_revision": {"type": ["string", "null"]},
+    "head_revision": {"type": ["string", "null"]},
+    "content_digest": {"type": ["string", "null"]},
+    "toolchain_digest": {"type": ["string", "null"]},
+    "metadata": {"type": "object"},
+    "digest": {"type": "string", "minLength": 1},
+    "passed": {"type": "boolean"},
+    "failed": {"type": "boolean"}
+  },
+  "$defs": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "argv", "status", "returncode", "stdout", "stderr", "duration_ms", "optional"],
+      "properties": {
+        "id": {"type": "string"},
+        "argv": {"type": "array", "items": {"type": "string"}},
+        "status": {"enum": ["passed", "failed", "skipped", "error", "timeout"]},
+        "returncode": {"type": ["integer", "null"]},
+        "stdout": {"type": "string"},
+        "stderr": {"type": "string"},
+        "duration_ms": {"type": "integer", "minimum": 0},
+        "optional": {"type": "boolean"}
+      }
+    }
+  }
+}

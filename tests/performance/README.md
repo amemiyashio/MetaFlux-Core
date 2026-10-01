@@ -159,7 +159,7 @@ nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B 
   --controlled-host \
   --output-dir tmp/outputs/milestone-0.1.0.0-amd-reference \
   --repository . \
-  --milestone-plan agent/plan/milestone-0.1.0.0-core-foundation/plan.md \
+  --milestone-plan agent/project/roadmap/performance.md \
   --ring-benchmark tmp/build/milestone-0.1.0.0-integration/tests/metaflux_milestone_0_1_0_0_ring_benchmark \
   --cuda-benchmark tmp/build/milestone-0.1.0.0-integration/tests/metaflux_milestone_0_1_0_0_cuda_managed_benchmark \
   --nvml-benchmark tmp/build/milestone-0.1.0.0-integration/tests/metaflux_milestone_0_1_0_0_nvml_benchmark \

@@ -1,16 +1,17 @@
 # Roadmap Homes
 
-Milestone plans under `agent/plan/` are the canonical schedule. Every component
-needed by the active route already has an owner and source home, so no new
-top-level component directory is currently reserved here.
+The current objective in `agent/goal.json` is the canonical schedule. Concise
+roadmap views live under `agent/project/roadmap/`, and owner cards under
+`agent/project/owners/` identify source homes. No second progress ledger is
+maintained here.
 
 ## Active v0.2 Route
 
 milestone-0.2.0.0 reuses the established component boundaries while making the
 stock client the observable goal. This diagram is the target qualification
-path; the [CPU work item](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
-and [Vulkan work item](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
-own current implementation and remaining qualification:
+path; the compatibility and backend owner cards in
+[`agent/project/owners/`](../agent/project/owners/) own current implementation
+and remaining qualification:
 
 ```text
 references/catalog/pytorch/pytorch-v2.11.0.json
@@ -42,6 +43,6 @@ an existing owner.
 ## Kernel Compatibility Shims
 
 `linux-kernel-drivers/compat/` is a future source home, created when a supported target kernel
-requires a real API shim. Until then, keep the requirement in the owning
-[static guest work item](../agent/plan/milestone-0.1.1.0-kernel-guest-transport/work/work-item-0.1.1.3-static-vfio-user.md#dma-lifetime)
+requires a real API shim. Until then, keep the requirement in the transport
+owner card in [`agent/project/owners/transport.json`](../agent/project/owners/transport.json)
 without a placeholder directory or a claim of implemented shim coverage.

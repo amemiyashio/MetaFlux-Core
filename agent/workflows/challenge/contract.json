@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "challenge",
+  "purpose": "Look for correctness, boundary, architecture, performance, and evidence defects in the checked change.",
+  "input_status": ["checking"],
+  "output_status": "checking",
+  "required_inputs": ["task_context", "changed_paths", "evidence_bundle", "risk_profile"],
+  "outputs": ["findings", "challenge_summary", "decision"],
+  "checkers": ["correctness", "boundary", "architecture", "performance", "evidence", "roast"],
+  "rules": [
+    "Enable only checkers selected by the risk profile.",
+    "Every blocking finding cites evidence and a concrete remediation.",
+    "Roast is a finding producer; it does not create a separate lifecycle."
+  ],
+  "pass": {"when": "no-blocking-findings-and-evidence-is-complete", "next_action": "create-delivery"},
+  "repair": {"when": "a-finding-has-a-local-remediation", "next_action": "repair-findings"},
+  "blocked": {"when": "required-evidence-or-owner-input-is-missing", "next_action": "resolve-challenge-blocker"}
+}

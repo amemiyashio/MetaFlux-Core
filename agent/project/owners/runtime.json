@@ -1,0 +1,10 @@
+{
+  "id": "runtime",
+  "label": "Runtime and daemon",
+  "source_roots": ["runtime/", "services/metafluxd/"],
+  "owns": ["session lifetime", "dispatch", "object retention", "backend selection", "completion"],
+  "required_checks": ["focused runtime tests", "multi-request lifecycle", "teardown/error path"],
+  "must_not_own": ["vendor ABI meaning", "target compiler lowering", "kernel driver UAPI"],
+  "escalate_to": ["contracts", "lifecycle", "backend"],
+  "evidence": ["request trace", "completion trace", "teardown result"]
+}

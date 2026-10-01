@@ -8,10 +8,10 @@ through interpreter, cold-JIT, warm-JIT, and AOT paths, and the Vulkan backend
 executes SPIR-V compute on physical adapters. Measured evidence lives beside
 each owning work item.
 
-Stock PyTorch CUDA support is a bounded profile under
-[milestone-0.2.0.0](agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/plan.md).
+Stock PyTorch CUDA support is a bounded profile under the current
+[project roadmap](agent/project/roadmap/README.md).
 The five-stage baseline is integrated and the CPU corpus is expanding; its
-[current coverage](agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md)
+[current product facts](agent/project/product-facts.md)
 is not a general model or training guarantee. Physical Vulkan component
 execution is separate from the still-unqualified PyTorch daemon GPU route.
 
@@ -75,7 +75,7 @@ environment. Compute-kernel intermediate representation (Kernel IR) belongs to
 the [userspace compiler](compiler/README.md).
 
 MetaFlux project Agent context starts at [`agent/README.md`](agent/README.md):
-project memory, milestone plans, and validated experience. Architecture records
+project facts, roadmap inputs, and workflow contracts. Architecture records
 remain authoritative under `docs/architecture/`, and ABI/UAPI definitions
 remain authoritative under `contracts/`. The directory taxonomy and dependency
 map are in

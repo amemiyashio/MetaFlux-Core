@@ -1,0 +1,10 @@
+{
+  "id": "contracts",
+  "label": "Runtime contracts",
+  "source_roots": ["contracts/"],
+  "owns": ["Versioned C ABI", "neutral requests", "shared layouts", "Linux UAPI records"],
+  "required_checks": ["ABI layout", "schema/version compatibility", "contract tests"],
+  "must_not_own": ["ecosystem API semantics", "target kernel execution", "host privilege"],
+  "escalate_to": ["runtime", "driver"],
+  "evidence": ["layout dump", "ABI test output", "compatibility matrix"]
+}

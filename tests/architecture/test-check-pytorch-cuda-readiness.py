@@ -26,18 +26,8 @@ class ReadinessTests(unittest.TestCase):
             "cases": [{"id": "add", "compiled": {"ptx": "inputs/add.ptx"}}, {"id": "sum"}],
             "gaps": [{"id": "unsupported", "status": "frontier-gap", "expected_error": "operation not supported"}],
         }
-        self.goal = {"lanes": [{"work_item": checker.WORK_ID, "status": "planned"}]}
-        self.document = """---
-status: Active
----
-| Corpus metric | Count |
-| --- | --- |
-| Supported cases | 2 |
-| Compiled cases | 1 |
-| Unique compiled PTX sources | 1 |
-| Cases outside compiled subset | 1 |
-| Classified gaps | 1 |
-"""
+        self.goal = {"objective": "fixture objective"}
+        self.write(checker.PROJECT_FACTS, "# Fixture facts\n")
         self.write("inputs/add.ptx", "fixture source")
 
     def write(self, path, content):
@@ -47,7 +37,6 @@ status: Active
 
     def run_check(self):
         self.write(checker.CORPUS, json.dumps(self.corpus))
-        self.write(checker.WORK_ITEM, self.document)
         self.write("agent/goal.json", json.dumps(self.goal))
         return checker.validate(self.root)
 
@@ -59,10 +48,9 @@ status: Active
         self.assertEqual(result["remaining_case_ids"], ["sum"])
         self.assertFalse(result["execution_verified"])
 
-    def test_new_compiled_row_requires_updated_summary(self):
+    def test_new_compiled_row_requires_updated_subset(self):
         self.corpus["cases"][1]["compiled"] = {"ptx": "inputs/add.ptx"}
-        self.corpus["scope"]["compiled_subset"].append("sum")
-        with self.assertRaisesRegex(ValueError, "Compiled cases"):
+        with self.assertRaisesRegex(ValueError, "compiled_subset"):
             self.run_check()
 
     def test_missing_source_is_rejected(self):
@@ -77,9 +65,9 @@ status: Active
                 with self.assertRaisesRegex(ValueError, "compiled_subset"):
                     self.run_check()
 
-    def test_duplicate_summary_is_rejected(self):
-        self.document += "| Supported cases | 2 |\n"
-        with self.assertRaisesRegex(ValueError, "occur once"):
+    def test_missing_project_facts_is_rejected(self):
+        (self.root / checker.PROJECT_FACTS).unlink()
+        with self.assertRaisesRegex(ValueError, "project facts"):
             self.run_check()
 
     def test_reordered_compiled_subset_is_rejected(self):
@@ -97,12 +85,10 @@ status: Active
         (self.root / "inputs/alias.ptx").symlink_to("add.ptx")
         self.corpus["cases"][1]["compiled"] = {"ptx": "inputs/alias.ptx"}
         self.corpus["scope"]["compiled_subset"].append("sum")
-        self.document = self.document.replace("| Compiled cases | 1 |", "| Compiled cases | 2 |")
-        self.document = self.document.replace("| Cases outside compiled subset | 1 |", "| Cases outside compiled subset | 0 |")
         self.assertEqual(self.run_check()["counts"]["Unique compiled PTX sources"], 1)
 
     def test_goal_shape_errors_are_reported(self):
-        for goal in ([], {}, {"lanes": None}, {"lanes": [None]}):
+        for goal in ([], {}, {"objective": ""}, {"objective": None}):
             with self.subTest(goal=goal):
                 self.goal = goal
                 with self.assertRaisesRegex(ValueError, "goal"):
@@ -135,12 +121,9 @@ status: Active
         with self.assertRaisesRegex(ValueError, "boolean"):
             self.run_check()
 
-    def test_goal_acceptance_or_work_item_completion_requires_full_corpus(self):
-        self.goal["lanes"][0]["status"] = "integrated"
-        with self.assertRaisesRegex(ValueError, "frozen corpus"):
-            self.run_check()
-        self.goal["lanes"][0]["status"] = "planned"
-        self.document = self.document.replace("status: Active", "status: Complete")
+    def test_project_goal_does_not_override_corpus_completion(self):
+        self.goal["objective"] = "fixture objective"
+        self.corpus["scope"]["exit_gate_complete"] = True
         with self.assertRaisesRegex(ValueError, "frozen corpus"):
             self.run_check()
 
@@ -149,9 +132,6 @@ status: Active
         self.corpus["scope"]["compiled_subset"].append("sum")
         self.corpus["status"] = "frozen"
         self.corpus["scope"]["exit_gate_complete"] = True
-        self.goal["lanes"][0]["status"] = "integrated"
-        self.document = self.document.replace("| Compiled cases | 1 |", "| Compiled cases | 2 |")
-        self.document = self.document.replace("| Cases outside compiled subset | 1 |", "| Cases outside compiled subset | 0 |")
         result = self.run_check()
         self.assertEqual(result["counts"]["Classified gaps"], 1)
         self.assertFalse(result["execution_verified"])

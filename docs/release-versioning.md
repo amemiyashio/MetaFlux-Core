@@ -23,15 +23,15 @@ The approved delivery line is:
 
 | Milestone | Product release | Delivery coordinate | Outcome |
 | --- | --- | --- | --- |
-| [milestone-0.1.0.0](../agent/plan/milestone-0.1.0.0-core-foundation/plan.md) | `v0.1.0` | `0.1.0.0` | CPU-backed CUDA/NVML core foundation |
-| [milestone-0.1.1.0](../agent/plan/milestone-0.1.1.0-kernel-guest-transport/plan.md) | `v0.1.1` | `0.1.1.0` | Local cdev and static guest transport |
-| [milestone-0.1.2.0](../agent/plan/milestone-0.1.2.0-vpci-lifecycle/plan.md) | `v0.1.2` | `0.1.2.0` | Lifecycle and experimental vPCI presentation |
-| [milestone-0.1.3.0](../agent/plan/milestone-0.1.3.0-vulkan-backend/plan.md) | `v0.1.3` | `0.1.3.0` | Vulkan execution backend |
-| [milestone-0.1.4.0](../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/plan.md) | `v0.1.4` | `0.1.4.0` | PyTorch CUDA transparent compatibility foundation |
-| [milestone-0.1.5.0](../agent/plan/milestone-0.1.5.0-driver-compute-performance/plan.md) | `v0.1.5` | `0.1.5.0` | Native AMD 780M zero-overhead driver and PyTorch operator performance |
+| `milestone-0.1.0.0` | `v0.1.0` | `0.1.0.0` | CPU-backed CUDA/NVML core foundation |
+| `milestone-0.1.1.0` | `v0.1.1` | `0.1.1.0` | Local cdev and static guest transport |
+| `milestone-0.1.2.0` | `v0.1.2` | `0.1.2.0` | Lifecycle and experimental vPCI presentation |
+| `milestone-0.1.3.0` | `v0.1.3` | `0.1.3.0` | Vulkan execution backend |
+| `milestone-0.1.4.0` | `v0.1.4` | `0.1.4.0` | PyTorch CUDA transparent compatibility foundation |
+| `milestone-0.1.5.0` | `v0.1.5` | `0.1.5.0` | Native AMD 780M zero-overhead driver and PyTorch operator performance |
 | (unallocated) | `v0.1.6` | `0.1.6.0` | Reserved support-expansion slot |
-| [milestone-0.1.8.0](../agent/plan/milestone-0.1.8.0-advanced-graph-serving/plan.md) | `v0.1.8` | `0.1.8.0` | Stable compatibility contract and reproducible release (Deferred indefinitely pending explicit user sign-off) |
-| [milestone-0.1.9.0](../agent/plan/milestone-0.1.9.0-physical-hardware-qualification/plan.md) | `v0.1.9` | `0.1.9.0` | Intel and physical dual-driver qualification |
+| `milestone-0.1.8.0` | `v0.1.8` | `0.1.8.0` | Stable compatibility contract and reproducible release (Deferred indefinitely pending explicit user sign-off) |
+| `milestone-0.1.9.0` | `v0.1.9` | `0.1.9.0` | Intel and physical dual-driver qualification |
 
 The `v0.1.5` slot is allocated to milestone-0.1.5.0 (Native AMD 780M Zero-Overhead Driver & PyTorch Operator Performance). The unallocated support-expansion line for native NixOS VM/package qualification moves to `v0.1.6`.
 
@@ -68,21 +68,13 @@ The first three components equal the owning product release. The fourth
 component is `0` for a milestone and the positive local work ordinal for a work
 item. The dotted coordinate is authoritative and is never compacted.
 
-Repository plan identities spell their kind in full:
-
-- `milestone-0.1.1.0` names delivery `0.1.1.0`.
-- `work-item-0.1.1.1` names delivery `0.1.1.1`.
-
-Every milestone and work-item record carries `delivery` frontmatter. Validators
-derive the expected full-word ID from that field, require each work item to
-resolve to its owning milestone, and require the plan-index release to equal the
-plan frontmatter. Changing an assigned product release creates or supersedes a
-record; it does not silently rename product meaning.
-
-Agent execution identity is independent of delivery coordinates. Epoch, Batch,
-and Iteration use `epoch-NNNN`, `batch-NNNN`, and `iteration-NNNN` under
-decision-0033. Decisions and validated experiences use `decision-NNNN` and
-`experience-NNNN`.
+The current product objective and acceptance conditions live in
+[`agent/goal.json`](../agent/goal.json). The rebuilt harness uses one task
+context with a task ID, scope, owner, risk, checks, and delivery evidence; it
+does not create a second milestone/work-item ledger or execution hierarchy.
+Historical release coordinates remain useful for product compatibility
+discussion, while current work is selected from the Goal and project owner
+cards.
 
 ## Independent Version Namespaces
 

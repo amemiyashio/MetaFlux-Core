@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/finding.schema.json",
+  "title": "MetaFlux Harness Finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "severity", "category", "claim", "evidence", "remediation", "status"],
+  "properties": {
+    "id": {"type": "string", "minLength": 1},
+    "severity": {"enum": ["info", "warning", "blocking", "fatal"]},
+    "category": {"enum": ["correctness", "boundary", "architecture", "performance", "evidence", "process", "other"]},
+    "claim": {"type": "string", "minLength": 1},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "remediation": {"type": "string"},
+    "status": {"enum": ["open", "resolved", "accepted"]}
+  }
+}

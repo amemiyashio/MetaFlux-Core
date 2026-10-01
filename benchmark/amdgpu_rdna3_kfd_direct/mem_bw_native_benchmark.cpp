@@ -84,7 +84,7 @@ struct L2TriadArgs {
  * benchmark ran from its build directory and left the DPM profile unlocked. */
 std::filesystem::path find_repo_root(const std::filesystem::path& start) {
   const std::filesystem::path relative =
-      "agent/skills/manage-host-privilege/scripts/host_privilege.py";
+      "agent/entry/host_privilege.py";
   std::error_code ec;
   std::filesystem::path dir = std::filesystem::absolute(start, ec);
   if (ec) return {};

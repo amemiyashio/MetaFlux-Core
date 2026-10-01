@@ -6,13 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import re
 import sys
 
 
 CORPUS = Path("tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json")
-WORK_ITEM = Path("agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md")
-WORK_ID = "work-item-0.2.0.2"
+PROJECT_FACTS = Path("agent/project/product-facts.md")
 
 
 def require(condition: bool, message: str) -> None:
@@ -83,31 +81,15 @@ def validate(root: Path) -> dict:
     corpus = json.loads((root / CORPUS).read_text(encoding="utf-8"))
     require(isinstance(corpus, dict), "corpus must be an object")
     counts, remaining = coverage(root, corpus)
-    text = (root / WORK_ITEM).read_text(encoding="utf-8")
-    # Compare semantic coverage data in the owning document, not prose wording.
-    for label, count in counts.items():
-        matches = re.findall(r"^\|\s*" + re.escape(label) + r"\s*\|\s*(\d+)\s*\|\s*$", text, re.MULTILINE)
-        require(len(matches) == 1 and int(matches[0]) == count,
-                f"{WORK_ITEM}: {label} must occur once with derived count {count}")
-    require(text.startswith("---\n") and "\n---\n" in text[4:], "work item needs frontmatter")
-    frontmatter = text.split("---", 2)[1]
-    status = re.findall(r"^status:\s*(\S+)\s*$", frontmatter, re.MULTILINE)
-    require(len(status) == 1, "work item needs one status")
+    require((root / PROJECT_FACTS).is_file(), f"missing project facts: {PROJECT_FACTS}")
     goal = json.loads((root / "agent/goal.json").read_text(encoding="utf-8"))
-    require(isinstance(goal, dict) and isinstance(goal.get("lanes"), list),
-            "goal must be an object with a lanes list")
-    require(all(isinstance(lane, dict) for lane in goal["lanes"]), "goal lane must be an object")
-    accepted = status[0] == "Complete" or any(
-        lane.get("work_item") == WORK_ID and lane.get("status") == "integrated"
-        for lane in goal["lanes"]
-    )
+    require(isinstance(goal, dict) and isinstance(goal.get("objective"), str) and goal["objective"].strip(),
+            "goal must be an object with a non-empty objective")
     declared_complete = corpus["scope"]["exit_gate_complete"]
     require(corpus.get("status") in {"frontier-not-frozen", "frozen"}, "unknown corpus status")
-    if declared_complete or accepted:
+    if declared_complete:
         require(corpus["status"] == "frozen" and not remaining,
                 "CPU completion requires a frozen corpus with every accepted case compiled")
-    if accepted:
-        require(declared_complete, "accepted CPU work item lacks declared full Exit Gate")
     return {"status": "consistent-declarations", "counts": counts,
             "remaining_case_ids": remaining, "execution_verified": False}
 

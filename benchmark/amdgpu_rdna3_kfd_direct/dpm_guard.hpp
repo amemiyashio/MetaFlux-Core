@@ -89,7 +89,7 @@ class StandardDpmGuard {
 
   static std::filesystem::path find_repo_root(const std::filesystem::path& start) {
     const std::filesystem::path relative =
-        "agent/skills/manage-host-privilege/scripts/host_privilege.py";
+        "agent/entry/host_privilege.py";
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::absolute(start, ec);
     if (ec) return {};
@@ -106,7 +106,7 @@ class StandardDpmGuard {
     if (root_.empty()) return false;
     const std::string script =
         ("'" + root_.string() +
-         "/agent/skills/manage-host-privilege/scripts/host_privilege.py' driver dpm-set ")
+         "/agent/entry/host_privilege.py' driver dpm-set ")
             .append(profile);
     const std::string cmd = "python3 -B " + script + " >/dev/null 2>&1";
     return std::system(cmd.c_str()) == 0;

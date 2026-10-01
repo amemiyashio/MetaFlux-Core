@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/delivery.schema.json",
+  "title": "MetaFlux Harness Delivery",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task_id", "objective", "base_revision", "head_revision", "content_digest", "changed_paths", "publication", "status"],
+  "properties": {
+    "task_id": {"type": "string"},
+    "objective": {"type": "string"},
+    "base_revision": {"type": ["string", "null"]},
+    "head_revision": {"type": "string"},
+    "content_digest": {"type": "string"},
+    "changed_paths": {"type": "array", "items": {"type": "string"}},
+    "publication": {"enum": ["local", "commit", "publish"]},
+    "status": {"const": "delivered"}
+  }
+}

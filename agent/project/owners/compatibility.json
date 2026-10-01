@@ -1,0 +1,10 @@
+{
+  "id": "compatibility",
+  "label": "Compatibility providers",
+  "source_roots": ["plugins/compat/"],
+  "owns": ["CUDA Driver ABI", "cuBLAS", "NVML", "PTX intake", "provider loader behavior"],
+  "required_checks": ["symbol/ABI checks", "stock-client profile", "unsupported-input behavior"],
+  "must_not_own": ["backend mathematics", "daemon policy", "kernel transport internals"],
+  "escalate_to": ["contracts", "runtime", "backend"],
+  "evidence": ["symbol table", "client trace", "status/error mapping"]
+}

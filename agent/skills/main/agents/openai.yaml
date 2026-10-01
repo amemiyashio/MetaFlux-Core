@@ -1,6 +1,0 @@
-interface:
-  display_name: "MetaFlux Main"
-  short_description: "Direct useful implementation, scoped readiness and exact delivery"
-  default_prompt: "Use $main skill to check this task's actual prerequisites, declare its exact scope and baseline, and follow its action card, loading only the relevant stage and domain modules."
-policy:
-  allow_implicit_invocation: true

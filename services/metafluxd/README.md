@@ -113,7 +113,7 @@ sequence. Repeating an already-effective value is idempotent.
 
 The mode table below describes the generic Kernel IR CPU engine. The current
 PyTorch frontier also has operation-specific daemon CPU branches, recorded in
-[its owning work item](../../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.2-torch-kernel-intake.md).
+[the current project facts](../../agent/project/product-facts.md).
 Their successful results are not generic compiled-executor qualification.
 
 `METAFLUX_CPU_EXECUTION_MODE` is parsed once before the listener opens. It is
@@ -197,6 +197,6 @@ The current adapter prepares CPU modules first, retains CPU execution when no
 dispatchable Vulkan module exists, and leaves native framework operations on
 their daemon CPU paths. Once a GPU launch is attempted, a failed launch returns
 device loss rather than retrying on CPU. This is not a qualified fixed-backend
-PyTorch route. The [Vulkan work item](../../agent/plan/milestone-0.1.4.0-pytorch-cuda-compatibility/work/work-item-0.1.4.3-framework-qualification.md)
+PyTorch route. The [project roadmap](../../agent/project/roadmap/README.md)
 owns its reconciliation, actual-device evidence, lifetime and activation gates.
 The existing fixed-context backend policy remains the target contract.

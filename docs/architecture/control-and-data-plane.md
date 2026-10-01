@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Proposed |
-| Source plans | milestone-0.1.1.0 and milestone-0.1.2.0 |
+| Source authority | `agent/goal.json` and `agent/project/roadmap/` |
 
 `metafluxd` is the sole registry, policy, generation, and worker-lease authority.
 Exactly one generation-bound data-plane worker owns a backend instance and
@@ -11,8 +11,9 @@ consumes its queues. The local worker may be embedded in `metafluxd`; the guest
 worker is `metaflux-vfio-userd`. This deployment difference does not change the
 ownership contract.
 
-The fixed-context CPU/Vulkan selection policy is owned by
-[the Vulkan milestone](../../agent/plan/milestone-0.1.3.0-vulkan-backend/plan.md):
+The fixed-context CPU/Vulkan selection policy is owned by the current product
+objective and backend owner card in
+[`agent/project/`](../../agent/project/):
 backend and transport are selected before visible resource success. The
 [current daemon adapter](../../services/metafluxd/README.md#optional-vulkan-adapter)
 is an unqualified implementation input, not evidence that this policy already

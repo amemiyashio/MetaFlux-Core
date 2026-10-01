@@ -30,72 +30,25 @@ workflow gates. Governed CLIs default to human stderr blocks and accept
 exit codes, and raw product-tool output remain owned by the invoking tool; the
 diagnostic layer performs no repair and stores no state.
 
-## Agent State
+## Agent Harness
 
-`check-agent-state.py` validates the decision-0033 execution model and the
-decision-0034 agent-tool identity boundary:
-
-- full-word milestone, work-item, decision, and experience identities;
-- dotted delivery coordinates, plan dependencies, and Exit Gates;
-- `agent/goal.json` Epoch/Batch/Iteration hierarchy and acyclic lane graph;
-- active reference prerequisites resolve to entries under `references/catalog/`;
-- the current skill catalog, explicit workflow policy, links, and decision refs;
-- absence of superseded execution-history paths, markers, and parsers.
-
-The state gate also invokes `check-pytorch-cuda-readiness.py` for the registered
-CPU-profile work item. It derives corpus counts, validates compiled source/subset
-consistency, checks the work item's single summary and rejects completion while
-the corpus is unfrozen or partially compiled. It verifies declarations only;
-actual executor and device evidence remain the real-client gates' responsibility.
+The rebuilt harness keeps project policy in `agent/project/`, operation
+contracts in `agent/workflows/`, and generic execution in `agent/engine/`.
+Contract tests are registered as architecture gates and run from the repository
+root so their imports and path checks match `agentctl`:
 
 ```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 tools/check-agent-state.py .
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 tests/architecture/test-check-agent-state.py
+nix develop . --ignore-environment --keep HOME --keep USER --command \
+  python3 -B -m unittest agent.tests.project.test_contracts
+nix develop . --ignore-environment --keep HOME --keep USER --command \
+  python3 -B -m unittest agent.tests.adapters.test_contracts
+nix develop . --ignore-environment --keep HOME --keep USER --command \
+  python3 -B -m unittest agent.tests.core.test_harness
 ```
 
-The optional commit gate re-runs the candidate-tree agent-tool detector,
-validates the candidate goal, and requires Git Author/Committer to match the
-conversation-emitted harness subject. Epoch is read once from the candidate
-`agent/goal.json`; no environment copy participates in commit identity.
-`references/tools/reference.py` separately verifies exact gitlinks and
-materializes only the source entry explicitly needed for research.
-The automatic integration stage additionally submits exact committed revisions; the checker
-proves that the current Epoch activation precedes the base, the base precedes
-the tip, and the base belongs to the current Git `main` history.
-
-```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 tools/check-agent-state.py . --commit-gate
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 tools/check-agent-state.py . \
-  --integration-base BASE_REVISION --integration-tip TIP_REVISION
-```
-
-The pre-commit hook materializes the exact Git index into a temporary tree and
-runs its candidate state checker, routing gate and `git diff --cached --check`,
-between exact commit-input guards. Behavioral self-tests remain registered in
-CTest and run in the reviewed verification plan, rather than again inside the
-hook. Agent commits are made through
-`agent/skills/deliver/scripts/commit_as_agent_tool.py`. Before candidate checks,
-the hook clears
-the invoking repository variables reported by `git rev-parse --local-env-vars`.
-The individual Git-fixture tests repeat that isolation defensively so a linked
-worktree's absolute `GIT_DIR`, index, common directory, refs, and configuration
-cannot become fixture output.
-
-## Skill Routing
-
-`check-skill-routing.py` validates the static English/Chinese routing corpus.
-Every routed skill has positive and near-miss coverage, cross-domain work has
-composition coverage, and explicit workflow cases name their exact skill. The
-[$epoch](../agent/skills/epoch/SKILL.md) skill's proposal guard separately proves target selection,
-confirmation, baseline invalidation, no-op Epoch retention, and DAG acyclicity
-without writing repository state.
-
-```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B tools/check-skill-routing.py .
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B tests/architecture/test-check-skill-routing.py
-nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B \
-  agent/skills/epoch/scripts/test_check_route_proposal.py
-```
+`check-pytorch-cuda-readiness.py` remains a product declaration check. It
+validates the compatibility corpus against `agent/goal.json` and
+`agent/project/product-facts.md`; it does not claim device execution evidence.
 
 ## Component Dependency Graph
 

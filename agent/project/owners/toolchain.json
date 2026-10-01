@@ -1,0 +1,10 @@
+{
+  "id": "toolchain",
+  "label": "Toolchain and qualification environment",
+  "source_roots": ["toolchains/", "CMakeLists.txt", "CMakePresets.json", "flake.nix", "flake.lock"],
+  "owns": ["tool versions", "SDK/header manifests", "build presets", "qualification inputs"],
+  "required_checks": ["clean environment", "manifest/digest check", "preset build"],
+  "must_not_own": ["workflow state", "product acceptance", "host privilege policy"],
+  "escalate_to": ["runtime", "compiler", "release"],
+  "evidence": ["toolchain digest", "configure output", "build result"]
+}
