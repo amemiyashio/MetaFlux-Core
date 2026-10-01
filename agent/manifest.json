@@ -1,0 +1,28 @@
+{
+  "name": "metaflux-agent-harness",
+  "version": "1.0",
+  "protocol": "agent/entry/protocol.md",
+  "entry": "agent/entry/agentctl.py",
+  "project_profile": "agent/project/profile.json",
+  "goal": "agent/goal.json",
+  "flows": ["orient", "implement", "verify", "challenge", "deliver", "recover"],
+  "states": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"],
+  "capabilities": [
+    "task-context-routing",
+    "command-evidence",
+    "success-condition-evidence",
+    "toolchain-identity",
+    "scope-and-tree-guard",
+    "quality-findings",
+    "roast-checker",
+    "delivery-artifacts",
+    "diagnostic-recovery"
+  ],
+  "adapters": ["generic", "codex", "claude", "zcode"],
+  "runtime_state": "agent/tmp/harness/",
+  "authority": {
+    "objective": "agent/goal.json",
+    "project": "agent/project/",
+    "schemas": "agent/schemas/"
+  }
+}

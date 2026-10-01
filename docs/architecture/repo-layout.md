@@ -90,7 +90,7 @@ qualification remain under `tests/`; Nix only provides their fixed tools.
 | Agent project policy and owner cards | `agent/project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
 | Agent operation contracts | `agent/workflows/<name>/contract.json`, one contract per public operation |
 | Shared Agent engine and adapters | `agent/engine/`, `agent/adapters/`, and `agent/schemas/` |
-| Current Agent operation, receipts, and pending transaction | Git-ignored `agent/tmp/`; never product authority or tracked content |
+| Current Agent operation, state, evidence, and diagnostics | Git-ignored `agent/tmp/`; never product authority or tracked content |
 | Installed compiler/AOT cache | `/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot` (decision-0014); not workspace scratch |
 | Planned-but-unimplemented component | a section in [`docs/roadmap.md`](../roadmap.md), no directory |
 

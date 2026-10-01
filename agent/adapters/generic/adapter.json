@@ -4,7 +4,7 @@
   "label": "Generic harness client",
   "protocol_version": "1",
   "transport": "stdin-json/stdout-json",
-  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "challenge-request", "delivery-request", "interrupted", "error"],
+  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "interrupted", "error"],
   "input_mapping": {"event": "event", "payload": "payload", "request_id": "request_id"},
   "output_mapping": {"status": "status", "next_action": "next_action", "payload": "payload", "diagnostics": "diagnostics"}
 }

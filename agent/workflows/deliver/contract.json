@@ -5,12 +5,17 @@
   "input_status": ["checking"],
   "output_status": "delivered",
   "required_inputs": ["task_context", "evidence_bundle", "challenge_summary", "changed_paths", "base_revision"],
-  "outputs": ["delivery_identity", "commit_or_artifact", "delivery_summary"],
+  "outputs": ["delivery", "delivery_summary"],
   "rules": [
     "Refuse delivery when evidence is stale, paths exceed scope, or blocking findings remain.",
     "Bind the delivery identity to the exact tree and evidence digest.",
     "Do not silently broaden publication beyond the task context."
   ],
   "next": {"when": "delivery-created", "next_action": "report-delivery"},
-  "blocked": {"when": "guard-or-publication-condition-fails", "next_action": "resolve-delivery-blocker"}
+  "blocked": {"when": "guard-or-publication-condition-fails", "next_action": "resolve-delivery-blocker"},
+  "publication": {
+    "local": "write a local-delivery artifact",
+    "commit": "create one Git commit from the validated in-scope paths and bind its revision to the delivery identity",
+    "publish": "blocked unless the host supplies canonical transport"
+  }
 }

@@ -52,7 +52,14 @@ class TransitionTests(unittest.TestCase):
 
     def test_blocking_finding_requires_repair(self) -> None:
         state = WorkState("checking", "x", (), "project", "task-1", challenge_complete=False)
-        state.findings = [Finding("F-1", "blocking", "correctness", "broken")]
+        state.findings = [Finding(
+            "F-1",
+            "blocking",
+            "correctness",
+            "broken",
+            evidence=("evidence.results[unit]",),
+            remediation="Fix the failing unit check.",
+        )]
         with self.assertRaises(TransitionError):
             transition(state, "deliver")
         transition(state, "challenge-fail")

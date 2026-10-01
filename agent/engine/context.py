@@ -101,12 +101,12 @@ def validate_context(context: TaskContext) -> TaskContext:
         raise ContextError("risk must be maintenance, component, cross-component, performance, or release")
     if context.publication not in {"local", "commit", "publish"}:
         raise ContextError("publication must be local, commit, or publish")
-    if not isinstance(context.scope, tuple) or len(set(context.scope)) != len(context.scope):
-        raise ContextError("scope must be a tuple of unique repository-relative paths")
+    if not isinstance(context.scope, tuple) or not context.scope or len(set(context.scope)) != len(context.scope):
+        raise ContextError("scope must contain unique repository-relative paths")
     for path in context.scope:
         _validate_path(path, "scope")
-    if not isinstance(context.checks, tuple) or len({check.id for check in context.checks}) != len(context.checks):
-        raise ContextError("check ids must be unique")
+    if not isinstance(context.checks, tuple) or not context.checks or len({check.id for check in context.checks}) != len(context.checks):
+        raise ContextError("checks must contain at least one unique check")
     for index, check in enumerate(context.checks):
         if not isinstance(check, CheckSpec):
             raise ContextError(f"check {index} is not a CheckSpec")

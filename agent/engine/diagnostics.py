@@ -31,6 +31,11 @@ class Finding:
             raise ValueError("finding claim must be non-empty")
         if self.status not in {"open", "resolved", "accepted"}:
             raise ValueError(f"unknown finding status: {self.status}")
+        if self.status == "open" and self.severity in {"blocking", "fatal"}:
+            if not self.evidence:
+                raise ValueError("blocking finding requires an evidence reference")
+            if not self.remediation.strip():
+                raise ValueError("blocking finding requires remediation")
 
     @property
     def blocking(self) -> bool:

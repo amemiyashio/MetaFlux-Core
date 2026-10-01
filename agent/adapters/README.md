@@ -22,6 +22,7 @@ state must remain equivalent across Codex, Claude, ZCode, and Generic.
 | user task | `orient` | task context or a context blocker |
 | tool call/result | `implement` or `verify` | changed paths or evidence |
 | context resume/compact | `inspect` | re-read current context, no invented state |
+| subagent start | `inspect` | re-read the current task, no second task state |
 | challenge request | `challenge` | findings and one next action |
 | delivery request | `deliver` | delivery identity or blocker |
 | interruption/error | `recover` | preserved diagnostics and resume/block decision |

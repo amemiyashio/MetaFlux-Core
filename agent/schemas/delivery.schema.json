@@ -4,15 +4,29 @@
   "title": "MetaFlux Harness Delivery",
   "type": "object",
   "additionalProperties": false,
-  "required": ["task_id", "objective", "base_revision", "head_revision", "content_digest", "changed_paths", "publication", "status"],
+  "required": ["task_id", "objective", "base_revision", "head_revision", "content_digest", "evidence_digest", "changed_paths", "publication", "status", "toolchain_digest", "identity_digest", "commit_or_artifact"],
   "properties": {
     "task_id": {"type": "string"},
     "objective": {"type": "string"},
     "base_revision": {"type": ["string", "null"]},
     "head_revision": {"type": "string"},
     "content_digest": {"type": "string"},
+    "evidence_digest": {"type": "string"},
     "changed_paths": {"type": "array", "items": {"type": "string"}},
     "publication": {"enum": ["local", "commit", "publish"]},
-    "status": {"const": "delivered"}
+    "status": {"const": "delivered"},
+    "toolchain_digest": {"type": ["string", "null"]},
+    "identity_digest": {"type": "string", "minLength": 1},
+    "commit": {"type": ["string", "null"]},
+    "artifact": {"type": ["object", "null"]},
+    "commit_or_artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "artifact"],
+      "properties": {
+        "commit": {"type": ["string", "null"]},
+        "artifact": {"type": ["object", "null"]}
+      }
+    }
   }
 }

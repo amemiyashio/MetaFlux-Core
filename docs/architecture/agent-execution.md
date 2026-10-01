@@ -67,8 +67,8 @@ and a concrete remediation. Delivery binds the exact tree and evidence digest,
 and rejects stale evidence, out-of-scope paths, or unresolved blocking
 findings.
 
-The engine stores current-run receipts only under ignored `agent/tmp/`. Product
-facts and accepted progress remain in Goal and Git history. Adapters under
+The engine stores current-run state and evidence only under ignored
+`agent/tmp/`. Product facts and accepted progress remain in Goal and Git history. Adapters under
 [`agent/adapters/`](../../agent/adapters/) translate host events and transport
 fields; they do not contain owner policy, risk policy, acceptance state, or
 Goal updates.

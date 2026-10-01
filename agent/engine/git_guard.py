@@ -19,6 +19,16 @@ def _git(root: Path, *args: str) -> str:
     return result.stdout
 
 
+def _git_names(root: Path, *args: str) -> list[str]:
+    """Return NUL-delimited Git path output without losing unusual filenames."""
+
+    result = subprocess.run(["git", *args, "-z"], cwd=root, capture_output=True, text=False, check=False)
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise GitGuardError(message or "git command failed")
+    return [item.decode("utf-8", errors="surrogateescape") for item in result.stdout.split(b"\0") if item]
+
+
 def head(root: Path) -> str:
     return _git(root, "rev-parse", "HEAD").strip()
 
@@ -31,8 +41,10 @@ def changed_paths(root: Path) -> list[str]:
             continue
         value = line[3:]
         if " -> " in value:
-            value = value.split(" -> ", 1)[1]
-        # Harness receipts live under ignored runtime state and are not product changes.
+            old, new = value.split(" -> ", 1)
+            paths.extend((old, new))
+            continue
+        # Harness runtime state lives under an ignored directory and is not a product change.
         if value == "agent/tmp/harness" or value.startswith("agent/tmp/harness/"):
             continue
         paths.append(value)
@@ -73,3 +85,30 @@ def validate_scope(root: Path, scope: Iterable[str]) -> list[str]:
     if not within_scope(paths, scope):
         raise GitGuardError("changed paths exceed the task scope: " + ", ".join(paths))
     return paths
+
+
+def commit_paths(root: Path, paths: Iterable[str], *, message: str) -> str:
+    """Create one commit containing exactly the already observed changed paths.
+
+    The caller performs scope and evidence validation before invoking this
+    boundary. Existing staged changes are accepted only when they belong to
+    the same observed path set; unrelated staged paths therefore cannot be
+    smuggled into a delivery.
+    """
+
+    selected = sorted(set(str(path) for path in paths if str(path)))
+    if not selected:
+        raise GitGuardError("no changed paths are available for a commit")
+    observed = set(changed_paths(root))
+    missing = sorted(set(selected) - observed)
+    if missing:
+        raise GitGuardError("commit paths changed after validation: " + ", ".join(missing))
+    _git(root, "add", "--all", "--", *selected)
+    staged = sorted(set(_git_names(root, "diff", "--cached", "--name-only")))
+    if staged != selected:
+        raise GitGuardError(
+            "staged paths do not match the delivery set: "
+            + ", ".join(staged or ["<none>"])
+        )
+    _git(root, "commit", "--message", message)
+    return head(root)

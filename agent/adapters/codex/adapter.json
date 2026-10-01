@@ -4,7 +4,7 @@
   "label": "Codex desktop/CLI",
   "protocol_version": "1",
   "transport": "conversation-events",
-  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "challenge-request", "delivery-request", "interrupted", "error"],
+  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "interrupted", "error"],
   "input_mapping": {"event": "conversation_event", "payload": "message_or_tool_payload", "request_id": "turn_id"},
   "output_mapping": {"status": "structured_status", "next_action": "commentary_next_action", "payload": "tool_or_final_payload", "diagnostics": "commentary_diagnostics"}
 }

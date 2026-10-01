@@ -51,6 +51,16 @@ class AdapterContractTests(unittest.TestCase):
             self.assertTrue(set(adapter["output_mapping"]).issubset({"status", "next_action", "payload", "diagnostics"}))
             self.assertTrue(forbidden.isdisjoint(adapter))
 
+    def test_adapter_documents_match_the_declared_schema_shape(self) -> None:
+        schema = read_json(ROOT / "schemas" / "adapter.schema.json")
+        properties = set(schema["properties"])
+        required = set(schema["required"])
+        for adapter in self.adapters:
+            self.assertTrue(required.issubset(adapter), adapter["id"])
+            self.assertTrue(set(adapter).issubset(properties), adapter["id"])
+            self.assertEqual(set(adapter["input_mapping"]), {"event", "payload", "request_id"})
+            self.assertEqual(set(adapter["output_mapping"]), {"status", "next_action", "payload", "diagnostics"})
+
 
 if __name__ == "__main__":
     unittest.main()

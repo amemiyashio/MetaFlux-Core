@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from dataclasses import replace
+from pathlib import Path
+import platform
+import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
@@ -18,6 +25,83 @@ RESULT_STATUSES = frozenset({"passed", "failed", "skipped", "error", "timeout"})
 def _digest(value: Any) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _command_argv(value: CheckSpec | "CheckResult" | Sequence[str]) -> tuple[str, ...]:
+    if isinstance(value, (CheckSpec, CheckResult)):
+        return tuple(value.argv)
+    return tuple(str(item) for item in value)
+
+
+def _resolve_command(command: str, cwd: str | Path | None = None) -> Path | None:
+    candidate = Path(command)
+    if candidate.is_absolute() or "/" in command:
+        if not candidate.is_absolute() and cwd is not None:
+            candidate = Path(cwd) / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        return resolved if resolved.is_file() else None
+    resolved = shutil.which(command)
+    if not resolved:
+        return None
+    try:
+        return Path(resolved).resolve()
+    except OSError:
+        return Path(resolved)
+
+
+def toolchain_identity(
+    checks: Iterable[CheckSpec | "CheckResult" | Sequence[str]],
+    *,
+    cwd: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Collect a stable, non-secret identity for tools used by checks.
+
+    The identity records command lines, resolved executable paths and file
+    metadata.  It deliberately omits the complete environment, which can
+    contain credentials.  Callers may pass an explicit environment mapping
+    when they need a reproducible subset for a custom runner.
+    """
+
+    commands = sorted({argv[0] for argv in (_command_argv(item) for item in checks) if argv})
+    executable_records: list[dict[str, Any]] = []
+    for command in commands:
+        path = _resolve_command(command, cwd)
+        record: dict[str, Any] = {"command": command, "path": str(path) if path else None}
+        if path is not None:
+            try:
+                stat = path.stat()
+                record.update({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+            except OSError:
+                record.update({"size": None, "mtime_ns": None})
+        executable_records.append(record)
+    env = environment if environment is not None else os.environ
+    env_keys = ("PATH", "CC", "CXX", "CFLAGS", "CXXFLAGS", "CUDA_HOME", "CUDA_PATH", "NIX_STORE")
+    relevant_environment = {key: env[key] for key in env_keys if key in env}
+    return {
+        "python": {
+            "implementation": platform.python_implementation(),
+            "version": platform.python_version(),
+            "executable": str(Path(sys.executable).resolve()),
+        },
+        "platform": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
+        "commands": executable_records,
+        "environment": relevant_environment,
+    }
+
+
+def compute_toolchain_digest(
+    checks: Iterable[CheckSpec | "CheckResult" | Sequence[str]],
+    *,
+    cwd: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> str:
+    """Hash the toolchain identity for a set of check commands."""
+
+    return _digest(toolchain_identity(checks, cwd=cwd, environment=environment))
 
 
 @dataclass(frozen=True)
@@ -59,10 +143,12 @@ class EvidenceBundle:
 
     @property
     def passed(self) -> bool:
-        return bool(self.results) and all(
+        checks_passed = bool(self.results) and all(
             result.status == "passed" or (result.status == "skipped" and result.optional)
             for result in self.results
         )
+        bound = self.metadata.get("success_conditions_satisfied")
+        return checks_passed and bound is not False
 
     @property
     def failed(self) -> bool:
@@ -136,11 +222,14 @@ def aggregate_evidence(
     content_digest: str | None = None,
     toolchain_digest: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
 ) -> EvidenceBundle:
     normalized = tuple(results)
     ids = [result.id for result in normalized]
     if len(ids) != len(set(ids)):
         raise ValueError("check result ids must be unique")
+    if toolchain_digest is None:
+        toolchain_digest = compute_toolchain_digest(normalized, cwd=cwd)
     return EvidenceBundle(
         results=normalized,
         base_revision=base_revision,
@@ -173,3 +262,136 @@ def evidence_from_dict(value: Mapping[str, Any]) -> EvidenceBundle:
         toolchain_digest=value.get("toolchain_digest"),
         metadata=value.get("metadata", {}),
     )
+
+
+@dataclass(frozen=True)
+class SuccessConditionResult:
+    """Evaluation of one explicit check-result success condition."""
+
+    condition: str
+    check_id: str | None
+    expected_status: str | None
+    actual_status: str | None
+    satisfied: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "condition": self.condition,
+            "check_id": self.check_id,
+            "expected_status": self.expected_status,
+            "actual_status": self.actual_status,
+            "satisfied": self.satisfied,
+            "reason": self.reason,
+        }
+
+
+_CONDITION_PATTERNS = (
+    re.compile(r"^check:(?P<id>[^:=\s]+)(?::|=)(?P<status>[a-z-]+)$"),
+    re.compile(r"^check/(?P<id>[^:=\s]+)(?:==|=)(?P<status>[a-z-]+)$"),
+    re.compile(r"^check:(?P<id>[^:=\s]+)$"),
+    re.compile(r"^(?P<id>[A-Za-z0-9_.-]+)\s+(?:is|==)\s+(?P<status>[a-z-]+)$"),
+)
+
+
+def _parse_success_condition(condition: str) -> tuple[str, str] | None:
+    value = condition.strip()
+    for pattern in _CONDITION_PATTERNS:
+        match = pattern.fullmatch(value)
+        if match:
+            return match.group("id"), match.groupdict().get("status") or "passed"
+    return None
+
+
+def bind_success_conditions(
+    conditions: Iterable[str],
+    results: Iterable[CheckResult],
+) -> tuple[SuccessConditionResult, ...]:
+    """Bind each condition to a concrete check id and observed result.
+
+    Conditions use ``check:<id>`` for a passing check or
+    ``check:<id>:<status>`` to name an expected result.  Natural-language
+    conditions are retained as unsatisfied findings instead of being silently
+    treated as proof.
+    """
+
+    by_id = {result.id: result for result in results}
+    evaluations: list[SuccessConditionResult] = []
+    for condition in conditions:
+        if not isinstance(condition, str) or not condition.strip():
+            evaluations.append(SuccessConditionResult(str(condition), None, None, None, False, "condition is empty"))
+            continue
+        parsed = _parse_success_condition(condition)
+        if parsed is None:
+            evaluations.append(
+                SuccessConditionResult(
+                    condition,
+                    None,
+                    None,
+                    None,
+                    False,
+                    "condition must use check:<id> or check:<id>:<status>",
+                )
+            )
+            continue
+        check_id, expected = parsed
+        result = by_id.get(check_id)
+        actual = result.status if result is not None else None
+        if expected not in RESULT_STATUSES:
+            evaluations.append(
+                SuccessConditionResult(condition, check_id, expected, actual, False, f"unknown expected status: {expected}")
+            )
+            continue
+        if result is None:
+            evaluations.append(SuccessConditionResult(condition, check_id, expected, None, False, "check result is missing"))
+            continue
+        evaluations.append(
+            SuccessConditionResult(
+                condition,
+                check_id,
+                expected,
+                actual,
+                actual == expected,
+                "matched" if actual == expected else f"expected {expected}, observed {actual}",
+            )
+        )
+    return tuple(evaluations)
+
+
+def success_conditions_satisfied(
+    conditions: Iterable[str],
+    results: Iterable[CheckResult],
+) -> bool:
+    """Return true only when every declared condition binds and matches."""
+
+    evaluations = bind_success_conditions(conditions, results)
+    return bool(evaluations) and all(item.satisfied for item in evaluations)
+
+
+def bind_success_conditions_to_evidence(
+    bundle: EvidenceBundle,
+    conditions: Iterable[str],
+) -> EvidenceBundle:
+    """Attach condition evaluations to evidence and make them affect ``passed``."""
+
+    evaluations = bind_success_conditions(conditions, bundle.results)
+    metadata = dict(bundle.metadata)
+    metadata["success_conditions"] = [item.to_dict() for item in evaluations]
+    metadata["success_conditions_satisfied"] = bool(evaluations) and all(item.satisfied for item in evaluations)
+    return replace(bundle, metadata=metadata)
+
+
+__all__ = [
+    "CheckResult",
+    "EvidenceBundle",
+    "RESULT_STATUSES",
+    "SuccessConditionResult",
+    "aggregate_evidence",
+    "bind_success_conditions",
+    "bind_success_conditions_to_evidence",
+    "compute_toolchain_digest",
+    "evidence_from_dict",
+    "run_check",
+    "success_conditions_satisfied",
+    "toolchain_identity",
+]

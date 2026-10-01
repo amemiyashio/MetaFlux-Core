@@ -38,6 +38,11 @@ state.
 5. Deliver only an exact checked tree with no open blocking finding.
 6. Every active operation returns one preferred `next_action`.
 
+Success conditions bind to concrete check results (`check:<id>` or
+`check:<id>:<status>`). Performance and hardware challenge inputs are supplied
+as JSON metadata; `publication=commit` creates one guarded Git commit, while
+`publication=local` records a local delivery identity.
+
 `goal.json` is the single product objective and accepted-progress authority.
 Git history retains prior harness designs; this directory contains only the
 current operating model.
