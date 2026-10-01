@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "orient",
   "purpose": "Build one complete task context from the objective, scope, owner, risk, and checks.",
-  "input_status": ["new", "blocked"],
+  "input_status": ["task-request", "blocked"],
   "output_status": "ready",
   "required_inputs": ["objective", "scope", "owner", "risk", "success_conditions"],
   "optional_inputs": ["base_revision", "requested_checks", "publication"],
