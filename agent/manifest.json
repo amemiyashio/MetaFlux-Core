@@ -5,7 +5,7 @@
   "entry": "agent/entry/agentctl.py",
   "project_profile": "agent/project/profile.json",
   "goal": "agent/goal.json",
-  "flows": ["orient", "implement", "verify", "challenge", "deliver", "recover"],
+  "flows": ["orient", "implement", "verify", "challenge", "deliver", "repair", "recover"],
   "states": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"],
   "capabilities": [
     "task-context-routing",
@@ -15,6 +15,9 @@
     "scope-and-tree-guard",
     "quality-findings",
     "roast-checker",
+    "adapter-runtime-bridge",
+    "canonical-publish-transport",
+    "repair-required-resume",
     "delivery-artifacts",
     "diagnostic-recovery"
   ],

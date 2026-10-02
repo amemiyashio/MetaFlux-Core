@@ -21,7 +21,13 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   foreach(test_name IN ITEMS
       agent.tests.project.test_contracts
       agent.tests.adapters.test_contracts
-      agent.tests.core.test_harness)
+      agent.tests.adapters.test_runtime
+      agent.tests.core.test_harness
+      agent.tests.core.test_challenge
+      agent.tests.core.test_policy
+      agent.tests.core.test_publish
+      agent.tests.core.test_schemas
+      agent.tests.entry.test_agentctl)
     string(REPLACE "." "-" test_slug "${test_name}")
     add_test(
       NAME "metaflux.architecture.${test_slug}"

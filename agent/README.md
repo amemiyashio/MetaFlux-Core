@@ -27,7 +27,7 @@ state.
 - `schemas/`: machine-readable task, state, evidence, finding, delivery, and
   adapter contracts.
 - `tests/`: Harness contract and behavior tests.
-- `tmp/`: ignored current-run state and evidence only.
+- `tmp/`: ignored current-run state, evidence, diagnostics, and delivery artifacts.
 
 ## Operating rules
 
@@ -40,8 +40,9 @@ state.
 
 Success conditions bind to concrete check results (`check:<id>` or
 `check:<id>:<status>`). Performance and hardware challenge inputs are supplied
-as JSON metadata; `publication=commit` creates one guarded Git commit, while
-`publication=local` records a local delivery identity.
+as JSON metadata; `publication=commit` creates one guarded Git commit,
+`publication=publish` pushes that commit to the configured `origin` remote by
+default, and `publication=local` records a local delivery identity.
 
 `goal.json` is the single product objective and accepted-progress authority.
 Git history retains prior harness designs; this directory contains only the

@@ -55,6 +55,8 @@ def within_scope(paths: Iterable[str], scope: Iterable[str]) -> bool:
     scopes = tuple(scope)
     if not scopes:
         return True
+    if any(item in {"", ".", "./"} for item in scopes):
+        return True
     return all(any(path == item or path.startswith(item.rstrip("/") + "/") for item in scopes) for path in paths)
 
 

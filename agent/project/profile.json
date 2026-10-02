@@ -24,6 +24,7 @@
     "toolchains": "toolchains/"
   },
   "default_flow": ["orient", "implement", "verify", "challenge", "deliver"],
+  "repair_flow": ["repair", "implement"],
   "recovery_flow": ["recover", "implement"],
   "state_vocabulary": [
     "ready",

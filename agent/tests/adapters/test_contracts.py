@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import unittest
 
+from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTERS = ROOT / "adapters"
@@ -27,7 +28,7 @@ class AdapterContractTests(unittest.TestCase):
         cls.adapters = [
             read_json(path / "adapter.json")
             for path in sorted(ADAPTERS.iterdir())
-            if path.is_dir()
+            if path.is_dir() and (path / "adapter.json").is_file()
         ]
 
     def test_host_adapters_cover_the_same_normalized_events(self) -> None:
@@ -60,6 +61,22 @@ class AdapterContractTests(unittest.TestCase):
             self.assertTrue(set(adapter).issubset(properties), adapter["id"])
             self.assertEqual(set(adapter["input_mapping"]), {"event", "payload", "request_id"})
             self.assertEqual(set(adapter["output_mapping"]), {"status", "next_action", "payload", "diagnostics"})
+
+    def test_tracked_host_hooks_select_the_declared_adapter(self) -> None:
+        hooks = {
+            ".codex/hooks.json": "codex",
+            ".claude/settings.json": "claude",
+        }
+        for relative, adapter_id in hooks.items():
+            text = (ROOT.parent / relative).read_text(encoding="utf-8")
+            self.assertIn(f"AGENT_HARNESS_ADAPTER={adapter_id}", text, relative)
+
+    def test_adapter_documents_satisfy_semantic_schema(self) -> None:
+        schema = read_json(ROOT / "schemas" / "adapter.schema.json")
+        validator = Draft202012Validator(schema)
+        for adapter in self.adapters:
+            errors = list(validator.iter_errors(adapter))
+            self.assertEqual([], errors, adapter["id"])
 
 
 if __name__ == "__main__":

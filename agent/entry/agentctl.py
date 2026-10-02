@@ -20,7 +20,7 @@ if __package__ in {None, ""}:
 
 from agent.engine.context import CheckSpec, ContextError, TaskContext, context_from_dict
 from agent.engine.challenge import run_challenge as _run_challenge_api
-from agent.engine.diagnostics import Finding, blocking_findings, next_action
+from agent.engine.diagnostics import Finding, blocking_findings, findings_digest, next_action
 from agent.engine.delivery import Delivery, DeliveryError
 from agent.engine.evidence import (
     EvidenceBundle,
@@ -32,6 +32,7 @@ from agent.engine.evidence import (
 from agent.engine.git_guard import GitGuardError, commit_paths, head, snapshot, validate_scope
 from agent.engine.locks import LockError, task_lock
 from agent.engine.policy import PolicyError, route_task_context
+from agent.engine.publish import PublishError, invoke_transport, load_transport, verify_receipt
 from agent.engine.state import WorkState, initial_state, load_state, save_state
 from agent.engine.transitions import TransitionError, transition
 
@@ -88,7 +89,30 @@ def _load_work_state(root: Path) -> WorkState:
     if not path.exists():
         raise HarnessError("no active task; run start first")
     try:
-        return load_state(path)
+        state = load_state(path)
+        # Findings are owned by findings.json.  Hydrate them only for the
+        # in-memory transition checks; the state document stores their IDs.
+        findings_path = _paths(root)["findings"]
+        raw_findings = _read_json(findings_path, None)
+        if state.finding_ids and not isinstance(raw_findings, list):
+            raise HarnessError("persisted findings are missing for the task state")
+        if raw_findings is not None and not isinstance(raw_findings, list):
+            raise HarnessError("persisted findings must be a JSON array")
+        if isinstance(raw_findings, list):
+            loaded = [Finding.from_dict(item) for item in raw_findings]
+            loaded_ids = tuple(item.id for item in loaded)
+            if loaded_ids != state.finding_ids:
+                raise HarnessError("persisted findings do not match the task state")
+            loaded_digest = findings_digest(loaded)
+            if state.findings_digest != loaded_digest:
+                raise HarnessError("persisted findings digest does not match the task state")
+            state.findings = loaded
+            state.finding_ids = loaded_ids
+            state.findings_digest = loaded_digest
+            state.next_action = next_action(state.status, state.findings, state.blockers, state.challenge_complete)
+        elif state.findings_digest is not None:
+            raise HarnessError("persisted findings are missing for the task state")
+        return state
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise HarnessError(f"invalid work state: {error}") from error
 
@@ -110,6 +134,9 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
 
 def _document(state: WorkState, **extra: Any) -> dict[str, Any]:
     result = state.to_dict()
+    # Findings remain canonical in findings.json; responses expand them for
+    # agents so inspect/next still expose the actionable remediation directly.
+    result["findings"] = [finding.to_dict() for finding in state.findings]
     result.update(extra)
     result["next_action"] = next_action(state.status, state.findings, state.blockers, state.challenge_complete)
     return result
@@ -153,6 +180,15 @@ def _route(root: Path, context: TaskContext) -> tuple[TaskContext, dict[str, Any
         routed = route_task_context(context, root)
     except (ContextError, PolicyError) as error:
         raise HarnessError(f"task routing failed: {error}") from error
+    # The policy router escalates from its component default.  An explicit
+    # maintenance request with no stronger signal should retain the focused
+    # profile instead of becoming a component challenge.
+    if context.risk == "maintenance" and routed.risk == "component":
+        metadata = dict(routed.metadata)
+        policy_metadata = dict(metadata.get("policy", {})) if isinstance(metadata.get("policy"), Mapping) else {}
+        policy_metadata.update({"risk": "maintenance", "risk_profile": "maintenance"})
+        metadata["policy"] = policy_metadata
+        routed = replace(routed, risk="maintenance", metadata=metadata)
     return routed, _load_risk_profile(root, routed.risk)
 
 
@@ -165,15 +201,23 @@ def _selected_checkers(context: TaskContext, profile: Mapping[str, Any], request
         selected = list(dict.fromkeys(values))
         if context.risk not in {"performance", "release"}:
             selected = [item for item in selected if item != "roast"]
+        elif "roast" not in selected:
+            selected.append("roast")
         return selected if "evidence" in selected else [*selected, "evidence"]
     metadata = context.metadata.get("selected_checkers", []) if isinstance(context.metadata, Mapping) else []
     if isinstance(metadata, list) and metadata:
         selected = list(dict.fromkeys(str(item) for item in metadata))
         return selected if "evidence" in selected else [*selected, "evidence"]
     configured = profile.get("challenge", [])
-    selected = list(dict.fromkeys(str(item) for item in configured)) if isinstance(configured, list) else []
-    if not selected:
+    if isinstance(configured, list):
+        # An explicitly empty profile is the intentional lightweight path for
+        # maintenance.  Do not turn it into the component challenge by
+        # applying a generic fallback.
+        selected = list(dict.fromkeys(str(item) for item in configured))
+    else:
         selected = ["correctness"]
+    if not selected and context.risk == "maintenance":
+        return []
     return selected if "evidence" in selected else [*selected, "evidence"]
 
 
@@ -214,6 +258,8 @@ def _evidence_current(root: Path, state: WorkState, evidence: EvidenceBundle | N
         return False, "evidence HEAD is stale; run checks again"
     if evidence.content_digest != current.get("content_digest"):
         return False, "evidence content digest is stale; run checks again"
+    if state.evidence_digest and evidence.digest != state.evidence_digest:
+        return False, "state evidence digest does not match the canonical evidence"
     return True, ""
 
 
@@ -358,6 +404,8 @@ def _cmd_start(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     routed, profile = _route(root, preliminary)
     metadata = dict(routed.metadata)
     metadata["selected_checkers"] = _selected_checkers(routed, profile, args.checker)
+    if args.publish_transport:
+        metadata["publish_transport"] = args.publish_transport
     context = replace(routed, metadata=metadata)
     owner = context.owner
     try:
@@ -396,6 +444,9 @@ def _cmd_check(root: Path) -> dict[str, Any]:
     if state.status != "implementing":
         raise HarnessError(f"checks require implementing state, found {state.status}")
     transition(state, "begin-check")
+    # Persist the checking boundary before a long-running command starts so an
+    # interrupted process can be recovered instead of appearing idle.
+    save_state(paths["state"], state)
     results = tuple(run_check(check, cwd=str(root)) for check in context.checks)
     try:
         snapshot_data = snapshot(root)
@@ -412,10 +463,14 @@ def _cmd_check(root: Path) -> dict[str, Any]:
         cwd=str(root),
     )
     bundle = bind_success_conditions_to_evidence(bundle, context.success_conditions)
-    _write_json(paths["evidence"], bundle.to_dict())
-    state.evidence = [result.to_dict() for result in bundle.results]
+    evidence_document = bundle.to_dict()
+    _write_json(paths["evidence"], evidence_document)
+    state.evidence_digest = evidence_document["digest"]
     state.head_revision = bundle.head_revision
     state.findings = _check_findings(bundle)
+    state.finding_ids = tuple(item.id for item in state.findings)
+    state.findings_digest = findings_digest(state.findings)
+    _write_json(paths["findings"], [finding.to_dict() for finding in state.findings])
     if state.findings:
         transition(state, "challenge-fail")
     save_state(paths["state"], state)
@@ -456,6 +511,14 @@ def _cmd_challenge(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     profile = _load_risk_profile(root, context.risk)
     checkers = _selected_checkers(context, profile, args.checker)
     metadata = _load_cli_metadata(args.metadata)
+    if evidence is not None and metadata:
+        # Challenge metadata is part of the evidence record.  Persist before
+        # running the challenge so the findings and delivery bind to the same
+        # digest that a later process will read.
+        evidence = evidence.with_metadata(metadata)
+        evidence_document = evidence.to_dict()
+        _write_json(paths["evidence"], evidence_document)
+        state.evidence_digest = evidence_document["digest"]
     api_profile = dict(profile)
     api_profile["id"] = context.risk
     api_profile["challenge"] = checkers
@@ -463,6 +526,8 @@ def _cmd_challenge(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         root, context, state, evidence, checkers, _load_cli_findings(args.finding), api_profile, metadata
     )
     state.findings = findings
+    state.finding_ids = tuple(item.id for item in findings)
+    state.findings_digest = findings_digest(findings)
     _write_json(paths["findings"], [finding.to_dict() for finding in findings])
     if api_decision == "blocked":
         blockers = [finding.claim for finding in blocking_findings(findings)]
@@ -505,10 +570,13 @@ def _cmd_deliver(root: Path) -> dict[str, Any]:
     state = _load_work_state(root)
     if state.status != "checking":
         raise HarnessError(f"delivery requires checking state, found {state.status}")
+    transport = None
     if context.publication == "publish":
-        reason = "publish requested but no canonical transport is configured"
-        _block_delivery(root, state, reason)
-        raise HarnessError(reason)
+        try:
+            transport = load_transport(root, context.metadata)
+        except PublishError as error:
+            _block_delivery(root, state, str(error))
+            raise HarnessError(str(error)) from error
     try:
         changed = validate_scope(root, context.scope)
         snapshot_data = snapshot(root)
@@ -532,17 +600,39 @@ def _cmd_deliver(root: Path) -> dict[str, Any]:
         commit = None
         head_revision = str(snapshot_data["head_revision"])
         artifact_payload: Mapping[str, Any] | None = None
-        if context.publication == "commit":
+        if context.publication in {"commit", "publish"}:
             commit = commit_paths(root, changed, message=f"agent: deliver {context.task_id}")
             head_revision = commit
             remaining = validate_scope(root, context.scope)
             if remaining:
                 raise GitGuardError("commit left uncommitted changes: " + ", ".join(remaining))
-        else:
+        if context.publication == "local":
             artifact_payload = {
                 "artifact_type": "local-delivery",
                 "path": str(paths["delivery"].relative_to(root)),
             }
+        elif context.publication == "publish":
+            if transport is None or commit is None:
+                raise PublishError("publish transport and commit are required")
+            candidate = Delivery(
+                task_id=context.task_id,
+                objective=context.objective,
+                base_revision=state.base_revision,
+                head_revision=head_revision,
+                content_digest=str(snapshot_data["content_digest"]),
+                evidence_digest=evidence.to_dict()["digest"] if evidence is not None else "",
+                changed_paths=tuple(changed),
+                publication="publish",
+                status="delivered",
+                toolchain_digest=evidence.toolchain_digest if evidence is not None else None,
+                commit=commit,
+                artifact={
+                    "artifact_type": "canonical-publish-request",
+                    "transport_id": transport.transport_id,
+                },
+            )
+            receipt = invoke_transport(root, candidate, transport)
+            artifact_payload = verify_receipt(candidate, transport, receipt)
         delivery = Delivery(
             task_id=context.task_id,
             objective=context.objective,
@@ -561,7 +651,7 @@ def _cmd_deliver(root: Path) -> dict[str, Any]:
         _write_json(paths["delivery"], delivery.to_dict())
         state.head_revision = head_revision
         save_state(paths["state"], state)
-    except (GitGuardError, DeliveryError, TransitionError) as error:
+    except (GitGuardError, DeliveryError, PublishError, TransitionError) as error:
         _block_delivery(root, state, str(error))
         raise HarnessError(str(error)) from error
     return _document(state, delivery=delivery.to_dict(), message="Delivery identity recorded.")
@@ -585,8 +675,10 @@ def _cmd_recover(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     })
     paths["evidence"].unlink(missing_ok=True)
     paths["findings"].unlink(missing_ok=True)
-    state.evidence = []
+    state.evidence_digest = None
     state.findings = []
+    state.finding_ids = ()
+    state.findings_digest = None
     state.challenge_complete = False
     if state.status == "checking":
         transition(state, "block", blockers=[reason])
@@ -597,6 +689,31 @@ def _cmd_recover(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         transition(state, "recover")
     save_state(paths["state"], state)
     return _document(state, invalidated_evidence=True, message="Diagnostics preserved; evidence invalidated.")
+
+
+def _cmd_repair(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    """Resume implementation after a local repair finding.
+
+    ``recover`` preserves diagnostics for interruptions and blocked tasks.
+    This shorter command is the normal repair-required path and invalidates
+    the old evidence before edits continue.
+    """
+
+    paths = _paths(root)
+    state = _load_work_state(root)
+    if state.status != "repair-required":
+        raise HarnessError(f"repair requires repair-required state, found {state.status}")
+    paths["evidence"].unlink(missing_ok=True)
+    paths["findings"].unlink(missing_ok=True)
+    state.evidence_digest = None
+    state.findings = []
+    state.finding_ids = ()
+    state.findings_digest = None
+    state.challenge_complete = False
+    transition(state, "repair")
+    save_state(paths["state"], state)
+    message = args.reason or "Repair started; prior evidence invalidated."
+    return _document(state, invalidated_evidence=True, message=message)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -612,6 +729,7 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--owner", default="project")
     start.add_argument("--risk", choices=["maintenance", "component", "cross-component", "performance", "release"], default="component")
     start.add_argument("--publication", choices=["local", "commit", "publish"], default="local")
+    start.add_argument("--publish-transport", help="JSON transport config path used by publication=publish")
     start.add_argument("--task-id", default="task-0001")
     start.add_argument("--check", action="append", default=[], help="ID:command or JSON check object; repeatable")
     start.add_argument("--checker", action="append", default=[], help="challenge checker; repeatable")
@@ -623,6 +741,8 @@ def _parser() -> argparse.ArgumentParser:
     challenge.add_argument("--finding", action="append", default=[], help="finding JSON or path to a finding JSON file")
     challenge.add_argument("--metadata", action="append", default=[], help="benchmark/hardware JSON or path to a JSON object file")
     subparsers.add_parser("deliver", help="create a guarded delivery identity")
+    repair = subparsers.add_parser("repair", help="resume implementation after a repair-required challenge")
+    repair.add_argument("--reason", help="short repair note shown in the command result")
     recover = subparsers.add_parser("recover", help="preserve diagnostics and reopen a task")
     recover.add_argument("--reason")
     recover.add_argument("--keep-blocked", action="store_true")
@@ -656,9 +776,10 @@ def main(argv: list[str] | None = None) -> int:
         "check": lambda: _cmd_check(root),
         "challenge": lambda: _cmd_challenge(root, args),
         "deliver": lambda: _cmd_deliver(root),
+        "repair": lambda: _cmd_repair(root, args),
         "recover": lambda: _cmd_recover(root, args),
     }
-    mutating = args.command in {"start", "next", "check", "challenge", "deliver", "recover"}
+    mutating = args.command in {"start", "next", "check", "challenge", "deliver", "repair", "recover"}
     try:
         with task_lock(root) if mutating else nullcontext():
             document = commands[args.command]()

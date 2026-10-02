@@ -97,6 +97,8 @@ def validate_context(context: TaskContext) -> TaskContext:
         raise ContextError("task_id must be a non-empty string")
     if not isinstance(context.owner, str) or not context.owner.strip():
         raise ContextError("owner must be a non-empty string")
+    if not isinstance(context.metadata, Mapping):
+        raise ContextError("metadata must be an object")
     if context.risk not in {"maintenance", "component", "cross-component", "performance", "release"}:
         raise ContextError("risk must be maintenance, component, cross-component, performance, or release")
     if context.publication not in {"local", "commit", "publish"}:

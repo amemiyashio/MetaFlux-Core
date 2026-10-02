@@ -4,7 +4,7 @@
   "title": "MetaFlux Harness Work State",
   "type": "object",
   "additionalProperties": false,
-  "required": ["status", "objective", "scope", "owner", "task_id", "next_action", "blockers", "findings", "evidence", "base_revision", "head_revision", "challenge_complete"],
+  "required": ["status", "objective", "scope", "owner", "task_id", "next_action", "blockers", "finding_ids", "findings_digest", "evidence_digest", "base_revision", "head_revision", "challenge_complete"],
   "properties": {
     "status": {"enum": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"]},
     "objective": {"type": "string"},
@@ -13,8 +13,9 @@
     "task_id": {"type": "string"},
     "next_action": {"type": "string", "minLength": 1},
     "blockers": {"type": "array", "items": {"type": "string"}},
-    "findings": {"type": "array", "items": {"$ref": "finding.schema.json"}},
-    "evidence": {"type": "array", "items": {"type": "object"}},
+    "finding_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "findings_digest": {"type": ["string", "null"]},
+    "evidence_digest": {"type": ["string", "null"]},
     "base_revision": {"type": ["string", "null"]},
     "head_revision": {"type": ["string", "null"]},
     "challenge_complete": {"type": "boolean"}

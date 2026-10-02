@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "repair",
+  "purpose": "Invalidate repair findings and stale evidence, then resume implementation.",
+  "input_status": ["repair-required"],
+  "output_status": "implementing",
+  "required_inputs": ["task_context", "repair_finding", "current_tree"],
+  "outputs": ["invalidated_evidence", "cleared_findings", "next_state"],
+  "rules": [
+    "Clear canonical evidence and findings before implementation resumes.",
+    "Preserve the task objective, scope, owner, and base revision.",
+    "Do not mark the task delivered during repair."
+  ],
+  "resume": {"when": "repair-required finding has a local remediation", "next_action": "resume-implementation"},
+  "blocked": {"when": "the remediation needs external input", "next_action": "resolve-repair-blocker"}
+}

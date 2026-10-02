@@ -141,6 +141,39 @@ class BoundaryAndRoastTests(unittest.TestCase):
         self.assertEqual(result.decision, "repair")
         self.assertTrue(any(item.category == "performance" for item in result.blocking))
 
+    def test_release_requires_qualification_evidence(self) -> None:
+        result = run_challenge(
+            context(risk="release"),
+            changed_paths=("runtime/foo.cpp",),
+            evidence=evidence(metadata={"benchmark": {"status": "passed", "regression": False}}),
+        )
+        self.assertEqual(result.decision, "blocked")
+        self.assertTrue(any(item.id == "MF-RELEASE-QUALIFICATION-001" for item in result.blocking))
+
+    def test_release_accepts_passing_qualification_evidence(self) -> None:
+        result = run_challenge(
+            context(risk="release"),
+            changed_paths=("runtime/foo.cpp",),
+            evidence=evidence(metadata={
+                "benchmark": {"status": "passed", "regression": False},
+                "qualification": {"status": "passed"},
+            }),
+        )
+        self.assertEqual(result.decision, "pass")
+
+    def test_release_profile_requires_qualification_before_context_is_rerouted(self) -> None:
+        result = run_challenge(
+            context(risk="component"),
+            risk_profile={
+                "id": "release",
+                "challenge": ["correctness", "evidence"],
+            },
+            changed_paths=("runtime/foo.cpp",),
+            evidence=evidence(),
+        )
+        self.assertEqual(result.decision, "blocked")
+        self.assertTrue(any(item.id == "MF-RELEASE-QUALIFICATION-001" for item in result.blocking))
+
 
 if __name__ == "__main__":
     unittest.main()

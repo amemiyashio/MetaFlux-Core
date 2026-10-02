@@ -28,5 +28,27 @@
         "artifact": {"type": ["object", "null"]}
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"publication": {"const": "publish"}}},
+      "then": {
+        "required": ["commit", "artifact"],
+        "properties": {
+          "commit": {"type": "string", "minLength": 1},
+          "artifact": {
+            "type": "object",
+            "required": ["artifact_type", "transport_id", "request_id", "receipt_digest", "receipt"],
+            "properties": {
+              "artifact_type": {"const": "canonical-publish"},
+              "transport_id": {"type": "string", "minLength": 1},
+              "request_id": {"type": "string", "minLength": 1},
+              "receipt_digest": {"type": "string", "minLength": 1},
+              "receipt": {"type": "object"}
+            }
+          }
+        }
+      }
+    }
+  ]
 }

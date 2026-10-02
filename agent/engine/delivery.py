@@ -57,6 +57,14 @@ class DeliveryIdentity:
             raise DeliveryError("commit publication requires a commit revision")
         if self.publication == "commit" and self.artifact is not None:
             raise DeliveryError("commit publication must use commit_or_artifact.commit")
+        if self.publication == "publish":
+            if not isinstance(self.commit, str) or not self.commit.strip():
+                raise DeliveryError("publish publication requires a commit revision")
+            if self.artifact is None or self.artifact.get("artifact_type") not in {
+                "canonical-publish-request",
+                "canonical-publish",
+            }:
+                raise DeliveryError("publish publication requires a canonical transport artifact")
 
     def _identity_body(self) -> dict[str, Any]:
         return {

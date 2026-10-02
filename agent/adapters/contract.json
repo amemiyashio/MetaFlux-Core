@@ -13,6 +13,7 @@
     "subagent-start",
     "challenge-request",
     "delivery-request",
+    "repair-request",
     "interrupted",
     "error"
   ],
@@ -27,6 +28,7 @@
     "subagent-start": {"action": "inspect", "required": [], "next_action_field": "next_action"},
     "challenge-request": {"action": "challenge", "required": ["evidence_bundle"], "next_action_field": "next_action"},
     "delivery-request": {"action": "deliver", "required": ["evidence_bundle", "challenge_summary"], "next_action_field": "next_action"},
+    "repair-request": {"action": "repair", "required": [], "next_action_field": "next_action"},
     "interrupted": {"action": "recover", "required": ["reason"], "next_action_field": "next_action"},
     "error": {"action": "recover", "required": ["reason"], "next_action_field": "next_action"}
   },

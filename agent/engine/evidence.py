@@ -154,8 +154,31 @@ class EvidenceBundle:
     def failed(self) -> bool:
         return any(result.status in {"failed", "error", "timeout"} for result in self.results)
 
-    def to_dict(self) -> dict[str, Any]:
-        document = {
+    @property
+    def digest(self) -> str:
+        """Return the content digest of this bundle, including metadata.
+
+        The digest is derived only from the persisted evidence fields.  It is
+        therefore safe to use as the state and delivery reference without
+        storing a second copy of the check output in the task state.
+        """
+
+        return _digest(self._document())
+
+    def with_metadata(self, values: Mapping[str, Any]) -> "EvidenceBundle":
+        """Return a bundle with a persisted metadata overlay.
+
+        Challenge inputs such as benchmark and hardware records are evidence,
+        not transient command options.  Merging them here makes them part of
+        the canonical evidence digest used by challenge and delivery.
+        """
+
+        metadata = dict(self.metadata)
+        metadata.update(values)
+        return replace(self, metadata=metadata)
+
+    def _document(self) -> dict[str, Any]:
+        return {
             "results": [result.to_dict() for result in self.results],
             "base_revision": self.base_revision,
             "head_revision": self.head_revision,
@@ -163,7 +186,10 @@ class EvidenceBundle:
             "toolchain_digest": self.toolchain_digest,
             "metadata": dict(self.metadata),
         }
-        document["digest"] = _digest(document)
+
+    def to_dict(self) -> dict[str, Any]:
+        document = self._document()
+        document["digest"] = self.digest
         document["passed"] = self.passed
         document["failed"] = self.failed
         return document
@@ -241,27 +267,101 @@ def aggregate_evidence(
 
 
 def evidence_from_dict(value: Mapping[str, Any]) -> EvidenceBundle:
-    results = tuple(
-        CheckResult(
-            id=item["id"],
-            argv=tuple(item.get("argv", [])),
-            status=item["status"],
-            returncode=item.get("returncode"),
-            stdout=item.get("stdout", ""),
-            stderr=item.get("stderr", ""),
-            duration_ms=item.get("duration_ms", 0),
-            optional=item.get("optional", False),
-        )
-        for item in value.get("results", [])
-    )
-    return aggregate_evidence(
-        results,
+    if not isinstance(value, Mapping):
+        raise ValueError("persisted evidence must be a JSON object")
+    allowed = {
+        "results",
+        "base_revision",
+        "head_revision",
+        "content_digest",
+        "toolchain_digest",
+        "metadata",
+        "digest",
+        "passed",
+        "failed",
+    }
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ValueError("persisted evidence contains unknown fields: " + ", ".join(str(item) for item in unknown))
+    missing = sorted((allowed - {"digest"}) - set(value))
+    if missing:
+        raise ValueError("persisted evidence is missing fields: " + ", ".join(missing))
+    raw_results = value.get("results")
+    if not isinstance(raw_results, list):
+        raise ValueError("persisted evidence results must be an array")
+    metadata = value.get("metadata")
+    if not isinstance(metadata, Mapping):
+        raise ValueError("persisted evidence metadata must be an object")
+    parsed_results: list[CheckResult] = []
+    result_fields = {
+        "id",
+        "argv",
+        "status",
+        "returncode",
+        "stdout",
+        "stderr",
+        "duration_ms",
+        "optional",
+    }
+    for index, item in enumerate(raw_results):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"persisted evidence result {index} must be an object")
+        unknown_result = sorted(set(item) - result_fields)
+        if unknown_result:
+            raise ValueError(
+                f"persisted evidence result {index} contains unknown fields: "
+                + ", ".join(str(field) for field in unknown_result)
+            )
+        result_id = item.get("id")
+        argv = item.get("argv")
+        status = item.get("status")
+        returncode = item.get("returncode")
+        stdout = item.get("stdout")
+        stderr = item.get("stderr")
+        duration_ms = item.get("duration_ms")
+        optional = item.get("optional")
+        if not isinstance(result_id, str) or not result_id.strip():
+            raise ValueError(f"persisted evidence result {index} id must be a non-empty string")
+        if not isinstance(argv, list) or not argv or not all(isinstance(argument, str) and argument for argument in argv):
+            raise ValueError(f"persisted evidence result {result_id} argv must be a non-empty string array")
+        if not isinstance(status, str) or status not in RESULT_STATUSES:
+            raise ValueError(f"persisted evidence result {result_id} has an invalid status")
+        if returncode is not None and (isinstance(returncode, bool) or not isinstance(returncode, int)):
+            raise ValueError(f"persisted evidence result {result_id} returncode must be an integer or null")
+        if not isinstance(stdout, str) or not isinstance(stderr, str):
+            raise ValueError(f"persisted evidence result {result_id} output must be strings")
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+            raise ValueError(f"persisted evidence result {result_id} duration_ms must be a non-negative integer")
+        if not isinstance(optional, bool):
+            raise ValueError(f"persisted evidence result {result_id} optional must be boolean")
+        parsed_results.append(CheckResult(
+            id=result_id,
+            argv=tuple(argv),
+            status=status,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            duration_ms=duration_ms,
+            optional=optional,
+        ))
+    bundle = aggregate_evidence(
+        parsed_results,
         base_revision=value.get("base_revision"),
         head_revision=value.get("head_revision"),
         content_digest=value.get("content_digest"),
         toolchain_digest=value.get("toolchain_digest"),
-        metadata=value.get("metadata", {}),
+        metadata=metadata,
     )
+    recorded_digest = value.get("digest")
+    if not isinstance(recorded_digest, str) or not recorded_digest.strip():
+        raise ValueError("persisted evidence requires a digest")
+    if recorded_digest != bundle.digest:
+        raise ValueError("evidence digest does not match its persisted contents")
+    if value.get("passed") is not bundle.passed:
+        raise ValueError("persisted evidence passed flag does not match its contents")
+    if value.get("failed") is not bundle.failed:
+        raise ValueError("persisted evidence failed flag does not match its contents")
+    return bundle
 
 
 @dataclass(frozen=True)

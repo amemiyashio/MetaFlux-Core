@@ -15,7 +15,7 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": {"enum": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "interrupted", "error"]}
+      "items": {"enum": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "repair-request", "interrupted", "error"]}
     },
     "input_mapping": {
       "type": "object",

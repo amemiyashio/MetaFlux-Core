@@ -12,6 +12,11 @@ which checks apply to a risk level, and where durable project facts live.
 - `risk-profiles.json` selects the smallest adequate verification set.
 - `product-facts.md` contains the concise current product facts used by the harness.
 
+`required_checks` and `delivery_evidence` are named project evidence categories;
+they do not invent shell commands. A task must still provide concrete `checks`
+with argv. Performance tasks must provide benchmark metadata, and release tasks
+must additionally provide a passing `qualification` metadata object.
+
 The profile never stores a second progress ledger. A worker may read Goal and
 project cards, but it does not advance product acceptance state.
 
@@ -25,6 +30,7 @@ permission to change unrelated paths.
 ## Flow
 
 The public flow is `orient -> implement -> verify -> challenge -> deliver`.
-`recover` is the only side path. Every operation returns exactly one preferred
+`repair` resumes a task after a local finding, while `recover` handles an
+interruption or external blocker. Every operation returns exactly one preferred
 `next_action`; diagnostics can contain supporting details but never a second
 competing action.

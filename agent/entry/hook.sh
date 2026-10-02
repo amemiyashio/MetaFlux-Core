@@ -4,4 +4,6 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 cd "$root"
 nix develop . --ignore-environment --keep HOME --keep USER \
-  --command python3 -B agent/entry/agentctl.py --json inspect
+  --command python3 -B agent/entry/adapterctl.py \
+  --adapter "${AGENT_HARNESS_ADAPTER:-generic}" \
+  --root "$root"

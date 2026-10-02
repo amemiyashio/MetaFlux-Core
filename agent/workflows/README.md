@@ -10,9 +10,10 @@ preferred next action for every outcome.
 orient -> implement -> verify -> challenge -> deliver
 ```
 
-`recover` handles an interrupted or failed operation and returns it to
-`implement` or a clearly described `blocked` state. No workflow advances
-product acceptance state by itself.
+`repair` invalidates stale evidence after a local finding and returns the task
+to `implement`; `recover` handles an interrupted or failed operation and
+returns it to `implement` or a clearly described `blocked` state. No workflow
+advances product acceptance state by itself.
 
 ## State rules
 

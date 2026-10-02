@@ -4,7 +4,7 @@
   "label": "ZCode",
   "protocol_version": "1",
   "transport": "hook-events",
-  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "interrupted", "error"],
+  "events": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "repair-request", "interrupted", "error"],
   "input_mapping": {"event": "hook_event", "payload": "hook_payload", "request_id": "session_id"},
   "output_mapping": {"status": "hook_status", "next_action": "hook_next_action", "payload": "hook_payload", "diagnostics": "hook_diagnostics"}
 }

@@ -16,6 +16,6 @@
   "publication": {
     "local": "write a local-delivery artifact",
     "commit": "create one Git commit from the validated in-scope paths and bind its revision to the delivery identity",
-    "publish": "blocked unless the host supplies canonical transport"
+    "publish": "create one commit, push it to the configured Git remote or explicit transport, and accept only a matching published receipt"
   }
 }

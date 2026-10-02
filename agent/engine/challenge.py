@@ -133,6 +133,8 @@ def select_checkers(profile: str | Mapping[str, Any] | None) -> tuple[str, ...]:
     selected = tuple(item for item in requested if isinstance(item, str) and item in CHECKERS)
     if risk_id not in ROAST_RISKS:
         selected = tuple(item for item in selected if item != "roast")
+    elif "roast" not in selected:
+        selected = (*selected, "roast")
     return tuple(dict.fromkeys(selected))
 
 
@@ -287,6 +289,8 @@ def _check_correctness(input_data: ChallengeInput) -> list[Finding]:
 
 
 def _scope_contains(path: str, scope: Sequence[str]) -> bool:
+    if any(item in {"", ".", "./"} for item in scope):
+        return True
     return any(path == item or path.startswith(item.rstrip("/") + "/") for item in scope)
 
 
@@ -383,6 +387,37 @@ def _check_performance(metadata: Mapping[str, Any]) -> tuple[list[Finding], list
             remediation="Investigate the benchmark result, correct the regression, and rerun the benchmark.",
         ))
     return findings, blockers
+
+
+def _check_release_qualification(metadata: Mapping[str, Any]) -> tuple[list[Finding], list[str]]:
+    """Require an explicit release qualification result for release risk."""
+
+    qualification = _section_mapping(_section(metadata, "qualification", "qualification_results"))
+    if qualification is None:
+        return [
+            _finding(
+                "MF-RELEASE-QUALIFICATION-001",
+                "blocking",
+                "evidence",
+                "Release challenge has no qualification evidence.",
+                evidence=(_metadata_ref("qualification"),),
+                remediation="Run the declared release qualification and record its status in challenge metadata.",
+            )
+        ], ["release qualification evidence is missing"]
+    status = qualification.get("status")
+    passed = qualification.get("passed")
+    if status not in {"passed", "complete"} and passed is not True:
+        return [
+            _finding(
+                "MF-RELEASE-QUALIFICATION-002",
+                "blocking",
+                "evidence",
+                "Release qualification evidence is not marked passed.",
+                evidence=(_metadata_ref("qualification"),),
+                remediation="Resolve the release qualification failure and capture a fresh passing result.",
+            )
+        ], []
+    return [], []
 
 
 def _added_diff_lines(diff: str) -> list[tuple[int, str]]:
@@ -521,6 +556,13 @@ def run_challenge(
     if "performance" in enabled:
         performance_findings, blockers = _check_performance(merged_metadata)
         result_findings.extend(performance_findings)
+        evidence_blockers.extend(blockers)
+    # The selected profile is the policy authority for challenge behavior.
+    # Callers may construct a context before routing it, so context.risk can
+    # legitimately lag behind an explicitly supplied profile document.
+    if _profile_id(profile) == "release":
+        qualification_findings, blockers = _check_release_qualification(merged_metadata)
+        result_findings.extend(qualification_findings)
         evidence_blockers.extend(blockers)
     if "roast" in enabled:
         result_findings.extend(_check_roast(request, merged_metadata))

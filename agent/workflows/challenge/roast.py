@@ -1,7 +1,7 @@
 """Roast challenge plugin facade.
 
-Roast produces ordinary challenge findings.  It does not add a lifecycle
- state or separate tournament operation.
+Roast produces ordinary challenge findings. It remains a challenge plugin,
+with no extra lifecycle state or parallel workflow.
 """
 
 from __future__ import annotations

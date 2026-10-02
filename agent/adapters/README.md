@@ -25,7 +25,26 @@ state must remain equivalent across Codex, Claude, ZCode, and Generic.
 | subagent start | `inspect` | re-read the current task, no second task state |
 | challenge request | `challenge` | findings and one next action |
 | delivery request | `deliver` | delivery identity or blocker |
+| repair request | `repair` | invalidate stale evidence and resume implementation |
 | interruption/error | `recover` | preserved diagnostics and resume/block decision |
 
 Use `contract.json` as the conformance source. Host-specific files only declare
 identity and transport details.
+
+## Runtime bridge
+
+`agent/entry/adapterctl.py` is the executable transport bridge. It consumes
+JSONL on stdin and emits one compact JSON response per input event:
+
+```sh
+printf '%s\n' '{"event":"session-start","request_id":"turn-1"}' \
+  | nix develop . --ignore-environment --keep HOME --keep USER --command \
+      python3 -B agent/entry/adapterctl.py --adapter generic
+```
+
+The `--adapter` declaration selects only the host field mapping. The bridge
+normalizes aliases such as `SessionStart`, `tool_call`, and `PostCompact`, then
+forwards the lifecycle operation to `agentctl`. Its response always contains
+`adapter`, `request_id`, `event`, `status`, `next_action`, `payload`, and
+`diagnostics`. Empty stdin is treated as a `session-start` event for lifecycle
+hooks. Adapter code never selects owners, supplies evidence, or changes policy.
