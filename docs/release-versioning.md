@@ -68,13 +68,14 @@ The first three components equal the owning product release. The fourth
 component is `0` for a milestone and the positive local work ordinal for a work
 item. The dotted coordinate is authoritative and is never compacted.
 
-The current product objective and acceptance conditions live in
-[`agent/repo-goal.json`](../agent/repo-goal.json). The rebuilt harness uses one task
-context with a task ID, scope, owner, risk, checks, and delivery evidence; it
-does not create a second milestone/work-item ledger or execution hierarchy.
-Historical release coordinates remain useful for product compatibility
-discussion, while current work is selected from the Goal and project owner
-cards.
+The current product objective and plan live in [`agent/repo-goal.json`](../agent/repo-goal.json).
+That document separates `repo_release` (the product release gate),
+`repo_initiative` (the product direction), `repo_work_items` (executable slices),
+and `repo_execution` (epoch, batch, and active task state). A work item may target
+a deferred release while preparation proceeds; it does not enter that release gate
+automatically. Historical release coordinates remain useful for product
+compatibility discussion, while current work is selected from the initiative and
+work-item records.
 
 ## Independent Version Namespaces
 

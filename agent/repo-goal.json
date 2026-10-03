@@ -1,29 +1,47 @@
 {
-  "repo_schema_version": 4,
-  "repo_epoch": "epoch-0056",
-  "repo_batch": {
-    "repo_id": "batch-0001",
-    "repo_status": "open"
-  },
-  "repo_target": {
-    "repo_milestone": "milestone-0.1.8.0",
-    "repo_work_item": "work-item-0.1.8.1"
-  },
+  "repo_schema_version": 5,
   "repo_objective": "Deliver the v0.1.8 high-throughput serving and macro-fusion execution pipeline: vectorized RDNA3 bit-unpacking, SwiGLU DRAM-eliminating macro-fusion, chained AQL queue submission, and decode throughput scaling towards DDR5 bus saturation (>50 tokens/s).",
-  "repo_references": [],
-  "repo_lanes": [
+  "repo_release": {
+    "repo_id": "v0.1.8",
+    "repo_milestone": "milestone-0.1.8.0",
+    "repo_status": "deferred",
+    "repo_entry_gate": "explicit-user-sign-off"
+  },
+  "repo_initiative": {
+    "repo_id": "initiative-high-throughput-serving",
+    "repo_label": "High-throughput serving and macro-fusion",
+    "repo_status": "planned",
+    "repo_objective": "Deliver the high-throughput serving and macro-fusion execution pipeline as a product initiative.",
+    "repo_release_target": "v0.1.8",
+    "repo_work_items": ["work-item-high-throughput-serving-0001"]
+  },
+  "repo_work_items": [
     {
-      "repo_id": "lane-macro-fusion-serving",
-      "repo_work_item": "work-item-0.1.8.1",
+      "repo_id": "work-item-high-throughput-serving-0001",
+      "repo_initiative": "initiative-high-throughput-serving",
       "repo_iteration": "iteration-0001",
       "repo_outcome": "Vectorized W4A16 unpacking, SwiGLU macro-fusion kernel, and chained AQL submission are integrated into the direct serving route with end-to-end decode scaling beyond 50 tokens/s.",
       "repo_status": "planned",
-      "repo_depends_on": [],
       "repo_acceptance": [
         "gemv_w4a16 uses RDNA3 vector bit-unpacking and in-register scaling.",
         "SwiGLU macro-fusion executes on gfx1103 with zero intermediate DRAM roundtrips.",
         "End-to-end token generation on AMD Radeon 780M scales beyond the 17.8 tokens/s software bottleneck towards memory bus saturation."
-      ]
+      ],
+      "repo_progress": {
+        "repo_iterations_completed": 0,
+        "repo_iterations_total": 1,
+        "repo_acceptance_completed": 0,
+        "repo_acceptance_total": 3
+      }
     }
-  ]
+  ],
+  "repo_execution": {
+    "repo_epoch": "epoch-0056",
+    "repo_batch": {
+      "repo_id": "batch-0001",
+      "repo_status": "open"
+    },
+    "repo_active_task": null,
+    "repo_next_action": "start-task"
+  }
 }

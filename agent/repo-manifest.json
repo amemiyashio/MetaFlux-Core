@@ -5,6 +5,7 @@
   "repo_entry": "agent/repo_entry/repo_agentctl.py",
   "repo_project_profile": "agent/repo_project/repo-profile.json",
   "repo_goal": "agent/repo-goal.json",
+  "repo_goal_schema": "agent/repo_schemas/repo-goal.schema.json",
   "repo_flows": ["orient", "implement", "verify", "challenge", "deliver", "repair", "recover"],
   "repo_states": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"],
   "repo_capabilities": [

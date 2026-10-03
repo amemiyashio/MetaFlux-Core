@@ -47,3 +47,19 @@ default, and `publication=local` records a local delivery identity.
 `repo-goal.json` is the single product objective and accepted-progress authority.
 Git history retains prior harness designs; this directory contains only the
 current operating model.
+
+## Product planning model
+
+`repo-goal.json` keeps four different concerns separate:
+
+- `repo_release` names a product release and its milestone gate. A deferred
+  release is not an active implementation state.
+- `repo_initiative` names a product direction that can prepare work for a
+  release without entering that release gate.
+- `repo_work_items` lists independently executable implementation slices. Their
+  `repo_progress` is the only current plan progress record.
+- `repo_execution` contains epoch, batch, and active task execution state. It
+  does not redefine the product plan.
+
+The current initiative is planned, its one work item has completed zero of one
+iteration and zero of three acceptance conditions, and there is no active task.

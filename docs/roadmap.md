@@ -1,9 +1,15 @@
 # Roadmap Homes
 
-The current objective in `agent/repo-goal.json` is the canonical schedule. Concise
-roadmap views live under `agent/repo_project/repo_roadmap/`, and owner cards under
+The current objective and plan in `agent/repo-goal.json` are canonical. The goal
+separates the product release gate, product initiative, executable work items, and
+epoch/batch/task execution state. Concise roadmap views live under
+`agent/repo_project/repo_roadmap/`, and owner cards under
 `agent/repo_project/repo_owners/` identify source homes. No second progress ledger is
 maintained here.
+
+The active initiative is `initiative-high-throughput-serving`. Its work item is
+`work-item-high-throughput-serving-0001`; it targets deferred release `v0.1.8` but
+does not enter that release gate automatically.
 
 ## Active v0.2 Route
 

@@ -6,7 +6,7 @@ which checks apply to a risk level, and where durable project facts live.
 
 ## Authority
 
-- `../repo-goal.json` is the current objective and accepted product state.
+- `../repo-goal.json` is the current objective, product plan, and accepted product state.
 - `repo-profile.json` maps the project into the harness without duplicating the repo goal.
 - `repo_owners/` maps source paths to a technical owner and its checks.
 - `repo-risk-profiles.json` selects the smallest adequate verification set.
@@ -18,7 +18,9 @@ with argv. Performance tasks must provide benchmark metadata, and release tasks
 must additionally provide a passing `qualification` metadata object.
 
 The profile never stores a second progress ledger. A worker may read the repo goal and
-project cards, but it does not advance product acceptance state.
+project cards, but it does not advance product acceptance state. The goal separates
+release gates, initiatives, work items, and execution records so a release milestone
+cannot be mistaken for an active work item.
 
 ## Owner selection
 

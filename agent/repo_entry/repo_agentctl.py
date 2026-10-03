@@ -74,6 +74,26 @@ def _goal_objective(root: Path) -> str:
     return repo_objective if isinstance(repo_objective, str) else ""
 
 
+def _goal_plan(root: Path) -> dict[str, Any]:
+    goal = _read_json(root / "agent" / "repo-goal.json", {}) or {}
+    if not isinstance(goal, Mapping):
+        return {}
+    work_items = goal.get("repo_work_items")
+    work_item = work_items[0] if isinstance(work_items, list) and work_items else {}
+    if not isinstance(work_item, Mapping):
+        work_item = {}
+    progress = work_item.get("repo_progress", {})
+    if not isinstance(progress, Mapping):
+        progress = {}
+    return {
+        "repo_release": goal.get("repo_release", {}),
+        "repo_initiative": goal.get("repo_initiative", {}),
+        "repo_work_item": dict(work_item),
+        "repo_progress": dict(progress),
+        "repo_execution": goal.get("repo_execution", {}),
+    }
+
+
 def _load_context(root: Path) -> RepoTaskContext:
     path = _paths(root)["task"]
     if not path.exists():
@@ -371,7 +391,7 @@ def _run_builtin_challenge(
 def _cmd_inspect(root: Path) -> dict[str, Any]:
     paths = _paths(root)
     if not paths["state"].exists():
-        return {
+        result = {
             "repo_status": "ready",
             "repo_next_action": "start-task",
             "repo_objective": _goal_objective(root),
@@ -381,6 +401,8 @@ def _cmd_inspect(root: Path) -> dict[str, Any]:
             "repo_findings": [],
             "repo_message": "No active task.",
         }
+        result.update(_goal_plan(root))
+        return result
     return _document(_load_work_state(root))
 
 

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-goal.schema.json",
+  "title": "MetaFlux Product Plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "repo_schema_version",
+    "repo_objective",
+    "repo_release",
+    "repo_initiative",
+    "repo_work_items",
+    "repo_execution"
+  ],
+  "properties": {
+    "repo_schema_version": {"const": 5},
+    "repo_objective": {"type": "string", "minLength": 1},
+    "repo_release": {"$ref": "#/$defs/repo_release"},
+    "repo_initiative": {"$ref": "#/$defs/repo_initiative"},
+    "repo_work_items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/repo_work_item"}
+    },
+    "repo_execution": {"$ref": "#/$defs/repo_execution"}
+  },
+  "$defs": {
+    "repo_release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_milestone", "repo_status", "repo_entry_gate"],
+      "properties": {
+        "repo_id": {"type": "string", "minLength": 1},
+        "repo_milestone": {"type": "string", "pattern": "^milestone-[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "repo_status": {"enum": ["planned", "active", "deferred", "delivered"]},
+        "repo_entry_gate": {"type": "string", "minLength": 1}
+      }
+    },
+    "repo_initiative": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_label", "repo_status", "repo_objective", "repo_release_target", "repo_work_items"],
+      "properties": {
+        "repo_id": {"type": "string", "minLength": 1},
+        "repo_label": {"type": "string", "minLength": 1},
+        "repo_status": {"enum": ["planned", "active", "completed", "blocked"]},
+        "repo_objective": {"type": "string", "minLength": 1},
+        "repo_release_target": {"type": "string", "minLength": 1},
+        "repo_work_items": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "repo_work_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_initiative", "repo_iteration", "repo_status", "repo_outcome", "repo_acceptance", "repo_progress"],
+      "properties": {
+        "repo_id": {"type": "string", "minLength": 1},
+        "repo_initiative": {"type": "string", "minLength": 1},
+        "repo_iteration": {"type": "string", "minLength": 1},
+        "repo_status": {"enum": ["planned", "active", "completed", "blocked"]},
+        "repo_outcome": {"type": "string", "minLength": 1},
+        "repo_acceptance": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "repo_progress": {"$ref": "#/$defs/repo_progress"}
+      }
+    },
+    "repo_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_iterations_completed", "repo_iterations_total", "repo_acceptance_completed", "repo_acceptance_total"],
+      "properties": {
+        "repo_iterations_completed": {"type": "integer", "minimum": 0},
+        "repo_iterations_total": {"type": "integer", "minimum": 1},
+        "repo_acceptance_completed": {"type": "integer", "minimum": 0},
+        "repo_acceptance_total": {"type": "integer", "minimum": 1}
+      }
+    },
+    "repo_execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_epoch", "repo_batch", "repo_active_task", "repo_next_action"],
+      "properties": {
+        "repo_epoch": {"type": "string", "minLength": 1},
+        "repo_batch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo_id", "repo_status"],
+          "properties": {
+            "repo_id": {"type": "string", "minLength": 1},
+            "repo_status": {"enum": ["open", "accepted", "closed"]}
+          }
+        },
+        "repo_active_task": {"type": ["string", "null"]},
+        "repo_next_action": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}
