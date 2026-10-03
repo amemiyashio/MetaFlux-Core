@@ -1,0 +1,10 @@
+{
+  "repo_id": "toolchain",
+  "repo_label": "Toolchain and qualification environment",
+  "repo_source_roots": ["toolchains/", "CMakeLists.txt", "CMakePresets.json", "flake.nix", "flake.lock"],
+  "repo_owns": ["tool versions", "SDK/header manifests", "build presets", "qualification inputs"],
+  "repo_required_checks": ["clean environment", "manifest/digest check", "preset build"],
+  "repo_must_not_own": ["workflow state", "product acceptance", "host privilege policy"],
+  "repo_escalate_to": ["runtime", "compiler", "release"],
+  "repo_evidence": ["toolchain digest", "configure output", "build result"]
+}

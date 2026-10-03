@@ -1,0 +1,10 @@
+{
+  "repo_id": "transport",
+  "repo_label": "Transports and device presentation",
+  "repo_source_roots": ["transports/", "linux-kernel-drivers/"],
+  "repo_owns": ["cdev", "memfd", "vfio-user", "DMA mapping", "PCI/vPCI presentation"],
+  "repo_required_checks": ["wire/layout tests", "generation/lifetime tests", "fault injection"],
+  "repo_must_not_own": ["kernel math", "ecosystem API policy", "compiler legality"],
+  "repo_escalate_to": ["contracts", "lifecycle", "runtime"],
+  "repo_evidence": ["wire trace", "generation log", "fault result"]
+}

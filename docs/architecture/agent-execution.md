@@ -7,8 +7,8 @@ updated: 2026-10-02
 
 MetaFlux uses the rebuilt harness under `agent/`. The generic engine owns task
 state, evidence, diagnostics, and Git boundaries. MetaFlux-specific policy
-lives under [`agent/project/`](../../agent/project/), while each operation is
-defined by one short contract under [`agent/workflows/`](../../agent/workflows/).
+lives under [`agent/repo_project/`](../../agent/repo_project/), while each operation is
+defined by one short contract under [`agent/repo_workflows/`](../../agent/repo_workflows/).
 
 ## Public flow
 
@@ -18,8 +18,8 @@ The normal operation path is:
 orient -> implement -> verify -> challenge -> deliver
 ```
 
-[`repair`](../../agent/entry/protocol.md) is the local side path after a
-repair-required finding. [`recover`](../../agent/workflows/recover/contract.json)
+[`repair`](../../agent/repo_entry/repo-protocol.md) is the local side path after a
+repair-required finding. [`recover`](../../agent/repo_workflows/repo_recover/repo-contract.json)
 handles interruptions and external blockers. Both paths invalidate stale
 evidence as appropriate and return a task to implementation or a clearly
 described blocked state. No workflow advances the product objective or accepted
@@ -27,15 +27,15 @@ progress by itself.
 
 ## Project authority
 
-- [`agent/goal.json`](../../agent/goal.json) is the single product objective
+- [`agent/repo-goal.json`](../../agent/repo-goal.json) is the single product objective
   and accepted-progress authority.
-- [`agent/project/profile.json`](../../agent/project/profile.json) maps source
+- [`agent/repo_project/repo-profile.json`](../../agent/repo_project/repo-profile.json) maps source
   boundaries and declares the public flow.
-- [`agent/project/owners/`](../../agent/project/owners/) assigns technical
+- [`agent/repo_project/repo_owners/`](../../agent/repo_project/repo_owners/) assigns technical
   responsibility and required evidence to source roots.
-- [`agent/project/risk-profiles.json`](../../agent/project/risk-profiles.json)
+- [`agent/repo_project/repo-risk-profiles.json`](../../agent/repo_project/repo-risk-profiles.json)
   selects the smallest adequate verification and challenge set.
-- [`agent/project/product-facts.md`](../../agent/project/product-facts.md)
+- [`agent/repo_project/repo-product-facts.md`](../../agent/repo_project/repo-product-facts.md)
   records stable product context without copying progress state.
 
 Workers read these records to construct a task context. Workers do not update
@@ -79,10 +79,10 @@ changed paths from that candidate. A recorded transport exists for local
 integration tests and does not publish remotely.
 
 The engine stores current-run state, evidence, diagnostics, and delivery
-artifacts only under ignored `agent/tmp/`. Product facts and accepted progress
+artifacts only under ignored `agent/repo_tmp/`. Product facts and accepted progress
 remain in Goal and Git history.
-[`agent/entry/adapterctl.py`](../../agent/entry/adapterctl.py) provides the
+[`agent/repo_entry/repo_adapterctl.py`](../../agent/repo_entry/repo_adapterctl.py) provides the
 JSONL runtime bridge for Generic, Codex, Claude, and ZCode event shapes.
-Adapters under [`agent/adapters/`](../../agent/adapters/) translate host events
+Adapters under [`agent/repo_adapters/`](../../agent/repo_adapters/) translate host events
 and transport fields; they do not contain owner policy, risk policy, acceptance
 state, or Goal updates.

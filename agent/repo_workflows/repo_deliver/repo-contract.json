@@ -1,0 +1,21 @@
+{
+  "repo_schema_version": 1,
+  "repo_id": "deliver",
+  "repo_purpose": "Create one exact delivery identity for the checked tree.",
+  "repo_input_status": ["checking"],
+  "repo_output_status": "delivered",
+  "repo_required_inputs": ["repo_task_context", "repo_evidence_bundle", "repo_challenge_summary", "repo_changed_paths", "repo_base_revision"],
+  "repo_outputs": ["repo_delivery", "repo_delivery_summary"],
+  "repo_rules": [
+    "Refuse delivery when evidence is stale, paths exceed scope, or blocking findings remain.",
+    "Bind the delivery identity to the exact tree and evidence digest.",
+    "Do not silently broaden publication beyond the task context."
+  ],
+  "repo_next": {"repo_when": "delivery-created", "repo_next_action": "report-delivery"},
+  "repo_blocked": {"repo_when": "guard-or-publication-condition-fails", "repo_next_action": "resolve-delivery-blocker"},
+  "repo_publication": {
+    "local": "write a local-delivery artifact",
+    "repo_commit": "create one Git commit from the validated in-scope paths and bind its revision to the delivery identity",
+    "publish": "create one commit, push it to the configured Git remote or explicit transport, and accept only a matching published receipt"
+  }
+}

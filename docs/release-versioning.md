@@ -69,7 +69,7 @@ component is `0` for a milestone and the positive local work ordinal for a work
 item. The dotted coordinate is authoritative and is never compacted.
 
 The current product objective and acceptance conditions live in
-[`agent/goal.json`](../agent/goal.json). The rebuilt harness uses one task
+[`agent/repo-goal.json`](../agent/repo-goal.json). The rebuilt harness uses one task
 context with a task ID, scope, owner, risk, checks, and delivery evidence; it
 does not create a second milestone/work-item ledger or execution hierarchy.
 Historical release coordinates remain useful for product compatibility

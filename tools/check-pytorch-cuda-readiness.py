@@ -10,7 +10,7 @@ import sys
 
 
 CORPUS = Path("tests/compatibility/pytorch_cuda_cpu_frontier_corpus_v1.json")
-PROJECT_FACTS = Path("agent/project/product-facts.md")
+PROJECT_FACTS = Path("agent/repo_project/repo-product-facts.md")
 
 
 def require(condition: bool, message: str) -> None:
@@ -82,9 +82,9 @@ def validate(root: Path) -> dict:
     require(isinstance(corpus, dict), "corpus must be an object")
     counts, remaining = coverage(root, corpus)
     require((root / PROJECT_FACTS).is_file(), f"missing project facts: {PROJECT_FACTS}")
-    goal = json.loads((root / "agent/goal.json").read_text(encoding="utf-8"))
-    require(isinstance(goal, dict) and isinstance(goal.get("objective"), str) and goal["objective"].strip(),
-            "goal must be an object with a non-empty objective")
+    goal = json.loads((root / "agent/repo-goal.json").read_text(encoding="utf-8"))
+    require(isinstance(goal, dict) and isinstance(goal.get("repo_objective"), str) and goal["repo_objective"].strip(),
+            "repo-goal must be an object with a non-empty repo_objective")
     declared_complete = corpus["scope"]["exit_gate_complete"]
     require(corpus.get("status") in {"frontier-not-frozen", "frozen"}, "unknown corpus status")
     if declared_complete:

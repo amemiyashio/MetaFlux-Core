@@ -1,0 +1,32 @@
+{
+  "repo_schema_version": 1,
+  "repo_id": "generic",
+  "repo_label": "Generic harness client",
+  "repo_protocol_version": "1",
+  "repo_transport": "stdin-json/stdout-json",
+  "repo_events": [
+    "session-start",
+    "task-request",
+    "tool-call",
+    "tool-result",
+    "resume",
+    "compact",
+    "subagent-start",
+    "challenge-request",
+    "delivery-request",
+    "repair-request",
+    "interrupted",
+    "error"
+  ],
+  "repo_input_mapping": {
+    "repo_event": "event",
+    "repo_payload": "payload",
+    "repo_request_id": "repo_request_id"
+  },
+  "repo_output_mapping": {
+    "repo_status": "status",
+    "repo_next_action": "next_action",
+    "repo_payload": "payload",
+    "repo_diagnostics": "diagnostics"
+  }
+}

@@ -87,10 +87,10 @@ qualification remain under `tests/`; Nix only provides their fixed tools.
 | Physical device (ICD/driver) selection for the Nix toolchain | pinned Nix output ICDs, recipe in [`toolchains/README.md`](../../toolchains/README.md) |
 | Research-only upstream source pointers | `references/` manifests, notes, and on-demand exact submodule gitlinks (decision-0047); never a build or release dependency |
 | Workspace scratch (CMake trees, debug-kernel overlay, measurement dumps, retained work dirs) | `tmp/` under the repository root (decision-0042); gitignored except [`tmp/README.md`](../../tmp/README.md) |
-| Agent project policy and owner cards | `agent/project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
-| Agent operation contracts | `agent/workflows/<name>/contract.json`, one contract per public operation |
-| Shared Agent engine and adapters | `agent/engine/`, `agent/adapters/`, and `agent/schemas/` |
-| Current Agent operation, state, evidence, and diagnostics | Git-ignored `agent/tmp/`; never product authority or tracked content |
+| Agent project policy and owner cards | `agent/repo_project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
+| Agent operation contracts | `agent/repo_workflows/repo_<name>/repo-contract.json`, one contract per public operation |
+| Shared Agent engine and adapters | `agent/repo_engine/`, `agent/repo_adapters/`, and `agent/repo_schemas/` |
+| Current Agent operation, state, evidence, and diagnostics | Git-ignored `agent/repo_tmp/`; never product authority or tracked content |
 | Installed compiler/AOT cache | `/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot` (decision-0014); not workspace scratch |
 | Planned-but-unimplemented component | a section in [`docs/roadmap.md`](../roadmap.md), no directory |
 

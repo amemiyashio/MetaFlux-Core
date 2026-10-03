@@ -19,15 +19,16 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   # The rebuilt harness is specified by project/workflow contracts and tested
   # from the repository root so imports resolve exactly as they do in agentctl.
   foreach(test_name IN ITEMS
-      agent.tests.project.test_contracts
-      agent.tests.adapters.test_contracts
-      agent.tests.adapters.test_runtime
-      agent.tests.core.test_harness
-      agent.tests.core.test_challenge
-      agent.tests.core.test_policy
-      agent.tests.core.test_publish
-      agent.tests.core.test_schemas
-      agent.tests.entry.test_agentctl)
+      agent.repo_tests.repo_project.repo_test_contracts
+      agent.repo_tests.repo_adapters.repo_test_contracts
+      agent.repo_tests.repo_adapters.repo_test_runtime
+      agent.repo_tests.repo_core.repo_test_harness
+      agent.repo_tests.repo_core.repo_test_challenge
+      agent.repo_tests.repo_core.repo_test_policy
+      agent.repo_tests.repo_core.repo_test_publish
+      agent.repo_tests.repo_core.repo_test_schemas
+      agent.repo_tests.repo_project.repo_test_namespace
+      agent.repo_tests.repo_entry.repo_test_agentctl)
     string(REPLACE "." "-" test_slug "${test_name}")
     add_test(
       NAME "metaflux.architecture.${test_slug}"

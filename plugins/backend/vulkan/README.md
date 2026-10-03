@@ -3,10 +3,10 @@
 The backend implements a bounded compute target behind the neutral backend C
 ABI. Its capability, compiler, memory, queue and cache components have model
 tests and direct physical AMD/RADV evidence from
-[the current project roadmap](../../../agent/project/roadmap/README.md).
+[the current project roadmap](../../../agent/repo_project/repo_roadmap/repo-readme.md).
 Those completed component results are distinct from the unqualified stock
 PyTorch daemon route owned by
-[the current project facts](../../../agent/project/product-facts.md).
+[the current project facts](../../../agent/repo_project/repo-product-facts.md).
 
 ## Build and activation
 
@@ -84,6 +84,6 @@ their throughput is not PyTorch model performance.
 - The PyTorch Vulkan work item owns fixed-backend daemon integration, actual
   physical AMD submit/completion, the shared CPU corpus, stream/event/allocator
   behavior, daemon loss and process-level activation.
-- [current qualification scope](../../../agent/project/roadmap/README.md)
+- [current qualification scope](../../../agent/repo_project/repo_roadmap/repo-readme.md)
   owns the physical AMD+NVIDIA matrix, driver-change/validation soak and
   external-memory promotion. It does not block the first AMD PyTorch slice.

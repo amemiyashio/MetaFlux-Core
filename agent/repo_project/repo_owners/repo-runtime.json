@@ -1,0 +1,10 @@
+{
+  "repo_id": "runtime",
+  "repo_label": "Runtime and daemon",
+  "repo_source_roots": ["runtime/", "services/metafluxd/"],
+  "repo_owns": ["session lifetime", "dispatch", "object retention", "backend selection", "completion"],
+  "repo_required_checks": ["focused runtime tests", "multi-request lifecycle", "teardown/error path"],
+  "repo_must_not_own": ["vendor ABI meaning", "target compiler lowering", "kernel driver UAPI"],
+  "repo_escalate_to": ["contracts", "repo_lifecycle", "backend"],
+  "repo_evidence": ["request trace", "completion trace", "teardown result"]
+}

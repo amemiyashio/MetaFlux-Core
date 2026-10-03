@@ -1,0 +1,10 @@
+{
+  "repo_id": "lifecycle",
+  "repo_label": "Device lifecycle",
+  "repo_source_roots": ["runtime/device/", "services/", "transports/", "linux-kernel-drivers/"],
+  "repo_owns": ["generation and epoch", "reset", "remove/re-add", "tombstones", "idempotence"],
+  "repo_required_checks": ["race/lifetime tests", "reset/remove fault injection", "deadline behavior"],
+  "repo_must_not_own": ["operator arithmetic", "vendor symbol policy", "tool provisioning"],
+  "repo_escalate_to": ["runtime", "transport", "driver"],
+  "repo_evidence": ["event timeline", "generation assertion", "fault-injection result"]
+}

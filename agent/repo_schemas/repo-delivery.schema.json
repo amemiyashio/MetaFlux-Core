@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-delivery.schema.json",
+  "title": "MetaFlux Harness Delivery",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_task_id", "repo_objective", "repo_base_revision", "repo_head_revision", "repo_content_digest", "repo_evidence_digest", "repo_changed_paths", "repo_publication", "repo_status", "repo_toolchain_digest", "repo_identity_digest", "repo_commit_or_artifact"],
+  "properties": {
+    "repo_task_id": {"type": "string"},
+    "repo_objective": {"type": "string"},
+    "repo_base_revision": {"type": ["string", "null"]},
+    "repo_head_revision": {"type": "string"},
+    "repo_content_digest": {"type": "string"},
+    "repo_evidence_digest": {"type": "string"},
+    "repo_changed_paths": {"type": "array", "items": {"type": "string"}},
+    "repo_publication": {"enum": ["local", "commit", "publish"]},
+    "repo_status": {"const": "delivered"},
+    "repo_toolchain_digest": {"type": ["string", "null"]},
+    "repo_identity_digest": {"type": "string", "minLength": 1},
+    "repo_commit": {"type": ["string", "null"]},
+    "repo_artifact": {"type": ["object", "null"]},
+    "repo_commit_or_artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_commit", "repo_artifact"],
+      "properties": {
+        "repo_commit": {"type": ["string", "null"]},
+        "repo_artifact": {"type": ["object", "null"]}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"repo_publication": {"const": "publish"}}},
+      "then": {
+        "required": ["repo_commit", "repo_artifact"],
+        "properties": {
+          "repo_commit": {"type": "string", "minLength": 1},
+          "repo_artifact": {
+            "type": "object",
+            "required": ["repo_artifact_type", "repo_transport_id", "repo_request_id", "repo_receipt_digest", "repo_receipt"],
+            "properties": {
+              "repo_artifact_type": {"const": "canonical-publish"},
+              "repo_transport_id": {"type": "string", "minLength": 1},
+              "repo_request_id": {"type": "string", "minLength": 1},
+              "repo_receipt_digest": {"type": "string", "minLength": 1},
+              "repo_receipt": {"type": "object"}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

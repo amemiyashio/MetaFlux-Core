@@ -26,7 +26,7 @@ class ReadinessTests(unittest.TestCase):
             "cases": [{"id": "add", "compiled": {"ptx": "inputs/add.ptx"}}, {"id": "sum"}],
             "gaps": [{"id": "unsupported", "status": "frontier-gap", "expected_error": "operation not supported"}],
         }
-        self.goal = {"objective": "fixture objective"}
+        self.goal = {"repo_objective": "fixture objective"}
         self.write(checker.PROJECT_FACTS, "# Fixture facts\n")
         self.write("inputs/add.ptx", "fixture source")
 
@@ -37,7 +37,7 @@ class ReadinessTests(unittest.TestCase):
 
     def run_check(self):
         self.write(checker.CORPUS, json.dumps(self.corpus))
-        self.write("agent/goal.json", json.dumps(self.goal))
+        self.write("agent/repo-goal.json", json.dumps(self.goal))
         return checker.validate(self.root)
 
     def test_current_repository(self):
@@ -88,7 +88,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(self.run_check()["counts"]["Unique compiled PTX sources"], 1)
 
     def test_goal_shape_errors_are_reported(self):
-        for goal in ([], {}, {"objective": ""}, {"objective": None}):
+        for goal in ([], {}, {"repo_objective": ""}, {"repo_objective": None}):
             with self.subTest(goal=goal):
                 self.goal = goal
                 with self.assertRaisesRegex(ValueError, "goal"):
@@ -122,7 +122,7 @@ class ReadinessTests(unittest.TestCase):
             self.run_check()
 
     def test_project_goal_does_not_override_corpus_completion(self):
-        self.goal["objective"] = "fixture objective"
+        self.goal["repo_objective"] = "fixture objective"
         self.corpus["scope"]["exit_gate_complete"] = True
         with self.assertRaisesRegex(ValueError, "frozen corpus"):
             self.run_check()

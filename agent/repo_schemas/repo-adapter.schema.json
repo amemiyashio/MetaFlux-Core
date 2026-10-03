@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-adapter.schema.json",
+  "title": "MetaFlux Harness Adapter",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_schema_version", "repo_id", "repo_label", "repo_protocol_version", "repo_transport", "repo_events", "repo_input_mapping", "repo_output_mapping"],
+  "properties": {
+    "repo_schema_version": {"type": "integer", "const": 1},
+    "repo_id": {"type": "string", "minLength": 1},
+    "repo_label": {"type": "string", "minLength": 1},
+    "repo_protocol_version": {"type": "string", "minLength": 1},
+    "repo_transport": {"type": "string", "enum": ["conversation-events", "hook-events", "stdin-json/stdout-json"]},
+    "repo_events": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["session-start", "task-request", "tool-call", "tool-result", "resume", "compact", "subagent-start", "challenge-request", "delivery-request", "repair-request", "interrupted", "error"]}
+    },
+    "repo_input_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_event", "repo_payload", "repo_request_id"],
+      "properties": {
+        "repo_event": {"type": "string", "minLength": 1},
+        "repo_payload": {"type": "string", "minLength": 1},
+        "repo_request_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "repo_output_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_status", "repo_next_action", "repo_payload", "repo_diagnostics"],
+      "properties": {
+        "repo_status": {"type": "string", "minLength": 1},
+        "repo_next_action": {"type": "string", "minLength": 1},
+        "repo_payload": {"type": "string", "minLength": 1},
+        "repo_diagnostics": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

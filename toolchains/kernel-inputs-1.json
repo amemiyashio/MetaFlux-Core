@@ -48,8 +48,8 @@
     ]
   },
   "references": [
-    "agent/project/roadmap/README.md",
-    "agent/project/constraints/README.md",
+    "agent/repo_project/repo_roadmap/repo-readme.md",
+    "agent/repo_project/repo_constraints/repo-readme.md",
     "toolchains/vfio-user-1.json"
   ]
 }

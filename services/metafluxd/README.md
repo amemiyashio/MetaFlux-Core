@@ -113,7 +113,7 @@ sequence. Repeating an already-effective value is idempotent.
 
 The mode table below describes the generic Kernel IR CPU engine. The current
 PyTorch frontier also has operation-specific daemon CPU branches, recorded in
-[the current project facts](../../agent/project/product-facts.md).
+[the current project facts](../../agent/repo_project/repo-product-facts.md).
 Their successful results are not generic compiled-executor qualification.
 
 `METAFLUX_CPU_EXECUTION_MODE` is parsed once before the listener opens. It is
@@ -197,6 +197,6 @@ The current adapter prepares CPU modules first, retains CPU execution when no
 dispatchable Vulkan module exists, and leaves native framework operations on
 their daemon CPU paths. Once a GPU launch is attempted, a failed launch returns
 device loss rather than retrying on CPU. This is not a qualified fixed-backend
-PyTorch route. The [project roadmap](../../agent/project/roadmap/README.md)
+PyTorch route. The [project roadmap](../../agent/repo_project/repo_roadmap/repo-readme.md)
 owns its reconciliation, actual-device evidence, lifetime and activation gates.
 The existing fixed-context backend policy remains the target contract.

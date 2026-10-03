@@ -43,7 +43,7 @@ tree and each exact submodule gitlink; `toolchains/` continues to own every
 external input consumed by a build or qualification gate.
 
 A reference prerequisite establishes implementation readiness, not product
-maturity or release evidence. `agent/goal.json` may require an entry before a
+maturity or release evidence. `agent/repo-goal.json` may require an entry before a
 lane begins, but lane acceptance still comes from Core source and owning
 tests. Notes remain non-normative until knowledge promotion promotes a relied-upon claim to
 one canonical Core owner.

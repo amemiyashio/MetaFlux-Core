@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-evidence.schema.json",
+  "title": "MetaFlux Harness Evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_results", "repo_base_revision", "repo_head_revision", "repo_content_digest", "repo_toolchain_digest", "repo_metadata", "repo_passed", "repo_failed", "repo_digest"],
+  "properties": {
+    "repo_results": {"type": "array", "items": {"$ref": "#/$defs/repo_result"}},
+    "repo_base_revision": {"type": ["string", "null"]},
+    "repo_head_revision": {"type": ["string", "null"]},
+    "repo_content_digest": {"type": ["string", "null"]},
+    "repo_toolchain_digest": {"type": ["string", "null"]},
+    "repo_metadata": {"type": "object"},
+    "repo_digest": {"type": "string", "minLength": 1},
+    "repo_passed": {"type": "boolean"},
+    "repo_failed": {"type": "boolean"}
+  },
+  "$defs": {
+    "repo_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_argv", "repo_status", "repo_returncode", "repo_stdout", "repo_stderr", "repo_duration_ms", "repo_optional"],
+      "properties": {
+        "repo_id": {"type": "string"},
+        "repo_argv": {"type": "array", "items": {"type": "string"}},
+        "repo_status": {"enum": ["passed", "failed", "skipped", "error", "timeout"]},
+        "repo_returncode": {"type": ["integer", "null"]},
+        "repo_stdout": {"type": "string"},
+        "repo_stderr": {"type": "string"},
+        "repo_duration_ms": {"type": "integer", "minimum": 0},
+        "repo_optional": {"type": "boolean"}
+      }
+    }
+  }
+}

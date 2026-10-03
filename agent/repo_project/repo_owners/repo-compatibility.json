@@ -1,0 +1,10 @@
+{
+  "repo_id": "compatibility",
+  "repo_label": "Compatibility providers",
+  "repo_source_roots": ["plugins/compat/"],
+  "repo_owns": ["CUDA Driver ABI", "cuBLAS", "NVML", "PTX intake", "provider loader behavior"],
+  "repo_required_checks": ["symbol/ABI checks", "stock-client profile", "unsupported-input behavior"],
+  "repo_must_not_own": ["backend mathematics", "daemon policy", "kernel transport internals"],
+  "repo_escalate_to": ["contracts", "runtime", "backend"],
+  "repo_evidence": ["symbol table", "client trace", "status/error mapping"]
+}

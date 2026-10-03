@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Proposed |
-| Source authority | `agent/goal.json` and `agent/project/roadmap/` |
+| Source authority | `agent/repo-goal.json` and `agent/repo_project/repo_roadmap/` |
 
 `metafluxd` is the sole registry, policy, generation, and worker-lease authority.
 Exactly one generation-bound data-plane worker owns a backend instance and
@@ -13,7 +13,7 @@ ownership contract.
 
 The fixed-context CPU/Vulkan selection policy is owned by the current product
 objective and backend owner card in
-[`agent/project/`](../../agent/project/):
+[`agent/repo_project/`](../../agent/repo_project/):
 backend and transport are selected before visible resource success. The
 [current daemon adapter](../../services/metafluxd/README.md#optional-vulkan-adapter)
 is an unqualified implementation input, not evidence that this policy already

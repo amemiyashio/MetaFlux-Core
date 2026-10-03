@@ -1,0 +1,139 @@
+"""Task context and check-plan validation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any, Mapping
+
+
+class RepoContextError(ValueError):
+    """Raised when a task context is incomplete or malformed."""
+
+
+@dataclass(frozen=True)
+class RepoCheckSpec:
+    """One executable check. Arguments are repo_passed directly to subprocess."""
+
+    repo_id: str
+    repo_argv: tuple[str, ...]
+    repo_timeout_seconds: int = 300
+    repo_optional: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_id": self.repo_id,
+            "repo_argv": list(self.repo_argv),
+            "repo_timeout_seconds": self.repo_timeout_seconds,
+            "repo_optional": self.repo_optional,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any], index: int = 0) -> "RepoCheckSpec":
+        if not isinstance(value, Mapping):
+            raise RepoContextError(f"check {index} must be an object")
+        check_id = value.get("repo_id")
+        repo_argv = value.get("repo_argv")
+        timeout = value.get("repo_timeout_seconds", 300)
+        repo_optional = value.get("repo_optional", False)
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise RepoContextError(f"check {index} requires a non-empty id")
+        if not isinstance(repo_argv, (list, tuple)) or not repo_argv or not all(
+            isinstance(item, str) and item for item in repo_argv
+        ):
+            raise RepoContextError(f"check {check_id} requires a non-empty repo_argv list")
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise RepoContextError(f"check {check_id} repo_timeout_seconds must be a positive integer")
+        if not isinstance(repo_optional, bool):
+            raise RepoContextError(f"check {check_id} repo_optional must be boolean")
+        return cls(check_id.strip(), tuple(repo_argv), timeout, repo_optional)
+
+
+@dataclass(frozen=True)
+class RepoTaskContext:
+    """The complete input needed to execute one harness task."""
+
+    repo_objective: str
+    repo_success_conditions: tuple[str, ...] = ()
+    repo_scope: tuple[str, ...] = ()
+    repo_owner: str = "project"
+    repo_risk: str = "component"
+    repo_checks: tuple[RepoCheckSpec, ...] = ()
+    repo_publication: str = "local"
+    repo_task_id: str = "task-0001"
+    repo_metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_task_id": self.repo_task_id,
+            "repo_objective": self.repo_objective,
+            "repo_success_conditions": list(self.repo_success_conditions),
+            "repo_scope": list(self.repo_scope),
+            "repo_owner": self.repo_owner,
+            "repo_risk": self.repo_risk,
+            "repo_checks": [check.to_dict() for check in self.repo_checks],
+            "repo_publication": self.repo_publication,
+            "repo_metadata": dict(self.repo_metadata),
+        }
+
+
+def _validate_path(path: str, field_name: str) -> None:
+    if not isinstance(path, str) or not path.strip():
+        raise RepoContextError(f"{field_name} entries must be non-empty strings")
+    normalized = path.replace("\\", "/")
+    parsed = PurePosixPath(normalized)
+    if parsed.is_absolute() or ".." in parsed.parts:
+        raise RepoContextError(f"{field_name} entry escapes the repository: {path}")
+
+
+def validate_repo_context(context: RepoTaskContext) -> RepoTaskContext:
+    if not isinstance(context.repo_objective, str) or not context.repo_objective.strip():
+        raise RepoContextError("repo_objective must be a non-empty string")
+    if not isinstance(context.repo_success_conditions, tuple) or not context.repo_success_conditions:
+        raise RepoContextError("repo_success_conditions must contain at least one condition")
+    if not all(isinstance(item, str) and item.strip() for item in context.repo_success_conditions):
+        raise RepoContextError("repo_success_conditions entries must be non-empty strings")
+    if not isinstance(context.repo_task_id, str) or not context.repo_task_id.strip():
+        raise RepoContextError("repo_task_id must be a non-empty string")
+    if not isinstance(context.repo_owner, str) or not context.repo_owner.strip():
+        raise RepoContextError("repo_owner must be a non-empty string")
+    if not isinstance(context.repo_metadata, Mapping):
+        raise RepoContextError("repo_metadata must be an object")
+    if context.repo_risk not in {"maintenance", "component", "cross-component", "performance", "release"}:
+        raise RepoContextError("repo_risk must be maintenance, component, cross-component, performance, or release")
+    if context.repo_publication not in {"local", "commit", "publish"}:
+        raise RepoContextError("repo_publication must be local, commit, or publish")
+    if not isinstance(context.repo_scope, tuple) or not context.repo_scope or len(set(context.repo_scope)) != len(context.repo_scope):
+        raise RepoContextError("repo_scope must contain unique repository-relative paths")
+    for path in context.repo_scope:
+        _validate_path(path, "repo_scope")
+    if not isinstance(context.repo_checks, tuple) or not context.repo_checks or len({check.repo_id for check in context.repo_checks}) != len(context.repo_checks):
+        raise RepoContextError("repo_checks must contain at least one unique check")
+    for index, check in enumerate(context.repo_checks):
+        if not isinstance(check, RepoCheckSpec):
+            raise RepoContextError(f"check {index} is not a RepoCheckSpec")
+        RepoCheckSpec.from_dict(check.to_dict(), index)
+    return context
+
+
+def repo_context_from_dict(value: Mapping[str, Any]) -> RepoTaskContext:
+    if not isinstance(value, Mapping):
+        raise RepoContextError("task context must be an object")
+    raw_checks = value.get("repo_checks", [])
+    if not isinstance(raw_checks, list):
+        raise RepoContextError("repo_checks must be a list")
+    raw_success_conditions = value.get("repo_success_conditions", [])
+    if not isinstance(raw_success_conditions, list):
+        raise RepoContextError("repo_success_conditions must be a list")
+    context = RepoTaskContext(
+        repo_task_id=value.get("repo_task_id", "task-0001"),
+        repo_objective=value.get("repo_objective", ""),
+        repo_success_conditions=tuple(raw_success_conditions),
+        repo_scope=tuple(value.get("repo_scope", [])),
+        repo_owner=value.get("repo_owner", "project"),
+        repo_risk=value.get("repo_risk", "component"),
+        repo_checks=tuple(RepoCheckSpec.from_dict(item, index) for index, item in enumerate(raw_checks)),
+        repo_publication=value.get("repo_publication", "local"),
+        repo_metadata=value.get("repo_metadata", {}),
+    )
+    return validate_repo_context(context)

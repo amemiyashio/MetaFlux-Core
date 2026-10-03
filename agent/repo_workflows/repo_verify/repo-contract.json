@@ -1,0 +1,17 @@
+{
+  "repo_schema_version": 1,
+  "repo_id": "verify",
+  "repo_purpose": "Run the smallest declared checks that can prove the requested behavior.",
+  "repo_input_status": ["implementing"],
+  "repo_output_status": "checking",
+  "repo_required_inputs": ["repo_task_context", "repo_changed_paths", "repo_selected_checks", "repo_base_revision"],
+  "repo_outputs": ["repo_evidence_bundle", "repo_check_results", "repo_toolchain_identity", "repo_content_digest"],
+  "repo_rules": [
+    "Run checks against the current tree and record command, exit status, and relevant output.",
+    "Bind evidence to base revision, current content digest, and toolchain identity.",
+    "A reported result without captured tool output is unverified."
+  ],
+  "repo_next": {"repo_when": "all-required-checks-pass", "repo_next_action": "run-quality-challenge"},
+  "repo_repair": {"repo_when": "a-check-fails", "repo_next_action": "repair-check-failure"},
+  "repo_blocked": {"repo_when": "check-cannot-run-or-evidence-cannot-bind", "repo_next_action": "resolve-verification-blocker"}
+}

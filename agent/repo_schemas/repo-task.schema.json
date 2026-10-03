@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-task.schema.json",
+  "title": "MetaFlux Harness Task",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_task_id", "repo_objective", "repo_success_conditions", "repo_scope", "repo_owner", "repo_risk", "repo_checks", "repo_publication", "repo_metadata"],
+  "properties": {
+    "repo_task_id": {"type": "string", "minLength": 1},
+    "repo_objective": {"type": "string", "minLength": 1},
+    "repo_success_conditions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "repo_scope": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "repo_owner": {"type": "string", "minLength": 1},
+    "repo_risk": {"enum": ["maintenance", "component", "cross-component", "performance", "release"]},
+    "repo_checks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/repo_check"}},
+    "repo_publication": {"enum": ["local", "commit", "publish"]},
+    "repo_metadata": {"type": "object"}
+  },
+  "$defs": {
+    "repo_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_argv", "repo_timeout_seconds", "repo_optional"],
+      "properties": {
+        "repo_id": {"type": "string", "minLength": 1},
+        "repo_argv": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "repo_timeout_seconds": {"type": "integer", "minimum": 1},
+        "repo_optional": {"type": "boolean"}
+      }
+    }
+  }
+}

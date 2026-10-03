@@ -1,0 +1,31 @@
+{
+  "repo_name": "metaflux-agent-harness",
+  "repo_version": "1.0",
+  "repo_protocol": "agent/repo_entry/repo-protocol.md",
+  "repo_entry": "agent/repo_entry/repo_agentctl.py",
+  "repo_project_profile": "agent/repo_project/repo-profile.json",
+  "repo_goal": "agent/repo-goal.json",
+  "repo_flows": ["orient", "implement", "verify", "challenge", "deliver", "repair", "recover"],
+  "repo_states": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"],
+  "repo_capabilities": [
+    "task-context-routing",
+    "command-evidence",
+    "success-condition-evidence",
+    "toolchain-identity",
+    "scope-and-tree-guard",
+    "quality-findings",
+    "roast-checker",
+    "adapter-runtime-bridge",
+    "canonical-publish-transport",
+    "repair-required-resume",
+    "delivery-artifacts",
+    "diagnostic-recovery"
+  ],
+  "repo_adapters": ["generic", "codex", "claude", "zcode"],
+  "repo_runtime_state": "agent/repo_tmp/harness/",
+  "repo_authority": {
+    "repo_objective": "agent/repo-goal.json",
+    "repo_project": "agent/repo_project/",
+    "repo_schemas": "agent/repo_schemas/"
+  }
+}

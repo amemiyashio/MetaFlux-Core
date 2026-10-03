@@ -24,7 +24,7 @@ from typing import Generator
 
 # Repository root discovery
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PRIVILEGE_HELPER = REPO_ROOT / "agent/entry/host_privilege.py"
+PRIVILEGE_HELPER = REPO_ROOT / "agent/repo_entry/repo_host_privilege.py"
 BUILD_DIR = REPO_ROOT / "tmp/build/dev"
 
 # Import unified CPU+GPU power telemetry module
@@ -88,7 +88,7 @@ def set_dpm_level(level: str) -> bool:
     return False
 
 
-@contextlib.contextmanager
+@contextlib.repo_contextmanager
 def dpm_session(keep_dpm: bool = False) -> Generator[None, None, None]:
   """Ensures DPM profile_peak is locked for the session without redundant toggling."""
   initial = get_dpm_level()

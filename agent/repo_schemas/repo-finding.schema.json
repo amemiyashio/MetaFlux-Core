@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-finding.schema.json",
+  "title": "MetaFlux Harness Finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_id", "repo_severity", "repo_category", "repo_claim", "repo_evidence", "repo_remediation", "repo_status"],
+  "properties": {
+    "repo_id": {"type": "string", "minLength": 1},
+    "repo_severity": {"enum": ["info", "warning", "blocking", "fatal"]},
+    "repo_category": {"enum": ["correctness", "boundary", "architecture", "performance", "evidence", "process", "other"]},
+    "repo_display_group": {"enum": ["light", "medium", "dark"]},
+    "repo_claim": {"type": "string", "minLength": 1},
+    "repo_evidence": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "repo_remediation": {"type": "string"},
+    "repo_status": {"enum": ["open", "resolved", "accepted"]}
+  }
+}
