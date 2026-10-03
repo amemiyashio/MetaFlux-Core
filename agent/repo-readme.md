@@ -61,5 +61,12 @@ current operating model.
 - `repo_execution` contains epoch, batch, and active task execution state. It
   does not redefine the product plan.
 
+The executable task graph lives in `repo_project/repo-plan.json`. Use
+`repo-agentctl plan inspect` to view its topological chain, ready tasks, and
+revision. Use `plan add`, `plan update`, and `plan remove` for CRUD edits. Each
+edit validates dependencies and recomputes the chain; removing a task with
+dependents requires an explicit `--detach-dependents`. The graph changes task
+orchestration only and never advances product acceptance.
+
 The current initiative is planned, its one work item has completed zero of one
 iteration and zero of three acceptance conditions, and there is no active task.

@@ -20,6 +20,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   # from the repository root so imports resolve exactly as they do in agentctl.
   foreach(test_name IN ITEMS
       agent.repo_tests.repo_project.repo_test_contracts
+      agent.repo_tests.repo_project.repo_test_plan
       agent.repo_tests.repo_adapters.repo_test_contracts
       agent.repo_tests.repo_adapters.repo_test_runtime
       agent.repo_tests.repo_core.repo_test_harness

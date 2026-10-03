@@ -1,0 +1,37 @@
+{
+  "repo_schema_version": 1,
+  "repo_plan_id": "plan-high-throughput-serving",
+  "repo_plan_revision": 1,
+  "repo_initiative": "initiative-high-throughput-serving",
+  "repo_work_item": "work-item-high-throughput-serving-0001",
+  "repo_tasks": [
+    {
+      "repo_id": "task-w4a16-route",
+      "repo_title": "Integrate RDNA3 W4A16 vector unpacking into the serving route",
+      "repo_description": "Connect the verified W4A16 kernel and in-register scaling path to the direct serving route.",
+      "repo_depends_on": [],
+      "repo_status": "planned"
+    },
+    {
+      "repo_id": "task-swiglu-fusion",
+      "repo_title": "Integrate the zero-intermediate-DRAM SwiGLU macro-fusion kernel",
+      "repo_description": "Connect the gfx1103 SwiGLU fused kernel to the serving execution path and its correctness evidence.",
+      "repo_depends_on": [],
+      "repo_status": "planned"
+    },
+    {
+      "repo_id": "task-aql-chain",
+      "repo_title": "Connect chained AQL submission for the fused serving pipeline",
+      "repo_description": "Submit the fused operator sequence with one coherent queue chain and completion fence.",
+      "repo_depends_on": ["task-w4a16-route", "task-swiglu-fusion"],
+      "repo_status": "planned"
+    },
+    {
+      "repo_id": "task-serving-qualification",
+      "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput",
+      "repo_description": "Run correctness, long-generation, and performance qualification against the >50 tokens/s acceptance target.",
+      "repo_depends_on": ["task-aql-chain"],
+      "repo_status": "planned"
+    }
+  ]
+}

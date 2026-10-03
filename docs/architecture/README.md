@@ -15,5 +15,5 @@ passing tests remain stronger evidence than prose.
 - [`host-privilege-escalation.md`](host-privilege-escalation.md): bounded,
   non-secret host privilege and driver-debug helpers.
 
-Product-specific behavior remains in source, tests, contracts, and approved
-milestone/work-item plans rather than being duplicated here.
+Product-specific behavior remains in source, tests, contracts, approved
+milestone/work-item plans, and executable task graphs rather than being duplicated here.

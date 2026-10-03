@@ -33,6 +33,15 @@ from agent.repo_engine.repo_git_guard import RepoGitGuardError, commit_repo_path
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_policy import RepoPolicyError, route_repo_task_context
 from agent.repo_engine.repo_publish import RepoPublishError, invoke_repo_transport, load_repo_transport, verify_repo_receipt
+from agent.repo_engine.repo_plan import (
+    RepoPlanError,
+    load_repo_plan,
+    repo_plan_add_task,
+    repo_plan_remove_task,
+    repo_plan_update_task,
+    repo_plan_view,
+    save_repo_plan,
+)
 from agent.repo_engine.repo_state import RepoWorkState, initial_repo_state, load_repo_state, save_repo_state
 from agent.repo_engine.repo_transitions import RepoTransitionError, repo_transition
 
@@ -92,6 +101,13 @@ def _goal_plan(root: Path) -> dict[str, Any]:
         "repo_progress": dict(progress),
         "repo_execution": goal.get("repo_execution", {}),
     }
+
+
+def _plan_summary(root: Path) -> dict[str, Any]:
+    try:
+        return {"repo_plan": repo_plan_view(load_repo_plan(root))}
+    except RepoPlanError as error:
+        return {"repo_plan": None, "repo_plan_blocker": str(error)}
 
 
 def _load_context(root: Path) -> RepoTaskContext:
@@ -402,8 +418,64 @@ def _cmd_inspect(root: Path) -> dict[str, Any]:
             "repo_message": "No active task.",
         }
         result.update(_goal_plan(root))
+        result.update(_plan_summary(root))
         return result
     return _document(_load_work_state(root))
+
+
+def _plan_document(root: Path, message: str, operation: str | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "repo_status": "ready",
+        "repo_next_action": "inspect-plan",
+        "repo_plan": repo_plan_view(load_repo_plan(root)),
+        "repo_message": message,
+    }
+    if operation is not None:
+        result["repo_plan_operation"] = operation
+    return result
+
+
+def _cmd_plan_inspect(root: Path) -> dict[str, Any]:
+    return _plan_document(root, "Current executable plan.")
+
+
+def _cmd_plan_add(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    plan = load_repo_plan(root)
+    repo_plan_add_task(
+        plan,
+        repo_task_id=args.repo_task_id,
+        repo_title=args.repo_title,
+        repo_description=args.repo_description or "",
+        repo_depends_on=args.repo_depends_on,
+        repo_status=args.repo_status,
+    )
+    save_repo_plan(root, plan)
+    return _plan_document(root, f"Added plan task {args.repo_task_id}.", "add")
+
+
+def _cmd_plan_update(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    plan = load_repo_plan(root)
+    changes: dict[str, Any] = {
+        "repo_title": args.repo_title,
+        "repo_description": args.repo_description,
+        "repo_status": args.repo_status,
+    }
+    if args.clear_depends:
+        changes["repo_depends_on"] = []
+    elif args.repo_depends_on is not None:
+        changes["repo_depends_on"] = args.repo_depends_on
+    if not any(value is not None for value in changes.values()):
+        raise RepoPlanError("plan update needs at least one field change")
+    repo_plan_update_task(plan, repo_task_id=args.repo_task_id, **changes)
+    save_repo_plan(root, plan)
+    return _plan_document(root, f"Updated plan task {args.repo_task_id}.", "update")
+
+
+def _cmd_plan_remove(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    plan = load_repo_plan(root)
+    repo_plan_remove_task(plan, repo_task_id=args.repo_task_id, repo_detach_dependents=args.detach_dependents)
+    save_repo_plan(root, plan)
+    return _plan_document(root, f"Removed plan task {args.repo_task_id}.", "remove")
 
 
 def _cmd_start(root: Path, args: argparse.Namespace) -> dict[str, Any]:
@@ -768,6 +840,26 @@ def _parser() -> argparse.ArgumentParser:
     recover = subparsers.add_parser("recover", help="preserve diagnostics and reopen a task")
     recover.add_argument("--reason")
     recover.add_argument("--keep-blocked", action="store_true")
+    plan = subparsers.add_parser("plan", help="inspect or edit the executable task plan")
+    plan_commands = plan.add_subparsers(dest="plan_command", required=True)
+    plan_commands.add_parser("inspect", help="show the topologically ordered task chain")
+    add = plan_commands.add_parser("add", help="add one task to the executable plan")
+    add.add_argument("--repo-task-id", required=True)
+    add.add_argument("--repo-title", required=True)
+    add.add_argument("--repo-description")
+    add.add_argument("--repo-depends-on", action="append", default=[])
+    add.add_argument("--repo-status", choices=["planned", "active", "completed", "blocked"], default="planned")
+    update = plan_commands.add_parser("update", help="update one task and recompute the chain")
+    update.add_argument("--repo-task-id", required=True)
+    update.add_argument("--repo-title")
+    update.add_argument("--repo-description")
+    update.add_argument("--repo-status", choices=["planned", "active", "completed", "blocked"])
+    dependency = update.add_mutually_exclusive_group()
+    dependency.add_argument("--repo-depends-on", action="append")
+    dependency.add_argument("--clear-depends", action="store_true")
+    remove = plan_commands.add_parser("remove", help="remove one task and recompute the chain")
+    remove.add_argument("--repo-task-id", required=True)
+    remove.add_argument("--detach-dependents", action="store_true")
     return parser
 
 
@@ -800,12 +892,20 @@ def repo_main(argv: list[str] | None = None) -> int:
         "deliver": lambda: _cmd_deliver(root),
         "repair": lambda: _cmd_repair(root, args),
         "recover": lambda: _cmd_recover(root, args),
+        "plan": lambda: {
+            "inspect": lambda: _cmd_plan_inspect(root),
+            "add": lambda: _cmd_plan_add(root, args),
+            "update": lambda: _cmd_plan_update(root, args),
+            "remove": lambda: _cmd_plan_remove(root, args),
+        }[args.plan_command](),
     }
-    mutating = args.command in {"start", "next", "check", "challenge", "deliver", "repair", "recover"}
+    mutating = args.command in {"start", "next", "check", "challenge", "deliver", "repair", "recover"} or (
+        args.command == "plan" and args.plan_command != "inspect"
+    )
     try:
         with repo_task_lock(root) if mutating else nullcontext():
             document = commands[args.command]()
-    except (RepoHarnessError, RepoGitGuardError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
+    except (RepoHarnessError, RepoPlanError, RepoGitGuardError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
         _emit({"repo_status": "blocked", "repo_next_action": "resolve-blockers", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     _emit(document, args.json_mode)

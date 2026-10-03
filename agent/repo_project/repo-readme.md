@@ -22,6 +22,11 @@ project cards, but it does not advance product acceptance state. The goal separa
 release gates, initiatives, work items, and execution records so a release milestone
 cannot be mistaken for an active work item.
 
+The executable task graph is stored in `repo-plan.json`. It is the editable
+orchestration input for the current work item: CRUD operations can add, update,
+remove, or rewire tasks, and the harness recomputes the dependency chain after
+each valid edit. It is not a second product acceptance ledger.
+
 ## Owner selection
 
 Choose the narrowest card matching the changed source roots. If a change spans

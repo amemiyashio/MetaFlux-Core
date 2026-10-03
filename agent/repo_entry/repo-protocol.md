@@ -8,6 +8,8 @@ result without changing its meaning.
 
 ```text
 inspect  -> show current status and one next_action
+plan inspect -> show the executable task chain and ready tasks
+plan add/update/remove -> edit the executable task graph and recompute its chain
 start   -> create a complete task context
 next    -> enter implementation from ready
 check   -> run declared commands and capture evidence

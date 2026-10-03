@@ -56,6 +56,14 @@ class ProjectContractTests(unittest.TestCase):
         self.assertIsNone(execution["repo_active_task"])
         self.assertEqual(execution["repo_next_action"], "start-task")
 
+    def test_executable_plan_has_schema_and_goal_identity(self) -> None:
+        plan = read_json(PROJECT / "repo-plan.json")
+        schema = read_json(ROOT / "repo_schemas" / "repo-plan.schema.json")
+        self.assertEqual(plan["repo_schema_version"], schema["properties"]["repo_schema_version"]["const"])
+        self.assertEqual(plan["repo_initiative"], "initiative-high-throughput-serving")
+        self.assertEqual(plan["repo_work_item"], "work-item-high-throughput-serving-0001")
+        self.assertEqual(len(plan["repo_tasks"]), 4)
+
     def test_profile_points_to_single_goal_and_public_flow(self) -> None:
         profile = read_json(PROJECT / "repo-profile.json")
         self.assertEqual(profile["repo_authority"]["repo_objective"], "../repo-goal.json")

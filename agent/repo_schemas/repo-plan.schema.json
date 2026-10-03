@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-plan.schema.json",
+  "title": "MetaFlux Executable Plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_schema_version", "repo_plan_id", "repo_plan_revision", "repo_initiative", "repo_work_item", "repo_tasks"],
+  "properties": {
+    "repo_schema_version": {"const": 1},
+    "repo_plan_id": {"type": "string", "minLength": 1},
+    "repo_plan_revision": {"type": "integer", "minimum": 1},
+    "repo_initiative": {"type": "string", "minLength": 1},
+    "repo_work_item": {"type": "string", "minLength": 1},
+    "repo_tasks": {"type": "array", "items": {"$ref": "#/$defs/repo_task"}}
+  },
+  "$defs": {
+    "repo_task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo_id", "repo_title", "repo_description", "repo_depends_on", "repo_status"],
+      "properties": {
+        "repo_id": {"type": "string", "minLength": 1},
+        "repo_title": {"type": "string", "minLength": 1},
+        "repo_description": {"type": "string"},
+        "repo_depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "repo_status": {"enum": ["planned", "active", "completed", "blocked"]}
+      }
+    }
+  }
+}

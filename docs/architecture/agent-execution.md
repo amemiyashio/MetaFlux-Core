@@ -37,10 +37,14 @@ progress by itself.
   selects the smallest adequate verification and challenge set.
 - [`agent/repo_project/repo-product-facts.md`](../../agent/repo_project/repo-product-facts.md)
   records stable product context without copying progress state.
+- [`agent/repo_project/repo-plan.json`](../../agent/repo_project/repo-plan.json)
+  stores the editable task dependency graph. CRUD edits recompute its execution
+  chain but do not advance product acceptance.
 
 Workers read these records to construct a task context. Workers do not update
-Goal, allocate work, or create a second progress ledger. Scope is explicit and
-the narrowest owner card covering every changed root is selected.
+Goal, allocate accepted product work, or create a second progress ledger. Plan
+edits are explicit orchestration changes, separate from acceptance. Scope is
+explicit and the narrowest owner card covering every changed root is selected.
 
 ## Workflow contracts
 
