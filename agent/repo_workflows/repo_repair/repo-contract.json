@@ -2,8 +2,8 @@
   "repo_schema_version": 1,
   "repo_id": "repair",
   "repo_purpose": "Invalidate repair findings and stale evidence, then resume implementation.",
-  "repo_input_status": ["repair-required"],
-  "repo_output_status": "implementing",
+  "repo_input_status": ["checking"],
+  "repo_output_status": "checking",
   "repo_required_inputs": ["repo_task_context", "repo_repair_finding", "repo_current_tree"],
   "repo_outputs": ["repo_invalidated_evidence", "repo_cleared_findings", "repo_next_state"],
   "repo_rules": [
@@ -11,6 +11,6 @@
     "Preserve the task objective, scope, owner, and base revision.",
     "Do not mark the task delivered during repair."
   ],
-  "repo_resume": {"repo_when": "repair-required finding has a local remediation", "repo_next_action": "resume-implementation"},
+  "repo_resume": {"repo_when": "checking has a repair finding with a local remediation", "repo_next_action": "resume-implementation"},
   "repo_blocked": {"repo_when": "the remediation needs external input", "repo_next_action": "resolve-repair-blocker"}
 }

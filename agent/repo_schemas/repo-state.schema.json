@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["repo_status", "repo_objective", "repo_scope", "repo_owner", "repo_task_id", "repo_next_action", "repo_blockers", "repo_finding_ids", "repo_findings_digest", "repo_evidence_digest", "repo_base_revision", "repo_head_revision", "repo_challenge_complete"],
   "properties": {
-    "repo_status": {"enum": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"]},
+    "repo_status": {"enum": ["ready", "implementing", "checking", "blocked", "delivered"]},
     "repo_objective": {"type": "string"},
     "repo_scope": {"type": "array", "items": {"type": "string"}},
     "repo_owner": {"type": "string"},

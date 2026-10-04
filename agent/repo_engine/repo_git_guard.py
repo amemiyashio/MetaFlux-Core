@@ -12,6 +12,9 @@ class RepoGitGuardError(RuntimeError):
     """Raised when a delivery boundary cannot be established."""
 
 
+REPO_CONTROL_PATHS = frozenset({"agent/repo-goal.json", "agent/repo_project/repo-plan.json"})
+
+
 def _git(root: Path, *args: str) -> str:
     result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
     if result.returncode:
@@ -33,7 +36,7 @@ def repo_head(root: Path) -> str:
     return _git(root, "rev-parse", "HEAD").strip()
 
 
-def repo_changed_paths(root: Path) -> list[str]:
+def _repo_status_paths(root: Path) -> list[str]:
     output = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
     paths: list[str] = []
     for line in output.splitlines():
@@ -51,6 +54,18 @@ def repo_changed_paths(root: Path) -> list[str]:
     return sorted(set(paths))
 
 
+def repo_changed_paths(root: Path) -> list[str]:
+    """Return product paths changed by the task, excluding harness control data."""
+
+    return [path for path in _repo_status_paths(root) if path not in REPO_CONTROL_PATHS]
+
+
+def repo_control_changed_paths(root: Path) -> list[str]:
+    """Return changed canonical plan/Goal paths managed by the harness."""
+
+    return [path for path in _repo_status_paths(root) if path in REPO_CONTROL_PATHS]
+
+
 def repo_within_scope(paths: Iterable[str], repo_scope: Iterable[str]) -> bool:
     scopes = tuple(repo_scope)
     if not scopes:
@@ -62,7 +77,15 @@ def repo_within_scope(paths: Iterable[str], repo_scope: Iterable[str]) -> bool:
 
 def repo_snapshot(root: Path) -> dict[str, object]:
     repo_status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
-    diff = _git(root, "diff", "HEAD", "--binary")
+    diff = _git(
+        root,
+        "diff",
+        "HEAD",
+        "--binary",
+        "--",
+        ".",
+        *[f":(exclude){path}" for path in REPO_CONTROL_PATHS],
+    )
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
     untracked_payload = bytearray()
     for name in (item for item in untracked.split("\0") if item):
@@ -101,7 +124,7 @@ def commit_repo_paths(root: Path, paths: Iterable[str], *, message: str) -> str:
     selected = sorted(set(str(path) for path in paths if str(path)))
     if not selected:
         raise RepoGitGuardError("no changed paths are available for a commit")
-    observed = set(repo_changed_paths(root))
+    observed = set(_repo_status_paths(root))
     missing = sorted(set(selected) - observed)
     if missing:
         raise RepoGitGuardError("commit paths changed after validation: " + ", ".join(missing))

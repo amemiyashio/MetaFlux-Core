@@ -33,7 +33,7 @@ class AdapterContractTests(unittest.TestCase):
 
     def test_host_adapters_cover_the_same_normalized_events(self) -> None:
         expected = set(self.contract["repo_normalized_events"])
-        self.assertEqual({"generic", "codex", "claude", "zcode"}, {item["repo_id"] for item in self.adapters})
+        self.assertEqual({"generic", "codex", "claude", "zcode", "deepseek-harness"}, {item["repo_id"] for item in self.adapters})
         for adapter in self.adapters:
             self.assertEqual(set(adapter["repo_events"]), expected, adapter["repo_id"])
             self.assertEqual(adapter["repo_protocol_version"], self.contract["repo_protocol_version"])

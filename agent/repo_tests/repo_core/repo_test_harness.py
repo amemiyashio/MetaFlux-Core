@@ -72,10 +72,10 @@ class TransitionTests(unittest.TestCase):
         with self.assertRaises(RepoTransitionError):
             repo_transition(state, "deliver")
         repo_transition(state, "challenge-fail")
-        self.assertEqual((state.repo_status, state.repo_next_action), ("repair-required", "repair-findings"))
+        self.assertEqual((state.repo_status, state.repo_next_action), ("checking", "repair-findings"))
 
     def test_next_action_is_one_deterministic_string(self) -> None:
-        actions = [repo_next_action(repo_status) for repo_status in ("ready", "implementing", "checking", "repair-required", "blocked", "delivered")]
+        actions = [repo_next_action(repo_status) for repo_status in ("ready", "implementing", "checking", "blocked", "delivered")]
         self.assertTrue(all(isinstance(action, str) and action for action in actions))
         self.assertEqual(repo_next_action("checking", repo_challenge_complete=True), "deliver")
 

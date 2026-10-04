@@ -17,6 +17,13 @@ challenge -> run selected checkers and emit findings
 deliver -> guard the exact checked tree and write a delivery artifact
 repair -> invalidate repair findings/evidence and resume implementation
 recover -> preserve diagnostics, invalidate evidence, and resume or block
+scheduler inspect/settle/reconcile/cleanup
+  -> expose execution diagnostics and settle or recover scheduler facts
+
+`run`, `handoff`, `settle`, `deliver` and `replan` are the normal project
+operations. Low-level `scheduler register/heartbeat/claim/progress/release/
+propose/accept` calls remain adapter-facing APIs for leases, attempts,
+worktrees and candidate records.
 ```
 
 Use `--json` for the normalized machine response. Human output is deliberately
@@ -25,7 +32,9 @@ short. Every response contains `repo_status`, `repo_next_action` (except a termi
 
 ## Repo Task Context
 
-`start` requires a repo objective, repo scope, repo owner, repo risk, repo success condition, repo checks,
+`start` selects a ready task from the executable plan (or accepts
+`--repo-task-id` for one explicitly ready task) and requires a repo objective,
+repo scope, repo owner, repo risk, repo success condition, repo checks,
 and publication mode. The project router may select the narrowest owner and
 risk checkers when the caller leaves the owner at `project`.
 
@@ -54,8 +63,19 @@ files keep finding IDs plus the findings and evidence digests; command
 responses expand the canonical findings file so an Agent can act on the
 remediation immediately.
 
-Check failures enter `repair-required` immediately. A blocking challenge
-finding also enters `repair-required`; missing external inputs enter `blocked`.
+Check failures remain in `checking` with `repo_next_action=repair-findings`.
+A blocking challenge finding follows the same path; missing external inputs
+enter `blocked`.
+The selected plan task receives the same status after every transition. The
+plan is the lifecycle authority; the ignored `agent/repo_tmp/harness/repo-run.json`
+stores the current task context and execution projection, while evidence,
+findings and delivery remain separate result files.
+
+The scheduler does not add lifecycle states. It uses the same lifecycle for
+execution children. Agent, lease, attempt, event, proposal and candidate
+statuses are coordination records in SQLite. A coordination parent never
+claims a worktree; its status is aggregated after child acceptance and guarded
+serial integration.
 
 ## Delivery and Recovery
 

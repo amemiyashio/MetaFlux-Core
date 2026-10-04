@@ -1,37 +1,127 @@
 {
-  "repo_schema_version": 1,
-  "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 1,
   "repo_initiative": "initiative-high-throughput-serving",
-  "repo_work_item": "work-item-high-throughput-serving-0001",
+  "repo_plan_id": "plan-high-throughput-serving",
+  "repo_plan_revision": 3,
+  "repo_schema_version": 3,
   "repo_tasks": [
     {
-      "repo_id": "task-w4a16-route",
-      "repo_title": "Integrate RDNA3 W4A16 vector unpacking into the serving route",
+      "repo_acceptance": [
+        "check:serving-qualification"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_depends_on": [],
+      "repo_description": "Integrate, verify and qualify the serving pipeline.",
+      "repo_id": "goal-serving",
+      "repo_outcome": "A validated serving pipeline meeting the project acceptance target.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 0,
+      "repo_required_capabilities": [],
+      "repo_risk": "release",
+      "repo_scope": [
+        "runtime/",
+        "compiler/",
+        "plugins/backend/"
+      ],
+      "repo_shell_profile": "release",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Deliver high throughput serving"
+    },
+    {
+      "repo_acceptance": [
+        "check:w4a16-route"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_depends_on": [],
       "repo_description": "Connect the verified W4A16 kernel and in-register scaling path to the direct serving route.",
-      "repo_depends_on": [],
-      "repo_status": "planned"
+      "repo_id": "task-w4a16-route",
+      "repo_outcome": "W4A16 vector unpacking is connected to the direct serving route.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 0,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "runtime/"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Integrate RDNA3 W4A16 vector unpacking into the serving route"
     },
     {
-      "repo_id": "task-swiglu-fusion",
-      "repo_title": "Integrate the zero-intermediate-DRAM SwiGLU macro-fusion kernel",
+      "repo_acceptance": [
+        "check:swiglu-fusion"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_depends_on": [],
       "repo_description": "Connect the gfx1103 SwiGLU fused kernel to the serving execution path and its correctness evidence.",
-      "repo_depends_on": [],
-      "repo_status": "planned"
+      "repo_id": "task-swiglu-fusion",
+      "repo_outcome": "The SwiGLU fused kernel is connected with correctness evidence.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 0,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "runtime/"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Integrate the zero-intermediate-DRAM SwiGLU macro-fusion kernel"
     },
     {
-      "repo_id": "task-aql-chain",
-      "repo_title": "Connect chained AQL submission for the fused serving pipeline",
+      "repo_acceptance": [
+        "check:aql-chain"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_depends_on": [
+        "task-w4a16-route",
+        "task-swiglu-fusion"
+      ],
       "repo_description": "Submit the fused operator sequence with one coherent queue chain and completion fence.",
-      "repo_depends_on": ["task-w4a16-route", "task-swiglu-fusion"],
-      "repo_status": "planned"
+      "repo_id": "task-aql-chain",
+      "repo_outcome": "The fused pipeline submits through one coherent AQL queue chain.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 0,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "runtime/"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Connect chained AQL submission for the fused serving pipeline"
     },
     {
-      "repo_id": "task-serving-qualification",
-      "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput",
+      "repo_acceptance": [
+        "check:serving-qualification"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_depends_on": [
+        "task-aql-chain"
+      ],
       "repo_description": "Run correctness, long-generation, and performance qualification against the >50 tokens/s acceptance target.",
-      "repo_depends_on": ["task-aql-chain"],
-      "repo_status": "planned"
+      "repo_id": "task-serving-qualification",
+      "repo_outcome": "End-to-end decode qualification passes the serving target.",
+      "repo_owner": "release",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 0,
+      "repo_required_capabilities": [],
+      "repo_risk": "release",
+      "repo_scope": [
+        "runtime/",
+        "tests/"
+      ],
+      "repo_shell_profile": "release",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput"
     }
-  ]
+  ],
+  "repo_work_item": "work-item-high-throughput-serving-0001"
 }

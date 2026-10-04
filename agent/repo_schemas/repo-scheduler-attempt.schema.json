@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-scheduler-attempt.schema.json",
+  "title": "MetaFlux Scheduler Attempt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_attempt_id", "repo_task_id", "repo_agent_id", "repo_workspace_path", "repo_branch", "repo_status", "repo_candidate_status"],
+  "properties": {
+    "repo_attempt_id": {"type": "string", "minLength": 1},
+    "repo_task_id": {"type": "string", "minLength": 1},
+    "repo_agent_id": {"type": "string", "minLength": 1},
+    "repo_workspace_path": {"type": "string", "minLength": 1},
+    "repo_branch": {"type": "string", "minLength": 1},
+    "repo_commit": {"type": ["string", "null"]},
+    "repo_evidence_digest": {"type": ["string", "null"]},
+    "repo_snapshot": {"type": "object"},
+    "repo_status": {"enum": ["running", "interrupted", "completed", "failed", "abandoned"]},
+    "repo_candidate_status": {"enum": ["pending", "selected", "superseded", "discarded"]},
+    "repo_attempt_number": {"type": "integer", "minimum": 1},
+    "repo_acceptance_passed": {"type": "boolean"},
+    "repo_evidence_completeness": {"type": "integer", "minimum": 0},
+    "repo_blocking_findings": {"type": "integer", "minimum": 0},
+    "repo_started_at": {"type": "number"},
+    "repo_updated_at": {"type": "number"},
+    "repo_interruption_reason": {"type": ["string", "null"]}
+    ,"repo_base_revision": {"type": ["string", "null"]}
+    ,"repo_plan_revision": {"type": ["integer", "null"]}
+    ,"repo_plan_digest": {"type": ["string", "null"]}
+    ,"repo_shell_profile": {"type": ["string", "null"]}
+    ,"repo_flake_revision": {"type": ["string", "null"]}
+    ,"repo_environment_digest": {"type": ["string", "null"]}
+  }
+}

@@ -17,7 +17,7 @@ from agent.repo_adapters.repo_runtime import RepoAdapterRuntime, RepoAdapterRunt
 
 def repo_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="adapterctl", description="MetaFlux host adapter JSONL bridge")
-    parser.add_argument("--adapter", choices=("generic", "codex", "claude", "zcode"), default="generic")
+    parser.add_argument("--adapter", choices=("generic", "codex", "claude", "zcode", "deepseek-harness"), default="generic")
     parser.add_argument("--root", help="repository root (defaults to the current project)")
     args = parser.parse_args(argv)
     try:

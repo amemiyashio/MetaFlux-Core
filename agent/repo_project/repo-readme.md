@@ -36,7 +36,7 @@ permission to change unrelated paths.
 
 ## Flow
 
-The public flow is `orient -> implement -> verify -> challenge -> deliver`.
+The public project flow is `inspect -> run -> handoff -> settle -> deliver`.
 `repair` resumes a task after a local finding, while `recover` handles an
 interruption or external blocker. Every operation returns exactly one preferred
 `next_action`; diagnostics can contain supporting details but never a second

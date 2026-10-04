@@ -12,6 +12,7 @@ from agent.repo_engine.repo_plan import (
     repo_plan_add_task,
     repo_plan_remove_task,
     repo_plan_update_task,
+    repo_plan_sync_task_status,
     repo_plan_view,
 )
 
@@ -23,12 +24,14 @@ class RepoPlanTests(unittest.TestCase):
     def test_current_plan_has_stable_chain_and_ready_roots(self) -> None:
         view = repo_plan_view(self.plan)
         self.assertEqual(view["repo_chain"], [
+            "goal-serving",
             "task-w4a16-route",
             "task-swiglu-fusion",
             "task-aql-chain",
             "task-serving-qualification",
         ])
         self.assertEqual(view["repo_ready_tasks"], ["task-w4a16-route", "task-swiglu-fusion"])
+        self.assertEqual([task["repo_status"] for task in view["repo_tasks"]], ["ready", "ready", "ready", "ready", "ready"])
 
     def test_add_update_and_remove_recompute_plan(self) -> None:
         plan = copy.deepcopy(self.plan)
@@ -45,6 +48,37 @@ class RepoPlanTests(unittest.TestCase):
         plan = copy.deepcopy(self.plan)
         with self.assertRaisesRegex(RepoPlanError, "dependency cycle"):
             repo_plan_update_task(plan, repo_task_id="task-w4a16-route", repo_depends_on=["task-serving-qualification"])
+
+    def test_plan_status_changes_follow_the_runtime_lifecycle(self) -> None:
+        plan = copy.deepcopy(self.plan)
+        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
+        task = next(item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+        self.assertEqual(task["repo_status"], "implementing")
+        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="checking")
+        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="delivered")
+        view = repo_plan_view(plan)
+        task = next(item for item in view["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+        self.assertEqual(task["repo_status"], "delivered")
+        self.assertEqual(view["repo_ready_tasks"], ["task-swiglu-fusion"])
+        with self.assertRaisesRegex(RepoPlanError, "unknown repo plan status"):
+            repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="completed")
+
+    def test_parent_must_be_coordination_and_structure_freezes_after_start(self) -> None:
+        plan = copy.deepcopy(self.plan)
+        with self.assertRaisesRegex(RepoPlanError, "parent must be a coordination task"):
+            repo_plan_add_task(plan, repo_task_id="child-invalid", repo_title="Invalid", repo_parent_task_id="task-w4a16-route")
+        plan = copy.deepcopy(self.plan)
+        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
+        with self.assertRaisesRegex(RepoPlanError, "cannot change task structure"):
+            repo_plan_update_task(plan, repo_task_id="task-w4a16-route", repo_task_kind="coordination")
+
+    def test_candidate_group_cannot_span_parents(self) -> None:
+        plan = copy.deepcopy(self.plan)
+        repo_plan_add_task(plan, repo_task_id="parent-a", repo_title="Parent A", repo_task_kind="coordination")
+        repo_plan_add_task(plan, repo_task_id="parent-b", repo_title="Parent B", repo_task_kind="coordination")
+        repo_plan_add_task(plan, repo_task_id="candidate-a", repo_title="Candidate A", repo_parent_task_id="parent-a", repo_candidate_group_id="group-x", repo_scope=["runtime/"], repo_outcome="candidate A", repo_acceptance=["check:a"])
+        with self.assertRaisesRegex(RepoPlanError, "spans multiple parents"):
+            repo_plan_add_task(plan, repo_task_id="candidate-b", repo_title="Candidate B", repo_parent_task_id="parent-b", repo_candidate_group_id="group-x", repo_scope=["runtime/"], repo_outcome="candidate B", repo_acceptance=["check:b"])
 
 
 if __name__ == "__main__":

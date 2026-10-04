@@ -1,0 +1,215 @@
+"""Focused coverage for the local multi-agent scheduler."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent.repo_engine.repo_plan import save_repo_plan
+from agent.repo_engine.repo_diagnostics import RepoFinding
+from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
+from agent.repo_engine.repo_git_guard import repo_snapshot
+from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name) / "repo"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Scheduler Test"], cwd=self.root, check=True)
+        plan = {
+            "repo_schema_version": 2,
+            "repo_plan_id": "scheduler-test",
+            "repo_plan_revision": 1,
+            "repo_initiative": "initiative-test",
+            "repo_work_item": "work-item-test",
+            "repo_tasks": [
+                {"repo_id": "parent", "repo_title": "Parent", "repo_description": "", "repo_depends_on": [], "repo_status": "planned", "repo_task_kind": "coordination", "repo_parent_task_id": None, "repo_candidate_group_id": None, "repo_priority": 0, "repo_required_capabilities": [], "repo_acceptance": []},
+                {"repo_id": "child-a", "repo_title": "A", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 5, "repo_required_capabilities": ["gpu"], "repo_acceptance": ["check-a"]},
+                {"repo_id": "child-b", "repo_title": "B", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 1, "repo_required_capabilities": ["cpu"], "repo_acceptance": ["check-b"]},
+            ],
+        }
+        plan_path = self.root / "agent" / "repo_project" / "repo-plan.json"
+        plan_path.parent.mkdir(parents=True)
+        save_repo_plan(self.root, plan)
+        (self.root / "README").write_text("scheduler fixture\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("agent/repo_tmp/\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "fixture"], cwd=self.root, check=True)
+        self.scheduler = RepoScheduler(self.root, lease_seconds=120, max_attempts=3)
+        self.scheduler.register(repo_agent_id="agent-gpu", repo_adapter="codex", repo_session_id="session-gpu", repo_capabilities=["gpu"])
+        self.scheduler.register(repo_agent_id="agent-cpu", repo_adapter="claude", repo_session_id="session-cpu", repo_capabilities=["cpu"])
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    @staticmethod
+    def write_evidence(workspace: str, check_id: str) -> str:
+        current = repo_snapshot(Path(workspace))
+        bundle = aggregate_repo_evidence(
+            (RepoCheckResult(check_id, ("python3", "-c", "pass"), "passed", 0),),
+            repo_base_revision=str(current["repo_head_revision"]),
+            repo_head_revision=str(current["repo_head_revision"]),
+            repo_content_digest=str(current["repo_content_digest"]),
+        )
+        path = Path(workspace) / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(bundle.to_dict(), sort_keys=True) + "\n", encoding="utf-8")
+        return bundle.repo_digest
+
+    def test_capabilities_and_single_lease(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu")
+        self.assertEqual(first["repo_task_id"], "child-a")
+        with self.assertRaises(RepoSchedulerError):
+            self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu")
+        self.assertEqual(second["repo_task_id"], "child-b")
+        self.assertNotEqual(first["repo_workspace_path"], second["repo_workspace_path"])
+
+    def test_handoff_reuses_complete_context(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        marker = Path(first["repo_workspace_path"]) / "unfinished.txt"
+        marker.write_text("preserve\n", encoding="utf-8")
+        handed = self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_reason="interrupted")
+        self.assertEqual(handed["repo_status"], "ready")
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="zcode", repo_session_id="session-2", repo_capabilities=["gpu"])
+        second = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-a")
+        self.assertEqual(second["repo_workspace_path"], first["repo_workspace_path"])
+        self.assertTrue(marker.exists())
+
+    def test_candidate_convergence_keeps_loser_diagnostics(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        first_digest = self.write_evidence(first["repo_workspace_path"], "check-a")
+        second_digest = self.write_evidence(second["repo_workspace_path"], "check-b")
+        self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=first_digest, repo_evidence_completeness=2)
+        self.scheduler.progress(repo_agent_id="agent-cpu", repo_lease_id=second["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=second_digest, repo_evidence_completeness=1)
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_task_id="child-a", repo_status="checking")
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_task_id="child-a", repo_status="delivered")
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-cpu", repo_lease_id=second["repo_lease_id"], repo_task_id="child-b", repo_status="checking")
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-cpu", repo_lease_id=second["repo_lease_id"], repo_task_id="child-b", repo_status="delivered")
+        result = self.scheduler.accept(repo_candidate_group_id="group-a")
+        self.assertEqual(result["repo_winner_task_id"], "child-a")
+        self.assertEqual(next(task["repo_status"] for task in self.scheduler.inspect()["repo_plan"]["repo_tasks"] if task["repo_id"] == "parent"), "checking")
+        state = self.scheduler.inspect()
+        statuses = {item["repo_task_id"]: item["repo_candidate_status"] for item in state["repo_attempts"]}
+        self.assertEqual(statuses["child-a"], "selected")
+        self.assertEqual(statuses["child-b"], "superseded")
+        self.assertEqual({item["repo_evidence_completeness"] for item in state["repo_attempts"]}, {1})
+        with self.assertRaisesRegex(RepoSchedulerError, "guarded integration"):
+            self.scheduler.cleanup(repo_attempt_id=result["repo_winner_attempt_id"])
+        self.assertTrue(Path(first["repo_workspace_path"]).is_dir())
+
+    def test_proposal_rejects_missing_dependency(self) -> None:
+        with self.assertRaises(Exception):
+            self.scheduler.propose(repo_parent_task_id="parent", repo_candidate_group_id="group-b", repo_title="Invalid", repo_description="bad", repo_depends_on=["missing"])
+
+    def test_expired_lease_requeues_task(self) -> None:
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=3)
+        first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
+        self.assertTrue(first["repo_lease_id"])
+        scheduler.heartbeat(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_now=105.0)
+        second = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=200.0)
+        self.assertEqual(second["repo_task_id"], "child-a")
+        self.assertEqual(second["repo_attempt_number"], 2)
+
+    def test_concurrent_claim_only_one_agent_wins(self) -> None:
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="deepseek-harness", repo_session_id="session-2", repo_capabilities=["gpu"])
+
+        def claim(agent_id: str) -> str:
+            try:
+                return self.scheduler.claim(repo_agent_id=agent_id, repo_task_id="child-a")["repo_lease_id"]
+            except RepoSchedulerError:
+                return "blocked"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(claim, ("agent-gpu", "agent-gpu-2")))
+        self.assertEqual(sum(item != "blocked" for item in outcomes), 1)
+        active = [item for item in self.scheduler.inspect()["repo_leases"] if item["repo_status"] == "active"]
+        self.assertEqual(len(active), 1)
+
+    def test_unverified_or_stale_evidence_is_rejected(self) -> None:
+        claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        with self.assertRaisesRegex(RepoSchedulerError, "persisted repo-evidence"):
+            self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest="invented")
+        digest = self.write_evidence(claimed["repo_workspace_path"], "check-a")
+        (Path(claimed["repo_workspace_path"]) / "changed.txt").write_text("after check\n", encoding="utf-8")
+        with self.assertRaisesRegex(RepoSchedulerError, "stale"):
+            self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=digest)
+
+    def test_open_fatal_finding_rejects_acceptance(self) -> None:
+        claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        digest = self.write_evidence(claimed["repo_workspace_path"], "check-a")
+        findings_path = Path(claimed["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        fatal = RepoFinding("fatal-1", "fatal", "correctness", "Unresolved failure", ("check-a",), "Repair it")
+        findings_path.write_text(json.dumps([fatal.to_dict()]), encoding="utf-8")
+        with self.assertRaisesRegex(RepoSchedulerError, "blocking findings"):
+            self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=digest)
+        resolved = RepoFinding("fatal-1", "fatal", "correctness", "Resolved failure", ("check-a",), "", "resolved")
+        findings_path.write_text(json.dumps([resolved.to_dict()]), encoding="utf-8")
+        progress = self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=digest)
+        self.assertEqual(progress["repo_status"], "active")
+
+    def test_accept_waits_for_all_candidates(self) -> None:
+        claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        digest = self.write_evidence(claimed["repo_workspace_path"], "check-a")
+        self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=digest)
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_task_id="child-a", repo_status="checking")
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=claimed["repo_lease_id"], repo_task_id="child-a", repo_status="delivered")
+        with self.assertRaisesRegex(RepoSchedulerError, "all candidates must finish"):
+            self.scheduler.accept(repo_candidate_group_id="group-a")
+
+    def test_failed_candidate_does_not_block_winner(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        digest = self.write_evidence(first["repo_workspace_path"], "check-a")
+        self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_acceptance_passed=True, repo_evidence_digest=digest)
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_task_id="child-a", repo_status="checking")
+        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_task_id="child-a", repo_status="delivered")
+        self.scheduler.release(repo_agent_id="agent-cpu", repo_lease_id=second["repo_lease_id"], repo_outcome="abandoned")
+        result = self.scheduler.accept(repo_candidate_group_id="group-a", repo_winner_task_id="child-a")
+        self.assertEqual(result["repo_winner_task_id"], "child-a")
+
+    def test_max_attempts_blocks_after_expiry(self) -> None:
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=1)
+        scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
+        scheduler.inspect()
+        task = next(item for item in scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
+        self.assertEqual(task["repo_status"], "blocked")
+
+    def test_claim_context_failure_preserves_plan_and_removes_new_worktree(self) -> None:
+        with patch.object(self.scheduler, "_write_context", side_effect=OSError("context write failed")):
+            with self.assertRaisesRegex(OSError, "context write failed"):
+                self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        state = self.scheduler.inspect()
+        task = next(item for item in state["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
+        self.assertEqual(task["repo_status"], "ready")
+        self.assertEqual(state["repo_attempts"], [])
+        worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True)
+        self.assertEqual(worktrees.count("worktree "), 1)
+
+    def test_scheduler_schema_v1_migrates_to_current_schema(self) -> None:
+        with closing(sqlite3.connect(self.scheduler.database_path)) as connection:
+            with connection:
+                connection.execute("ALTER TABLE repo_attempts DROP COLUMN repo_evidence_digest")
+                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '1' WHERE repo_key = 'repo_schema_version'")
+        migrated = RepoScheduler(self.root)
+        with closing(sqlite3.connect(migrated.database_path)) as connection:
+            version = connection.execute("SELECT repo_value FROM repo_scheduler_meta WHERE repo_key = 'repo_schema_version'").fetchone()[0]
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(repo_attempts)")}
+        self.assertEqual(version, "3")
+        self.assertIn("repo_evidence_digest", columns)
+
+
+if __name__ == "__main__":
+    unittest.main()

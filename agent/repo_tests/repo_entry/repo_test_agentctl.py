@@ -97,6 +97,29 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(document["repo_delivery"]["repo_commit_or_artifact"]["repo_commit"], None)
         self.assertEqual(document["repo_delivery"]["repo_identity_digest"], delivery.repo_identity_digest)
 
+    def test_plan_task_is_the_same_lifecycle_as_runtime_state(self) -> None:
+        self.start()
+
+        def task_status() -> str:
+            plan = json.loads((self.root / "agent" / "repo_project" / "repo-plan.json").read_text(encoding="utf-8"))
+            return next(item["repo_status"] for item in plan["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+
+        self.assertEqual(task_status(), "implementing")
+        goal = json.loads((self.root / "agent" / "repo-goal.json").read_text(encoding="utf-8"))
+        self.assertEqual(goal["repo_execution"]["repo_active_task"], "task-w4a16-route")
+        source = self.root / "src" / "value.txt"
+        source.parent.mkdir()
+        source.write_text("ok\n", encoding="utf-8")
+        self.assertEqual(self.invoke("check")[0], 0)
+        self.assertEqual(task_status(), "checking")
+        self.assertEqual(self.invoke("challenge")[0], 0)
+        self.assertEqual(task_status(), "checking")
+        self.assertEqual(self.invoke("deliver")[0], 0)
+        self.assertEqual(task_status(), "delivered")
+        goal = json.loads((self.root / "agent" / "repo-goal.json").read_text(encoding="utf-8"))
+        self.assertIsNone(goal["repo_execution"]["repo_active_task"])
+        self.assertEqual(goal["repo_execution"]["repo_next_action"], "start-task")
+
     def test_commit_publication_creates_exact_delivery_commit(self) -> None:
         self.start(repo_publication="commit")
         source = self.root / "src" / "value.txt"
@@ -121,7 +144,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         (self.root / "src" / "value.txt").write_text("bad\n", encoding="utf-8")
         code, document = self.invoke("check")
         self.assertEqual(code, 0, document)
-        self.assertEqual(document["repo_status"], "repair-required")
+        self.assertEqual(document["repo_status"], "checking")
         self.assertTrue(document["repo_findings"])
         code, document = self.invoke("recover", "--reason", "fix the failing check")
         self.assertEqual(code, 0, document)
@@ -146,7 +169,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(self.invoke("next")[0], 0)
         code, document = self.invoke("check")
         self.assertEqual(code, 0, document)
-        self.assertEqual(document["repo_status"], "repair-required")
+        self.assertEqual(document["repo_status"], "checking")
         self.assertTrue(any(item["repo_id"] == "MF-SUCCESS-001" for item in document["repo_findings"]))
 
     def test_stale_evidence_becomes_repair_required(self) -> None:
@@ -158,7 +181,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         source.write_text("two\n", encoding="utf-8")
         code, document = self.invoke("challenge")
         self.assertEqual(code, 0, document)
-        self.assertEqual(document["repo_status"], "repair-required")
+        self.assertEqual(document["repo_status"], "checking")
         self.assertTrue(any(item["repo_id"] == "MF-EVIDENCE-STALE" for item in document["repo_findings"]))
 
     def test_publish_without_transport_is_blocked(self) -> None:
@@ -338,7 +361,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         persisted = json.loads(evidence_path.read_text(encoding="utf-8"))
         self.assertNotEqual(before, persisted["repo_digest"])
         self.assertEqual(persisted["repo_metadata"]["hardware"]["repo_status"], "passed")
-        state = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-state.json").read_text(encoding="utf-8"))
+        state = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-run.json").read_text(encoding="utf-8"))["repo_state"]
         self.assertEqual(state["repo_evidence_digest"], persisted["repo_digest"])
         self.assertEqual(state["repo_findings_digest"], document["repo_findings_digest"])
         self.assertNotIn("evidence", state)
@@ -359,7 +382,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
             'unit:python3 -c "print(\'ok\')"',
         )
         self.assertEqual(code, 0, document)
-        task = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-task.json").read_text(encoding="utf-8"))
+        task = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-run.json").read_text(encoding="utf-8"))["repo_context"]
         self.assertEqual(task["repo_risk"], "maintenance")
         self.assertEqual(task["repo_metadata"]["policy"]["repo_risk"], "maintenance")
         self.assertEqual(self.invoke("next")[0], 0)
@@ -379,7 +402,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(self.invoke("check")[0], 0)
         code, document = self.invoke("repair", "--reason", "fix failing check")
         self.assertEqual(code, 0, document)
-        self.assertEqual(document["repo_status"], "implementing")
+        self.assertEqual(document["repo_status"], "checking")
         self.assertTrue(document["repo_invalidated_evidence"])
         self.assertFalse((self.root / "agent" / "repo_tmp" / "harness" / "repo-evidence.json").exists())
 
@@ -435,7 +458,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         with patch("agent.repo_entry.repo_agentctl.run_repo_check", side_effect=RuntimeError("runner interrupted")):
             with self.assertRaises(RuntimeError):
                 self.invoke("check")
-        state = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-state.json").read_text(encoding="utf-8"))
+        state = json.loads((self.root / "agent" / "repo_tmp" / "harness" / "repo-run.json").read_text(encoding="utf-8"))["repo_state"]
         self.assertEqual(state["repo_status"], "checking")
         code, document = self.invoke("recover", "--reason", "runner interrupted")
         self.assertEqual(code, 0, document)

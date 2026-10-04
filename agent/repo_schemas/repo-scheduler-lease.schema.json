@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-scheduler-lease.schema.json",
+  "title": "MetaFlux Scheduler Lease",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_lease_id", "repo_task_id", "repo_attempt_id", "repo_agent_id", "repo_status", "repo_expires_at"],
+  "properties": {
+    "repo_lease_id": {"type": "string", "minLength": 1},
+    "repo_task_id": {"type": "string", "minLength": 1},
+    "repo_attempt_id": {"type": "string", "minLength": 1},
+    "repo_agent_id": {"type": "string", "minLength": 1},
+    "repo_status": {"enum": ["active", "released", "expired", "revoked"]},
+    "repo_expires_at": {"type": ["number", "string"]},
+    "repo_created_at": {"type": "number"},
+    "repo_heartbeat_at": {"type": "number"}
+  }
+}

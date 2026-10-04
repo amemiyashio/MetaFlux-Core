@@ -8,8 +8,18 @@
   "repo_goal_schema": "agent/repo_schemas/repo-goal.schema.json",
   "repo_plan": "agent/repo_project/repo-plan.json",
   "repo_plan_schema": "agent/repo_schemas/repo-plan.schema.json",
-  "repo_flows": ["orient", "implement", "verify", "challenge", "deliver", "repair", "recover"],
-  "repo_states": ["ready", "implementing", "checking", "repair-required", "blocked", "delivered"],
+  "repo_scheduler_schemas": [
+    "agent/repo_schemas/repo-scheduler-agent.schema.json",
+    "agent/repo_schemas/repo-scheduler-lease.schema.json",
+    "agent/repo_schemas/repo-scheduler-attempt.schema.json",
+    "agent/repo_schemas/repo-scheduler-event.schema.json",
+    "agent/repo_schemas/repo-scheduler-proposal.schema.json"
+    ,"agent/repo_schemas/repo-scheduler-mutation.schema.json"
+    ,"agent/repo_schemas/repo-environment.schema.json"
+    ,"agent/repo_schemas/repo-run.schema.json"
+  ],
+  "repo_flows": ["inspect", "run", "handoff", "settle", "deliver", "replan"],
+  "repo_states": ["ready", "implementing", "checking", "blocked", "delivered"],
   "repo_capabilities": [
     "task-context-routing",
     "command-evidence",
@@ -20,13 +30,21 @@
     "roast-checker",
     "adapter-runtime-bridge",
     "canonical-publish-transport",
-    "repair-required-resume",
     "delivery-artifacts",
     "diagnostic-recovery",
     "task-plan-crud",
-    "dependency-chain-recompute"
+    "dependency-chain-recompute",
+    "multi-agent-scheduler",
+    "agent-leases",
+    "attempt-handoff",
+    "worktree-orchestration",
+    "candidate-convergence"
+    ,"recursive-decomposition"
+    ,"nix-environment-binding"
+    ,"parent-integration"
+    ,"plan-scheduler-reconciliation"
   ],
-  "repo_adapters": ["generic", "codex", "claude", "zcode"],
+  "repo_adapters": ["generic", "codex", "claude", "zcode", "deepseek-harness"],
   "repo_runtime_state": "agent/repo_tmp/harness/",
   "repo_authority": {
     "repo_objective": "agent/repo-goal.json",

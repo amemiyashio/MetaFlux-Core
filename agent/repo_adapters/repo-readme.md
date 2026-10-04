@@ -12,7 +12,7 @@ identify -> receive event -> map request -> render state -> resume
 ```
 
 The adapter may change presentation, but the normalized event and normalized
-state must remain equivalent across Codex, Claude, ZCode, and Generic.
+state must remain equivalent across Codex, Claude, ZCode, DeepSeek Harness, and Generic.
 
 ## Lifecycle mapping
 

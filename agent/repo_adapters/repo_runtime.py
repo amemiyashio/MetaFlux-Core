@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
+import shlex
 from typing import Any, Iterable, Mapping, TextIO
 
 
@@ -27,6 +28,10 @@ REPO_EVENTS = frozenset(
         "subagent-start",
         "challenge-request",
         "delivery-request",
+        "run-request",
+        "handoff-request",
+        "settle-request",
+        "replan-request",
         "repair-request",
         "interrupted",
         "error",
@@ -70,6 +75,18 @@ REPO_EVENT_ALIASES = {
     "delivery_request": "delivery-request",
     "delivery-request": "delivery-request",
     "deliveryrequest": "delivery-request",
+    "run": "run-request",
+    "run_request": "run-request",
+    "run-request": "run-request",
+    "handoff": "handoff-request",
+    "handoff_request": "handoff-request",
+    "handoff-request": "handoff-request",
+    "settle": "settle-request",
+    "settle_request": "settle-request",
+    "settle-request": "settle-request",
+    "replan": "replan-request",
+    "replan_request": "replan-request",
+    "replan-request": "replan-request",
     "repair": "repair-request",
     "repair_request": "repair-request",
     "repair-request": "repair-request",
@@ -80,7 +97,7 @@ REPO_EVENT_ALIASES = {
 }
 
 REPO_INSPECT_EVENTS = frozenset({"session-start", "resume", "compact", "subagent-start"})
-REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "next", "check", "repair"})
+REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "next", "check", "repair", "scheduler", "run", "handoff", "settle", "replan"})
 REPO_VALID_RISKS = frozenset({"maintenance", "component", "cross-component", "performance", "release"})
 REPO_VALID_PUBLICATIONS = frozenset({"local", "commit", "publish"})
 
@@ -149,14 +166,14 @@ class RepoAdapterRuntime:
     """Normalize and dispatch lifecycle events for one declared host adapter."""
 
     def __init__(self, repo_adapter: str = "generic", root: str | Path | None = None) -> None:
-        if repo_adapter not in {"generic", "codex", "claude", "zcode"}:
+        if repo_adapter not in {"generic", "codex", "claude", "zcode", "deepseek-harness"}:
             raise RepoAdapterRuntimeError(f"unknown adapter: {repo_adapter}")
         self.repo_adapter = repo_adapter
         self.root = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[2]
         self.declaration = _read_json(Path(__file__).resolve().parent / repo_adapter / "repo-adapter.json")
         self.mapping = self.declaration.get("repo_input_mapping", {})
         if not isinstance(self.mapping, Mapping):
-            raise RepoAdapterRuntimeError(f"adapter {adapter} has no input mapping")
+            raise RepoAdapterRuntimeError(f"adapter {repo_adapter} has no input mapping")
 
     def normalize(self, raw: Mapping[str, Any]) -> RepoNormalizedEvent:
         if not isinstance(raw, Mapping):
@@ -223,6 +240,9 @@ class RepoAdapterRuntime:
         risk = payload.get("risk")
         if risk in REPO_VALID_RISKS:
             args.extend(("--repo-risk", str(risk)))
+        shell_profile = payload.get("repo_shell_profile", payload.get("shell_profile"))
+        if isinstance(shell_profile, str) and shell_profile.strip():
+            args.extend(("--repo-shell-profile", shell_profile.strip()))
         publication = payload.get("publication")
         if publication in REPO_VALID_PUBLICATIONS:
             args.extend(("--repo-publication", str(publication)))
@@ -244,6 +264,51 @@ class RepoAdapterRuntime:
             return self._start_args(payload)
         if event.repo_event in {"tool-call", "tool-result"}:
             requested = _first_value(payload, "harness_command", "agentctl_command", "command")
+            if isinstance(requested, str) and requested.startswith("scheduler "):
+                return shlex.split(requested)
+            if requested == "scheduler":
+                scheduler_command = payload.get("scheduler_command")
+                if not isinstance(scheduler_command, str) or not scheduler_command.strip():
+                    return ["scheduler", "inspect"]
+                args = ["scheduler", scheduler_command]
+                for key, flag in (
+                    ("repo_agent_id", "--repo-agent-id"),
+                    ("repo_adapter", "--repo-adapter"),
+                    ("repo_session_id", "--repo-session-id"),
+                    ("repo_lease_id", "--repo-lease-id"),
+                    ("repo_task_id", "--repo-task-id"),
+                    ("repo_parent_task_id", "--repo-parent-task-id"),
+                    ("repo_candidate_group_id", "--repo-candidate-group-id"),
+                    ("repo_reason", "--repo-reason"),
+                    ("repo_phase", "--repo-phase"),
+                    ("repo_next_action", "--repo-next-action"),
+                    ("repo_commit", "--repo-commit"),
+                    ("repo_evidence_digest", "--repo-evidence-digest"),
+                    ("repo_snapshot", "--repo-snapshot"),
+                    ("repo_title", "--repo-title"),
+                    ("repo_description", "--repo-description"),
+                    ("repo_owner", "--repo-owner"),
+                    ("repo_risk", "--repo-risk"),
+                    ("repo_shell_profile", "--repo-shell-profile"),
+                ):
+                    value = payload.get(key)
+                    if value is not None:
+                        args.extend((flag, json.dumps(value, sort_keys=True) if isinstance(value, Mapping) else str(value)))
+                for value in _string_values(payload.get("repo_capabilities")):
+                    args.extend(("--repo-capability", value))
+                for value in _string_values(payload.get("repo_required_capabilities")):
+                    args.extend(("--repo-required-capability", value))
+                for value in _string_values(payload.get("repo_acceptance")):
+                    args.extend(("--repo-acceptance", value))
+                for value in _string_values(payload.get("repo_depends_on")):
+                    args.extend(("--repo-depends-on", value))
+                for value in _string_values(payload.get("repo_scope")):
+                    args.extend(("--repo-scope", value))
+                if payload.get("repo_acceptance_passed") is True:
+                    args.append("--repo-acceptance-passed")
+                if payload.get("repo_acceptance_passed") is False:
+                    args.append("--repo-acceptance-failed")
+                return args
             if requested in REPO_ALLOWED_EVENT_COMMANDS:
                 return [str(requested)]
             return ["inspect"]
@@ -260,6 +325,29 @@ class RepoAdapterRuntime:
             return args
         if event.repo_event == "delivery-request":
             return ["deliver"]
+        if event.repo_event == "run-request":
+            return ["run"]
+        if event.repo_event == "handoff-request":
+            args = ["handoff"]
+            for key, flag in (("repo_agent_id", "--repo-agent-id"), ("repo_lease_id", "--repo-lease-id"), ("reason", "--repo-reason")):
+                value = payload.get(key)
+                if value is not None:
+                    args.extend((flag, str(value)))
+            return args
+        if event.repo_event == "settle-request":
+            args = ["settle"]
+            for key, flag in (("repo_candidate_group_id", "--repo-candidate-group-id"), ("repo_parent_task_id", "--repo-parent-task-id"), ("repo_winner_task_id", "--repo-winner-task-id")):
+                value = payload.get(key)
+                if value is not None:
+                    args.extend((flag, str(value)))
+            for value in _string_values(payload.get("repo_check")):
+                args.extend(("--repo-check", value))
+            return args
+        if event.repo_event == "replan-request":
+            patch = payload.get("repo_patch") or payload.get("patch")
+            if patch is None:
+                raise RepoAdapterRuntimeError("replan-request requires payload.repo_patch")
+            return ["replan", "--repo-patch", json.dumps(patch, sort_keys=True) if isinstance(patch, Mapping) else str(patch)]
         if event.repo_event == "repair-request":
             args = ["repair"]
             reason = _first_value(payload, "reason", "message")
@@ -290,6 +378,32 @@ class RepoAdapterRuntime:
             result = {}
         return code, result, errors.getvalue().strip()
 
+    def _ensure_plan_task(self, payload: Mapping[str, Any]) -> None:
+        """Materialize an external task request in the canonical plan before start."""
+
+        task_id = payload.get("task_id")
+        objective = payload.get("objective")
+        if not isinstance(task_id, str) or not task_id.strip() or not isinstance(objective, str) or not objective.strip():
+            return
+        from agent.repo_engine.repo_plan import load_repo_plan, repo_plan_view
+
+        plan = load_repo_plan(self.root)
+        if any(task.get("repo_id") == task_id for task in repo_plan_view(plan)["repo_tasks"]):
+            return
+        code, result, stderr = self._invoke(
+            [
+                "plan",
+                "add",
+                "--repo-task-id",
+                task_id,
+                "--repo-title",
+                objective,
+            ]
+        )
+        if code:
+            detail = result.get("repo_blockers") or [stderr or "plan task creation failed"]
+            raise RepoAdapterRuntimeError(str(detail[0]))
+
     @staticmethod
     def _diagnostics(code: int, result: Mapping[str, Any], stderr: str) -> list[str]:
         values: list[str] = []
@@ -308,6 +422,8 @@ class RepoAdapterRuntime:
     def handle(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         try:
             event = self.normalize(raw)
+            if event.repo_event == "task-request":
+                self._ensure_plan_task(event.repo_payload)
             code, result, stderr = self._invoke(self._event_args(event))
             status = str(result.get("repo_status", "blocked" if code else "ready"))
             next_value = result.get("repo_next_action")

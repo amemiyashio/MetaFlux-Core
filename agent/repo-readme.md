@@ -2,18 +2,19 @@
 
 This directory contains the project-specific Agent Harness for MetaFlux. It
 coordinates implementation, verification, challenge, delivery, and recovery
-for Codex, Claude, ZCode, and generic Agent clients.
+for Codex, Claude, ZCode, DeepSeek Harness, and generic Agent clients.
 
 ## Public flow
 
 ```text
-orient -> implement -> verify -> challenge -> deliver
+inspect -> run -> settle -> deliver
 ```
 
-The only task states are `ready`, `implementing`, `checking`,
-`repair-required`, `blocked`, and `delivered`. Review and roast are challenge
-actions. Verification produces evidence. Neither creates another lifecycle
-state.
+The executable task graph uses one project lifecycle vocabulary:
+`ready`, `implementing`, `checking`, `blocked`, and `delivered`. Dependency
+waiting is a derived view (`repo_planned_tasks`); repair is a finding with
+`repo_next_action=repair-findings`. Agent, lease, attempt and worktree data
+are execution diagnostics and never define project progress.
 
 ## Layout
 
@@ -27,7 +28,8 @@ state.
 - `repo_schemas/`: machine-readable task, state, evidence, finding, delivery, and
   adapter contracts.
 - `repo_tests/`: Harness contract and behavior tests.
-- `repo_tmp/`: ignored current-run state, evidence, diagnostics, and delivery artifacts.
+- `repo_tmp/`: ignored `repo-run.json`, evidence, diagnostics, delivery artifacts,
+  and scheduler context.
 
 ## Operating rules
 
@@ -61,12 +63,54 @@ current operating model.
 - `repo_execution` contains epoch, batch, and active task execution state. It
   does not redefine the product plan.
 
-The executable task graph lives in `repo_project/repo-plan.json`. Use
-`repo-agentctl plan inspect` to view its topological chain, ready tasks, and
-revision. Use `plan add`, `plan update`, and `plan remove` for CRUD edits. Each
-edit validates dependencies and recomputes the chain; removing a task with
-dependents requires an explicit `--detach-dependents`. The graph changes task
-orchestration only and never advances product acceptance.
+The executable task graph lives in `repo_project/repo-plan.json` and is the
+canonical task lifecycle record. `inspect` shows the project view, ready leaves,
+blocked work, and next action. `run` prepares the next leaf in an isolated
+worktree. `handoff` preserves an interrupted attempt. `settle` performs parent
+integration. `replan` applies a deterministic recursive graph patch. Low-level
+`plan` and `scheduler` commands are for adapters and diagnostics.
 
 The current initiative is planned, its one work item has completed zero of one
 iteration and zero of three acceptance conditions, and there is no active task.
+
+## Multi-agent scheduling
+
+The scheduler coordinates independent execution children around one coordination
+task. Dynamic facts are stored in the ignored Git common-directory database
+`.git/metaflux-agent-scheduler.sqlite`; `repo-plan.json` remains the only task
+lifecycle authority.
+
+```text
+repo-agentctl inspect
+repo-agentctl run --repo-agent-id A --repo-adapter codex --repo-session-id S
+repo-agentctl handoff --repo-agent-id A --repo-lease-id LEASE --repo-reason interrupted
+repo-agentctl settle --repo-candidate-group-id GROUP --repo-check "ctest --test-dir BUILD"
+repo-agentctl replan --repo-patch PATCH.json
+```
+
+Each execution child has one active lease, an isolated `agent/<task>/<attempt>`
+branch and a worktree. Handoff releases the lease while retaining its worktree,
+commits, snapshots, events and evidence for the next Agent. `scheduler propose`
+adds a validated execution child below a coordination node. After candidates
+pass acceptance checks, `settle` compares evidence completeness,
+blocking findings, priority and stable task ID, and records one winner while
+retaining losing diagnostics.
+`scheduler cleanup` removes only a completed clean worktree. The selected
+candidate worktree stays available for guarded integration; dirty and
+incomplete worktrees remain available for handoff.
+
+`repo_acceptance` entries bind required check IDs from the persisted evidence
+bundle. A passing progress report includes `--repo-evidence-digest`; the
+scheduler verifies that bundle against the candidate worktree HEAD and content
+digest, then derives evidence completeness and blocking findings. The configured
+30-second heartbeat is the client reporting interval; the 120-second lease
+expiry is enforced by the scheduler.
+
+## Nix execution
+
+Each task has an optional `repo_shell_profile`. The project derives it from
+owner, risk, scope and task kind when omitted. Profiles are `default`,
+`provider`, `runtime`, `release`, `rocm`, `vulkan`, `vulkan-runtime`,
+`pytorch-baseline`, `pytorch-frontier`, `vfio-user`, and `linux-debug`.
+Checks run through `nix develop .#PROFILE --command ...`; attempt and evidence
+records bind the profile, Flake revision and environment digest.

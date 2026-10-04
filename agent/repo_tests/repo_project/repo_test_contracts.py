@@ -62,14 +62,14 @@ class ProjectContractTests(unittest.TestCase):
         self.assertEqual(plan["repo_schema_version"], schema["properties"]["repo_schema_version"]["const"])
         self.assertEqual(plan["repo_initiative"], "initiative-high-throughput-serving")
         self.assertEqual(plan["repo_work_item"], "work-item-high-throughput-serving-0001")
-        self.assertEqual(len(plan["repo_tasks"]), 4)
+        self.assertEqual(len(plan["repo_tasks"]), 5)
 
     def test_profile_points_to_single_goal_and_public_flow(self) -> None:
         profile = read_json(PROJECT / "repo-profile.json")
         self.assertEqual(profile["repo_authority"]["repo_objective"], "../repo-goal.json")
-        self.assertEqual(profile["repo_default_flow"], ["orient", "implement", "verify", "challenge", "deliver"])
-        self.assertEqual(profile["repo_repair_flow"], ["repair", "implement"])
-        self.assertEqual(profile["repo_recovery_flow"], ["recover", "implement"])
+        self.assertEqual(profile["repo_default_flow"], ["inspect", "run", "settle", "deliver"])
+        self.assertEqual(profile["repo_repair_flow"], ["run", "settle"])
+        self.assertEqual(profile["repo_recovery_flow"], ["handoff", "run"])
         self.assertTrue(profile["repo_rules"]["repo_one_next_action"])
 
     def test_risk_profiles_reference_only_declared_workflows(self) -> None:

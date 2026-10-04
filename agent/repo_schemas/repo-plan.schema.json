@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["repo_schema_version", "repo_plan_id", "repo_plan_revision", "repo_initiative", "repo_work_item", "repo_tasks"],
   "properties": {
-    "repo_schema_version": {"const": 1},
+    "repo_schema_version": {"const": 3},
     "repo_plan_id": {"type": "string", "minLength": 1},
     "repo_plan_revision": {"type": "integer", "minimum": 1},
     "repo_initiative": {"type": "string", "minLength": 1},
@@ -17,13 +17,26 @@
     "repo_task": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["repo_id", "repo_title", "repo_description", "repo_depends_on", "repo_status"],
+      "required": ["repo_id", "repo_title", "repo_description", "repo_depends_on", "repo_status", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_priority", "repo_required_capabilities", "repo_acceptance", "repo_outcome", "repo_scope", "repo_owner", "repo_risk", "repo_shell_profile"],
       "properties": {
         "repo_id": {"type": "string", "minLength": 1},
         "repo_title": {"type": "string", "minLength": 1},
         "repo_description": {"type": "string"},
         "repo_depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
-        "repo_status": {"enum": ["planned", "active", "completed", "blocked"]}
+        "repo_status": {"enum": ["ready", "implementing", "checking", "blocked", "delivered"]},
+        "repo_task_kind": {"enum": ["coordination", "execution"]},
+        "repo_parent_task_id": {"type": ["string", "null"]},
+        "repo_candidate_group_id": {"type": ["string", "null"]},
+        "repo_priority": {"type": "integer"},
+        "repo_required_capabilities": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "repo_acceptance": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "repo_outcome": {"type": "string", "minLength": 1},
+        "repo_scope": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "repo_owner": {"type": "string", "minLength": 1},
+        "repo_risk": {"enum": ["maintenance", "component", "cross-component", "performance", "release"]},
+        "repo_shell_profile": {"type": ["string", "null"]},
+        "repo_next_action": {"type": "string"},
+        "repo_decomposition_error": {"type": "string", "minLength": 1}
       }
     }
   }

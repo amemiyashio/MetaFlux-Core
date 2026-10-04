@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-run.schema.json",
+  "title": "MetaFlux Harness Run",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["repo_context", "repo_state", "repo_task_id", "repo_phase", "repo_next_action"],
+  "properties": {
+    "repo_context": {"$ref": "repo-task.schema.json"},
+    "repo_state": {"$ref": "repo-state.schema.json"},
+    "repo_task_id": {"type": "string", "minLength": 1},
+    "repo_attempt_id": {"type": ["string", "null"]},
+    "repo_phase": {"enum": ["ready", "implementing", "checking", "blocked", "delivered"]},
+    "repo_next_action": {"type": "string", "minLength": 1},
+    "repo_evidence_digest": {"type": ["string", "null"]},
+    "repo_finding_digest": {"type": ["string", "null"]},
+    "repo_shell_profile": {"type": ["string", "null"]},
+    "repo_base_revision": {"type": ["string", "null"]},
+    "repo_current_head": {"type": ["string", "null"]}
+  }
+}

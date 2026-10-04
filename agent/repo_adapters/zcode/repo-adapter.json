@@ -14,6 +14,10 @@
     "subagent-start",
     "challenge-request",
     "delivery-request",
+    "run-request",
+    "handoff-request",
+    "settle-request",
+    "replan-request",
     "repair-request",
     "interrupted",
     "error"

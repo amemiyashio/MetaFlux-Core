@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .repo_diagnostics import RepoFinding, repo_findings_digest, repo_next_action
+from .repo_lifecycle import REPO_LIFECYCLE_STATUSES
 
 
-REPO_STATUSES = frozenset({"ready", "implementing", "checking", "repair-required", "blocked", "delivered"})
+REPO_STATUSES = REPO_LIFECYCLE_STATUSES
 REPO_STATE_FIELDS = frozenset({
     "repo_status",
     "repo_objective",

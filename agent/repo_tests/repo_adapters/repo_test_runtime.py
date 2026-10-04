@@ -37,7 +37,7 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
 
     @staticmethod
     def host_event(repo_adapter: str, repo_event: str, payload: dict, repo_request_id: str) -> dict:
-        if repo_adapter == "generic":
+        if repo_adapter in {"generic", "deepseek-harness"}:
             return {"event": repo_event, "payload": payload, "request_id": repo_request_id}
         if repo_adapter == "codex":
             return {
@@ -49,7 +49,7 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
 
     def test_all_adapters_forward_the_same_lifecycle_fixture(self) -> None:
         statuses: dict[str, list[tuple[str, str]]] = {}
-        for adapter in ("generic", "codex", "claude", "zcode"):
+        for adapter in ("generic", "codex", "claude", "zcode", "deepseek-harness"):
             temporary = self.make_root()
             try:
                 runtime = RepoAdapterRuntime(adapter, temporary.name)
@@ -127,7 +127,7 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
 
     def test_adapterctl_process_entrypoint_emits_jsonl_for_each_adapter(self) -> None:
         entrypoint = ROOT / "repo_entry" / "repo_adapterctl.py"
-        for adapter in ("generic", "codex", "claude", "zcode"):
+        for adapter in ("generic", "codex", "claude", "zcode", "deepseek-harness"):
             temporary = self.make_root()
             try:
                 completed = subprocess.run(
@@ -189,14 +189,14 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
                 "request_id": "check-1",
                 "payload": {"command": "check", "exit_status": 3},
             })
-            self.assertEqual(failed["status"], "repair-required")
+            self.assertEqual(failed["status"], "checking")
             repaired = runtime.handle({
                 "event": "repair-request",
                 "request_id": "repair-1",
                 "payload": {"reason": "fix fixture"},
             })
             self.assertEqual(repaired["event"], "repair-request")
-            self.assertEqual(repaired["status"], "implementing")
+            self.assertEqual(repaired["status"], "checking")
         finally:
             temporary.cleanup()
 
@@ -218,10 +218,28 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
                 },
             })
             self.assertEqual(response["status"], "ready")
-            task = json.loads((Path(temporary.name) / "agent" / "repo_tmp" / "harness" / "repo-task.json").read_text(encoding="utf-8"))
-            self.assertEqual(task["repo_metadata"]["repo_publish_transport"], "agent/repo_tmp/publish.json")
+            run = json.loads((Path(temporary.name) / "agent" / "repo_tmp" / "harness" / "repo-run.json").read_text(encoding="utf-8"))
+            self.assertEqual(run["repo_context"]["repo_metadata"]["repo_publish_transport"], "agent/repo_tmp/publish.json")
         finally:
             temporary.cleanup()
+
+    def test_all_adapters_can_register_scheduler_agent(self) -> None:
+        for adapter in ("generic", "codex", "claude", "zcode", "deepseek-harness"):
+            temporary = self.make_root()
+            try:
+                runtime = RepoAdapterRuntime(adapter, temporary.name)
+                response = runtime.handle(self.host_event(adapter, "tool-call", {
+                    "command": "scheduler",
+                    "scheduler_command": "register",
+                    "repo_agent_id": f"agent-{adapter}",
+                    "repo_adapter": adapter,
+                    "repo_session_id": f"session-{adapter}",
+                    "repo_capabilities": ["python"],
+                }, f"register-{adapter}"))
+                self.assertEqual(response["status"], "registered")
+                self.assertEqual(response["payload"]["repo_scheduler_status"], "register")
+            finally:
+                temporary.cleanup()
 
 
 if __name__ == "__main__":

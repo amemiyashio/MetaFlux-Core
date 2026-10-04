@@ -23,14 +23,13 @@
     "tests": "tests/",
     "toolchains": "toolchains/"
   },
-  "repo_default_flow": ["orient", "implement", "verify", "challenge", "deliver"],
-  "repo_repair_flow": ["repair", "implement"],
-  "repo_recovery_flow": ["recover", "implement"],
+  "repo_default_flow": ["inspect", "run", "settle", "deliver"],
+  "repo_repair_flow": ["run", "settle"],
+  "repo_recovery_flow": ["handoff", "run"],
   "repo_state_vocabulary": [
     "ready",
     "implementing",
     "checking",
-    "repair-required",
     "blocked",
     "delivered"
   ],

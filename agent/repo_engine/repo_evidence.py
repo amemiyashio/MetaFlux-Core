@@ -139,6 +139,9 @@ class RepoEvidenceBundle:
     repo_head_revision: str | None = None
     repo_content_digest: str | None = None
     repo_toolchain_digest: str | None = None
+    repo_shell_profile: str | None = None
+    repo_flake_revision: str | None = None
+    repo_environment_digest: str | None = None
     repo_metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @property
@@ -184,6 +187,9 @@ class RepoEvidenceBundle:
             "repo_head_revision": self.repo_head_revision,
             "repo_content_digest": self.repo_content_digest,
             "repo_toolchain_digest": self.repo_toolchain_digest,
+            "repo_shell_profile": self.repo_shell_profile,
+            "repo_flake_revision": self.repo_flake_revision,
+            "repo_environment_digest": self.repo_environment_digest,
             "repo_metadata": dict(self.repo_metadata),
         }
 
@@ -247,6 +253,9 @@ def aggregate_repo_evidence(
     repo_head_revision: str | None = None,
     repo_content_digest: str | None = None,
     repo_toolchain_digest: str | None = None,
+    repo_shell_profile: str | None = None,
+    repo_flake_revision: str | None = None,
+    repo_environment_digest: str | None = None,
     repo_metadata: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
 ) -> RepoEvidenceBundle:
@@ -262,6 +271,9 @@ def aggregate_repo_evidence(
         repo_head_revision=repo_head_revision,
         repo_content_digest=repo_content_digest,
         repo_toolchain_digest=repo_toolchain_digest,
+        repo_shell_profile=repo_shell_profile,
+        repo_flake_revision=repo_flake_revision,
+        repo_environment_digest=repo_environment_digest,
         repo_metadata=dict(repo_metadata or {}),
     )
 
@@ -275,6 +287,9 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         "repo_head_revision",
         "repo_content_digest",
         "repo_toolchain_digest",
+        "repo_shell_profile",
+        "repo_flake_revision",
+        "repo_environment_digest",
         "repo_metadata",
         "repo_digest",
         "repo_passed",
@@ -350,6 +365,9 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         repo_head_revision=value.get("repo_head_revision"),
         repo_content_digest=value.get("repo_content_digest"),
         repo_toolchain_digest=value.get("repo_toolchain_digest"),
+        repo_shell_profile=value.get("repo_shell_profile"),
+        repo_flake_revision=value.get("repo_flake_revision"),
+        repo_environment_digest=value.get("repo_environment_digest"),
         repo_metadata=repo_metadata,
     )
     recorded_digest = value.get("repo_digest")

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaflux.dev/schemas/repo-scheduler-event.schema.json",
+  "title": "MetaFlux Scheduler Event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repo_event_type", "repo_payload", "repo_payload_digest", "repo_created_at"],
+  "properties": {
+    "repo_event_type": {"type": "string", "minLength": 1},
+    "repo_task_id": {"type": ["string", "null"]},
+    "repo_attempt_id": {"type": ["string", "null"]},
+    "repo_agent_id": {"type": ["string", "null"]},
+    "repo_payload": {"type": "object"},
+    "repo_payload_digest": {"type": "string", "minLength": 1},
+    "repo_created_at": {"type": ["number", "string"]},
+    "repo_event_id": {"type": "integer", "minimum": 1}
+  }
+}

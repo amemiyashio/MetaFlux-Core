@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Mapping
 
+from .repo_environment import REPO_NIX_PROFILES
+
 
 class RepoContextError(ValueError):
     """Raised when a task context is incomplete or malformed."""
@@ -61,11 +63,15 @@ class RepoTaskContext:
     repo_checks: tuple[RepoCheckSpec, ...] = ()
     repo_publication: str = "local"
     repo_task_id: str = "task-0001"
+    repo_outcome: str | None = None
+    repo_shell_profile: str | None = None
     repo_metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "repo_task_id": self.repo_task_id,
+            "repo_outcome": self.repo_outcome,
+            "repo_shell_profile": self.repo_shell_profile,
             "repo_objective": self.repo_objective,
             "repo_success_conditions": list(self.repo_success_conditions),
             "repo_scope": list(self.repo_scope),
@@ -95,6 +101,12 @@ def validate_repo_context(context: RepoTaskContext) -> RepoTaskContext:
         raise RepoContextError("repo_success_conditions entries must be non-empty strings")
     if not isinstance(context.repo_task_id, str) or not context.repo_task_id.strip():
         raise RepoContextError("repo_task_id must be a non-empty string")
+    if context.repo_outcome is not None and (not isinstance(context.repo_outcome, str) or not context.repo_outcome.strip()):
+        raise RepoContextError("repo_outcome must be a non-empty string when present")
+    if context.repo_shell_profile is not None and (not isinstance(context.repo_shell_profile, str) or not context.repo_shell_profile.strip()):
+        raise RepoContextError("repo_shell_profile must be a non-empty string when present")
+    if context.repo_shell_profile is not None and context.repo_shell_profile not in REPO_NIX_PROFILES:
+        raise RepoContextError(f"unknown repo_shell_profile: {context.repo_shell_profile}")
     if not isinstance(context.repo_owner, str) or not context.repo_owner.strip():
         raise RepoContextError("repo_owner must be a non-empty string")
     if not isinstance(context.repo_metadata, Mapping):
@@ -127,6 +139,8 @@ def repo_context_from_dict(value: Mapping[str, Any]) -> RepoTaskContext:
         raise RepoContextError("repo_success_conditions must be a list")
     context = RepoTaskContext(
         repo_task_id=value.get("repo_task_id", "task-0001"),
+        repo_outcome=value.get("repo_outcome"),
+        repo_shell_profile=value.get("repo_shell_profile"),
         repo_objective=value.get("repo_objective", ""),
         repo_success_conditions=tuple(raw_success_conditions),
         repo_scope=tuple(value.get("repo_scope", [])),

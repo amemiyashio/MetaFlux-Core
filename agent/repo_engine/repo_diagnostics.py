@@ -129,8 +129,6 @@ def repo_next_action(repo_status: str, findings: Iterable[RepoFinding] = (), rep
         if list(repo_blockers) or repo_blocking_findings(findings):
             return "repair-findings"
         return "deliver" if repo_challenge_complete else "challenge"
-    if repo_status == "repair-required":
-        return "repair-findings"
     if repo_status == "blocked":
         return "resolve-repo_blockers"
     if repo_status == "delivered":

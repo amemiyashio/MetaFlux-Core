@@ -28,6 +28,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       agent.repo_tests.repo_core.repo_test_policy
       agent.repo_tests.repo_core.repo_test_publish
       agent.repo_tests.repo_core.repo_test_schemas
+      agent.repo_tests.repo_core.repo_test_scheduler
+      agent.repo_tests.repo_core.repo_test_recursive
       agent.repo_tests.repo_project.repo_test_namespace
       agent.repo_tests.repo_entry.repo_test_agentctl)
     string(REPLACE "." "-" test_slug "${test_name}")

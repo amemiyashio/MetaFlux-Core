@@ -7,6 +7,8 @@
   "required": ["repo_task_id", "repo_objective", "repo_success_conditions", "repo_scope", "repo_owner", "repo_risk", "repo_checks", "repo_publication", "repo_metadata"],
   "properties": {
     "repo_task_id": {"type": "string", "minLength": 1},
+    "repo_outcome": {"type": ["string", "null"]},
+    "repo_shell_profile": {"type": ["string", "null"]},
     "repo_objective": {"type": "string", "minLength": 1},
     "repo_success_conditions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
     "repo_scope": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "uniqueItems": true},

@@ -75,4 +75,10 @@ def repo_task_lock(root: str | Path, *, repo_timeout_seconds: float = 30.0) -> R
     return RepoFileLock(Path(root) / "agent" / "repo_tmp" / ".task.lock", repo_timeout_seconds=repo_timeout_seconds)
 
 
-__all__ = ["RepoFileLock", "RepoLockError", "repo_task_lock"]
+def repo_scheduler_lock(path: str | Path, *, repo_timeout_seconds: float = 30.0) -> RepoFileLock:
+    """Return the cross-worktree lock used for scheduler plan mutations."""
+
+    return RepoFileLock(Path(path), repo_timeout_seconds=repo_timeout_seconds)
+
+
+__all__ = ["RepoFileLock", "RepoLockError", "repo_scheduler_lock", "repo_task_lock"]

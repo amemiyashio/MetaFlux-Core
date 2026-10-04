@@ -2,7 +2,7 @@
   "repo_schema_version": 1,
   "repo_id": "recover",
   "repo_purpose": "Preserve diagnostics, discard stale evidence, and return an interrupted task to a usable state.",
-  "repo_input_status": ["repair-required", "blocked", "checking"],
+  "repo_input_status": ["blocked", "checking"],
   "repo_output_status": ["implementing", "blocked"],
   "repo_required_inputs": ["repo_task_context", "repo_failure_or_interruption", "repo_current_tree"],
   "repo_outputs": ["repo_recovery_summary", "repo_preserved_diagnostics", "repo_invalidated_evidence", "repo_next_state"],
