@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
+from threading import Event, Thread
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 from .repo_context import RepoCheckSpec
@@ -21,13 +23,13 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class RepoExecutionResult:
     repo_task_id: str
-    repo_environment: RepoEnvironmentSpec
+    repo_environment: RepoEnvironmentSpec | None
     repo_evidence: RepoEvidenceBundle
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "repo_task_id": self.repo_task_id,
-            "repo_environment": self.repo_environment.to_dict(),
+            "repo_environment": self.repo_environment.to_dict() if self.repo_environment else None,
             "repo_evidence": self.repo_evidence.to_dict(),
         }
 
@@ -55,6 +57,86 @@ def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+@contextmanager
+def _maintain_lease(scheduler: "RepoScheduler", agent_id: str, lease_id: str):
+    """Renew while commands run; stop before lifecycle closes the lease."""
+    stopped = Event()
+    errors: list[Exception] = []
+
+    def renew() -> None:
+        scheduler.heartbeat(repo_agent_id=agent_id, repo_lease_id=lease_id)
+
+    def heartbeat() -> None:
+        interval = min(scheduler.heartbeat_seconds, scheduler.lease_seconds / 3)
+        while not stopped.wait(interval):
+            try:
+                renew()
+            except Exception as error:
+                errors.append(error)
+                return
+
+    renew()
+    worker = Thread(target=heartbeat, name="repo-lease-heartbeat", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
+    if errors:
+        raise errors[0]
+    renew()
+
+
+def run_repo_checks(
+    root: str | Path,
+    task: Mapping[str, Any],
+    checks: Sequence[RepoCheckSpec],
+    *,
+    success_conditions: Sequence[str] | None = None,
+    repo_base_revision: str | None = None,
+    repo_environment: RepoEnvironmentSpec | None = None,
+    repo_metadata: Mapping[str, Any] | None = None,
+) -> RepoExecutionResult:
+    root_path = Path(root).resolve()
+    task_with_profile = dict(task)
+    environment = repo_environment
+    if environment is None and (root_path / "flake.nix").is_file():
+        environment = resolve_repo_environment(root_path, task_with_profile)
+    before = repo_snapshot(root_path)
+    results: list[RepoCheckResult] = []
+    for check in checks:
+        completed = (
+            run_repo_in_environment(root_path, environment, check.repo_argv, timeout=check.repo_timeout_seconds)
+            if environment is not None
+            else subprocess.run(check.repo_argv, cwd=root_path, capture_output=True, text=True, timeout=check.repo_timeout_seconds)
+        )
+        results.append(RepoCheckResult(
+            repo_id=check.repo_id, repo_argv=check.repo_argv,
+            repo_status="passed" if completed.returncode == 0 else "failed",
+            repo_returncode=completed.returncode, repo_stdout=completed.stdout,
+            repo_stderr=completed.stderr, repo_optional=check.repo_optional,
+        ))
+    after = repo_snapshot(root_path)
+    metadata = dict(repo_metadata or {})
+    metadata["repo_changed_paths"] = repo_task_changed_paths(root_path, repo_base_revision or str(before["repo_head_revision"]))
+    bundle = aggregate_repo_evidence(
+        results,
+        repo_base_revision=repo_base_revision or str(before.get("repo_head_revision")),
+        repo_head_revision=str(after.get("repo_head_revision")),
+        repo_content_digest=str(after.get("repo_content_digest")),
+        repo_metadata=metadata,
+        cwd=root_path,
+        repo_shell_profile=environment.repo_shell_profile if environment else None,
+        repo_flake_revision=environment.repo_flake_revision if environment else None,
+        repo_environment_digest=environment.repo_environment_digest if environment else None,
+    )
+    bundle = bind_repo_success_conditions_to_evidence(bundle, success_conditions or task.get("repo_acceptance", []))
+    evidence_path = root_path / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+    _write_json(evidence_path, bundle.to_dict())
+    return RepoExecutionResult(str(task.get("repo_id")), environment, bundle)
+
+
 def execute_repo_leaf(
     root: str | Path,
     task: Mapping[str, Any],
@@ -64,35 +146,18 @@ def execute_repo_leaf(
     repo_base_revision: str | None = None,
     repo_environment: RepoEnvironmentSpec | None = None,
 ) -> RepoExecutionResult:
+    """Run the shared check/evidence pipeline for an execution leaf."""
+
     root_path = Path(root).resolve()
-    task_with_profile = dict(task)
-    environment = repo_environment or resolve_repo_environment(root_path, task_with_profile)
-    before = repo_snapshot(root_path)
-    results: list[RepoCheckResult] = []
-    for check in checks:
-        completed = run_repo_in_environment(root_path, environment, check.repo_argv, timeout=check.repo_timeout_seconds)
-        results.append(RepoCheckResult(
-            repo_id=check.repo_id, repo_argv=check.repo_argv,
-            repo_status="passed" if completed.returncode == 0 else "failed",
-            repo_returncode=completed.returncode, repo_stdout=completed.stdout,
-            repo_stderr=completed.stderr, repo_optional=check.repo_optional,
-        ))
-    after = repo_snapshot(root_path)
-    bundle = aggregate_repo_evidence(
-        results,
-        repo_base_revision=repo_base_revision or str(before.get("repo_head_revision")),
-        repo_head_revision=str(after.get("repo_head_revision")),
-        repo_content_digest=str(after.get("repo_content_digest")),
-        repo_metadata={"repo_changed_paths": repo_task_changed_paths(root_path, repo_base_revision or str(before["repo_head_revision"]))},
-        cwd=root_path,
-        repo_shell_profile=environment.repo_shell_profile,
-        repo_flake_revision=environment.repo_flake_revision,
-        repo_environment_digest=environment.repo_environment_digest,
+    environment = repo_environment or resolve_repo_environment(root_path, task)
+    return run_repo_checks(
+        root_path,
+        task,
+        checks,
+        success_conditions=success_conditions,
+        repo_base_revision=repo_base_revision,
+        repo_environment=environment,
     )
-    bundle = bind_repo_success_conditions_to_evidence(bundle, success_conditions or task.get("repo_acceptance", []))
-    evidence_path = root_path / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
-    _write_json(evidence_path, bundle.to_dict())
-    return RepoExecutionResult(str(task.get("repo_id")), environment, bundle)
 
 
 def execute_repo_attempt(
@@ -112,28 +177,30 @@ def execute_repo_attempt(
 
     if not checks:
         raise ValueError("an execution attempt requires at least one check")
-    execution = execute_repo_leaf(
-        claim["repo_workspace_path"],
-        claim["repo_task"],
-        checks,
-        repo_base_revision=claim.get("repo_base_revision"),
-        repo_environment=RepoEnvironmentSpec(claim["repo_shell_profile"], claim["repo_flake_revision"], claim["repo_environment_digest"])
-        if all(claim.get(key) for key in ("repo_shell_profile", "repo_flake_revision", "repo_environment_digest")) else None,
-    )
-    diff_base = claim.get("repo_base_revision") or execution.repo_evidence.repo_base_revision
-    diff_result = subprocess.run(
-        ["git", "diff", "--binary", str(diff_base)],
-        cwd=claim["repo_workspace_path"], capture_output=True, text=True, check=False,
-    )
-    challenge = challenge_repo_task(
-        claim["repo_task"],
-        repo_checks=checks,
-        repo_changed_paths=execution.repo_evidence.repo_metadata.get("repo_changed_paths", []),
-        repo_evidence=execution.repo_evidence,
-        repo_diff=diff_result.stdout,
-    )
-    findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
-    _write_json(findings_path, [finding.to_dict() for finding in challenge.repo_findings])
+    with _maintain_lease(scheduler, repo_agent_id, claim["repo_lease_id"]):
+        execution = execute_repo_leaf(
+            claim["repo_workspace_path"],
+            claim["repo_task"],
+            checks,
+            repo_base_revision=claim.get("repo_base_revision"),
+            repo_environment=RepoEnvironmentSpec(claim["repo_shell_profile"], claim["repo_flake_revision"], claim["repo_environment_digest"])
+            if all(claim.get(key) for key in ("repo_shell_profile", "repo_flake_revision", "repo_environment_digest")) else None,
+        )
+        diff_base = claim.get("repo_base_revision") or execution.repo_evidence.repo_base_revision
+        diff_result = subprocess.run(
+            ["git", "diff", "--binary", str(diff_base)],
+            cwd=claim["repo_workspace_path"], capture_output=True, text=True, check=False,
+        )
+        challenge = challenge_repo_task(
+            claim["repo_task"],
+            repo_root=claim["repo_workspace_path"],
+            repo_checks=checks,
+            repo_changed_paths=execution.repo_evidence.repo_metadata.get("repo_changed_paths", []),
+            repo_evidence=execution.repo_evidence,
+            repo_diff=diff_result.stdout,
+        )
+        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        _write_json(findings_path, [finding.to_dict() for finding in challenge.repo_findings])
     passed = execution.repo_evidence.repo_passed and challenge.repo_decision == "pass"
     challenge_blockers = len(challenge.repo_blocking)
     progress = scheduler.progress(

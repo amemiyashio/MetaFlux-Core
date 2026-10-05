@@ -11,7 +11,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "repo_project"
-WORKFLOWS = ROOT / "repo_workflows"
+from agent.repo_entry.repo_agentctl import _parser
+from agent.repo_engine.repo_lifecycle import REPO_LIFECYCLE_STATUSES
 
 
 def read_json(path: Path) -> dict:
@@ -62,10 +63,8 @@ class ProjectContractTests(unittest.TestCase):
         self.assertEqual(profile["repo_default_flow"], ["inspect", "run", "settle", "deliver"])
         self.assertTrue(profile["repo_rules"]["repo_one_next_action"])
 
-    def test_risk_profiles_reference_the_single_operation_contract(self) -> None:
+    def test_risk_profiles_declare_challenge_and_verification_guidance(self) -> None:
         profiles = read_json(PROJECT / "repo-risk-profiles.json")["repo_profiles"]
-        operations = read_json(WORKFLOWS / "repo-operations.json")
-        self.assertEqual(operations["repo_public_operations"], ["inspect", "run", "handoff", "settle", "replan", "deliver"])
         for profile in profiles.values():
             self.assertIn("repo_required_checks", profile)
             self.assertIn("repo_challenge", profile)
@@ -87,19 +86,16 @@ class ProjectContractTests(unittest.TestCase):
             ROOT / "repo-manifest.json",
             PROJECT / "repo-profile.json",
             ROOT / "repo_adapters" / "repo-contract.json",
-            WORKFLOWS / "repo-operations.json",
         ]
         for path in paths:
             self.assertIsNone(legacy.search(path.read_text(encoding="utf-8")), path)
 
 
-class WorkflowContractTests(unittest.TestCase):
-    def test_single_operation_contract_is_complete(self) -> None:
-        contract = read_json(WORKFLOWS / "repo-operations.json")
-        self.assertEqual(contract["repo_id"], "operations")
-        self.assertEqual(contract["repo_public_operations"], ["inspect", "run", "handoff", "settle", "replan", "deliver"])
-        self.assertEqual(contract["repo_lifecycle"], ["ready", "implementing", "checking", "blocked", "delivered"])
-        self.assertTrue(contract["repo_rules"])
+class OperationContractTests(unittest.TestCase):
+    def test_public_operations_and_lifecycle_have_one_executable_definition(self) -> None:
+        commands = next(action.choices for action in _parser()._actions if action.dest == "command")
+        self.assertEqual(set(commands), {"inspect", "run", "handoff", "settle", "replan", "deliver"})
+        self.assertEqual(REPO_LIFECYCLE_STATUSES, {"ready", "implementing", "checking", "blocked", "delivered"})
 
 
 if __name__ == "__main__":

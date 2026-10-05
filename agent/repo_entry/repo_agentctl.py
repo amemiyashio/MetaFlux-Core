@@ -19,13 +19,13 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_repository))
 
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
-from agent.repo_engine.repo_locks import repo_task_lock
+from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
+from agent.repo_engine.repo_environment import RepoEnvironmentError
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
 from agent.repo_engine.repo_decompose import RepoPlanPatch, run_repo_decomposer
 from agent.repo_engine.repo_executor import execute_repo_attempt
 from agent.repo_engine.repo_integrator import RepoIntegrator
-from agent.repo_engine.repo_project_view import load_repo_goal_objective
-from agent.repo_engine.repo_diagnostics import repo_project_next_action
+from agent.repo_engine.repo_project_view import load_repo_goal_objective, repo_accepted_root_tasks
 from agent.repo_engine.repo_plan import (
     RepoPlanError,
     load_repo_plan,
@@ -65,10 +65,11 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
 
 
 def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
-    plan_view = repo_plan_view(load_repo_plan(root))
+    scheduler_view = RepoScheduler(root).inspect()
+    plan_view = scheduler_view["repo_plan"]
     tasks = plan_view["repo_tasks"]
     roots = [task for task in tasks if not task.get("repo_parent_task_id")]
-    delivered = [task["repo_id"] for task in tasks if task.get("repo_status") == "delivered" and task.get("repo_task_kind") == "coordination"]
+    delivered = repo_accepted_root_tasks(root, roots)
     blocked = [
         task["repo_id"] for task in tasks
         if task.get("repo_status") == "blocked"
@@ -77,19 +78,31 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
     ready = list(plan_view.get("repo_ready_tasks", []))
     decomposition_required = list(plan_view.get("repo_decomposition_required", []))
-    next_action = repo_project_next_action(
-        blocked=bool(blocked),
-        ready=bool(ready),
-        active=bool(active),
-        decomposition_required=bool(decomposition_required),
-    )
+    integration_ready = any(task.get("repo_status") == "checking" and task.get("repo_task_kind") == "coordination" for task in tasks)
+    awaiting_delivery = any(task.get("repo_status") == "delivered" and task["repo_id"] not in delivered for task in roots)
+    if decomposition_required:
+        next_action = "replan"
+    elif ready:
+        next_action = "run"
+    elif integration_ready:
+        next_action = "settle"
+    elif awaiting_delivery:
+        next_action = "deliver"
+    elif blocked:
+        next_action = "handoff"
+    elif active:
+        next_action = "run"
+    else:
+        next_action = "inspect"
+    objective = load_repo_goal_objective(root)
+    conditions = [{"repo_task_id": task["repo_id"], "repo_condition": condition, "repo_status": "passed" if task["repo_id"] in delivered else "pending"} for task in roots for condition in task.get("repo_acceptance", [])]
     result = {
-        "repo_status": "blocked" if blocked else ("delivered" if roots and all(task.get("repo_status") == "delivered" for task in roots) else "ready"),
+        "repo_status": "blocked" if blocked else ("delivered" if roots and len(delivered) == len(roots) else "ready"),
         "repo_next_action": next_action,
-        "repo_objective": load_repo_goal_objective(root),
+        "repo_objective": objective,
         "repo_project_view": {
-            "repo_goal": load_repo_goal_objective(root),
-            "repo_acceptance_progress": {"repo_delivered_tasks": delivered, "repo_total_tasks": sum(task.get("repo_task_kind") == "coordination" for task in tasks)},
+            "repo_goal": objective,
+            "repo_acceptance_progress": {"repo_required": len(conditions), "repo_passed": sum(item["repo_status"] == "passed" for item in conditions), "repo_conditions": conditions},
             "repo_delivered_blocks": delivered,
             "repo_active_product_tasks": active,
             "repo_blocked_product_tasks": blocked,
@@ -99,10 +112,7 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         "repo_message": "Project view.",
     }
     if detail:
-        try:
-            result["repo_scheduler"] = RepoScheduler(root).inspect()
-        except (RepoSchedulerError, OSError):
-            result["repo_scheduler"] = {"repo_scheduler": "uninitialized"}
+        result["repo_scheduler"] = scheduler_view
     return result
 
 
@@ -216,7 +226,7 @@ def _cmd_settle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     else:
         if not args.repo_candidate_group_id:
             raise RepoHarnessError("settle requires a candidate group or parent task")
-        result = integrator.settle(repo_candidate_group_id=args.repo_candidate_group_id, repo_winner_task_id=args.repo_winner_task_id, repo_checks=checks).to_dict()
+        result = integrator.settle(repo_candidate_group_id=args.repo_candidate_group_id, repo_winner_task_id=args.repo_winner_task_id, repo_checks=checks)
     return {"repo_status": result.get("repo_status", "checking"), "repo_next_action": "deliver" if result.get("repo_status") == "delivered" else "handoff", "repo_project_action": "settle", "repo_scheduler": result}
 
 
@@ -305,13 +315,6 @@ def _parser() -> argparse.ArgumentParser:
     deliver.add_argument("--publish-transport", help="JSON transport config path used by repo_publication=publish")
 
 
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            visible = {"inspect", "run", "handoff", "settle", "replan", "deliver"}
-            action.metavar = "{inspect,run,handoff,settle,replan,deliver}"
-            action._choices_actions = [
-                choice for choice in action._choices_actions if choice.dest in visible
-            ]
     return parser
 
 
@@ -347,7 +350,7 @@ def repo_main(argv: list[str] | None = None) -> int:
     try:
         with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
             document = commands[args.command]()
-    except (RepoHarnessError, RepoPlanError, RepoSchedulerError, OSError, ValueError, json.JSONDecodeError) as error:
+    except (RepoHarnessError, RepoPlanError, RepoSchedulerError, RepoEnvironmentError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
         _emit({"repo_status": "blocked", "repo_next_action": "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     _emit(document, args.json_mode)

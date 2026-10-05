@@ -33,7 +33,7 @@ diagnostic layer performs no repair and stores no state.
 ## Agent Harness
 
 The rebuilt harness keeps project policy in `agent/repo_project/`, operation
-contracts in `agent/repo_workflows/`, and generic execution in `agent/repo_engine/`.
+contracts in `agent/repo_schemas/`, and execution in `agent/repo_engine/`.
 Contract tests are registered as architecture gates and run from the repository
 root so their imports and path checks match `agentctl`:
 

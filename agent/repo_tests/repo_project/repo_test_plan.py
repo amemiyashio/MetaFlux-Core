@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from agent.repo_engine.repo_lifecycle import repo_transition_task
 from pathlib import Path
 import unittest
 
@@ -12,7 +13,6 @@ from agent.repo_engine.repo_plan import (
     repo_plan_add_task,
     repo_plan_remove_task,
     repo_plan_update_task,
-    repo_plan_sync_task_status,
     repo_plan_view,
 )
 
@@ -51,24 +51,24 @@ class RepoPlanTests(unittest.TestCase):
 
     def test_plan_status_changes_follow_the_runtime_lifecycle(self) -> None:
         plan = copy.deepcopy(self.plan)
-        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
+        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
         task = next(item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
         self.assertEqual(task["repo_status"], "implementing")
-        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="checking")
-        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="delivered")
+        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="checking")
+        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="delivered")
         view = repo_plan_view(plan)
         task = next(item for item in view["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
         self.assertEqual(task["repo_status"], "delivered")
         self.assertEqual(view["repo_ready_tasks"], ["task-swiglu-fusion"])
         with self.assertRaisesRegex(RepoPlanError, "unknown repo plan status"):
-            repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="completed")
+            repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="completed")
 
     def test_parent_must_be_coordination_and_structure_freezes_after_start(self) -> None:
         plan = copy.deepcopy(self.plan)
         with self.assertRaisesRegex(RepoPlanError, "parent must be a coordination task"):
             repo_plan_add_task(plan, repo_task_id="child-invalid", repo_title="Invalid", repo_parent_task_id="task-w4a16-route")
         plan = copy.deepcopy(self.plan)
-        repo_plan_sync_task_status(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
+        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
         with self.assertRaisesRegex(RepoPlanError, "cannot change task structure"):
             repo_plan_update_task(plan, repo_task_id="task-w4a16-route", repo_task_kind="coordination")
 

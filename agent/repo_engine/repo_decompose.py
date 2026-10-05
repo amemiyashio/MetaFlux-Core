@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from .repo_lifecycle import repo_transition_task
 from .repo_environment import resolve_repo_environment, run_repo_in_environment
 from .repo_plan import RepoPlanError, _topological_order, _task_map, repo_plan_add_task, repo_plan_update_task
 
@@ -51,7 +52,7 @@ def validate_repo_plan_patch(plan: Mapping[str, Any], patch: RepoPlanPatch) -> N
         raise RepoDecompositionError("decomposition parent must be an existing coordination task")
     if (
         (patch.repo_add_tasks or patch.repo_remove_task_ids)
-        and parent.get("repo_status") in {"implementing", "checking", "delivered"}
+        and parent.get("repo_status") in {"checking", "delivered"}
     ) or (
         parent.get("repo_status") == "blocked" and not parent.get("repo_decomposition_error")
     ):
@@ -143,7 +144,7 @@ def apply_repo_plan_patch(plan: dict[str, Any], patch: RepoPlanPatch) -> dict[st
         if plan_task.get("repo_id") == patch.repo_parent_task_id:
             plan_task.pop("repo_decomposition_error", None)
             if plan_task.get("repo_status") == "blocked":
-                plan_task["repo_status"] = "ready"
+                repo_transition_task(plan, repo_task_id=patch.repo_parent_task_id, repo_status="ready", repo_reason="replan")
             break
     for task_id in patch.repo_remove_task_ids:
         tasks = _task_map(plan)
@@ -188,10 +189,9 @@ def decompose_repo_task(plan: Mapping[str, Any], *, repo_parent_task_id: str, re
             tasks = _task_map(plan)
             parent = tasks.get(repo_parent_task_id)
             if parent is not None and parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "ready":
-                parent["repo_status"] = "blocked"
+                repo_transition_task(plan, repo_task_id=repo_parent_task_id, repo_status="blocked", repo_reason="replan")
+                parent = next(item for item in plan["repo_tasks"] if item["repo_id"] == repo_parent_task_id)
                 parent["repo_next_action"] = "replan"
-                plan["repo_tasks"] = list(tasks.values())
-                plan["repo_plan_revision"] = int(plan.get("repo_plan_revision", 1)) + 1
                 parent["repo_decomposition_error"] = str(error)
         raise
     return patch

@@ -9,42 +9,22 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import subprocess
-from typing import Any, Iterable, Mapping, Sequence
+import sqlite3
+from typing import Any, Iterable, Mapping
 
-from .repo_scheduler_support import (
-    RepoSchedulerError,
-    _iso,
-    _json,
-    _new_id,
-    _plan_digest,
-    _repo_product_dirty,
-    _required_check_ids,
-    _slug,
-    _utc_now,
-)
-from .repo_challenge import challenge_repo_task
-from .repo_context import RepoCheckSpec
-from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch
+from .repo_lifecycle import repo_transition_task
+from .repo_scheduler_support import RepoSchedulerError, _iso, _json, _required_check_ids, _utc_now
 from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
-from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, aggregate_repo_evidence, repo_evidence_from_dict
+from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import RepoGitGuardError, repo_snapshot
-from .repo_plan import (
-    RepoPlanError,
-    load_repo_plan,
-    repo_plan_add_task,
-    repo_plan_sync_coordination_status,
-    repo_plan_sync_task_status,
-    repo_plan_view,
-    save_repo_plan,
-)
+from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
 
 def repo_scheduler_register(scheduler, *, repo_agent_id: str, repo_adapter: str, repo_session_id: str, repo_capabilities: Iterable[str]) -> dict[str, Any]:
     if not all(isinstance(value, str) and value.strip() for value in (repo_agent_id, repo_adapter, repo_session_id)):
         raise RepoSchedulerError("repo_agent_id, repo_adapter and repo_session_id are required")
     capabilities = list(dict.fromkeys(str(item).strip() for item in repo_capabilities if str(item).strip()))
     now = _utc_now()
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="register") as connection:
         scheduler._reap_expired(connection, now)
         existing_lease = connection.execute(
             "SELECT repo_lease_id FROM repo_leases WHERE repo_agent_id = ? AND repo_status = 'active'",
@@ -80,8 +60,7 @@ def _reap_expired(scheduler, connection: sqlite3.Connection, now: float) -> list
         ).fetchone()[0])
         target = "blocked" if attempt_count >= scheduler.max_attempts else "ready"
         plan = load_repo_plan(scheduler.root)
-        repo_plan_sync_task_status(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
-        scheduler._aggregate_parent(plan, lease["repo_task_id"])
+        repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
         save_repo_plan(scheduler.root, plan)
         connection.execute("UPDATE repo_leases SET repo_status = 'expired' WHERE repo_lease_id = ?", (lease["repo_lease_id"],))
         connection.execute("UPDATE repo_attempts SET repo_status = 'interrupted', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("lease-expired", now, lease["repo_attempt_id"]))
@@ -95,7 +74,7 @@ def _reap_expired(scheduler, connection: sqlite3.Connection, now: float) -> list
 
 def repo_scheduler_heartbeat(scheduler, *, repo_agent_id: str, repo_lease_id: str | None = None, repo_snapshot: Mapping[str, Any] | None = None, repo_now: float | None = None) -> dict[str, Any]:
     now = _utc_now() if repo_now is None else float(repo_now)
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="heartbeat") as connection:
         scheduler._reap_expired(connection, now)
         scheduler._registered(connection, repo_agent_id)
         if repo_lease_id is None:
@@ -180,7 +159,7 @@ def repo_scheduler_progress(scheduler, *, repo_agent_id: str, repo_lease_id: str
 
 def repo_scheduler_handoff(scheduler, *, repo_agent_id: str, repo_lease_id: str, repo_reason: str) -> dict[str, Any]:
     now = _utc_now()
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="handoff") as connection:
         lease = scheduler._lease(connection, repo_agent_id, repo_lease_id)
         attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()
         count = int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ?", (lease["repo_task_id"],)).fetchone()[0])
@@ -189,8 +168,7 @@ def repo_scheduler_handoff(scheduler, *, repo_agent_id: str, repo_lease_id: str,
         connection.execute("UPDATE repo_agents SET repo_status = 'idle', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
         plan = load_repo_plan(scheduler.root)
         target = "blocked" if count >= scheduler.max_attempts else "ready"
-        repo_plan_sync_task_status(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
-        scheduler._aggregate_parent(plan, lease["repo_task_id"])
+        repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
         save_repo_plan(scheduler.root, plan)
         scheduler._event(connection, "handoff", {"repo_lease_id": repo_lease_id, "repo_reason": repo_reason, "repo_next_status": target, "repo_workspace_path": attempt["repo_workspace_path"]}, task_id=lease["repo_task_id"], attempt_id=lease["repo_attempt_id"], agent_id=repo_agent_id, now=now)
         if target == "ready":
@@ -202,7 +180,7 @@ def repo_scheduler_release(scheduler, *, repo_agent_id: str, repo_lease_id: str,
     if repo_outcome in {"handoff", "failed", "interrupted"}:
         return scheduler.handoff(repo_agent_id=repo_agent_id, repo_lease_id=repo_lease_id, repo_reason=repo_outcome)
     now = _utc_now()
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="release") as connection:
         lease = scheduler._lease(connection, repo_agent_id, repo_lease_id)
         plan = load_repo_plan(scheduler.root)
         task = next(task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == lease["repo_task_id"])
@@ -217,8 +195,7 @@ def repo_scheduler_release(scheduler, *, repo_agent_id: str, repo_lease_id: str,
                 if attempt[field] and getattr(evidence, field) != attempt[field]:
                     raise RepoSchedulerError(f"scheduler evidence {field} does not match the attempt")
         if repo_outcome == "abandoned":
-            repo_plan_sync_task_status(plan, repo_task_id=lease["repo_task_id"], repo_status="blocked")
-            scheduler._aggregate_parent(plan, lease["repo_task_id"])
+            repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status="blocked")
             save_repo_plan(scheduler.root, plan)
         attempt_status = "completed" if repo_outcome == "completed" else "abandoned"
         connection.execute("UPDATE repo_leases SET repo_status = 'released', repo_expires_at = ? WHERE repo_lease_id = ?", (now, repo_lease_id))
@@ -230,7 +207,7 @@ def repo_scheduler_release(scheduler, *, repo_agent_id: str, repo_lease_id: str,
 
 def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_id: str, repo_task_id: str, repo_status: str, repo_commit: str | None = None) -> dict[str, Any]:
     now = _utc_now()
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="sync_lifecycle") as connection:
         lease = scheduler._lease(connection, repo_agent_id, repo_lease_id)
         if lease["repo_task_id"] != repo_task_id:
             raise RepoSchedulerError("lease task does not match lifecycle task")
@@ -240,8 +217,7 @@ def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_i
             task = next(task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == repo_task_id)
             digest = attempt["repo_evidence_digest"] if attempt is not None else None
             scheduler._verified_evidence(Path(attempt["repo_workspace_path"]), digest or "", task.get("repo_acceptance", []))
-        repo_plan_sync_task_status(plan, repo_task_id=repo_task_id, repo_status=repo_status)
-        scheduler._aggregate_parent(plan, repo_task_id)
+        repo_transition_task(plan, repo_task_id=repo_task_id, repo_status=repo_status)
         save_repo_plan(scheduler.root, plan)
         connection.execute("UPDATE repo_attempts SET repo_commit = COALESCE(?, repo_commit), repo_updated_at = ?, repo_status = ? WHERE repo_attempt_id = ?", (repo_commit, now, "completed" if repo_status == "delivered" else "running", lease["repo_attempt_id"]))
         if repo_status == "delivered":
@@ -251,8 +227,6 @@ def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_i
             connection.execute("UPDATE repo_leases SET repo_heartbeat_at = ?, repo_expires_at = ? WHERE repo_lease_id = ?", (now, now + scheduler.lease_seconds, repo_lease_id))
         scheduler._event(connection, "lifecycle", {"repo_status": repo_status, "repo_commit": repo_commit}, task_id=repo_task_id, attempt_id=lease["repo_attempt_id"], agent_id=repo_agent_id, now=now)
         return {"repo_task_id": repo_task_id, "repo_status": repo_status, "repo_lease_id": repo_lease_id}
-
-
 
 
 def _verified_evidence(workspace: Path, expected_digest: str, required_checks: Iterable[str]) -> int:

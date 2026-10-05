@@ -16,7 +16,6 @@ REPO_DIRECTORIES = {
     "repo_project",
     "repo_schemas",
     "repo_tests",
-    "repo_workflows",
     "repo_tmp",
 }
 ADAPTER_IDENTITIES = {"claude", "codex", "generic", "zcode", "deepseek-harness"}

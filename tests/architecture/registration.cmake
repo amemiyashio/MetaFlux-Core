@@ -16,7 +16,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   set_tests_properties(metaflux.architecture.pytorch-readiness
     metaflux.architecture.pytorch-readiness-selftest PROPERTIES LABELS "architecture;compatibility")
 
-  # The rebuilt harness is specified by project/workflow contracts and tested
+  # The harness is specified by its CLI and data contracts and tested
   # from the repository root so imports resolve exactly as they do in agentctl.
   foreach(test_name IN ITEMS
       agent.repo_tests.repo_project.repo_test_contracts

@@ -23,13 +23,11 @@
     "tests": "tests/",
     "toolchains": "toolchains/"
   },
-  "repo_default_flow": ["inspect", "run", "settle", "deliver"],
-  "repo_state_vocabulary": [
-    "ready",
-    "implementing",
-    "checking",
-    "blocked",
-    "delivered"
+  "repo_default_flow": [
+    "inspect",
+    "run",
+    "settle",
+    "deliver"
   ],
   "repo_rules": {
     "repo_one_next_action": true,

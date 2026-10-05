@@ -22,8 +22,8 @@ project progress.
 - `repo_engine/`: task graph, scheduler, Nix environment, execution, evidence,
   integration, and delivery services.
 - `repo_entry/`: `repo_agentctl.py` and the host hook.
-- `repo_project/`: goal, plan, owners, constraints, risk profiles, and product facts.
-- `repo_workflows/`: the six-operation contract.
+- `repo-goal.json`: product objective and accepted results.
+- `repo_project/`: plan, owners, constraints, risk profiles, and product facts.
 - `repo_adapters/`: Codex, Claude, ZCode, generic, and DeepSeek Harness mappings.
 - `repo_schemas/`: machine-readable project and scheduler contracts.
 - `repo_tests/`: behavior and contract tests.
@@ -44,3 +44,37 @@ project progress.
 `repo-goal.json` is the product objective and accepted-progress authority.
 `repo_project/repo-plan.json` is the recursive orchestration graph. Git history
 retains prior states; the working harness contains one current operating model.
+
+## Implementation ownership
+
+- `repo_lifecycle.py` owns all persisted task status changes and ancestor aggregation.
+  Plan views derive dependency waiting without modifying the input graph.
+- `RepoIntegrator` is the only project integration API. Its internal candidate
+  selection and integration implementation lives in `repo_integration.py`.
+- `RepoScheduler` owns leases, attempts, worktrees, events, and graph mutations.
+- `repo_executor.py` provides the shared check and evidence pipeline for leaves
+  and integration worktrees.
+- Adapters translate host events into the six project actions. Host event names
+  remain transport metadata, with no separate project lifecycle.
+
+Goal, plan, and scheduler records are the current project/execution facts.
+Risk profiles select challenge plugins at runtime. Owner cards describe source
+responsibilities; executable checks are declared on each task. Manifest and
+project profile describe entrypoints and project context. The CLI and JSON
+schemas define the operation and data contracts.
+
+Long checks renew their lease automatically. Integration holds only a parent
+lock while Git and Nix commands run; scheduler transactions remain short.
+Plan mutations persist a rollback snapshot before replacing the plan, and the
+next operation restores it after an interrupted SQLite commit. Completed
+mutations retain digests rather than another copy of project progress.
+
+Environment evidence is bound to the committed Nix inputs and shell profile.
+Execution uses the saved Flake revision and rejects changed Nix inputs. Project
+acceptance counts root checks backed by an exact delivery receipt in the main
+tree; additional agents, attempts, or hierarchy levels do not increase it.
+
+Replan can add an unclaimed child while sibling tasks are running. Validated
+edits keep unaffected leases active. A changed interrupted task starts a fresh
+attempt and retains its old worktree as diagnostic history. Integration checks
+revalidate the parent contract before accepting a result.

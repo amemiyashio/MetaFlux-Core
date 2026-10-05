@@ -95,7 +95,15 @@ REPO_EVENT_ALIASES = {
     "error": "error",
 }
 
-REPO_INSPECT_EVENTS = frozenset({"session-start", "resume", "compact", "subagent-start"})
+# Host vocabulary ends here; dispatch below only handles project actions.
+REPO_EVENT_ACTIONS = {
+    "session-start": "inspect", "resume": "inspect", "compact": "inspect",
+    "subagent-start": "inspect", "tool-call": "inspect", "tool-result": "inspect",
+    "task-request": "run", "run-request": "run", "repair-request": "run",
+    "challenge-request": "settle", "settle-request": "settle",
+    "delivery-request": "deliver", "handoff-request": "handoff",
+    "interrupted": "handoff", "error": "handoff", "replan-request": "replan",
+}
 REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "run", "handoff", "settle", "replan", "deliver"})
 REPO_REMOVED_EVENT_COMMANDS = frozenset({"start", "next", "check", "challenge", "repair", "recover", "scheduler"})
 
@@ -210,7 +218,8 @@ class RepoAdapterRuntime:
     @staticmethod
     def _validate_required(repo_event: str, payload: Mapping[str, Any]) -> None:
         requirements: dict[str, tuple[tuple[str, ...], str]] = {
-            "task-request": (("task_id", "repo_task_id"), "task_id"),
+            "task-request": (("task_id", "repo_task_id", "lease_id", "repo_lease_id"), "task_id or lease_id"),
+            "repair-request": (("task_id", "repo_task_id", "lease_id", "repo_lease_id"), "task_id or lease_id"),
             "tool-call": (("command_or_tool", "command", "tool"), "command_or_tool"),
             "tool-result": (("exit_status", "exit_code", "status"), "exit_status"),
             "challenge-request": (("evidence_bundle", "evidence", "metadata"), "evidence_bundle"),
@@ -223,13 +232,14 @@ class RepoAdapterRuntime:
         aliases, label = requirements[repo_event]
         if not any(key in payload for key in aliases):
             raise RepoAdapterRuntimeError(f"{repo_event} requires payload.{label}")
+        if repo_event in {"task-request", "repair-request"} and not any(
+            isinstance(payload.get(key), str) and payload[key].strip() for key in aliases
+        ):
+            raise RepoAdapterRuntimeError(f"{repo_event} requires a non-empty task_id or lease_id")
 
     def _run_args(self, payload: Mapping[str, Any], request_id: str) -> list[str]:
         task_id = payload.get("task_id", payload.get("repo_task_id"))
         lease_id = payload.get("repo_lease_id", payload.get("lease_id"))
-        if not isinstance(task_id, str) or not task_id.strip():
-            if not isinstance(lease_id, str) or not lease_id.strip():
-                raise RepoAdapterRuntimeError("task-request requires payload.task_id or payload.repo_lease_id")
         args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", request_id]
         if isinstance(task_id, str) and task_id.strip():
             args.extend(("--repo-task-id", task_id))
@@ -248,19 +258,24 @@ class RepoAdapterRuntime:
 
     def _event_args(self, event: RepoNormalizedEvent) -> list[str]:
         payload = event.repo_payload
-        if event.repo_event in REPO_INSPECT_EVENTS:
-            return ["inspect"]
-        if event.repo_event == "task-request":
-            return self._run_args(payload, event.repo_request_id)
+        action = REPO_EVENT_ACTIONS[event.repo_event]
         if event.repo_event in {"tool-call", "tool-result"}:
             requested = _first_value(payload, "harness_command", "agentctl_command", "command")
-            if requested in REPO_REMOVED_EVENT_COMMANDS:
+            if isinstance(requested, str) and requested in REPO_REMOVED_EVENT_COMMANDS:
                 raise RepoAdapterRuntimeError(f"removed project operation: {requested}")
-            if requested in REPO_ALLOWED_EVENT_COMMANDS:
-                return [str(requested)]
-            return ["inspect"]
-        if event.repo_event == "challenge-request":
-            args = ["settle"]
+            if isinstance(requested, str) and requested in REPO_ALLOWED_EVENT_COMMANDS:
+                action = requested
+        if event.repo_event in {"interrupted", "error"} and not (
+            payload.get("repo_agent_id", payload.get("agent_id"))
+            and payload.get("repo_lease_id", payload.get("lease_id"))
+        ):
+            action = "inspect"
+        if action == "inspect":
+            return [action]
+        if action == "run":
+            return self._run_args(payload, event.repo_request_id)
+        if action == "settle":
+            args = [action]
             for key, flag in (("repo_candidate_group_id", "--repo-candidate-group-id"), ("repo_parent_task_id", "--repo-parent-task-id"), ("repo_winner_task_id", "--repo-winner-task-id")):
                 value = payload.get(key)
                 if value is not None:
@@ -268,56 +283,30 @@ class RepoAdapterRuntime:
             for value in _string_values(payload.get("repo_check", payload.get("repo_checks"))):
                 args.extend(("--repo-check", value))
             return args
-        if event.repo_event == "delivery-request":
-            return ["deliver"]
-        if event.repo_event == "run-request":
-            args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", event.repo_request_id]
-            for key, flag in (
-                ("repo_agent_id", "--repo-agent-id"),
-                ("repo_task_id", "--repo-task-id"),
-                ("repo_lease_id", "--repo-lease-id"),
+        if action == "deliver":
+            args = [action]
+            for key, flag in (("repo_parent_task_id", "--repo-parent-task-id"), ("repo_publication", "--repo-publication"), ("repo_publish_transport", "--publish-transport")):
+                value = payload.get(key)
+                if value is not None:
+                    args.extend((flag, str(value)))
+            return args
+        if action == "handoff":
+            args = [action]
+            for keys, flag in (
+                (("repo_agent_id", "agent_id"), "--repo-agent-id"),
+                (("repo_lease_id", "lease_id"), "--repo-lease-id"),
+                (("repo_reason", "reason", "message", "error"), "--repo-reason"),
             ):
-                value = payload.get(key)
-                if value is not None:
-                    args.extend((flag, str(value)))
-            for value in _string_values(payload.get("repo_capabilities", payload.get("capabilities"))):
-                args.extend(("--repo-capability", value))
-            if payload.get("repo_execute") is True or payload.get("execute") is True:
-                args.append("--repo-execute")
-            for value in _string_values(payload.get("repo_check", payload.get("repo_checks"))):
-                args.extend(("--repo-check", value))
-            return args
-        if event.repo_event == "handoff-request":
-            args = ["handoff"]
-            for key, flag in (("repo_agent_id", "--repo-agent-id"), ("repo_lease_id", "--repo-lease-id"), ("reason", "--repo-reason")):
-                value = payload.get(key)
+                value = _first_value(payload, *keys)
                 if value is not None:
                     args.extend((flag, str(value)))
             return args
-        if event.repo_event == "settle-request":
-            args = ["settle"]
-            for key, flag in (("repo_candidate_group_id", "--repo-candidate-group-id"), ("repo_parent_task_id", "--repo-parent-task-id"), ("repo_winner_task_id", "--repo-winner-task-id")):
-                value = payload.get(key)
-                if value is not None:
-                    args.extend((flag, str(value)))
-            for value in _string_values(payload.get("repo_check")):
-                args.extend(("--repo-check", value))
-            return args
-        if event.repo_event == "replan-request":
+        if action == "replan":
             patch = payload.get("repo_patch") or payload.get("patch")
             if patch is None:
                 raise RepoAdapterRuntimeError("replan-request requires payload.repo_patch")
-            return ["replan", "--repo-patch", json.dumps(patch, sort_keys=True) if isinstance(patch, Mapping) else str(patch)]
-        if event.repo_event == "repair-request":
-            return self._run_args(payload, event.repo_request_id)
-        if event.repo_event in {"interrupted", "error"}:
-            reason = _first_value(payload, "reason", "message", "error")
-            agent_id = payload.get("repo_agent_id", payload.get("agent_id"))
-            lease_id = payload.get("repo_lease_id", payload.get("lease_id"))
-            if not agent_id or not lease_id:
-                return ["inspect"]
-            return ["handoff", "--repo-agent-id", str(agent_id), "--repo-lease-id", str(lease_id), "--repo-reason", str(reason or "interrupted")]
-        raise RepoAdapterRuntimeError(f"no command mapping for {event.repo_event}")
+            return [action, "--repo-patch", json.dumps(patch, sort_keys=True) if isinstance(patch, Mapping) else str(patch)]
+        raise RepoAdapterRuntimeError(f"no command mapping for {action}")
 
     def _invoke(self, args: list[str]) -> tuple[int, dict[str, Any], str]:
         from agent.repo_entry.repo_agentctl import repo_main
@@ -366,7 +355,7 @@ class RepoAdapterRuntime:
     @staticmethod
     def _diagnostics(code: int, result: Mapping[str, Any], stderr: str) -> list[str]:
         values: list[str] = []
-        for key in ("blockers", "diagnostics"):
+        for key in ("repo_blockers", "repo_diagnostics"):
             value = result.get(key, [])
             if isinstance(value, list):
                 values.extend(str(item) for item in value)

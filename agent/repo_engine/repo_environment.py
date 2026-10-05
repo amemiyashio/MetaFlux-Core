@@ -83,17 +83,44 @@ def repo_select_shell_profile(task: Mapping[str, Any]) -> str:
 def resolve_repo_environment(root: str | Path, task: Mapping[str, Any]) -> RepoEnvironmentSpec:
     profile = repo_select_shell_profile(task)
     revision = repo_flake_revision(root)
-    lock = Path(root) / "flake.lock"
-    lock_digest = hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else "missing"
-    digest = _digest({"profile": profile, "revision": revision, "flake_lock": lock_digest})
-    return RepoEnvironmentSpec(profile, revision, digest)
+    spec = RepoEnvironmentSpec(profile, revision, _environment_digest(root, profile, revision))
+    validate_repo_environment(root, spec)
+    return spec
 
 
-def repo_nix_command(spec: RepoEnvironmentSpec, command: Sequence[str]) -> list[str]:
+def _environment_digest(root: str | Path, profile: str, revision: str | None = None) -> str:
+    root_path = Path(root).resolve()
+    argv = ["git", "ls-tree", "-r", "--name-only", "-z", revision] if revision else ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+    result = subprocess.run(argv, cwd=root_path, capture_output=True, check=True)
+    names = sorted({name.decode() for name in result.stdout.split(b"\0") if name and (name.endswith(b".nix") or name == b"flake.lock")})
+    inputs = {}
+    for name in names:
+        if revision:
+            content = subprocess.run(["git", "show", f"{revision}:{name}"], cwd=root_path, capture_output=True, check=True).stdout
+        else:
+            path = root_path / name
+            content = path.read_bytes() if path.is_file() else b"repo-missing-nix-input"
+        inputs[name] = hashlib.sha256(content).hexdigest()
+    return _digest({"repo_shell_profile": profile, "repo_nix_inputs": inputs})
+
+
+def validate_repo_environment(root: str | Path, spec: RepoEnvironmentSpec) -> None:
+    if spec.repo_shell_profile not in REPO_NIX_PROFILES:
+        raise RepoEnvironmentError(f"unknown repo_shell_profile: {spec.repo_shell_profile}")
+    try:
+        pinned = _environment_digest(root, spec.repo_shell_profile, spec.repo_flake_revision)
+        current = _environment_digest(root, spec.repo_shell_profile)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RepoEnvironmentError(f"invalid pinned Nix environment: {error}") from error
+    if pinned != spec.repo_environment_digest or current != pinned:
+        raise RepoEnvironmentError("Nix inputs differ from the attempt's pinned environment; replan before execution")
+
+
+def repo_nix_command(root: str | Path, spec: RepoEnvironmentSpec, command: Sequence[str]) -> list[str]:
     if not command or not all(isinstance(item, str) and item for item in command):
         raise RepoEnvironmentError("repo command must be a non-empty argv")
     return [
-        "nix", "develop", f".#{spec.repo_shell_profile}",
+        "nix", "develop", f"git+{Path(root).resolve().as_uri()}?rev={spec.repo_flake_revision}#{spec.repo_shell_profile}",
         "--ignore-environment", "--keep", "HOME", "--keep", "USER",
         "--command", *command,
     ]
@@ -107,8 +134,9 @@ def run_repo_in_environment(
     timeout: int = 300,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    validate_repo_environment(root, spec)
     return subprocess.run(
-        repo_nix_command(spec, command), cwd=Path(root), capture_output=True,
+        repo_nix_command(root, spec, command), cwd=Path(root), capture_output=True,
         text=True, timeout=timeout, input=input_text, check=False,
     )
 
@@ -116,5 +144,5 @@ def run_repo_in_environment(
 __all__ = [
     "REPO_NIX_PROFILES", "RepoEnvironmentError", "RepoEnvironmentSpec",
     "repo_flake_revision", "repo_nix_command", "repo_select_shell_profile",
-    "resolve_repo_environment", "run_repo_in_environment",
+    "resolve_repo_environment", "run_repo_in_environment", "validate_repo_environment",
 ]

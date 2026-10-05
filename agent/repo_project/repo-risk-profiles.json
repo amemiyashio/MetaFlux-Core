@@ -3,53 +3,120 @@
   "repo_profiles": {
     "maintenance": {
       "repo_id": "maintenance",
-      "repo_use_for": ["documentation", "test-registration", "local-maintenance"],
-      "repo_required_checks": ["focused"],
+      "repo_use_for": [
+        "documentation",
+        "test-registration",
+        "local-maintenance"
+      ],
+      "repo_required_checks": [
+        "focused"
+      ],
       "repo_challenge": [],
-      "repo_delivery_evidence": ["diff", "focused-check"],
-      "repo_manual_review": false
+      "repo_delivery_evidence": [
+        "diff",
+        "focused-check"
+      ]
     },
     "component": {
       "repo_id": "component",
-      "repo_use_for": ["single-component behavior", "local API changes", "unit fixes"],
-      "repo_required_checks": ["focused", "component-tests"],
-      "repo_challenge": ["correctness", "boundary"],
-      "repo_delivery_evidence": ["diff", "check-results", "finding-summary"],
-      "repo_manual_review": false
+      "repo_use_for": [
+        "single-component behavior",
+        "local API changes",
+        "unit fixes"
+      ],
+      "repo_required_checks": [
+        "focused",
+        "component-tests"
+      ],
+      "repo_challenge": [
+        "correctness",
+        "boundary"
+      ],
+      "repo_delivery_evidence": [
+        "diff",
+        "check-results",
+        "finding-summary"
+      ]
     },
     "cross-component": {
       "repo_id": "cross-component",
-      "repo_use_for": ["ABI changes", "runtime and service changes", "transport changes"],
-      "repo_required_checks": ["focused", "component-tests", "integration"],
-      "repo_challenge": ["correctness", "boundary", "architecture", "evidence"],
-      "repo_delivery_evidence": ["diff", "check-results", "integration-results", "finding-summary"],
-      "repo_manual_review": true
+      "repo_use_for": [
+        "ABI changes",
+        "runtime and service changes",
+        "transport changes"
+      ],
+      "repo_required_checks": [
+        "focused",
+        "component-tests",
+        "integration"
+      ],
+      "repo_challenge": [
+        "correctness",
+        "boundary",
+        "architecture",
+        "evidence"
+      ],
+      "repo_delivery_evidence": [
+        "diff",
+        "check-results",
+        "integration-results",
+        "finding-summary"
+      ]
     },
     "performance": {
       "repo_id": "performance",
-      "repo_use_for": ["kernel changes", "scheduler changes", "benchmark work", "hardware routes"],
-      "repo_required_checks": ["focused", "component-tests", "benchmark"],
-      "repo_challenge": ["correctness", "performance", "evidence", "roast"],
-      "repo_delivery_evidence": ["diff", "check-results", "benchmark-results", "finding-summary"],
-      "repo_manual_review": true
+      "repo_use_for": [
+        "kernel changes",
+        "scheduler changes",
+        "benchmark work",
+        "hardware routes"
+      ],
+      "repo_required_checks": [
+        "focused",
+        "component-tests",
+        "benchmark"
+      ],
+      "repo_challenge": [
+        "correctness",
+        "performance",
+        "evidence",
+        "roast"
+      ],
+      "repo_delivery_evidence": [
+        "diff",
+        "check-results",
+        "benchmark-results",
+        "finding-summary"
+      ]
     },
     "release": {
       "repo_id": "release",
-      "repo_use_for": ["release qualification", "batch integration", "physical hardware qualification"],
-      "repo_required_checks": ["focused", "component-tests", "integration", "qualification"],
-      "repo_challenge": ["correctness", "boundary", "architecture", "performance", "evidence", "roast"],
-      "repo_delivery_evidence": ["diff", "check-results", "qualification-results", "finding-summary", "delivery-identity"],
-      "repo_manual_review": true
-    }
-  },
-  "repo_selection": {
-    "repo_default": "component",
-    "repo_escalate_for": {
-      "abi": "cross-component",
-      "hardware": "performance",
-      "release": "release",
-      "driver": "cross-component",
-      "security_boundary": "cross-component"
+      "repo_use_for": [
+        "release qualification",
+        "batch integration",
+        "physical hardware qualification"
+      ],
+      "repo_required_checks": [
+        "focused",
+        "component-tests",
+        "integration",
+        "qualification"
+      ],
+      "repo_challenge": [
+        "correctness",
+        "boundary",
+        "architecture",
+        "performance",
+        "evidence",
+        "roast"
+      ],
+      "repo_delivery_evidence": [
+        "diff",
+        "check-results",
+        "qualification-results",
+        "finding-summary",
+        "delivery-identity"
+      ]
     }
   }
 }

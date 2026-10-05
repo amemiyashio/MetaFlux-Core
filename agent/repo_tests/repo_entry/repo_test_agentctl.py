@@ -4,18 +4,24 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
 from agent.repo_entry.repo_agentctl import _parser, repo_main
 from agent.repo_engine.repo_scheduler import RepoScheduler
-from agent.repo_engine.repo_plan import load_repo_plan, save_repo_plan
+from agent.repo_engine.repo_decompose import RepoPlanPatch
+from agent.repo_engine.repo_scheduler import RepoSchedulerError
+from agent.repo_engine.repo_integrator import RepoIntegrator
+from agent.repo_engine.repo_integration import _run_integration_checks
+from agent.repo_engine.repo_plan import RepoPlanError, load_repo_plan, save_repo_plan
 
 
 class AgentCtlIntegrationTests(unittest.TestCase):
@@ -197,6 +203,9 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(view["repo_project_view"]["repo_delivered_blocks"], [])
         code, settled = self.settle_parent("python3 -c \"from pathlib import Path; assert Path('runtime/result.txt').read_text() == 'verified product\\\\n'\"")
         self.assertEqual(code, 0, settled)
+        code, before_delivery = self.invoke("inspect")
+        self.assertEqual(before_delivery["repo_next_action"], "deliver")
+        self.assertEqual(before_delivery["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
         code, delivered = self.invoke("deliver", "--repo-parent-task-id", "parent")
         self.assertEqual(code, 0, delivered)
         self.assertEqual((self.root / "runtime/result.txt").read_text(), "verified product\n")
@@ -205,6 +214,89 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(next(task["repo_status"] for task in load_repo_plan(self.root)["repo_tasks"] if task["repo_id"] == "parent"), "delivered")
         code, view = self.invoke("inspect")
         self.assertEqual(view["repo_project_view"]["repo_delivered_blocks"], ["parent"])
+        self.assertEqual(view["repo_next_action"], "inspect")
+        self.assertEqual(view["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 1)
+
+    def test_delivery_record_survives_more_than_100_later_events(self) -> None:
+        self.configure_delivery()
+        self.complete_leaf()
+        code, settled = self.settle_parent("python3 -c pass")
+        self.assertEqual(code, 0, settled)
+        scheduler = RepoScheduler(self.root)
+        with scheduler._transaction() as connection:
+            for index in range(110):
+                scheduler._event(connection, "heartbeat", {"repo_sequence": index})
+        code, delivered = self.invoke("deliver", "--repo-parent-task-id", "parent")
+        self.assertEqual(code, 0, delivered)
+        self.assertTrue(Path(delivered["repo_delivery"]["repo_artifact"]["repo_workspace_path"]).is_dir())
+
+    def test_parent_checks_leave_scheduler_available_to_other_agents(self) -> None:
+        self.configure_delivery()
+        self.complete_leaf()
+        scheduler = RepoScheduler(self.root)
+        scheduler.register(repo_agent_id="observer", repo_adapter="generic", repo_session_id="observer", repo_capabilities=[])
+        entered, resume = Event(), Event()
+
+        def slow_checks(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5), "test must release integration checks")
+            return _run_integration_checks(*args, **kwargs)
+
+        with patch("agent.repo_engine.repo_integration._run_integration_checks", side_effect=slow_checks), ThreadPoolExecutor(max_workers=2) as pool:
+            integration = pool.submit(RepoIntegrator(scheduler).integrate_parent, repo_parent_task_id="parent", repo_checks=[("python3", "-c", "pass")])
+            try:
+                self.assertTrue(entered.wait(5))
+                heartbeat = pool.submit(scheduler.heartbeat, repo_agent_id="observer")
+                self.assertEqual(heartbeat.result(timeout=1)["repo_status"], "alive")
+            finally:
+                resume.set()
+            self.assertEqual(integration.result(timeout=5)["repo_status"], "delivered")
+
+    def test_inspect_reconciles_expired_lease_before_both_views(self) -> None:
+        code, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "task-w4a16-route")
+        self.assertEqual(code, 0, claimed)
+        scheduler = RepoScheduler(self.root)
+        with scheduler._transaction() as connection:
+            connection.execute("UPDATE repo_leases SET repo_expires_at = 0")
+        code, view = self.invoke("inspect")
+        self.assertEqual(code, 0, view)
+        self.assertEqual(next(task["repo_status"] for task in view["repo_plan"]["repo_tasks"] if task["repo_id"] == "task-w4a16-route"), "ready")
+        code, detailed = self.invoke("inspect", "--detail")
+        self.assertEqual(code, 0, detailed)
+        self.assertEqual(detailed["repo_plan"], detailed["repo_scheduler"]["repo_plan"])
+
+    def test_out_of_band_contract_change_rejects_the_old_integration_result(self) -> None:
+        self.configure_delivery()
+        self.complete_leaf()
+        scheduler = RepoScheduler(self.root)
+        entered, resume = Event(), Event()
+
+        def slow_checks(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return _run_integration_checks(*args, **kwargs)
+
+        with patch("agent.repo_engine.repo_integration._run_integration_checks", side_effect=slow_checks), ThreadPoolExecutor(max_workers=1) as pool:
+            integration = pool.submit(RepoIntegrator(scheduler).integrate_parent, repo_parent_task_id="parent", repo_checks=[("python3", "-c", "pass")])
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaises(RepoPlanError):
+                    scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "parent", "repo_acceptance": ["check:revised"]},)))
+                # Simulate a file edit outside the guarded replan API. The
+                # completion transaction must still reject the obsolete result.
+                changed = load_repo_plan(self.root)
+                next(task for task in changed["repo_tasks"] if task["repo_id"] == "parent")["repo_acceptance"] = ["check:revised"]
+                save_repo_plan(self.root, changed)
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(RepoSchedulerError, "contract changed"):
+                integration.result(timeout=5)
+        state = scheduler.inspect()
+        parent = next(task for task in state["repo_plan"]["repo_tasks"] if task["repo_id"] == "parent")
+        self.assertEqual(parent["repo_status"], "blocked")
+        self.assertEqual(parent["repo_acceptance"], ["check:revised"])
+        diagnostic = next(event for event in state["repo_events"] if event["repo_event_type"] == "parent-integration-blocked")
+        self.assertTrue(Path(diagnostic["repo_payload"]["repo_integration_path"]).is_dir())
 
     def test_committed_out_of_scope_changes_fail_challenge(self) -> None:
         self.configure_delivery()
@@ -303,9 +395,16 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, completed)
         code, mid_result = self.invoke("settle", "--repo-parent-task-id", "mid", "--repo-check", "python3 -c pass")
         self.assertEqual(code, 0, mid_result)
+        code, progress = self.invoke("inspect")
+        self.assertEqual(progress["repo_project_view"]["repo_acceptance_progress"]["repo_required"], 1)
+        self.assertEqual(progress["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
         code, root_result = self.invoke("settle", "--repo-parent-task-id", "root", "--repo-check", "python3 -c pass")
         self.assertEqual(code, 0, root_result)
         self.assertEqual(root_result["repo_status"], "delivered")
+        scheduler = RepoScheduler(self.root)
+        with scheduler._transaction() as connection:
+            for index in range(110):
+                scheduler._event(connection, "heartbeat", {"repo_sequence": index})
         code, delivered = self.invoke("deliver", "--repo-parent-task-id", "root")
         self.assertEqual(code, 0, delivered)
         self.assertEqual(subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True).count("worktree "), 1)

@@ -6,12 +6,15 @@ transaction, event, and persistence primitives from the facade.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
+from .repo_lifecycle import repo_transition_task
 from .repo_scheduler_support import (
     RepoSchedulerError,
     _json,
     _new_id,
+    _plan_digest,
     _slug,
     _utc_now,
 )
@@ -20,13 +23,19 @@ from .repo_plan import (
     RepoPlanError,
     load_repo_plan,
     repo_plan_add_task,
-    repo_plan_sync_coordination_status,
     repo_plan_view,
     save_repo_plan,
 )
 
+
+def _rebind_running_attempts(scheduler, connection, plan) -> None:
+    digest = _plan_digest(plan)
+    for attempt in connection.execute("SELECT * FROM repo_attempts WHERE repo_status = 'running'").fetchall():
+        connection.execute("UPDATE repo_attempts SET repo_plan_digest = ?, repo_plan_revision = ? WHERE repo_attempt_id = ?", (digest, plan.get("repo_plan_revision"), attempt["repo_attempt_id"]))
+        scheduler._event(connection, "plan-binding-updated", {"repo_old_revision": attempt["repo_plan_revision"], "repo_new_revision": plan.get("repo_plan_revision")}, task_id=attempt["repo_task_id"], attempt_id=attempt["repo_attempt_id"])
+
 def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidate_group_id: str | None, repo_title: str, repo_description: str, repo_depends_on: list[str] | None = None, repo_priority: int = 0, repo_required_capabilities: list[str] | None = None, repo_acceptance: list[str] | None = None, repo_scope: list[str] | None = None, repo_owner: str = "project", repo_risk: str = "component", repo_shell_profile: str | None = None, repo_task_id: str | None = None, repo_agent_id: str | None = None) -> dict[str, Any]:
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="propose") as connection:
         if repo_agent_id:
             scheduler._registered(connection, repo_agent_id)
         plan = load_repo_plan(scheduler.root)
@@ -34,7 +43,7 @@ def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidat
         parent = next((task for task in view["repo_tasks"] if task["repo_id"] == repo_parent_task_id), None)
         if parent is None or parent.get("repo_task_kind") != "coordination":
             raise RepoSchedulerError("proposal parent must be an existing coordination task")
-        if parent.get("repo_status") in {"blocked", "delivered"}:
+        if parent.get("repo_status") in {"blocked", "checking", "delivered"}:
             raise RepoSchedulerError("proposal parent is not open for expansion")
         duplicate = next((task for task in view["repo_tasks"] if task.get("repo_parent_task_id") == repo_parent_task_id and task.get("repo_candidate_group_id") == repo_candidate_group_id and task.get("repo_title") == repo_title and task.get("repo_description") == repo_description), None)
         if duplicate is not None:
@@ -42,6 +51,7 @@ def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidat
         task_id = repo_task_id or _new_id(f"task-{_slug(repo_candidate_group_id or repo_parent_task_id)}")
         repo_plan_add_task(plan, repo_task_id=task_id, repo_title=repo_title, repo_description=repo_description, repo_depends_on=list(repo_depends_on or []), repo_task_kind="execution", repo_parent_task_id=repo_parent_task_id, repo_candidate_group_id=repo_candidate_group_id, repo_priority=repo_priority, repo_required_capabilities=list(repo_required_capabilities or []), repo_acceptance=list(repo_acceptance or []), repo_scope=list(repo_scope or []), repo_owner=repo_owner, repo_risk=repo_risk, repo_shell_profile=repo_shell_profile)
         save_repo_plan(scheduler.root, plan)
+        _rebind_running_attempts(scheduler, connection, plan)
         proposal_id = _new_id("proposal")
         now = _utc_now()
         payload = {"repo_title": repo_title, "repo_description": repo_description, "repo_depends_on": list(repo_depends_on or []), "repo_priority": repo_priority, "repo_required_capabilities": list(repo_required_capabilities or []), "repo_acceptance": list(repo_acceptance or [])}
@@ -53,7 +63,7 @@ def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidat
 
 def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
     """Apply a project-level graph mutation with scheduler reconciliation."""
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="replan") as connection:
         active = connection.execute("SELECT repo_task_id FROM repo_leases WHERE repo_status = 'active'").fetchall()
         active_ids = {row[0] for row in active}
         if active_ids & set(patch.repo_remove_task_ids):
@@ -70,47 +80,40 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         old_revision = int(plan.get("repo_plan_revision", 1))
         affected = {
             item.get("repo_id") for item in patch.repo_update_tasks
-            if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome"))
+            if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner"))
         }
         # A delivered execution task is delivered relative to its current
         # contract. Replanning that contract must reopen it before applying the
         # patch so stale evidence cannot continue to count as project progress.
-        for task in plan.get("repo_tasks", []):
-            if task.get("repo_id") in affected and task.get("repo_status") == "delivered":
-                task["repo_status"] = "ready"
-        mutation_id = _new_id("mutation")
-        now = _utc_now()
-        connection.execute("INSERT INTO repo_mutations (repo_mutation_id, repo_kind, repo_plan_revision_before, repo_status, repo_payload_json, repo_created_at) VALUES (?, 'replan', ?, 'started', ?, ?)", (mutation_id, old_revision, _json(patch.to_dict()), now))
+        candidate_plan = deepcopy(plan)
+        for task_id in affected:
+            task = next((item for item in candidate_plan["repo_tasks"] if item["repo_id"] == task_id), None)
+            if task and task.get("repo_status") == "delivered":
+                repo_transition_task(candidate_plan, repo_task_id=task_id, repo_status="ready", repo_reason="replan")
         try:
-            apply_repo_plan_patch(plan, patch)
+            apply_repo_plan_patch(candidate_plan, patch)
         except RepoPlanError as error:
             parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == patch.repo_parent_task_id), None)
             if parent is not None and parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "ready":
-                repo_plan_sync_coordination_status(plan, repo_task_id=patch.repo_parent_task_id, repo_status="blocked")
+                repo_transition_task(plan, repo_reason="replan", repo_task_id=patch.repo_parent_task_id, repo_status="blocked")
                 for plan_task in plan.get("repo_tasks", []):
                     if plan_task.get("repo_id") == patch.repo_parent_task_id:
                         plan_task["repo_decomposition_error"] = str(error)
                         break
                 save_repo_plan(scheduler.root, plan)
-                connection.execute("UPDATE repo_mutations SET repo_status = 'failed', repo_plan_revision_after = ?, repo_completed_at = ? WHERE repo_mutation_id = ?", (plan.get("repo_plan_revision"), _utc_now(), mutation_id))
                 scheduler._event(connection, "replan-blocked", {"repo_reason": str(error)}, task_id=patch.repo_parent_task_id)
                 return {"repo_status": "blocked", "repo_next_action": "replan", "repo_plan_revision": plan.get("repo_plan_revision"), "repo_plan": repo_plan_view(plan), "repo_blocker": str(error)}
             raise
-        save_repo_plan(scheduler.root, plan)
+        plan = candidate_plan
         for task_id in affected:
             if not task_id:
                 continue
-            connection.execute("UPDATE repo_attempts SET repo_evidence_digest = NULL, repo_acceptance_passed = 0, repo_candidate_status = CASE WHEN repo_candidate_status = 'selected' THEN 'discarded' ELSE repo_candidate_status END WHERE repo_task_id = ?", (task_id,))
+            connection.execute("UPDATE repo_attempts SET repo_evidence_digest = NULL, repo_acceptance_passed = 0, repo_candidate_status = CASE WHEN repo_candidate_status = 'selected' THEN 'discarded' ELSE repo_candidate_status END, repo_status = CASE WHEN repo_status = 'interrupted' THEN 'abandoned' ELSE repo_status END WHERE repo_task_id = ?", (task_id,))
             scheduler._event(connection, "evidence-invalidated", {"repo_reason": "replan", "repo_plan_revision": plan.get("repo_plan_revision")}, task_id=str(task_id))
-            task = next((item for item in plan.get("repo_tasks", []) if item.get("repo_id") == task_id), None)
-            parent_id = task.get("repo_parent_task_id") if task else None
-            while parent_id:
-                parent = next((item for item in plan.get("repo_tasks", []) if item.get("repo_id") == parent_id), None)
-                if parent is None:
-                    break
-                if parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "delivered":
-                    repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="ready")
-                parent_id = parent.get("repo_parent_task_id")
-        connection.execute("UPDATE repo_mutations SET repo_plan_revision_after = ?, repo_status = 'completed', repo_completed_at = ? WHERE repo_mutation_id = ?", (plan.get("repo_plan_revision"), _utc_now(), mutation_id))
+        save_repo_plan(scheduler.root, plan)
+        # The validated edit cannot change a leased task's contract. Rebind
+        # unaffected running attempts to the accepted graph so an unrelated
+        # subtree edit does not revoke their lease during reconciliation.
+        _rebind_running_attempts(scheduler, connection, plan)
         scheduler._event(connection, "replan", {"repo_reason": patch.repo_reason, "repo_old_revision": old_revision, "repo_new_revision": plan.get("repo_plan_revision")})
         return {"repo_status": "replanned", "repo_plan_revision": plan.get("repo_plan_revision"), "repo_plan": repo_plan_view(plan)}

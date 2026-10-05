@@ -6,39 +6,15 @@ transaction, event, and persistence primitives from the facade.
 
 from __future__ import annotations
 
-from copy import deepcopy
 from pathlib import Path
 import json
 import subprocess
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping
 
-from .repo_scheduler_support import (
-    RepoSchedulerError,
-    _iso,
-    _json,
-    _new_id,
-    _plan_digest,
-    _repo_product_dirty,
-    _required_check_ids,
-    _slug,
-    _utc_now,
-)
-from .repo_challenge import challenge_repo_task
-from .repo_context import RepoCheckSpec
-from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch
-from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
-from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, aggregate_repo_evidence, repo_evidence_from_dict
-from .repo_git_guard import RepoGitGuardError, repo_snapshot
-from .repo_plan import (
-    RepoPlanError,
-    load_repo_plan,
-    repo_plan_add_task,
-    repo_plan_sync_coordination_status,
-    repo_plan_sync_task_status,
-    repo_plan_view,
-    save_repo_plan,
-)
+from .repo_lifecycle import repo_transition_task
+from .repo_scheduler_support import RepoSchedulerError, _iso, _json, _new_id, _plan_digest, _repo_product_dirty, _slug, _utc_now
+from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
+from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
 
 def _worktree_path(scheduler, task_id: str, attempt_id: str) -> Path:
     return scheduler.root.parent / f"{scheduler.root.name}.repo-agent-worktrees" / _slug(task_id) / attempt_id
@@ -60,35 +36,9 @@ def _write_context(scheduler, workspace: Path, values: Mapping[str, Any]) -> Non
     context.write_text(json.dumps(dict(values), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _aggregate_parent(plan: dict[str, Any], task_id: str) -> None:
-    """Project child execution progress onto its coordination parent."""
-
-    tasks = {task["repo_id"]: task for task in repo_plan_view(plan)["repo_tasks"]}
-    child = tasks.get(task_id)
-    if not child or child.get("repo_task_kind") != "execution":
-        return
-    parent_id = child.get("repo_parent_task_id")
-    if not parent_id or parent_id not in tasks:
-        return
-    children = [task for task in tasks.values() if task.get("repo_parent_task_id") == parent_id]
-    statuses = {task.get("repo_status") for task in children}
-    required_children = [task for task in children if not task.get("repo_candidate_group_id")]
-    if any(task.get("repo_status") == "blocked" for task in required_children):
-        target = "blocked"
-    elif children and all(status in {"delivered", "blocked"} for status in statuses):
-        target = "checking" if "delivered" in statuses else "blocked"
-    elif statuses & {"implementing", "checking", "delivered"}:
-        target = "implementing"
-    elif statuses & {"ready"}:
-        target = "ready"
-    else:
-        return
-    repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status=target)
-
-
 def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | None = None, repo_now: float | None = None) -> dict[str, Any]:
     now = _utc_now() if repo_now is None else float(repo_now)
-    with scheduler._transaction() as connection:
+    with scheduler._transaction(repo_plan_mutation=True, repo_kind="claim") as connection:
         agent = scheduler._registered(connection, repo_agent_id)
         scheduler._reap_expired(connection, now)
         active_for_agent = connection.execute(
@@ -137,8 +87,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         attempt_plan_revision = int(plan.get("repo_plan_revision", 1))
         attempt_count = int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ?", (task["repo_id"],)).fetchone()[0])
         if attempt_count >= scheduler.max_attempts:
-            repo_plan_sync_task_status(plan, repo_task_id=task["repo_id"], repo_status="blocked")
-            scheduler._aggregate_parent(plan, task["repo_id"])
+            repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
             save_repo_plan(scheduler.root, plan)
             scheduler._event(connection, "attempt-limit", {"repo_max_attempts": scheduler.max_attempts}, task_id=task["repo_id"], agent_id=repo_agent_id, now=now)
             return {"repo_task_id": task["repo_id"], "repo_status": "blocked", "repo_next_action": "handoff"}
@@ -150,8 +99,6 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             else:
                 environment = None
             base_revision = prior["repo_base_revision"] or base_revision
-            plan_digest = prior["repo_plan_digest"] or plan_digest
-            attempt_plan_revision = int(prior["repo_plan_revision"] or attempt_plan_revision)
         attempt_id = _new_id("attempt")
         created_workspace = False
         if prior is None:
@@ -164,8 +111,6 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
                 created_workspace = True
         lease_id = _new_id("lease")
         expires = now + scheduler.lease_seconds
-        original_plan = deepcopy(plan)
-        plan_saved = False
         try:
             environment_values = environment.to_dict() if environment is not None else {"repo_shell_profile": None, "repo_flake_revision": None, "repo_environment_digest": None}
             scheduler._write_context(workspace, {"repo_scheduler_root": str(scheduler.root), "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_task_id": task["repo_id"], **environment_values, "repo_base_revision": base_revision, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest})
@@ -173,13 +118,9 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             connection.execute("INSERT INTO repo_leases (repo_lease_id, repo_task_id, repo_attempt_id, repo_agent_id, repo_status, repo_created_at, repo_heartbeat_at, repo_expires_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)", (lease_id, task["repo_id"], attempt_id, repo_agent_id, now, now, expires))
             connection.execute("UPDATE repo_agents SET repo_status = 'leased', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
             scheduler._event(connection, "claim", {"repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_attempt_number": attempt_count + 1}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id, now=now)
-            repo_plan_sync_task_status(plan, repo_task_id=task["repo_id"], repo_status="implementing")
-            scheduler._aggregate_parent(plan, task["repo_id"])
-            plan_saved = True
+            repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="implementing")
             save_repo_plan(scheduler.root, plan)
         except BaseException:
-            if plan_saved:
-                save_repo_plan(scheduler.root, original_plan)
             if created_workspace:
                 subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=scheduler.root, capture_output=True, check=False)
             raise
@@ -246,3 +187,36 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
             "repo_plan_revision": attempt["repo_plan_revision"],
             "repo_plan_digest": attempt["repo_plan_digest"],
         }
+
+
+def _cleanup_attempt(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:
+    """Remove a completed, clean worktree while retaining its audit rows."""
+
+    with scheduler._transaction() as connection:
+        attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (repo_attempt_id,)).fetchone()
+        if attempt is None:
+            raise RepoSchedulerError(f"unknown attempt: {repo_attempt_id}")
+        if attempt["repo_status"] != "completed":
+            raise RepoSchedulerError("only completed attempts can be cleaned up")
+        if attempt["repo_candidate_status"] == "selected":
+            plan = load_repo_plan(scheduler.root)
+            task = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == attempt["repo_task_id"]), None)
+            parent_id = task.get("repo_parent_task_id") if task else None
+            parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == parent_id), None) if parent_id else None
+            if not parent or parent.get("repo_status") != "delivered":
+                raise RepoSchedulerError("selected candidate worktree must be retained for guarded integration")
+        workspace = Path(attempt["repo_workspace_path"])
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=workspace, capture_output=True, text=True, check=False)
+        if status.returncode != 0:
+            raise RepoSchedulerError(f"could not inspect worktree: {status.stderr.strip()}")
+        dirty_paths = [
+            line for line in status.stdout.splitlines()
+            if line and not line.endswith("agent/repo_tmp/harness/repo-scheduler.json")
+        ]
+        if dirty_paths:
+            raise RepoSchedulerError("worktree has uncommitted changes; preserve it for recovery")
+        result = subprocess.run(["git", "worktree", "remove", str(workspace)], cwd=scheduler.root, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RepoSchedulerError(f"could not remove worktree: {result.stderr.strip() or result.stdout.strip()}")
+        scheduler._event(connection, "worktree-cleaned", {"repo_workspace_path": str(workspace)}, task_id=attempt["repo_task_id"], attempt_id=repo_attempt_id, agent_id=attempt["repo_agent_id"])
+        return {"repo_attempt_id": repo_attempt_id, "repo_workspace_path": str(workspace), "repo_status": "cleaned"}

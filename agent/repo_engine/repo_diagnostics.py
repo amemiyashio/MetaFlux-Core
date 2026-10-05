@@ -118,17 +118,3 @@ def repo_findings_digest(findings: Iterable[RepoFinding]) -> str:
 
 def repo_blocking_findings(findings: Iterable[RepoFinding]) -> list[RepoFinding]:
     return sorted((finding for finding in findings if finding.repo_blocking), key=lambda item: item.repo_id)
-
-
-def repo_project_next_action(*, blocked: bool, ready: bool, active: bool, decomposition_required: bool) -> str:
-    """Return one public project operation for the current plan view."""
-
-    if blocked:
-        return "handoff"
-    if ready:
-        return "run"
-    if decomposition_required:
-        return "replan"
-    if active:
-        return "settle"
-    return "inspect"

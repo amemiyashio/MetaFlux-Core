@@ -116,6 +116,55 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
         finally:
             temporary.cleanup()
 
+    def test_all_adapter_jsonl_streams_claim_and_handoff(self) -> None:
+        for adapter in ("generic", "codex", "claude", "zcode", "deepseek-harness"):
+            with self.subTest(adapter=adapter):
+                temporary = self.make_root()
+                try:
+                    runtime = RepoAdapterRuntime(adapter, temporary.name)
+                    output = io.StringIO()
+                    request = {"event": "run-request", "request_id": "claim-1", "payload": {
+                        "repo_agent_id": "worker", "repo_task_id": "task-w4a16-route",
+                    }}
+                    run_repo_stream(runtime, io.StringIO(json.dumps(request) + "\n"), output)
+                    claimed = json.loads(output.getvalue())
+                    self.assertEqual(claimed["event"], "run-request")
+                    self.assertEqual(claimed["status"], "implementing")
+                    lease_id = claimed["payload"]["repo_scheduler"]["repo_lease_id"]
+                    output = io.StringIO()
+                    request = {"event": "interrupted", "request_id": "handoff-1", "payload": {
+                        "repo_agent_id": "worker", "repo_lease_id": lease_id, "reason": "switch worker",
+                    }}
+                    run_repo_stream(runtime, io.StringIO(json.dumps(request) + "\n"), output)
+                    handed = json.loads(output.getvalue())
+                    self.assertEqual(handed["event"], "interrupted")
+                    self.assertEqual(handed["status"], "ready")
+                    self.assertEqual(handed["next_action"], "run")
+                    self.assertTrue(Path(handed["payload"]["repo_scheduler"]["repo_workspace_path"]).is_dir())
+                finally:
+                    temporary.cleanup()
+
+    def test_host_aliases_use_the_same_project_action_arguments(self) -> None:
+        runtime = RepoAdapterRuntime("generic")
+        checks = {"repo_parent_task_id": "parent", "repo_checks": ["python3 -c pass"], "evidence_bundle": {}}
+        challenge = runtime.normalize({"event": "challenge-request", "payload": checks})
+        settle = runtime.normalize({"event": "settle-request", "payload": checks})
+        self.assertEqual(runtime._event_args(challenge), runtime._event_args(settle))
+        run_payload = {"repo_agent_id": "worker", "repo_lease_id": "lease-1", "repo_execute": True}
+        run_args = [runtime._event_args(runtime.normalize({"event": event, "payload": run_payload}))
+                    for event in ("task-request", "repair-request", "run-request")]
+        self.assertTrue(all(value == run_args[0] for value in run_args))
+        delivery = runtime.normalize({"event": "delivery-request", "payload": {
+            "evidence_bundle": {}, "repo_parent_task_id": "parent", "repo_publication": "publish",
+            "repo_publish_transport": "transport.json",
+        }})
+        self.assertEqual(runtime._event_args(delivery), ["deliver", "--repo-parent-task-id", "parent",
+                         "--repo-publication", "publish", "--publish-transport", "transport.json"])
+
+    def test_adapter_preserves_project_blocker_diagnostics(self) -> None:
+        runtime = RepoAdapterRuntime("generic")
+        self.assertEqual(runtime._diagnostics(2, {"repo_blockers": ["acceptance missing"]}, ""), ["acceptance missing"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,7 +88,7 @@ qualification remain under `tests/`; Nix only provides their fixed tools.
 | Research-only upstream source pointers | `references/` manifests, notes, and on-demand exact submodule gitlinks (decision-0047); never a build or release dependency |
 | Workspace scratch (CMake trees, debug-kernel overlay, measurement dumps, retained work dirs) | `tmp/` under the repository root (decision-0042); gitignored except [`tmp/README.md`](../../tmp/README.md) |
 | Agent project policy and owner cards | `agent/repo_project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
-| Agent operation contracts | `agent/repo_workflows/repo_<name>/repo-contract.json`, one contract per public operation |
+| Agent operation contracts | `agent/repo_entry/repo_agentctl.py` defines the six public operations; `agent/repo_schemas/` defines data contracts |
 | Shared Agent engine and adapters | `agent/repo_engine/`, `agent/repo_adapters/`, and `agent/repo_schemas/` |
 | Current Agent operation, state, evidence, and diagnostics | Git-ignored `agent/repo_tmp/`; never product authority or tracked content |
 | Installed compiler/AOT cache | `/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot` (decision-0014); not workspace scratch |

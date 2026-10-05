@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import unittest
 import subprocess
+from pathlib import Path
+import tempfile
+from copy import deepcopy
 from unittest.mock import patch
 
 from agent.repo_engine.repo_decompose import RepoDecompositionError, apply_repo_plan_patch, decompose_repo_task, run_repo_decomposer
-from agent.repo_engine.repo_environment import RepoEnvironmentError, repo_select_shell_profile
+from agent.repo_engine.repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, repo_nix_command, repo_select_shell_profile, resolve_repo_environment, validate_repo_environment
+from agent.repo_engine.repo_lifecycle import repo_transition_task
 from agent.repo_engine.repo_plan import repo_plan_add_task, repo_plan_view
 
 
@@ -23,6 +27,51 @@ def task(task_id: str, *, parent: str | None = None, kind: str = "execution", sc
 
 
 class RecursiveHarnessTests(unittest.TestCase):
+    def test_plan_view_derives_waiting_without_mutating_the_input(self) -> None:
+        plan = {"repo_tasks": [
+            {"repo_id": "a", "repo_title": "A"},
+            {"repo_id": "b", "repo_title": "B", "repo_depends_on": ["a"]},
+        ]}
+        original = deepcopy(plan)
+        view = repo_plan_view(plan)
+        self.assertEqual(view["repo_ready_tasks"], ["a"])
+        self.assertEqual(view["repo_planned_tasks"], ["b"])
+        self.assertEqual(plan, original)
+
+    def test_recursive_lifecycle_requires_each_parent_integration(self) -> None:
+        plan = {"repo_tasks": [
+            task("root", kind="coordination"),
+            task("parent", parent="root", kind="coordination"),
+            task("leaf", parent="parent"),
+        ]}
+        for status in ("implementing", "checking", "delivered"):
+            repo_transition_task(plan, repo_task_id="leaf", repo_status=status)
+        statuses = {item["repo_id"]: item["repo_status"] for item in plan["repo_tasks"]}
+        self.assertEqual(statuses, {"leaf": "delivered", "parent": "checking", "root": "implementing"})
+        repo_transition_task(plan, repo_task_id="parent", repo_status="delivered", repo_reason="integration")
+        statuses = {item["repo_id"]: item["repo_status"] for item in plan["repo_tasks"]}
+        self.assertEqual(statuses["root"], "checking")
+        repo_transition_task(plan, repo_task_id="root", repo_status="delivered", repo_reason="integration")
+        revision = plan["repo_plan_revision"]
+        repo_transition_task(plan, repo_task_id="leaf", repo_status="delivered")
+        self.assertEqual(plan["repo_plan_revision"], revision)
+        self.assertTrue(all(item["repo_status"] == "delivered" for item in plan["repo_tasks"]))
+        repo_transition_task(plan, repo_task_id="leaf", repo_status="ready", repo_reason="replan")
+        self.assertTrue(all(item["repo_status"] == "ready" for item in plan["repo_tasks"]))
+
+    def test_failed_decomposition_recovers_through_the_same_lifecycle(self) -> None:
+        plan = {"repo_tasks": [task("parent", kind="coordination", acceptance=["check:a"])]}
+        leaf = task("leaf", parent="parent", scope=["runtime/"], acceptance=["check:b"])
+        with self.assertRaises(RepoDecompositionError):
+            decompose_repo_task(plan, repo_parent_task_id="parent", repo_tasks=[leaf])
+        leaf["repo_acceptance"] = ["check:a"]
+        patch_result = decompose_repo_task(plan, repo_parent_task_id="parent", repo_tasks=[leaf])
+        apply_repo_plan_patch(plan, patch_result)
+        self.assertEqual(repo_plan_view(plan)["repo_ready_tasks"], ["leaf"])
+        parent = next(item for item in plan["repo_tasks"] if item["repo_id"] == "parent")
+        self.assertEqual(parent["repo_status"], "ready")
+        self.assertNotIn("repo_decomposition_error", parent)
+
     def test_profile_selection_and_explicit_override(self) -> None:
         self.assertEqual(repo_select_shell_profile({"repo_scope": ["plugins/backend/rocm/"]}), "rocm")
         self.assertEqual(repo_select_shell_profile({"repo_scope": ["runtime/"], "repo_owner": "runtime"}), "runtime")
@@ -107,6 +156,49 @@ class RecursiveHarnessTests(unittest.TestCase):
         leaf = next(item for item in view["repo_tasks"] if item["repo_id"] == "leaf")
         self.assertEqual(leaf["repo_checks"][0]["repo_id"], "unit")
         self.assertEqual(leaf["repo_checks"][0]["repo_argv"], ["python3", "-c", "print(1)"])
+
+
+class EnvironmentBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Environment Test"], cwd=self.root, check=True)
+        (self.root / "flake.nix").write_text("{ outputs = inputs: {}; }\n")
+        (self.root / "shell.nix").write_text("{}\n")
+        (self.root / "flake.lock").write_text("{}\n")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "Nix fixture"], cwd=self.root, check=True)
+        self.environment = resolve_repo_environment(self.root, {})
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def test_product_commits_preserve_environment_and_command_pins_revision(self) -> None:
+        (self.root / "product.txt").write_text("implementation\n")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "product"], cwd=self.root, check=True)
+        validate_repo_environment(self.root, self.environment)
+        self.assertEqual(resolve_repo_environment(self.root, {}).repo_environment_digest, self.environment.repo_environment_digest)
+        command = repo_nix_command(self.root, self.environment, ["python3", "-c", "pass"])
+        self.assertIn("?rev=" + self.environment.repo_flake_revision + "#default", command[2])
+
+    def test_changed_nix_inputs_and_forged_profiles_are_rejected(self) -> None:
+        for filename in ("flake.nix", "flake.lock", "shell.nix", "new.nix"):
+            with self.subTest(filename=filename):
+                path = self.root / filename
+                original = path.read_bytes() if path.exists() else None
+                path.write_text("changed environment\n")
+                with self.assertRaises(RepoEnvironmentError):
+                    validate_repo_environment(self.root, self.environment)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+        forged = RepoEnvironmentSpec("rocm", self.environment.repo_flake_revision, self.environment.repo_environment_digest)
+        with self.assertRaises(RepoEnvironmentError):
+            validate_repo_environment(self.root, forged)
 
 
 if __name__ == "__main__":

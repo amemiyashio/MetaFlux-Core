@@ -1,8 +1,8 @@
 """Scheduler facade for project execution coordination.
 
-The operation implementations live in the claim, lease, plan, and integration
+The operation implementations live in the claim, lease, and plan
 modules. This file owns SQLite setup, transactions, reconciliation, inspection,
-and the stable ``RepoScheduler`` call surface.
+and the execution-resource ``RepoScheduler`` call surface.
 """
 
 from __future__ import annotations
@@ -12,13 +12,15 @@ import json
 from pathlib import Path
 import subprocess
 import sqlite3
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterator, Mapping
 
+from .repo_lifecycle import repo_transition_task
 from .repo_locks import repo_scheduler_lock
-from .repo_plan import load_repo_plan, repo_plan_sync_task_status, repo_plan_view, save_repo_plan
+from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
 from .repo_scheduler_support import (
     _digest,
     _json,
+    _new_id,
     _plan_digest,
     _utc_now,
     RepoSchedulerError,
@@ -54,20 +56,12 @@ def repo_scheduler_database_path(root: str | Path) -> Path:
 
 
 from .repo_scheduler_claim import (
-    _aggregate_parent as _claim_aggregate_parent,
+    _cleanup_attempt,
     _create_worktree as _claim_create_worktree,
     _worktree_path as _claim_worktree_path,
     _write_context as _claim_write_context,
     repo_scheduler_claim as _claim,
     repo_scheduler_resume as _resume,
-)
-from .repo_scheduler_integration import (
-    _challenge_integration as _integration_challenge,
-    _run_integration_checks as _integration_checks,
-    repo_scheduler_accept as _accept,
-    repo_scheduler_cleanup as _cleanup,
-    repo_scheduler_integrate_parent as _integrate_parent,
-    repo_scheduler_settle as _settle,
 )
 from .repo_scheduler_lease import (
     _lease as _lease,
@@ -89,7 +83,6 @@ class RepoScheduler:
     _worktree_path = _claim_worktree_path
     _create_worktree = _claim_create_worktree
     _write_context = _claim_write_context
-    _aggregate_parent = staticmethod(_claim_aggregate_parent)
     claim = _claim
     resume = _resume
     register = _register
@@ -103,13 +96,7 @@ class RepoScheduler:
     sync_lifecycle = _sync_lifecycle
     propose = _propose
     replan = _replan
-    _challenge_integration = _integration_challenge
-    _run_integration_checks = _integration_checks
-    accept = _accept
-    settle = _settle
-    integrate_parent = _integrate_parent
-    cleanup = _cleanup
-
+    _cleanup = _cleanup_attempt
 
     def __init__(
         self,
@@ -257,15 +244,46 @@ class RepoScheduler:
             connection.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, repo_plan_mutation: bool = False, repo_kind: str = "lifecycle") -> Iterator[sqlite3.Connection]:
+        """Journal a plan rollback before any externally visible file mutation.
+
+        SQLite commits the execution facts and completion together. A process
+        exit before that commit leaves the durable before-image for the next
+        operation to restore, while worktrees remain available for diagnosis.
+        """
         with repo_scheduler_lock(self.lock_path):
             connection = self._connect()
+            mutation_id = None
+            before = None
             try:
+                for row in connection.execute("SELECT * FROM repo_mutations WHERE repo_status = 'started'").fetchall():
+                    payload = json.loads(row["repo_payload_json"])
+                    if "repo_plan_before" not in payload:
+                        raise RepoSchedulerError("unfinished mutation has no recovery snapshot")
+                    save_repo_plan(self.root, payload["repo_plan_before"])
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("UPDATE repo_mutations SET repo_status = 'blocked', repo_payload_json = ?, repo_completed_at = ? WHERE repo_mutation_id = ?", (_json({"repo_recovery": "rolled-back"}), _utc_now(), row["repo_mutation_id"]))
+                    self._event(connection, "mutation-recovered", {"repo_mutation_id": row["repo_mutation_id"], "repo_recovery": "rolled-back"})
+                    connection.execute("COMMIT")
+                if repo_plan_mutation:
+                    before = load_repo_plan(self.root)
+                    mutation_id = _new_id("mutation")
+                    connection.execute("INSERT INTO repo_mutations (repo_mutation_id, repo_kind, repo_plan_revision_before, repo_status, repo_payload_json, repo_created_at) VALUES (?, ?, ?, 'started', ?, ?)", (mutation_id, repo_kind, before.get("repo_plan_revision"), _json({"repo_plan_before": before}), _utc_now()))
                 connection.execute("BEGIN IMMEDIATE")
                 yield connection
+                if mutation_id:
+                    after = load_repo_plan(self.root)
+                    if after == before:
+                        connection.execute("DELETE FROM repo_mutations WHERE repo_mutation_id = ?", (mutation_id,))
+                    else:
+                        connection.execute("UPDATE repo_mutations SET repo_status = 'completed', repo_plan_revision_after = ?, repo_payload_json = ?, repo_completed_at = ? WHERE repo_mutation_id = ?", (after.get("repo_plan_revision"), _json({"repo_plan_digest": _plan_digest(after)}), _utc_now(), mutation_id))
                 connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                if mutation_id:
+                    save_repo_plan(self.root, before)
+                    connection.execute("DELETE FROM repo_mutations WHERE repo_mutation_id = ?", (mutation_id,))
                 raise
             finally:
                 connection.close()
@@ -299,14 +317,10 @@ class RepoScheduler:
 
 
 
-
-
-
-
     def reconcile(self) -> dict[str, Any]:
         """Repair the small set of plan/scheduler mismatches at process start."""
         repaired: list[dict[str, Any]] = []
-        with self._transaction() as connection:
+        with self._transaction(repo_plan_mutation=True, repo_kind="reconcile") as connection:
             now = _utc_now()
             self._reap_expired(connection, now)
             plan = load_repo_plan(self.root)
@@ -316,21 +330,21 @@ class RepoScheduler:
             for row in active:
                 task = tasks.get(row["repo_task_id"])
                 if task and task.get("repo_status") == "ready":
-                    repo_plan_sync_task_status(plan, repo_task_id=row["repo_task_id"], repo_status="implementing")
+                    repo_transition_task(plan, repo_task_id=row["repo_task_id"], repo_status="implementing")
                     repaired.append({"repo_task_id": row["repo_task_id"], "repo_action": "ready-to-implementing"})
             for task_id, task in tasks.items():
                 if task.get("repo_task_kind") != "execution" or task.get("repo_status") != "implementing" or task_id in active_tasks:
                     continue
                 running = connection.execute("SELECT 1 FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'running'", (task_id,)).fetchone()
                 if running is None:
-                    repo_plan_sync_task_status(plan, repo_task_id=task_id, repo_status="ready")
+                    repo_transition_task(plan, repo_task_id=task_id, repo_status="ready")
                     repaired.append({"repo_task_id": task_id, "repo_action": "implementing-to-ready"})
             structural_digest = _plan_digest(plan)
             for attempt in connection.execute("SELECT * FROM repo_attempts WHERE repo_status = 'running'").fetchall():
                 if attempt["repo_plan_digest"] and attempt["repo_plan_digest"] != structural_digest:
                     task = tasks.get(attempt["repo_task_id"])
                     if task and task.get("repo_status") in {"implementing", "checking"}:
-                        repo_plan_sync_task_status(plan, repo_task_id=attempt["repo_task_id"], repo_status="blocked")
+                        repo_transition_task(plan, repo_task_id=attempt["repo_task_id"], repo_status="blocked")
                         connection.execute("UPDATE repo_attempts SET repo_status = 'failed', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("plan-revision-mismatch", now, attempt["repo_attempt_id"]))
                         connection.execute("UPDATE repo_leases SET repo_status = 'revoked', repo_expires_at = ? WHERE repo_attempt_id = ? AND repo_status = 'active'", (now, attempt["repo_attempt_id"]))
                         repaired.append({"repo_task_id": attempt["repo_task_id"], "repo_action": "plan-mismatch-to-blocked", "repo_attempt_id": attempt["repo_attempt_id"]})
@@ -342,13 +356,12 @@ class RepoScheduler:
                         repaired.append({"repo_workspace_path": str(workspace), "repo_action": "orphan-worktree-detected"})
             if repaired:
                 save_repo_plan(self.root, plan)
-            self._event(connection, "reconciled", {"repo_repairs": repaired}, now=now)
+                self._event(connection, "reconciled", {"repo_repairs": repaired}, now=now)
         return {"repo_status": "reconciled", "repo_repairs": repaired, "repo_plan_revision": load_repo_plan(self.root).get("repo_plan_revision")}
 
     def inspect(self) -> dict[str, Any]:
         self.reconcile()
         with self._transaction() as connection:
-            self._reap_expired(connection, _utc_now())
             agents = [dict(row) for row in connection.execute("SELECT * FROM repo_agents ORDER BY repo_agent_id").fetchall()]
             for row in agents:
                 row["repo_capabilities"] = json.loads(row.pop("repo_capabilities_json"))
@@ -366,7 +379,8 @@ class RepoScheduler:
             mutations = [dict(row) for row in connection.execute("SELECT * FROM repo_mutations ORDER BY repo_created_at DESC").fetchall()]
             for row in mutations:
                 row["repo_payload"] = json.loads(row.pop("repo_payload_json"))
-        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_attempts": self.max_attempts}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": repo_plan_view(load_repo_plan(self.root))}
+            plan = repo_plan_view(load_repo_plan(self.root))
+        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_attempts": self.max_attempts}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": plan}
 
 
 __all__ = [

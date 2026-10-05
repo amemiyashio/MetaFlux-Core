@@ -8,7 +8,6 @@ to apply to the existing ``checking`` state.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -17,21 +16,12 @@ from typing import Any, Iterable, Mapping, Sequence
 from .repo_context import RepoCheckSpec, RepoTaskContext
 from .repo_diagnostics import RepoFinding, repo_blocking_findings, repo_findings_from_dicts
 from .repo_evidence import RepoEvidenceBundle
+from .repo_policy import load_repo_risk_profile
 
 
 REPO_CHECKERS = ("correctness", "boundary", "architecture", "performance", "evidence", "roast")
 REPO_DECISIONS = frozenset({"pass", "repair", "blocked"})
 
-# These defaults mirror the project repo_risk profile.  A caller can pass the
-# loaded project profile to ``select_repo_checkers`` when it needs to avoid a second
-# source of configuration.
-REPO_DEFAULT_CHALLENGE_BY_RISK: dict[str, tuple[str, ...]] = {
-    "maintenance": (),
-    "component": ("correctness", "boundary"),
-    "cross-component": ("correctness", "boundary", "architecture", "evidence"),
-    "performance": ("correctness", "performance", "evidence", "roast"),
-    "release": ("correctness", "boundary", "architecture", "performance", "evidence", "roast"),
-}
 REPO_ROAST_RISKS = frozenset({"performance", "release"})
 
 
@@ -111,10 +101,7 @@ def _profile_document(profile: str | Mapping[str, Any] | None) -> Mapping[str, A
             if isinstance(selected, Mapping):
                 return selected
         return profile
-    return {
-        "repo_id": _profile_id(profile),
-        "repo_challenge": list(REPO_DEFAULT_CHALLENGE_BY_RISK.get(_profile_id(profile), ())),
-    }
+    return load_repo_risk_profile(_profile_id(profile))
 
 
 def select_repo_checkers(profile: str | Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -129,8 +116,10 @@ def select_repo_checkers(profile: str | Mapping[str, Any] | None) -> tuple[str, 
     document = _profile_document(profile)
     requested = document.get("repo_challenge")
     if not isinstance(requested, (list, tuple)):
-        requested = REPO_DEFAULT_CHALLENGE_BY_RISK.get(risk_id, ())
-    selected = tuple(item for item in requested if isinstance(item, str) and item in REPO_CHECKERS)
+        requested = load_repo_risk_profile(risk_id)["repo_challenge"]
+    if any(item not in REPO_CHECKERS for item in requested):
+        raise RepoChallengeError("project policy contains an unknown challenge checker")
+    selected = tuple(requested)
     if risk_id not in REPO_ROAST_RISKS:
         selected = tuple(item for item in selected if item != "roast")
     elif "roast" not in selected:
@@ -604,6 +593,7 @@ def challenge_repo_task(
     repo_evidence: RepoEvidenceBundle | None = None,
     repo_diff: str = "",
     repo_metadata: Mapping[str, Any] | None = None,
+    repo_root: str | None = None,
 ) -> RepoChallengeResult:
     """Challenge one plan task using the same contract at every boundary."""
 
@@ -623,7 +613,7 @@ def challenge_repo_task(
         context,
         repo_changed_paths=repo_changed_paths,
         repo_evidence=repo_evidence,
-        repo_risk_profile=str(task.get("repo_risk", "component")),
+        repo_risk_profile=load_repo_risk_profile(str(task.get("repo_risk", "component")), repo_root),
         repo_diff=repo_diff,
         repo_metadata=repo_metadata,
     )
@@ -656,29 +646,11 @@ def run_repo_roast(
     return tuple(_check_roast(request, _metadata(request)))
 
 
-def load_repo_risk_profile(path: str, repo_risk: str) -> Mapping[str, Any]:
-    """Load one project repo_risk profile without embedding project policy here."""
-
-    from pathlib import Path
-
-    try:
-        document = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise RepoChallengeError(f"could not load repo_risk profile: {error}") from error
-    profiles = document.get("repo_profiles") if isinstance(document, Mapping) else None
-    selected = profiles.get(repo_risk) if isinstance(profiles, Mapping) else None
-    if not isinstance(selected, Mapping):
-        raise RepoChallengeError(f"repo_risk profile not found: {repo_risk}")
-    return selected
-
-
 __all__ = [
     "REPO_CHECKERS",
     "RepoChallengeError",
     "RepoChallengeInput",
     "RepoChallengeResult",
-    "REPO_DEFAULT_CHALLENGE_BY_RISK",
-    "load_repo_risk_profile",
     "repo_roast_enabled",
     "run_repo_challenge",
     "challenge_repo_task",

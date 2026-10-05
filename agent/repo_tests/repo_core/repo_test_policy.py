@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for project policy routing and repo_evidence binding."""
+"""Tests for executable challenge policy and evidence binding."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -20,45 +21,33 @@ from agent.repo_engine.repo_evidence import (
 )
 from agent.repo_engine.repo_git_guard import repo_changed_paths, commit_repo_paths, validate_repo_scope
 from agent.repo_engine.repo_locks import RepoFileLock
-from agent.repo_engine.repo_policy import load_repo_project_policy, route_repo_task_context
+from agent.repo_engine.repo_policy import RepoPolicyError, load_repo_risk_profile
+from agent.repo_engine.repo_challenge import RepoChallengeError, challenge_repo_task
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-class PolicyRoutingTests(unittest.TestCase):
-    def test_scope_selects_owner_and_owner_checks(self) -> None:
-        policy = load_repo_project_policy(REPO_ROOT)
-        decision = policy.route(repo_scope=("runtime/session.py",), repo_objective="fix session lifetime")
-        self.assertEqual(decision.repo_owner, "runtime")
-        self.assertEqual(decision.repo_risk, "component")
-        self.assertIn("focused runtime tests", decision.repo_required_checks)
-        self.assertIn("focused", decision.repo_required_checks)
+class ChallengePolicyTests(unittest.TestCase):
+    def test_runtime_uses_project_challenge_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "agent/repo_project/repo-risk-profiles.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"repo_profiles": {"component": {"repo_id": "component", "repo_challenge": ["architecture"]}}}))
+            result = challenge_repo_task({"repo_id": "test", "repo_risk": "component"}, repo_root=directory)
+            self.assertEqual(result.repo_enabled_checkers, ("architecture",))
 
-    def test_cross_boundary_and_hardware_scope_escalate_risk(self) -> None:
-        policy = load_repo_project_policy(REPO_ROOT)
-        decision = policy.route(
-            repo_scope=("runtime/session.py", "transports/vfio.py"),
-            repo_objective="validate hardware transport behavior",
-        )
-        self.assertIn("runtime", decision.repo_owner)
-        self.assertIn("transport", decision.repo_owner)
-        self.assertIn("lifecycle", decision.repo_owner)
-        self.assertEqual(decision.repo_risk, "performance")
-        self.assertIn("benchmark", decision.repo_required_checks)
+    def test_unknown_risk_is_rejected(self) -> None:
+        with self.assertRaises(RepoPolicyError):
+            load_repo_risk_profile("invented")
 
-    def test_explicit_check_is_supplemental(self) -> None:
-        context = RepoTaskContext(
-            repo_objective="run a focused check",
-            repo_success_conditions=("check:unit",),
-            repo_scope=("runtime/session.py",),
-            repo_checks=(RepoCheckSpec("unit", ("python3", "-c", "pass")),),
-        )
-        routed = route_repo_task_context(context, REPO_ROOT)
-        policy_metadata = routed.repo_metadata["policy"]
-        self.assertEqual(routed.repo_owner, "runtime")
-        self.assertIn("unit", policy_metadata["repo_selected_checks"])
-        self.assertIn("focused runtime tests", policy_metadata["repo_selected_checks"])
+    def test_unknown_checker_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "agent/repo_project/repo-risk-profiles.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"repo_profiles": {"component": {"repo_id": "component", "repo_challenge": ["invented"]}}}))
+            with self.assertRaises(RepoChallengeError):
+                challenge_repo_task({"repo_id": "test", "repo_risk": "component"}, repo_root=directory)
 
 
 class EvidenceBindingTests(unittest.TestCase):

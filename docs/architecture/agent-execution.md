@@ -7,8 +7,8 @@ updated: 2026-10-05
 
 MetaFlux uses the rebuilt harness under `agent/`. The generic engine owns task
 state, evidence, diagnostics, and Git boundaries. MetaFlux-specific policy
-lives under [`agent/repo_project/`](../../agent/repo_project/), while each operation is
-defined by one short contract under [`agent/repo_workflows/`](../../agent/repo_workflows/).
+lives under [`agent/repo_project/`](../../agent/repo_project/). The CLI defines
+public operations and tests exercise those operations directly.
 
 ## Public flow
 
@@ -34,7 +34,7 @@ successful parent integration and delivery advance the project result.
 - [`agent/repo_project/repo_owners/`](../../agent/repo_project/repo_owners/) assigns technical
   responsibility and required evidence to source roots.
 - [`agent/repo_project/repo-risk-profiles.json`](../../agent/repo_project/repo-risk-profiles.json)
-  selects the smallest adequate verification and challenge set.
+  selects the challenge plugins used at execution and integration boundaries.
 - [`agent/repo_project/repo-product-facts.md`](../../agent/repo_project/repo-product-facts.md)
   records stable product context without copying progress state.
 - [`agent/repo_project/repo-plan.json`](../../agent/repo_project/repo-plan.json)
@@ -44,12 +44,12 @@ successful parent integration and delivery advance the project result.
 Workers read these records to construct a task context. Workers do not update
 Goal, allocate accepted product work, or create a second progress ledger. Plan
 edits are explicit orchestration changes, separate from acceptance. Scope is
-explicit and the narrowest owner card covering every changed root is selected.
+explicit. Each task declares its owner and concrete acceptance commands;
+owner cards provide source responsibility and verification guidance.
 
-## Workflow contracts
+## Operations
 
-Each contract declares its input state, purpose, required inputs, outputs, and
-one preferred `next_action` for every outcome:
+Runtime validation happens at the CLI, plan, evidence, and integration boundaries:
 
 | Workflow | Responsibility |
 | --- | --- |
@@ -63,6 +63,46 @@ one preferred `next_action` for every outcome:
 The only task states are `ready`, `implementing`, `checking`, `blocked`, and
 `delivered`. Challenge and roast produce evidence or findings; they are not
 additional states.
+
+## Implementation boundaries
+
+`repo_lifecycle.py` is the single writer of task status changes and ancestor
+aggregation. `repo_plan.py` validates graph structure and derives readiness;
+reading a plan view leaves the input unchanged.
+
+`RepoIntegrator` owns candidate convergence, parent integration, and delivery.
+Its internal implementation lives in `repo_integration.py`. `RepoScheduler`
+owns execution resources and graph mutations; it has no integration API.
+Leaves and integration worktrees share the check/evidence runner in
+`repo_executor.py`.
+
+Replan validates a candidate graph before replacing the current graph. Accepted
+contract changes reopen affected results and invalidate their evidence; rejected
+edits preserve the accepted results.
+
+Unclaimed children can be added while siblings run. Replan updates unaffected
+running attempts to the validated graph without revoking their leases. Changed
+interrupted contracts retain their old worktrees but start fresh attempts.
+Integration checks compare the current parent contract before committing the
+result, so a concurrent contract edit produces a retained diagnostic result.
+
+Manifest and project profile provide entrypoints and context. JSON schemas
+define data contracts; risk profiles select runtime challenge plugins. Owner
+cards provide guidance. There is no separate operation catalog to maintain.
+
+The executor automatically renews leases during checks and challenge. Parent
+integration uses a per-parent lock, leaving the scheduler available to other
+workers during Nix commands. Plan mutations save a durable rollback snapshot
+before file replacement; an interrupted database commit is recovered at the
+next scheduler operation. Finished journal entries retain only revision and
+digest metadata.
+
+Nix execution uses the attempt's pinned Git revision and verifies the shell
+profile and committed Nix inputs. Product-only commits preserve the environment
+binding; changed Nix inputs require replanning. Inspect reconciles once and
+reports one coherent project and execution snapshot. Root acceptance counts
+only checks backed by an exact main-tree delivery receipt; intermediate tasks
+do not change the denominator.
 
 ## Evidence and delivery
 
@@ -85,8 +125,8 @@ The engine stores current-run state, evidence, diagnostics, and delivery
 artifacts only under ignored `agent/repo_tmp/`. Product facts and accepted progress
 remain in Goal and Git history.
 [`agent/repo_entry/repo_adapterctl.py`](../../agent/repo_entry/repo_adapterctl.py) provides the
-JSONL runtime bridge for Generic, Codex, Claude, and ZCode event shapes.
+JSONL runtime bridge for Generic, Codex, Claude, ZCode, and DeepSeek Harness event shapes.
 Adapters under [`agent/repo_adapters/`](../../agent/repo_adapters/) translate host events
 and transport fields; they do not contain owner policy, risk policy, acceptance
-state, or Goal updates. The runtime bridge supports Generic, Codex, Claude,
-ZCode, and DeepSeek Harness event shapes.
+state, or Goal updates. All host event names map to the same six internal
+project actions and remain transport metadata.

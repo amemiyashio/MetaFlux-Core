@@ -9,7 +9,7 @@ import tempfile
 from typing import Any, Mapping
 
 from .repo_context import RepoCheckSpec, RepoContextError
-from .repo_lifecycle import REPO_LIFECYCLE_STATUSES, REPO_LIFECYCLE_TRANSITIONS
+from .repo_lifecycle import REPO_LIFECYCLE_STATUSES
 
 REPO_PLAN_RELATIVE_PATH = "agent/repo_project/repo-plan.json"
 REPO_PLAN_STATUSES = REPO_LIFECYCLE_STATUSES
@@ -156,7 +156,6 @@ def _topological_order(tasks: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 
 def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
-    repo_plan_refresh_readiness(repo_plan)
     tasks = _task_map(repo_plan)
     chain = _topological_order(tasks)
     ready = [
@@ -211,12 +210,10 @@ def load_repo_plan(root: str | Path) -> dict[str, Any]:
     normalized_tasks = _task_map(document)
     document["repo_tasks"] = list(normalized_tasks.values())
     _topological_order(normalized_tasks)
-    repo_plan_refresh_readiness(document)
     return document
 
 
 def save_repo_plan(root: str | Path, repo_plan: Mapping[str, Any]) -> None:
-    repo_plan_refresh_readiness(repo_plan)
     tasks = _task_map(repo_plan)
     if isinstance(repo_plan, dict):
         repo_plan["repo_schema_version"] = REPO_PLAN_SCHEMA_VERSION
@@ -235,6 +232,11 @@ def save_repo_plan(root: str | Path, repo_plan: Mapping[str, Any]) -> None:
             os.fsync(stream.fileno())
         os.chmod(temporary, mode)
         os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
@@ -299,8 +301,7 @@ def repo_plan_add_task(
     tasks[repo_task_id] = task
     repo_plan["repo_tasks"] = list(tasks.values())
     repo_plan["repo_plan_revision"] = int(repo_plan.get("repo_plan_revision", 1)) + 1
-    repo_plan_refresh_readiness(repo_plan)
-    _topological_order(tasks)
+    _topological_order(_task_map(repo_plan))
     return repo_plan
 
 
@@ -343,7 +344,6 @@ def repo_plan_update_task(repo_plan: dict[str, Any], *, repo_task_id: str, **cha
     repo_plan["repo_plan_revision"] = int(repo_plan.get("repo_plan_revision", 1)) + 1
     _task_map(repo_plan)
     _topological_order(_task_map(repo_plan))
-    repo_plan_refresh_readiness(repo_plan)
     return repo_plan
 
 
@@ -372,76 +372,7 @@ def repo_plan_remove_task(repo_plan: dict[str, Any], *, repo_task_id: str, repo_
                 task["repo_candidate_group_id"] = None
     repo_plan["repo_tasks"] = list(tasks.values())
     repo_plan["repo_plan_revision"] = int(repo_plan.get("repo_plan_revision", 1)) + 1
-    repo_plan_refresh_readiness(repo_plan)
-    _topological_order(tasks)
-    return repo_plan
-
-
-def repo_plan_refresh_readiness(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Normalize lifecycle records; dependency waiting stays derived in the view."""
-
-    tasks = _task_map(repo_plan)
-    for task_id, task in tasks.items():
-        if task.get("repo_task_kind") == "coordination":
-            continue
-        dependencies_ready = all(tasks[dependency].get("repo_status") == "delivered" for dependency in task["repo_depends_on"])
-        status = task.get("repo_status", "ready")
-        if status not in REPO_PLAN_STATUSES:
-            task["repo_status"] = "ready"
-    if isinstance(repo_plan, dict):
-        repo_plan["repo_tasks"] = list(tasks.values())
-    return tasks
-
-
-def repo_plan_sync_task_status(repo_plan: dict[str, Any], *, repo_task_id: str, repo_status: str) -> dict[str, Any]:
-    """Apply a runtime lifecycle result to its canonical plan task."""
-
-    tasks = _task_map(repo_plan)
-    if repo_task_id not in tasks:
-        raise RepoPlanError(f"unknown repo plan task: {repo_task_id}")
-    if tasks[repo_task_id].get("repo_task_kind") == "coordination":
-        raise RepoPlanError(f"coordination task {repo_task_id} is scheduler-managed")
-    if repo_status not in REPO_PLAN_STATUSES:
-        raise RepoPlanError(f"unknown repo plan status: {repo_status}")
-    current = tasks[repo_task_id].get("repo_status", "ready")
-    if current == repo_status:
-        return repo_plan
-    if repo_status == "ready" and not all(
-        tasks[dependency].get("repo_status") == "delivered" for dependency in tasks[repo_task_id]["repo_depends_on"]
-    ):
-        raise RepoPlanError(f"plan task {repo_task_id} dependencies are not delivered")
-    allowed = {
-        current_status: set(events.values())
-        for current_status, events in REPO_LIFECYCLE_TRANSITIONS.items()
-    }
-    if repo_status not in allowed.get(current, set()):
-        raise RepoPlanError(f"cannot move plan task {repo_task_id} from {current} to {repo_status}")
-    tasks[repo_task_id]["repo_status"] = repo_status
-    repo_plan["repo_tasks"] = list(tasks.values())
-    repo_plan["repo_plan_revision"] = int(repo_plan.get("repo_plan_revision", 1)) + 1
-    repo_plan_refresh_readiness(repo_plan)
-    return repo_plan
-
-
-def repo_plan_sync_coordination_status(repo_plan: dict[str, Any], *, repo_task_id: str, repo_status: str) -> dict[str, Any]:
-    """Set a coordination node's aggregate lifecycle status.
-
-    Coordination nodes never acquire a lease and therefore bypass the
-    execution transition guard.  The scheduler is the only caller.
-    """
-
-    tasks = _task_map(repo_plan)
-    task = tasks.get(repo_task_id)
-    if task is None:
-        raise RepoPlanError(f"unknown repo plan task: {repo_task_id}")
-    if task.get("repo_task_kind") != "coordination":
-        raise RepoPlanError(f"repo task {repo_task_id} is not a coordination task")
-    if repo_status not in REPO_PLAN_STATUSES:
-        raise RepoPlanError(f"unknown repo plan status: {repo_status}")
-    if task.get("repo_status") != repo_status:
-        task["repo_status"] = repo_status
-        repo_plan["repo_tasks"] = list(tasks.values())
-        repo_plan["repo_plan_revision"] = int(repo_plan.get("repo_plan_revision", 1)) + 1
+    _topological_order(_task_map(repo_plan))
     return repo_plan
 
 
@@ -455,9 +386,6 @@ __all__ = [
     "repo_plan_add_task",
     "repo_plan_path",
     "repo_plan_remove_task",
-    "repo_plan_refresh_readiness",
-    "repo_plan_sync_task_status",
-    "repo_plan_sync_coordination_status",
     "repo_plan_update_task",
     "repo_plan_view",
     "save_repo_plan",
