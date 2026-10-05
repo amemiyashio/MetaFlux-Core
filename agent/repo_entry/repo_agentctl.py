@@ -22,7 +22,8 @@ from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
-from agent.repo_engine.repo_decompose import RepoPlanPatch, run_repo_decomposer
+from agent.repo_engine.repo_decompose import RepoPlanPatch
+from agent.repo_engine.repo_scheduler_plan import repo_scheduler_decompose
 from agent.repo_engine.repo_executor import execute_repo_attempt
 from agent.repo_engine.repo_integrator import RepoIntegrator
 from agent.repo_engine.repo_project_view import load_repo_goal_objective, repo_accepted_root_tasks
@@ -127,7 +128,9 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     else:
         scheduler.register(repo_agent_id=agent_id, repo_adapter=adapter, repo_session_id=session, repo_capabilities=args.repo_capability)
         claim = scheduler.claim(repo_agent_id=agent_id, repo_task_id=args.repo_task_id)
-    result: dict[str, Any] = {"repo_status": "implementing", "repo_next_action": "run", "repo_project_action": "run", "repo_scheduler": claim}
+    if claim.get("repo_status") == "blocked":
+        return {"repo_status": "blocked", "repo_project_action": "run", "repo_scheduler": claim, "repo_blockers": [claim.get("repo_blocker", "attempt limit reached")]}
+    result: dict[str, Any] = {"repo_status": "implementing", "repo_project_action": "run", "repo_scheduler": claim}
     if not args.repo_execute:
         return result
 
@@ -172,7 +175,6 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         raise
     result.update({
         "repo_status": attempt.repo_status,
-        "repo_next_action": "settle" if attempt.repo_status == "delivered" else "run",
         **attempt.to_dict(),
     })
     result["repo_scheduler"] = {
@@ -214,7 +216,7 @@ def _parse_check(value: Any) -> Mapping[str, Any]:
 
 def _cmd_handoff(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     result = RepoScheduler(root).handoff(repo_agent_id=args.repo_agent_id, repo_lease_id=args.repo_lease_id, repo_reason=args.repo_reason)
-    return {"repo_status": result.get("repo_status", "ready"), "repo_next_action": "run" if result.get("repo_status") == "ready" else "handoff", "repo_project_action": "handoff", "repo_scheduler": result}
+    return {"repo_status": result.get("repo_status", "ready"), "repo_project_action": "handoff", "repo_scheduler": result}
 
 
 def _cmd_settle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
@@ -227,39 +229,32 @@ def _cmd_settle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         if not args.repo_candidate_group_id:
             raise RepoHarnessError("settle requires a candidate group or parent task")
         result = integrator.settle(repo_candidate_group_id=args.repo_candidate_group_id, repo_winner_task_id=args.repo_winner_task_id, repo_checks=checks)
-    return {"repo_status": result.get("repo_status", "checking"), "repo_next_action": "deliver" if result.get("repo_status") == "delivered" else "handoff", "repo_project_action": "settle", "repo_scheduler": result}
+    return {"repo_status": result.get("repo_status", "checking"), "repo_project_action": "settle", "repo_scheduler": result}
 
 
 def _cmd_replan(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     if args.repo_decompose_command:
         if not args.repo_parent_task_id:
             raise RepoHarnessError("planner replan requires --repo-parent-task-id")
-        plan = load_repo_plan(root)
         goal = _read_json(root / "agent" / "repo-goal.json", {})
         try:
             command = tuple(shlex.split(args.repo_decompose_command))
         except ValueError as error:
             raise RepoHarnessError(f"invalid planner command: {error}") from error
-        patch = run_repo_decomposer(
-            root,
-            plan,
+        result = repo_scheduler_decompose(
+            RepoScheduler(root),
             repo_parent_task_id=args.repo_parent_task_id,
             repo_command=command,
             repo_goal=goal if isinstance(goal, Mapping) else {},
         )
+        return {"repo_project_action": "replan", **result}
     else:
         raw = _read_json(Path(args.repo_patch), None) if Path(args.repo_patch).is_file() else json.loads(args.repo_patch)
         if not isinstance(raw, Mapping):
             raise RepoHarnessError("repo patch must be a JSON object")
-        patch = RepoPlanPatch(
-            repo_parent_task_id=str(raw.get("repo_parent_task_id", "")),
-            repo_add_tasks=tuple(raw.get("repo_add_tasks", [])),
-            repo_update_tasks=tuple(raw.get("repo_update_tasks", [])),
-            repo_remove_task_ids=tuple(raw.get("repo_remove_task_ids", [])),
-            repo_reason=str(raw.get("repo_reason", "replan")),
-        )
+        patch = RepoPlanPatch.from_dict(raw)
     result = RepoScheduler(root).replan(patch)
-    return {"repo_status": result.get("repo_status", "ready"), "repo_next_action": result.get("repo_next_action", "inspect"), "repo_project_action": "replan", **result}
+    return {"repo_status": result.get("repo_status", "ready"), "repo_project_action": "replan", **result}
 
 
 
@@ -276,7 +271,7 @@ def _cmd_deliver(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         repo_publication=args.repo_publication,
         repo_publish_transport=args.publish_transport,
     )
-    return {"repo_status": result["repo_status"], "repo_next_action": "inspect", "repo_project_action": "deliver", **result}
+    return {"repo_status": result["repo_status"], "repo_project_action": "deliver", **result}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -350,6 +345,8 @@ def repo_main(argv: list[str] | None = None) -> int:
     try:
         with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
             document = commands[args.command]()
+            if mutating:
+                document["repo_next_action"] = _cmd_inspect(root)["repo_next_action"]
     except (RepoHarnessError, RepoPlanError, RepoSchedulerError, RepoEnvironmentError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
         _emit({"repo_status": "blocked", "repo_next_action": "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2

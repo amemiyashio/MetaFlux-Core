@@ -56,6 +56,33 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(document["repo_next_action"], "run")
         self.assertEqual(document["repo_project_view"]["repo_active_product_tasks"], [])
 
+    @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
+    def test_planner_failure_is_persisted_and_recoverable(self, run_planner) -> None:
+        self.configure_delivery()
+        plan = load_repo_plan(self.root)
+        plan["repo_tasks"] = plan["repo_tasks"][:1]
+        save_repo_plan(self.root, plan)
+        run_planner.return_value = subprocess.CompletedProcess(["planner"], 0, "not-json", "")
+        code, failed = self.invoke("replan", "--repo-parent-task-id", "parent", "--repo-decompose-command", "planner")
+        self.assertEqual(code, 0, failed)
+        self.assertEqual(failed["repo_status"], "blocked")
+        persisted = load_repo_plan(self.root)["repo_tasks"][0]
+        self.assertEqual(persisted["repo_status"], "blocked")
+        self.assertIn("JSON", persisted["repo_decomposition_error"])
+        self.assertEqual(self.invoke("inspect")[1]["repo_next_action"], "replan")
+        run_planner.return_value = subprocess.CompletedProcess(["planner"], 0, json.dumps({
+            "repo_add_tasks": [{"repo_id": "leaf", "repo_title": "Leaf", "repo_parent_task_id": "parent",
+                                "repo_scope": ["runtime/"], "repo_outcome": "checked result", "repo_acceptance": ["check:integrated"]}],
+        }), "")
+        code, recovered = self.invoke("replan", "--repo-parent-task-id", "parent", "--repo-decompose-command", "planner")
+        self.assertEqual(code, 0, recovered)
+        self.assertEqual(recovered["repo_status"], "replanned")
+        self.assertEqual(recovered["repo_next_action"], "run")
+        self.assertNotIn("repo_decomposition_error", load_repo_plan(self.root)["repo_tasks"][0])
+        state = RepoScheduler(self.root).inspect()
+        self.assertEqual(state["repo_plan"]["repo_ready_tasks"], ["leaf"])
+        self.assertTrue(any(event["repo_event_type"] == "replan-blocked" for event in state["repo_events"]))
+
     def test_run_claims_a_leaf_without_legacy_lifecycle_steps(self) -> None:
         code, document = self.invoke(
             "run",
@@ -147,6 +174,23 @@ class AgentCtlIntegrationTests(unittest.TestCase):
                                           "--repo-execute", "--repo-check", "leaf:python3 -c pass")
         self.assertEqual(code, 0, completed)
         return completed
+
+    def test_parent_integration_executes_its_declared_checks(self) -> None:
+        self.configure_delivery()
+        plan = load_repo_plan(self.root)
+        plan["repo_tasks"][0]["repo_checks"] = [{
+            "repo_id": "integrated",
+            "repo_argv": ["python3", "-c", "from pathlib import Path; assert Path('runtime/result.txt').read_text() == 'verified product\\n'; print('parent verified')"],
+        }]
+        save_repo_plan(self.root, plan)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "declared integration check"], cwd=self.root, check=True)
+        self.complete_leaf()
+        code, settled = self.invoke("settle", "--repo-parent-task-id", "parent")
+        self.assertEqual(code, 0, settled)
+        self.assertEqual(settled["repo_status"], "delivered")
+        self.assertEqual(settled["repo_next_action"], "deliver")
+        self.assertEqual(settled["repo_scheduler"]["repo_checks"][0]["repo_stdout"], "parent verified\n")
 
     def configure_candidate_delivery(self) -> None:
         plan = load_repo_plan(self.root)
@@ -395,12 +439,14 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, completed)
         code, mid_result = self.invoke("settle", "--repo-parent-task-id", "mid", "--repo-check", "python3 -c pass")
         self.assertEqual(code, 0, mid_result)
+        self.assertEqual(mid_result["repo_next_action"], "settle")
         code, progress = self.invoke("inspect")
         self.assertEqual(progress["repo_project_view"]["repo_acceptance_progress"]["repo_required"], 1)
         self.assertEqual(progress["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
         code, root_result = self.invoke("settle", "--repo-parent-task-id", "root", "--repo-check", "python3 -c pass")
         self.assertEqual(code, 0, root_result)
         self.assertEqual(root_result["repo_status"], "delivered")
+        self.assertEqual(root_result["repo_next_action"], "deliver")
         scheduler = RepoScheduler(self.root)
         with scheduler._transaction() as connection:
             for index in range(110):

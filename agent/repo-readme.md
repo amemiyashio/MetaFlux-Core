@@ -1,8 +1,9 @@
 # MetaFlux Agent Harness
 
-`agent/` is the project delivery harness. It decomposes a goal into executable
-leaves, runs those leaves in isolated Nix environments, records evidence,
-integrates verified children, and advances the project only after delivery.
+`agent/` is the project delivery harness. It validates goal decompositions from
+the host agent or a planner command, runs executable leaves in isolated Nix
+environments, records evidence, integrates verified children, and advances the
+project only after delivery.
 
 ## Public flow
 
@@ -73,6 +74,26 @@ Environment evidence is bound to the committed Nix inputs and shell profile.
 Execution uses the saved Flake revision and rejects changed Nix inputs. Project
 acceptance counts root checks backed by an exact delivery receipt in the main
 tree; additional agents, attempts, or hierarchy levels do not increase it.
+
+Claim verifies completed dependencies and merges their checked commits into
+the new worktree before recording its base revision. A leaf's implementation
+scope excludes these upstream outputs. Merge conflicts block the task and
+retain all worktrees and diagnostics. Every successful CLI action derives its
+next action from the current project graph, including nested integrations.
+
+`replan` accepts a structured patch or invokes a stateless planner through
+`--repo-decompose-command` in the parent's Nix profile. The planner receives
+Goal, parent, and current plan JSON and returns a patch. Semantic decomposition
+belongs to that agent or planner; the harness has no embedded model service.
+It validates the resulting graph as a whole, independent of output order.
+Failed decomposition records a blocked parent and can be retried with `replan`.
+
+Leaf tasks inherit ancestor prerequisites. Scope overlap is allowed for
+dependency-ordered tasks and alternative candidates in the same group;
+parallel independent tasks require disjoint scopes. Replan invalidates checked
+downstream results when an upstream contract changes and requires handoff of
+active dependents first. Parent integration executes its declared `repo_checks`
+when no explicit check override is supplied.
 
 Replan can add an unclaimed child while sibling tasks are running. Validated
 edits keep unaffected leases active. A changed interrupted task starts a fresh

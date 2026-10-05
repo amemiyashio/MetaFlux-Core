@@ -9,10 +9,10 @@ import tempfile
 from copy import deepcopy
 from unittest.mock import patch
 
-from agent.repo_engine.repo_decompose import RepoDecompositionError, apply_repo_plan_patch, decompose_repo_task, run_repo_decomposer
+from agent.repo_engine.repo_decompose import RepoDecompositionError, RepoPlanPatch, apply_repo_plan_patch, decompose_repo_task, run_repo_decomposer, validate_repo_plan_patch
 from agent.repo_engine.repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, repo_nix_command, repo_select_shell_profile, resolve_repo_environment, validate_repo_environment
 from agent.repo_engine.repo_lifecycle import repo_transition_task
-from agent.repo_engine.repo_plan import repo_plan_add_task, repo_plan_view
+from agent.repo_engine.repo_plan import RepoPlanError, repo_plan_add_task, repo_plan_view
 
 
 def task(task_id: str, *, parent: str | None = None, kind: str = "execution", scope: list[str] | None = None, acceptance: list[str] | None = None) -> dict:
@@ -97,6 +97,123 @@ class RecursiveHarnessTests(unittest.TestCase):
         plan = {"repo_tasks": [task("parent", kind="coordination")]}
         view = repo_plan_view(plan)
         self.assertEqual(view["repo_decomposition_required"], ["parent"])
+
+    def test_reverse_order_patch_is_applied_as_one_dependency_graph(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination", acceptance=["check:root"])]}
+        upstream = task("upstream", parent="root", scope=["runtime/upstream/"], acceptance=["check:root"])
+        downstream = task("downstream", parent="root", scope=["runtime/downstream/"], acceptance=["check:downstream"])
+        downstream["repo_depends_on"] = ["upstream"]
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (downstream, upstream)))
+        self.assertEqual(repo_plan_view(plan)["repo_ready_tasks"], ["upstream"])
+
+    def test_delete_and_rewire_dependencies_is_one_atomic_patch(self) -> None:
+        root = task("root", kind="coordination")
+        old = task("old", parent="root", scope=["runtime/old/"], acceptance=["check:old"])
+        downstream = task("downstream", parent="root", scope=["runtime/downstream/"], acceptance=["check:downstream"])
+        downstream["repo_depends_on"] = ["old"]
+        plan = {"repo_tasks": [root, old, downstream]}
+        replacement = task("replacement", parent="root", scope=["runtime/new/"], acceptance=["check:new"])
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (replacement,), ({"repo_id": "downstream", "repo_depends_on": ["replacement"]},), ("old",)))
+        view = repo_plan_view(plan)
+        self.assertEqual(view["repo_ready_tasks"], ["replacement"])
+        self.assertNotIn("old", view["repo_chain"])
+
+    def test_incremental_decomposition_uses_existing_acceptance_coverage(self) -> None:
+        root = task("root", kind="coordination", acceptance=["check:root"])
+        existing = task("existing", parent="root", scope=["runtime/existing/"], acceptance=["check:root"])
+        plan = {"repo_tasks": [root, existing]}
+        added = task("extra", parent="root", scope=["compiler/"], acceptance=["check:extra"])
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (added,)))
+        self.assertEqual(set(repo_plan_view(plan)["repo_ready_tasks"]), {"existing", "extra"})
+
+    def test_parallel_nested_scope_overlap_with_existing_task_is_rejected(self) -> None:
+        root = task("root", kind="coordination")
+        existing = task("existing", parent="root", scope=["runtime/"], acceptance=["check:existing"])
+        plan = {"repo_tasks": [root, existing]}
+        added = task("extra", parent="root", scope=["runtime/nested/"], acceptance=["check:extra"])
+        with self.assertRaisesRegex(RepoDecompositionError, "overlap"):
+            validate_repo_plan_patch(plan, RepoPlanPatch("root", (added,)))
+
+    def test_serial_tasks_can_reuse_a_scope(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        upstream = task("upstream", parent="root", scope=["runtime/"], acceptance=["check:upstream"])
+        downstream = task("downstream", parent="root", scope=["runtime/"], acceptance=["check:downstream"])
+        downstream["repo_depends_on"] = ["upstream"]
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (upstream, downstream)))
+        self.assertEqual(repo_plan_view(plan)["repo_ready_tasks"], ["upstream"])
+
+    def test_parent_dependency_delays_its_execution_leaves(self) -> None:
+        prerequisite = task("prerequisite")
+        root = task("root", kind="coordination")
+        root["repo_depends_on"] = ["prerequisite"]
+        leaf = task("leaf", parent="root", scope=["runtime/"], acceptance=["check:leaf"])
+        plan = {"repo_tasks": [root, leaf, prerequisite]}
+        self.assertEqual(repo_plan_view(plan)["repo_ready_tasks"], ["prerequisite"])
+        prerequisite["repo_status"] = "delivered"
+        self.assertEqual(repo_plan_view(plan)["repo_ready_tasks"], ["leaf"])
+
+    def test_dependency_on_own_parent_is_a_scheduling_cycle(self) -> None:
+        root = task("root", kind="coordination")
+        leaf = task("leaf", parent="root", scope=["runtime/"], acceptance=["check:leaf"])
+        leaf["repo_depends_on"] = ["root"]
+        with self.assertRaisesRegex(RepoPlanError, "cycle"):
+            repo_plan_view({"repo_tasks": [root, leaf]})
+
+    def test_invalid_patch_does_not_partially_mutate_the_plan(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        invalid = task("invalid", parent="root", scope=["runtime/"], acceptance=["check:leaf"])
+        invalid["repo_priority"] = "highest"
+        original = deepcopy(plan)
+        with self.assertRaises(RepoPlanError):
+            apply_repo_plan_patch(plan, RepoPlanPatch("root", (invalid,)))
+        self.assertEqual(plan, original)
+
+    def test_patch_is_scoped_to_the_requested_subtree(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination"), task("other", kind="coordination")]}
+        outside = task("outside", parent="other", scope=["runtime/"], acceptance=["check:outside"])
+        with self.assertRaisesRegex(RepoDecompositionError, "outside"):
+            validate_repo_plan_patch(plan, RepoPlanPatch("root", (outside,)))
+
+    def test_decomposition_rejects_escaping_scopes_and_unknown_shells(self) -> None:
+        for changes in ({"repo_scope": ["../outside/"]}, {"repo_scope": ["/tmp/outside"]},
+                        {"repo_shell_profile": "host"}, {"repo_outcome": ""}):
+            with self.subTest(changes=changes):
+                plan = {"repo_tasks": [task("root", kind="coordination")]}
+                leaf = task("leaf", parent="root", scope=["runtime/"], acceptance=["check:leaf"])
+                leaf.update(changes)
+                with self.assertRaises(RepoDecompositionError):
+                    validate_repo_plan_patch(plan, RepoPlanPatch("root", (leaf,)))
+
+    @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
+    def test_planner_rejects_malformed_or_empty_output_and_wrong_parent(self, run_planner) -> None:
+        import json
+        plan = {"repo_tasks": [task("root", kind="coordination"), task("other", kind="coordination")]}
+        outputs = ["not-json", "[]", json.dumps({"repo_parent_task_id": "other"}),
+                   json.dumps({"repo_add_tasks": {}}), json.dumps({"repo_add_tasks": [42]}),
+                   json.dumps({"repo_remove_task_ids": [[]]}), "{}"]
+        original = deepcopy(plan)
+        for output in outputs:
+            with self.subTest(output=output):
+                run_planner.return_value = subprocess.CompletedProcess(["planner"], 0, output, "")
+                with self.assertRaises(RepoDecompositionError):
+                    run_repo_decomposer(".", plan, repo_parent_task_id="root", repo_command=("planner",))
+                self.assertEqual(plan, original)
+
+    @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
+    def test_planner_timeout_is_a_reported_decomposition_failure(self, run_planner) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        run_planner.side_effect = subprocess.TimeoutExpired(["planner"], 1)
+        with self.assertRaisesRegex(RepoDecompositionError, "timed out"):
+            run_repo_decomposer(".", plan, repo_parent_task_id="root", repo_command=("planner",), repo_timeout=1)
+
+    def test_multilevel_decomposition_allows_parent_scope_to_cover_its_children(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination", acceptance=["check:integrated"])]}
+        parent = task("parent", parent="root", kind="coordination", scope=["runtime/left/", "runtime/right/"], acceptance=["check:integrated"])
+        left = task("left", parent="parent", scope=["runtime/left/"], acceptance=["check:left"])
+        right = task("right", parent="parent", scope=["runtime/right/"], acceptance=["check:right"])
+        result = decompose_repo_task(plan, repo_parent_task_id="root", repo_tasks=[parent, left, right])
+        apply_repo_plan_patch(plan, result)
+        self.assertEqual(set(repo_plan_view(plan)["repo_ready_tasks"]), {"left", "right"})
 
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
     def test_planner_output_is_validated_before_becoming_a_patch(self, run_planner) -> None:

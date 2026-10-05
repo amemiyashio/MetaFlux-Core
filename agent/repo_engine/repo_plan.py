@@ -22,6 +22,22 @@ class RepoPlanError(ValueError):
     """Raised when a plan edit would make the task graph invalid."""
 
 
+def _task_dependencies(tasks: Mapping[str, Mapping[str, Any]], task_id: str) -> set[str]:
+    dependencies: set[str] = set()
+    cursor: str | None = task_id
+    while cursor is not None:
+        dependencies.update(tasks[cursor].get("repo_depends_on", []))
+        cursor = tasks[cursor].get("repo_parent_task_id")
+    return dependencies
+
+
+def _scheduling_dependencies(tasks: Mapping[str, Mapping[str, Any]], task_id: str) -> set[str]:
+    dependencies = _task_dependencies(tasks, task_id)
+    if tasks[task_id].get("repo_task_kind") == "coordination":
+        dependencies.update(child_id for child_id, child in tasks.items() if child.get("repo_parent_task_id") == task_id)
+    return dependencies
+
+
 def repo_plan_path(root: str | Path) -> Path:
     return Path(root) / REPO_PLAN_RELATIVE_PATH
 
@@ -136,6 +152,9 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if group_id in candidate_parents and candidate_parents[group_id] != parent_id:
             raise RepoPlanError(f"candidate group {group_id} spans multiple parents")
         candidate_parents[group_id] = parent_id
+    # A parent waits for child integration, and children inherit the parent's
+    # prerequisites. Explicit dependency edges alone miss these deadlocks.
+    _topological_order({task_id: {"repo_depends_on": _scheduling_dependencies(tasks, task_id)} for task_id in tasks})
     return tasks
 
 
@@ -163,13 +182,14 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         for task_id in chain
         if tasks[task_id].get("repo_task_kind") == "execution"
         and tasks[task_id].get("repo_status", "ready") == "ready"
-        and all(tasks[dependency].get("repo_status", "ready") == "delivered" for dependency in tasks[task_id]["repo_depends_on"])
+        and all(tasks[dependency].get("repo_status", "ready") == "delivered" for dependency in _task_dependencies(tasks, task_id))
     ]
     decomposition_required = [
         task_id for task_id in chain
         if tasks[task_id].get("repo_task_kind") == "coordination"
-        and tasks[task_id].get("repo_status") == "ready"
-        and not any(item.get("repo_parent_task_id") == task_id for item in tasks.values())
+        and ((tasks[task_id].get("repo_status") == "ready"
+              and not any(item.get("repo_parent_task_id") == task_id for item in tasks.values()))
+             or bool(tasks[task_id].get("repo_decomposition_error")))
     ]
     return {
         "repo_plan_id": repo_plan.get("repo_plan_id"),

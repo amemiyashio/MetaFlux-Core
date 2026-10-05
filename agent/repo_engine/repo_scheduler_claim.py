@@ -12,9 +12,11 @@ import subprocess
 from typing import Any, Mapping
 
 from .repo_lifecycle import repo_transition_task
-from .repo_scheduler_support import RepoSchedulerError, _iso, _json, _new_id, _plan_digest, _repo_product_dirty, _slug, _utc_now
+from .repo_scheduler_support import RepoSchedulerError, _integration_record, _iso, _json, _new_id, _plan_digest, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
-from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
+from .repo_evidence import repo_evidence_from_dict
+from .repo_git_guard import repo_snapshot
+from .repo_plan import _task_dependencies, load_repo_plan, repo_plan_view, save_repo_plan
 
 def _worktree_path(scheduler, task_id: str, attempt_id: str) -> Path:
     return scheduler.root.parent / f"{scheduler.root.name}.repo-agent-worktrees" / _slug(task_id) / attempt_id
@@ -34,6 +36,46 @@ def _write_context(scheduler, workspace: Path, values: Mapping[str, Any]) -> Non
     context = workspace / "agent" / "repo_tmp" / "harness" / "repo-scheduler.json"
     context.parent.mkdir(parents=True, exist_ok=True)
     context.write_text(json.dumps(dict(values), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) -> list[str]:
+    """Resolve verified upstream outputs before constructing the task baseline."""
+    commits = []
+    for task_id in sorted(_task_dependencies(tasks, task["repo_id"])):
+        dependency = tasks[task_id]
+        if dependency["repo_status"] != "delivered":
+            raise RepoSchedulerError(f"dependency is not delivered: {task_id}")
+        if dependency["repo_task_kind"] == "coordination":
+            record = _integration_record(connection, task_id)
+            workspace = Path(record["repo_integration_path"])
+            evidence_path = scheduler.root / "agent/repo_tmp/harness" / f"repo-integration-{task_id}.json"
+            evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text()))
+            if not evidence.repo_passed or evidence.repo_digest != record["repo_evidence_digest"]:
+                raise RepoSchedulerError(f"dependency integration evidence is invalid: {task_id}")
+            commit, digest = evidence.repo_head_revision, evidence.repo_digest
+            attempt = None
+        else:
+            row = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'completed' ORDER BY repo_updated_at DESC LIMIT 1", (task_id,)).fetchone()
+            if row is None or not row["repo_evidence_digest"] or not row["repo_commit"] or row["repo_candidate_status"] in {"discarded", "superseded"}:
+                raise RepoSchedulerError(f"dependency has no accepted attempt: {task_id}")
+            attempt = dict(row)
+            workspace = Path(attempt["repo_workspace_path"])
+            commit, digest = attempt["repo_commit"], attempt["repo_evidence_digest"]
+        if workspace.is_dir():
+            scheduler._verified_evidence(workspace, digest, dependency.get("repo_acceptance", []))
+            if not repo_snapshot(workspace)["clean"]:
+                raise RepoSchedulerError(f"dependency worktree has uncommitted changes: {task_id}")
+            evidence = repo_evidence_from_dict(json.loads((workspace / "agent/repo_tmp/harness/repo-evidence.json").read_text()))
+            if evidence.repo_head_revision != commit:
+                raise RepoSchedulerError(f"dependency commit differs from checked evidence: {task_id}")
+            if attempt:
+                for field in ("repo_base_revision", "repo_shell_profile", "repo_flake_revision", "repo_environment_digest"):
+                    if attempt[field] and getattr(evidence, field) != attempt[field]:
+                        raise RepoSchedulerError(f"dependency evidence {field} differs from the attempt: {task_id}")
+        elif subprocess.run(["git", "merge-base", "--is-ancestor", commit, base_revision], cwd=scheduler.root, capture_output=True).returncode:
+            raise RepoSchedulerError(f"dependency worktree is missing before project integration: {task_id}")
+        commits.append(commit)
+    return list(dict.fromkeys(commits))
 
 
 def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | None = None, repo_now: float | None = None) -> dict[str, Any]:
@@ -100,6 +142,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
                 environment = None
             base_revision = prior["repo_base_revision"] or base_revision
         attempt_id = _new_id("attempt")
+        dependency_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision) if prior is None else []
         created_workspace = False
         if prior is None:
             workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
@@ -109,6 +152,15 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             if not workspace.exists():
                 workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
                 created_workspace = True
+        merge_error = None
+        for commit in dependency_commits:
+            merged = subprocess.run(["git", "merge", "--no-ff", "--no-edit", commit], cwd=workspace, capture_output=True, text=True, check=False)
+            if merged.returncode:
+                subprocess.run(["git", "merge", "--abort"], cwd=workspace, capture_output=True, check=False)
+                merge_error = merged.stderr.strip() or merged.stdout.strip()
+                break
+        if dependency_commits:
+            base_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, check=True).stdout.strip()
         lease_id = _new_id("lease")
         expires = now + scheduler.lease_seconds
         try:
@@ -118,6 +170,14 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             connection.execute("INSERT INTO repo_leases (repo_lease_id, repo_task_id, repo_attempt_id, repo_agent_id, repo_status, repo_created_at, repo_heartbeat_at, repo_expires_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)", (lease_id, task["repo_id"], attempt_id, repo_agent_id, now, now, expires))
             connection.execute("UPDATE repo_agents SET repo_status = 'leased', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
             scheduler._event(connection, "claim", {"repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_attempt_number": attempt_count + 1}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id, now=now)
+            if merge_error:
+                connection.execute("UPDATE repo_attempts SET repo_status = 'failed', repo_interruption_reason = ? WHERE repo_attempt_id = ?", (merge_error, attempt_id))
+                connection.execute("UPDATE repo_leases SET repo_status = 'revoked' WHERE repo_lease_id = ?", (lease_id,))
+                connection.execute("UPDATE repo_agents SET repo_status = 'idle' WHERE repo_agent_id = ?", (repo_agent_id,))
+                repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
+                save_repo_plan(scheduler.root, plan)
+                scheduler._event(connection, "dependency-integration-blocked", {"repo_error": merge_error, "repo_workspace_path": str(workspace), "repo_dependency_commits": dependency_commits}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id)
+                return {"repo_status": "blocked", "repo_task_id": task["repo_id"], "repo_attempt_id": attempt_id, "repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_blocker": merge_error}
             repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="implementing")
             save_repo_plan(scheduler.root, plan)
         except BaseException:

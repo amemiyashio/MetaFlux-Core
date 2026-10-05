@@ -74,3 +74,13 @@ def _required_check_ids(values: Iterable[str]) -> set[str]:
             item = item[6:].split(":", 1)[0].split("=", 1)[0]
         result.add(item)
     return result
+
+
+def _integration_record(connection, task_id: str) -> dict[str, Any]:
+    row = connection.execute(
+        "SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'parent-integrated' AND repo_task_id = ? ORDER BY repo_event_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise RepoSchedulerError(f"delivered parent has no integration record: {task_id}")
+    return json.loads(row[0])

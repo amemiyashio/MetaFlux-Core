@@ -12,6 +12,7 @@ from .repo_lifecycle import repo_transition_task
 from .repo_locks import RepoFileLock
 from .repo_scheduler_support import (
     RepoSchedulerError,
+    _integration_record,
     _new_id,
     _plan_digest,
     _required_check_ids,
@@ -142,16 +143,6 @@ def _select_candidates(scheduler, *, repo_candidate_group_id: str, repo_winner_t
         return {"repo_candidate_group_id": repo_candidate_group_id, "repo_winner_task_id": winner["repo_id"], "repo_winner_attempt_id": winner_attempt["repo_attempt_id"], "repo_status": "selected", "repo_integration_required": True}
 
 
-def _integration_record(connection, task_id: str) -> dict[str, Any]:
-    row = connection.execute(
-        "SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'parent-integrated' AND repo_task_id = ? ORDER BY repo_event_id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        raise RepoSchedulerError(f"delivered parent has no integration record: {task_id}")
-    return json.loads(row[0])
-
-
 def _integration_lock(scheduler, parent_id: str) -> RepoFileLock:
     return RepoFileLock(scheduler.database_path.parent / f"metaflux-integration-{_slug(parent_id)}.lock")
 
@@ -179,6 +170,8 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
                 raise RepoSchedulerError(f"candidate group requires one selected winner: {group}")
         if any(task.get("repo_status") != "delivered" for task in selected_children):
             raise RepoSchedulerError("all required parent children must be delivered before integration")
+        if not commands:
+            commands = tuple(RepoCheckSpec.from_dict(item, index) for index, item in enumerate(parent.get("repo_checks", [])))
         if not commands:
             raise RepoSchedulerError("parent integration requires explicit acceptance checks")
         inputs = []

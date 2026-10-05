@@ -18,9 +18,10 @@ from .repo_scheduler_support import (
     _slug,
     _utc_now,
 )
-from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch
+from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch, run_repo_decomposer
 from .repo_plan import (
     RepoPlanError,
+    _scheduling_dependencies,
     load_repo_plan,
     repo_plan_add_task,
     repo_plan_view,
@@ -33,6 +34,32 @@ def _rebind_running_attempts(scheduler, connection, plan) -> None:
     for attempt in connection.execute("SELECT * FROM repo_attempts WHERE repo_status = 'running'").fetchall():
         connection.execute("UPDATE repo_attempts SET repo_plan_digest = ?, repo_plan_revision = ? WHERE repo_attempt_id = ?", (digest, plan.get("repo_plan_revision"), attempt["repo_attempt_id"]))
         scheduler._event(connection, "plan-binding-updated", {"repo_old_revision": attempt["repo_plan_revision"], "repo_new_revision": plan.get("repo_plan_revision")}, task_id=attempt["repo_task_id"], attempt_id=attempt["repo_attempt_id"])
+
+
+def _block_decomposition(scheduler, connection, plan, parent_id: str, error: str) -> dict[str, Any]:
+    parent = next((task for task in plan["repo_tasks"] if task["repo_id"] == parent_id), None)
+    if parent and parent["repo_task_kind"] == "coordination" and parent["repo_status"] == "ready":
+        repo_transition_task(plan, repo_reason="replan", repo_task_id=parent_id, repo_status="blocked")
+        parent = next(task for task in plan["repo_tasks"] if task["repo_id"] == parent_id)
+        parent["repo_decomposition_error"] = error
+        save_repo_plan(scheduler.root, plan)
+        scheduler._event(connection, "replan-blocked", {"repo_reason": error}, task_id=parent_id)
+    return {"repo_status": "blocked", "repo_next_action": "replan", "repo_plan_revision": plan.get("repo_plan_revision"),
+            "repo_plan": repo_plan_view(plan), "repo_blocker": error}
+
+
+def repo_scheduler_decompose(scheduler, *, repo_parent_task_id: str, repo_command: tuple[str, ...], repo_goal: dict) -> dict[str, Any]:
+    plan = load_repo_plan(scheduler.root)
+    try:
+        patch = run_repo_decomposer(scheduler.root, plan, repo_parent_task_id=repo_parent_task_id,
+                                   repo_command=repo_command, repo_goal=repo_goal)
+    except RepoPlanError as error:
+        with scheduler._transaction(repo_plan_mutation=True, repo_kind="decompose") as connection:
+            current = load_repo_plan(scheduler.root)
+            if _plan_digest(current) != _plan_digest(plan):
+                raise RepoSchedulerError("plan changed while planner failed; retry with the current graph") from error
+            return _block_decomposition(scheduler, connection, current, repo_parent_task_id, str(error))
+    return scheduler.replan(patch)
 
 def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidate_group_id: str | None, repo_title: str, repo_description: str, repo_depends_on: list[str] | None = None, repo_priority: int = 0, repo_required_capabilities: list[str] | None = None, repo_acceptance: list[str] | None = None, repo_scope: list[str] | None = None, repo_owner: str = "project", repo_risk: str = "component", repo_shell_profile: str | None = None, repo_task_id: str | None = None, repo_agent_id: str | None = None) -> dict[str, Any]:
     with scheduler._transaction(repo_plan_mutation=True, repo_kind="propose") as connection:
@@ -80,8 +107,18 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         old_revision = int(plan.get("repo_plan_revision", 1))
         affected = {
             item.get("repo_id") for item in patch.repo_update_tasks
-            if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner"))
+            if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id"))
         }
+        tasks = {task["repo_id"]: task for task in plan["repo_tasks"]}
+        # Checked downstream outputs embed the old prerequisite commits.
+        # Reopen the dependent chain, including parent integration results.
+        while True:
+            dependents = {task_id for task_id in tasks if _scheduling_dependencies(tasks, task_id) & affected}
+            if dependents <= affected:
+                break
+            affected.update(dependents)
+        if active_ids & affected:
+            raise RepoSchedulerError("replan requires handoff of active dependent tasks: " + ", ".join(sorted(active_ids & affected)))
         # A delivered execution task is delivered relative to its current
         # contract. Replanning that contract must reopen it before applying the
         # patch so stale evidence cannot continue to count as project progress.
@@ -95,14 +132,7 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         except RepoPlanError as error:
             parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == patch.repo_parent_task_id), None)
             if parent is not None and parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "ready":
-                repo_transition_task(plan, repo_reason="replan", repo_task_id=patch.repo_parent_task_id, repo_status="blocked")
-                for plan_task in plan.get("repo_tasks", []):
-                    if plan_task.get("repo_id") == patch.repo_parent_task_id:
-                        plan_task["repo_decomposition_error"] = str(error)
-                        break
-                save_repo_plan(scheduler.root, plan)
-                scheduler._event(connection, "replan-blocked", {"repo_reason": str(error)}, task_id=patch.repo_parent_task_id)
-                return {"repo_status": "blocked", "repo_next_action": "replan", "repo_plan_revision": plan.get("repo_plan_revision"), "repo_plan": repo_plan_view(plan), "repo_blocker": str(error)}
+                return _block_decomposition(scheduler, connection, plan, patch.repo_parent_task_id, str(error))
             raise
         plan = candidate_plan
         for task_id in affected:

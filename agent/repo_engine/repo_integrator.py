@@ -16,9 +16,9 @@ from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import repo_snapshot
 from .repo_publish import invoke_repo_transport, load_repo_transport, verify_repo_receipt
 from .repo_plan import load_repo_plan, repo_plan_view
-from .repo_integration import _integrate_children, _integration_record, _settle_candidates
+from .repo_integration import _integrate_children, _settle_candidates
 from .repo_scheduler import RepoScheduler, RepoSchedulerError
-from .repo_scheduler_support import _repo_product_dirty
+from .repo_scheduler_support import _integration_record, _repo_product_dirty
 
 
 class RepoIntegrator:

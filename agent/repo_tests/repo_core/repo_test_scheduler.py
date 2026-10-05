@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent.repo_engine.repo_plan import RepoPlanError, save_repo_plan
+from agent.repo_engine.repo_plan import RepoPlanError, load_repo_plan, save_repo_plan
 from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
@@ -45,6 +45,8 @@ class SchedulerTests(unittest.TestCase):
                 {"repo_id": "child-b", "repo_title": "B", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 1, "repo_required_capabilities": ["cpu"], "repo_acceptance": ["check:check-b"]},
             ],
         }
+        for task in plan["repo_tasks"][1:]:
+            task["repo_scope"] = ["runtime/"]
         plan_path = self.root / "agent" / "repo_project" / "repo-plan.json"
         plan_path.parent.mkdir(parents=True)
         save_repo_plan(self.root, plan)
@@ -81,6 +83,109 @@ class SchedulerTests(unittest.TestCase):
         second = self.scheduler.claim(repo_agent_id="agent-cpu")
         self.assertEqual(second["repo_task_id"], "child-b")
         self.assertNotEqual(first["repo_workspace_path"], second["repo_workspace_path"])
+
+    def _configure_dependencies(self, *, conflict: bool = False) -> None:
+        plan = load_repo_plan(self.root)
+        first, second = plan["repo_tasks"][1:]
+        for task, path in ((first, "left.txt"), (second, "right.txt")):
+            task["repo_candidate_group_id"] = None
+            task["repo_scope"] = ["shared.txt" if conflict else path]
+        downstream = dict(second)
+        downstream.update(repo_id="child-c", repo_title="Downstream", repo_depends_on=["child-a", "child-b"],
+                          repo_scope=["total.txt"], repo_acceptance=["check:check-c"])
+        plan["repo_tasks"].append(downstream)
+        save_repo_plan(self.root, plan)
+        if conflict:
+            (self.root / "shared.txt").write_text("base\n")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "dependency graph"], cwd=self.root, check=True)
+
+    def _complete_product(self, claim: dict, path: str, content: str, check_id: str) -> None:
+        workspace = Path(claim["repo_workspace_path"])
+        (workspace / path).write_text(content)
+        subprocess.run(["git", "add", path], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", "checked product"], cwd=workspace, check=True)
+        command = (sys.executable, "-c", f"from pathlib import Path; assert Path({path!r}).read_text() == {content!r}")
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment",
+                   side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            result = execute_repo_attempt(self.scheduler, claim, repo_agent_id=claim["repo_agent_id"],
+                                          checks=(RepoCheckSpec(check_id, command),))
+        self.assertEqual(result.repo_status, "delivered")
+
+    def test_dependency_outputs_form_the_downstream_baseline(self) -> None:
+        self._configure_dependencies()
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self._complete_product(first, "left.txt", "19\n", "check-a")
+        self._complete_product(second, "right.txt", "23\n", "check-b")
+        claimed = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-c")
+        workspace = Path(claimed["repo_workspace_path"])
+        self.assertEqual((workspace / "left.txt").read_text(), "19\n")
+        self.assertEqual((workspace / "right.txt").read_text(), "23\n")
+        self.assertEqual(repo_snapshot(workspace)["repo_head_revision"], claimed["repo_base_revision"])
+        self._complete_product(claimed, "total.txt", "42\n", "check-c")
+        changed = subprocess.check_output(["git", "diff", "--name-only", claimed["repo_base_revision"], "HEAD"], cwd=workspace, text=True)
+        self.assertEqual(changed.splitlines(), ["total.txt"])
+        self.assertFalse((self.root / "left.txt").exists())
+
+    def test_dependency_conflict_blocks_and_preserves_worktrees(self) -> None:
+        self._configure_dependencies(conflict=True)
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self._complete_product(first, "shared.txt", "left\n", "check-a")
+        self._complete_product(second, "shared.txt", "right\n", "check-b")
+        claimed = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-c")
+        self.assertEqual(claimed["repo_status"], "blocked")
+        self.assertTrue(claimed["repo_blocker"])
+        for item in (first, second, claimed):
+            self.assertTrue(Path(item["repo_workspace_path"]).is_dir())
+        state = self.scheduler.inspect()
+        self.assertFalse(any(lease["repo_status"] == "active" for lease in state["repo_leases"]))
+        self.assertEqual(next(task["repo_status"] for task in state["repo_plan"]["repo_tasks"] if task["repo_id"] == "child-c"), "blocked")
+        self.assertEqual((self.root / "shared.txt").read_text(), "base\n")
+
+    def test_stale_dependency_is_rejected_before_creating_an_attempt(self) -> None:
+        self._configure_dependencies()
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self._complete_product(first, "left.txt", "19\n", "check-a")
+        self._complete_product(second, "right.txt", "23\n", "check-b")
+        (Path(first["repo_workspace_path"]) / "left.txt").write_text("unchecked\n")
+        with self.assertRaisesRegex(RepoSchedulerError, "stale|uncommitted"):
+            self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-c")
+        state = self.scheduler.inspect()
+        self.assertFalse(any(attempt["repo_task_id"] == "child-c" for attempt in state["repo_attempts"]))
+        self.assertFalse(any(lease["repo_status"] == "active" for lease in state["repo_leases"]))
+
+    def test_replan_upstream_reopens_completed_downstream_evidence(self) -> None:
+        self._configure_dependencies()
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self._complete_product(first, "left.txt", "19\n", "check-a")
+        self._complete_product(second, "right.txt", "23\n", "check-b")
+        downstream = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-c")
+        self._complete_product(downstream, "total.txt", "42\n", "check-c")
+        self.scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_outcome": "revised upstream result"},)))
+        state = self.scheduler.inspect()
+        tasks = {task["repo_id"]: task for task in state["repo_plan"]["repo_tasks"]}
+        self.assertEqual(tasks["child-c"]["repo_status"], "ready")
+        attempt = next(attempt for attempt in state["repo_attempts"] if attempt["repo_attempt_id"] == downstream["repo_attempt_id"])
+        self.assertIsNone(attempt["repo_evidence_digest"])
+        self.assertFalse(attempt["repo_acceptance_passed"])
+        self.assertEqual(tasks["child-b"]["repo_status"], "delivered")
+
+    def test_replan_upstream_requires_handoff_of_active_downstream(self) -> None:
+        self._configure_dependencies()
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self._complete_product(first, "left.txt", "19\n", "check-a")
+        self._complete_product(second, "right.txt", "23\n", "check-b")
+        downstream = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-c")
+        original_plan = (self.root / "agent/repo_project/repo-plan.json").read_bytes()
+        with self.assertRaisesRegex(RepoSchedulerError, "active dependent"):
+            self.scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_outcome": "revised upstream result"},)))
+        self.assertEqual((self.root / "agent/repo_project/repo-plan.json").read_bytes(), original_plan)
+        self.assertEqual(self.scheduler.resume(repo_agent_id="agent-cpu", repo_lease_id=downstream["repo_lease_id"])["repo_workspace_path"], downstream["repo_workspace_path"])
 
     @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
     def test_claimed_attempt_executes_checks_and_closes_leaf(self, run_check) -> None:
