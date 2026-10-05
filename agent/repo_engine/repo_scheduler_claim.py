@@ -12,14 +12,14 @@ import subprocess
 from typing import Any, Mapping
 
 from .repo_lifecycle import repo_transition_task
-from .repo_scheduler_support import RepoSchedulerError, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
+from .repo_scheduler_support import RepoSchedulerError, _assert_repo_tmp_path, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
 from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import repo_snapshot
 from .repo_plan import _task_dependencies, load_repo_plan, repo_plan_view, save_repo_plan
 
 def _worktree_path(scheduler, task_id: str, attempt_id: str) -> Path:
-    return scheduler.root.parent / f"{scheduler.root.name}.repo-agent-worktrees" / _slug(task_id) / attempt_id
+    return _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / "worktrees" / _slug(task_id) / attempt_id)
 
 
 def _create_worktree(scheduler, task_id: str, attempt_id: str, *, base_revision: str = "HEAD") -> tuple[Path, str]:

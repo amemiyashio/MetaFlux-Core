@@ -191,6 +191,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(settled["repo_status"], "delivered")
         self.assertEqual(settled["repo_next_action"], "deliver")
         self.assertEqual(settled["repo_scheduler"]["repo_checks"][0]["repo_stdout"], "parent verified\n")
+        self.assertTrue(Path(settled["repo_scheduler"]["repo_integration_path"]).is_relative_to(self.root / "agent" / "repo_tmp"))
 
     def configure_candidate_delivery(self) -> None:
         plan = load_repo_plan(self.root)

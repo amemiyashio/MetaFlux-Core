@@ -12,6 +12,7 @@ from .repo_lifecycle import repo_transition_task
 from .repo_locks import RepoFileLock
 from .repo_scheduler_support import (
     RepoSchedulerError,
+    _assert_repo_tmp_path,
     _integration_record,
     _new_id,
     _plan_digest,
@@ -195,7 +196,7 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
         save_repo_plan(scheduler.root, plan)
 
     integration_id = _new_id(f"integration-{_slug(parent_id)}")
-    integration_path = scheduler.root.parent / f"{scheduler.root.name}.repo-integrations" / _slug(parent_id) / integration_id
+    integration_path = _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / "integrations" / _slug(parent_id) / integration_id)
     branch = f"agent/integration/{_slug(parent_id)}/{integration_id}"
     try:
         base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.strip()

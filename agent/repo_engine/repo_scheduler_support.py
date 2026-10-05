@@ -20,6 +20,19 @@ class RepoSchedulerError(RuntimeError):
     """Raised when a scheduling operation cannot be completed."""
 
 
+def _repo_tmp_root(scheduler) -> Path:
+    return (scheduler.root / "agent" / "repo_tmp").resolve()
+
+
+def _assert_repo_tmp_path(scheduler, path: Path) -> Path:
+    """Enforce the hard boundary for every scheduler-created filesystem path."""
+    resolved = path.resolve()
+    root = _repo_tmp_root(scheduler)
+    if resolved != root and root not in resolved.parents:
+        raise RepoSchedulerError(f"scheduler path escapes agent/repo_tmp: {path}")
+    return resolved
+
+
 def _utc_now() -> float:
     return time.time()
 
@@ -68,7 +81,8 @@ def _repo_product_dirty(root: Path) -> list[str]:
 
 def _prune_empty_worktree_parents(scheduler, workspace: Path, *, kind: str = "repo-agent-worktrees") -> None:
     """Remove only empty scheduler-owned directory shells after cleanup."""
-    root = scheduler.root.parent / f"{scheduler.root.name}.{kind}"
+    root = _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / kind)
+    _assert_repo_tmp_path(scheduler, workspace)
     current = workspace.parent
     while current == root or root in current.parents:
         try:

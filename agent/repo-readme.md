@@ -75,6 +75,10 @@ Execution uses the saved Flake revision and rejects changed Nix inputs. Project
 acceptance counts root checks backed by an exact delivery receipt in the main
 tree; additional agents, attempts, or hierarchy levels do not increase it.
 
+All scheduler-created worktrees, integration trees, locks, evidence, and
+runtime databases stay under `agent/repo_tmp/`. The scheduler rejects any
+derived path outside that boundary before creating it.
+
 Claim verifies completed dependencies and merges their checked commits into
 the new worktree before recording its base revision. A leaf's implementation
 scope excludes these upstream outputs. Merge conflicts block the task and

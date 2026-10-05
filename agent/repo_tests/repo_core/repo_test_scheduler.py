@@ -20,6 +20,7 @@ from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_git_guard import repo_snapshot
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
+from agent.repo_engine.repo_scheduler_support import _assert_repo_tmp_path
 from agent.repo_engine.repo_integration import _select_candidates
 from agent.repo_engine.repo_context import RepoCheckSpec
 from agent.repo_engine.repo_executor import execute_repo_attempt
@@ -78,11 +79,18 @@ class SchedulerTests(unittest.TestCase):
     def test_capabilities_and_single_lease(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu")
         self.assertEqual(first["repo_task_id"], "child-a")
+        self.assertTrue(Path(first["repo_workspace_path"]).is_relative_to(self.root / "agent" / "repo_tmp"))
+        self.assertFalse(Path(first["repo_workspace_path"]).is_relative_to(self.root.parent / f"{self.root.name}.repo-agent-worktrees"))
+        self.assertTrue(self.scheduler.database_path.is_relative_to(self.root / "agent" / "repo_tmp"))
         with self.assertRaises(RepoSchedulerError):
             self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-a")
         second = self.scheduler.claim(repo_agent_id="agent-cpu")
         self.assertEqual(second["repo_task_id"], "child-b")
         self.assertNotEqual(first["repo_workspace_path"], second["repo_workspace_path"])
+
+    def test_scheduler_rejects_paths_outside_repo_tmp(self) -> None:
+        with self.assertRaisesRegex(RepoSchedulerError, "escapes agent/repo_tmp"):
+            _assert_repo_tmp_path(self.scheduler, self.root.parent / "outside")
 
     def _configure_dependencies(self, *, conflict: bool = False) -> None:
         plan = load_repo_plan(self.root)
