@@ -19,8 +19,8 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_repository))
 
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
-from agent.repo_engine.repo_locks import repo_scheduler_lock, repo_task_lock
-from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError, repo_scheduler_database_path
+from agent.repo_engine.repo_locks import repo_task_lock
+from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
 from agent.repo_engine.repo_decompose import RepoPlanPatch, run_repo_decomposer
 from agent.repo_engine.repo_executor import execute_repo_attempt
 from agent.repo_engine.repo_integrator import RepoIntegrator
@@ -67,8 +67,13 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
 def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     plan_view = repo_plan_view(load_repo_plan(root))
     tasks = plan_view["repo_tasks"]
-    delivered = [task["repo_id"] for task in tasks if task.get("repo_status") == "delivered"]
-    blocked = [task["repo_id"] for task in tasks if task.get("repo_status") == "blocked"]
+    roots = [task for task in tasks if not task.get("repo_parent_task_id")]
+    delivered = [task["repo_id"] for task in tasks if task.get("repo_status") == "delivered" and task.get("repo_task_kind") == "coordination"]
+    blocked = [
+        task["repo_id"] for task in tasks
+        if task.get("repo_status") == "blocked"
+        and (task.get("repo_task_kind") == "coordination" or not task.get("repo_candidate_group_id"))
+    ]
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
     ready = list(plan_view.get("repo_ready_tasks", []))
     decomposition_required = list(plan_view.get("repo_decomposition_required", []))
@@ -79,12 +84,12 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         decomposition_required=bool(decomposition_required),
     )
     result = {
-        "repo_status": "blocked" if blocked else ("delivered" if tasks and len(delivered) == len(tasks) else "ready"),
+        "repo_status": "blocked" if blocked else ("delivered" if roots and all(task.get("repo_status") == "delivered" for task in roots) else "ready"),
         "repo_next_action": next_action,
         "repo_objective": load_repo_goal_objective(root),
         "repo_project_view": {
             "repo_goal": load_repo_goal_objective(root),
-            "repo_acceptance_progress": {"repo_delivered_tasks": delivered, "repo_total_tasks": len(tasks)},
+            "repo_acceptance_progress": {"repo_delivered_tasks": delivered, "repo_total_tasks": sum(task.get("repo_task_kind") == "coordination" for task in tasks)},
             "repo_delivered_blocks": delivered,
             "repo_active_product_tasks": active,
             "repo_blocked_product_tasks": blocked,
@@ -160,6 +165,14 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         "repo_next_action": "settle" if attempt.repo_status == "delivered" else "run",
         **attempt.to_dict(),
     })
+    result["repo_scheduler"] = {
+        **claim,
+        "repo_status": attempt.repo_status,
+        "repo_task": {
+            **claim.get("repo_task", {}),
+            "repo_status": attempt.repo_status,
+        },
+    }
     return result
 
 
@@ -332,10 +345,8 @@ def repo_main(argv: list[str] | None = None) -> int:
     }
     mutating = args.command != "inspect"
     try:
-        scheduler_lock = repo_scheduler_lock(repo_scheduler_database_path(root).with_suffix(".lock")) if mutating and args.command == "deliver" else nullcontext()
-        with scheduler_lock:
-            with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
-                document = commands[args.command]()
+        with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
+            document = commands[args.command]()
     except (RepoHarnessError, RepoPlanError, RepoSchedulerError, OSError, ValueError, json.JSONDecodeError) as error:
         _emit({"repo_status": "blocked", "repo_next_action": "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2

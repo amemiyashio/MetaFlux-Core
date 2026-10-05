@@ -6,35 +6,21 @@ transaction, event, and persistence primitives from the facade.
 
 from __future__ import annotations
 
-from pathlib import Path
-import json
-import subprocess
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 from .repo_scheduler_support import (
     RepoSchedulerError,
-    _iso,
     _json,
     _new_id,
-    _plan_digest,
-    _repo_product_dirty,
-    _required_check_ids,
     _slug,
     _utc_now,
 )
-from .repo_challenge import challenge_repo_task
-from .repo_context import RepoCheckSpec
 from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch
-from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
-from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, aggregate_repo_evidence, repo_evidence_from_dict
-from .repo_git_guard import RepoGitGuardError, repo_snapshot
 from .repo_plan import (
     RepoPlanError,
     load_repo_plan,
     repo_plan_add_task,
     repo_plan_sync_coordination_status,
-    repo_plan_sync_task_status,
     repo_plan_view,
     save_repo_plan,
 )
@@ -86,6 +72,12 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
             item.get("repo_id") for item in patch.repo_update_tasks
             if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome"))
         }
+        # A delivered execution task is delivered relative to its current
+        # contract. Replanning that contract must reopen it before applying the
+        # patch so stale evidence cannot continue to count as project progress.
+        for task in plan.get("repo_tasks", []):
+            if task.get("repo_id") in affected and task.get("repo_status") == "delivered":
+                task["repo_status"] = "ready"
         mutation_id = _new_id("mutation")
         now = _utc_now()
         connection.execute("INSERT INTO repo_mutations (repo_mutation_id, repo_kind, repo_plan_revision_before, repo_status, repo_payload_json, repo_created_at) VALUES (?, 'replan', ?, 'started', ?, ?)", (mutation_id, old_revision, _json(patch.to_dict()), now))
@@ -110,6 +102,15 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
                 continue
             connection.execute("UPDATE repo_attempts SET repo_evidence_digest = NULL, repo_acceptance_passed = 0, repo_candidate_status = CASE WHEN repo_candidate_status = 'selected' THEN 'discarded' ELSE repo_candidate_status END WHERE repo_task_id = ?", (task_id,))
             scheduler._event(connection, "evidence-invalidated", {"repo_reason": "replan", "repo_plan_revision": plan.get("repo_plan_revision")}, task_id=str(task_id))
+            task = next((item for item in plan.get("repo_tasks", []) if item.get("repo_id") == task_id), None)
+            parent_id = task.get("repo_parent_task_id") if task else None
+            while parent_id:
+                parent = next((item for item in plan.get("repo_tasks", []) if item.get("repo_id") == parent_id), None)
+                if parent is None:
+                    break
+                if parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "delivered":
+                    repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="ready")
+                parent_id = parent.get("repo_parent_task_id")
         connection.execute("UPDATE repo_mutations SET repo_plan_revision_after = ?, repo_status = 'completed', repo_completed_at = ? WHERE repo_mutation_id = ?", (plan.get("repo_plan_revision"), _utc_now(), mutation_id))
         scheduler._event(connection, "replan", {"repo_reason": patch.repo_reason, "repo_old_revision": old_revision, "repo_new_revision": plan.get("repo_plan_revision")})
         return {"repo_status": "replanned", "repo_plan_revision": plan.get("repo_plan_revision"), "repo_plan": repo_plan_view(plan)}

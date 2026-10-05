@@ -49,7 +49,10 @@ def validate_repo_plan_patch(plan: Mapping[str, Any], patch: RepoPlanPatch) -> N
     parent = tasks.get(patch.repo_parent_task_id)
     if parent is None or parent.get("repo_task_kind") != "coordination":
         raise RepoDecompositionError("decomposition parent must be an existing coordination task")
-    if parent.get("repo_status") in {"implementing", "checking", "delivered"} or (
+    if (
+        (patch.repo_add_tasks or patch.repo_remove_task_ids)
+        and parent.get("repo_status") in {"implementing", "checking", "delivered"}
+    ) or (
         parent.get("repo_status") == "blocked" and not parent.get("repo_decomposition_error")
     ):
         raise RepoDecompositionError("decomposition parent is not open for expansion")

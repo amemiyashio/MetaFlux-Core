@@ -9,32 +9,24 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import subprocess
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .repo_scheduler_support import (
     RepoSchedulerError,
-    _iso,
-    _json,
     _new_id,
     _plan_digest,
-    _repo_product_dirty,
     _required_check_ids,
     _slug,
     _utc_now,
 )
 from .repo_challenge import challenge_repo_task
 from .repo_context import RepoCheckSpec
-from .repo_decompose import RepoPlanPatch, apply_repo_plan_patch
-from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
-from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, aggregate_repo_evidence, repo_evidence_from_dict
-from .repo_git_guard import RepoGitGuardError, repo_snapshot
+from .repo_environment import resolve_repo_environment, run_repo_in_environment
+from .repo_evidence import RepoCheckResult, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence, repo_evidence_from_dict
+from .repo_git_guard import REPO_CONTROL_PATHS, repo_snapshot, repo_task_changed_paths
 from .repo_plan import (
-    RepoPlanError,
     load_repo_plan,
-    repo_plan_add_task,
     repo_plan_sync_coordination_status,
-    repo_plan_sync_task_status,
     repo_plan_view,
     save_repo_plan,
 )
@@ -47,7 +39,7 @@ def _challenge_integration(
     checks: Sequence[Sequence[str]],
     evidence: Any,
 ) -> dict[str, Any]:
-    specs = tuple(RepoCheckSpec(f"integration-{index}", tuple(command)) for index, command in enumerate(checks, 1))
+    specs = tuple(command if isinstance(command, RepoCheckSpec) else RepoCheckSpec(f"integration-{index}", tuple(command)) for index, command in enumerate(checks, 1))
     diff = subprocess.run(
         ["git", "diff", "--binary", base_revision],
         cwd=integration_path, capture_output=True, text=True, check=False,
@@ -79,15 +71,17 @@ def _run_integration_checks(
     check_results: list[dict[str, Any]] = []
     evidence_results: list[RepoCheckResult] = []
     acceptance_ids = sorted(_required_check_ids(task.get("repo_acceptance", [])))
-    for command in commands:
+    specs = [command if isinstance(command, RepoCheckSpec) else RepoCheckSpec(acceptance_ids[index] if index < len(acceptance_ids) else f"integration-check-{index + 1}", tuple(command)) for index, command in enumerate(commands)]
+    for spec in specs:
+        command = spec.repo_argv
         checked = run_repo_in_environment(integration_path, environment, command) if environment is not None else subprocess.run(list(command), cwd=integration_path, capture_output=True, text=True, check=False)
         check_results.append({"repo_command": list(command), "repo_returncode": checked.returncode, "repo_stdout": checked.stdout, "repo_stderr": checked.stderr})
-        result_id = acceptance_ids[len(evidence_results)] if len(evidence_results) < len(acceptance_ids) else f"integration-check-{len(evidence_results) + 1}"
+        result_id = spec.repo_id
         evidence_results.append(RepoCheckResult(result_id, tuple(command), "passed" if checked.returncode == 0 else "failed", checked.returncode, checked.stdout, checked.stderr))
         if checked.returncode != 0:
             raise RepoSchedulerError("parent integration check failed: " + " ".join(command))
     integration_snapshot = repo_snapshot(integration_path)
-    evidence_metadata = {**dict(metadata), "repo_changed_paths": integration_snapshot.get("repo_changed_paths", [])}
+    evidence_metadata = {**dict(metadata), "repo_changed_paths": repo_task_changed_paths(integration_path, base_revision)}
     integration_evidence = aggregate_repo_evidence(
         evidence_results,
         repo_base_revision=base_revision,
@@ -99,6 +93,11 @@ def _run_integration_checks(
         repo_metadata=evidence_metadata,
         cwd=integration_path,
     )
+    integration_evidence = bind_repo_success_conditions_to_evidence(integration_evidence, task.get("repo_acceptance", []))
+    if not integration_evidence.repo_passed:
+        raise RepoSchedulerError("parent acceptance checks are missing or failed")
+    if not integration_snapshot["clean"]:
+        raise RepoSchedulerError("integration checks modified the checked tree")
     integration_challenge = scheduler._challenge_integration(task, integration_path, base_revision, commands, integration_evidence)
     return check_results, integration_evidence, integration_challenge
 
@@ -144,141 +143,130 @@ def repo_scheduler_accept(scheduler, *, repo_candidate_group_id: str, repo_winne
         return {"repo_candidate_group_id": repo_candidate_group_id, "repo_winner_task_id": winner["repo_id"], "repo_winner_attempt_id": winner_attempt["repo_attempt_id"], "repo_status": "selected", "repo_integration_required": True}
 
 
-def repo_scheduler_settle(
-    scheduler,
-    *,
-    repo_candidate_group_id: str,
-    repo_winner_task_id: str | None = None,
-    repo_checks: Iterable[Sequence[str]] = (),
-) -> dict[str, Any]:
-    """Select a candidate, merge it into a parent integration worktree and verify it.
+def _integration_record(connection, task_id: str) -> dict[str, Any]:
+    row = connection.execute(
+        "SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'parent-integrated' AND repo_task_id = ? ORDER BY repo_event_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise RepoSchedulerError(f"delivered parent has no integration record: {task_id}")
+    return json.loads(row[0])
 
-    The selected leaf remains an audit record.  Only the parent integration
-    result advances project progress.
-    """
-    repo_checks = tuple(repo_checks)
-    selected = scheduler.accept(repo_candidate_group_id=repo_candidate_group_id, repo_winner_task_id=repo_winner_task_id)
-    winner_attempt_id = selected["repo_winner_attempt_id"]
+
+def _integrate_children(scheduler, parent_id: str, commands) -> dict[str, Any]:
+    error = None
     with scheduler._transaction() as connection:
-        attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (winner_attempt_id,)).fetchone()
-        if attempt is None:
-            raise RepoSchedulerError("selected attempt disappeared before integration")
         plan = load_repo_plan(scheduler.root)
-        winner_task = next(task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == selected["repo_winner_task_id"])
-        parent_id = winner_task.get("repo_parent_task_id")
-        if not parent_id:
-            return {**selected, "repo_status": "delivered", "repo_integration_required": False}
-        parent = next(task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == parent_id)
-        if parent.get("repo_acceptance") and not list(repo_checks):
+        tasks = repo_plan_view(plan)["repo_tasks"]
+        parent = next((task for task in tasks if task["repo_id"] == parent_id), None)
+        if parent is None or parent.get("repo_task_kind") != "coordination":
+            raise RepoSchedulerError("integration parent must be a coordination task")
+        children = [task for task in tasks if task.get("repo_parent_task_id") == parent_id]
+        if not children:
+            raise RepoSchedulerError("integration parent has no children")
+        selected_children = []
+        groups = set()
+        for child in children:
+            group = child.get("repo_candidate_group_id")
+            if not group:
+                selected_children.append(child)
+            elif group not in groups:
+                groups.add(group)
+                winner = connection.execute(
+                    "SELECT repo_task_id FROM repo_attempts WHERE repo_candidate_status = 'selected' ORDER BY repo_updated_at DESC"
+                ).fetchall()
+                selected = {row[0] for row in winner}
+                matches = [task for task in children if task.get("repo_candidate_group_id") == group and task["repo_id"] in selected]
+                if len(matches) != 1:
+                    raise RepoSchedulerError(f"candidate group requires one selected winner: {group}")
+                selected_children.extend(matches)
+        if any(task.get("repo_status") != "delivered" for task in selected_children):
+            raise RepoSchedulerError("all required parent children must be delivered before integration")
+        if not commands:
             raise RepoSchedulerError("parent integration requires explicit acceptance checks")
         integration_id = _new_id(f"integration-{_slug(parent_id)}")
         integration_path = scheduler.root.parent / f"{scheduler.root.name}.repo-integrations" / _slug(parent_id) / integration_id
         integration_path.parent.mkdir(parents=True, exist_ok=True)
         branch = f"agent/integration/{_slug(parent_id)}/{integration_id}"
-        created = False
-        try:
-            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.strip()
-            result = subprocess.run(["git", "worktree", "add", "-b", branch, str(integration_path), base], cwd=scheduler.root, capture_output=True, text=True, check=False)
-            if result.returncode != 0:
-                raise RepoSchedulerError(result.stderr.strip() or "could not create integration worktree")
-            created = True
-            merge = subprocess.run(["git", "merge", "--no-ff", "--no-edit", attempt["repo_branch"]], cwd=integration_path, capture_output=True, text=True, check=False)
-            if merge.returncode != 0:
-                subprocess.run(["git", "merge", "--abort"], cwd=integration_path, capture_output=True, check=False)
-                raise RepoSchedulerError("candidate integration conflict: " + (merge.stderr.strip() or merge.stdout.strip()))
-            check_results, integration_evidence, integration_challenge = scheduler._run_integration_checks(
-                parent,
-                integration_path,
-                str(attempt["repo_base_revision"] or base),
-                repo_checks,
-                {"repo_parent_task_id": parent_id, "repo_candidate_group_id": repo_candidate_group_id},
-            )
-            integration_evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{parent_id}.json"
-            integration_evidence_path.parent.mkdir(parents=True, exist_ok=True)
-            integration_evidence_path.write_text(json.dumps(integration_evidence.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="delivered")
-            save_repo_plan(scheduler.root, plan)
-            scheduler._event(connection, "parent-integrated", {"repo_candidate_group_id": repo_candidate_group_id, "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_checks": check_results, "repo_evidence_digest": integration_evidence.repo_digest, "repo_challenge": integration_challenge}, task_id=parent_id, attempt_id=winner_attempt_id)
-            return {**selected, "repo_status": "delivered", "repo_parent_task_id": parent_id, "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_integration_checks": check_results, "repo_integration_evidence_digest": integration_evidence.repo_digest, "repo_integration_evidence_path": str(integration_evidence_path)}
-        except BaseException as error:
-            try:
-                repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="blocked")
-                save_repo_plan(scheduler.root, plan)
-            except Exception:
-                pass
-            scheduler._event(connection, "parent-integration-blocked", {"repo_error": str(error), "repo_integration_path": str(integration_path)}, task_id=parent_id, attempt_id=winner_attempt_id)
-            if created:
-                # Keep the integration worktree for diagnosis; the candidate
-                # worktree is also retained by design.
-                pass
-            raise
-
-
-def repo_scheduler_integrate_parent(scheduler, *, repo_parent_task_id: str, repo_checks: Iterable[Sequence[str]] = ()) -> dict[str, Any]:
-    """Integrate a coordination node whose children are ordinary leaves."""
-    repo_checks = tuple(repo_checks)
-    with scheduler._transaction() as connection:
-        plan = load_repo_plan(scheduler.root)
-        view = repo_plan_view(plan)
-        parent = next((item for item in view["repo_tasks"] if item["repo_id"] == repo_parent_task_id), None)
-        if parent is None or parent.get("repo_task_kind") != "coordination":
-            raise RepoSchedulerError("integration parent must be a coordination task")
-        children = [item for item in view["repo_tasks"] if item.get("repo_parent_task_id") == repo_parent_task_id]
-        if not children or any(item.get("repo_status") != "delivered" for item in children):
-            raise RepoSchedulerError("all parent children must be delivered before integration")
-        if any(item.get("repo_candidate_group_id") for item in children):
-            raise RepoSchedulerError("candidate children require settle by candidate group")
-        if parent.get("repo_acceptance") and not list(repo_checks):
-            raise RepoSchedulerError("parent integration requires explicit acceptance checks")
-        child_attempts: list[sqlite3.Row] = []
-        for child in children:
-            attempt = connection.execute(
-                "SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'completed' ORDER BY repo_updated_at DESC LIMIT 1",
-                (child["repo_id"],),
-            ).fetchone()
-            if attempt is None:
-                raise RepoSchedulerError(f"delivered child has no completed attempt: {child['repo_id']}")
-            child_attempts.append(attempt)
-        integration_id = _new_id(f"integration-{_slug(repo_parent_task_id)}")
-        integration_path = scheduler.root.parent / f"{scheduler.root.name}.repo-integrations" / _slug(repo_parent_task_id) / integration_id
-        integration_path.parent.mkdir(parents=True, exist_ok=True)
-        branch = f"agent/integration/{_slug(repo_parent_task_id)}/{integration_id}"
-        created = False
         base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.strip()
         try:
+            commits = []
+            for child in selected_children:
+                if child.get("repo_task_kind") == "coordination":
+                    record = _integration_record(connection, child["repo_id"])
+                    workspace = Path(record["repo_integration_path"])
+                    evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{child['repo_id']}.json"
+                    digest = record["repo_evidence_digest"]
+                else:
+                    attempt = connection.execute(
+                        "SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'completed' ORDER BY repo_updated_at DESC LIMIT 1",
+                        (child["repo_id"],),
+                    ).fetchone()
+                    if attempt is None:
+                        raise RepoSchedulerError(f"delivered child has no completed attempt: {child['repo_id']}")
+                    workspace = Path(attempt["repo_workspace_path"])
+                    evidence_path = workspace / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+                    digest = attempt["repo_evidence_digest"]
+                evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text()))
+                snapshot = repo_snapshot(workspace)
+                if not evidence.repo_passed or evidence.repo_digest != digest or evidence.repo_head_revision != snapshot["repo_head_revision"] or evidence.repo_content_digest != snapshot["repo_content_digest"]:
+                    raise RepoSchedulerError(f"child evidence is stale or invalid: {child['repo_id']}")
+                if not snapshot["clean"]:
+                    raise RepoSchedulerError(f"child worktree has uncommitted changes: {child['repo_id']}")
+                if child.get("repo_task_kind") == "execution":
+                    scheduler._verified_evidence(workspace, digest, child.get("repo_acceptance", []))
+                    for field in ("repo_base_revision", "repo_shell_profile", "repo_flake_revision", "repo_environment_digest"):
+                        if attempt[field] and getattr(evidence, field) != attempt[field]:
+                            raise RepoSchedulerError(f"child evidence {field} does not match the attempt")
+                    if attempt["repo_commit"] != evidence.repo_head_revision:
+                        raise RepoSchedulerError("child commit does not match checked evidence")
+                control_paths = set(repo_task_changed_paths(workspace, evidence.repo_base_revision)) & REPO_CONTROL_PATHS
+                if control_paths:
+                    raise RepoSchedulerError("child changes canonical control files: " + ", ".join(sorted(control_paths)))
+                commits.append(evidence.repo_head_revision)
             result = subprocess.run(["git", "worktree", "add", "-b", branch, str(integration_path), base], cwd=scheduler.root, capture_output=True, text=True, check=False)
-            if result.returncode != 0:
+            if result.returncode:
                 raise RepoSchedulerError(result.stderr.strip() or "could not create integration worktree")
-            created = True
-            for attempt in child_attempts:
-                merge = subprocess.run(["git", "merge", "--no-ff", "--no-edit", attempt["repo_branch"]], cwd=integration_path, capture_output=True, text=True, check=False)
-                if merge.returncode != 0:
+            for commit in commits:
+                merge = subprocess.run(["git", "merge", "--no-ff", "--no-edit", commit], cwd=integration_path, capture_output=True, text=True, check=False)
+                if merge.returncode:
                     subprocess.run(["git", "merge", "--abort"], cwd=integration_path, capture_output=True, check=False)
                     raise RepoSchedulerError("child integration conflict: " + (merge.stderr.strip() or merge.stdout.strip()))
-            checks, integration_evidence, integration_challenge = scheduler._run_integration_checks(
-                parent,
-                integration_path,
-                base,
-                repo_checks,
-                {"repo_parent_task_id": repo_parent_task_id, "repo_children": [item["repo_id"] for item in children]},
+            checks, evidence, challenge = scheduler._run_integration_checks(
+                parent, integration_path, base, commands,
+                {"repo_parent_task_id": parent_id, "repo_children": [task["repo_id"] for task in selected_children], "repo_plan_digest": _plan_digest(plan)},
             )
-            repo_plan_sync_coordination_status(plan, repo_task_id=repo_parent_task_id, repo_status="delivered")
-            save_repo_plan(scheduler.root, plan)
-            evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{repo_parent_task_id}.json"
+            evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{parent_id}.json"
             evidence_path.parent.mkdir(parents=True, exist_ok=True)
-            evidence_path.write_text(json.dumps(integration_evidence.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            scheduler._event(connection, "parent-integrated", {"repo_children": [item["repo_id"] for item in children], "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_checks": checks, "repo_evidence_digest": integration_evidence.repo_digest, "repo_challenge": integration_challenge}, task_id=repo_parent_task_id)
-            return {"repo_status": "delivered", "repo_parent_task_id": repo_parent_task_id, "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_integration_checks": checks, "repo_integration_evidence_digest": integration_evidence.repo_digest, "repo_integration_evidence_path": str(evidence_path)}
-        except BaseException as error:
-            try:
-                repo_plan_sync_coordination_status(plan, repo_task_id=repo_parent_task_id, repo_status="blocked")
-                save_repo_plan(scheduler.root, plan)
-            except Exception:
-                pass
-            scheduler._event(connection, "parent-integration-blocked", {"repo_error": str(error), "repo_integration_path": str(integration_path)}, task_id=repo_parent_task_id)
-            if created:
-                pass
-            raise
+            evidence_path.write_text(json.dumps(evidence.to_dict(), indent=2, sort_keys=True) + "\n")
+            repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="delivered")
+            save_repo_plan(scheduler.root, plan)
+            record = {"repo_children": [task["repo_id"] for task in selected_children], "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_checks": checks, "repo_evidence_digest": evidence.repo_digest, "repo_challenge": challenge}
+            scheduler._event(connection, "parent-integrated", record, task_id=parent_id)
+            result = {"repo_status": "delivered", "repo_parent_task_id": parent_id, **record, "repo_integration_evidence_digest": evidence.repo_digest, "repo_integration_evidence_path": str(evidence_path)}
+        except Exception as caught:
+            error = caught
+            repo_plan_sync_coordination_status(plan, repo_task_id=parent_id, repo_status="blocked")
+            save_repo_plan(scheduler.root, plan)
+            scheduler._event(connection, "parent-integration-blocked", {"repo_error": str(error), "repo_integration_path": str(integration_path)}, task_id=parent_id)
+    # Commit diagnostic facts before returning the failure to the caller.
+    if error is not None:
+        raise error
+    return result
+
+
+def repo_scheduler_settle(scheduler, *, repo_candidate_group_id: str, repo_winner_task_id: str | None = None, repo_checks=()) -> dict[str, Any]:
+    selected = scheduler.accept(repo_candidate_group_id=repo_candidate_group_id, repo_winner_task_id=repo_winner_task_id)
+    with scheduler._transaction() as connection:
+        task = next(task for task in repo_plan_view(load_repo_plan(scheduler.root))["repo_tasks"] if task["repo_id"] == selected["repo_winner_task_id"])
+    parent_id = task.get("repo_parent_task_id")
+    if not parent_id:
+        raise RepoSchedulerError("candidate delivery requires an integration parent")
+    return {**selected, **_integrate_children(scheduler, parent_id, tuple(repo_checks)), "repo_integration_required": True}
+
+
+def repo_scheduler_integrate_parent(scheduler, *, repo_parent_task_id: str, repo_checks=()) -> dict[str, Any]:
+    return _integrate_children(scheduler, repo_parent_task_id, tuple(repo_checks))
 
 
 def repo_scheduler_cleanup(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:

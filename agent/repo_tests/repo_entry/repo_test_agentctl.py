@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from agent.repo_entry.repo_agentctl import _parser, repo_main
 from agent.repo_engine.repo_scheduler import RepoScheduler
+from agent.repo_engine.repo_plan import load_repo_plan, save_repo_plan
 
 
 class AgentCtlIntegrationTests(unittest.TestCase):
@@ -102,12 +103,230 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, second)
         self.assertEqual(second["repo_status"], "delivered")
         self.assertEqual(second["repo_scheduler"]["repo_lease_id"], lease_id)
+        self.assertEqual(second["repo_scheduler"]["repo_status"], "delivered")
+        self.assertEqual(second["repo_scheduler"]["repo_task"]["repo_status"], "delivered")
+        self.assertEqual(second["repo_progress"]["repo_status"], "delivered")
+        self.assertEqual(second["repo_progress"]["repo_lease_status"], "released")
 
     def test_removed_commands_are_rejected_by_the_parser(self) -> None:
         for command in ("start", "next", "check", "challenge", "repair", "recover", "scheduler"):
             with self.subTest(command=command):
                 with self.assertRaises(SystemExit):
                     _parser().parse_args([command])
+
+    def configure_delivery(self, *, acceptance: list[str] | None = None) -> None:
+        plan = load_repo_plan(self.root)
+        parent, child = plan["repo_tasks"][:2]
+        parent.update(repo_id="parent", repo_risk="component", repo_scope=["runtime/"],
+                      repo_acceptance=acceptance or ["check:integrated"], repo_shell_profile="default")
+        child.update(repo_id="leaf", repo_parent_task_id="parent", repo_risk="component",
+                     repo_scope=["runtime/"], repo_acceptance=["check:leaf"], repo_shell_profile="default")
+        plan["repo_tasks"] = [parent, child]
+        save_repo_plan(self.root, plan)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "delivery graph"], cwd=self.root, check=True)
+
+    def complete_leaf(self, *, path: str = "runtime/result.txt") -> dict:
+        code, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        self.assertEqual(code, 0, claimed)
+        claim = claimed["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        target = workspace / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("verified product\n", encoding="utf-8")
+        subprocess.run(["git", "add", path], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", "product result"], cwd=workspace, check=True)
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            code, completed = self.invoke("run", "--repo-agent-id", "worker", "--repo-lease-id", claim["repo_lease_id"],
+                                          "--repo-execute", "--repo-check", "leaf:python3 -c pass")
+        self.assertEqual(code, 0, completed)
+        return completed
+
+    def configure_candidate_delivery(self) -> None:
+        plan = load_repo_plan(self.root)
+        parent = plan["repo_tasks"][0]
+        parent.update(
+            repo_id="parent", repo_task_kind="coordination", repo_parent_task_id=None,
+            repo_risk="component", repo_scope=["runtime/"],
+            repo_acceptance=["check:integrated"], repo_shell_profile="default",
+            repo_status="ready",
+        )
+        candidates = []
+        for task_id, check_id, priority in (("candidate-a", "check:leaf-a", 5), ("candidate-b", "check:leaf-b", 1)):
+            candidates.append({
+                "repo_id": task_id, "repo_title": task_id, "repo_description": task_id,
+                "repo_task_kind": "execution", "repo_parent_task_id": "parent",
+                "repo_candidate_group_id": "candidate-group", "repo_depends_on": [],
+                "repo_status": "ready", "repo_acceptance": [check_id],
+                "repo_outcome": f"{task_id} result", "repo_scope": ["runtime/"],
+                "repo_owner": "runtime", "repo_risk": "component", "repo_priority": priority,
+                "repo_required_capabilities": [], "repo_shell_profile": "default",
+                "repo_checks": [],
+            })
+        plan["repo_tasks"] = [parent, *candidates]
+        save_repo_plan(self.root, plan)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "candidate graph"], cwd=self.root, check=True)
+
+    def complete_candidate_leaf(self, task_id: str, check_id: str, content: str) -> dict:
+        code, claimed = self.invoke("run", "--repo-agent-id", task_id + "-agent", "--repo-task-id", task_id)
+        self.assertEqual(code, 0, claimed)
+        claim = claimed["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        target = workspace / "runtime/result.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "runtime/result.txt"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", task_id + " result"], cwd=workspace, check=True)
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            code, completed = self.invoke(
+                "run", "--repo-agent-id", task_id + "-agent", "--repo-lease-id", claim["repo_lease_id"],
+                "--repo-execute", "--repo-check", f"{check_id.removeprefix('check:')}:python3 -c pass",
+            )
+        self.assertEqual(code, 0, completed)
+        return completed
+
+    def settle_parent(self, *checks: str) -> tuple[int, dict]:
+        return self.invoke("settle", "--repo-parent-task-id", "parent", *sum((["--repo-check", check] for check in checks), []))
+
+    def test_full_delivery_preserves_plan_and_counts_only_integrated_parent(self) -> None:
+        self.configure_delivery()
+        completed = self.complete_leaf()
+        self.assertEqual(completed["repo_status"], "delivered")
+        code, view = self.invoke("inspect")
+        self.assertEqual(view["repo_project_view"]["repo_delivered_blocks"], [])
+        code, settled = self.settle_parent("python3 -c \"from pathlib import Path; assert Path('runtime/result.txt').read_text() == 'verified product\\\\n'\"")
+        self.assertEqual(code, 0, settled)
+        code, delivered = self.invoke("deliver", "--repo-parent-task-id", "parent")
+        self.assertEqual(code, 0, delivered)
+        self.assertEqual((self.root / "runtime/result.txt").read_text(), "verified product\n")
+        self.assertFalse(Path(settled["repo_scheduler"]["repo_integration_path"]).exists())
+        self.assertEqual(subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True).count("worktree "), 1)
+        self.assertEqual(next(task["repo_status"] for task in load_repo_plan(self.root)["repo_tasks"] if task["repo_id"] == "parent"), "delivered")
+        code, view = self.invoke("inspect")
+        self.assertEqual(view["repo_project_view"]["repo_delivered_blocks"], ["parent"])
+
+    def test_committed_out_of_scope_changes_fail_challenge(self) -> None:
+        self.configure_delivery()
+        completed = self.complete_leaf(path="compiler/outside.txt")
+        self.assertEqual(completed["repo_status"], "ready")
+        self.assertTrue(completed["repo_challenge"]["repo_findings"])
+
+    def test_parent_requires_all_acceptance_checks(self) -> None:
+        self.configure_delivery(acceptance=["check:integrated", "check:second"])
+        self.complete_leaf()
+        code, result = self.settle_parent("integrated:python3 -c pass")
+        self.assertEqual(code, 2, result)
+        self.assertNotEqual(next(task["repo_status"] for task in load_repo_plan(self.root)["repo_tasks"] if task["repo_id"] == "parent"), "delivered")
+
+    def test_delivery_rejects_stale_integration_before_merging(self) -> None:
+        self.configure_delivery()
+        self.complete_leaf()
+        code, settled = self.settle_parent("python3 -c pass")
+        self.assertEqual(code, 0, settled)
+        workspace = Path(settled["repo_scheduler"]["repo_integration_path"])
+        (workspace / "runtime/result.txt").write_text("changed after validation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", "stale evidence"], cwd=workspace, check=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True)
+        code, result = self.invoke("deliver", "--repo-parent-task-id", "parent")
+        self.assertEqual(code, 2, result)
+        self.assertIn("stale", result["repo_blockers"][0])
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True), head)
+
+    def test_failed_integration_retains_diagnostic_event(self) -> None:
+        self.configure_delivery()
+        self.complete_leaf()
+        code, result = self.settle_parent("python3 -c 'raise SystemExit(1)'")
+        self.assertEqual(code, 2, result)
+        events = RepoScheduler(self.root).inspect()["repo_events"]
+        self.assertTrue(any(event["repo_event_type"] == "parent-integration-blocked" for event in events))
+
+    def test_candidate_settle_integrates_only_the_selected_winner(self) -> None:
+        self.configure_candidate_delivery()
+        first = self.complete_candidate_leaf("candidate-a", "check:leaf-a", "winner\n")
+        second = self.complete_candidate_leaf("candidate-b", "check:leaf-b", "loser\n")
+        self.assertEqual(first["repo_status"], "delivered")
+        self.assertEqual(second["repo_status"], "delivered")
+        code, settled = self.invoke(
+            "settle", "--repo-candidate-group-id", "candidate-group",
+            "--repo-check", "python3 -c \"from pathlib import Path; assert Path('runtime/result.txt').read_text() == 'winner\\\\n'\"",
+        )
+        self.assertEqual(code, 0, settled)
+        self.assertEqual(settled["repo_status"], "delivered")
+        state = RepoScheduler(self.root).inspect()
+        statuses = {item["repo_task_id"]: item["repo_candidate_status"] for item in state["repo_attempts"]}
+        self.assertEqual(statuses, {"candidate-a": "selected", "candidate-b": "superseded"})
+        self.assertEqual(next(item["repo_status"] for item in load_repo_plan(self.root)["repo_tasks"] if item["repo_id"] == "parent"), "delivered")
+        code, delivered = self.invoke("deliver", "--repo-parent-task-id", "parent")
+        self.assertEqual(code, 0, delivered)
+        self.assertEqual((self.root / "runtime/result.txt").read_text(), "winner\n")
+
+    def test_nested_coordination_integrates_up_to_root(self) -> None:
+        plan = load_repo_plan(self.root)
+        root = plan["repo_tasks"][0]
+        root.update(repo_id="root", repo_task_kind="coordination", repo_parent_task_id=None,
+                    repo_status="ready", repo_risk="component", repo_scope=["runtime/"],
+                    repo_acceptance=["check:root"], repo_shell_profile="default")
+        mid = {
+            "repo_id": "mid", "repo_title": "mid", "repo_description": "mid",
+            "repo_task_kind": "coordination", "repo_parent_task_id": "root", "repo_candidate_group_id": None,
+            "repo_depends_on": [], "repo_status": "ready", "repo_acceptance": ["check:mid"],
+            "repo_outcome": "mid integration", "repo_scope": ["runtime/"], "repo_owner": "runtime",
+            "repo_risk": "component", "repo_priority": 0, "repo_required_capabilities": [],
+            "repo_shell_profile": "default", "repo_checks": [],
+        }
+        leaf = {
+            "repo_id": "nested-leaf", "repo_title": "nested leaf", "repo_description": "nested leaf",
+            "repo_task_kind": "execution", "repo_parent_task_id": "mid", "repo_candidate_group_id": None,
+            "repo_depends_on": [], "repo_status": "ready", "repo_acceptance": ["check:leaf"],
+            "repo_outcome": "nested result", "repo_scope": ["runtime/"], "repo_owner": "runtime",
+            "repo_risk": "component", "repo_priority": 0, "repo_required_capabilities": [],
+            "repo_shell_profile": "default", "repo_checks": [],
+        }
+        plan["repo_tasks"] = [root, mid, leaf]
+        save_repo_plan(self.root, plan)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "nested graph"], cwd=self.root, check=True)
+        code, claimed = self.invoke("run", "--repo-agent-id", "nested-agent", "--repo-task-id", "nested-leaf")
+        self.assertEqual(code, 0, claimed)
+        claim = claimed["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        target = workspace / "runtime/result.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("nested\n", encoding="utf-8")
+        subprocess.run(["git", "add", "runtime/result.txt"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", "nested result"], cwd=workspace, check=True)
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            code, completed = self.invoke("run", "--repo-agent-id", "nested-agent", "--repo-lease-id", claim["repo_lease_id"],
+                                          "--repo-execute", "--repo-check", "leaf:python3 -c pass")
+        self.assertEqual(code, 0, completed)
+        code, mid_result = self.invoke("settle", "--repo-parent-task-id", "mid", "--repo-check", "python3 -c pass")
+        self.assertEqual(code, 0, mid_result)
+        code, root_result = self.invoke("settle", "--repo-parent-task-id", "root", "--repo-check", "python3 -c pass")
+        self.assertEqual(code, 0, root_result)
+        self.assertEqual(root_result["repo_status"], "delivered")
+        code, delivered = self.invoke("deliver", "--repo-parent-task-id", "root")
+        self.assertEqual(code, 0, delivered)
+        self.assertEqual(subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True).count("worktree "), 1)
+
+    def test_candidate_loser_does_not_block_project_view(self) -> None:
+        plan = {
+            "repo_schema_version": 3,
+            "repo_plan_id": "candidate-view",
+            "repo_plan_revision": 1,
+            "repo_initiative": "initiative-test",
+            "repo_work_item": "work-item-test",
+            "repo_tasks": [
+                {"repo_id": "parent", "repo_title": "Parent", "repo_task_kind": "coordination", "repo_parent_task_id": None, "repo_candidate_group_id": None, "repo_depends_on": [], "repo_status": "checking", "repo_acceptance": []},
+                {"repo_id": "winner", "repo_title": "Winner", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group", "repo_depends_on": [], "repo_status": "delivered", "repo_acceptance": ["check:winner"], "repo_scope": ["runtime/"]},
+                {"repo_id": "loser", "repo_title": "Loser", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group", "repo_depends_on": [], "repo_status": "blocked", "repo_acceptance": ["check:loser"], "repo_scope": ["runtime/"]},
+            ],
+        }
+        save_repo_plan(self.root, plan)
+        code, document = self.invoke("inspect")
+        self.assertEqual(code, 0, document)
+        self.assertEqual(document["repo_project_view"]["repo_blocked_product_tasks"], [])
 
 
 if __name__ == "__main__":

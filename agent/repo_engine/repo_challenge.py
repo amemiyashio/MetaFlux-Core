@@ -318,12 +318,12 @@ def _check_boundary(input_data: RepoChallengeInput) -> list[RepoFinding]:
                 repo_evidence=(_path_ref(path),),
                 repo_remediation="Move the change into the declared repo_scope or amend the task context before editing.",
             ))
-        elif normalized == "agent/repo-goal.json":
+        elif normalized in {"agent/repo-goal.json", "agent/repo_project/repo-plan.json"}:
             findings.append(_finding(
                 "MF-BOUNDARY-GOAL",
                 "blocking",
                 "boundary",
-                "Worker changes the product Goal authority.",
+                "Worker changes the canonical Goal or Plan authority.",
                 repo_evidence=(_path_ref(path),),
                 repo_remediation="Keep product acceptance state under the owning goal workflow and remove this path from the change.",
             ))

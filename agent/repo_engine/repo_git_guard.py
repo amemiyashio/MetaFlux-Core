@@ -66,6 +66,13 @@ def repo_control_changed_paths(root: Path) -> list[str]:
     return [path for path in _repo_status_paths(root) if path in REPO_CONTROL_PATHS]
 
 
+def repo_task_changed_paths(root: Path, base_revision: str) -> list[str]:
+    """Include committed and uncommitted paths, including worker control edits."""
+
+    committed = _git_names(root, "diff", "--name-only", base_revision, "HEAD")
+    return sorted(set(committed + _repo_status_paths(root)))
+
+
 def repo_within_scope(paths: Iterable[str], repo_scope: Iterable[str]) -> bool:
     scopes = tuple(repo_scope)
     if not scopes:

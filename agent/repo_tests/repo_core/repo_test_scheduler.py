@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent.repo_engine.repo_plan import save_repo_plan
+from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_git_guard import repo_snapshot
@@ -233,6 +234,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(state["repo_attempts"], [])
         worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True)
         self.assertEqual(worktrees.count("worktree "), 1)
+
+    def test_replan_rejects_active_edits_and_reopens_delivered_evidence(self) -> None:
+        claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        with self.assertRaisesRegex(RepoSchedulerError, "active lease"):
+            self.scheduler.replan(RepoPlanPatch("parent", repo_remove_task_ids=("child-a",)))
+        with self.assertRaisesRegex(RepoSchedulerError, "active task"):
+            self.scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_acceptance": ["check:new"]},)))
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", return_value=subprocess.CompletedProcess(["python3"], 0, "ok\n", "")):
+            execution = execute_repo_attempt(
+                self.scheduler,
+                claimed,
+                repo_agent_id="agent-gpu",
+                checks=(RepoCheckSpec("check-a", ("python3", "-c", "pass")),),
+            )
+        self.assertEqual(execution.repo_status, "delivered")
+        result = self.scheduler.replan(RepoPlanPatch(
+            "parent",
+            repo_update_tasks=({"repo_id": "child-a", "repo_acceptance": ["check:new"]},),
+            repo_reason="acceptance changed",
+        ))
+        self.assertEqual(result["repo_status"], "replanned")
+        plan_task = next(item for item in result["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
+        self.assertEqual(plan_task["repo_status"], "ready")
+        attempt = next(item for item in self.scheduler.inspect()["repo_attempts"] if item["repo_task_id"] == "child-a")
+        self.assertIsNone(attempt["repo_evidence_digest"])
+        self.assertTrue(any(event["repo_event_type"] == "evidence-invalidated" for event in self.scheduler.inspect()["repo_events"]))
 
     def test_scheduler_schema_v1_migrates_to_current_schema(self) -> None:
         with closing(sqlite3.connect(self.scheduler.database_path)) as connection:

@@ -12,7 +12,7 @@ from .repo_context import RepoCheckSpec
 from .repo_challenge import RepoChallengeResult, challenge_repo_task
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
 from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
-from .repo_git_guard import repo_snapshot
+from .repo_git_guard import repo_snapshot, repo_task_changed_paths
 
 if TYPE_CHECKING:
     from .repo_scheduler import RepoScheduler
@@ -62,10 +62,11 @@ def execute_repo_leaf(
     *,
     success_conditions: Sequence[str] | None = None,
     repo_base_revision: str | None = None,
+    repo_environment: RepoEnvironmentSpec | None = None,
 ) -> RepoExecutionResult:
     root_path = Path(root).resolve()
     task_with_profile = dict(task)
-    environment = resolve_repo_environment(root_path, task_with_profile)
+    environment = repo_environment or resolve_repo_environment(root_path, task_with_profile)
     before = repo_snapshot(root_path)
     results: list[RepoCheckResult] = []
     for check in checks:
@@ -82,7 +83,7 @@ def execute_repo_leaf(
         repo_base_revision=repo_base_revision or str(before.get("repo_head_revision")),
         repo_head_revision=str(after.get("repo_head_revision")),
         repo_content_digest=str(after.get("repo_content_digest")),
-        repo_metadata={"repo_changed_paths": after.get("repo_changed_paths", [])},
+        repo_metadata={"repo_changed_paths": repo_task_changed_paths(root_path, repo_base_revision or str(before["repo_head_revision"]))},
         cwd=root_path,
         repo_shell_profile=environment.repo_shell_profile,
         repo_flake_revision=environment.repo_flake_revision,
@@ -116,6 +117,8 @@ def execute_repo_attempt(
         claim["repo_task"],
         checks,
         repo_base_revision=claim.get("repo_base_revision"),
+        repo_environment=RepoEnvironmentSpec(claim["repo_shell_profile"], claim["repo_flake_revision"], claim["repo_environment_digest"])
+        if all(claim.get(key) for key in ("repo_shell_profile", "repo_flake_revision", "repo_environment_digest")) else None,
     )
     diff_base = claim.get("repo_base_revision") or execution.repo_evidence.repo_base_revision
     diff_result = subprocess.run(
@@ -152,13 +155,18 @@ def execute_repo_attempt(
             repo_commit=execution.repo_evidence.repo_head_revision,
         )
         if passed:
-            scheduler.sync_lifecycle(
+            lifecycle_result = scheduler.sync_lifecycle(
                 repo_agent_id=repo_agent_id,
                 repo_lease_id=claim["repo_lease_id"],
                 repo_task_id=claim["repo_task_id"],
                 repo_status="delivered",
                 repo_commit=execution.repo_evidence.repo_head_revision,
             )
+            progress = {
+                **progress,
+                **lifecycle_result,
+                "repo_lease_status": "released",
+            }
     if not passed:
         # A failed check or challenge is a completed attempt, not an active
         # lease. Keep its evidence and findings, then requeue the task so the
@@ -168,8 +176,8 @@ def execute_repo_attempt(
             repo_lease_id=claim["repo_lease_id"],
             repo_reason=f"execution-{challenge.repo_decision if execution.repo_evidence.repo_passed else 'checks-failed'}",
         )
-        progress = {**progress, "repo_handoff": handoff}
-    return RepoAttemptExecutionResult(execution, progress, "delivered" if passed else "ready", challenge)
+        progress = {**progress, "repo_handoff": handoff, "repo_status": handoff["repo_status"], "repo_lease_status": "released"}
+    return RepoAttemptExecutionResult(execution, progress, "delivered" if passed else handoff["repo_status"], challenge)
 
 
 __all__ = ["RepoAttemptExecutionResult", "RepoExecutionResult", "execute_repo_attempt", "execute_repo_leaf"]

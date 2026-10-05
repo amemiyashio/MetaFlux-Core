@@ -74,6 +74,29 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
         finally:
             temporary.cleanup()
 
+    def test_project_control_events_map_to_unified_commands(self) -> None:
+        temporary = self.make_root()
+        try:
+            runtime = RepoAdapterRuntime("deepseek-harness", temporary.name)
+            handoff = runtime.normalize({
+                "event": "handoff-request", "request_id": "handoff-1",
+                "payload": {"repo_agent_id": "agent-a", "repo_lease_id": "lease-1", "reason": "interrupted"},
+            })
+            self.assertEqual(runtime._event_args(handoff), [
+                "handoff", "--repo-agent-id", "agent-a", "--repo-lease-id", "lease-1",
+                "--repo-reason", "interrupted",
+            ])
+            settle = runtime.normalize({
+                "event": "settle-request", "request_id": "settle-1",
+                "payload": {"repo_candidate_group_id": "group-a", "repo_winner_task_id": "task-a", "repo_check": ["python3 -c pass"]},
+            })
+            self.assertEqual(runtime._event_args(settle), [
+                "settle", "--repo-candidate-group-id", "group-a", "--repo-winner-task-id", "task-a",
+                "--repo-check", "python3 -c pass",
+            ])
+        finally:
+            temporary.cleanup()
+
     def test_jsonl_stream_and_process_entrypoint(self) -> None:
         temporary = self.make_root()
         try:
