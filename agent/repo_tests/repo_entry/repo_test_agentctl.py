@@ -11,8 +11,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agent.repo_entry.repo_agentctl import _parser, repo_main
+from agent.repo_engine.repo_scheduler import RepoScheduler
 
 
 class AgentCtlIntegrationTests(unittest.TestCase):
@@ -59,6 +61,47 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(document["repo_project_action"], "run")
         self.assertEqual(document["repo_status"], "implementing")
         self.assertIn("repo_lease_id", document["repo_scheduler"])
+
+    def test_invalid_execution_input_requeues_claim(self) -> None:
+        code, document = self.invoke(
+            "run",
+            "--repo-execute",
+            "--repo-agent-id", "fixture-agent",
+            "--repo-adapter", "generic",
+            "--repo-session-id", "fixture-session",
+            "--repo-task-id", "task-w4a16-route",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("requires task repo_checks", document["repo_blockers"][0])
+        state = RepoScheduler(self.root).inspect()
+        task = next(item for item in state["repo_plan"]["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+        self.assertEqual(task["repo_status"], "ready")
+        self.assertFalse(any(item["repo_status"] == "active" for item in state["repo_leases"]))
+
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_run_resumes_claim_for_execution(self, run_check) -> None:
+        run_check.return_value = subprocess.CompletedProcess(["python3"], 0, "ok\n", "")
+        code, first = self.invoke(
+            "run",
+            "--repo-agent-id", "fixture-agent",
+            "--repo-adapter", "generic",
+            "--repo-session-id", "fixture-session",
+            "--repo-task-id", "task-w4a16-route",
+        )
+        self.assertEqual(code, 0, first)
+        lease_id = first["repo_scheduler"]["repo_lease_id"]
+        code, second = self.invoke(
+            "run",
+            "--repo-agent-id", "fixture-agent",
+            "--repo-adapter", "generic",
+            "--repo-session-id", "fixture-session",
+            "--repo-lease-id", lease_id,
+            "--repo-execute",
+            "--repo-check", "w4a16-route:python3 -c pass",
+        )
+        self.assertEqual(code, 0, second)
+        self.assertEqual(second["repo_status"], "delivered")
+        self.assertEqual(second["repo_scheduler"]["repo_lease_id"], lease_id)
 
     def test_removed_commands_are_rejected_by_the_parser(self) -> None:
         for command in ("start", "next", "check", "challenge", "repair", "recover", "scheduler"):

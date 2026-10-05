@@ -14,8 +14,11 @@ scheduler diagnostics.
 
 `run` claims one ready execution leaf, creates its isolated worktree, binds the
 Nix shell profile, and optionally executes the task checks with `--repo-execute`.
-Passing checks produce an evidence bundle and close the leaf attempt as
-`delivered`; the parent remains pending until `settle` integrates it.
+Passing `--repo-lease-id` resumes that agent's existing claim after it has
+edited the worktree, so implementation and verification remain one operation.
+Passing checks run the task challenge, produce an evidence bundle and findings,
+and close the leaf attempt as `delivered` only when the challenge also passes;
+the parent remains pending until `settle` integrates it.
 
 `handoff` releases an interrupted lease while preserving the worktree, branch,
 attempt, evidence, and event history for the next agent.

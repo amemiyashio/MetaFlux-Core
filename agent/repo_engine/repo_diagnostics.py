@@ -120,17 +120,15 @@ def repo_blocking_findings(findings: Iterable[RepoFinding]) -> list[RepoFinding]
     return sorted((finding for finding in findings if finding.repo_blocking), key=lambda item: item.repo_id)
 
 
-def repo_next_action(repo_status: str, findings: Iterable[RepoFinding] = (), repo_blockers: Iterable[str] = (), repo_challenge_complete: bool = False) -> str:
-    if repo_status == "ready":
-        return "run"
-    if repo_status == "implementing":
-        return "run"
-    if repo_status == "checking":
-        if list(repo_blockers) or repo_blocking_findings(findings):
-            return "run"
-        return "settle"
-    if repo_status == "blocked":
+def repo_project_next_action(*, blocked: bool, ready: bool, active: bool, decomposition_required: bool) -> str:
+    """Return one public project operation for the current plan view."""
+
+    if blocked:
         return "handoff"
-    if repo_status == "delivered":
-        return "done"
-    raise ValueError(f"unknown work state: {repo_status}")
+    if ready:
+        return "run"
+    if decomposition_required:
+        return "replan"
+    if active:
+        return "settle"
+    return "inspect"

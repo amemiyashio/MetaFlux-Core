@@ -25,6 +25,7 @@ from agent.repo_engine.repo_decompose import RepoPlanPatch, run_repo_decomposer
 from agent.repo_engine.repo_executor import execute_repo_attempt
 from agent.repo_engine.repo_integrator import RepoIntegrator
 from agent.repo_engine.repo_project_view import load_repo_goal_objective
+from agent.repo_engine.repo_diagnostics import repo_project_next_action
 from agent.repo_engine.repo_plan import (
     RepoPlanError,
     load_repo_plan,
@@ -71,7 +72,12 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
     ready = list(plan_view.get("repo_ready_tasks", []))
     decomposition_required = list(plan_view.get("repo_decomposition_required", []))
-    next_action = "resolve-blockers" if blocked else ("run" if ready else "decompose" if decomposition_required else "settle" if active else "wait-dependencies")
+    next_action = repo_project_next_action(
+        blocked=bool(blocked),
+        ready=bool(ready),
+        active=bool(active),
+        decomposition_required=bool(decomposition_required),
+    )
     result = {
         "repo_status": "blocked" if blocked else ("delivered" if tasks and len(delivered) == len(tasks) else "ready"),
         "repo_next_action": next_action,
@@ -101,11 +107,28 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     agent_id = args.repo_agent_id or f"local-{os.getpid()}"
     adapter = args.repo_adapter or "generic"
     session = args.repo_session_id or agent_id
-    scheduler.register(repo_agent_id=agent_id, repo_adapter=adapter, repo_session_id=session, repo_capabilities=args.repo_capability)
-    claim = scheduler.claim(repo_agent_id=agent_id, repo_task_id=args.repo_task_id)
-    result: dict[str, Any] = {"repo_status": "implementing", "repo_next_action": "execute-leaf", "repo_project_action": "run", "repo_scheduler": claim}
+    if args.repo_lease_id:
+        claim = scheduler.resume(repo_agent_id=agent_id, repo_lease_id=args.repo_lease_id)
+    else:
+        scheduler.register(repo_agent_id=agent_id, repo_adapter=adapter, repo_session_id=session, repo_capabilities=args.repo_capability)
+        claim = scheduler.claim(repo_agent_id=agent_id, repo_task_id=args.repo_task_id)
+    result: dict[str, Any] = {"repo_status": "implementing", "repo_next_action": "run", "repo_project_action": "run", "repo_scheduler": claim}
     if not args.repo_execute:
         return result
+
+    def release_invalid_execution(reason: str) -> None:
+        # Validation happens after claim because capability matching may select a
+        # different ready leaf. Never leave a lease active when execution cannot
+        # start; preserve the worktree for the next run or handoff.
+        try:
+            scheduler.handoff(
+                repo_agent_id=agent_id,
+                repo_lease_id=claim["repo_lease_id"],
+                repo_reason=reason,
+            )
+        except Exception:
+            pass
+
     raw_checks = args.repo_check or claim.get("repo_task", {}).get("repo_checks", [])
     try:
         checks = tuple(
@@ -113,8 +136,10 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
             for index, item in enumerate(raw_checks)
         )
     except RepoContextError as error:
+        release_invalid_execution(f"invalid-checks: {error}")
         raise RepoHarnessError(f"invalid task repo_checks: {error}") from error
     if not checks:
+        release_invalid_execution("missing-checks")
         raise RepoHarnessError("run --repo-execute requires task repo_checks or --repo-check")
     try:
         attempt = execute_repo_attempt(scheduler, claim, repo_agent_id=agent_id, checks=checks)
@@ -149,7 +174,13 @@ def _parse_check(value: Any) -> Mapping[str, Any]:
         if not isinstance(parsed, Mapping):
             raise RepoHarnessError("repo check JSON must be an object")
         return parsed
-    check_id, separator, command = text.partition(":")
+    if text.startswith("check:"):
+        namespace, separator, remainder = text.partition(":")
+        scoped_id, scoped_separator, command = remainder.partition(":")
+        check_id = f"{namespace}:{scoped_id}" if scoped_separator else ""
+        separator = scoped_separator
+    else:
+        check_id, separator, command = text.partition(":")
     if not separator or not check_id.strip() or not command.strip():
         raise RepoHarnessError("repo check must use ID:command or a JSON object")
     argv = tuple(shlex.split(command))
@@ -160,7 +191,7 @@ def _parse_check(value: Any) -> Mapping[str, Any]:
 
 def _cmd_handoff(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     result = RepoScheduler(root).handoff(repo_agent_id=args.repo_agent_id, repo_lease_id=args.repo_lease_id, repo_reason=args.repo_reason)
-    return {"repo_status": result.get("repo_status", "ready"), "repo_next_action": "run" if result.get("repo_status") == "ready" else "resolve-blockers", "repo_project_action": "handoff", "repo_scheduler": result}
+    return {"repo_status": result.get("repo_status", "ready"), "repo_next_action": "run" if result.get("repo_status") == "ready" else "handoff", "repo_project_action": "handoff", "repo_scheduler": result}
 
 
 def _cmd_settle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
@@ -173,7 +204,7 @@ def _cmd_settle(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         if not args.repo_candidate_group_id:
             raise RepoHarnessError("settle requires a candidate group or parent task")
         result = integrator.settle(repo_candidate_group_id=args.repo_candidate_group_id, repo_winner_task_id=args.repo_winner_task_id, repo_checks=checks).to_dict()
-    return {"repo_status": result.get("repo_status", "checking"), "repo_next_action": "deliver" if result.get("repo_status") == "delivered" else "resolve-blockers", "repo_project_action": "settle", "repo_scheduler": result}
+    return {"repo_status": result.get("repo_status", "checking"), "repo_next_action": "deliver" if result.get("repo_status") == "delivered" else "handoff", "repo_project_action": "settle", "repo_scheduler": result}
 
 
 def _cmd_replan(root: Path, args: argparse.Namespace) -> dict[str, Any]:
@@ -222,7 +253,7 @@ def _cmd_deliver(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         repo_publication=args.repo_publication,
         repo_publish_transport=args.publish_transport,
     )
-    return {"repo_status": result["repo_status"], "repo_next_action": "done", "repo_project_action": "deliver", **result}
+    return {"repo_status": result["repo_status"], "repo_next_action": "inspect", "repo_project_action": "deliver", **result}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -237,6 +268,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--repo-adapter", choices=("generic", "codex", "claude", "zcode", "deepseek-harness"))
     run.add_argument("--repo-session-id")
     run.add_argument("--repo-task-id")
+    run.add_argument("--repo-lease-id", help="resume an existing claim for this agent")
     run.add_argument("--repo-capability", action="append", default=[])
     run.add_argument("--repo-execute", action="store_true", help="execute the task's Nix-bound repo_checks after claiming it")
     run.add_argument("--repo-check", action="append", default=[], help="override task checks with ID:command or JSON check object")
@@ -305,7 +337,7 @@ def repo_main(argv: list[str] | None = None) -> int:
             with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
                 document = commands[args.command]()
     except (RepoHarnessError, RepoPlanError, RepoSchedulerError, OSError, ValueError, json.JSONDecodeError) as error:
-        _emit({"repo_status": "blocked", "repo_next_action": "resolve-blockers", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
+        _emit({"repo_status": "blocked", "repo_next_action": "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     _emit(document, args.json_mode)
     return 0

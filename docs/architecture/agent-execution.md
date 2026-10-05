@@ -1,6 +1,6 @@
 ---
 status: Current
-updated: 2026-10-02
+updated: 2026-10-05
 ---
 
 # Agent Harness Execution
@@ -12,18 +12,18 @@ defined by one short contract under [`agent/repo_workflows/`](../../agent/repo_w
 
 ## Public flow
 
-The normal operation path is:
+The project-facing operation path is:
 
 ```text
-orient -> implement -> verify -> challenge -> deliver
+inspect -> run -> settle -> deliver
+             ├-> handoff
+             └-> replan
 ```
 
-[`repair`](../../agent/repo_entry/repo-protocol.md) is the local side path after a
-repair-required finding. [`recover`](../../agent/repo_workflows/repo_recover/repo-contract.json)
-handles interruptions and external blockers. Both paths invalidate stale
-evidence as appropriate and return a task to implementation or a clearly
-described blocked state. No workflow advances the product objective or accepted
-progress by itself.
+`run` claims and executes one ready leaf. `handoff` preserves an interrupted
+attempt for another agent. `settle` challenges candidates or integrates child
+tasks into a parent. `replan` applies one validated task-graph mutation. Only
+successful parent integration and delivery advance the project result.
 
 ## Project authority
 
@@ -53,17 +53,16 @@ one preferred `next_action` for every outcome:
 
 | Workflow | Responsibility |
 | --- | --- |
-| `orient` | Build objective, scope, owner, risk, and checks into one task context |
-| `implement` | Change only the allowed paths and report the changed tree |
-| `verify` | Run declared checks and bind command output to the current tree |
-| `challenge` | Produce correctness, boundary, architecture, performance, or evidence findings |
-| `deliver` | Create one delivery identity for the exact checked tree |
-| `repair` | Clear stale findings/evidence and resume implementation after a local fix |
-| `recover` | Preserve diagnostics and invalidate stale evidence after interruption |
+| `inspect` | Show the project objective, acceptance progress, active work, blockers, and next action |
+| `run` | Claim a ready leaf, bind its Nix environment, and execute declared checks |
+| `handoff` | Preserve an interrupted attempt and return the leaf to the queue |
+| `settle` | Challenge candidates or integrate verified children into a parent |
+| `replan` | Apply a validated recursive task-graph mutation |
+| `deliver` | Publish the exact verified parent result |
 
-The only task states are `ready`, `implementing`, `checking`,
-`repair-required`, `blocked`, and `delivered`. Review and roast are challenge
-actions; they are not additional states.
+The only task states are `ready`, `implementing`, `checking`, `blocked`, and
+`delivered`. Challenge and roast produce evidence or findings; they are not
+additional states.
 
 ## Evidence and delivery
 
@@ -89,4 +88,5 @@ remain in Goal and Git history.
 JSONL runtime bridge for Generic, Codex, Claude, and ZCode event shapes.
 Adapters under [`agent/repo_adapters/`](../../agent/repo_adapters/) translate host events
 and transport fields; they do not contain owner policy, risk policy, acceptance
-state, or Goal updates.
+state, or Goal updates. The runtime bridge supports Generic, Codex, Claude,
+ZCode, and DeepSeek Harness event shapes.

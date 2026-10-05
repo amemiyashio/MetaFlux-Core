@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import subprocess
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 from .repo_context import RepoCheckSpec
+from .repo_challenge import RepoChallengeResult, challenge_repo_task
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
 from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
 from .repo_git_guard import repo_snapshot
@@ -37,18 +39,20 @@ class RepoAttemptExecutionResult:
     repo_execution: RepoExecutionResult
     repo_progress: Mapping[str, Any]
     repo_status: str
+    repo_challenge: RepoChallengeResult
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "repo_execution": self.repo_execution.to_dict(),
             "repo_progress": dict(self.repo_progress),
             "repo_status": self.repo_status,
+            "repo_challenge": self.repo_challenge.to_dict(),
         }
 
 
-def _write_json(path: Path, value: Mapping[str, Any]) -> None:
+def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(value), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def execute_repo_leaf(
@@ -113,7 +117,22 @@ def execute_repo_attempt(
         checks,
         repo_base_revision=claim.get("repo_base_revision"),
     )
-    passed = execution.repo_evidence.repo_passed
+    diff_base = claim.get("repo_base_revision") or execution.repo_evidence.repo_base_revision
+    diff_result = subprocess.run(
+        ["git", "diff", "--binary", str(diff_base)],
+        cwd=claim["repo_workspace_path"], capture_output=True, text=True, check=False,
+    )
+    challenge = challenge_repo_task(
+        claim["repo_task"],
+        repo_checks=checks,
+        repo_changed_paths=execution.repo_evidence.repo_metadata.get("repo_changed_paths", []),
+        repo_evidence=execution.repo_evidence,
+        repo_diff=diff_result.stdout,
+    )
+    findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+    _write_json(findings_path, [finding.to_dict() for finding in challenge.repo_findings])
+    passed = execution.repo_evidence.repo_passed and challenge.repo_decision == "pass"
+    challenge_blockers = len(challenge.repo_blocking)
     progress = scheduler.progress(
         repo_agent_id=repo_agent_id,
         repo_lease_id=claim["repo_lease_id"],
@@ -122,9 +141,9 @@ def execute_repo_attempt(
         repo_acceptance_passed=passed,
         repo_evidence_digest=execution.repo_evidence.repo_digest,
         repo_evidence_completeness=sum(item.repo_status == "passed" for item in execution.repo_evidence.repo_results),
-        repo_blocking_findings=0 if passed else 1,
+        repo_blocking_findings=challenge_blockers,
     )
-    if passed:
+    if execution.repo_evidence.repo_passed:
         scheduler.sync_lifecycle(
             repo_agent_id=repo_agent_id,
             repo_lease_id=claim["repo_lease_id"],
@@ -132,14 +151,25 @@ def execute_repo_attempt(
             repo_status="checking",
             repo_commit=execution.repo_evidence.repo_head_revision,
         )
-        scheduler.sync_lifecycle(
+        if passed:
+            scheduler.sync_lifecycle(
+                repo_agent_id=repo_agent_id,
+                repo_lease_id=claim["repo_lease_id"],
+                repo_task_id=claim["repo_task_id"],
+                repo_status="delivered",
+                repo_commit=execution.repo_evidence.repo_head_revision,
+            )
+    if not passed:
+        # A failed check or challenge is a completed attempt, not an active
+        # lease. Keep its evidence and findings, then requeue the task so the
+        # next project action is unambiguously another run or handoff.
+        handoff = scheduler.handoff(
             repo_agent_id=repo_agent_id,
             repo_lease_id=claim["repo_lease_id"],
-            repo_task_id=claim["repo_task_id"],
-            repo_status="delivered",
-            repo_commit=execution.repo_evidence.repo_head_revision,
+            repo_reason=f"execution-{challenge.repo_decision if execution.repo_evidence.repo_passed else 'checks-failed'}",
         )
-    return RepoAttemptExecutionResult(execution, progress, "delivered" if passed else "implementing")
+        progress = {**progress, "repo_handoff": handoff}
+    return RepoAttemptExecutionResult(execution, progress, "delivered" if passed else "ready", challenge)
 
 
 __all__ = ["RepoAttemptExecutionResult", "RepoExecutionResult", "execute_repo_attempt", "execute_repo_leaf"]

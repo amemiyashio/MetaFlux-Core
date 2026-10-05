@@ -34,7 +34,9 @@ project progress.
 
 1. Every task has an outcome, scope, owner, risk, and acceptance checks.
 2. Workers edit only their assigned worktree and report actual command output.
-3. `run` binds the task to a Flake profile and records the environment digest.
+3. `run` binds the task to a Flake profile, records the environment digest, and
+   resumes the same lease for checks and challenge after implementation when
+   `--repo-execute --repo-lease-id` is used.
 4. `handoff` preserves the full attempt for another agent.
 5. `settle` performs candidate challenge or parent integration.
 6. `deliver` requires a clean root, fresh evidence, and a verified parent.

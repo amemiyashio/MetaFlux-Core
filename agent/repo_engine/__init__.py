@@ -1,9 +1,9 @@
 """Minimal project harness engine."""
 
-from .repo_challenge import RepoChallengeResult, run_repo_challenge
+from .repo_challenge import RepoChallengeResult, challenge_repo_task, run_repo_challenge
 from .repo_context import RepoCheckSpec, RepoTaskContext, repo_context_from_dict, validate_repo_context
 from .repo_delivery import RepoDeliveryIdentity
-from .repo_diagnostics import RepoFinding, repo_findings_digest, repo_findings_from_dicts, repo_next_action
+from .repo_diagnostics import RepoFinding, repo_findings_digest, repo_findings_from_dicts, repo_project_next_action
 from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
 from .repo_git_guard import repo_changed_paths, commit_repo_paths, repo_snapshot, validate_repo_scope
 from .repo_locks import RepoFileLock, repo_scheduler_lock, repo_task_lock
@@ -20,6 +20,7 @@ __all__ = [
     "RepoCheckResult",
     "RepoCheckSpec",
     "RepoChallengeResult",
+    "challenge_repo_task",
     "RepoDeliveryIdentity",
     "RepoEvidenceBundle",
     "RepoFileLock",
@@ -45,7 +46,7 @@ __all__ = [
     "commit_repo_paths",
     "repo_context_from_dict",
     "repo_findings_from_dicts",
-    "repo_next_action",
+    "repo_project_next_action",
     "repo_lifecycle_target",
     "RepoProjectPolicy",
     "RepoPublishError",

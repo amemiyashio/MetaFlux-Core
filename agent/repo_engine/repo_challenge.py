@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
-from .repo_context import RepoTaskContext
+from .repo_context import RepoCheckSpec, RepoTaskContext
 from .repo_diagnostics import RepoFinding, repo_blocking_findings, repo_findings_from_dicts
 from .repo_evidence import RepoEvidenceBundle
 
@@ -596,6 +596,39 @@ def run_repo_challenge(
     )
 
 
+def challenge_repo_task(
+    task: Mapping[str, Any],
+    *,
+    repo_checks: Sequence[RepoCheckSpec] = (),
+    repo_changed_paths: Iterable[str] = (),
+    repo_evidence: RepoEvidenceBundle | None = None,
+    repo_diff: str = "",
+    repo_metadata: Mapping[str, Any] | None = None,
+) -> RepoChallengeResult:
+    """Challenge one plan task using the same contract at every boundary."""
+
+    context = RepoTaskContext(
+        repo_objective=str(task.get("repo_outcome") or task.get("repo_title") or task.get("repo_id") or "task"),
+        repo_success_conditions=tuple(str(item) for item in task.get("repo_acceptance", ())),
+        repo_scope=tuple(str(item) for item in task.get("repo_scope", ())) or (".",),
+        repo_owner=str(task.get("repo_owner", "project")),
+        repo_risk=str(task.get("repo_risk", "component")),
+        repo_checks=tuple(repo_checks),
+        repo_task_id=str(task.get("repo_id", "task")),
+        repo_outcome=str(task.get("repo_outcome") or task.get("repo_title") or "task"),
+        repo_shell_profile=task.get("repo_shell_profile"),
+        repo_metadata=dict(repo_metadata or {}),
+    )
+    return run_repo_challenge(
+        context,
+        repo_changed_paths=repo_changed_paths,
+        repo_evidence=repo_evidence,
+        repo_risk_profile=str(task.get("repo_risk", "component")),
+        repo_diff=repo_diff,
+        repo_metadata=repo_metadata,
+    )
+
+
 def run_repo_roast(
     *,
     repo_changed_paths: Iterable[str] = (),
@@ -648,6 +681,7 @@ __all__ = [
     "load_repo_risk_profile",
     "repo_roast_enabled",
     "run_repo_challenge",
+    "challenge_repo_task",
     "run_repo_roast",
     "select_repo_checkers",
     "skipped_repo_checkers",

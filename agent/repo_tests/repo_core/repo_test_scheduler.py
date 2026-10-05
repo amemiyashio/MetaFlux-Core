@@ -90,9 +90,27 @@ class SchedulerTests(unittest.TestCase):
         )
         self.assertEqual(execution.repo_status, "delivered")
         self.assertEqual(execution.repo_execution.repo_evidence.repo_passed, True)
+        self.assertEqual(execution.repo_challenge.repo_decision, "pass")
+        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        self.assertEqual(json.loads(findings_path.read_text(encoding="utf-8")), [])
         task = next(item for item in self.scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
         self.assertEqual(task["repo_status"], "delivered")
         self.assertEqual(run_check.call_count, 1)
+
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_failed_execution_requeues_without_active_lease(self, run_check) -> None:
+        run_check.return_value = subprocess.CompletedProcess(["python3"], 1, "failed\n", "")
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        execution = execute_repo_attempt(
+            self.scheduler,
+            claim,
+            repo_agent_id="agent-gpu",
+            checks=(RepoCheckSpec("check-a", ("python3", "-c", "fail")),),
+        )
+        self.assertEqual(execution.repo_status, "ready")
+        task = next(item for item in self.scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
+        self.assertEqual(task["repo_status"], "ready")
+        self.assertFalse(any(item["repo_status"] == "active" for item in self.scheduler.inspect()["repo_leases"]))
 
     def test_handoff_reuses_complete_context(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")

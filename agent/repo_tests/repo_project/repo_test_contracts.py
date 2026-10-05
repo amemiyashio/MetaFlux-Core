@@ -23,19 +23,18 @@ def read_json(path: Path) -> dict:
 
 
 class ProjectContractTests(unittest.TestCase):
-    def test_goal_separates_release_initiative_work_item_and_execution(self) -> None:
+    def test_goal_contains_product_release_initiative_and_work_item(self) -> None:
         goal = read_json(ROOT / "repo-goal.json")
         goal_schema = read_json(ROOT / "repo_schemas" / "repo-goal.schema.json")
-        self.assertEqual(goal_schema["properties"]["repo_schema_version"]["const"], 5)
+        self.assertEqual(goal_schema["properties"]["repo_schema_version"]["const"], 6)
         self.assertEqual(set(goal_schema["required"]), {
             "repo_schema_version",
             "repo_objective",
             "repo_release",
             "repo_initiative",
             "repo_work_items",
-            "repo_execution",
         })
-        self.assertEqual(goal["repo_schema_version"], 5)
+        self.assertEqual(goal["repo_schema_version"], 6)
         release = goal["repo_release"]
         self.assertEqual(release["repo_milestone"], "milestone-0.1.8.0")
         self.assertEqual(release["repo_status"], "deferred")
@@ -46,15 +45,8 @@ class ProjectContractTests(unittest.TestCase):
         work_item = work_items[0]
         self.assertEqual(work_item["repo_initiative"], initiative["repo_id"])
         self.assertEqual(work_item["repo_status"], "planned")
-        self.assertEqual(work_item["repo_progress"], {
-            "repo_iterations_completed": 0,
-            "repo_iterations_total": 1,
-            "repo_acceptance_completed": 0,
-            "repo_acceptance_total": 3,
-        })
-        execution = goal["repo_execution"]
-        self.assertIsNone(execution["repo_active_task"])
-        self.assertEqual(execution["repo_next_action"], "run")
+        self.assertNotIn("repo_progress", work_item)
+        self.assertNotIn("repo_execution", goal)
 
     def test_executable_plan_has_schema_and_goal_identity(self) -> None:
         plan = read_json(PROJECT / "repo-plan.json")

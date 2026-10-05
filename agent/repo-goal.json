@@ -1,5 +1,5 @@
 {
-  "repo_schema_version": 5,
+  "repo_schema_version": 6,
   "repo_objective": "Deliver the v0.1.8 high-throughput serving and macro-fusion execution pipeline: vectorized RDNA3 bit-unpacking, SwiGLU DRAM-eliminating macro-fusion, chained AQL queue submission, and decode throughput scaling towards DDR5 bus saturation (>50 tokens/s).",
   "repo_release": {
     "repo_id": "v0.1.8",
@@ -28,22 +28,7 @@
         "gemv_w4a16 uses RDNA3 vector bit-unpacking and in-register scaling.",
         "SwiGLU macro-fusion executes on gfx1103 with zero intermediate DRAM roundtrips.",
         "End-to-end token generation on AMD Radeon 780M scales beyond the 17.8 tokens/s software bottleneck towards memory bus saturation."
-      ],
-      "repo_progress": {
-        "repo_iterations_completed": 0,
-        "repo_iterations_total": 1,
-        "repo_acceptance_completed": 0,
-        "repo_acceptance_total": 3
-      }
+      ]
     }
-  ],
-  "repo_execution": {
-    "repo_epoch": "epoch-0056",
-    "repo_batch": {
-      "repo_id": "batch-0001",
-      "repo_status": "open"
-    },
-    "repo_active_task": null,
-    "repo_next_action": "run"
-  }
+  ]
 }

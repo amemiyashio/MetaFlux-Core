@@ -71,11 +71,12 @@ item. The dotted coordinate is authoritative and is never compacted.
 The current product objective and plan live in [`agent/repo-goal.json`](../agent/repo-goal.json).
 That document separates `repo_release` (the product release gate),
 `repo_initiative` (the product direction), `repo_work_items` (executable slices),
-and `repo_execution` (epoch, batch, and active task state). A work item may target
-a deferred release while preparation proceeds; it does not enter that release gate
-automatically. Historical release coordinates remain useful for product
-compatibility discussion, while current work is selected from the initiative and
-work-item records.
+and the product work-item records. Runtime execution state belongs to the
+versioned plan and ignored scheduler context, not to the Goal document. A work
+item may target a deferred release while preparation proceeds; it does not enter
+that release gate automatically. Historical release coordinates remain useful
+for product compatibility discussion, while current work is selected from the
+initiative and work-item records.
 
 ## Independent Version Namespaces
 

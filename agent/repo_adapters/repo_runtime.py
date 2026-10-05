@@ -226,9 +226,15 @@ class RepoAdapterRuntime:
 
     def _run_args(self, payload: Mapping[str, Any], request_id: str) -> list[str]:
         task_id = payload.get("task_id", payload.get("repo_task_id"))
+        lease_id = payload.get("repo_lease_id", payload.get("lease_id"))
         if not isinstance(task_id, str) or not task_id.strip():
-            raise RepoAdapterRuntimeError("task-request requires payload.task_id")
-        args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", request_id, "--repo-task-id", task_id]
+            if not isinstance(lease_id, str) or not lease_id.strip():
+                raise RepoAdapterRuntimeError("task-request requires payload.task_id or payload.repo_lease_id")
+        args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", request_id]
+        if isinstance(task_id, str) and task_id.strip():
+            args.extend(("--repo-task-id", task_id))
+        if isinstance(lease_id, str) and lease_id.strip():
+            args.extend(("--repo-lease-id", lease_id))
         agent_id = payload.get("repo_agent_id", payload.get("agent_id"))
         if isinstance(agent_id, str) and agent_id.strip():
             args.extend(("--repo-agent-id", agent_id))
@@ -269,6 +275,7 @@ class RepoAdapterRuntime:
             for key, flag in (
                 ("repo_agent_id", "--repo-agent-id"),
                 ("repo_task_id", "--repo-task-id"),
+                ("repo_lease_id", "--repo-lease-id"),
             ):
                 value = payload.get(key)
                 if value is not None:
@@ -379,7 +386,7 @@ class RepoAdapterRuntime:
             code, result, stderr = self._invoke(self._event_args(event))
             status = str(result.get("repo_status", "blocked" if code else "ready"))
             next_value = result.get("repo_next_action")
-            next_value = str(next_value) if next_value else ("done" if status == "delivered" else "resolve-blockers")
+            next_value = str(next_value) if next_value else ("inspect" if status == "delivered" else "handoff")
             return {
                 "protocol_version": str(self.declaration.get("repo_protocol_version", "1")),
                 "adapter": self.repo_adapter,
@@ -398,7 +405,7 @@ class RepoAdapterRuntime:
                 "request_id": str(request_value) if request_value is not None else "event-unknown",
                 "event": "error",
                 "status": "blocked",
-                "next_action": "resolve-blockers",
+                "next_action": "handoff",
                 "payload": {},
                 "diagnostics": [str(error)],
             }
@@ -421,7 +428,7 @@ def run_repo_stream(runtime: RepoAdapterRuntime, stream: TextIO, output: TextIO)
                 "request_id": f"line-{line_number}",
                 "event": "error",
                 "status": "blocked",
-                "next_action": "resolve-blockers",
+                "next_action": "handoff",
                 "payload": {},
                 "diagnostics": [f"invalid JSON input: {error.msg}"],
             }
