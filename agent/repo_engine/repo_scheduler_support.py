@@ -66,6 +66,20 @@ def _repo_product_dirty(root: Path) -> list[str]:
     ]
 
 
+def _prune_empty_worktree_parents(scheduler, workspace: Path, *, kind: str = "repo-agent-worktrees") -> None:
+    """Remove only empty scheduler-owned directory shells after cleanup."""
+    root = scheduler.root.parent / f"{scheduler.root.name}.{kind}"
+    current = workspace.parent
+    while current == root or root in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        if current == root:
+            break
+        current = current.parent
+
+
 def _required_check_ids(values: Iterable[str]) -> set[str]:
     result: set[str] = set()
     for value in values:

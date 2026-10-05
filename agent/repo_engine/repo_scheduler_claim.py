@@ -12,7 +12,7 @@ import subprocess
 from typing import Any, Mapping
 
 from .repo_lifecycle import repo_transition_task
-from .repo_scheduler_support import RepoSchedulerError, _integration_record, _iso, _json, _new_id, _plan_digest, _repo_product_dirty, _slug, _utc_now
+from .repo_scheduler_support import RepoSchedulerError, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
 from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import repo_snapshot
@@ -183,6 +183,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         except BaseException:
             if created_workspace:
                 subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=scheduler.root, capture_output=True, check=False)
+                _prune_empty_worktree_parents(scheduler, workspace)
             raise
         return {"repo_task": task, "repo_task_id": task["repo_id"], "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_expires_at": _iso(expires), "repo_attempt_number": attempt_count + 1, **environment_values, "repo_base_revision": base_revision, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest}
 
@@ -278,5 +279,6 @@ def _cleanup_attempt(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:
         result = subprocess.run(["git", "worktree", "remove", str(workspace)], cwd=scheduler.root, capture_output=True, text=True, check=False)
         if result.returncode != 0:
             raise RepoSchedulerError(f"could not remove worktree: {result.stderr.strip() or result.stdout.strip()}")
+        _prune_empty_worktree_parents(scheduler, workspace)
         scheduler._event(connection, "worktree-cleaned", {"repo_workspace_path": str(workspace)}, task_id=attempt["repo_task_id"], attempt_id=repo_attempt_id, agent_id=attempt["repo_agent_id"])
         return {"repo_attempt_id": repo_attempt_id, "repo_workspace_path": str(workspace), "repo_status": "cleaned"}

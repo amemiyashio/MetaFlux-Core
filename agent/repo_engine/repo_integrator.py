@@ -18,7 +18,7 @@ from .repo_publish import invoke_repo_transport, load_repo_transport, verify_rep
 from .repo_plan import load_repo_plan, repo_plan_view
 from .repo_integration import _integrate_children, _settle_candidates
 from .repo_scheduler import RepoScheduler, RepoSchedulerError
-from .repo_scheduler_support import _integration_record, _repo_product_dirty
+from .repo_scheduler_support import _integration_record, _prune_empty_worktree_parents, _repo_product_dirty
 
 
 class RepoIntegrator:
@@ -181,10 +181,13 @@ class RepoIntegrator:
                 remove_child = subprocess.run(["git", "worktree", "remove", str(child_path)], cwd=scheduler.root, capture_output=True, text=True, check=False)
                 if remove_child.returncode != 0:
                     cleanup_errors.append(f"integration worktree {event.get('repo_task_id')}: {remove_child.stderr.strip() or remove_child.stdout.strip()}")
+                else:
+                    _prune_empty_worktree_parents(scheduler, child_path, kind="repo-integrations")
             if child_branch:
                 subprocess.run(["git", "branch", "-d", child_branch], cwd=scheduler.root, capture_output=True, text=True, check=False)
         remove = subprocess.run(["git", "worktree", "remove", str(integration_path)], cwd=scheduler.root, capture_output=True, text=True, check=False)
         if remove.returncode == 0:
+            _prune_empty_worktree_parents(scheduler, integration_path, kind="repo-integrations")
             subprocess.run(["git", "branch", "-d", integration_branch], cwd=scheduler.root, capture_output=True, text=True, check=False)
         else:
             cleanup_errors.append(f"integration worktree: {remove.stderr.strip() or remove.stdout.strip()}")

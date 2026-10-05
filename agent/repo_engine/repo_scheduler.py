@@ -22,6 +22,7 @@ from .repo_scheduler_support import (
     _json,
     _new_id,
     _plan_digest,
+    _prune_empty_worktree_parents,
     _utc_now,
     RepoSchedulerError,
 )
@@ -354,6 +355,9 @@ class RepoScheduler:
                 for workspace in worktree_root.glob("*/*"):
                     if workspace.is_dir() and workspace.resolve() not in known_workspaces:
                         repaired.append({"repo_workspace_path": str(workspace), "repo_action": "orphan-worktree-detected"})
+                for empty in sorted(worktree_root.glob("*"), reverse=True):
+                    if empty.is_dir() and not any(empty.iterdir()):
+                        _prune_empty_worktree_parents(self, empty / ".placeholder")
             if repaired:
                 save_repo_plan(self.root, plan)
                 self._event(connection, "reconciled", {"repo_repairs": repaired}, now=now)
