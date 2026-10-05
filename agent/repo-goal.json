@@ -13,7 +13,9 @@
     "repo_status": "planned",
     "repo_objective": "Deliver the high-throughput serving and macro-fusion execution pipeline as a product initiative.",
     "repo_release_target": "v0.1.8",
-    "repo_work_items": ["work-item-high-throughput-serving-0001"]
+    "repo_work_items": [
+      "work-item-high-throughput-serving-0001"
+    ]
   },
   "repo_work_items": [
     {
@@ -42,6 +44,6 @@
       "repo_status": "open"
     },
     "repo_active_task": null,
-    "repo_next_action": "start-task"
+    "repo_next_action": "run"
   }
 }

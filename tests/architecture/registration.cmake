@@ -23,7 +23,6 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       agent.repo_tests.repo_project.repo_test_plan
       agent.repo_tests.repo_adapters.repo_test_contracts
       agent.repo_tests.repo_adapters.repo_test_runtime
-      agent.repo_tests.repo_core.repo_test_harness
       agent.repo_tests.repo_core.repo_test_challenge
       agent.repo_tests.repo_core.repo_test_policy
       agent.repo_tests.repo_core.repo_test_publish

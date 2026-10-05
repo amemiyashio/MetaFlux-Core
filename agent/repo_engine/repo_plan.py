@@ -8,13 +8,13 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping
 
+from .repo_context import RepoCheckSpec, RepoContextError
 from .repo_lifecycle import REPO_LIFECYCLE_STATUSES, REPO_LIFECYCLE_TRANSITIONS
 
 REPO_PLAN_RELATIVE_PATH = "agent/repo_project/repo-plan.json"
 REPO_PLAN_STATUSES = REPO_LIFECYCLE_STATUSES
 REPO_PLAN_SCHEMA_VERSION = 3
 REPO_TASK_KINDS = frozenset({"coordination", "execution"})
-_LEGACY_PLAN_STATUSES = {"planned", "repair-required"}
 _TASK_RISKS = {"maintenance", "component", "cross-component", "performance", "release"}
 
 
@@ -43,9 +43,6 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(task.get("repo_title"), str) or not task["repo_title"].strip():
             raise RepoPlanError(f"repo plan task {task_id} needs a repo_title")
         status = task.get("repo_status", "ready")
-        if status in _LEGACY_PLAN_STATUSES:
-            task["repo_next_action"] = "repair" if status == "repair-required" else task.get("repo_next_action")
-            status = "checking" if status == "repair-required" else "ready"
         if status not in REPO_PLAN_STATUSES:
             raise RepoPlanError(f"unknown repo plan status for {task_id}: {status}")
         task["repo_status"] = status
@@ -97,6 +94,16 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         task["repo_owner"] = owner.strip()
         task["repo_risk"] = risk
         task["repo_shell_profile"] = shell_profile.strip() if isinstance(shell_profile, str) else None
+        raw_checks = task.get("repo_checks", [])
+        if not isinstance(raw_checks, list):
+            raise RepoPlanError(f"repo plan task {task_id} has invalid repo_checks")
+        try:
+            checks = [RepoCheckSpec.from_dict(item, index) for index, item in enumerate(raw_checks)]
+        except (RepoContextError, TypeError) as error:
+            raise RepoPlanError(f"repo plan task {task_id} has invalid repo_checks: {error}") from error
+        if len({check.repo_id for check in checks}) != len(checks):
+            raise RepoPlanError(f"repo plan task {task_id} has duplicate repo_checks")
+        task["repo_checks"] = [check.to_dict() for check in checks]
         tasks[task_id] = task
     for task_id, task in tasks.items():
         missing = [item for item in task["repo_depends_on"] if item not in tasks]
@@ -159,6 +166,12 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         and tasks[task_id].get("repo_status", "ready") == "ready"
         and all(tasks[dependency].get("repo_status", "ready") == "delivered" for dependency in tasks[task_id]["repo_depends_on"])
     ]
+    decomposition_required = [
+        task_id for task_id in chain
+        if tasks[task_id].get("repo_task_kind") == "coordination"
+        and tasks[task_id].get("repo_status") == "ready"
+        and not any(item.get("repo_parent_task_id") == task_id for item in tasks.values())
+    ]
     return {
         "repo_plan_id": repo_plan.get("repo_plan_id"),
         "repo_plan_revision": repo_plan.get("repo_plan_revision", 1),
@@ -167,6 +180,7 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         "repo_tasks": [tasks[task_id] for task_id in chain],
         "repo_chain": chain,
         "repo_ready_tasks": ready,
+        "repo_decomposition_required": decomposition_required,
         "repo_planned_tasks": [
             task_id for task_id in chain
             if tasks[task_id].get("repo_task_kind") == "execution"
@@ -245,6 +259,7 @@ def repo_plan_add_task(
     repo_owner: str = "project",
     repo_risk: str = "component",
     repo_shell_profile: str | None = None,
+    repo_checks: list[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     tasks = _task_map(repo_plan)
     if repo_task_id in tasks:
@@ -279,6 +294,7 @@ def repo_plan_add_task(
         "repo_owner": repo_owner,
         "repo_risk": repo_risk,
         "repo_shell_profile": repo_shell_profile,
+        "repo_checks": list(repo_checks or []),
     }
     tasks[repo_task_id] = task
     repo_plan["repo_tasks"] = list(tasks.values())
@@ -296,7 +312,7 @@ def repo_plan_update_task(repo_plan: dict[str, Any], *, repo_task_id: str, **cha
         raise RepoPlanError("repo_status is lifecycle-managed; use agentctl lifecycle commands")
     task = tasks[repo_task_id]
     lifecycle_status = task.get("repo_status")
-    structural_keys = {"repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on", "repo_acceptance", "repo_shell_profile"}
+    structural_keys = {"repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_checks"}
     if structural_keys.intersection(changes) and lifecycle_status in {"implementing", "checking", "blocked", "delivered"}:
         raise RepoPlanError(f"cannot change task structure after execution started: {repo_task_id}")
     for key in (
@@ -314,6 +330,7 @@ def repo_plan_update_task(repo_plan: dict[str, Any], *, repo_task_id: str, **cha
         "repo_owner",
         "repo_risk",
         "repo_shell_profile",
+        "repo_checks",
     ):
         if key in changes and changes[key] is not None:
             task[key] = changes[key]

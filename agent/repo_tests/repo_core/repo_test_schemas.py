@@ -13,7 +13,6 @@ from agent.repo_engine.repo_context import RepoCheckSpec, RepoTaskContext
 from agent.repo_engine.repo_delivery import RepoDeliveryIdentity
 from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
-from agent.repo_engine.repo_state import initial_repo_state
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +60,6 @@ class SchemaShapeTests(unittest.TestCase):
         )
         documents = (
             ("repo-task.schema.json", context.to_dict()),
-            ("repo-state.schema.json", initial_repo_state(repo_objective=context.repo_objective, repo_scope=context.repo_scope, repo_owner=context.repo_owner, repo_task_id="task-1").to_dict()),
             ("repo-evidence.schema.json", repo_evidence.to_dict()),
             ("repo-finding.schema.json", RepoFinding("F-1", "warning", "process", "review marker", repo_evidence=("review",)).to_dict()),
             (

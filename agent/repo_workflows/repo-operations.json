@@ -1,0 +1,28 @@
+{
+  "repo_schema_version": 1,
+  "repo_id": "operations",
+  "repo_public_operations": [
+    "inspect",
+    "run",
+    "handoff",
+    "settle",
+    "replan",
+    "deliver"
+  ],
+  "repo_lifecycle": [
+    "ready",
+    "implementing",
+    "checking",
+    "blocked",
+    "delivered"
+  ],
+  "repo_rules": [
+    "inspect selects one next project action and keeps scheduler diagnostics opt-in",
+    "run claims only ready execution leaves",
+    "handoff preserves worktree, evidence, and diagnostics",
+    "replan validates and records one recursive plan mutation",
+    "settle integrates children before parent delivery",
+    "deliver requires fresh evidence and no blocking finding",
+    "challenge and roast produce findings without adding lifecycle states"
+  ]
+}

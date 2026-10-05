@@ -24,21 +24,21 @@
   "repo_normalized_outputs": ["repo_state", "repo_diagnostic", "repo_evidence", "repo_findings", "repo_delivery"],
   "repo_lifecycle": {
     "session-start": {"repo_action": "inspect", "repo_required": [], "repo_next_action_field": "repo_next_action"},
-    "task-request": {"repo_action": "orient", "repo_required": ["repo_objective"], "repo_next_action_field": "repo_next_action"},
-    "tool-call": {"repo_action": "implement-or-verify", "repo_required": ["repo_command_or_tool"], "repo_next_action_field": "repo_next_action"},
-    "tool-result": {"repo_action": "record-evidence-or-diagnostic", "repo_required": ["repo_exit_status", "repo_output"], "repo_next_action_field": "repo_next_action"},
+    "task-request": {"repo_action": "run", "repo_required": ["repo_task_id"], "repo_next_action_field": "repo_next_action"},
+    "tool-call": {"repo_action": "run-or-inspect", "repo_required": ["repo_command_or_tool"], "repo_next_action_field": "repo_next_action"},
+    "tool-result": {"repo_action": "run-or-inspect", "repo_required": ["repo_exit_status", "repo_output"], "repo_next_action_field": "repo_next_action"},
     "resume": {"repo_action": "inspect", "repo_required": [], "repo_next_action_field": "repo_next_action"},
     "compact": {"repo_action": "inspect", "repo_required": [], "repo_next_action_field": "repo_next_action"},
     "subagent-start": {"repo_action": "inspect", "repo_required": [], "repo_next_action_field": "repo_next_action"},
-    "challenge-request": {"repo_action": "challenge", "repo_required": ["repo_evidence_bundle"], "repo_next_action_field": "repo_next_action"},
+    "challenge-request": {"repo_action": "settle", "repo_required": ["repo_candidate_group_id", "repo_evidence_bundle"], "repo_next_action_field": "repo_next_action"},
     "delivery-request": {"repo_action": "deliver", "repo_required": ["repo_evidence_bundle", "repo_challenge_summary"], "repo_next_action_field": "repo_next_action"},
     "run-request": {"repo_action": "run", "repo_required": [], "repo_next_action_field": "repo_next_action"},
     "handoff-request": {"repo_action": "handoff", "repo_required": ["repo_reason"], "repo_next_action_field": "repo_next_action"},
     "settle-request": {"repo_action": "settle", "repo_required": [], "repo_next_action_field": "repo_next_action"},
     "replan-request": {"repo_action": "replan", "repo_required": ["repo_patch"], "repo_next_action_field": "repo_next_action"},
-    "repair-request": {"repo_action": "repair", "repo_required": [], "repo_next_action_field": "repo_next_action"},
-    "interrupted": {"repo_action": "recover", "repo_required": ["repo_reason"], "repo_next_action_field": "repo_next_action"},
-    "error": {"repo_action": "recover", "repo_required": ["repo_reason"], "repo_next_action_field": "repo_next_action"}
+    "repair-request": {"repo_action": "run", "repo_required": ["repo_task_id"], "repo_next_action_field": "repo_next_action"},
+    "interrupted": {"repo_action": "handoff", "repo_required": ["repo_reason"], "repo_next_action_field": "repo_next_action"},
+    "error": {"repo_action": "handoff", "repo_required": ["repo_reason"], "repo_next_action_field": "repo_next_action"}
   },
   "repo_invariants": [
     "A host adapter never invents objective, scope, owner, risk, evidence, or acceptance state.",

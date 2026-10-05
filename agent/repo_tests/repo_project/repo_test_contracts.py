@@ -54,7 +54,7 @@ class ProjectContractTests(unittest.TestCase):
         })
         execution = goal["repo_execution"]
         self.assertIsNone(execution["repo_active_task"])
-        self.assertEqual(execution["repo_next_action"], "start-task")
+        self.assertEqual(execution["repo_next_action"], "run")
 
     def test_executable_plan_has_schema_and_goal_identity(self) -> None:
         plan = read_json(PROJECT / "repo-plan.json")
@@ -68,14 +68,12 @@ class ProjectContractTests(unittest.TestCase):
         profile = read_json(PROJECT / "repo-profile.json")
         self.assertEqual(profile["repo_authority"]["repo_objective"], "../repo-goal.json")
         self.assertEqual(profile["repo_default_flow"], ["inspect", "run", "settle", "deliver"])
-        self.assertEqual(profile["repo_repair_flow"], ["run", "settle"])
-        self.assertEqual(profile["repo_recovery_flow"], ["handoff", "run"])
         self.assertTrue(profile["repo_rules"]["repo_one_next_action"])
 
-    def test_risk_profiles_reference_only_declared_workflows(self) -> None:
+    def test_risk_profiles_reference_the_single_operation_contract(self) -> None:
         profiles = read_json(PROJECT / "repo-risk-profiles.json")["repo_profiles"]
-        declared = {path.name.removeprefix("repo_") for path in WORKFLOWS.iterdir() if path.is_dir()}
-        self.assertEqual({"orient", "implement", "verify", "challenge", "deliver", "repair", "recover"}, declared)
+        operations = read_json(WORKFLOWS / "repo-operations.json")
+        self.assertEqual(operations["repo_public_operations"], ["inspect", "run", "handoff", "settle", "replan", "deliver"])
         for profile in profiles.values():
             self.assertIn("repo_required_checks", profile)
             self.assertIn("repo_challenge", profile)
@@ -96,39 +94,20 @@ class ProjectContractTests(unittest.TestCase):
         paths = [
             ROOT / "repo-manifest.json",
             PROJECT / "repo-profile.json",
-            ROOT / "repo_schemas" / "repo-state.schema.json",
             ROOT / "repo_adapters" / "repo-contract.json",
-            *sorted((ROOT / "repo_workflows").glob("*/repo-contract.json")),
+            WORKFLOWS / "repo-operations.json",
         ]
         for path in paths:
             self.assertIsNone(legacy.search(path.read_text(encoding="utf-8")), path)
 
 
 class WorkflowContractTests(unittest.TestCase):
-    def test_each_workflow_has_one_purpose_and_one_next_action_per_outcome(self) -> None:
-        expected = {"orient", "implement", "verify", "challenge", "deliver", "repair", "recover"}
-        for workflow_id in expected:
-            contract = read_json(WORKFLOWS / f"repo_{workflow_id}" / "repo-contract.json")
-            self.assertEqual(contract["repo_id"], workflow_id)
-            self.assertTrue(contract["repo_purpose"])
-            outcomes = [value for key, value in contract.items() if key in {"repo_next", "repo_pass", "repo_repair", "repo_blocked", "repo_resume"}]
-            self.assertTrue(outcomes, workflow_id)
-            for outcome in outcomes:
-                self.assertIsInstance(outcome["repo_next_action"], str)
-                self.assertTrue(outcome["repo_next_action"])
-
-    def test_public_workflow_order_is_unambiguous(self) -> None:
-        expected_actions = {
-            "orient": "start-implementation",
-            "implement": "run-declared-checks",
-            "verify": "run-quality-challenge",
-            "challenge": "create-delivery",
-        }
-        for current, expected_action in expected_actions.items():
-            contract = read_json(WORKFLOWS / f"repo_{current}" / "repo-contract.json")
-            next_actions = [value["repo_next_action"] for key, value in contract.items() if key in {"repo_next", "repo_pass"}]
-            self.assertTrue(next_actions, current)
-            self.assertIn(expected_action, next_actions)
+    def test_single_operation_contract_is_complete(self) -> None:
+        contract = read_json(WORKFLOWS / "repo-operations.json")
+        self.assertEqual(contract["repo_id"], "operations")
+        self.assertEqual(contract["repo_public_operations"], ["inspect", "run", "handoff", "settle", "replan", "deliver"])
+        self.assertEqual(contract["repo_lifecycle"], ["ready", "implementing", "checking", "blocked", "delivered"])
+        self.assertTrue(contract["repo_rules"])
 
 
 if __name__ == "__main__":

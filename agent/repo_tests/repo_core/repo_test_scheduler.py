@@ -17,6 +17,8 @@ from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_git_guard import repo_snapshot
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
+from agent.repo_engine.repo_context import RepoCheckSpec
+from agent.repo_engine.repo_executor import execute_repo_attempt
 
 
 class SchedulerTests(unittest.TestCase):
@@ -34,9 +36,9 @@ class SchedulerTests(unittest.TestCase):
             "repo_initiative": "initiative-test",
             "repo_work_item": "work-item-test",
             "repo_tasks": [
-                {"repo_id": "parent", "repo_title": "Parent", "repo_description": "", "repo_depends_on": [], "repo_status": "planned", "repo_task_kind": "coordination", "repo_parent_task_id": None, "repo_candidate_group_id": None, "repo_priority": 0, "repo_required_capabilities": [], "repo_acceptance": []},
-                {"repo_id": "child-a", "repo_title": "A", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 5, "repo_required_capabilities": ["gpu"], "repo_acceptance": ["check-a"]},
-                {"repo_id": "child-b", "repo_title": "B", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 1, "repo_required_capabilities": ["cpu"], "repo_acceptance": ["check-b"]},
+                {"repo_id": "parent", "repo_title": "Parent", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "coordination", "repo_parent_task_id": None, "repo_candidate_group_id": None, "repo_priority": 0, "repo_required_capabilities": [], "repo_acceptance": []},
+                {"repo_id": "child-a", "repo_title": "A", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 5, "repo_required_capabilities": ["gpu"], "repo_acceptance": ["check:check-a"]},
+                {"repo_id": "child-b", "repo_title": "B", "repo_description": "", "repo_depends_on": [], "repo_status": "ready", "repo_task_kind": "execution", "repo_parent_task_id": "parent", "repo_candidate_group_id": "group-a", "repo_priority": 1, "repo_required_capabilities": ["cpu"], "repo_acceptance": ["check:check-b"]},
             ],
         }
         plan_path = self.root / "agent" / "repo_project" / "repo-plan.json"
@@ -75,6 +77,22 @@ class SchedulerTests(unittest.TestCase):
         second = self.scheduler.claim(repo_agent_id="agent-cpu")
         self.assertEqual(second["repo_task_id"], "child-b")
         self.assertNotEqual(first["repo_workspace_path"], second["repo_workspace_path"])
+
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_claimed_attempt_executes_checks_and_closes_leaf(self, run_check) -> None:
+        run_check.return_value = subprocess.CompletedProcess(["python3"], 0, "ok\n", "")
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        execution = execute_repo_attempt(
+            self.scheduler,
+            claim,
+            repo_agent_id="agent-gpu",
+            checks=(RepoCheckSpec("check-a", ("python3", "-c", "pass")),),
+        )
+        self.assertEqual(execution.repo_status, "delivered")
+        self.assertEqual(execution.repo_execution.repo_evidence.repo_passed, True)
+        task = next(item for item in self.scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
+        self.assertEqual(task["repo_status"], "delivered")
+        self.assertEqual(run_check.call_count, 1)
 
     def test_handoff_reuses_complete_context(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")

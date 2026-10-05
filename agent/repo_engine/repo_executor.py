@@ -5,12 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 from .repo_context import RepoCheckSpec
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
 from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
 from .repo_git_guard import repo_snapshot
+
+if TYPE_CHECKING:
+    from .repo_scheduler import RepoScheduler
 
 
 @dataclass(frozen=True)
@@ -18,14 +21,28 @@ class RepoExecutionResult:
     repo_task_id: str
     repo_environment: RepoEnvironmentSpec
     repo_evidence: RepoEvidenceBundle
-    repo_run_path: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "repo_task_id": self.repo_task_id,
             "repo_environment": self.repo_environment.to_dict(),
             "repo_evidence": self.repo_evidence.to_dict(),
-            "repo_run_path": self.repo_run_path,
+        }
+
+
+@dataclass(frozen=True)
+class RepoAttemptExecutionResult:
+    """The execution boundary between a scheduler claim and lifecycle sync."""
+
+    repo_execution: RepoExecutionResult
+    repo_progress: Mapping[str, Any]
+    repo_status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_execution": self.repo_execution.to_dict(),
+            "repo_progress": dict(self.repo_progress),
+            "repo_status": self.repo_status,
         }
 
 
@@ -70,15 +87,59 @@ def execute_repo_leaf(
     bundle = bind_repo_success_conditions_to_evidence(bundle, success_conditions or task.get("repo_acceptance", []))
     evidence_path = root_path / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
     _write_json(evidence_path, bundle.to_dict())
-    run_path = root_path / "agent" / "repo_tmp" / "harness" / "repo-run.json"
-    _write_json(run_path, {
-        "repo_task_id": task.get("repo_id"), "repo_phase": "checking",
-        "repo_next_action": "challenge" if bundle.repo_passed else "repair",
-        "repo_evidence_digest": bundle.repo_digest,
-        **environment.to_dict(), "repo_base_revision": bundle.repo_base_revision,
-        "repo_current_head": bundle.repo_head_revision,
-    })
-    return RepoExecutionResult(str(task.get("repo_id")), environment, bundle, str(run_path))
+    return RepoExecutionResult(str(task.get("repo_id")), environment, bundle)
 
 
-__all__ = ["RepoExecutionResult", "execute_repo_leaf"]
+def execute_repo_attempt(
+    scheduler: "RepoScheduler",
+    claim: Mapping[str, Any],
+    *,
+    repo_agent_id: str,
+    checks: Sequence[RepoCheckSpec],
+) -> RepoAttemptExecutionResult:
+    """Execute one claimed leaf and synchronize its real evidence with the scheduler.
+
+    This is deliberately the only bridge from command execution to scheduler
+    progress.  Callers provide a claim returned by ``RepoScheduler.claim``;
+    commit, evidence digest and environment identity are read from the actual
+    worktree and persisted evidence.
+    """
+
+    if not checks:
+        raise ValueError("an execution attempt requires at least one check")
+    execution = execute_repo_leaf(
+        claim["repo_workspace_path"],
+        claim["repo_task"],
+        checks,
+        repo_base_revision=claim.get("repo_base_revision"),
+    )
+    passed = execution.repo_evidence.repo_passed
+    progress = scheduler.progress(
+        repo_agent_id=repo_agent_id,
+        repo_lease_id=claim["repo_lease_id"],
+        repo_phase="checking" if passed else "implementing",
+        repo_next_action="settle" if passed else "run",
+        repo_acceptance_passed=passed,
+        repo_evidence_digest=execution.repo_evidence.repo_digest,
+        repo_evidence_completeness=sum(item.repo_status == "passed" for item in execution.repo_evidence.repo_results),
+        repo_blocking_findings=0 if passed else 1,
+    )
+    if passed:
+        scheduler.sync_lifecycle(
+            repo_agent_id=repo_agent_id,
+            repo_lease_id=claim["repo_lease_id"],
+            repo_task_id=claim["repo_task_id"],
+            repo_status="checking",
+            repo_commit=execution.repo_evidence.repo_head_revision,
+        )
+        scheduler.sync_lifecycle(
+            repo_agent_id=repo_agent_id,
+            repo_lease_id=claim["repo_lease_id"],
+            repo_task_id=claim["repo_task_id"],
+            repo_status="delivered",
+            repo_commit=execution.repo_evidence.repo_head_revision,
+        )
+    return RepoAttemptExecutionResult(execution, progress, "delivered" if passed else "implementing")
+
+
+__all__ = ["RepoAttemptExecutionResult", "RepoExecutionResult", "execute_repo_attempt", "execute_repo_leaf"]

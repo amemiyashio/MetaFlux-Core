@@ -16,7 +16,6 @@
     "agent/repo_schemas/repo-scheduler-proposal.schema.json"
     ,"agent/repo_schemas/repo-scheduler-mutation.schema.json"
     ,"agent/repo_schemas/repo-environment.schema.json"
-    ,"agent/repo_schemas/repo-run.schema.json"
   ],
   "repo_flows": ["inspect", "run", "handoff", "settle", "deliver", "replan"],
   "repo_states": ["ready", "implementing", "checking", "blocked", "delivered"],

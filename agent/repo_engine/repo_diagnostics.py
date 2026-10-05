@@ -122,15 +122,15 @@ def repo_blocking_findings(findings: Iterable[RepoFinding]) -> list[RepoFinding]
 
 def repo_next_action(repo_status: str, findings: Iterable[RepoFinding] = (), repo_blockers: Iterable[str] = (), repo_challenge_complete: bool = False) -> str:
     if repo_status == "ready":
-        return "start-implementation"
+        return "run"
     if repo_status == "implementing":
-        return "run-repo_checks"
+        return "run"
     if repo_status == "checking":
         if list(repo_blockers) or repo_blocking_findings(findings):
-            return "repair-findings"
-        return "deliver" if repo_challenge_complete else "challenge"
+            return "run"
+        return "settle"
     if repo_status == "blocked":
-        return "resolve-repo_blockers"
+        return "handoff"
     if repo_status == "delivered":
         return "done"
     raise ValueError(f"unknown work state: {repo_status}")

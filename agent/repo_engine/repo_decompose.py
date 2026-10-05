@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Any, Mapping
 
+from .repo_environment import resolve_repo_environment, run_repo_in_environment
 from .repo_plan import RepoPlanError, _topological_order, _task_map, repo_plan_add_task, repo_plan_update_task
 
 
@@ -66,6 +69,17 @@ def validate_repo_plan_patch(plan: Mapping[str, Any], patch: RepoPlanPatch) -> N
         if task.get("repo_parent_task_id") in remove_ids:
             raise RepoDecompositionError(f"cannot remove parent of existing task: {task_id}")
     additions = [dict(item) for item in patch.repo_add_tasks]
+    for item in additions:
+        item.setdefault("repo_depends_on", [])
+        item.setdefault("repo_task_kind", "execution")
+        item.setdefault("repo_candidate_group_id", None)
+        item.setdefault("repo_priority", 0)
+        item.setdefault("repo_required_capabilities", [])
+        item.setdefault("repo_description", item.get("repo_title", item.get("repo_id", "")))
+        item.setdefault("repo_owner", parent.get("repo_owner", "project"))
+        item.setdefault("repo_risk", parent.get("repo_risk", "component"))
+        item.setdefault("repo_shell_profile", None)
+        item.setdefault("repo_checks", [])
     ids = [item.get("repo_id") for item in additions]
     if any(not isinstance(item, str) or not item.strip() for item in ids):
         raise RepoDecompositionError("every decomposed task needs a repo_id")
@@ -150,6 +164,7 @@ def apply_repo_plan_patch(plan: dict[str, Any], patch: RepoPlanPatch) -> dict[st
                 repo_acceptance=list(values.get("repo_acceptance", [])), repo_outcome=values.get("repo_outcome"),
                 repo_scope=list(values.get("repo_scope", [])), repo_owner=values.get("repo_owner", "project"),
                 repo_risk=values.get("repo_risk", "component"), repo_shell_profile=values.get("repo_shell_profile"),
+                repo_checks=list(values.get("repo_checks", [])),
             )
     for item in patch.repo_update_tasks:
         values = dict(item)
@@ -179,4 +194,61 @@ def decompose_repo_task(plan: Mapping[str, Any], *, repo_parent_task_id: str, re
     return patch
 
 
-__all__ = ["RepoDecompositionError", "RepoPlanPatch", "apply_repo_plan_patch", "decompose_repo_task", "validate_repo_plan_patch"]
+def run_repo_decomposer(
+    root: str | Path,
+    plan: Mapping[str, Any],
+    *,
+    repo_parent_task_id: str,
+    repo_command: tuple[str, ...],
+    repo_goal: Mapping[str, Any] | None = None,
+    repo_timeout: int = 300,
+) -> RepoPlanPatch:
+    """Ask a project planner for a patch, then validate its shape locally.
+
+    The planner is a stateless Nix command. It receives the current parent,
+    plan, and optional goal as JSON on stdin and must emit one ``RepoPlanPatch``
+    object on stdout. It never writes the plan directly; the scheduler remains
+    the only mutation path.
+    """
+
+    tasks = _task_map(plan)
+    parent = tasks.get(repo_parent_task_id)
+    if parent is None or parent.get("repo_task_kind") != "coordination":
+        raise RepoDecompositionError("planner parent must be an existing coordination task")
+    if not repo_command or not all(isinstance(item, str) and item for item in repo_command):
+        raise RepoDecompositionError("planner command must be a non-empty argv")
+    environment = resolve_repo_environment(root, parent)
+    request = {
+        "repo_parent_task": dict(parent),
+        "repo_plan": dict(plan),
+        "repo_goal": dict(repo_goal or {}),
+    }
+    completed = run_repo_in_environment(
+        root,
+        environment,
+        repo_command,
+        timeout=repo_timeout,
+        input_text=json.dumps(request, sort_keys=True),
+    )
+    if completed.returncode != 0:
+        raise RepoDecompositionError(
+            f"planner command failed ({completed.returncode}): {(completed.stderr or completed.stdout).strip()}"
+        )
+    try:
+        document = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise RepoDecompositionError(f"planner output is not valid JSON: {error}") from error
+    if not isinstance(document, Mapping):
+        raise RepoDecompositionError("planner output must be a JSON object")
+    patch = RepoPlanPatch(
+        repo_parent_task_id=str(document.get("repo_parent_task_id", repo_parent_task_id)),
+        repo_add_tasks=tuple(document.get("repo_add_tasks", [])),
+        repo_update_tasks=tuple(document.get("repo_update_tasks", [])),
+        repo_remove_task_ids=tuple(document.get("repo_remove_task_ids", [])),
+        repo_reason=str(document.get("repo_reason", "planner decomposition")),
+    )
+    validate_repo_plan_patch(plan, patch)
+    return patch
+
+
+__all__ = ["RepoDecompositionError", "RepoPlanPatch", "apply_repo_plan_patch", "decompose_repo_task", "run_repo_decomposer", "validate_repo_plan_patch"]

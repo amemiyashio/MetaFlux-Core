@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
-import shlex
 from typing import Any, Iterable, Mapping, TextIO
 
 
@@ -97,9 +96,8 @@ REPO_EVENT_ALIASES = {
 }
 
 REPO_INSPECT_EVENTS = frozenset({"session-start", "resume", "compact", "subagent-start"})
-REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "next", "check", "repair", "scheduler", "run", "handoff", "settle", "replan"})
-REPO_VALID_RISKS = frozenset({"maintenance", "component", "cross-component", "performance", "release"})
-REPO_VALID_PUBLICATIONS = frozenset({"local", "commit", "publish"})
+REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "run", "handoff", "settle", "replan", "deliver"})
+REPO_REMOVED_EVENT_COMMANDS = frozenset({"start", "next", "check", "challenge", "repair", "recover", "scheduler"})
 
 
 class RepoAdapterRuntimeError(ValueError):
@@ -212,7 +210,7 @@ class RepoAdapterRuntime:
     @staticmethod
     def _validate_required(repo_event: str, payload: Mapping[str, Any]) -> None:
         requirements: dict[str, tuple[tuple[str, ...], str]] = {
-            "task-request": (("objective",), "objective"),
+            "task-request": (("task_id", "repo_task_id"), "task_id"),
             "tool-call": (("command_or_tool", "command", "tool"), "command_or_tool"),
             "tool-result": (("exit_status", "exit_code", "status"), "exit_status"),
             "challenge-request": (("evidence_bundle", "evidence", "metadata"), "evidence_bundle"),
@@ -226,34 +224,20 @@ class RepoAdapterRuntime:
         if not any(key in payload for key in aliases):
             raise RepoAdapterRuntimeError(f"{repo_event} requires payload.{label}")
 
-    def _start_args(self, payload: Mapping[str, Any]) -> list[str]:
-        objective = payload.get("objective")
-        if not isinstance(objective, str) or not objective.strip():
-            raise RepoAdapterRuntimeError("task-request requires a non-empty payload.objective")
-        args = ["start", "--repo-objective", objective]
-        for field, flag in (("scope", "--repo-scope"), ("success_conditions", "--success-condition"), ("checks", "--check"), ("checkers", "--checker")):
-            for value in _string_values(payload.get(field)):
-                args.extend((flag, value))
-        owner = payload.get("owner")
-        if isinstance(owner, str) and owner.strip():
-            args.extend(("--repo-owner", owner))
-        risk = payload.get("risk")
-        if risk in REPO_VALID_RISKS:
-            args.extend(("--repo-risk", str(risk)))
-        shell_profile = payload.get("repo_shell_profile", payload.get("shell_profile"))
-        if isinstance(shell_profile, str) and shell_profile.strip():
-            args.extend(("--repo-shell-profile", shell_profile.strip()))
-        publication = payload.get("publication")
-        if publication in REPO_VALID_PUBLICATIONS:
-            args.extend(("--repo-publication", str(publication)))
-        task_id = payload.get("task_id")
-        if isinstance(task_id, str) and task_id.strip():
-            args.extend(("--repo-task-id", task_id))
-        publish_transport = payload.get("publish_transport")
-        if isinstance(publish_transport, str) and publish_transport.strip():
-            args.extend(("--publish-transport", publish_transport))
-        if payload.get("replace") is True:
-            args.append("--replace")
+    def _run_args(self, payload: Mapping[str, Any], request_id: str) -> list[str]:
+        task_id = payload.get("task_id", payload.get("repo_task_id"))
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise RepoAdapterRuntimeError("task-request requires payload.task_id")
+        args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", request_id, "--repo-task-id", task_id]
+        agent_id = payload.get("repo_agent_id", payload.get("agent_id"))
+        if isinstance(agent_id, str) and agent_id.strip():
+            args.extend(("--repo-agent-id", agent_id))
+        for value in _string_values(payload.get("repo_capabilities", payload.get("capabilities"))):
+            args.extend(("--repo-capability", value))
+        if payload.get("repo_execute") is True or payload.get("execute") is True:
+            args.append("--repo-execute")
+        for value in _string_values(payload.get("repo_check", payload.get("repo_checks"))):
+            args.extend(("--repo-check", value))
         return args
 
     def _event_args(self, event: RepoNormalizedEvent) -> list[str]:
@@ -261,72 +245,41 @@ class RepoAdapterRuntime:
         if event.repo_event in REPO_INSPECT_EVENTS:
             return ["inspect"]
         if event.repo_event == "task-request":
-            return self._start_args(payload)
+            return self._run_args(payload, event.repo_request_id)
         if event.repo_event in {"tool-call", "tool-result"}:
             requested = _first_value(payload, "harness_command", "agentctl_command", "command")
-            if isinstance(requested, str) and requested.startswith("scheduler "):
-                return shlex.split(requested)
-            if requested == "scheduler":
-                scheduler_command = payload.get("scheduler_command")
-                if not isinstance(scheduler_command, str) or not scheduler_command.strip():
-                    return ["scheduler", "inspect"]
-                args = ["scheduler", scheduler_command]
-                for key, flag in (
-                    ("repo_agent_id", "--repo-agent-id"),
-                    ("repo_adapter", "--repo-adapter"),
-                    ("repo_session_id", "--repo-session-id"),
-                    ("repo_lease_id", "--repo-lease-id"),
-                    ("repo_task_id", "--repo-task-id"),
-                    ("repo_parent_task_id", "--repo-parent-task-id"),
-                    ("repo_candidate_group_id", "--repo-candidate-group-id"),
-                    ("repo_reason", "--repo-reason"),
-                    ("repo_phase", "--repo-phase"),
-                    ("repo_next_action", "--repo-next-action"),
-                    ("repo_commit", "--repo-commit"),
-                    ("repo_evidence_digest", "--repo-evidence-digest"),
-                    ("repo_snapshot", "--repo-snapshot"),
-                    ("repo_title", "--repo-title"),
-                    ("repo_description", "--repo-description"),
-                    ("repo_owner", "--repo-owner"),
-                    ("repo_risk", "--repo-risk"),
-                    ("repo_shell_profile", "--repo-shell-profile"),
-                ):
-                    value = payload.get(key)
-                    if value is not None:
-                        args.extend((flag, json.dumps(value, sort_keys=True) if isinstance(value, Mapping) else str(value)))
-                for value in _string_values(payload.get("repo_capabilities")):
-                    args.extend(("--repo-capability", value))
-                for value in _string_values(payload.get("repo_required_capabilities")):
-                    args.extend(("--repo-required-capability", value))
-                for value in _string_values(payload.get("repo_acceptance")):
-                    args.extend(("--repo-acceptance", value))
-                for value in _string_values(payload.get("repo_depends_on")):
-                    args.extend(("--repo-depends-on", value))
-                for value in _string_values(payload.get("repo_scope")):
-                    args.extend(("--repo-scope", value))
-                if payload.get("repo_acceptance_passed") is True:
-                    args.append("--repo-acceptance-passed")
-                if payload.get("repo_acceptance_passed") is False:
-                    args.append("--repo-acceptance-failed")
-                return args
+            if requested in REPO_REMOVED_EVENT_COMMANDS:
+                raise RepoAdapterRuntimeError(f"removed project operation: {requested}")
             if requested in REPO_ALLOWED_EVENT_COMMANDS:
                 return [str(requested)]
             return ["inspect"]
         if event.repo_event == "challenge-request":
-            args = ["challenge"]
-            for value in _string_values(payload.get("checkers", payload.get("checker"))):
-                args.extend(("--checker", value))
-            metadata = payload.get("metadata")
-            if isinstance(metadata, Mapping):
-                args.extend(("--repo-metadata", json.dumps(dict(metadata), sort_keys=True, separators=(",", ":"))))
-            for finding in payload.get("findings", []):
-                if isinstance(finding, Mapping):
-                    args.extend(("--finding", json.dumps(dict(finding), sort_keys=True, separators=(",", ":"))))
+            args = ["settle"]
+            for key, flag in (("repo_candidate_group_id", "--repo-candidate-group-id"), ("repo_parent_task_id", "--repo-parent-task-id"), ("repo_winner_task_id", "--repo-winner-task-id")):
+                value = payload.get(key)
+                if value is not None:
+                    args.extend((flag, str(value)))
+            for value in _string_values(payload.get("repo_check", payload.get("repo_checks"))):
+                args.extend(("--repo-check", value))
             return args
         if event.repo_event == "delivery-request":
             return ["deliver"]
         if event.repo_event == "run-request":
-            return ["run"]
+            args = ["run", "--repo-adapter", self.repo_adapter, "--repo-session-id", event.repo_request_id]
+            for key, flag in (
+                ("repo_agent_id", "--repo-agent-id"),
+                ("repo_task_id", "--repo-task-id"),
+            ):
+                value = payload.get(key)
+                if value is not None:
+                    args.extend((flag, str(value)))
+            for value in _string_values(payload.get("repo_capabilities", payload.get("capabilities"))):
+                args.extend(("--repo-capability", value))
+            if payload.get("repo_execute") is True or payload.get("execute") is True:
+                args.append("--repo-execute")
+            for value in _string_values(payload.get("repo_check", payload.get("repo_checks"))):
+                args.extend(("--repo-check", value))
+            return args
         if event.repo_event == "handoff-request":
             args = ["handoff"]
             for key, flag in (("repo_agent_id", "--repo-agent-id"), ("repo_lease_id", "--repo-lease-id"), ("reason", "--repo-reason")):
@@ -349,17 +302,14 @@ class RepoAdapterRuntime:
                 raise RepoAdapterRuntimeError("replan-request requires payload.repo_patch")
             return ["replan", "--repo-patch", json.dumps(patch, sort_keys=True) if isinstance(patch, Mapping) else str(patch)]
         if event.repo_event == "repair-request":
-            args = ["repair"]
-            reason = _first_value(payload, "reason", "message")
-            if reason is not None:
-                args.extend(("--reason", str(reason)))
-            return args
+            return self._run_args(payload, event.repo_request_id)
         if event.repo_event in {"interrupted", "error"}:
             reason = _first_value(payload, "reason", "message", "error")
-            args = ["recover", "--reason", str(reason)]
-            if payload.get("keep_blocked") is True:
-                args.append("--keep-blocked")
-            return args
+            agent_id = payload.get("repo_agent_id", payload.get("agent_id"))
+            lease_id = payload.get("repo_lease_id", payload.get("lease_id"))
+            if not agent_id or not lease_id:
+                return ["inspect"]
+            return ["handoff", "--repo-agent-id", str(agent_id), "--repo-lease-id", str(lease_id), "--repo-reason", str(reason or "interrupted")]
         raise RepoAdapterRuntimeError(f"no command mapping for {event.repo_event}")
 
     def _invoke(self, args: list[str]) -> tuple[int, dict[str, Any], str]:
@@ -379,30 +329,32 @@ class RepoAdapterRuntime:
         return code, result, errors.getvalue().strip()
 
     def _ensure_plan_task(self, payload: Mapping[str, Any]) -> None:
-        """Materialize an external task request in the canonical plan before start."""
+        """Apply an optional plan mutation before running the requested leaf."""
 
-        task_id = payload.get("task_id")
-        objective = payload.get("objective")
-        if not isinstance(task_id, str) or not task_id.strip() or not isinstance(objective, str) or not objective.strip():
+        parent_id = payload.get("repo_parent_task_id", payload.get("parent_task_id"))
+        planner_command = payload.get("repo_decompose_command", payload.get("decompose_command"))
+        if isinstance(parent_id, str) and parent_id.strip() and isinstance(planner_command, str) and planner_command.strip():
+            code, result, stderr = self._invoke([
+                "replan",
+                "--repo-decompose-command", planner_command,
+                "--repo-parent-task-id", parent_id,
+            ])
+            if code:
+                detail = result.get("repo_blockers") or [stderr or "planner decomposition failed"]
+                raise RepoAdapterRuntimeError(str(detail[0]))
             return
-        from agent.repo_engine.repo_plan import load_repo_plan, repo_plan_view
+        patch = payload.get("repo_plan_patch", payload.get("plan_patch"))
+        if isinstance(parent_id, str) and parent_id.strip() and patch is not None:
+            code, result, stderr = self._invoke([
+                "replan",
+                "--repo-patch", json.dumps(patch, sort_keys=True) if isinstance(patch, Mapping) else str(patch),
+            ])
+            if code:
+                detail = result.get("repo_blockers") or [stderr or "plan decomposition failed"]
+                raise RepoAdapterRuntimeError(str(detail[0]))
+            return
 
-        plan = load_repo_plan(self.root)
-        if any(task.get("repo_id") == task_id for task in repo_plan_view(plan)["repo_tasks"]):
-            return
-        code, result, stderr = self._invoke(
-            [
-                "plan",
-                "add",
-                "--repo-task-id",
-                task_id,
-                "--repo-title",
-                objective,
-            ]
-        )
-        if code:
-            detail = result.get("repo_blockers") or [stderr or "plan task creation failed"]
-            raise RepoAdapterRuntimeError(str(detail[0]))
+        return
 
     @staticmethod
     def _diagnostics(code: int, result: Mapping[str, Any], stderr: str) -> list[str]:

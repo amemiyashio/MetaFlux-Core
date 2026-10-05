@@ -105,10 +105,11 @@ def run_repo_in_environment(
     command: Sequence[str],
     *,
     timeout: int = 300,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         repo_nix_command(spec, command), cwd=Path(root), capture_output=True,
-        text=True, timeout=timeout, check=False,
+        text=True, timeout=timeout, input=input_text, check=False,
     )
 
 

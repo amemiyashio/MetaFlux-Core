@@ -35,6 +35,20 @@
         "repo_owner": {"type": "string", "minLength": 1},
         "repo_risk": {"enum": ["maintenance", "component", "cross-component", "performance", "release"]},
         "repo_shell_profile": {"type": ["string", "null"]},
+        "repo_checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["repo_id", "repo_argv"],
+            "properties": {
+              "repo_id": {"type": "string", "minLength": 1},
+              "repo_argv": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+              "repo_timeout_seconds": {"type": "integer", "minimum": 1},
+              "repo_optional": {"type": "boolean"}
+            }
+          }
+        },
         "repo_next_action": {"type": "string"},
         "repo_decomposition_error": {"type": "string", "minLength": 1}
       }

@@ -24,8 +24,6 @@
     "toolchains": "toolchains/"
   },
   "repo_default_flow": ["inspect", "run", "settle", "deliver"],
-  "repo_repair_flow": ["run", "settle"],
-  "repo_recovery_flow": ["handoff", "run"],
   "repo_state_vocabulary": [
     "ready",
     "implementing",
