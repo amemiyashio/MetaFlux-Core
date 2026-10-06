@@ -21,6 +21,7 @@ if __package__ in {None, ""}:
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
+from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writable_path
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
 from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_scheduler_plan import repo_scheduler_decompose
@@ -45,7 +46,7 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _root(args: argparse.Namespace) -> Path:
-    return Path(args.root).resolve() if args.root else Path(__file__).resolve().parents[2]
+    return repo_writable_path(args.root) if args.root else Path(__file__).resolve().parents[2]
 
 
 
@@ -332,7 +333,6 @@ def _normalise_args(argv: list[str] | None) -> list[str] | None:
 def repo_main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(_normalise_args(argv))
-    root = _root(args)
     commands = {
         "inspect": lambda: _cmd_inspect(root, detail=args.detail),
         "run": lambda: _cmd_run(root, args),
@@ -343,6 +343,7 @@ def repo_main(argv: list[str] | None = None) -> int:
     }
     mutating = args.command != "inspect"
     try:
+        root = _root(args)
         with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
             document = commands[args.command]()
             if mutating:
@@ -355,4 +356,5 @@ def repo_main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
     raise SystemExit(repo_main())

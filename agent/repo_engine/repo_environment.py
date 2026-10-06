@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
+from .repo_write_boundary import repo_boundary_command
 
 
 REPO_NIX_PROFILES = (
@@ -122,6 +123,7 @@ def repo_nix_command(root: str | Path, spec: RepoEnvironmentSpec, command: Seque
     return [
         "nix", "develop", f"git+{Path(root).resolve().as_uri()}?rev={spec.repo_flake_revision}#{spec.repo_shell_profile}",
         "--ignore-environment", "--keep", "HOME", "--keep", "USER",
+        "--keep", "TMPDIR", "--keep", "TMP", "--keep", "TEMP", "--keep", "XDG_CACHE_HOME",
         "--command", *command,
     ]
 
@@ -136,7 +138,7 @@ def run_repo_in_environment(
 ) -> subprocess.CompletedProcess[str]:
     validate_repo_environment(root, spec)
     return subprocess.run(
-        repo_nix_command(root, spec, command), cwd=Path(root), capture_output=True,
+        repo_boundary_command(repo_nix_command(root, spec, command), cwd=root), cwd=Path(root), capture_output=True,
         text=True, timeout=timeout, input=input_text, check=False,
     )
 

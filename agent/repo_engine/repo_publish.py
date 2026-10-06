@@ -18,6 +18,7 @@ import subprocess
 from typing import Any, Mapping
 
 from .repo_delivery import RepoDeliveryIdentity
+from .repo_write_boundary import repo_boundary_command, repo_writable_path
 
 
 class RepoPublishError(RuntimeError):
@@ -192,7 +193,7 @@ def _recorded_receipt(root: Path, candidate: RepoDeliveryIdentity, transport: Re
     }
     if transport.repo_record_path:
         path = _relative_path(root, transport.repo_record_path, "publish transport repo_record_path")
-        tmp_root = (root / "agent" / "repo_tmp").resolve()
+        tmp_root = repo_writable_path(root / "agent" / "repo_tmp", root=root)
         if not path.resolve().is_relative_to(tmp_root):
             raise RepoPublishError("recorded publish transport record_path must stay under agent/repo_tmp")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,11 +202,12 @@ def _recorded_receipt(root: Path, candidate: RepoDeliveryIdentity, transport: Re
     return receipt
 
 
-def _argv_receipt(candidate: RepoDeliveryIdentity, transport: RepoPublishTransport) -> Mapping[str, Any]:
+def _argv_receipt(candidate: RepoDeliveryIdentity, transport: RepoPublishTransport, root: Path) -> Mapping[str, Any]:
     payload = json.dumps(_request(candidate, transport), sort_keys=True, separators=(",", ":"))
     try:
         result = subprocess.run(
-            list(transport.repo_argv),
+            repo_boundary_command(transport.repo_argv, cwd=root),
+            cwd=root,
             input=payload,
             capture_output=True,
             text=True,
@@ -269,7 +271,7 @@ def invoke_repo_transport(root: Path, candidate: RepoDeliveryIdentity, transport
         return _recorded_receipt(root, candidate, transport)
     if transport.repo_kind == "git":
         return _git_receipt(root, candidate, transport)
-    return _argv_receipt(candidate, transport)
+    return _argv_receipt(candidate, transport, root)
 
 
 def verify_repo_receipt(candidate: RepoDeliveryIdentity, transport: RepoPublishTransport, receipt: Mapping[str, Any]) -> dict[str, Any]:

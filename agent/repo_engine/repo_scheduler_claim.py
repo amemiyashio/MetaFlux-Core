@@ -33,7 +33,7 @@ def _create_worktree(scheduler, task_id: str, attempt_id: str, *, base_revision:
 
 
 def _write_context(scheduler, workspace: Path, values: Mapping[str, Any]) -> None:
-    context = workspace / "agent" / "repo_tmp" / "harness" / "repo-scheduler.json"
+    context = _assert_repo_tmp_path(scheduler, workspace / "agent" / "repo_tmp" / "harness" / "repo-scheduler.json")
     context.parent.mkdir(parents=True, exist_ok=True)
     context.write_text(json.dumps(dict(values), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -148,7 +148,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
             created_workspace = True
         else:
-            workspace, branch = Path(prior["repo_workspace_path"]), prior["repo_branch"]
+            workspace, branch = _assert_repo_tmp_path(scheduler, Path(prior["repo_workspace_path"])), prior["repo_branch"]
             if not workspace.exists():
                 workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
                 created_workspace = True
@@ -206,7 +206,7 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
         ).fetchone()
         if attempt is None:
             raise RepoSchedulerError(f"attempt not found for lease: {repo_lease_id}")
-        workspace = Path(attempt["repo_workspace_path"])
+        workspace = _assert_repo_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
         if not workspace.is_dir():
             raise RepoSchedulerError(f"attempt worktree is missing: {workspace}")
         plan = repo_plan_view(load_repo_plan(scheduler.root))
@@ -266,7 +266,7 @@ def _cleanup_attempt(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:
             parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == parent_id), None) if parent_id else None
             if not parent or parent.get("repo_status") != "delivered":
                 raise RepoSchedulerError("selected candidate worktree must be retained for guarded integration")
-        workspace = Path(attempt["repo_workspace_path"])
+        workspace = _assert_repo_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
         status = subprocess.run(["git", "status", "--porcelain"], cwd=workspace, capture_output=True, text=True, check=False)
         if status.returncode != 0:
             raise RepoSchedulerError(f"could not inspect worktree: {status.stderr.strip()}")

@@ -10,6 +10,7 @@ from typing import Any, Mapping
 
 from .repo_context import RepoCheckSpec, RepoContextError
 from .repo_lifecycle import REPO_LIFECYCLE_STATUSES
+from .repo_write_boundary import repo_writable_path
 
 REPO_PLAN_RELATIVE_PATH = "agent/repo_project/repo-plan.json"
 REPO_PLAN_STATUSES = REPO_LIFECYCLE_STATUSES
@@ -39,7 +40,8 @@ def _scheduling_dependencies(tasks: Mapping[str, Mapping[str, Any]], task_id: st
 
 
 def repo_plan_path(root: str | Path) -> Path:
-    return Path(root) / REPO_PLAN_RELATIVE_PATH
+    root_path = repo_writable_path(root)
+    return repo_writable_path(root_path / REPO_PLAN_RELATIVE_PATH, root=root_path)
 
 
 def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:

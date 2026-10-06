@@ -15,6 +15,7 @@ from .repo_challenge import RepoChallengeResult, challenge_repo_task
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
 from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
 from .repo_git_guard import repo_snapshot, repo_task_changed_paths
+from .repo_write_boundary import repo_boundary_command, repo_writable_path
 
 if TYPE_CHECKING:
     from .repo_scheduler import RepoScheduler
@@ -53,6 +54,7 @@ class RepoAttemptExecutionResult:
 
 
 def _write_json(path: Path, value: Any) -> None:
+    path = repo_writable_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -109,7 +111,7 @@ def run_repo_checks(
         completed = (
             run_repo_in_environment(root_path, environment, check.repo_argv, timeout=check.repo_timeout_seconds)
             if environment is not None
-            else subprocess.run(check.repo_argv, cwd=root_path, capture_output=True, text=True, timeout=check.repo_timeout_seconds)
+            else subprocess.run(repo_boundary_command(check.repo_argv, cwd=root_path), cwd=root_path, capture_output=True, text=True, timeout=check.repo_timeout_seconds)
         )
         results.append(RepoCheckResult(
             repo_id=check.repo_id, repo_argv=check.repo_argv,

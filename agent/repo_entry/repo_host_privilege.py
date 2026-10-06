@@ -16,6 +16,10 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_guard_entry
 REPO_SUDO = "/usr/bin/sudo"
 REPO_PACMAN_HELPER = "/usr/local/libexec/metaflux-pacman-install"
 REPO_DRIVER_HELPER = "/usr/local/libexec/metaflux-driver-debug"
@@ -103,11 +107,12 @@ def repo_main(argv: list[str] | None = None) -> int:
         print(f"host helper rejected request: {error}", file=sys.stderr)
         return 2
     for command in commands:
-        result = subprocess.run(command, check=False)
+        result = subprocess.run(repo_boundary_command(command), check=False)
         if result.returncode:
             return result.returncode
     return 0
 
 
 if __name__ == "__main__":
+    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
     raise SystemExit(repo_main())

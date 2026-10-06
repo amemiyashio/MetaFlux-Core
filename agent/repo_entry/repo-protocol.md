@@ -45,3 +45,17 @@ HEAD, command output, and evidence digest.
 The ignored runtime directory `agent/repo_tmp/` contains evidence, findings,
 integration records, delivery receipts, and scheduler context. Product goal and
 plan files remain versioned and workers only read the goal.
+
+Writes are restricted to the repository workspace. The shared PreToolUse hook
+`repo_write_hook.py` checks native edit targets and rewrites shell commands into
+the mandatory bubblewrap launcher. Host filesystems are read-only, including
+home directories and host `/tmp`; repository `agent/repo_tmp/tmp` and
+`agent/repo_tmp/cache` supply temporary storage and caches. CLI entries and check
+runners enforce the same boundary independently of host hooks. Missing runtime
+support stops the command. Unknown tool contracts are denied until classified.
+
+Codex and Claude hook registrations are tracked in their project configuration.
+Changed Codex hook definitions require host trust review (`/hooks`). Repository
+configuration does not change an already-running host's permissions or protect
+tool paths that the host excludes from hooks. Keep the host in workspace-write
+mode as well; never extend writable roots outside the repository.

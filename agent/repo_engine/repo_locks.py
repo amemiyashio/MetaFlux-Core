@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import time
 from pathlib import Path
+from .repo_write_boundary import repo_writable_path
 
 
 class RepoLockError(RuntimeError):
@@ -35,6 +36,7 @@ class RepoFileLock:
     def acquire(self) -> "RepoFileLock":
         if self.locked:
             return self
+        self.path = repo_writable_path(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.path.open("a+")
         deadline = time.monotonic() + self.repo_timeout_seconds

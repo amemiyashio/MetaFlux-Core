@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from .repo_context import RepoCheckSpec
+from .repo_write_boundary import repo_boundary_command
 
 
 REPO_RESULT_STATUSES = frozenset({"passed", "failed", "skipped", "error", "timeout"})
@@ -205,7 +206,7 @@ def run_repo_check(check: RepoCheckSpec, *, cwd: str, max_output_chars: int = 16
     started = datetime.now(timezone.utc)
     try:
         completed = subprocess.run(
-            list(check.repo_argv),
+            repo_boundary_command(check.repo_argv, cwd=cwd),
             cwd=cwd,
             capture_output=True,
             text=True,

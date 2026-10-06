@@ -10,7 +10,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sqlite3
 from typing import Any, Iterator, Mapping
@@ -18,6 +17,7 @@ from typing import Any, Iterator, Mapping
 from .repo_lifecycle import repo_transition_task
 from .repo_locks import repo_scheduler_lock
 from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
+from .repo_write_boundary import repo_writable_path
 from .repo_scheduler_support import (
     _digest,
     _json,
@@ -55,12 +55,7 @@ def repo_scheduler_common_dir(root: str | Path) -> Path:
 
 def repo_scheduler_database_path(root: str | Path) -> Path:
     root_path = Path(root).resolve()
-    path = root_path / "agent" / "repo_tmp" / "harness" / "metaflux-agent-scheduler.sqlite"
-    legacy = repo_scheduler_common_dir(root_path) / "metaflux-agent-scheduler.sqlite"
-    if not path.exists() and legacy.is_file() and legacy.resolve() != path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(legacy, path)
-    return path
+    return repo_writable_path(root_path / "agent" / "repo_tmp" / "harness" / "metaflux-agent-scheduler.sqlite", root=root_path)
 
 
 from .repo_scheduler_claim import (
@@ -114,7 +109,7 @@ class RepoScheduler:
         lease_seconds: int = REPO_DEFAULT_LEASE_SECONDS,
         max_attempts: int = REPO_DEFAULT_MAX_ATTEMPTS,
     ) -> None:
-        self.root = Path(root).resolve()
+        self.root = repo_writable_path(root)
         if heartbeat_seconds <= 0 or lease_seconds <= 0 or max_attempts <= 0:
             raise ValueError("scheduler timing and max_attempts must be positive")
         self.heartbeat_seconds = int(heartbeat_seconds)

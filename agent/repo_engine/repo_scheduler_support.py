@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Iterable, Mapping
 
 from .repo_git_guard import REPO_CONTROL_PATHS
+from .repo_write_boundary import repo_writable_path
 
 
 class RepoSchedulerError(RuntimeError):
@@ -21,7 +22,10 @@ class RepoSchedulerError(RuntimeError):
 
 
 def _repo_tmp_root(scheduler) -> Path:
-    return (scheduler.root / "agent" / "repo_tmp").resolve()
+    try:
+        return repo_writable_path(scheduler.root / "agent" / "repo_tmp", root=scheduler.root)
+    except ValueError as error:
+        raise RepoSchedulerError(str(error)) from error
 
 
 def _assert_repo_tmp_path(scheduler, path: Path) -> Path:
@@ -79,7 +83,7 @@ def _repo_product_dirty(root: Path) -> list[str]:
     ]
 
 
-def _prune_empty_worktree_parents(scheduler, workspace: Path, *, kind: str = "repo-agent-worktrees") -> None:
+def _prune_empty_worktree_parents(scheduler, workspace: Path, *, kind: str = "worktrees") -> None:
     """Remove only empty scheduler-owned directory shells after cleanup."""
     root = _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / kind)
     _assert_repo_tmp_path(scheduler, workspace)

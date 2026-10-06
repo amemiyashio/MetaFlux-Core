@@ -13,6 +13,7 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(repository))
 
 from agent.repo_adapters.repo_runtime import RepoAdapterRuntime, RepoAdapterRuntimeError, run_repo_stream
+from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writable_path
 
 
 def repo_main(argv: list[str] | None = None) -> int:
@@ -21,11 +22,13 @@ def repo_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", help="repository root (defaults to the current project)")
     args = parser.parse_args(argv)
     try:
-        runtime = RepoAdapterRuntime(args.adapter, args.root)
-    except RepoAdapterRuntimeError as error:
+        root = repo_writable_path(args.root) if args.root else None
+        runtime = RepoAdapterRuntime(args.adapter, root)
+    except (RepoAdapterRuntimeError, ValueError) as error:
         parser.error(str(error))
     return run_repo_stream(runtime, sys.stdin, sys.stdout)
 
 
 if __name__ == "__main__":
+    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
     raise SystemExit(repo_main())
