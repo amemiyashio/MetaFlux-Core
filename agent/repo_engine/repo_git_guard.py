@@ -48,7 +48,7 @@ def _repo_status_paths(root: Path) -> list[str]:
             paths.extend((old, new))
             continue
         # Harness runtime state lives under an ignored directory and is not a product change.
-        if value == "agent/repo_tmp/harness" or value.startswith("agent/repo_tmp/harness/"):
+        if value == "agent/agent_tmp/harness" or value.startswith("agent/agent_tmp/harness/"):
             continue
         paths.append(value)
     return sorted(set(paths))

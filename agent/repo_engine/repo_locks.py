@@ -74,7 +74,7 @@ class RepoFileLock:
 def repo_task_lock(root: str | Path, *, repo_timeout_seconds: float = 30.0) -> RepoFileLock:
     """Return the shared lock used to serialize one harness task tree."""
 
-    return RepoFileLock(Path(root) / "agent" / "repo_tmp" / ".task.lock", repo_timeout_seconds=repo_timeout_seconds)
+    return RepoFileLock(Path(root) / "agent" / "agent_tmp" / ".task.lock", repo_timeout_seconds=repo_timeout_seconds)
 
 
 def repo_scheduler_lock(path: str | Path, *, repo_timeout_seconds: float = 30.0) -> RepoFileLock:

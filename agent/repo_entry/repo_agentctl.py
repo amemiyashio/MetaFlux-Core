@@ -18,6 +18,7 @@ if __package__ in {None, ""}:
     if str(_repository) not in sys.path:
         sys.path.insert(0, str(_repository))
 
+from agent.repo_engine.repo_admission import RepoAdmissionError, inspect_repo_admission, require_repo_admission, review_repo_self_check
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
@@ -113,6 +114,11 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         "repo_plan": plan_view,
         "repo_message": "Project view.",
     }
+    admission = inspect_repo_admission(root)
+    result["repo_admission"] = admission
+    if admission["repo_gate_status"] != "approved":
+        result["repo_next_action"] = admission["repo_next_action"]
+        result["repo_project_view"]["repo_next_project_action"] = admission["repo_next_action"]
     if detail:
         result["repo_scheduler"] = scheduler_view
     return result
@@ -275,11 +281,31 @@ def _cmd_deliver(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     return {"repo_status": result["repo_status"], "repo_project_action": "deliver", **result}
 
 
+def _cmd_self_check(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    from agent.repo_engine.repo_conformance import run_repo_conformance
+    return {"repo_project_action": "self-check", **run_repo_conformance(root, full=args.full)}
+
+
+def _cmd_review(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    gate = review_repo_self_check(root, repo_report_path=Path(args.repo_report),
+                                  repo_decision=args.repo_decision, repo_reviewer=args.repo_reviewer)
+    return {"repo_status": "ready" if gate["repo_gate_status"] == "approved" else "blocked",
+            "repo_project_action": "review", "repo_admission": gate}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentctl", description="MetaFlux project harness")
     parser.add_argument("--root", help="repository root (defaults to the current project)")
     parser.add_argument("--json", action="store_true", dest="json_mode", help="emit machine-readable JSON")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    self_check = subparsers.add_parser("self-check", help="rehearse the harness and stop for human review")
+    mode = self_check.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true", help="run the lifecycle rehearsal and Python tests (default)")
+    mode.add_argument("--full", action="store_true", help="also run architecture CTest")
+    review = subparsers.add_parser("review", help="record an explicit human decision for the current self-check")
+    review.add_argument("--repo-report", required=True, help="exact current self-check report path")
+    review.add_argument("--repo-decision", required=True, choices=("approve", "reject"))
+    review.add_argument("--repo-reviewer", required=True, help="identity of the human making the decision")
     inspect = subparsers.add_parser("inspect", help="show the project summary and next action")
     inspect.add_argument("--detail", action="store_true", help="include scheduler and execution diagnostics")
     run = subparsers.add_parser("run", help="claim and prepare the next executable project task")
@@ -334,6 +360,8 @@ def repo_main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(_normalise_args(argv))
     commands = {
+        "self-check": lambda: _cmd_self_check(root, args),
+        "review": lambda: _cmd_review(root, args),
         "inspect": lambda: _cmd_inspect(root, detail=args.detail),
         "run": lambda: _cmd_run(root, args),
         "handoff": lambda: _cmd_handoff(root, args),
@@ -344,15 +372,22 @@ def repo_main(argv: list[str] | None = None) -> int:
     mutating = args.command != "inspect"
     try:
         root = _root(args)
+        if args.command in {"run", "settle", "replan", "deliver"}:
+            require_repo_admission(root)
         with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
             document = commands[args.command]()
-            if mutating:
+            if mutating and args.command != "self-check":
                 document["repo_next_action"] = _cmd_inspect(root)["repo_next_action"]
+    except RepoAdmissionError as error:
+        gate = inspect_repo_admission(root)
+        _emit({"repo_status": "blocked", "repo_next_action": gate["repo_next_action"],
+               "repo_admission": gate, "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
+        return 2
     except (RepoHarnessError, RepoPlanError, RepoSchedulerError, RepoEnvironmentError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
-        _emit({"repo_status": "blocked", "repo_next_action": "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
+        _emit({"repo_status": "blocked", "repo_next_action": "self-check" if args.command == "self-check" else "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     _emit(document, args.json_mode)
-    return 0
+    return 2 if args.command == "self-check" and document["repo_status"] != "passed" else 0
 
 
 if __name__ == "__main__":

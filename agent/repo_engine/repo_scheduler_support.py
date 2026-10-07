@@ -21,19 +21,19 @@ class RepoSchedulerError(RuntimeError):
     """Raised when a scheduling operation cannot be completed."""
 
 
-def _repo_tmp_root(scheduler) -> Path:
+def _agent_tmp_root(scheduler) -> Path:
     try:
-        return repo_writable_path(scheduler.root / "agent" / "repo_tmp", root=scheduler.root)
+        return repo_writable_path(scheduler.root / "agent" / "agent_tmp", root=scheduler.root)
     except ValueError as error:
         raise RepoSchedulerError(str(error)) from error
 
 
-def _assert_repo_tmp_path(scheduler, path: Path) -> Path:
+def _assert_agent_tmp_path(scheduler, path: Path) -> Path:
     """Enforce the hard boundary for every scheduler-created filesystem path."""
     resolved = path.resolve()
-    root = _repo_tmp_root(scheduler)
+    root = _agent_tmp_root(scheduler)
     if resolved != root and root not in resolved.parents:
-        raise RepoSchedulerError(f"scheduler path escapes agent/repo_tmp: {path}")
+        raise RepoSchedulerError(f"scheduler path escapes agent/agent_tmp: {path}")
     return resolved
 
 
@@ -78,15 +78,15 @@ def _repo_product_dirty(root: Path) -> list[str]:
         return [result.stderr.strip() or "git status failed"]
     return [
         line for line in result.stdout.splitlines()
-        if line and "agent/repo_tmp/" not in line
+        if line and "agent/agent_tmp/" not in line
         and not any(path in line for path in REPO_CONTROL_PATHS)
     ]
 
 
 def _prune_empty_worktree_parents(scheduler, workspace: Path, *, kind: str = "worktrees") -> None:
     """Remove only empty scheduler-owned directory shells after cleanup."""
-    root = _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / kind)
-    _assert_repo_tmp_path(scheduler, workspace)
+    root = _assert_agent_tmp_path(scheduler, scheduler.root / "agent" / "agent_tmp" / kind)
+    _assert_agent_tmp_path(scheduler, workspace)
     current = workspace.parent
     while current == root or root in current.parents:
         try:

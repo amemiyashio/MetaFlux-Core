@@ -55,7 +55,7 @@ def repo_scheduler_common_dir(root: str | Path) -> Path:
 
 def repo_scheduler_database_path(root: str | Path) -> Path:
     root_path = Path(root).resolve()
-    return repo_writable_path(root_path / "agent" / "repo_tmp" / "harness" / "metaflux-agent-scheduler.sqlite", root=root_path)
+    return repo_writable_path(root_path / "agent" / "agent_tmp" / "harness" / "metaflux-agent-scheduler.sqlite", root=root_path)
 
 
 from .repo_scheduler_claim import (
@@ -351,7 +351,7 @@ class RepoScheduler:
                         connection.execute("UPDATE repo_attempts SET repo_status = 'failed', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("plan-revision-mismatch", now, attempt["repo_attempt_id"]))
                         connection.execute("UPDATE repo_leases SET repo_status = 'revoked', repo_expires_at = ? WHERE repo_attempt_id = ? AND repo_status = 'active'", (now, attempt["repo_attempt_id"]))
                         repaired.append({"repo_task_id": attempt["repo_task_id"], "repo_action": "plan-mismatch-to-blocked", "repo_attempt_id": attempt["repo_attempt_id"]})
-            worktree_root = self.root / "agent" / "repo_tmp" / "worktrees"
+            worktree_root = self.root / "agent" / "agent_tmp" / "worktrees"
             known_workspaces = {Path(row["repo_workspace_path"]).resolve() for row in connection.execute("SELECT repo_workspace_path FROM repo_attempts").fetchall()}
             if worktree_root.is_dir():
                 for workspace in worktree_root.glob("*/*"):

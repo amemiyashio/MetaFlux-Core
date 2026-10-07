@@ -3,6 +3,7 @@
   "repo_version": "1.0",
   "repo_protocol": "agent/repo_entry/repo-protocol.md",
   "repo_entry": "agent/repo_entry/repo_agentctl.py",
+  "repo_conformance_skill": ".agents/skills/repo-agent-conformance/SKILL.md",
   "repo_project_profile": "agent/repo_project/repo-profile.json",
   "repo_goal": "agent/repo-goal.json",
   "repo_goal_schema": "agent/repo_schemas/repo-goal.schema.json",
@@ -39,7 +40,9 @@
     "recursive-decomposition",
     "nix-environment-binding",
     "parent-integration",
-    "plan-scheduler-reconciliation"
+    "plan-scheduler-reconciliation",
+    "lifecycle-self-check",
+    "human-admission"
   ],
   "repo_adapters": [
     "generic",
@@ -48,10 +51,12 @@
     "zcode",
     "deepseek-harness"
   ],
-  "repo_runtime_state": "agent/repo_tmp/harness/",
+  "repo_runtime_state": "agent/agent_tmp/harness/",
   "repo_authority": {
     "repo_objective": "agent/repo-goal.json",
     "repo_project": "agent/repo_project/",
     "repo_schemas": "agent/repo_schemas/"
-  }
+  },
+  "repo_admission": "agent/agent_tmp/harness/repo-admission.json",
+  "repo_admission_schema": "agent/repo_schemas/repo-admission.schema.json"
 }

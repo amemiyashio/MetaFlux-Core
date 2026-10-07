@@ -56,7 +56,7 @@ def repo_boundary_command(command: Sequence[str], *, cwd: str | Path = REPO_WORK
         executable = "/usr/bin/bwrap"
     if executable is None:
         raise RepoWriteBoundaryError("mandatory bubblewrap runtime is missing")
-    runtime = repo_writable_path(REPO_WORKSPACE / "agent/repo_tmp")
+    runtime = repo_writable_path(REPO_WORKSPACE / "agent/agent_tmp")
     temp = repo_writable_path(runtime / "tmp")
     cache = repo_writable_path(runtime / "cache")
     temp.mkdir(parents=True, exist_ok=True)

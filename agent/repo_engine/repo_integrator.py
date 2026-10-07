@@ -18,7 +18,7 @@ from .repo_publish import invoke_repo_transport, load_repo_transport, verify_rep
 from .repo_plan import load_repo_plan, repo_plan_view
 from .repo_integration import _integrate_children, _settle_candidates
 from .repo_scheduler import RepoScheduler, RepoSchedulerError
-from .repo_scheduler_support import _assert_repo_tmp_path, _integration_record, _prune_empty_worktree_parents, _repo_product_dirty
+from .repo_scheduler_support import _assert_agent_tmp_path, _integration_record, _prune_empty_worktree_parents, _repo_product_dirty
 
 
 class RepoIntegrator:
@@ -70,11 +70,11 @@ class RepoIntegrator:
 
         with scheduler._transaction() as connection:
             payload = _integration_record(connection, repo_parent_task_id)
-        integration_path = _assert_repo_tmp_path(scheduler, Path(str(payload.get("repo_integration_path", ""))))
+        integration_path = _assert_agent_tmp_path(scheduler, Path(str(payload.get("repo_integration_path", ""))))
         integration_branch = str(payload.get("repo_integration_branch", ""))
         if not integration_path.is_dir() or not integration_branch:
             raise ValueError("integration worktree or branch is missing")
-        evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{repo_parent_task_id}.json"
+        evidence_path = scheduler.root / "agent" / "agent_tmp" / "harness" / f"repo-integration-{repo_parent_task_id}.json"
         if not evidence_path.is_file():
             raise ValueError("integration evidence is missing")
         evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text(encoding="utf-8")))
@@ -141,7 +141,7 @@ class RepoIntegrator:
             repo_toolchain_digest=evidence.repo_toolchain_digest,
             repo_artifact=artifact,
         )
-        delivery_path = scheduler.root / "agent" / "repo_tmp" / "harness" / "repo-delivery.json"
+        delivery_path = scheduler.root / "agent" / "agent_tmp" / "harness" / "repo-delivery.json"
         delivery_path.parent.mkdir(parents=True, exist_ok=True)
         delivery_path.write_text(json.dumps(delivery.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -175,7 +175,7 @@ class RepoIntegrator:
             if event.get("repo_task_id") not in descendants:
                 continue
             child_payload = json.loads(event["repo_payload_json"])
-            child_path = _assert_repo_tmp_path(scheduler, Path(str(child_payload.get("repo_integration_path", ""))))
+            child_path = _assert_agent_tmp_path(scheduler, Path(str(child_payload.get("repo_integration_path", ""))))
             child_branch = str(child_payload.get("repo_integration_branch", ""))
             if child_path.is_dir():
                 remove_child = subprocess.run(["git", "worktree", "remove", str(child_path)], cwd=scheduler.root, capture_output=True, text=True, check=False)

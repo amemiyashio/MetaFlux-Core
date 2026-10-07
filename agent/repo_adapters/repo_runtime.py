@@ -104,7 +104,7 @@ REPO_EVENT_ACTIONS = {
     "delivery-request": "deliver", "handoff-request": "handoff",
     "interrupted": "handoff", "error": "handoff", "replan-request": "replan",
 }
-REPO_ALLOWED_EVENT_COMMANDS = frozenset({"inspect", "run", "handoff", "settle", "replan", "deliver"})
+REPO_ALLOWED_EVENT_COMMANDS = frozenset({"self-check", "inspect", "run", "handoff", "settle", "replan", "deliver"})
 REPO_REMOVED_EVENT_COMMANDS = frozenset({"start", "next", "check", "challenge", "repair", "recover", "scheduler"})
 
 
@@ -261,6 +261,8 @@ class RepoAdapterRuntime:
         action = REPO_EVENT_ACTIONS[event.repo_event]
         if event.repo_event in {"tool-call", "tool-result"}:
             requested = _first_value(payload, "harness_command", "agentctl_command", "command")
+            if requested == "review":
+                raise RepoAdapterRuntimeError("human review is a direct CLI action, not an adapter event")
             if isinstance(requested, str) and requested in REPO_REMOVED_EVENT_COMMANDS:
                 raise RepoAdapterRuntimeError(f"removed project operation: {requested}")
             if isinstance(requested, str) and requested in REPO_ALLOWED_EVENT_COMMANDS:
@@ -270,6 +272,8 @@ class RepoAdapterRuntime:
             and payload.get("repo_lease_id", payload.get("lease_id"))
         ):
             action = "inspect"
+        if action == "self-check":
+            return [action, "--full"] if payload.get("repo_full") is True else [action]
         if action == "inspect":
             return [action]
         if action == "run":
@@ -371,7 +375,9 @@ class RepoAdapterRuntime:
         try:
             event = self.normalize(raw)
             if event.repo_event == "task-request":
-                self._ensure_plan_task(event.repo_payload)
+                from agent.repo_engine.repo_admission import inspect_repo_admission
+                if inspect_repo_admission(self.root)["repo_gate_status"] == "approved":
+                    self._ensure_plan_task(event.repo_payload)
             code, result, stderr = self._invoke(self._event_args(event))
             status = str(result.get("repo_status", "blocked" if code else "ready"))
             next_value = result.get("repo_next_action")

@@ -1,16 +1,35 @@
 # Agent Harness Protocol
 
-`repo_agentctl.py` is the single project entrypoint. It exposes six operations:
+`repo_agentctl.py` is the single project entrypoint. It owns rehearsal, human admission, and project operations:
 
 ```text
-inspect -> run -> settle -> deliver
-             \-> handoff
-             \-> replan
+inspect -> self-check -> human review -> run -> settle -> deliver
+                                           \-> handoff
+                                           \-> replan
 ```
 
 `inspect` reports the project objective, acceptance progress, delivered blocks,
 active or blocked product tasks, and one next project action. `--detail` adds
-scheduler diagnostics.
+scheduler diagnostics. Before admission, the next action is `self-check` or
+`review`, while the product task graph and acceptance progress remain visible.
+
+`self-check` runs the Nix-bound conformance suite and a recursive fixture
+rehearsal, records the exact report, and stops at `awaiting-human-review`.
+`--full` adds architecture CTest. A new check clears the earlier review before
+execution; failed or changed reports require another check.
+
+`review --repo-report PATH --repo-decision approve|reject --repo-reviewer NAME`
+records the explicit human decision for the current passed report. It does not
+claim a task. An Agent records approval only after explicit human approval of
+that report. Adapter events cannot perform review. This is a local workspace
+gate, not an authenticated reviewer identity service.
+
+The CLI rejects `run`, `replan`, `settle`, and `deliver` until admission is
+approved. `inspect` and recovery `handoff` stay available. Approval is bound to
+the report digest, workspace, harness policy, and Nix inputs. Changed inputs
+require another self-check and review; normal plan advancement does not.
+The single admission record lives under `agent/agent_tmp/harness/` and never
+contributes to product progress or adds a project task state.
 
 `run` claims one ready execution leaf, creates its isolated worktree, binds the
 Nix shell profile, and optionally executes the task checks with `--repo-execute`.
@@ -42,20 +61,28 @@ All execution commands run through the repository Flake. An attempt records the
 selected shell profile, Flake revision, environment digest, base revision, actual
 HEAD, command output, and evidence digest.
 
-The ignored runtime directory `agent/repo_tmp/` contains evidence, findings,
+The ignored runtime directory `agent/agent_tmp/` contains evidence, findings,
 integration records, delivery receipts, and scheduler context. Product goal and
 plan files remain versioned and workers only read the goal.
 
 Writes are restricted to the repository workspace. The shared PreToolUse hook
 `repo_write_hook.py` checks native edit targets and rewrites shell commands into
 the mandatory bubblewrap launcher. Host filesystems are read-only, including
-home directories and host `/tmp`; repository `agent/repo_tmp/tmp` and
-`agent/repo_tmp/cache` supply temporary storage and caches. CLI entries and check
+home directories and host `/tmp`; repository `agent/agent_tmp/tmp` and
+`agent/agent_tmp/cache` supply temporary storage and caches. CLI entries and check
 runners enforce the same boundary independently of host hooks. Missing runtime
-support stops the command. Unknown tool contracts are denied until classified.
+support stops the command. Unknown write tool contracts are denied until
+classified; unrelated read-only and host presentation tools are outside the
+write hook matcher.
 
 Codex and Claude hook registrations are tracked in their project configuration.
 Changed Codex hook definitions require host trust review (`/hooks`). Repository
 configuration does not change an already-running host's permissions or protect
 tool paths that the host excludes from hooks. Keep the host in workspace-write
 mode as well; never extend writable roots outside the repository.
+
+The repository Skill `.agents/skills/repo-agent-conformance/SKILL.md` guides
+this same `self-check` and human review flow. Its implementation lives in
+`repo_engine/repo_conformance.py`, `repo_rehearsal.py`, and `repo_admission.py`;
+there is no standalone Skill runtime. Reports are stored under ignored
+`agent/agent_tmp/skill-tests/`.

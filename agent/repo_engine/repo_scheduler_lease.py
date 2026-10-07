@@ -125,7 +125,7 @@ def repo_scheduler_progress(scheduler, *, repo_agent_id: str, repo_lease_id: str
                 repo_evidence_digest or attempt["repo_evidence_digest"] or "",
                 task.get("repo_acceptance", []),
             )
-            evidence_path = Path(attempt["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+            evidence_path = Path(attempt["repo_workspace_path"]) / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
             try:
                 evidence_record = repo_evidence_from_dict(json.loads(evidence_path.read_text(encoding="utf-8")))
             except (OSError, ValueError, json.JSONDecodeError) as error:
@@ -189,7 +189,7 @@ def repo_scheduler_release(scheduler, *, repo_agent_id: str, repo_lease_id: str,
         if repo_outcome == "completed":
             attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()
             scheduler._verified_evidence(Path(attempt["repo_workspace_path"]), attempt["repo_evidence_digest"] or "", task.get("repo_acceptance", []))
-            evidence_path = Path(attempt["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+            evidence_path = Path(attempt["repo_workspace_path"]) / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
             evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text(encoding="utf-8")))
             for field in ("repo_shell_profile", "repo_flake_revision", "repo_environment_digest"):
                 if attempt[field] and getattr(evidence, field) != attempt[field]:
@@ -230,7 +230,7 @@ def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_i
 
 
 def _verified_evidence(workspace: Path, expected_digest: str, required_checks: Iterable[str]) -> int:
-    evidence_path = workspace / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+    evidence_path = workspace / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
     if not expected_digest or not evidence_path.is_file():
         raise RepoSchedulerError("acceptance requires a persisted repo-evidence.json and repo_evidence_digest")
     try:
@@ -245,7 +245,7 @@ def _verified_evidence(workspace: Path, expected_digest: str, required_checks: I
     passed_checks = {item.repo_id for item in evidence.repo_results if item.repo_status == "passed"}
     if not _required_check_ids(required_checks) <= passed_checks:
         raise RepoSchedulerError("candidate acceptance checks are missing from passing evidence")
-    findings_path = workspace / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+    findings_path = workspace / "agent" / "agent_tmp" / "harness" / "repo-findings.json"
     if findings_path.is_file():
         try:
             findings_data = json.loads(findings_path.read_text(encoding="utf-8"))

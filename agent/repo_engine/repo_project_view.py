@@ -30,7 +30,7 @@ def load_repo_goal_objective(root: str | Path) -> str:
 
 def repo_accepted_root_tasks(root: str | Path, roots: list[Mapping[str, Any]]) -> list[str]:
     """Count an exact main-tree receipt, never agents or intermediate parents."""
-    harness = Path(root) / "agent" / "repo_tmp" / "harness"
+    harness = Path(root) / "agent" / "agent_tmp" / "harness"
     try:
         receipt = RepoDeliveryIdentity.from_dict(_read_json(harness / "repo-delivery.json", {})).to_dict()
         task = next((task for task in roots if task["repo_id"] == receipt.get("repo_task_id") and task.get("repo_status") == "delivered"), None)

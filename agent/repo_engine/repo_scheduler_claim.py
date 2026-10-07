@@ -12,14 +12,14 @@ import subprocess
 from typing import Any, Mapping
 
 from .repo_lifecycle import repo_transition_task
-from .repo_scheduler_support import RepoSchedulerError, _assert_repo_tmp_path, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
+from .repo_scheduler_support import RepoSchedulerError, _assert_agent_tmp_path, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
 from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import repo_snapshot
 from .repo_plan import _task_dependencies, load_repo_plan, repo_plan_view, save_repo_plan
 
 def _worktree_path(scheduler, task_id: str, attempt_id: str) -> Path:
-    return _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / "worktrees" / _slug(task_id) / attempt_id)
+    return _assert_agent_tmp_path(scheduler, scheduler.root / "agent" / "agent_tmp" / "worktrees" / _slug(task_id) / attempt_id)
 
 
 def _create_worktree(scheduler, task_id: str, attempt_id: str, *, base_revision: str = "HEAD") -> tuple[Path, str]:
@@ -33,7 +33,7 @@ def _create_worktree(scheduler, task_id: str, attempt_id: str, *, base_revision:
 
 
 def _write_context(scheduler, workspace: Path, values: Mapping[str, Any]) -> None:
-    context = _assert_repo_tmp_path(scheduler, workspace / "agent" / "repo_tmp" / "harness" / "repo-scheduler.json")
+    context = _assert_agent_tmp_path(scheduler, workspace / "agent" / "agent_tmp" / "harness" / "repo-scheduler.json")
     context.parent.mkdir(parents=True, exist_ok=True)
     context.write_text(json.dumps(dict(values), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -48,7 +48,7 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
         if dependency["repo_task_kind"] == "coordination":
             record = _integration_record(connection, task_id)
             workspace = Path(record["repo_integration_path"])
-            evidence_path = scheduler.root / "agent/repo_tmp/harness" / f"repo-integration-{task_id}.json"
+            evidence_path = scheduler.root / "agent/agent_tmp/harness" / f"repo-integration-{task_id}.json"
             evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text()))
             if not evidence.repo_passed or evidence.repo_digest != record["repo_evidence_digest"]:
                 raise RepoSchedulerError(f"dependency integration evidence is invalid: {task_id}")
@@ -65,7 +65,7 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
             scheduler._verified_evidence(workspace, digest, dependency.get("repo_acceptance", []))
             if not repo_snapshot(workspace)["clean"]:
                 raise RepoSchedulerError(f"dependency worktree has uncommitted changes: {task_id}")
-            evidence = repo_evidence_from_dict(json.loads((workspace / "agent/repo_tmp/harness/repo-evidence.json").read_text()))
+            evidence = repo_evidence_from_dict(json.loads((workspace / "agent/agent_tmp/harness/repo-evidence.json").read_text()))
             if evidence.repo_head_revision != commit:
                 raise RepoSchedulerError(f"dependency commit differs from checked evidence: {task_id}")
             if attempt:
@@ -148,7 +148,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
             created_workspace = True
         else:
-            workspace, branch = _assert_repo_tmp_path(scheduler, Path(prior["repo_workspace_path"])), prior["repo_branch"]
+            workspace, branch = _assert_agent_tmp_path(scheduler, Path(prior["repo_workspace_path"])), prior["repo_branch"]
             if not workspace.exists():
                 workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
                 created_workspace = True
@@ -206,7 +206,7 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
         ).fetchone()
         if attempt is None:
             raise RepoSchedulerError(f"attempt not found for lease: {repo_lease_id}")
-        workspace = _assert_repo_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
+        workspace = _assert_agent_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
         if not workspace.is_dir():
             raise RepoSchedulerError(f"attempt worktree is missing: {workspace}")
         plan = repo_plan_view(load_repo_plan(scheduler.root))
@@ -266,13 +266,13 @@ def _cleanup_attempt(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:
             parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == parent_id), None) if parent_id else None
             if not parent or parent.get("repo_status") != "delivered":
                 raise RepoSchedulerError("selected candidate worktree must be retained for guarded integration")
-        workspace = _assert_repo_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
+        workspace = _assert_agent_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
         status = subprocess.run(["git", "status", "--porcelain"], cwd=workspace, capture_output=True, text=True, check=False)
         if status.returncode != 0:
             raise RepoSchedulerError(f"could not inspect worktree: {status.stderr.strip()}")
         dirty_paths = [
             line for line in status.stdout.splitlines()
-            if line and not line.endswith("agent/repo_tmp/harness/repo-scheduler.json")
+            if line and not line.endswith("agent/agent_tmp/harness/repo-scheduler.json")
         ]
         if dirty_paths:
             raise RepoSchedulerError("worktree has uncommitted changes; preserve it for recovery")

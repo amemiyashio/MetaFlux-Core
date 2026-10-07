@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+
 from agent.repo_adapters.repo_runtime import RepoAdapterRuntime, run_repo_stream
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,12 +26,13 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
         (root / "agent" / "repo-goal.json").write_text(
             json.dumps({"repo_objective": "exercise adapter runtime"}) + "\n", encoding="utf-8"
         )
-        (root / ".gitignore").write_text("agent/repo_tmp/\n", encoding="utf-8")
+        (root / ".gitignore").write_text("agent/agent_tmp/\n", encoding="utf-8")
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.email", "adapter@example.invalid"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.name", "Adapter Fixture"], cwd=root, check=True)
         subprocess.run(["git", "add", "."], cwd=root, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=root, check=True)
+        repo_fixture_self_check(root)
         return temporary
 
     def test_all_adapters_forward_session_start_to_inspect(self) -> None:

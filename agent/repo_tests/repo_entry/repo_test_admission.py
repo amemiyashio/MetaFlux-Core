@@ -1,0 +1,155 @@
+"""Rehearsal and human review are enforced by the real project entrypoint."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from jsonschema import Draft202012Validator
+from agent.repo_engine.repo_admission import (
+    RepoAdmissionError, inspect_repo_admission, record_repo_self_check,
+    review_repo_self_check, repo_harness_digest,
+)
+from agent.repo_entry.repo_agentctl import repo_main
+from agent.repo_adapters.repo_runtime import RepoAdapterRuntime
+from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+
+
+class RepoAdmissionIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name).resolve()
+        source = Path(__file__).resolve().parents[2]
+        shutil.copytree(source / "repo_project", self.root / "agent/repo_project")
+        (self.root / "agent/repo-goal.json").write_text(json.dumps({"repo_objective": "admission fixture"}))
+        (self.root / ".gitignore").write_text("agent/agent_tmp/\n")
+        for argv in (["git", "init", "-q"], ["git", "config", "user.name", "Fixture"],
+                     ["git", "config", "user.email", "fixture@example.invalid"],
+                     ["git", "add", "."], ["git", "commit", "-qm", "fixture"]):
+            subprocess.run(argv, cwd=self.root, check=True)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def invoke(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = repo_main(["--json", "--root", str(self.root), *args])
+        return code, json.loads(output.getvalue())
+
+    def review(self, report, decision="approve"):
+        return self.invoke("review", "--repo-report", str(report), "--repo-decision", decision,
+                           "--repo-reviewer", "fixture human")
+
+    def test_missing_rehearsal_blocks_all_product_mutations(self):
+        plan = self.root / "agent/repo_project/repo-plan.json"
+        original = plan.read_bytes()
+        code, view = self.invoke("inspect")
+        self.assertEqual(code, 0)
+        self.assertEqual(view["repo_next_action"], "self-check")
+        self.assertEqual(view["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
+        for args in (("run",), ("replan", "--repo-patch", "{}"),
+                     ("settle", "--repo-parent-task-id", "parent"), ("deliver",)):
+            code, result = self.invoke(*args)
+            self.assertEqual(code, 2, result)
+            self.assertEqual(result["repo_next_action"], "self-check")
+        self.assertEqual(plan.read_bytes(), original)
+
+    def test_passed_report_still_requires_human_then_run_can_claim(self):
+        report = repo_fixture_self_check(self.root, approve=False)
+        code, result = self.invoke("run")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["repo_next_action"], "review")
+        code, approved = self.review(report)
+        self.assertEqual(code, 0, approved)
+        self.assertEqual(approved["repo_admission"]["repo_gate_status"], "approved")
+        self.assertNotIn("repo_scheduler", approved)
+        code, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "task-w4a16-route")
+        self.assertEqual(code, 0, claimed)
+        self.assertEqual(claimed["repo_status"], "implementing")
+        # Recovery remains possible even after qualification inputs change.
+        (self.root / "AGENTS.md").write_text("updated policy")
+        code, handoff = self.invoke("handoff", "--repo-agent-id", "worker", "--repo-lease-id",
+                                  claimed["repo_scheduler"]["repo_lease_id"], "--repo-reason", "switch")
+        self.assertEqual(code, 0, handoff)
+        self.assertEqual(handoff["repo_next_action"], "self-check")
+
+    def test_reject_and_failed_or_incomplete_report_never_admit_work(self):
+        report = repo_fixture_self_check(self.root, approve=False)
+        self.assertEqual(self.review(report, "reject")[0], 0)
+        self.assertEqual(self.invoke("run")[1]["repo_next_action"], "self-check")
+        repo_fixture_self_check(self.root, approve=False, status="failed")
+        self.assertEqual(self.review(report)[0], 2)
+        report = repo_fixture_self_check(self.root, approve=False)
+        document = json.loads(report.read_text())
+        document["repo_checks"] = document["repo_checks"][:-1]
+        report.write_text(json.dumps(document))
+        record_repo_self_check(self.root, report)
+        self.assertEqual(self.review(report)[0], 2)
+
+    def test_review_binds_exact_current_report_and_harness_inputs(self):
+        report = repo_fixture_self_check(self.root, approve=False)
+        other = report.with_name("other-report.json")
+        shutil.copyfile(report, other)
+        self.assertEqual(self.review(other)[0], 2)
+        self.assertEqual(self.review(report)[0], 0)
+        # A product plan revision does not require another admission ceremony.
+        before = repo_harness_digest(self.root)
+        plan = self.root / "agent/repo_project/repo-plan.json"
+        document = json.loads(plan.read_text())
+        document["repo_plan_revision"] += 1
+        plan.write_text(json.dumps(document))
+        self.assertEqual(before, repo_harness_digest(self.root))
+        self.assertEqual(inspect_repo_admission(self.root)["repo_gate_status"], "approved")
+        (self.root / "flake.lock").write_text("changed environment")
+        self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
+
+    def test_changed_report_and_new_check_revoke_existing_review(self):
+        report = repo_fixture_self_check(self.root)
+        report.write_text(report.read_text() + " ")
+        self.assertEqual(self.invoke("run")[0], 2)
+        report = repo_fixture_self_check(self.root)
+        record_repo_self_check(self.root, report.parent / "pending-report.json")
+        self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
+        self.assertIsNone(inspect_repo_admission(self.root)["repo_review"])
+
+    def test_public_self_check_records_gate_without_claiming_task(self):
+        def execute(root, *, full):
+            self.assertEqual(root, self.root)
+            self.assertTrue(full)
+            report = repo_fixture_self_check(root, approve=False)
+            return {**json.loads(report.read_text()), "repo_report_path": str(report),
+                    "repo_gate_status": "awaiting-human-review", "repo_next_action": "review"}
+        with patch("agent.repo_engine.repo_conformance.run_repo_conformance", side_effect=execute):
+            code, checked = self.invoke("self-check", "--full")
+        self.assertEqual(code, 0, checked)
+        self.assertEqual(checked["repo_next_action"], "review")
+        self.assertEqual(self.invoke("run")[0], 2)
+
+    def test_all_adapters_observe_gate_and_cannot_auto_approve(self):
+        for adapter in ("generic", "codex", "claude", "zcode", "deepseek-harness"):
+            runtime = RepoAdapterRuntime(adapter, self.root)
+            start = runtime.handle({"event": "session-start"})
+            self.assertEqual(start["next_action"], "self-check")
+            response = runtime.handle({"event": "task-request", "payload": {
+                "task_id": "task-w4a16-route", "repo_parent_task_id": "parent", "repo_plan_patch": {},
+            }})
+            self.assertEqual(response["status"], "blocked")
+            self.assertEqual(response["next_action"], "self-check")
+            review = runtime.handle({"event": "tool-call", "payload": {"command": "review"}})
+            self.assertEqual(review["status"], "blocked")
+            self.assertIn("direct CLI", review["diagnostics"][0])
+            event = runtime.normalize({"event": "tool-call", "payload": {"command": "self-check", "repo_full": True}})
+            self.assertEqual(runtime._event_args(event), ["self-check", "--full"])
+
+    def test_gate_record_matches_schema(self):
+        repo_fixture_self_check(self.root)
+        source = Path(__file__).resolve().parents[2]
+        schema = json.loads((source / "repo_schemas/repo-admission.schema.json").read_text())
+        document = json.loads((self.root / "agent/agent_tmp/harness/repo-admission.json").read_text())
+        self.assertEqual([], list(Draft202012Validator(schema).iter_errors(document)))

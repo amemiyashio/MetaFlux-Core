@@ -134,7 +134,7 @@ def run_repo_checks(
         repo_environment_digest=environment.repo_environment_digest if environment else None,
     )
     bundle = bind_repo_success_conditions_to_evidence(bundle, success_conditions or task.get("repo_acceptance", []))
-    evidence_path = root_path / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+    evidence_path = root_path / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
     _write_json(evidence_path, bundle.to_dict())
     return RepoExecutionResult(str(task.get("repo_id")), environment, bundle)
 
@@ -201,7 +201,7 @@ def execute_repo_attempt(
             repo_evidence=execution.repo_evidence,
             repo_diff=diff_result.stdout,
         )
-        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "agent_tmp" / "harness" / "repo-findings.json"
         _write_json(findings_path, [finding.to_dict() for finding in challenge.repo_findings])
     passed = execution.repo_evidence.repo_passed and challenge.repo_decision == "pass"
     challenge_blockers = len(challenge.repo_blocking)

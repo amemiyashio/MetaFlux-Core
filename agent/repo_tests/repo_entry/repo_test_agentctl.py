@@ -15,6 +15,8 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+
 from agent.repo_entry.repo_agentctl import _parser, repo_main
 from agent.repo_engine.repo_scheduler import RepoScheduler
 from agent.repo_engine.repo_decompose import RepoPlanPatch
@@ -33,12 +35,13 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         (self.root / "agent" / "repo-goal.json").write_text(
             json.dumps({"repo_objective": "exercise the project harness"}) + "\n", encoding="utf-8"
         )
-        (self.root / ".gitignore").write_text("agent/repo_tmp/\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("agent/agent_tmp/\n", encoding="utf-8")
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         subprocess.run(["git", "config", "user.email", "harness@example.invalid"], cwd=self.root, check=True)
         subprocess.run(["git", "config", "user.name", "Harness Test"], cwd=self.root, check=True)
         subprocess.run(["git", "add", "."], cwd=self.root, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=self.root, check=True)
+        repo_fixture_self_check(self.root)
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
@@ -191,7 +194,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(settled["repo_status"], "delivered")
         self.assertEqual(settled["repo_next_action"], "deliver")
         self.assertEqual(settled["repo_scheduler"]["repo_checks"][0]["repo_stdout"], "parent verified\n")
-        self.assertTrue(Path(settled["repo_scheduler"]["repo_integration_path"]).is_relative_to(self.root / "agent" / "repo_tmp"))
+        self.assertTrue(Path(settled["repo_scheduler"]["repo_integration_path"]).is_relative_to(self.root / "agent" / "agent_tmp"))
 
     def configure_candidate_delivery(self) -> None:
         plan = load_repo_plan(self.root)

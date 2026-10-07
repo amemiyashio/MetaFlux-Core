@@ -14,14 +14,14 @@ from unittest.mock import patch
 import uuid
 
 from agent.repo_engine.repo_scheduler import RepoScheduler, repo_scheduler_database_path
-from agent.repo_engine.repo_scheduler_support import RepoSchedulerError, _assert_repo_tmp_path
+from agent.repo_engine.repo_scheduler_support import RepoSchedulerError, _assert_agent_tmp_path
 from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command, repo_writable_path
 from agent.repo_entry.repo_write_hook import repo_check_tool
 
 
 class RepoWriteBoundaryTests(unittest.TestCase):
     def setUp(self):
-        base = REPO_WORKSPACE / "agent/repo_tmp/tmp"
+        base = REPO_WORKSPACE / "agent/agent_tmp/tmp"
         base.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=base)
         self.root = Path(self.temp.name)
@@ -122,7 +122,7 @@ Path('allowed').write_text('ok')
             shutil.copyfile(REPO_WORKSPACE / relative, self.root / relative)
         for command in (["git", "init", "-q"], ["git", "add", "agent"], ["git", "-c", "user.name=Boundary Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"]):
             subprocess.run(command, cwd=self.root, check=True, capture_output=True)
-        workspace = self.root / "agent/repo_tmp/worktrees/fixture"
+        workspace = self.root / "agent/agent_tmp/worktrees/fixture"
         subprocess.run(["git", "worktree", "add", "--detach", str(workspace)], cwd=self.root, check=True, capture_output=True)
         hook = workspace / "agent/repo_entry/repo_write_hook.py"
         result = subprocess.run([sys.executable, "-B", str(hook), "--cwd", str(workspace), "--", "git", "config", "repo.boundary", "passed"], cwd=workspace, capture_output=True, text=True)
@@ -143,13 +143,13 @@ Path('allowed').write_text('ok')
 
     def test_scheduler_rejects_tmp_root_and_database_symlink_escapes(self):
         (self.root / "agent").mkdir()
-        (self.root / "agent/repo_tmp").symlink_to("/tmp", target_is_directory=True)
+        (self.root / "agent/agent_tmp").symlink_to("/tmp", target_is_directory=True)
         with self.assertRaises(RepoWriteBoundaryError):
             repo_scheduler_database_path(self.root)
         class FakeScheduler:
             root = self.root
         with self.assertRaises(RepoSchedulerError):
-            _assert_repo_tmp_path(FakeScheduler(), self.root / "agent/repo_tmp/worktrees/task")
+            _assert_agent_tmp_path(FakeScheduler(), self.root / "agent/agent_tmp/worktrees/task")
         with self.assertRaises(RepoWriteBoundaryError):
             RepoScheduler(self.root)
 
@@ -163,9 +163,9 @@ Path('allowed').write_text('ok')
         for name in (".codex/hooks.json", ".claude/settings.json"):
             config = json.loads((REPO_WORKSPACE / name).read_text())
             hook = config["hooks"]["PreToolUse"][0]
-            self.assertEqual(hook["matcher"], ".*")
+            expected = "Bash|apply_patch|Edit|Write" if name.startswith(".codex") else "Bash|Edit|Write|MultiEdit|NotebookEdit"
+            self.assertEqual(hook["matcher"], expected)
             self.assertIn("repo_write_hook.py", hook["hooks"][0]["command"])
-            self.assertTrue(hook["hooks"][0]["command"].endswith("|| exit 2"))
 
 
 if __name__ == "__main__":

@@ -60,14 +60,14 @@ class PublishBoundaryTests(unittest.TestCase):
     def test_recorded_transport_round_trip_binds_request_and_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            transport = RepoPublishTransport("fixture", "recorded", repo_record_path="agent/repo_tmp/publish-request.json")
+            transport = RepoPublishTransport("fixture", "recorded", repo_record_path="agent/agent_tmp/publish-request.json")
             value = candidate()
             receipt = invoke_repo_transport(root, value, transport)
             repo_artifact = verify_repo_receipt(value, transport, receipt)
             self.assertEqual(repo_artifact["repo_artifact_type"], "canonical-publish")
             self.assertEqual(repo_artifact["repo_request_id"], value.repo_identity_digest)
-            self.assertTrue((root / "agent/repo_tmp/publish-request.json").exists())
-            request = json.loads((root / "agent/repo_tmp/publish-request.json").read_text(encoding="utf-8"))
+            self.assertTrue((root / "agent/agent_tmp/publish-request.json").exists())
+            request = json.loads((root / "agent/agent_tmp/publish-request.json").read_text(encoding="utf-8"))
             self.assertEqual(request["repo_delivery"]["repo_identity_digest"], value.repo_identity_digest)
 
     def test_receipt_mismatch_is_rejected(self) -> None:

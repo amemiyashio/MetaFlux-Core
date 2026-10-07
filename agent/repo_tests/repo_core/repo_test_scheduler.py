@@ -20,7 +20,7 @@ from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_git_guard import repo_snapshot
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
-from agent.repo_engine.repo_scheduler_support import _assert_repo_tmp_path
+from agent.repo_engine.repo_scheduler_support import _assert_agent_tmp_path
 from agent.repo_engine.repo_integration import _select_candidates
 from agent.repo_engine.repo_context import RepoCheckSpec
 from agent.repo_engine.repo_executor import execute_repo_attempt
@@ -52,7 +52,7 @@ class SchedulerTests(unittest.TestCase):
         plan_path.parent.mkdir(parents=True)
         save_repo_plan(self.root, plan)
         (self.root / "README").write_text("scheduler fixture\n", encoding="utf-8")
-        (self.root / ".gitignore").write_text("agent/repo_tmp/\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("agent/agent_tmp/\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=self.root, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=self.root, check=True)
         self.scheduler = RepoScheduler(self.root, lease_seconds=120, max_attempts=3)
@@ -71,7 +71,7 @@ class SchedulerTests(unittest.TestCase):
             repo_head_revision=str(current["repo_head_revision"]),
             repo_content_digest=str(current["repo_content_digest"]),
         )
-        path = Path(workspace) / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+        path = Path(workspace) / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(bundle.to_dict(), sort_keys=True) + "\n", encoding="utf-8")
         return bundle.repo_digest
@@ -79,18 +79,18 @@ class SchedulerTests(unittest.TestCase):
     def test_capabilities_and_single_lease(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu")
         self.assertEqual(first["repo_task_id"], "child-a")
-        self.assertTrue(Path(first["repo_workspace_path"]).is_relative_to(self.root / "agent" / "repo_tmp"))
+        self.assertTrue(Path(first["repo_workspace_path"]).is_relative_to(self.root / "agent" / "agent_tmp"))
         self.assertFalse(Path(first["repo_workspace_path"]).is_relative_to(self.root.parent / f"{self.root.name}.repo-agent-worktrees"))
-        self.assertTrue(self.scheduler.database_path.is_relative_to(self.root / "agent" / "repo_tmp"))
+        self.assertTrue(self.scheduler.database_path.is_relative_to(self.root / "agent" / "agent_tmp"))
         with self.assertRaises(RepoSchedulerError):
             self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-a")
         second = self.scheduler.claim(repo_agent_id="agent-cpu")
         self.assertEqual(second["repo_task_id"], "child-b")
         self.assertNotEqual(first["repo_workspace_path"], second["repo_workspace_path"])
 
-    def test_scheduler_rejects_paths_outside_repo_tmp(self) -> None:
-        with self.assertRaisesRegex(RepoSchedulerError, "escapes agent/repo_tmp"):
-            _assert_repo_tmp_path(self.scheduler, self.root.parent / "outside")
+    def test_scheduler_rejects_paths_outside_agent_tmp(self) -> None:
+        with self.assertRaisesRegex(RepoSchedulerError, "escapes agent/agent_tmp"):
+            _assert_agent_tmp_path(self.scheduler, self.root.parent / "outside")
 
     def _configure_dependencies(self, *, conflict: bool = False) -> None:
         plan = load_repo_plan(self.root)
@@ -208,7 +208,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(execution.repo_status, "delivered")
         self.assertEqual(execution.repo_execution.repo_evidence.repo_passed, True)
         self.assertEqual(execution.repo_challenge.repo_decision, "pass")
-        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        findings_path = Path(claim["repo_workspace_path"]) / "agent" / "agent_tmp" / "harness" / "repo-findings.json"
         self.assertEqual(json.loads(findings_path.read_text(encoding="utf-8")), [])
         task = next(item for item in self.scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
         self.assertEqual(task["repo_status"], "delivered")
@@ -303,7 +303,7 @@ class SchedulerTests(unittest.TestCase):
     def test_open_fatal_finding_rejects_acceptance(self) -> None:
         claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         digest = self.write_evidence(claimed["repo_workspace_path"], "check-a")
-        findings_path = Path(claimed["repo_workspace_path"]) / "agent" / "repo_tmp" / "harness" / "repo-findings.json"
+        findings_path = Path(claimed["repo_workspace_path"]) / "agent" / "agent_tmp" / "harness" / "repo-findings.json"
         fatal = RepoFinding("fatal-1", "fatal", "correctness", "Unresolved failure", ("check-a",), "Repair it")
         findings_path.write_text(json.dumps([fatal.to_dict()]), encoding="utf-8")
         with self.assertRaisesRegex(RepoSchedulerError, "blocking findings"):

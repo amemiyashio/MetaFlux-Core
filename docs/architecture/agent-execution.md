@@ -122,7 +122,7 @@ changed paths from that candidate. A recorded transport exists for local
 integration tests and does not publish remotely.
 
 The engine stores current-run state, evidence, diagnostics, and delivery
-artifacts only under ignored `agent/repo_tmp/`. Product facts and accepted progress
+artifacts only under ignored `agent/agent_tmp/`. Product facts and accepted progress
 remain in Goal and Git history.
 [`agent/repo_entry/repo_adapterctl.py`](../../agent/repo_entry/repo_adapterctl.py) provides the
 JSONL runtime bridge for Generic, Codex, Claude, ZCode, and DeepSeek Harness event shapes.

@@ -94,7 +94,7 @@ class ProjectContractTests(unittest.TestCase):
 class OperationContractTests(unittest.TestCase):
     def test_public_operations_and_lifecycle_have_one_executable_definition(self) -> None:
         commands = next(action.choices for action in _parser()._actions if action.dest == "command")
-        self.assertEqual(set(commands), {"inspect", "run", "handoff", "settle", "replan", "deliver"})
+        self.assertEqual(set(commands), {"inspect", "self-check", "review", "run", "handoff", "settle", "replan", "deliver"})
         self.assertEqual(REPO_LIFECYCLE_STATUSES, {"ready", "implementing", "checking", "blocked", "delivered"})
 
 

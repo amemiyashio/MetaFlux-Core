@@ -12,7 +12,7 @@ from .repo_lifecycle import repo_transition_task
 from .repo_locks import RepoFileLock
 from .repo_scheduler_support import (
     RepoSchedulerError,
-    _assert_repo_tmp_path,
+    _assert_agent_tmp_path,
     _integration_record,
     _new_id,
     _plan_digest,
@@ -53,7 +53,7 @@ def _challenge_integration(
         repo_evidence=evidence,
         repo_diff=diff,
     )
-    findings_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-findings-{task['repo_id']}.json"
+    findings_path = scheduler.root / "agent" / "agent_tmp" / "harness" / f"repo-integration-findings-{task['repo_id']}.json"
     findings_path.parent.mkdir(parents=True, exist_ok=True)
     findings_path.write_text(json.dumps([item.to_dict() for item in challenge.repo_findings], indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if challenge.repo_decision != "pass":
@@ -180,7 +180,7 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
             if child.get("repo_task_kind") == "coordination":
                 record = _integration_record(connection, child["repo_id"])
                 workspace = Path(record["repo_integration_path"])
-                evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{child['repo_id']}.json"
+                evidence_path = scheduler.root / "agent" / "agent_tmp" / "harness" / f"repo-integration-{child['repo_id']}.json"
                 digest, attempt = record["repo_evidence_digest"], None
             else:
                 row = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'completed' ORDER BY repo_updated_at DESC LIMIT 1", (child["repo_id"],)).fetchone()
@@ -188,7 +188,7 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
                     raise RepoSchedulerError(f"delivered child has no completed attempt: {child['repo_id']}")
                 attempt = dict(row)
                 workspace = Path(attempt["repo_workspace_path"])
-                evidence_path = workspace / "agent" / "repo_tmp" / "harness" / "repo-evidence.json"
+                evidence_path = workspace / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
                 digest = attempt["repo_evidence_digest"]
             inputs.append((child, workspace, evidence_path, digest, attempt))
         contract = _plan_digest({"repo_tasks": sorted([parent, *children], key=lambda task: task["repo_id"])})
@@ -196,7 +196,7 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
         save_repo_plan(scheduler.root, plan)
 
     integration_id = _new_id(f"integration-{_slug(parent_id)}")
-    integration_path = _assert_repo_tmp_path(scheduler, scheduler.root / "agent" / "repo_tmp" / "integrations" / _slug(parent_id) / integration_id)
+    integration_path = _assert_agent_tmp_path(scheduler, scheduler.root / "agent" / "agent_tmp" / "integrations" / _slug(parent_id) / integration_id)
     branch = f"agent/integration/{_slug(parent_id)}/{integration_id}"
     try:
         base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.strip()
@@ -229,7 +229,7 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
                 subprocess.run(["git", "merge", "--abort"], cwd=integration_path, capture_output=True, check=False)
                 raise RepoSchedulerError("child integration conflict: " + (merge.stderr.strip() or merge.stdout.strip()))
         checks, evidence, challenge = _run_integration_checks(scheduler, parent, integration_path, base, commands, {"repo_parent_task_id": parent_id, "repo_children": [task["repo_id"] for task in selected_children], "repo_plan_digest": contract})
-        evidence_path = scheduler.root / "agent" / "repo_tmp" / "harness" / f"repo-integration-{parent_id}.json"
+        evidence_path = scheduler.root / "agent" / "agent_tmp" / "harness" / f"repo-integration-{parent_id}.json"
         record = {"repo_children": [task["repo_id"] for task in selected_children], "repo_integration_path": str(integration_path), "repo_integration_branch": branch, "repo_checks": checks, "repo_evidence_digest": evidence.repo_digest, "repo_challenge": challenge}
         with scheduler._transaction(repo_plan_mutation=True, repo_kind="integration-complete") as connection:
             current = load_repo_plan(scheduler.root)

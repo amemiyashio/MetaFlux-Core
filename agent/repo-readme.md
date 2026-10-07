@@ -5,18 +5,28 @@ the host agent or a planner command, runs executable leaves in isolated Nix
 environments, records evidence, integrates verified children, and advances the
 project only after delivery.
 
+The `repo` prefix marks interfaces specific to this repository. Runtime scratch
+files live in `agent_tmp/`, the harness temporary directory.
+
 ## Public flow
 
 ```text
-inspect -> run -> settle -> deliver
-             ├-> handoff
-             └-> replan
+inspect -> self-check -> human review -> run -> settle -> deliver
+                                           ├-> handoff
+                                           └-> replan
 ```
 
 The only project task states are `ready`, `implementing`, `checking`, `blocked`,
 and `delivered`. Dependency waiting is derived from the graph. Agent, lease,
 attempt, worktree, and candidate data belongs to the scheduler and never defines
 project progress.
+
+The runtime enforces a workspace admission gate before product work.
+`self-check` runs an isolated lifecycle rehearsal and stops for human review.
+`review` records an explicit decision for that exact report without claiming a
+task. A changed harness/Nix configuration requires a new check; normal task
+advancement retains approval. This gate adds no product task states or progress.
+The Skill at `.agents/skills/repo-agent-conformance/SKILL.md` guides the same CLI.
 
 ## Layout
 
@@ -28,7 +38,7 @@ project progress.
 - `repo_adapters/`: Codex, Claude, ZCode, generic, and DeepSeek Harness mappings.
 - `repo_schemas/`: machine-readable project and scheduler contracts.
 - `repo_tests/`: behavior and contract tests.
-- `repo_tmp/`: ignored evidence, findings, integration records, delivery receipts,
+- `agent_tmp/`: ignored evidence, findings, integration records, delivery receipts,
   and scheduler context.
 
 ## Operating rules
@@ -48,6 +58,8 @@ retains prior states; the working harness contains one current operating model.
 
 ## Implementation ownership
 
+- `repo_admission.py` owns the one runtime self-check/review gate;
+  `repo_conformance.py` runs qualification and `repo_rehearsal.py` exercises it.
 - `repo_lifecycle.py` owns all persisted task status changes and ancestor aggregation.
   Plan views derive dependency waiting without modifying the input graph.
 - `RepoIntegrator` is the only project integration API. Its internal candidate
@@ -55,7 +67,7 @@ retains prior states; the working harness contains one current operating model.
 - `RepoScheduler` owns leases, attempts, worktrees, events, and graph mutations.
 - `repo_executor.py` provides the shared check and evidence pipeline for leaves
   and integration worktrees.
-- Adapters translate host events into the six project actions. Host event names
+- Adapters translate host events into project actions at the same admission gate. Host event names
   remain transport metadata, with no separate project lifecycle.
 
 Goal, plan, and scheduler records are the current project/execution facts.
@@ -76,7 +88,7 @@ acceptance counts root checks backed by an exact delivery receipt in the main
 tree; additional agents, attempts, or hierarchy levels do not increase it.
 
 All scheduler-created worktrees, integration trees, locks, evidence, and
-runtime databases stay under `agent/repo_tmp/`. The scheduler rejects any
+runtime databases stay under `agent/agent_tmp/`. The scheduler rejects any
 derived path outside that boundary before creating it.
 
 Claim verifies completed dependencies and merges their checked commits into

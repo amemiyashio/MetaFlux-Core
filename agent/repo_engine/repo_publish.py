@@ -193,9 +193,9 @@ def _recorded_receipt(root: Path, candidate: RepoDeliveryIdentity, transport: Re
     }
     if transport.repo_record_path:
         path = _relative_path(root, transport.repo_record_path, "publish transport repo_record_path")
-        tmp_root = repo_writable_path(root / "agent" / "repo_tmp", root=root)
+        tmp_root = repo_writable_path(root / "agent" / "agent_tmp", root=root)
         if not path.resolve().is_relative_to(tmp_root):
-            raise RepoPublishError("recorded publish transport record_path must stay under agent/repo_tmp")
+            raise RepoPublishError("recorded publish transport record_path must stay under agent/agent_tmp")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         receipt["repo_artifact"] = {"repo_artifact_type": "recorded-publish", "repo_request_path": str(path.relative_to(root))}

@@ -31,7 +31,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       agent.repo_tests.repo_core.repo_test_recursive
       agent.repo_tests.repo_core.repo_test_write_boundary
       agent.repo_tests.repo_project.repo_test_namespace
-      agent.repo_tests.repo_entry.repo_test_agentctl)
+      agent.repo_tests.repo_entry.repo_test_agentctl
+      agent.repo_tests.repo_entry.repo_test_admission)
     string(REPLACE "." "-" test_slug "${test_name}")
     add_test(
       NAME "metaflux.architecture.${test_slug}"

@@ -16,7 +16,7 @@ REPO_DIRECTORIES = {
     "repo_project",
     "repo_schemas",
     "repo_tests",
-    "repo_tmp",
+    "agent_tmp",
 }
 ADAPTER_IDENTITIES = {"claude", "codex", "generic", "zcode", "deepseek-harness"}
 SCHEMA_KEYS = {
@@ -66,7 +66,7 @@ class RepoNamespaceTests(unittest.TestCase):
     def test_agent_paths_use_repo_namespace(self) -> None:
         for path in AGENT_ROOT.rglob("*"):
             relative = path.relative_to(AGENT_ROOT)
-            if "repo_tmp" in relative.parts or "__pycache__" in relative.parts:
+            if "agent_tmp" in relative.parts or "__pycache__" in relative.parts:
                 continue
             name = path.name
             if path.is_dir():
@@ -85,7 +85,7 @@ class RepoNamespaceTests(unittest.TestCase):
 
     def test_agent_json_fields_use_repo_namespace(self) -> None:
         for path in AGENT_ROOT.rglob("*.json"):
-            if "repo_tmp" in path.parts:
+            if "agent_tmp" in path.parts:
                 continue
             document = json.loads(path.read_text(encoding="utf-8"))
             for key, token_map in _iter_json_keys(document):
@@ -95,7 +95,7 @@ class RepoNamespaceTests(unittest.TestCase):
 
     def test_public_python_symbols_use_repo_namespace(self) -> None:
         for path in AGENT_ROOT.rglob("*.py"):
-            if "repo_tests" in path.parts or "repo_tmp" in path.parts or path.name == "__init__.py":
+            if "repo_tests" in path.parts or "agent_tmp" in path.parts or path.name == "__init__.py":
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in tree.body:
