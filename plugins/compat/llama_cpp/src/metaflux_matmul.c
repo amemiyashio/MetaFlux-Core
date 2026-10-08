@@ -613,6 +613,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
      * is one graph, so that copy happens once per prompt rather than per node. */
     const bool batched = m >= MF_W_WMMA_MIN_M;
     const bool w4 = mf_weights_are_w4();
+    const double gpu_launch_start = mf_now();
     if (batched) {
         const char * const kernel_name = w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16";
         const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
@@ -649,6 +650,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
             memcpy((char *) node->data + (size_t) r * node->nb[1], tile + (size_t) r * n,
                    (size_t) n * sizeof(float));
         }
+        g_prefill_dispatches++;
     } else {
         /* The nibble decode kernel covers four columns per thread, so its grid is
          * a quarter as wide as the byte kernel's. */
@@ -708,7 +710,9 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         }
         mf_queue_flush();
         mf_gemv_audit(node, weight, m);
+        g_decode_dispatches++;
     }
+    g_gpu_seconds += (mf_now() - gpu_launch_start);
     if (getenv("MF_REPO_ROUTE_TRACE")) fprintf(stderr, "MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n", mf_weights_are_w4(), m, n, k);
     return true;
 }
