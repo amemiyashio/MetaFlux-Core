@@ -90,20 +90,32 @@ int main(int argc, char ** argv) {
             batch.token[i] = tokens[start + i]; batch.pos[i] = i;
             batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = 1;
         }
-        if (llama_decode(ctx, batch) != 0) return 1;
+        if (llama_decode(ctx, batch) != 0) {
+            std::cerr << "quality error: llama_decode failed at start=" << start << std::endl;
+            return 1;
+        }
         for (int i = 0; i < 511; ++i) {
             const float * logits = llama_get_logits_ith(ctx, i);
-            if (!logits) return 1;
+            if (!logits) {
+                std::cerr << "quality error: logits null at i=" << i << std::endl;
+                return 1;
+            }
             double maximum = -INFINITY;
             for (int j = 0; j < vocabulary_size; ++j) {
-                if (!std::isfinite(logits[j])) return 1;
+                if (!std::isfinite(logits[j])) {
+                    std::cerr << "quality error: non-finite logit at i=" << i << " j=" << j << " val=" << logits[j] << std::endl;
+                    return 1;
+                }
                 maximum = std::max(maximum, (double) logits[j]);
             }
             double sum = 0;
             for (int j = 0; j < vocabulary_size; ++j) sum += std::exp(logits[j] - maximum);
             auto token = tokens[start + i + 1];
             double value = maximum + std::log(sum) - logits[token];
-            if (!std::isfinite(value) || value < 0) return 1;
+            if (!std::isfinite(value) || value < 0) {
+                std::cerr << "quality error: bad nll value=" << value << " at token=" << token << std::endl;
+                return 1;
+            }
             nll.push_back(value); predicted.push_back(token);
         }
         llama_batch_free(batch);

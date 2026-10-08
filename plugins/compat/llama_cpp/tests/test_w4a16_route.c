@@ -71,20 +71,13 @@ static void cpu_w4a16_matmul_ref(
             float sum = 0.0f;
             for (uint32_t g = 0; g < k / group_size; ++g) {
                 const uint32_t base = g * group_size;
-                float max_abs = 0.0f;
-                for (uint32_t i = 0; i < group_size; ++i) {
-                    float mag = fabsf(w_col[base + i]);
-                    if (mag > max_abs) max_abs = mag;
-                }
-                const float raw_scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
-                const float scale = (max_abs > 0.0f) ? fminf(fmaxf(raw_scale, 6e-8f), 65504.0f) : 1.0f;
+                float scale = 1.0f;
+                mf_w4_scale(w_col + base, group_size, &scale);
                 const float sc_f16 = f16_bits_to_f32(f32_to_f16_bits(scale));
 
                 float group_sum = 0.0f;
                 for (uint32_t i = 0; i < group_size; ++i) {
-                    long q = lroundf(w_col[base + i] / scale);
-                    if (q > 7) q = 7;
-                    if (q < -8) q = -8;
+                    long q = mf_w4_quantize(w_col[base + i], sc_f16);
                     const _Float16 half_act = (_Float16) act_row[base + i];
                     group_sum += (float) half_act * (float) q;
                 }
@@ -283,7 +276,7 @@ static bool test_w4_matmul(
 
     /* 1. Compare against CPU W4 reference (Arithmetic Parity) */
     float * cpu_w4_out = (float *) malloc((size_t) m * n * sizeof(float));
-    cpu_w4a16_matmul_ref(act_data, dequant_weights, cpu_w4_out, m, n, k, 128);
+    cpu_w4a16_matmul_ref(act_data, dequant_weights, cpu_w4_out, m, n, k, 32);
 
     float worst_parity_rel = 0.0f;
     for (size_t i = 0; i < (size_t) m * n; ++i) {

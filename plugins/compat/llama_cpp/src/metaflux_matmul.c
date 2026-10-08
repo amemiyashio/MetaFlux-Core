@@ -39,7 +39,7 @@ extern void dequantize_row_q4_K(const void * x, float * y, int64_t k);
 extern void dequantize_row_q5_K(const void * x, float * y, int64_t k);
 extern void dequantize_row_q6_K(const void * x, float * y, int64_t k);
 
-#define MF_W_GROUP_SIZE  128U
+#define MF_W_GROUP_SIZE  32U
 #define MF_W_ROW_TILE    128U
 #define MF_W_GEMV_THREADS 256U
 #define MF_W_WMMA_MIN_M  16U
@@ -168,12 +168,14 @@ static bool mf_pack_column_w4(const float * values, uint32_t k, uint32_t n, uint
         const uint32_t base = g * MF_W_GROUP_SIZE;
         float scale;
         if (!mf_w4_scale(values + base, MF_W_GROUP_SIZE, &scale)) return false;
-        scales[(size_t) g * n + col] = f32_to_f16_bits(scale);
+        const uint16_t sc_bits = f32_to_f16_bits(scale);
+        scales[(size_t) g * n + col] = sc_bits;
+        const float sc_f16 = f16_bits(sc_bits);
 
         for (uint32_t i = 0; i < MF_W_GROUP_SIZE; i += 8) {
             uint32_t word = 0;
             for (uint32_t p = 0; p < 8; ++p) {
-                long quantized = mf_w4_quantize(values[base + i + p], scale);
+                long quantized = mf_w4_quantize(values[base + i + p], sc_f16);
                 word |= ((uint32_t) (quantized + 8) & 0x0FU) << (4U * p);
             }
             packed[(size_t) ((base + i) / 8U) * n + col] = word;
@@ -346,6 +348,10 @@ const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node) {
     }
     const struct ggml_tensor * weight = node->src[0];
     const struct ggml_tensor * activation = node->src[1];
+    const char * weight_name = ggml_get_name(weight);
+    if (weight_name && strcmp(weight_name, "output.weight") == 0) {
+        return "the output projection remains on CPU";
+    }
     if (node->type != GGML_TYPE_F32) {
         return "the node is not f32";
     }
