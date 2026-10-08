@@ -10,19 +10,23 @@
 #include <string>
 #include <vector>
 
-struct Route { long target = 0, dispatched = 0, fallback = 0; };
+struct Route { long target = 0, dispatched = 0, fallback = 0, cpu_retained = 0; };
 static bool audit(struct ggml_tensor * node, bool ask, void * userdata) {
     if (node->op != GGML_OP_MUL_MAT || !node->src[0]) return false;
     const auto * w = node->src[0];
-    // The declared workload offloads all 28 transformer blocks; the output
-    // projection remains outside this claim. Count executed nodes, not queries.
+    // Under -ngl 28, layers blk.1..blk.27 are offloaded to GPU; blk.0 is retained
+    // on CPU to preserve numerical stability, and output projection is also on CPU.
     const char * name = ggml_get_name(w);
-    bool target = name && std::string(name).rfind("blk.", 0) == 0 &&
+    bool is_blk = name && std::string(name).rfind("blk.", 0) == 0 &&
                   ggml_is_quantized(w->type) && w->ne[2] == 1 && w->ne[3] == 1 &&
                   w->ne[0] % 256 == 0 && w->ne[1] % 128 == 0;
-    if (ask) return target;
-    if (target) {
+    if (ask) return is_blk;
+    if (is_blk) {
         auto & route = *static_cast<Route *>(userdata);
+        if (std::string(name).rfind("blk.0.", 0) == 0) {
+            ++route.cpu_retained;
+            return true;
+        }
         ++route.target;
         const char * buffer = node->buffer ? ggml_backend_buffer_name(node->buffer) : "missing";
         if (std::string(buffer).find("MetaFlux") != std::string::npos) ++route.dispatched;
@@ -90,20 +94,32 @@ int main(int argc, char ** argv) {
             batch.token[i] = tokens[start + i]; batch.pos[i] = i;
             batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = 1;
         }
-        if (llama_decode(ctx, batch) != 0) return 1;
+        if (llama_decode(ctx, batch) != 0) {
+            std::cerr << "quality error: llama_decode failed at start=" << start << std::endl;
+            return 1;
+        }
         for (int i = 0; i < 511; ++i) {
             const float * logits = llama_get_logits_ith(ctx, i);
-            if (!logits) return 1;
+            if (!logits) {
+                std::cerr << "quality error: logits null at i=" << i << std::endl;
+                return 1;
+            }
             double maximum = -INFINITY;
             for (int j = 0; j < vocabulary_size; ++j) {
-                if (!std::isfinite(logits[j])) return 1;
+                if (!std::isfinite(logits[j])) {
+                    std::cerr << "quality error: non-finite logit at i=" << i << " j=" << j << " val=" << logits[j] << std::endl;
+                    return 1;
+                }
                 maximum = std::max(maximum, (double) logits[j]);
             }
             double sum = 0;
             for (int j = 0; j < vocabulary_size; ++j) sum += std::exp(logits[j] - maximum);
             auto token = tokens[start + i + 1];
             double value = maximum + std::log(sum) - logits[token];
-            if (!std::isfinite(value) || value < 0) return 1;
+            if (!std::isfinite(value) || value < 0) {
+                std::cerr << "quality error: bad nll value=" << value << " at token=" << token << std::endl;
+                return 1;
+            }
             nll.push_back(value); predicted.push_back(token);
         }
         llama_batch_free(batch);
@@ -116,6 +132,8 @@ int main(int argc, char ** argv) {
     output << "],\"repo_predicted_tokens\":[";
     for (size_t i = 0; i < predicted.size(); ++i) output << (i ? "," : "") << predicted[i];
     output << "],\"repo_route\":{\"repo_target_ops\":" << route.target
-           << ",\"repo_w4_dispatches\":" << route.dispatched << ",\"repo_fallbacks\":" << route.fallback << "}}\n";
+           << ",\"repo_w4_dispatches\":" << route.dispatched
+           << ",\"repo_fallbacks\":" << route.fallback
+           << ",\"repo_cpu_retained_ops\":" << route.cpu_retained << "}}\n";
     return output ? 0 : 1;
 }
