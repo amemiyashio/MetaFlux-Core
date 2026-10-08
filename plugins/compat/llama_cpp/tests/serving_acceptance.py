@@ -61,7 +61,7 @@ def _run(argv, output, *, env=None, stderr_output=None):
         if completed.returncode == 0:
             return 0
         if attempt == 0:
-            time.sleep(2)
+            time.sleep(3)
     if completed.returncode:
         raise ValueError(f"command failed ({completed.returncode}), raw output: {output.relative_to(ROOT)}")
     return completed.returncode
@@ -185,6 +185,7 @@ def _serving():
                 cpu_env["GGML_BACKEND_PATH"] = str(cpu_backend)
             exits.append(_run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env))
         exits.append(_run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env))
+        time.sleep(3)
         prompt = "Explain how rotary position embeddings work in a transformer."
         argv = [client, "-m", models[0], "--device", "MetaFlux0", "-ngl", "28", "-t", "8", "-c", "512",
                 "--no-repack", "--temp", "0", "-p", prompt, "-n", "64", "-st", "--simple-io"]
