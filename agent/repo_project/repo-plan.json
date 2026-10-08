@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 30,
+  "repo_plan_revision": 88,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -107,9 +107,10 @@
         "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route"
+      "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -283,7 +284,7 @@
       "repo_depends_on": [],
       "repo_description": "Use the existing plugins/compat/llama_cpp direct in-process backend, not a daemon proxy or a retired interposition harness. Pin the unmodified llama.cpp client, GGUF model hashes, prompt, token count, offload and thread settings. Build the manifest-pinned unmodified client and headers using declared rocm Flake tools inside repository tmp/; do not discover an arbitrary installed client by scanning /nix/store. Missing declared build dependencies are a concrete environment blocker to resolve before a fresh attempt; never change pinned Nix inputs inside an active attempt; configure optimized builds and register focused serving CTests. Record repeated real gfx1103 generation, numerical/reference checks, dispatch/fallback trace and throughput baseline. The existing verify_direct_route.sh 12 tokens/s gate and historical README rates are not the project >50 tokens/s acceptance. Establish measurements before choosing additional optimizations. Keep downloads, models, build output and measurements inside repository tmp/ or agent/agent_tmp/.",
       "repo_id": "task-serving-baseline",
-      "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with focused automated acceptance.",
+      "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 100,
