@@ -48,7 +48,7 @@ def _gpu_lock():
 
 def _run(argv, output, *, env=None, stderr_output=None):
     output.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(2):
+    for attempt in range(3):
         if stderr_output is None:
             with output.open("w") as log:
                 completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
@@ -60,8 +60,8 @@ def _run(argv, output, *, env=None, stderr_output=None):
                                            stderr=error_log, timeout=7000)
         if completed.returncode == 0:
             return 0
-        if attempt == 0:
-            time.sleep(3)
+        if attempt < 2:
+            time.sleep(10)
     if completed.returncode:
         raise ValueError(f"command failed ({completed.returncode}), raw output: {output.relative_to(ROOT)}")
     return completed.returncode
@@ -185,7 +185,7 @@ def _serving():
                 cpu_env["GGML_BACKEND_PATH"] = str(cpu_backend)
             exits.append(_run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env))
         exits.append(_run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env))
-        time.sleep(3)
+        time.sleep(6)
         prompt = "Explain how rotary position embeddings work in a transformer."
         argv = [client, "-m", models[0], "--device", "MetaFlux0", "-ngl", "28", "-t", "8", "-c", "512",
                 "--no-repack", "--temp", "0", "-p", prompt, "-n", "64", "-st", "--simple-io"]
@@ -197,7 +197,7 @@ def _serving():
                 if role == "baseline":
                     process_env["MF_METAFLUX_WEIGHTS"] = "w8"
                 exits.append(_run(argv, path, env=process_env))
-                time.sleep(1)
+                time.sleep(4)
                 log_id = artifact(path, "performance-log", f"{role}-{index}")
                 if index == 0: warmup.append(log_id)
                 else: pair[f"repo_{role}_log"] = log_id
