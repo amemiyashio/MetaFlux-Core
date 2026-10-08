@@ -202,7 +202,8 @@ def _serving():
     inputs["tokens"] = artifact(tokens, "tokens", "tokens")
     reference_id = artifact(reference_file, "quality-reference", "reference-quality")
     candidate_id = artifact(candidate_file, "quality-candidate", "candidate-quality")
-    artifact(directory / "reference-quality.log", "quality-log", "reference-quality-log")
+    if (directory / "reference-quality.log").is_file():
+        artifact(directory / "reference-quality.log", "quality-log", "reference-quality-log")
     artifact(directory / "candidate-quality.log", "quality-log", "candidate-quality-log")
     baseline_id = artifact(baseline_module, "baseline-backend", "baseline-backend")
     probe_id = artifact(directory / "lock-probe.json", "teardown-log", "lock-probe")
