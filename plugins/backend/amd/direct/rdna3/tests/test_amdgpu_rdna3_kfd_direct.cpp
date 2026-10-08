@@ -7,6 +7,9 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
 #include "test_kernel_fixture.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <chrono>
 #include <cmath>
