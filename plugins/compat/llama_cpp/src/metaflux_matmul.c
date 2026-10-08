@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "metaflux_matmul.h"
+#include "metaflux_w4.h"
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
@@ -161,35 +162,24 @@ static void mf_pack_column(const float * values, uint32_t k, uint32_t n, uint32_
 /* The four-bit layout the repository's nibble kernels read: one scale per
  * 128-value group (half bits), then each group's values quantized to a nibble in
  * offset binary, eight per word, words row-major over [k/8][n]. */
-static void mf_pack_column_w4(const float * values, uint32_t k, uint32_t n, uint32_t col,
+static bool mf_pack_column_w4(const float * values, uint32_t k, uint32_t n, uint32_t col,
                               uint32_t * packed, uint16_t * scales) {
     for (uint32_t g = 0; g < k / MF_W_GROUP_SIZE; ++g) {
         const uint32_t base = g * MF_W_GROUP_SIZE;
-        float max_abs = 0.0f;
-        for (uint32_t i = 0; i < MF_W_GROUP_SIZE; ++i) {
-            const float magnitude = fabsf(values[base + i]);
-            if (magnitude > max_abs) {
-                max_abs = magnitude;
-            }
-        }
-        const float scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
+        float scale;
+        if (!mf_w4_scale(values + base, MF_W_GROUP_SIZE, &scale)) return false;
         scales[(size_t) g * n + col] = f32_to_f16_bits(scale);
 
         for (uint32_t i = 0; i < MF_W_GROUP_SIZE; i += 8) {
             uint32_t word = 0;
             for (uint32_t p = 0; p < 8; ++p) {
-                long quantized = lroundf(values[base + i + p] / scale);
-                if (quantized > 7) {
-                    quantized = 7;
-                }
-                if (quantized < -8) {
-                    quantized = -8;
-                }
+                long quantized = mf_w4_quantize(values[base + i + p], scale);
                 word |= ((uint32_t) (quantized + 8) & 0x0FU) << (4U * p);
             }
             packed[(size_t) ((base + i) / 8U) * n + col] = word;
         }
     }
+    return true;
 }
 
 /* Which kernel family the packed weights target. Four-bit is the default: it
@@ -204,12 +194,14 @@ static bool mf_weights_are_w4(void) {
     return cached == 1;
 }
 
-static mf_weight_t * mf_weight_lookup(const void * src_data) {
-    if (src_data == NULL) {
+static mf_weight_t * mf_weight_lookup(const struct ggml_tensor * tensor) {
+    if (tensor == NULL || tensor->data == NULL) {
         return NULL;
     }
     for (size_t i = 0; i < g_weight_count; ++i) {
-        if (g_weights[i].src_data == src_data) {
+        const mf_weight_t * entry = &g_weights[i];
+        if (entry->src_data == tensor->data && entry->k == (uint32_t) tensor->ne[0] &&
+            entry->n == (uint32_t) tensor->ne[1] && entry->type == (uint32_t) tensor->type) {
             return &g_weights[i];
         }
     }
@@ -242,7 +234,7 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     if (!mf_weight_packable(tensor) || tensor->data == NULL) {
         return NULL;
     }
-    mf_weight_t * existing = mf_weight_lookup(tensor->data);
+    mf_weight_t * existing = mf_weight_lookup(tensor);
     if (existing != NULL) {
         return existing;
     }
@@ -289,8 +281,13 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
         const char * row_src = (const char *) tensor->data + (size_t) col * tensor->nb[1];
         dequant(row_src, row, k);
         if (w4) {
-            mf_pack_column_w4(row, entry.k, entry.n, col, (uint32_t *) packed_cpu,
-                              (uint16_t *) scales_cpu);
+            if (!mf_pack_column_w4(row, entry.k, entry.n, col, (uint32_t *) packed_cpu,
+                                   (uint16_t *) scales_cpu)) {
+                free(row);
+                mf_kfd_bridge_free(packed_cpu, entry.packed_bytes);
+                mf_kfd_bridge_free(scales_cpu, entry.scales_bytes);
+                return NULL;
+            }
         } else {
             mf_pack_column(row, entry.k, entry.n, col, (uint32_t *) packed_cpu,
                            (uint16_t *) scales_cpu);
@@ -343,28 +340,23 @@ static void mf_trace_decision(const struct ggml_tensor * node, const char * reas
     fflush(stderr);
 }
 
-bool mf_mul_mat_supported(const struct ggml_tensor * node) {
-    mf_register_stats();
+const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node) {
     if (node == NULL || node->op != GGML_OP_MUL_MAT || node->src[0] == NULL || node->src[1] == NULL) {
-        return false;
+        return "invalid matmul node";
     }
     const struct ggml_tensor * weight = node->src[0];
     const struct ggml_tensor * activation = node->src[1];
     if (node->type != GGML_TYPE_F32) {
-        mf_trace_decision(node, "the node is not f32");
-        return false;
+        return "the node is not f32";
     }
     if (activation->type != GGML_TYPE_F32) {
-        mf_trace_decision(node, "the activation is not f32");
-        return false;
+        return "the activation is not f32";
     }
     if (weight->type == GGML_TYPE_F32 || weight->type == GGML_TYPE_F16) {
-        mf_trace_decision(node, "the weight is not quantized");
-        return false;
+        return "the weight is not quantized";
     }
     if (!mf_weight_packable(weight)) {
-        mf_trace_decision(node, "the weight is not packable");
-        return false;
+        return "the weight is not packable";
     }
     /* The weight has to live in this backend's buffer: that is what makes the
      * node this backend's to run rather than the CPU's. The activation is not
@@ -372,28 +364,36 @@ bool mf_mul_mat_supported(const struct ggml_tensor * node) {
      * asking - so only its type and shape are checked here, and the dispatch
      * reads it through ggml's buffer API whichever buffer it lands in. */
     if (!mf_node_in_our_buffer(weight)) {
-        mf_trace_decision(node, "the weight is not in this backend's buffer");
-        return false;
+        return "the weight is not in this backend's buffer";
     }
     const int64_t k = weight->ne[0];
     const int64_t n = weight->ne[1];
     if (k <= 0 || n <= 0 || activation->ne[0] != k || node->ne[0] != n ||
-        node->ne[1] != activation->ne[1]) {
-        mf_trace_decision(node, "the shapes do not line up");
-        return false;
+        node->ne[1] != activation->ne[1] || activation->ne[1] <= 0) {
+        return "the shapes do not line up";
+    }
+    if (activation->ne[2] != 1 || activation->ne[3] != 1 ||
+        node->ne[2] != 1 || node->ne[3] != 1) {
+        return "higher batch/head dimensions not supported";
     }
     if ((k % 256) != 0 || (n % MF_W_ROW_TILE) != 0 || n > 262144) {
-        mf_trace_decision(node, "the dimensions miss the kernel granularity");
-        return false;
+        return "the dimensions miss the kernel granularity";
     }
     /* Both the activation and the result are read and written by the kernels
      * directly, so both must be laid out as the kernels expect. */
-    if ((size_t) activation->nb[1] != (size_t) k * sizeof(float) ||
+    if ((size_t) activation->nb[0] != sizeof(float) || (size_t) node->nb[0] != sizeof(float) ||
+        (size_t) activation->nb[1] != (size_t) k * sizeof(float) ||
         (size_t) node->nb[1] != (size_t) n * sizeof(float)) {
-        mf_trace_decision(node, "the rows are not contiguous");
-        return false;
+        return "the rows or elements are not contiguous";
     }
-    return true;
+    return NULL;
+}
+
+bool mf_mul_mat_supported(const struct ggml_tensor * node) {
+    mf_register_stats();
+    const char * reason = mf_mul_mat_rejection_reason(node);
+    if (reason && node && node->src[0] && node->src[1]) mf_trace_decision(node, reason);
+    return reason == NULL;
 }
 
 /* Scratch the dispatch grows on demand: the activation read back, its half
@@ -557,6 +557,7 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
 }
 
 bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
+    if (!mf_mul_mat_supported(node)) return false;
     struct ggml_tensor * weight_tensor = node->src[0];
     struct ggml_tensor * activation = node->src[1];
     mf_weight_t * weight = mf_weight_get(weight_tensor);
@@ -702,5 +703,6 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         mf_queue_flush();
         mf_gemv_audit(node, weight, m);
     }
+    if (getenv("MF_REPO_ROUTE_TRACE")) fprintf(stderr, "MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n", mf_weights_are_w4(), m, n, k);
     return true;
 }

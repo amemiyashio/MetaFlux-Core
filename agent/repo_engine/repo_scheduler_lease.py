@@ -12,10 +12,12 @@ import subprocess
 import sqlite3
 from typing import Any, Iterable, Mapping
 
+from .repo_scheduler_support import repo_contract_attempt_count
 from .repo_lifecycle import repo_transition_task
 from .repo_scheduler_support import RepoSchedulerError, _iso, _json, _required_check_ids, _utc_now
 from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
 from .repo_evidence import repo_evidence_from_dict
+from .repo_measurements import repo_validate_measurements
 from .repo_git_guard import RepoGitGuardError, repo_snapshot
 from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
 
@@ -55,9 +57,8 @@ def _reap_expired(scheduler, connection: sqlite3.Connection, now: float) -> list
     ).fetchall()
     expired: list[str] = []
     for lease in rows:
-        attempt_count = int(connection.execute(
-            "SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ?", (lease["repo_task_id"],)
-        ).fetchone()[0])
+        contract = connection.execute("SELECT repo_contract_digest FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()[0]
+        attempt_count = repo_contract_attempt_count(connection, lease["repo_task_id"], contract)
         target = "blocked" if attempt_count >= scheduler.max_attempts else "ready"
         plan = load_repo_plan(scheduler.root)
         repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
@@ -162,7 +163,7 @@ def repo_scheduler_handoff(scheduler, *, repo_agent_id: str, repo_lease_id: str,
     with scheduler._transaction(repo_plan_mutation=True, repo_kind="handoff") as connection:
         lease = scheduler._lease(connection, repo_agent_id, repo_lease_id)
         attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()
-        count = int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ?", (lease["repo_task_id"],)).fetchone()[0])
+        count = repo_contract_attempt_count(connection, lease["repo_task_id"], attempt["repo_contract_digest"])
         connection.execute("UPDATE repo_leases SET repo_status = 'released', repo_expires_at = ? WHERE repo_lease_id = ?", (now, repo_lease_id))
         connection.execute("UPDATE repo_attempts SET repo_status = 'interrupted', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", (repo_reason, now, lease["repo_attempt_id"]))
         connection.execute("UPDATE repo_agents SET repo_status = 'idle', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
@@ -229,7 +230,7 @@ def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_i
         return {"repo_task_id": repo_task_id, "repo_status": repo_status, "repo_lease_id": repo_lease_id}
 
 
-def _verified_evidence(workspace: Path, expected_digest: str, required_checks: Iterable[str]) -> int:
+def _verified_evidence(workspace: Path, expected_digest: str, required_checks: Iterable[str], *, policy_root: Path | None = None) -> int:
     evidence_path = workspace / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
     if not expected_digest or not evidence_path.is_file():
         raise RepoSchedulerError("acceptance requires a persisted repo-evidence.json and repo_evidence_digest")
@@ -242,6 +243,13 @@ def _verified_evidence(workspace: Path, expected_digest: str, required_checks: I
         raise RepoSchedulerError("scheduler evidence digest or pass status is invalid")
     if evidence.repo_head_revision != snapshot["repo_head_revision"] or evidence.repo_content_digest != snapshot["repo_content_digest"]:
         raise RepoSchedulerError("scheduler evidence is stale for the candidate worktree")
+    for result in evidence.repo_results:
+        try:
+            repo_validate_measurements(workspace, result.repo_id, evidence.repo_artifacts, evidence.repo_measurements,
+                                       expected_head=evidence.repo_head_revision,
+                                       expected_environment=evidence.repo_environment_digest, policy_root=policy_root)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise RepoSchedulerError(f"invalid dependency measurements: {error}") from error
     passed_checks = {item.repo_id for item in evidence.repo_results if item.repo_status == "passed"}
     if not _required_check_ids(required_checks) <= passed_checks:
         raise RepoSchedulerError("candidate acceptance checks are missing from passing evidence")

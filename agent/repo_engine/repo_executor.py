@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence, TYPE_CHECKING
 from .repo_context import RepoCheckSpec
 from .repo_challenge import RepoChallengeResult, challenge_repo_task
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence, repo_collect_check_metadata
+from .repo_evidence import repo_collect_check_records, RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence, repo_collect_check_metadata
 from .repo_git_guard import repo_snapshot, repo_task_changed_paths
 from .repo_write_boundary import repo_boundary_command, repo_writable_path
 
@@ -119,6 +119,7 @@ def run_repo_checks(
             repo_returncode=completed.returncode, repo_stdout=completed.stdout,
             repo_stderr=completed.stderr, repo_optional=check.repo_optional,
         ))
+    artifacts, measurements = repo_collect_check_records(result.repo_stdout for result in results if result.repo_status == "passed")
     after = repo_snapshot(root_path)
     metadata = dict(repo_metadata or {})
     metadata.update(repo_collect_check_metadata(result.repo_stdout for result in results if result.repo_status == "passed"))
@@ -129,6 +130,7 @@ def run_repo_checks(
         repo_head_revision=str(after.get("repo_head_revision")),
         repo_content_digest=str(after.get("repo_content_digest")),
         repo_metadata=metadata,
+        repo_artifacts=artifacts, repo_measurements=measurements,
         cwd=root_path,
         repo_shell_profile=environment.repo_shell_profile if environment else None,
         repo_flake_revision=environment.repo_flake_revision if environment else None,

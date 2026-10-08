@@ -30,4 +30,16 @@ def load_repo_risk_profile(repo_risk: str, root: str | Path | None = None) -> Ma
     return profile
 
 
-__all__ = ["RepoPolicyError", "load_repo_risk_profile"]
+def load_repo_acceptance_policy(check_id: str, root: str | Path | None = None) -> Mapping[str, Any] | None:
+    path = Path(root) / "agent/repo_project/repo-risk-profiles.json" if root else Path(__file__).resolve().parents[1] / "repo_project/repo-risk-profiles.json"
+    if not path.is_file():
+        return None
+    document = json.loads(path.read_text(encoding="utf-8"))
+    policies = document.get("repo_acceptance_policies", [])
+    if not isinstance(policies, list):
+        return None
+    return next((policy for policy in policies
+                 if policy.get("repo_check_id") == check_id), None)
+
+
+__all__ = ["RepoPolicyError", "load_repo_risk_profile", "load_repo_acceptance_policy"]

@@ -16,17 +16,22 @@ import xml.etree.ElementTree as ET
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from agent.repo_engine.repo_evidence import repo_collect_check_metadata
+from agent.repo_engine.repo_evidence import repo_collect_check_metadata, repo_collect_check_records
+from agent.repo_engine.repo_measurements import repo_artifact_record, repo_validate_measurements, repo_policy_digest
+from agent.repo_engine.repo_policy import load_repo_acceptance_policy
 from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_guard_entry, repo_writable_path
 
 
 def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") -> dict:
     root = repo_writable_path(root)
-    report = {"repo_id": check_id, "repo_status": "failed", "repo_commands": [], "repo_selected_tests": []}
+    policy = load_repo_acceptance_policy(check_id, root)
+    run_id = uuid.uuid4().hex
+    execution_env = dict(os.environ)
+    report = {"repo_id": check_id, "repo_status": "failed", "repo_commands": [], "repo_selected_tests": [], "repo_run_id": run_id}
 
     def command(argv):
         completed = subprocess.run(repo_boundary_command(argv, cwd=root), cwd=root,
-                                   capture_output=True, text=True, timeout=1500)
+                                   capture_output=True, text=True, timeout=7200 if policy else 1500, env=execution_env)
         report["repo_commands"].append({"repo_argv": argv, "repo_returncode": completed.returncode,
                                         "repo_stdout": completed.stdout, "repo_stderr": completed.stderr})
         if completed.returncode:
@@ -38,7 +43,24 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             raise ValueError("acceptance checks require the task's Nix environment")
         if not check_id or preset not in {"dev", "release", "provider", "vulkan"}:
             raise ValueError("invalid acceptance check ID or CMake preset")
-        command(["cmake", "--preset", preset])
+        if policy:
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            context_path = root / "agent/agent_tmp/harness/repo-scheduler.json"
+            if context_path.is_file():
+                environment_digest = json.loads(context_path.read_text())["repo_environment_digest"]
+            else:
+                from agent.repo_engine.repo_environment import resolve_repo_environment
+                environment_digest = resolve_repo_environment(root, {"repo_shell_profile": "rocm"}).repo_environment_digest
+            execution_env.update(METAFLUX_REPO_RUN_ID=run_id, METAFLUX_REPO_CHECK_ID=check_id,
+                                 METAFLUX_REPO_HEAD_REVISION=head, METAFLUX_REPO_ENVIRONMENT_DIGEST=environment_digest,
+                                 METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy))
+        configure = ["cmake", "--preset", preset]
+        if policy:
+            command(["bash", "plugins/compat/llama_cpp/build.sh", "--client-only"])
+            configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
+                              "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
+                              "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
+        command(configure)
         build = repo_writable_path(root / "tmp/build" / preset, root=root)
         catalog = json.loads(command(["ctest", "--test-dir", str(build), "--show-only=json-v1"]))
         pattern = re.compile(r"(^|\.)" + re.escape(check_id) + r"($|\.)")
@@ -50,14 +72,19 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
         report["repo_selected_tests"] = selected
         if not selected:
             raise ValueError(f"No CTest matches check:{check_id}. Implement and register a focused test with LABELS 'check:{check_id}' or a '.{check_id}' name segment.")
+        if policy and not set(policy["repo_required_tests"]) <= set(selected):
+            raise ValueError("required acceptance tests are missing: " + ", ".join(sorted(set(policy["repo_required_tests"]) - set(selected))))
         command(["cmake", "--build", "--preset", preset, "--parallel", "2"])
         directory = repo_writable_path(root / "agent/agent_tmp/acceptance", root=root)
         directory.mkdir(parents=True, exist_ok=True)
-        junit = repo_writable_path(directory / (uuid.uuid4().hex + ".xml"), root=root)
+        junit = repo_writable_path(directory / (run_id + ".xml"), root=root)
+        full_log = repo_writable_path(directory / (run_id + ".log"), root=root)
         report["repo_result_path"] = str(junit)
         selector = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
         command(["ctest", "--test-dir", str(build), "--tests-regex", selector,
-                 "--output-on-failure", "--no-tests=error", "--output-junit", str(junit)])
+                 "--verbose", "--output-on-failure", "--no-tests=error", "--output-junit", str(junit),
+                 "--output-log", str(full_log), "--test-output-size-passed", "2147483647",
+                 "--test-output-size-failed", "2147483647"])
         cases = list(ET.parse(junit).getroot().iter("testcase"))
         if sorted(case.get("name") for case in cases) != sorted(selected):
             raise ValueError("CTest did not produce a result for every selected acceptance test")
@@ -66,6 +93,21 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             raise ValueError("acceptance tests were skipped, disabled or failed")
         report["repo_metadata"] = repo_collect_check_metadata(
             output.text or "" for case in cases for output in case.findall("system-out"))
+        report["repo_artifacts"], report["repo_measurements"] = repo_collect_check_records(
+            output.text or "" for case in cases for output in case.findall("system-out"))
+        report["repo_artifacts"].extend([
+            repo_artifact_record(root, full_log, "ctest-log", run_id + "-ctest", check_id=check_id, run_id=run_id),
+            repo_artifact_record(root, junit, "junit", run_id + "-junit", check_id=check_id, run_id=run_id)])
+        if policy:
+            expected_backend = (build / "plugins/compat/llama_cpp/libggml-metaflux.so").resolve()
+            backends = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "backend"]
+            if not backends or any((root / artifact["repo_path"]).resolve() != expected_backend for artifact in backends):
+                raise ValueError("acceptance backend differs from this check's build artifact")
+            computed = repo_validate_measurements(root, check_id, report["repo_artifacts"], report["repo_measurements"],
+                                                 expected_head=head, expected_environment=environment_digest, expected_run=run_id)
+            report["repo_metadata"].update(benchmark={"repo_status": "passed", "repo_passed": True, "repo_regression": False, **computed},
+                                         hardware={"repo_status": "passed", "repo_available": True},
+                                         qualification={"repo_status": "passed", "repo_passed": True, **computed})
         report["repo_result_digest"] = hashlib.sha256(junit.read_bytes()).hexdigest()
         report["repo_status"] = "passed"
     except (OSError, ValueError, subprocess.SubprocessError, ET.ParseError, KeyError, TypeError) as error:

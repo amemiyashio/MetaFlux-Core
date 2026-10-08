@@ -354,7 +354,7 @@ def repo_plan_update_task(repo_plan: dict[str, Any], *, repo_task_id: str, **cha
     lifecycle_status = task.get("repo_status")
     structural_keys = {
         "repo_title", "repo_description", "repo_task_kind", "repo_parent_task_id",
-        "repo_candidate_group_id", "repo_depends_on", "repo_priority",
+        "repo_candidate_group_id", "repo_depends_on", "repo_priority", "repo_validation_revision",
         "repo_required_capabilities", "repo_acceptance", "repo_outcome", "repo_scope",
         "repo_owner", "repo_risk", "repo_shell_profile", "repo_checks",
     }
@@ -363,7 +363,7 @@ def repo_plan_update_task(repo_plan: dict[str, Any], *, repo_task_id: str, **cha
     for key in (
         "repo_title",
         "repo_description",
-        "repo_depends_on",
+        "repo_depends_on", "repo_validation_revision",
         "repo_task_kind",
         "repo_parent_task_id",
         "repo_candidate_group_id",

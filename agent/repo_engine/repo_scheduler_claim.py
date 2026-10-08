@@ -11,6 +11,7 @@ import json
 import subprocess
 from typing import Any, Mapping
 
+from .repo_scheduler_support import repo_task_contract_digest, repo_contract_attempt_count
 from .repo_lifecycle import repo_transition_task
 from .repo_scheduler_support import RepoSchedulerError, _assert_agent_tmp_path, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
@@ -127,13 +128,14 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         base_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.strip()
         plan_digest = _plan_digest(plan)
         attempt_plan_revision = int(plan.get("repo_plan_revision", 1))
-        attempt_count = int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ?", (task["repo_id"],)).fetchone()[0])
+        contract_digest = repo_task_contract_digest(scheduler.root, task)
+        attempt_count = repo_contract_attempt_count(connection, task["repo_id"], contract_digest)
         if attempt_count >= scheduler.max_attempts:
             repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
             save_repo_plan(scheduler.root, plan)
             scheduler._event(connection, "attempt-limit", {"repo_max_attempts": scheduler.max_attempts}, task_id=task["repo_id"], agent_id=repo_agent_id, now=now)
             return {"repo_task_id": task["repo_id"], "repo_status": "blocked", "repo_next_action": "handoff"}
-        prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_status = 'interrupted' ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"],)).fetchone()
+        prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest = ? AND repo_status = 'interrupted' ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"], contract_digest)).fetchone()
         if prior is not None:
             if prior["repo_shell_profile"] and prior["repo_flake_revision"] and prior["repo_environment_digest"]:
                 from .repo_environment import RepoEnvironmentSpec
@@ -166,10 +168,10 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         try:
             environment_values = environment.to_dict() if environment is not None else {"repo_shell_profile": None, "repo_flake_revision": None, "repo_environment_digest": None}
             scheduler._write_context(workspace, {"repo_scheduler_root": str(scheduler.root), "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_task_id": task["repo_id"], **environment_values, "repo_base_revision": base_revision, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest})
-            connection.execute("INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, repo_branch, repo_commit, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, repo_started_at, repo_updated_at, repo_base_revision, repo_plan_revision, repo_plan_digest, repo_shell_profile, repo_flake_revision, repo_environment_digest) VALUES (?, ?, ?, ?, ?, NULL, ?, 'running', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)", (attempt_id, task["repo_id"], repo_agent_id, str(workspace), branch, _json({}), attempt_count + 1, now, now, base_revision, attempt_plan_revision, plan_digest, environment_values["repo_shell_profile"], environment_values["repo_flake_revision"], environment_values["repo_environment_digest"]))
+            connection.execute("INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, repo_branch, repo_commit, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, repo_started_at, repo_updated_at, repo_base_revision, repo_plan_revision, repo_plan_digest, repo_shell_profile, repo_flake_revision, repo_environment_digest, repo_contract_digest) VALUES (?, ?, ?, ?, ?, NULL, ?, 'running', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (attempt_id, task["repo_id"], repo_agent_id, str(workspace), branch, _json({}), attempt_count + 1, now, now, base_revision, attempt_plan_revision, plan_digest, environment_values["repo_shell_profile"], environment_values["repo_flake_revision"], environment_values["repo_environment_digest"], contract_digest))
             connection.execute("INSERT INTO repo_leases (repo_lease_id, repo_task_id, repo_attempt_id, repo_agent_id, repo_status, repo_created_at, repo_heartbeat_at, repo_expires_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)", (lease_id, task["repo_id"], attempt_id, repo_agent_id, now, now, expires))
             connection.execute("UPDATE repo_agents SET repo_status = 'leased', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
-            scheduler._event(connection, "claim", {"repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_attempt_number": attempt_count + 1}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id, now=now)
+            scheduler._event(connection, "claim", {"repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_attempt_number": attempt_count + 1, "repo_contract_digest": contract_digest}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id, now=now)
             if merge_error:
                 connection.execute("UPDATE repo_attempts SET repo_status = 'failed', repo_interruption_reason = ? WHERE repo_attempt_id = ?", (merge_error, attempt_id))
                 connection.execute("UPDATE repo_leases SET repo_status = 'revoked' WHERE repo_lease_id = ?", (lease_id,))

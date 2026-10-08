@@ -94,7 +94,8 @@ class RepoScheduler:
     _reap_expired = _reap_expired
     heartbeat = _heartbeat
     _lease = _lease
-    _verified_evidence = staticmethod(_lease_verified_evidence)
+    def _verified_evidence(self, workspace, expected_digest, required_checks):
+        return _lease_verified_evidence(workspace, expected_digest, required_checks, policy_root=self.root)
     progress = _progress
     handoff = _handoff
     release = _release
@@ -173,6 +174,7 @@ class RepoScheduler:
                     ,repo_shell_profile TEXT
                     ,repo_flake_revision TEXT
                     ,repo_environment_digest TEXT
+                    ,repo_contract_digest TEXT
                 );
                 CREATE TABLE IF NOT EXISTS repo_leases (
                     repo_lease_id TEXT PRIMARY KEY,
@@ -228,7 +230,7 @@ class RepoScheduler:
                 for name, definition in (
                     ("repo_base_revision", "TEXT"), ("repo_plan_revision", "INTEGER"),
                     ("repo_plan_digest", "TEXT"), ("repo_shell_profile", "TEXT"),
-                    ("repo_flake_revision", "TEXT"), ("repo_environment_digest", "TEXT"),
+                    ("repo_flake_revision", "TEXT"), ("repo_environment_digest", "TEXT"), ("repo_contract_digest", "TEXT"),
                 ):
                     if name not in attempt_columns:
                         connection.execute(f"ALTER TABLE repo_attempts ADD COLUMN {name} {definition}")
@@ -239,7 +241,7 @@ class RepoScheduler:
                     ("repo_evidence_digest", "TEXT"), ("repo_base_revision", "TEXT"),
                     ("repo_plan_revision", "INTEGER"), ("repo_plan_digest", "TEXT"),
                     ("repo_shell_profile", "TEXT"), ("repo_flake_revision", "TEXT"),
-                    ("repo_environment_digest", "TEXT"),
+                    ("repo_environment_digest", "TEXT"), ("repo_contract_digest", "TEXT"),
                 ):
                     if name not in attempt_columns:
                         connection.execute(f"ALTER TABLE repo_attempts ADD COLUMN {name} {definition}")

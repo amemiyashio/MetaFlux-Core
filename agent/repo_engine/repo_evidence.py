@@ -141,6 +141,29 @@ def repo_collect_check_metadata(outputs: Iterable[str]) -> dict[str, Any]:
                 metadata[name] = value
     return metadata
 
+def repo_collect_check_records(outputs: Iterable[str]) -> tuple[list[dict], list[dict]]:
+    artifacts, measurements = [], []
+    for output in outputs:
+        try:
+            documents = [json.loads(output)]
+        except ValueError:
+            documents = []
+            for line in output.splitlines():
+                try:
+                    documents.append(json.loads(line))
+                except ValueError:
+                    continue
+        for document in documents:
+            if not isinstance(document, dict):
+                continue
+            for key, target in (("repo_artifacts", artifacts), ("repo_measurements", measurements)):
+                values = document.get(key, [])
+                if not isinstance(values, list) or not all(isinstance(value, dict) for value in values):
+                    raise ValueError(f"{key} must be an array of records")
+                target.extend(values)
+    return artifacts, measurements
+
+
 @dataclass(frozen=True)
 class RepoCheckResult:
     repo_id: str
@@ -180,6 +203,8 @@ class RepoEvidenceBundle:
     repo_flake_revision: str | None = None
     repo_environment_digest: str | None = None
     repo_metadata: Mapping[str, Any] = field(default_factory=dict)
+    repo_artifacts: tuple[Mapping[str, Any], ...] = ()
+    repo_measurements: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def repo_passed(self) -> bool:
@@ -228,6 +253,8 @@ class RepoEvidenceBundle:
             "repo_flake_revision": self.repo_flake_revision,
             "repo_environment_digest": self.repo_environment_digest,
             "repo_metadata": dict(self.repo_metadata),
+            "repo_artifacts": [dict(item) for item in self.repo_artifacts],
+            "repo_measurements": [dict(item) for item in self.repo_measurements],
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -295,6 +322,8 @@ def aggregate_repo_evidence(
     repo_environment_digest: str | None = None,
     repo_metadata: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
+    repo_artifacts: Iterable[Mapping[str, Any]] = (),
+    repo_measurements: Iterable[Mapping[str, Any]] = (),
 ) -> RepoEvidenceBundle:
     normalized = tuple(repo_results)
     ids = [result.repo_id for result in normalized]
@@ -312,6 +341,8 @@ def aggregate_repo_evidence(
         repo_flake_revision=repo_flake_revision,
         repo_environment_digest=repo_environment_digest,
         repo_metadata=dict(repo_metadata or {}),
+        repo_artifacts=tuple(repo_artifacts),
+        repo_measurements=tuple(repo_measurements),
     )
 
 
@@ -320,6 +351,8 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         raise ValueError("persisted repo_evidence must be a JSON object")
     allowed = {
         "repo_results",
+        "repo_artifacts",
+        "repo_measurements",
         "repo_base_revision",
         "repo_head_revision",
         "repo_content_digest",
@@ -344,6 +377,9 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
     repo_metadata = value.get("repo_metadata")
     if not isinstance(repo_metadata, Mapping):
         raise ValueError("persisted repo_evidence repo_metadata must be an object")
+    for key in ("repo_artifacts", "repo_measurements"):
+        if not isinstance(value[key], list) or not all(isinstance(item, Mapping) for item in value[key]):
+            raise ValueError(f"persisted {key} must be an array of records")
     parsed_results: list[RepoCheckResult] = []
     result_fields = {
         "repo_id",
@@ -406,6 +442,8 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         repo_flake_revision=value.get("repo_flake_revision"),
         repo_environment_digest=value.get("repo_environment_digest"),
         repo_metadata=repo_metadata,
+        repo_artifacts=value["repo_artifacts"],
+        repo_measurements=value["repo_measurements"],
     )
     recorded_digest = value.get("repo_digest")
     if not isinstance(recorded_digest, str) or not recorded_digest.strip():

@@ -22,24 +22,56 @@ def digest(path: pathlib.Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+def _find_cached_archive(expected: str, search_dirs: list[pathlib.Path]) -> pathlib.Path | None:
+    for search_dir in search_dirs:
+        for candidate in search_dir.glob("**/llama.cpp-pinned.tar.gz"):
+            if candidate.is_file() and digest(candidate) == expected:
+                return candidate
+    return None
+
+
 def main() -> int:
-    if len(sys.argv) != 4:
-        print("usage: materialize_client_headers.py MANIFEST BUILD_DIR SOURCE_DIR", file=sys.stderr)
+    extract_all = "--extract-all" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--extract-all"]
+    if len(args) != 3:
+        print("usage: materialize_client_headers.py [--extract-all] MANIFEST BUILD_DIR SOURCE_DIR", file=sys.stderr)
         return 2
-    manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-    build_dir = pathlib.Path(sys.argv[2])
-    source_dir = pathlib.Path(sys.argv[3])
+    manifest = json.loads(pathlib.Path(args[0]).read_text())
+    build_dir = pathlib.Path(args[1])
+    source_dir = pathlib.Path(args[2])
     build_dir.mkdir(parents=True, exist_ok=True)
 
     archive = build_dir / "llama.cpp-pinned.tar.gz"
     expected = manifest["source"]["sha256"]
     if digest(archive) != expected:
-        with urllib.request.urlopen(manifest["source"]["url"]) as response, archive.open("wb") as out:
-            out.write(response.read())
+        # Search local workspace cache before network download
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        search_dirs = [
+            build_dir.parent,
+            repo_root / "tmp",
+        ]
+        cached = _find_cached_archive(expected, search_dirs)
+        if cached:
+            import shutil
+            shutil.copy2(cached, archive)
+        else:
+            with urllib.request.urlopen(manifest["source"]["url"]) as response, archive.open("wb") as out:
+                out.write(response.read())
     actual = digest(archive)
     if actual != expected:
         print(f"pinned source hash mismatch: {actual} != {expected}", file=sys.stderr)
         return 1
+
+    source_dir.mkdir(parents=True, exist_ok=True)
+    if extract_all:
+        with tarfile.open(archive) as tar:
+            for member in tar.getmembers():
+                parts = member.name.split("/")
+                if len(parts) > 1:
+                    member.name = "/".join(parts[1:])
+                    tar.extract(member, path=source_dir, filter="data")
+        print(f"full client source materialized in {source_dir} from {manifest['installed_client']['commit']}")
+        return 0
 
     # A trailing slash means the whole directory, which is how the client's
     # include set is taken without listing every header it may pull in.

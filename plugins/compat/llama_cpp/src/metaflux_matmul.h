@@ -17,6 +17,7 @@
 
 /* Whether the node is a matmul this backend can execute. */
 bool mf_mul_mat_supported(const struct ggml_tensor * node);
+const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node);
 
 /* Executes the node, returning false if it could not be dispatched. */
 bool mf_mul_mat_dispatch(struct ggml_tensor * node);

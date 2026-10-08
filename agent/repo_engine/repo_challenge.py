@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
 from .repo_context import RepoCheckSpec, RepoTaskContext
+from .repo_measurements import repo_validate_measurements, RepoMeasurementError
 from .repo_diagnostics import RepoFinding, repo_blocking_findings, repo_findings_from_dicts
 from .repo_evidence import RepoEvidenceBundle
 from .repo_policy import load_repo_risk_profile
@@ -256,6 +257,16 @@ def _check_evidence(input_data: RepoChallengeInput, repo_metadata: Mapping[str, 
                 repo_evidence=(_result_ref(result.repo_id),),
                 repo_remediation="Run the required check or explicitly mark it repo_optional in the task context.",
             ))
+    root = Path(input_data.repo_context.repo_metadata.get("repo_workspace_path") or Path(__file__).resolve().parents[2])
+    for result in repo_evidence.repo_results:
+        try:
+            repo_validate_measurements(root, result.repo_id, repo_evidence.repo_artifacts, repo_evidence.repo_measurements,
+                                       expected_head=repo_evidence.repo_head_revision,
+                                       expected_environment=repo_evidence.repo_environment_digest)
+        except (RepoMeasurementError, OSError, ValueError, KeyError, TypeError) as error:
+            findings.append(_finding(f"MF-MEASUREMENT-{result.repo_id}", "blocking", "evidence", str(error),
+                                     repo_evidence=(f"repo_evidence.repo_measurements[{result.repo_id}]",),
+                                     repo_remediation="Rerun the declared checks with bound raw artifacts and repair the reported measurement failure."))
     return findings, repo_blockers
 
 
@@ -607,7 +618,7 @@ def challenge_repo_task(
         repo_task_id=str(task.get("repo_id", "task")),
         repo_outcome=str(task.get("repo_outcome") or task.get("repo_title") or "task"),
         repo_shell_profile=task.get("repo_shell_profile"),
-        repo_metadata=dict(repo_metadata or {}),
+        repo_metadata={**dict(repo_metadata or {}), **({"repo_workspace_path": repo_root} if repo_root else {})},
     )
     return run_repo_challenge(
         context,

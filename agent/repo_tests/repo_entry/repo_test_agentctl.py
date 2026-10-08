@@ -136,7 +136,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
             "--repo-session-id", "fixture-session",
             "--repo-lease-id", lease_id,
             "--repo-execute",
-            "--repo-check", "w4a16-route:python3 -c pass",
+            "--repo-check", "unit:python3 -c pass",
         )
         self.assertEqual(code, 0, second)
         self.assertEqual(second["repo_status"], "delivered")
@@ -154,7 +154,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["repo_status"], "delivered")
         self.assertIn("repo_checkctl.py", " ".join(runner.call_args.args[2]))
-        self.assertIn("w4a16-route", runner.call_args.args[2])
+        self.assertIn("unit", runner.call_args.args[2])
 
     def test_removed_commands_are_rejected_by_the_parser(self) -> None:
         for command in ("start", "next", "check", "challenge", "repair", "recover", "scheduler"):

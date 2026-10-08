@@ -36,7 +36,7 @@ def repo_fixture_plan(root: Path) -> None:
             {"repo_id": "task-w4a16-route", "repo_title": "Synthetic execution leaf",
              "repo_parent_task_id": "goal-serving", "repo_task_kind": "execution",
              "repo_scope": ["runtime/"], "repo_outcome": "Checked fixture result",
-             "repo_acceptance": ["check:w4a16-route"], "repo_owner": "runtime",
+             "repo_acceptance": ["check:unit"], "repo_owner": "runtime",
              "repo_risk": "component", "repo_shell_profile": "default"},
         ],
     })

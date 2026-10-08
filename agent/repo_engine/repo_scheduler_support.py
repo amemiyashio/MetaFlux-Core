@@ -153,3 +153,19 @@ def _integration_record(connection, task_id: str) -> dict[str, Any]:
     if row is None:
         raise RepoSchedulerError(f"delivered parent has no integration record: {task_id}")
     return json.loads(row[0])
+
+
+def repo_task_contract_digest(root: Path, task: Mapping[str, Any]) -> str:
+    from .repo_policy import load_repo_acceptance_policy
+    fields = ("repo_id", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on",
+              "repo_outcome", "repo_scope", "repo_owner", "repo_risk", "repo_shell_profile", "repo_acceptance", "repo_checks",
+              "repo_validation_revision")
+    contract = {key: task.get(key) for key in fields}
+    contract["repo_policies"] = [load_repo_acceptance_policy(check, root)
+                                 for check in sorted(_required_check_ids(task.get("repo_acceptance", [])))]
+    return _digest(contract)
+
+
+def repo_contract_attempt_count(connection, task_id: str, digest: str | None) -> int:
+    return int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest IS ?",
+                                  (task_id, digest)).fetchone()[0])

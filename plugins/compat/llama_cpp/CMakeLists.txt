@@ -4,9 +4,45 @@
 # headers so the backend api_version matches the client that loads it.
 if(METAFLUX_BUILD_LLAMA_BACKEND)
   if(NOT METAFLUX_LLAMA_CPP_SOURCE)
+    foreach(_src_cand
+        "${PROJECT_SOURCE_DIR}/tmp/build/llama.cpp-source"
+        "${PROJECT_SOURCE_DIR}/tmp/build/llama_cpp-backend/llama.cpp-pinned"
+    )
+      if(EXISTS "${_src_cand}/ggml/include/ggml.h")
+        set(METAFLUX_LLAMA_CPP_SOURCE "${_src_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  if(NOT METAFLUX_LLAMA_CPP_SOURCE OR NOT EXISTS "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include/ggml.h")
+    set(METAFLUX_LLAMA_CPP_SOURCE "${PROJECT_SOURCE_DIR}/tmp/build/llama_cpp-backend/llama.cpp-pinned")
+    set(_pin_manifest "${PROJECT_SOURCE_DIR}/toolchains/llama-cpp-client-1.json")
+    execute_process(
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/materialize_client_headers.py"
+        "${_pin_manifest}" "${PROJECT_SOURCE_DIR}/tmp/build/llama_cpp-backend" "${METAFLUX_LLAMA_CPP_SOURCE}"
+      RESULT_VARIABLE _mat_rc
+    )
+    if(NOT _mat_rc EQUAL 0)
+      message(FATAL_ERROR "Failed to materialize pinned llama.cpp client headers")
+    endif()
+  endif()
+
+  if(NOT METAFLUX_LLAMA_CPP_LIBRARY)
+    foreach(_lib_cand
+        "${PROJECT_SOURCE_DIR}/tmp/build/llama.cpp-client/bin/libggml-base.so"
+        "${PROJECT_SOURCE_DIR}/tmp/build/llama.cpp-client/lib/libggml-base.so"
+    )
+      if(EXISTS "${_lib_cand}")
+        set(METAFLUX_LLAMA_CPP_LIBRARY "${_lib_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(NOT METAFLUX_LLAMA_CPP_LIBRARY OR NOT EXISTS "${METAFLUX_LLAMA_CPP_LIBRARY}")
     message(FATAL_ERROR
-      "METAFLUX_BUILD_LLAMA_BACKEND needs METAFLUX_LLAMA_CPP_SOURCE, the directory of the pinned "
-      "llama.cpp source named in toolchains/llama-cpp-client-1.json")
+      "METAFLUX_BUILD_LLAMA_BACKEND needs METAFLUX_LLAMA_CPP_LIBRARY. "
+      "Please build the manifest-pinned client in tmp/build/llama.cpp-client using plugins/compat/llama_cpp/build.sh")
   endif()
 
   # The repository's KFD bridge and kernel code object are what the module
@@ -17,29 +53,11 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
 
   set(_kfd_bridge_dir "${PROJECT_SOURCE_DIR}/plugins/compat/cuda/abi/driver/src")
-  # The bridge needs the HSA headers and the runtime it loads at run time.
-  file(GLOB _hsa_headers "/nix/store/*/include/hsa/hsa.h")
-  if(NOT _hsa_headers)
-    find_path(_hsa_include_dir NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/rocm/include)
-  else()
-    list(GET _hsa_headers 0 _hsa_first)
-    get_filename_component(_hsa_include_dir "${_hsa_first}" DIRECTORY)
-    get_filename_component(_hsa_include_dir "${_hsa_include_dir}" DIRECTORY)
-  endif()
-  if(NOT _hsa_include_dir)
-    message(FATAL_ERROR "the KFD bridge needs the HSA headers; none were found")
-  endif()
-
-  # The bridge loads the ROCm runtime at run time, so the module carries the
-  # path to it rather than depending on the loader's ambient search path.
-  file(GLOB _hsa_runtimes "/nix/store/*/lib/libhsa-runtime64.so.1")
-  if(NOT _hsa_runtimes)
-    find_library(_hsa_runtime NAMES hsa-runtime64 PATHS "$ENV{ROCM_PATH}/lib" /opt/rocm/lib)
-  else()
-    list(GET _hsa_runtimes 0 _hsa_runtime)
-  endif()
-  if(NOT _hsa_runtime)
-    message(FATAL_ERROR "the KFD bridge needs libhsa-runtime64.so.1; none was found")
+  # Resolve only the declared Flake ROCm environment, never an arbitrary store match.
+  find_path(_hsa_include_dir NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" NO_DEFAULT_PATH)
+  find_library(_hsa_runtime NAMES hsa-runtime64 PATHS "$ENV{ROCM_PATH}/lib" NO_DEFAULT_PATH)
+  if(NOT _hsa_include_dir OR NOT _hsa_runtime)
+    message(FATAL_ERROR "The task's rocm Nix shell must provide HSA headers and runtime")
   endif()
 
   add_library(metaflux_ggml_backend MODULE
@@ -86,4 +104,65 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     m
     dl
   )
+
+  add_executable(metaflux_ggml_w4a16_parity tests/test_w4a16_route.c)
+  target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+  )
+  target_compile_features(metaflux_ggml_w4a16_parity PRIVATE c_std_17)
+  target_link_libraries(metaflux_ggml_w4a16_parity PRIVATE
+    "${METAFLUX_LLAMA_CPP_LIBRARY}"
+    m
+    dl
+  )
+
+  get_filename_component(_client_lib_dir "${METAFLUX_LLAMA_CPP_LIBRARY}" DIRECTORY)
+  find_library(_llama_client_library NAMES llama PATHS "${_client_lib_dir}" NO_DEFAULT_PATH REQUIRED)
+  find_library(_ggml_client_library NAMES ggml PATHS "${_client_lib_dir}" NO_DEFAULT_PATH)
+  add_executable(metaflux_serving_quality tests/serving_quality.cpp)
+  target_include_directories(metaflux_serving_quality PRIVATE "${METAFLUX_LLAMA_CPP_SOURCE}/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include")
+  target_compile_features(metaflux_serving_quality PRIVATE cxx_std_17)
+  target_link_libraries(metaflux_serving_quality PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}")
+
+  if(BUILD_TESTING)
+    add_test(
+      NAME metaflux.serving-baseline.parity
+      COMMAND metaflux_ggml_backend_parity "$<TARGET_FILE:metaflux_ggml_backend>"
+    )
+    set_tests_properties(metaflux.serving-baseline.parity PROPERTIES
+      LABELS "check:serving-baseline"
+    )
+
+    add_test(
+      NAME metaflux.serving-baseline.direct_route
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/serving_acceptance.py" serving
+    )
+    set_tests_properties(metaflux.serving-baseline.direct_route PROPERTIES
+      LABELS "check:serving-baseline"
+      ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_ggml_backend>;METAFLUX_QUALITY_BINARY=$<TARGET_FILE:metaflux_serving_quality>"
+      RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 7200
+    )
+
+    add_test(
+      NAME metaflux.w4a16-route.parity
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/serving_acceptance.py" parity
+        --binary "$<TARGET_FILE:metaflux_ggml_w4a16_parity>" --module "$<TARGET_FILE:metaflux_ggml_backend>"
+    )
+    set_tests_properties(metaflux.w4a16-route.parity PROPERTIES
+      LABELS "check:w4a16-route"
+      RESOURCE_LOCK "metaflux-gfx1103"
+    )
+
+    add_test(
+      NAME metaflux.w4a16-route.direct_route
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/serving_acceptance.py" serving
+    )
+    set_tests_properties(metaflux.w4a16-route.direct_route PROPERTIES
+      LABELS "check:w4a16-route"
+      DEPENDS "metaflux.w4a16-route.parity"
+      ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_ggml_backend>;METAFLUX_QUALITY_BINARY=$<TARGET_FILE:metaflux_serving_quality>"
+      RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 7200
+    )
+  endif()
 endif()

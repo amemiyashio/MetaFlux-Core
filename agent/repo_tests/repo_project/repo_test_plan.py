@@ -20,6 +20,9 @@ from agent.repo_engine.repo_plan import (
 class RepoPlanTests(unittest.TestCase):
     def setUp(self) -> None:
         self.plan = load_repo_plan(Path(__file__).resolve().parents[3])
+        # Exercise graph behavior independently of live product advancement.
+        for task in self.plan["repo_tasks"]:
+            task["repo_status"] = "ready"
 
     def test_current_plan_has_stable_chain_and_ready_roots(self) -> None:
         view = repo_plan_view(self.plan)

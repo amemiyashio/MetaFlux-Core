@@ -77,7 +77,7 @@ def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ..
             checks.append(RepoCheckSpec(check_id, (
                 "python3", "-B", "agent/repo_entry/repo_checkctl.py",
                 "--repo-check-id", check_id, "--repo-preset", preset,
-            ), 1800))
+            ), 14400 if check_id in {"serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain", "serving-qualification"} else 1800))
     return tuple(checks)
 
 

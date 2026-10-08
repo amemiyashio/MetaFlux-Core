@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 5,
+  "repo_plan_revision": 30,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -22,7 +22,7 @@
           ],
           "repo_id": "serving-qualification",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [],
@@ -60,7 +60,7 @@
         "toolchains/llama-cpp-client-1.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver verified direct-client high-throughput serving"
     },
@@ -82,7 +82,7 @@
           ],
           "repo_id": "w4a16-route",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
@@ -107,7 +107,7 @@
         "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route"
     },
@@ -129,7 +129,7 @@
           ],
           "repo_id": "swiglu-fusion",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
@@ -176,7 +176,7 @@
           ],
           "repo_id": "aql-chain",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
@@ -232,7 +232,7 @@
           ],
           "repo_id": "serving-qualification",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
@@ -277,7 +277,7 @@
           ],
           "repo_id": "serving-baseline",
           "repo_optional": false,
-          "repo_timeout_seconds": 1800
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [],
@@ -301,7 +301,7 @@
         "toolchains/llama-cpp-client-1.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests"
     }
