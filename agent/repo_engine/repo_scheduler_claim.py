@@ -47,7 +47,7 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
             raise RepoSchedulerError(f"dependency is not delivered: {task_id}")
         if dependency["repo_task_kind"] == "coordination":
             record = _integration_record(connection, task_id)
-            workspace = Path(record["repo_integration_path"])
+            workspace = _assert_agent_tmp_path(scheduler, Path(record["repo_integration_path"]))
             evidence_path = scheduler.root / "agent/agent_tmp/harness" / f"repo-integration-{task_id}.json"
             evidence = repo_evidence_from_dict(json.loads(evidence_path.read_text()))
             if not evidence.repo_passed or evidence.repo_digest != record["repo_evidence_digest"]:
@@ -59,7 +59,7 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
             if row is None or not row["repo_evidence_digest"] or not row["repo_commit"] or row["repo_candidate_status"] in {"discarded", "superseded"}:
                 raise RepoSchedulerError(f"dependency has no accepted attempt: {task_id}")
             attempt = dict(row)
-            workspace = Path(attempt["repo_workspace_path"])
+            workspace = _assert_agent_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
             commit, digest = attempt["repo_commit"], attempt["repo_evidence_digest"]
         if workspace.is_dir():
             scheduler._verified_evidence(workspace, digest, dependency.get("repo_acceptance", []))

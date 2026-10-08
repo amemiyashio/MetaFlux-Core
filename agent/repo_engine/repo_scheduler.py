@@ -19,7 +19,9 @@ from .repo_locks import repo_scheduler_lock
 from .repo_plan import load_repo_plan, repo_plan_view, save_repo_plan
 from .repo_write_boundary import repo_writable_path
 from .repo_scheduler_support import (
+    _assert_agent_tmp_path,
     _digest,
+    _quarantine_workspaces,
     _json,
     _new_id,
     _plan_digest,
@@ -273,6 +275,9 @@ class RepoScheduler:
                     mutation_id = _new_id("mutation")
                     connection.execute("INSERT INTO repo_mutations (repo_mutation_id, repo_kind, repo_plan_revision_before, repo_status, repo_payload_json, repo_created_at) VALUES (?, ?, ?, 'started', ?, ?)", (mutation_id, repo_kind, before.get("repo_plan_revision"), _json({"repo_plan_before": before}), _utc_now()))
                 connection.execute("BEGIN IMMEDIATE")
+                if repo_kind != "reconcile":
+                    for row in connection.execute("SELECT repo_workspace_path FROM repo_attempts"):
+                        _assert_agent_tmp_path(self, Path(row["repo_workspace_path"]))
                 yield connection
                 if mutation_id:
                     after = load_repo_plan(self.root)
@@ -325,8 +330,14 @@ class RepoScheduler:
         repaired: list[dict[str, Any]] = []
         with self._transaction(repo_plan_mutation=True, repo_kind="reconcile") as connection:
             now = _utc_now()
+            repaired.extend(_quarantine_workspaces(self, connection))
             self._reap_expired(connection, now)
             plan = load_repo_plan(self.root)
+            original_plan = _json(plan)
+            for repair in repaired:
+                task = next((task for task in plan["repo_tasks"] if task["repo_id"] == repair["repo_task_id"]), None)
+                if task and task.get("repo_status") in {"implementing", "checking"}:
+                    repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
             tasks = {item["repo_id"]: item for item in repo_plan_view(plan)["repo_tasks"]}
             active = connection.execute("SELECT * FROM repo_leases WHERE repo_status = 'active'").fetchall()
             active_tasks = {row["repo_task_id"] for row in active}
@@ -351,17 +362,26 @@ class RepoScheduler:
                         connection.execute("UPDATE repo_attempts SET repo_status = 'failed', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("plan-revision-mismatch", now, attempt["repo_attempt_id"]))
                         connection.execute("UPDATE repo_leases SET repo_status = 'revoked', repo_expires_at = ? WHERE repo_attempt_id = ? AND repo_status = 'active'", (now, attempt["repo_attempt_id"]))
                         repaired.append({"repo_task_id": attempt["repo_task_id"], "repo_action": "plan-mismatch-to-blocked", "repo_attempt_id": attempt["repo_attempt_id"]})
-            worktree_root = self.root / "agent" / "agent_tmp" / "worktrees"
+            worktree_root = _assert_agent_tmp_path(self, self.root / "agent" / "agent_tmp" / "worktrees")
             known_workspaces = {Path(row["repo_workspace_path"]).resolve() for row in connection.execute("SELECT repo_workspace_path FROM repo_attempts").fetchall()}
             if worktree_root.is_dir():
                 for workspace in worktree_root.glob("*/*"):
+                    try:
+                        _assert_agent_tmp_path(self, workspace)
+                    except RepoSchedulerError:
+                        continue
                     if workspace.is_dir() and workspace.resolve() not in known_workspaces:
                         repaired.append({"repo_workspace_path": str(workspace), "repo_action": "orphan-worktree-detected"})
                 for empty in sorted(worktree_root.glob("*"), reverse=True):
+                    try:
+                        _assert_agent_tmp_path(self, empty)
+                    except RepoSchedulerError:
+                        continue
                     if empty.is_dir() and not any(empty.iterdir()):
                         _prune_empty_worktree_parents(self, empty / ".placeholder")
-            if repaired:
+            if _json(plan) != original_plan:
                 save_repo_plan(self.root, plan)
+            if repaired:
                 self._event(connection, "reconciled", {"repo_repairs": repaired}, now=now)
         return {"repo_status": "reconciled", "repo_repairs": repaired, "repo_plan_revision": load_repo_plan(self.root).get("repo_plan_revision")}
 

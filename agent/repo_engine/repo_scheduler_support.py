@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -35,6 +36,42 @@ def _assert_agent_tmp_path(scheduler, path: Path) -> Path:
     if resolved != root and root not in resolved.parents:
         raise RepoSchedulerError(f"scheduler path escapes agent/agent_tmp: {path}")
     return resolved
+
+
+def _quarantine_workspaces(scheduler, connection) -> list[dict[str, Any]]:
+    """Archive rejected runtime records without touching their filesystem paths."""
+    rejected = []
+    for row in connection.execute("SELECT * FROM repo_attempts").fetchall():
+        try:
+            _assert_agent_tmp_path(scheduler, Path(row["repo_workspace_path"]))
+        except RepoSchedulerError:
+            rejected.append(dict(row))
+    if not rejected:
+        return []
+    ids = {row["repo_attempt_id"] for row in rejected}
+    paths = {row["repo_workspace_path"] for row in rejected if row["repo_workspace_path"]}
+    leases = [dict(row) for row in connection.execute("SELECT * FROM repo_leases") if row["repo_attempt_id"] in ids]
+    events = [dict(row) for row in connection.execute("SELECT * FROM repo_events")
+              if row["repo_attempt_id"] in ids or any(path in row["repo_payload_json"] for path in paths)]
+    records = {"repo_attempts": rejected, "repo_leases": leases, "repo_events": events}
+    archive = _assert_agent_tmp_path(scheduler, _agent_tmp_root(scheduler) / "diagnostics" /
+                                   ("repo-rejected-workspaces-" + _digest(records) + ".json"))
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _assert_agent_tmp_path(scheduler, archive.with_suffix(".tmp"))
+    with temporary.open("w", encoding="utf-8") as stream:
+        stream.write(_json(records) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, archive)
+    connection.executemany("DELETE FROM repo_leases WHERE repo_lease_id = ?", [(row["repo_lease_id"],) for row in leases])
+    connection.executemany("DELETE FROM repo_events WHERE repo_event_id = ?", [(row["repo_event_id"],) for row in events])
+    connection.executemany("DELETE FROM repo_attempts WHERE repo_attempt_id = ?", [(row["repo_attempt_id"],) for row in rejected])
+    for agent_id in {row["repo_agent_id"] for row in rejected}:
+        connection.execute("UPDATE repo_agents SET repo_status = 'idle' WHERE repo_agent_id = ? AND NOT EXISTS (SELECT 1 FROM repo_leases WHERE repo_agent_id = ? AND repo_status = 'active')", (agent_id, agent_id))
+    repairs = [{"repo_task_id": row["repo_task_id"], "repo_attempt_id": row["repo_attempt_id"],
+                "repo_action": "quarantined-external-worktree", "repo_archive_path": str(archive)} for row in rejected]
+    scheduler._event(connection, "workspaces-quarantined", {"repo_repairs": repairs})
+    return repairs
 
 
 def _utc_now() -> float:

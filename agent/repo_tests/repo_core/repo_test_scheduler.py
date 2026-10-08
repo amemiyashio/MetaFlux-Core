@@ -92,6 +92,67 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoSchedulerError, "escapes agent/agent_tmp"):
             _assert_agent_tmp_path(self.scheduler, self.root.parent / "outside")
 
+    def test_reconcile_quarantines_legacy_external_workspace_records(self) -> None:
+        legacy = self.root.parent / "legacy-agent-worktree" / "child-a" / "attempt-legacy"
+        with closing(self.scheduler._connect()) as connection:
+            connection.execute(
+                """INSERT INTO repo_attempts
+                (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path,
+                 repo_branch, repo_snapshot_json, repo_status, repo_candidate_status,
+                 repo_attempt_number, repo_started_at, repo_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'interrupted', 'pending', 1, 0, 0)""",
+                ("attempt-legacy", "child-a", "agent-gpu", str(legacy),
+                 "agent/child-a/attempt-legacy", "{}"),
+            )
+            self.scheduler._event(connection, "legacy-path", {"repo_workspace_path": str(legacy)},
+                                  task_id="child-a", attempt_id="attempt-legacy")
+            original = dict(connection.execute("SELECT * FROM repo_events WHERE repo_event_type = 'legacy-path'").fetchone())
+        plan_path = self.root / "agent/repo_project/repo-plan.json"
+        plan_before = plan_path.read_bytes()
+        repaired = self.scheduler.reconcile()["repo_repairs"]
+        self.assertEqual(plan_path.read_bytes(), plan_before)
+        archive = Path(repaired[0]["repo_archive_path"])
+        self.assertTrue(archive.is_relative_to(self.root / "agent/agent_tmp/diagnostics"))
+        records = json.loads(archive.read_text())
+        self.assertEqual(records["repo_attempts"][0]["repo_workspace_path"], str(legacy))
+        self.assertEqual(records["repo_events"], [original])
+        with closing(self.scheduler._connect()) as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM repo_attempts WHERE repo_attempt_id = 'attempt-legacy'").fetchone())
+            self.assertIsNone(connection.execute("SELECT 1 FROM repo_events WHERE repo_event_type = 'legacy-path'").fetchone())
+        self.assertFalse(legacy.exists())
+        self.assertEqual(self.scheduler.reconcile()["repo_repairs"], [])
+
+    def test_persisted_external_workspace_rejected_before_execution(self) -> None:
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu")
+        external = self.root.parent / "denied-worktree"
+        with closing(self.scheduler._connect()) as connection:
+            connection.execute("UPDATE repo_attempts SET repo_workspace_path = ? WHERE repo_attempt_id = ?",
+                               (str(external), claim["repo_attempt_id"]))
+        restarted = RepoScheduler(self.root)
+        with patch("agent.repo_engine.repo_scheduler_lease.subprocess.run") as commands:
+            with self.assertRaisesRegex(RepoSchedulerError, "escapes agent/agent_tmp"):
+                restarted.progress(repo_agent_id="agent-gpu", repo_lease_id=claim["repo_lease_id"])
+            commands.assert_not_called()
+        restarted.reconcile()
+        with closing(restarted._connect()) as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM repo_leases WHERE repo_lease_id = ?", (claim["repo_lease_id"],)).fetchone())
+        task = next(task for task in load_repo_plan(self.root)["repo_tasks"] if task["repo_id"] == claim["repo_task_id"])
+        self.assertEqual(task["repo_status"], "blocked")
+        self.assertFalse(external.exists())
+        self.assertTrue(Path(claim["repo_workspace_path"]).exists())
+
+    def test_persisted_symlink_workspace_is_quarantined(self) -> None:
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu")
+        link = self.root / "agent/agent_tmp/worktrees/escape"
+        link.symlink_to(self.root.parent, target_is_directory=True)
+        with closing(self.scheduler._connect()) as connection:
+            connection.execute("UPDATE repo_attempts SET repo_workspace_path = ? WHERE repo_attempt_id = ?",
+                               (str(link), claim["repo_attempt_id"]))
+        self.scheduler.reconcile()
+        with closing(self.scheduler._connect()) as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM repo_attempts WHERE repo_attempt_id = ?", (claim["repo_attempt_id"],)).fetchone())
+        self.assertTrue(link.is_symlink())
+
     def _configure_dependencies(self, *, conflict: bool = False) -> None:
         plan = load_repo_plan(self.root)
         first, second = plan["repo_tasks"][1:]
