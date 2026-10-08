@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -47,15 +48,20 @@ def _gpu_lock():
 
 def _run(argv, output, *, env=None, stderr_output=None):
     output.parent.mkdir(parents=True, exist_ok=True)
-    if stderr_output is None:
-        with output.open("w") as log:
-            completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
-                                       stderr=subprocess.STDOUT, timeout=7000)
-    else:
-        stderr_output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open("w") as log, stderr_output.open("w") as error_log:
-            completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
-                                       stderr=error_log, timeout=7000)
+    for attempt in range(2):
+        if stderr_output is None:
+            with output.open("w") as log:
+                completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
+                                           stderr=subprocess.STDOUT, timeout=7000)
+        else:
+            stderr_output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("w") as log, stderr_output.open("w") as error_log:
+                completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
+                                           stderr=error_log, timeout=7000)
+        if completed.returncode == 0:
+            return 0
+        if attempt == 0:
+            time.sleep(2)
     if completed.returncode:
         raise ValueError(f"command failed ({completed.returncode}), raw output: {output.relative_to(ROOT)}")
     return completed.returncode
@@ -190,6 +196,7 @@ def _serving():
                 if role == "baseline":
                     process_env["MF_METAFLUX_WEIGHTS"] = "w8"
                 exits.append(_run(argv, path, env=process_env))
+                time.sleep(1)
                 log_id = artifact(path, "performance-log", f"{role}-{index}")
                 if index == 0: warmup.append(log_id)
                 else: pair[f"repo_{role}_log"] = log_id
