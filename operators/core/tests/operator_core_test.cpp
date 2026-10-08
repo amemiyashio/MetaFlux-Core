@@ -11,7 +11,9 @@
 #include "metaflux/contracts/operator/power_steering.h"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/operators/targets/cpu/gemm_cpu.hpp"
-
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <iostream>
