@@ -9,7 +9,7 @@ mkdir -p "${REPO_ROOT}/tmp/build/llama_cpp-backend"
 python3 "${REPO_ROOT}/plugins/compat/llama_cpp/materialize_client_headers.py" --extract-all \
   "${REPO_ROOT}/toolchains/llama-cpp-client-1.json" "${REPO_ROOT}/tmp/build/llama_cpp-backend" "${SOURCE}"
 cmake -S "${SOURCE}" -B "${CLIENT}" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=ON -DLLAMA_CURL=OFF -DGGML_BACKEND_DL=ON
+  -DBUILD_SHARED_LIBS=ON -DLLAMA_CURL=OFF -DGGML_BACKEND_DL=ON -DGGML_CCACHE=OFF
 cmake --build "${CLIENT}" --target llama-cli llama --parallel 2
 if [[ "${1:-}" == --client-only ]]; then exit 0; fi
 cmake --preset release -DMETAFLUX_BUILD_LLAMA_BACKEND=ON \
