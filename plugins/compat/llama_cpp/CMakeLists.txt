@@ -124,6 +124,10 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   target_include_directories(metaflux_serving_quality PRIVATE "${METAFLUX_LLAMA_CPP_SOURCE}/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include")
   target_compile_features(metaflux_serving_quality PRIVATE cxx_std_17)
   target_link_libraries(metaflux_serving_quality PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}")
+  add_custom_command(TARGET metaflux_serving_quality POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "${_client_lib_dir}/libggml-cpu.so" "$<TARGET_FILE_DIR:metaflux_serving_quality>/libggml-cpu.so"
+  )
+
 
   if(BUILD_TESTING)
     add_test(

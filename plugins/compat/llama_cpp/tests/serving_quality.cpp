@@ -34,7 +34,14 @@ static bool audit(struct ggml_tensor * node, bool ask, void * userdata) {
 int main(int argc, char ** argv) {
     if (argc != 6) { std::cerr << "usage: serving_quality MODEL CORPUS TOKENS OUTPUT cpu|metaflux\n"; return 2; }
     bool gpu = std::string(argv[5]) == "metaflux";
+    const char * client_dir = std::getenv("METAFLUX_CLIENT_DIR");
+    if (client_dir) {
+        ggml_backend_load_all_from_path(client_dir);
+    }
     ggml_backend_load_all();
+    if (!ggml_backend_reg_by_name("cpu")) {
+        ggml_backend_load_all_from_path("tmp/build/llama.cpp-client/bin");
+    }
     llama_backend_init();
     auto mp = llama_model_default_params();
     ggml_backend_dev_t devices[] = {gpu ? ggml_backend_dev_by_name("MetaFlux0") : nullptr, nullptr};

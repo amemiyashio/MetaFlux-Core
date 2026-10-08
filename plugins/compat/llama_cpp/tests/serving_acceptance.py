@@ -167,12 +167,16 @@ def _serving():
               "model": artifact(models[0], "model", "model-0"), "corpus": artifact(corpus, "corpus", "corpus")}
     model_ids = [inputs["model"]] + [artifact(path, "model", f"model-{index}") for index, path in enumerate(models[1:], 1)]
     env = dict(os.environ)
-    env.update(GGML_BACKEND_PATH=str(module), MF_REPO_ROUTE_TRACE="1", MF_METAFLUX_WEIGHTS="w4")
+    env.update(GGML_BACKEND_PATH=str(module), MF_REPO_ROUTE_TRACE="1", MF_METAFLUX_WEIGHTS="w4",
+               METAFLUX_CLIENT_DIR=str(client.parent))
     exits, pairs, warmup = [], [], []
     with _gpu_lock():
         if baseline:
             cpu_env = dict(env)
             cpu_env.pop("GGML_BACKEND_PATH", None)
+            cpu_backend = client.parent / "libggml-cpu.so"
+            if cpu_backend.is_file():
+                cpu_env["GGML_BACKEND_PATH"] = str(cpu_backend)
             exits.append(_run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env))
         exits.append(_run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env))
         prompt = "Explain how rotary position embeddings work in a transformer."
