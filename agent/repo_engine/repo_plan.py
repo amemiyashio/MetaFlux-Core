@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping
 
-from .repo_context import RepoCheckSpec, RepoContextError
+from .repo_context import RepoCheckSpec, RepoContextError, _validate_path, resolve_repo_task_checks
 from .repo_lifecycle import REPO_LIFECYCLE_STATUSES
 from .repo_write_boundary import repo_writable_path
 
@@ -108,6 +108,11 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if shell_profile is not None and (not isinstance(shell_profile, str) or not shell_profile.strip()):
             raise RepoPlanError(f"repo plan task {task_id} has invalid repo_shell_profile")
         task["repo_outcome"] = outcome.strip()
+        try:
+            for path in scope:
+                _validate_path(path, "repo_scope")
+        except RepoContextError as error:
+            raise RepoPlanError(f"repo plan task {task_id} has invalid repo_scope: {error}") from error
         task["repo_scope"] = list(dict.fromkeys(scope))
         task["repo_owner"] = owner.strip()
         task["repo_risk"] = risk
@@ -121,7 +126,6 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             raise RepoPlanError(f"repo plan task {task_id} has invalid repo_checks: {error}") from error
         if len({check.repo_id for check in checks}) != len(checks):
             raise RepoPlanError(f"repo plan task {task_id} has duplicate repo_checks")
-        task["repo_checks"] = [check.to_dict() for check in checks]
         tasks[task_id] = task
     for task_id, task in tasks.items():
         missing = [item for item in task["repo_depends_on"] if item not in tasks]
@@ -157,6 +161,19 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     # A parent waits for child integration, and children inherit the parent's
     # prerequisites. Explicit dependency edges alone miss these deadlocks.
     _topological_order({task_id: {"repo_depends_on": _scheduling_dependencies(tasks, task_id)} for task_id in tasks})
+    # Parent integration must be allowed to carry every child's product changes.
+    # An owner's home directory is guidance, not the task's editable boundary.
+    for task in tasks.values():
+        cursor = task["repo_parent_task_id"]
+        while cursor is not None:
+            parent = tasks[cursor]
+            parent["repo_scope"] = list(dict.fromkeys([*parent["repo_scope"], *task["repo_scope"]]))
+            cursor = parent["repo_parent_task_id"]
+    for task_id, task in tasks.items():
+        try:
+            task["repo_checks"] = [check.to_dict() for check in resolve_repo_task_checks(task)]
+        except RepoContextError as error:
+            raise RepoPlanError(f"repo plan task {task_id} has invalid acceptance checks: {error}") from error
     return tasks
 
 

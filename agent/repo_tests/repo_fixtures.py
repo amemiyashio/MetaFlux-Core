@@ -20,3 +20,23 @@ def repo_fixture_self_check(root: Path, *, approve: bool = True, status: str = "
     if approve:
         review_repo_self_check(root, repo_report_path=report, repo_decision="approve", repo_reviewer="simulated fixture human")
     return report
+
+
+def repo_fixture_plan(root: Path) -> None:
+    """Keep lifecycle tests independent of the evolving product backlog."""
+    from agent.repo_engine.repo_plan import save_repo_plan
+    save_repo_plan(root, {
+        "repo_schema_version": 3, "repo_plan_id": "plan-fixture",
+        "repo_plan_revision": 1, "repo_initiative": "initiative-fixture",
+        "repo_work_item": "work-item-fixture",
+        "repo_tasks": [
+            {"repo_id": "goal-serving", "repo_title": "Synthetic parent",
+             "repo_task_kind": "coordination", "repo_acceptance": ["check:integrated"],
+             "repo_owner": "project", "repo_risk": "component", "repo_shell_profile": "default"},
+            {"repo_id": "task-w4a16-route", "repo_title": "Synthetic execution leaf",
+             "repo_parent_task_id": "goal-serving", "repo_task_kind": "execution",
+             "repo_scope": ["runtime/"], "repo_outcome": "Checked fixture result",
+             "repo_acceptance": ["check:w4a16-route"], "repo_owner": "runtime",
+             "repo_risk": "component", "repo_shell_profile": "default"},
+        ],
+    })

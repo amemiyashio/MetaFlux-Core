@@ -25,13 +25,43 @@ class RepoPlanTests(unittest.TestCase):
         view = repo_plan_view(self.plan)
         self.assertEqual(view["repo_chain"], [
             "goal-serving",
+            "task-serving-baseline",
             "task-w4a16-route",
             "task-swiglu-fusion",
             "task-aql-chain",
             "task-serving-qualification",
         ])
-        self.assertEqual(view["repo_ready_tasks"], ["task-w4a16-route", "task-swiglu-fusion"])
-        self.assertEqual([task["repo_status"] for task in view["repo_tasks"]], ["ready", "ready", "ready", "ready", "ready"])
+        self.assertEqual(view["repo_ready_tasks"], ["task-serving-baseline"])
+        self.assertTrue(all(task["repo_status"] == "ready" for task in view["repo_tasks"]))
+
+    def test_product_plan_uses_actual_client_route_and_replays_as_valid_patch(self) -> None:
+        from agent.repo_engine.repo_decompose import RepoPlanPatch, validate_repo_plan_patch
+        tasks = {item["repo_id"]: item for item in self.plan["repo_tasks"]}
+        self.assertIn("plugins/compat/llama_cpp/src/", tasks["task-w4a16-route"]["repo_scope"])
+        self.assertNotIn("runtime/", tasks["task-w4a16-route"]["repo_scope"])
+        self.assertEqual(tasks["task-w4a16-route"]["repo_depends_on"], ["task-serving-baseline"])
+        self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-w4a16-route"])
+        self.assertEqual(tasks["task-serving-baseline"]["repo_priority"], 100)
+        root = Path(__file__).resolve().parents[3]
+        queue_paths = tasks["task-aql-chain"]["repo_scope"]
+        self.assertIn("services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp", queue_paths)
+        for item in tasks.values():
+            for path in item["repo_scope"]:
+                if path != "benchmark/serving/":
+                    self.assertTrue((root / path).exists(), path)
+        for item in tasks.values():
+            self.assertTrue(set(item["repo_scope"]) <= set(tasks["goal-serving"]["repo_scope"]))
+        # Exercise normal replan checks: shared files need ordering, not waived conflicts.
+        validate_repo_plan_patch(self.plan, RepoPlanPatch("goal-serving", repo_update_tasks=tuple(
+            {"repo_id": item["repo_id"], "repo_scope": item["repo_scope"]}
+            for item in tasks.values()
+        )))
+
+    def test_loaded_plan_rejects_escaping_scope(self) -> None:
+        plan = copy.deepcopy(self.plan)
+        plan["repo_tasks"][1]["repo_scope"] = ["../outside/"]
+        with self.assertRaisesRegex(RepoPlanError, "invalid repo_scope"):
+            repo_plan_view(plan)
 
     def test_add_update_and_remove_recompute_plan(self) -> None:
         plan = copy.deepcopy(self.plan)
@@ -51,17 +81,17 @@ class RepoPlanTests(unittest.TestCase):
 
     def test_plan_status_changes_follow_the_runtime_lifecycle(self) -> None:
         plan = copy.deepcopy(self.plan)
-        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="implementing")
-        task = next(item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+        repo_transition_task(plan, repo_task_id="task-serving-baseline", repo_status="implementing")
+        task = next(item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == "task-serving-baseline")
         self.assertEqual(task["repo_status"], "implementing")
-        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="checking")
-        repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="delivered")
+        repo_transition_task(plan, repo_task_id="task-serving-baseline", repo_status="checking")
+        repo_transition_task(plan, repo_task_id="task-serving-baseline", repo_status="delivered")
         view = repo_plan_view(plan)
-        task = next(item for item in view["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
+        task = next(item for item in view["repo_tasks"] if item["repo_id"] == "task-serving-baseline")
         self.assertEqual(task["repo_status"], "delivered")
-        self.assertEqual(view["repo_ready_tasks"], ["task-swiglu-fusion"])
+        self.assertEqual(view["repo_ready_tasks"], ["task-w4a16-route"])
         with self.assertRaisesRegex(RepoPlanError, "unknown repo plan status"):
-            repo_transition_task(plan, repo_task_id="task-w4a16-route", repo_status="completed")
+            repo_transition_task(plan, repo_task_id="task-serving-baseline", repo_status="completed")
 
     def test_parent_must_be_coordination_and_structure_freezes_after_start(self) -> None:
         plan = copy.deepcopy(self.plan)

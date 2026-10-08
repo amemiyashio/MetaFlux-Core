@@ -17,7 +17,7 @@ from agent.repo_engine.repo_admission import (
 )
 from agent.repo_entry.repo_agentctl import repo_main
 from agent.repo_adapters.repo_runtime import RepoAdapterRuntime
-from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+from agent.repo_tests.repo_fixtures import repo_fixture_plan, repo_fixture_self_check
 
 
 class RepoAdmissionIntegrationTests(unittest.TestCase):
@@ -26,6 +26,7 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         source = Path(__file__).resolve().parents[2]
         shutil.copytree(source / "repo_project", self.root / "agent/repo_project")
+        repo_fixture_plan(self.root)
         (self.root / "agent/repo-goal.json").write_text(json.dumps({"repo_objective": "admission fixture"}))
         (self.root / ".gitignore").write_text("agent/agent_tmp/\n")
         for argv in (["git", "init", "-q"], ["git", "config", "user.name", "Fixture"],

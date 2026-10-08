@@ -237,10 +237,21 @@ def run_repo_decomposer(
     if not repo_command or not all(isinstance(item, str) and item for item in repo_command):
         raise RepoDecompositionError("planner command must be a non-empty argv")
     environment = resolve_repo_environment(root, parent)
+    project = Path(root) / "agent/repo_project"
+    profile_path = project / "repo-profile.json"
+    profile = json.loads(profile_path.read_text()) if profile_path.is_file() else {}
+    owners = [json.loads(path.read_text()) for path in sorted((project / "repo_owners").glob("repo-*.json"))]
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True)
+    source_paths = [path for path in tracked.stdout.split("\0") if path and not path.startswith(("agent/", "references/", ".git"))]
     request = {
         "repo_parent_task": dict(parent),
         "repo_plan": dict(plan),
         "repo_goal": dict(repo_goal or {}),
+        "repo_project_context": {
+            "repo_profile": profile,
+            "repo_owners": owners,
+            "repo_source_paths": source_paths,
+        },
     }
     try:
         completed = run_repo_in_environment(

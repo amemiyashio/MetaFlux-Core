@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Mapping
 
-from .repo_environment import REPO_NIX_PROFILES
+from .repo_environment import REPO_NIX_PROFILES, RepoEnvironmentError, repo_select_shell_profile
 
 
 class RepoContextError(ValueError):
@@ -49,6 +49,36 @@ class RepoCheckSpec:
         if not isinstance(repo_optional, bool):
             raise RepoContextError(f"check {check_id} repo_optional must be boolean")
         return cls(check_id.strip(), tuple(repo_argv), timeout, repo_optional)
+
+
+def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ...]:
+    """Bind acceptance IDs automatically; keep task-specific executable checks."""
+    checks = [RepoCheckSpec.from_dict(item, index) for index, item in enumerate(task.get("repo_checks", []))]
+    checks = [check for check in checks if check.repo_argv[:3] != (
+        "python3", "-B", "agent/repo_entry/repo_checkctl.py")]
+    required = list(dict.fromkeys(condition[6:].split(":", 1)[0].split("=", 1)[0]
+                                 for condition in task.get("repo_acceptance", []) if condition.startswith("check:")))
+    try:
+        profile = repo_select_shell_profile(task)
+    except RepoEnvironmentError as error:
+        raise RepoContextError(str(error)) from error
+    preset = {"provider": "provider", "vulkan": "vulkan", "vulkan-runtime": "vulkan"}.get(
+        profile, "release" if profile == "release" or task.get("repo_risk") in {"performance", "release"} else "dev")
+    for check_id in required:
+        if not check_id:
+            raise RepoContextError("acceptance check needs a non-empty ID")
+        matches = [check for check in checks if check.repo_id == check_id]
+        if matches:
+            # An acceptance obligation is always required, even if its command
+            # was mistakenly declared optional.
+            checks = [RepoCheckSpec(check.repo_id, check.repo_argv, check.repo_timeout_seconds, False)
+                      if check.repo_id == check_id else check for check in checks]
+        else:
+            checks.append(RepoCheckSpec(check_id, (
+                "python3", "-B", "agent/repo_entry/repo_checkctl.py",
+                "--repo-check-id", check_id, "--repo-preset", preset,
+            ), 1800))
+    return tuple(checks)
 
 
 @dataclass(frozen=True)

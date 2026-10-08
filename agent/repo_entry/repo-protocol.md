@@ -86,3 +86,32 @@ this same `self-check` and human review flow. Its implementation lives in
 `repo_engine/repo_conformance.py`, `repo_rehearsal.py`, and `repo_admission.py`;
 there is no standalone Skill runtime. Reports are stored under ignored
 `agent/agent_tmp/skill-tests/`.
+
+## Automatic acceptance binding
+
+`repo_acceptance: ["check:<id>"]` produces executable `repo_checks` automatically.
+`repo_checkctl.py` configures and builds the task's CMake preset and executes
+CTest tests matching a `.<id>` name segment or the exact `check:<id>` label.
+Parent integration uses the same binding. Absent, skipped, disabled or failing
+tests fail acceptance; the implementing Agent adds the required regression test
+and retries within the existing lifecycle. Optional commands cannot discharge
+required acceptance. Explicit task checks remain available for non-CTest tools.
+
+Successful acceptance tests may emit a JSON object with `repo_metadata` on a
+standalone stdout line. The existing measurement sections `benchmark`,
+`hardware` and `qualification` are collected from selected CTest JUnit output
+and captured command output into the evidence bundle used by leaf and parent
+challenge. A section must be an object; conflicting summaries fail validation.
+Emit one canonical summary per section, with detailed samples nested inside it.
+Failed commands and skipped tests supply no successful measurements. Execution
+identity, changed paths and accepted progress always come from the harness.
+
+Example checker output (values must come from its actual assertions and
+measurements):
+
+```json
+{"repo_metadata":{"benchmark":{"repo_status":"passed","repo_decode_tokens_per_second":55.2},"qualification":{"repo_status":"passed"}}}
+```
+
+A passing exit code without benchmark/qualification output does not create
+those measurements and still fails the corresponding challenge.

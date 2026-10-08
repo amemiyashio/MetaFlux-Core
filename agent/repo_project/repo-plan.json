@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 3,
+  "repo_plan_revision": 5,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -9,118 +9,301 @@
         "check:serving-qualification"
       ],
       "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "serving-qualification",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "serving-qualification",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
       "repo_depends_on": [],
-      "repo_description": "Integrate, verify and qualify the serving pipeline.",
+      "repo_description": "Integrate baseline, W4A16, SwiGLU macro-fusion and AQL results into the stock llama.cpp direct backend; rerun all focused checks on the final integrated tree and qualify real Radeon 780M token generation above 50 tokens/s. The daemon route is checked when shared queue APIs change, but daemon/kernel microbenchmarks alone do not prove the client token stream. Product acceptance does not activate or publish the deferred release.",
       "repo_id": "goal-serving",
-      "repo_outcome": "A validated serving pipeline meeting the project acceptance target.",
+      "repo_outcome": "An integrated direct-client serving pipeline with correctness, trace and >50 tokens/s hardware qualification.",
       "repo_owner": "project",
       "repo_parent_task_id": null,
       "repo_priority": 0,
       "repo_required_capabilities": [],
       "repo_risk": "release",
       "repo_scope": [
-        "runtime/",
-        "compiler/",
-        "plugins/backend/"
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/README.md",
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "benchmark/serving/",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
+        "plugins/backend/amd/direct/rdna3/src/queue.cpp",
+        "plugins/backend/amd/direct/rdna3/src/fence.cpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.hpp",
+        "services/metafluxd/CMakeLists.txt",
+        "services/metafluxd/tests/",
+        "plugins/compat/llama_cpp/verify_direct_route.sh",
+        "CMakePresets.json",
+        "plugins/compat/llama_cpp/build.sh",
+        "plugins/compat/llama_cpp/materialize_client_headers.py",
+        "toolchains/llama-cpp-client-1.json"
       ],
-      "repo_shell_profile": "release",
+      "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "coordination",
-      "repo_title": "Deliver high throughput serving"
+      "repo_title": "Deliver verified direct-client high-throughput serving"
     },
     {
       "repo_acceptance": [
         "check:w4a16-route"
       ],
       "repo_candidate_group_id": null,
-      "repo_depends_on": [],
-      "repo_description": "Connect the verified W4A16 kernel and in-register scaling path to the direct serving route.",
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "w4a16-route",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "w4a16-route",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [
+        "task-serving-baseline"
+      ],
+      "repo_description": "Audit existing mf_pack_column_w4, mf_weights_are_w4 and gemv_w4a16_nibble_x4_split_k selection in plugins/compat/llama_cpp/src/metaflux_matmul.c against the baseline; implement only uncovered packing, scaling, selection and bounds gaps. Verify CPU-reference parity, quantization error budget, decode and prefill shapes, tails, unsupported-input behavior and actual W4 dispatch through the stock client. Register check:w4a16-route and compare real device measurements using the baseline workload; existing source symbols are not completion evidence.",
       "repo_id": "task-w4a16-route",
-      "repo_outcome": "W4A16 vector unpacking is connected to the direct serving route.",
-      "repo_owner": "runtime",
+      "repo_outcome": "The real stock-client W4 route is correct, demonstrably exercised and measured against the baseline.",
+      "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 0,
+      "repo_priority": 90,
       "repo_required_capabilities": [],
-      "repo_risk": "component",
+      "repo_risk": "performance",
       "repo_scope": [
-        "runtime/"
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/README.md",
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate RDNA3 W4A16 vector unpacking into the serving route"
+      "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route"
     },
     {
       "repo_acceptance": [
         "check:swiglu-fusion"
       ],
       "repo_candidate_group_id": null,
-      "repo_depends_on": [],
-      "repo_description": "Connect the gfx1103 SwiGLU fused kernel to the serving execution path and its correctness evidence.",
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "swiglu-fusion",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "swiglu-fusion",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [
+        "task-w4a16-route"
+      ],
+      "repo_description": "The current ggml GLU path dispatches glu_silu_mul_f32 and is not proof of whole-FFN fusion. Inspect graph traversal and quantized weights, match supported gate/up/SiLU/down patterns, and integrate a kernel matching the actual layout. Preserve graph order, aliases and unsupported patterns; validate reference parity, stock-client generation and eliminated intermediate DRAM traffic by trace/measurement. Register check:swiglu-fusion. Serialize after W4 because graph, packing, kernel blob and test registration files are shared.",
       "repo_id": "task-swiglu-fusion",
-      "repo_outcome": "The SwiGLU fused kernel is connected with correctness evidence.",
-      "repo_owner": "runtime",
+      "repo_outcome": "Supported stock-client FFN graphs execute verified macro-fusion with measured intermediate-traffic elimination.",
+      "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 0,
+      "repo_priority": 80,
       "repo_required_capabilities": [],
-      "repo_risk": "component",
+      "repo_risk": "performance",
       "repo_scope": [
-        "runtime/"
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/README.md",
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate the zero-intermediate-DRAM SwiGLU macro-fusion kernel"
+      "repo_title": "Integrate verified whole-FFN SwiGLU macro-fusion into the client graph"
     },
     {
       "repo_acceptance": [
         "check:aql-chain"
       ],
       "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "aql-chain",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "aql-chain",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
       "repo_depends_on": [
         "task-w4a16-route",
         "task-swiglu-fusion"
       ],
-      "repo_description": "Submit the fused operator sequence with one coherent queue chain and completion fence.",
+      "repo_description": "Start from plugins/compat/llama_cpp/src/metaflux_queue.c and its KFD bridge, then apply ordered batch submission to the validated serving sequence. Check publication order, one final completion fence, visibility, lifetime and error recovery, and register check:aql-chain with reference and stock-client traces. If backend queue/bridge interfaces change, include daemon route regression tests in services/metafluxd; a daemon-only chain does not satisfy the client route requirement.",
       "repo_id": "task-aql-chain",
-      "repo_outcome": "The fused pipeline submits through one coherent AQL queue chain.",
-      "repo_owner": "runtime",
+      "repo_outcome": "The real client submits a coherent AQL sequence with correct completion and shared-route regressions.",
+      "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 0,
+      "repo_priority": 70,
       "repo_required_capabilities": [],
       "repo_risk": "cross-component",
       "repo_scope": [
-        "runtime/"
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/README.md",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
+        "plugins/backend/amd/direct/rdna3/src/queue.cpp",
+        "plugins/backend/amd/direct/rdna3/src/fence.cpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.hpp",
+        "services/metafluxd/CMakeLists.txt",
+        "services/metafluxd/tests/",
+        "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Connect chained AQL submission for the fused serving pipeline"
+      "repo_title": "Integrate ordered AQL batching into the actual client queue"
     },
     {
       "repo_acceptance": [
         "check:serving-qualification"
       ],
       "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "serving-qualification",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "serving-qualification",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
       "repo_depends_on": [
         "task-aql-chain"
       ],
-      "repo_description": "Run correctness, long-generation, and performance qualification against the >50 tokens/s acceptance target.",
+      "repo_description": "Use the pinned baseline client/model/workload on real Radeon 780M, rerun operator and whole-graph correctness, long generation, repeated steady-state performance, fallback/dispatch audit and resource teardown. Separate load/packing/prefill from decode timing. Register check:serving-qualification that fails missing hardware, missing inputs, skipped checks, incorrect output or decode <=50 tokens/s. Capture exact HEAD, command, model/client hashes, device and environment identities plus raw results and comparison; the parent reruns this check after integration. Release remains deferred.",
       "repo_id": "task-serving-qualification",
-      "repo_outcome": "End-to-end decode qualification passes the serving target.",
-      "repo_owner": "release",
+      "repo_outcome": "The exact integrated stock-client pipeline passes real-device correctness and sustained decode >50 tokens/s.",
+      "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 0,
+      "repo_priority": 60,
       "repo_required_capabilities": [],
       "repo_risk": "release",
       "repo_scope": [
-        "runtime/",
-        "tests/"
+        "plugins/compat/llama_cpp/verify_direct_route.sh",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/README.md",
+        "benchmark/serving/",
+        "CMakePresets.json"
       ],
-      "repo_shell_profile": "release",
+      "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput"
+    },
+    {
+      "repo_acceptance": [
+        "check:serving-baseline"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "serving-baseline",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "serving-baseline",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Use the existing plugins/compat/llama_cpp direct in-process backend, not a daemon proxy or a retired interposition harness. Pin the unmodified llama.cpp client, GGUF model hashes, prompt, token count, offload and thread settings. Build the manifest-pinned unmodified client and headers using declared rocm Flake tools inside repository tmp/; do not discover an arbitrary installed client by scanning /nix/store. Missing declared build dependencies are a concrete environment blocker to resolve before a fresh attempt; never change pinned Nix inputs inside an active attempt; configure optimized builds and register focused serving CTests. Record repeated real gfx1103 generation, numerical/reference checks, dispatch/fallback trace and throughput baseline. The existing verify_direct_route.sh 12 tokens/s gate and historical README rates are not the project >50 tokens/s acceptance. Establish measurements before choosing additional optimizations. Keep downloads, models, build output and measurements inside repository tmp/ or agent/agent_tmp/.",
+      "repo_id": "task-serving-baseline",
+      "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with focused automated acceptance.",
+      "repo_owner": "compatibility",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "plugins/compat/llama_cpp/build.sh",
+        "plugins/compat/llama_cpp/materialize_client_headers.py",
+        "plugins/compat/llama_cpp/verify_direct_route.sh",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/",
+        "benchmark/serving/",
+        "CMakePresets.json",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "toolchains/llama-cpp-client-1.json"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests"
     }
   ],
   "repo_work_item": "work-item-high-throughput-serving-0001"

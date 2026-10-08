@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+from agent.repo_tests.repo_fixtures import repo_fixture_plan, repo_fixture_self_check
 
 from agent.repo_adapters.repo_runtime import RepoAdapterRuntime, run_repo_stream
 
@@ -23,6 +23,7 @@ class AdapterRuntimeIntegrationTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         root = Path(temporary.name)
         shutil.copytree(ROOT / "repo_project", root / "agent" / "repo_project")
+        repo_fixture_plan(root)
         (root / "agent" / "repo-goal.json").write_text(
             json.dumps({"repo_objective": "exercise adapter runtime"}) + "\n", encoding="utf-8"
         )

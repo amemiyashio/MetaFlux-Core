@@ -105,6 +105,42 @@ def compute_repo_toolchain_digest(
     return _digest(repo_toolchain_identity(repo_checks, cwd=cwd, environment=environment))
 
 
+
+def repo_collect_check_metadata(outputs: Iterable[str]) -> dict[str, Any]:
+    """Collect measurement sections from captured, successful check output.
+
+    A producer emits a JSON object with repo_metadata. No command output
+    creates a measurement implicitly, and execution/control identities are
+    never accepted from it.
+    """
+    metadata: dict[str, Any] = {}
+    for output in outputs:
+        try:
+            documents = [json.loads(output)]
+        except (ValueError, TypeError):
+            documents = []
+            for line in output.splitlines():
+                try:
+                    documents.append(json.loads(line))
+                except ValueError:
+                    continue
+        for document in documents:
+            if not isinstance(document, dict) or "repo_metadata" not in document:
+                continue
+            sections = document["repo_metadata"]
+            if not isinstance(sections, dict):
+                raise ValueError("check repo_metadata must be an object")
+            for name in ("benchmark", "hardware", "qualification"):
+                if name not in sections:
+                    continue
+                value = sections[name]
+                if not isinstance(value, dict):
+                    raise ValueError(f"check measurement {name} must be an object")
+                if name in metadata and metadata[name] != value:
+                    raise ValueError(f"conflicting check measurement: {name}")
+                metadata[name] = value
+    return metadata
+
 @dataclass(frozen=True)
 class RepoCheckResult:
     repo_id: str
@@ -509,6 +545,7 @@ __all__ = [
     "bind_repo_success_conditions",
     "bind_repo_success_conditions_to_evidence",
     "compute_repo_toolchain_digest",
+    "repo_collect_check_metadata",
     "repo_evidence_from_dict",
     "run_repo_check",
     "repo_success_conditions_satisfied",

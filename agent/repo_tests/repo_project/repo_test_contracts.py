@@ -55,7 +55,12 @@ class ProjectContractTests(unittest.TestCase):
         self.assertEqual(plan["repo_schema_version"], schema["properties"]["repo_schema_version"]["const"])
         self.assertEqual(plan["repo_initiative"], "initiative-high-throughput-serving")
         self.assertEqual(plan["repo_work_item"], "work-item-high-throughput-serving-0001")
-        self.assertEqual(len(plan["repo_tasks"]), 5)
+        from jsonschema import Draft202012Validator
+        from agent.repo_engine.repo_plan import repo_plan_view
+        Draft202012Validator(schema).validate(plan)
+        view = repo_plan_view(plan)
+        self.assertTrue(view["repo_ready_tasks"])
+        self.assertEqual(len(view["repo_chain"]), len({item["repo_id"] for item in plan["repo_tasks"]}))
 
     def test_profile_points_to_single_goal_and_public_flow(self) -> None:
         profile = read_json(PROJECT / "repo-profile.json")

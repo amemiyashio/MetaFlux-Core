@@ -15,7 +15,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+from agent.repo_tests.repo_fixtures import repo_fixture_plan, repo_fixture_self_check
 
 from agent.repo_entry.repo_agentctl import _parser, repo_main
 from agent.repo_engine.repo_scheduler import RepoScheduler
@@ -32,6 +32,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.root = Path(self.tempdir.name)
         source_project = Path(__file__).resolve().parents[2] / "repo_project"
         shutil.copytree(source_project, self.root / "agent" / "repo_project")
+        repo_fixture_plan(self.root)
         (self.root / "agent" / "repo-goal.json").write_text(
             json.dumps({"repo_objective": "exercise the project harness"}) + "\n", encoding="utf-8"
         )
@@ -103,13 +104,14 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         code, document = self.invoke(
             "run",
             "--repo-execute",
+            "--repo-check", '{"repo_id":"broken","repo_argv":[]}',
             "--repo-agent-id", "fixture-agent",
             "--repo-adapter", "generic",
             "--repo-session-id", "fixture-session",
             "--repo-task-id", "task-w4a16-route",
         )
         self.assertEqual(code, 2)
-        self.assertIn("requires task repo_checks", document["repo_blockers"][0])
+        self.assertIn("invalid task repo_checks", document["repo_blockers"][0])
         state = RepoScheduler(self.root).inspect()
         task = next(item for item in state["repo_plan"]["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
         self.assertEqual(task["repo_status"], "ready")
@@ -143,6 +145,16 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(second["repo_scheduler"]["repo_task"]["repo_status"], "delivered")
         self.assertEqual(second["repo_progress"]["repo_status"], "delivered")
         self.assertEqual(second["repo_progress"]["repo_lease_status"], "released")
+
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_run_uses_automatic_acceptance_without_cli_checks(self, runner) -> None:
+        runner.return_value = subprocess.CompletedProcess(["acceptance"], 0, "verified\n", "")
+        code, result = self.invoke("run", "--repo-execute", "--repo-agent-id", "auto-worker",
+                                   "--repo-task-id", "task-w4a16-route")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["repo_status"], "delivered")
+        self.assertIn("repo_checkctl.py", " ".join(runner.call_args.args[2]))
+        self.assertIn("w4a16-route", runner.call_args.args[2])
 
     def test_removed_commands_are_rejected_by_the_parser(self) -> None:
         for command in ("start", "next", "check", "challenge", "repair", "recover", "scheduler"):

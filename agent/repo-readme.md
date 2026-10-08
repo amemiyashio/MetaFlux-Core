@@ -56,6 +56,24 @@ The Skill at `.agents/skills/repo-agent-conformance/SKILL.md` guides the same CL
 `repo_project/repo-plan.json` is the recursive orchestration graph. Git history
 retains prior states; the working harness contains one current operating model.
 
+## Automatic acceptance checks
+
+Tasks declare `repo_acceptance` as `check:<id>`. The harness automatically binds
+missing `repo_checks` to `repo_checkctl.py`; `run --repo-execute` and parent
+`settle` need no manually supplied check commands. Task-specific commands remain
+supported, and required acceptance checks are never optional.
+
+The runner derives an existing CMake preset from the task's Nix profile and risk
+(`provider`, `vulkan`, `release`, or `dev`), discovers CTest tests, builds, then
+runs the matching tests.
+A test binds through a `.<id>` name segment or an exact `check:<id>` CTest label.
+No match, a build failure, a skipped/disabled test, or a failed test fails the
+acceptance check. JUnit results and their digest stay in `agent/agent_tmp/`.
+The implementing Agent supplies missing regression tests as part of the task;
+a generic passing suite does not stand in for an unrelated acceptance target.
+Replan regenerates automatic commands when acceptance or risk changes. Actual
+hardware and benchmark evidence is still required by the challenge policy.
+
 ## Implementation ownership
 
 - `repo_admission.py` owns the one runtime self-check/review gate;
@@ -99,10 +117,16 @@ next action from the current project graph, including nested integrations.
 
 `replan` accepts a structured patch or invokes a stateless planner through
 `--repo-decompose-command` in the parent's Nix profile. The planner receives
-Goal, parent, and current plan JSON and returns a patch. Semantic decomposition
+Goal, parent, current plan, tracked source paths, project profile and owner cards
+as JSON and returns a patch. The planner reads actual implementation and test
+files before choosing scope; an owner name is not a directory mapping. Semantic decomposition
 belongs to that agent or planner; the harness has no embedded model service.
 It validates the resulting graph as a whole, independent of output order.
 Failed decomposition records a blocked parent and can be retried with `replan`.
+
+Leaf scopes name the implementation, test and build paths needed for their
+outcome, including changes across owners. Parent integration scope includes
+all descendant scopes automatically, so it can carry their checked commits.
 
 Leaf tasks inherit ancestor prerequisites. Scope overlap is allowed for
 dependency-ordered tasks and alternative candidates in the same group;

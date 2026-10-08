@@ -19,7 +19,7 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_repository))
 
 from agent.repo_engine.repo_admission import RepoAdmissionError, inspect_repo_admission, require_repo_admission, review_repo_self_check
-from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError
+from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError, resolve_repo_task_checks
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
 from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writable_path
@@ -154,18 +154,17 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         except Exception:
             pass
 
-    raw_checks = args.repo_check or claim.get("repo_task", {}).get("repo_checks", [])
     try:
-        checks = tuple(
-            item if isinstance(item, RepoCheckSpec) else RepoCheckSpec.from_dict(_parse_check(item), index)
-            for index, item in enumerate(raw_checks)
-        )
+        task = dict(claim.get("repo_task", {}))
+        if args.repo_check:
+            task["repo_checks"] = [_parse_check(item) for item in args.repo_check]
+        checks = resolve_repo_task_checks(task)
     except RepoContextError as error:
         release_invalid_execution(f"invalid-checks: {error}")
         raise RepoHarnessError(f"invalid task repo_checks: {error}") from error
     if not checks:
         release_invalid_execution("missing-checks")
-        raise RepoHarnessError("run --repo-execute requires task repo_checks or --repo-check")
+        raise RepoHarnessError("run --repo-execute requires executable acceptance checks")
     try:
         attempt = execute_repo_attempt(scheduler, claim, repo_agent_id=agent_id, checks=checks)
     except Exception as error:

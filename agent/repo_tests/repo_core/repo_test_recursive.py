@@ -93,6 +93,21 @@ class RecursiveHarnessTests(unittest.TestCase):
         self.assertTrue(all(item["repo_status"] == "ready" for item in view["repo_tasks"]))
         self.assertGreater(plan["repo_plan_revision"], 1)
 
+    def test_parent_scope_includes_nested_children_across_owner_boundaries(self) -> None:
+        plan = {"repo_tasks": [
+            task("root", kind="coordination", scope=["runtime/"]),
+            task("parent", parent="root", kind="coordination", scope=["plugins/compat/llama_cpp/tests/"]),
+            task("leaf", parent="parent", scope=["services/metafluxd/src/"]),
+        ]}
+        original = deepcopy(plan)
+        view = repo_plan_view(plan)
+        by_id = {item["repo_id"]: item for item in view["repo_tasks"]}
+        self.assertIn("services/metafluxd/src/", by_id["parent"]["repo_scope"])
+        self.assertIn("services/metafluxd/src/", by_id["root"]["repo_scope"])
+        self.assertIn("plugins/compat/llama_cpp/tests/", by_id["root"]["repo_scope"])
+        self.assertEqual(by_id["leaf"]["repo_scope"], ["services/metafluxd/src/"])
+        self.assertEqual(plan, original)
+
     def test_empty_coordination_node_requests_decomposition(self) -> None:
         plan = {"repo_tasks": [task("parent", kind="coordination")]}
         view = repo_plan_view(plan)
@@ -300,6 +315,29 @@ class EnvironmentBindingTests(unittest.TestCase):
         self.assertEqual(resolve_repo_environment(self.root, {}).repo_environment_digest, self.environment.repo_environment_digest)
         command = repo_nix_command(self.root, self.environment, ["python3", "-c", "pass"])
         self.assertIn("?rev=" + self.environment.repo_flake_revision + "#default", command[2])
+
+    def test_planner_receives_repository_paths_and_owner_guidance(self) -> None:
+        import json
+        project = self.root / "agent/repo_project"
+        (project / "repo_owners").mkdir(parents=True)
+        (project / "repo-profile.json").write_text(json.dumps({"repo_source_roots": {"services": "services/"}}))
+        (project / "repo_owners/repo-runtime.json").write_text(json.dumps({
+            "repo_id": "runtime", "repo_source_roots": ["runtime/", "services/metafluxd/"]}))
+        source = self.root / "services/metafluxd/src/route.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text("// actual serving route")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        patch_document = {"repo_add_tasks": [task("leaf", parent="root",
+            scope=["services/metafluxd/src/"], acceptance=["check:route"])]}
+        with patch("agent.repo_engine.repo_decompose.run_repo_in_environment",
+                   return_value=subprocess.CompletedProcess(["planner"], 0, json.dumps(patch_document), "")) as runner:
+            run_repo_decomposer(self.root, plan, repo_parent_task_id="root", repo_command=("planner",))
+        request = json.loads(runner.call_args.kwargs["input_text"])
+        context = request["repo_project_context"]
+        self.assertIn("services/metafluxd/src/route.cpp", context["repo_source_paths"])
+        self.assertFalse(any(path.startswith("agent/") for path in context["repo_source_paths"]))
+        self.assertEqual(context["repo_owners"][0]["repo_source_roots"], ["runtime/", "services/metafluxd/"])
 
     def test_changed_nix_inputs_and_forged_profiles_are_rejected(self) -> None:
         for filename in ("flake.nix", "flake.lock", "shell.nix", "new.nix"):

@@ -1,4 +1,4 @@
-# MetaFlux ggml backend
+# MetaFlux llama.cpp / ggml backend
 
 The module in this directory gives an unmodified `llama.cpp` a direct entry to
 the repository's GPU execution. The client resolves its ggml backends from shared
@@ -8,8 +8,8 @@ makes the path direct rather than a compatibility shim.
 
 ```sh
 nix develop . --ignore-environment --keep HOME --keep USER --command bash \
-  -c "bash plugins/compat/llama/build.sh"
-GGML_BACKEND_PATH=$PWD/tmp/build/llama-backend/plugins/compat/llama/libggml-metaflux.so \
+  -c "bash plugins/compat/llama_cpp/build.sh"
+GGML_BACKEND_PATH=$PWD/tmp/build/llama_cpp-backend/plugins/compat/llama_cpp/libggml-metaflux.so \
   llama-cli --list-devices
 ```
 
@@ -87,7 +87,7 @@ Two things the client's shape forces, and both are measured rather than assumed:
 - A client that writes weights straight into a host buffer never calls that
   buffer's `set_tensor`, so packing cannot depend on that hook.
 
-`plugins/compat/llama/` therefore carries the token stream of an unmodified
+`plugins/compat/llama_cpp/` therefore carries the token stream of an unmodified
 client with the model's projections on the device. Measured with Qwen2.5-7B
 Q4_K_M and the client's `--device MetaFlux0 -ngl N`:
 

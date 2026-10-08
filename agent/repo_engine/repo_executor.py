@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence, TYPE_CHECKING
 from .repo_context import RepoCheckSpec
 from .repo_challenge import RepoChallengeResult, challenge_repo_task
 from .repo_environment import RepoEnvironmentSpec, resolve_repo_environment, run_repo_in_environment
-from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence
+from .repo_evidence import RepoCheckResult, RepoEvidenceBundle, aggregate_repo_evidence, bind_repo_success_conditions_to_evidence, repo_collect_check_metadata
 from .repo_git_guard import repo_snapshot, repo_task_changed_paths
 from .repo_write_boundary import repo_boundary_command, repo_writable_path
 
@@ -121,6 +121,7 @@ def run_repo_checks(
         ))
     after = repo_snapshot(root_path)
     metadata = dict(repo_metadata or {})
+    metadata.update(repo_collect_check_metadata(result.repo_stdout for result in results if result.repo_status == "passed"))
     metadata["repo_changed_paths"] = repo_task_changed_paths(root_path, repo_base_revision or str(before["repo_head_revision"]))
     bundle = aggregate_repo_evidence(
         results,

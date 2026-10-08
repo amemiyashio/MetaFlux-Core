@@ -25,6 +25,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       agent.repo_tests.repo_adapters.repo_test_runtime
       agent.repo_tests.repo_core.repo_test_challenge
       agent.repo_tests.repo_core.repo_test_policy
+      agent.repo_tests.repo_core.repo_test_checks
       agent.repo_tests.repo_core.repo_test_publish
       agent.repo_tests.repo_core.repo_test_schemas
       agent.repo_tests.repo_core.repo_test_scheduler

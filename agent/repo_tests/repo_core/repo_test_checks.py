@@ -1,0 +1,198 @@
+"""Real CMake/CTest acceptance binding and failure semantics."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent.repo_engine.repo_context import resolve_repo_task_checks
+from agent.repo_engine.repo_decompose import RepoPlanPatch, apply_repo_plan_patch
+from agent.repo_engine.repo_plan import load_repo_plan
+from agent.repo_entry.repo_checkctl import run_repo_acceptance_check
+
+
+class RepoAutomaticCheckTests(unittest.TestCase):
+    def test_project_plan_binds_all_acceptance_ids(self):
+        root = Path(__file__).resolve().parents[3]
+        for task in load_repo_plan(root)["repo_tasks"]:
+            with self.subTest(task=task["repo_id"]):
+                checks = resolve_repo_task_checks(task)
+                self.assertTrue(checks)
+                for condition in task["repo_acceptance"]:
+                    self.assertIn(condition[6:], {check.repo_id for check in checks})
+
+    def test_replan_and_risk_change_regenerate_automatic_commands(self):
+        parent = {"repo_id": "root", "repo_title": "Root", "repo_task_kind": "coordination", "repo_acceptance": ["check:unit"]}
+        plan = {"repo_tasks": [parent], "repo_plan_revision": 1}
+        leaf = {"repo_id": "leaf", "repo_parent_task_id": "root", "repo_scope": ["runtime/"],
+                "repo_outcome": "verified result", "repo_acceptance": ["check:unit"]}
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (leaf,)))
+        task = next(task for task in plan["repo_tasks"] if task["repo_id"] == "leaf")
+        self.assertEqual(task["repo_checks"][0]["repo_argv"][-1], "dev")
+        task.update(repo_risk="release", repo_acceptance=["check:qualification"])
+        checks = resolve_repo_task_checks(task)
+        self.assertEqual([check.repo_id for check in checks], ["qualification"])
+        self.assertEqual(checks[0].repo_argv[-1], "release")
+
+    def test_profile_selects_existing_cmake_preset(self):
+        for values, expected in (({"repo_owner": "provider"}, "provider"),
+                                 ({"repo_scope": ["plugins/backend/vulkan/"]}, "vulkan"),
+                                 ({"repo_shell_profile": "release"}, "release"),
+                                 ({"repo_shell_profile": "rocm"}, "dev")):
+            with self.subTest(values=values):
+                checks = resolve_repo_task_checks({"repo_acceptance": ["check:unit"], **values})
+                self.assertEqual(checks[0].repo_argv[-1], expected)
+
+    def test_explicit_checks_preserved_and_partial_coverage_filled(self):
+        checks = resolve_repo_task_checks({"repo_acceptance": ["check:unit", "check:integration"],
+            "repo_checks": [{"repo_id": "unit", "repo_argv": ["python3", "tests/unit.py"], "repo_optional": True}]})
+        self.assertEqual([check.repo_id for check in checks], ["unit", "integration"])
+        self.assertEqual(checks[0].repo_argv, ("python3", "tests/unit.py"))
+        self.assertFalse(checks[0].repo_optional)
+
+    def run_fixture(self, *, name="metaflux.fixture.acceptance", label=None, exit_code=0, skip=False, disabled=False, extra="", metadata=None):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "CMakePresets.json").write_text(json.dumps({"version": 6,
+                "configurePresets": [{"name": "dev", "generator": "Ninja", "binaryDir": "${sourceDir}/tmp/build/dev"}],
+                "buildPresets": [{"name": "dev", "configurePreset": "dev"}]}))
+            properties = []
+            if label: properties.append('LABELS "' + label + '"')
+            if skip: properties.append("SKIP_RETURN_CODE 77")
+            if disabled: properties.append("DISABLED TRUE")
+            property_line = 'set_tests_properties(' + name + ' PROPERTIES ' + ' '.join(properties) + ')\n' if properties else ''
+            (root / "check.py").write_text(
+                ("print(" + repr(json.dumps({"repo_metadata": metadata})) + ")\n" if metadata is not None else "")
+                + "raise SystemExit(" + str(exit_code) + ")\n")
+            (root / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.25)\nproject(Fixture NONE)\nenable_testing()\n'
+                + 'add_test(NAME ' + name + ' COMMAND "' + os.sys.executable + '" "' + str(root / "check.py") + '")\n'
+                + property_line + extra)
+            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}):
+                report = run_repo_acceptance_check(root, "acceptance")
+            if report.get("repo_result_path"):
+                self.assertTrue(Path(report["repo_result_path"]).is_relative_to(root / "agent/agent_tmp"))
+            return report
+
+    def test_real_matching_tests_run_and_unrelated_failure_is_excluded(self):
+        report = self.run_fixture(extra='add_test(NAME unrelated COMMAND "' + os.sys.executable + '" -c "raise SystemExit(1)")\n')
+        self.assertEqual(report["repo_status"], "passed", report)
+        self.assertEqual(report["repo_selected_tests"], ["metaflux.fixture.acceptance"])
+        self.assertTrue(report["repo_result_digest"])
+
+    def test_exact_acceptance_label_binds_other_test_name(self):
+        report = self.run_fixture(name="metaflux.fixture.hardware", label="check:acceptance")
+        self.assertEqual(report["repo_status"], "passed", report)
+
+    def test_actual_ctest_measurements_are_preserved_only_after_success(self):
+        metadata = {"benchmark": {"repo_status": "passed", "repo_decode_tokens_per_second": 55.2},
+                    "qualification": {"repo_status": "passed"}}
+        report = self.run_fixture(metadata=metadata)
+        self.assertEqual(report["repo_status"], "passed", report)
+        self.assertEqual(report["repo_metadata"], metadata)
+        report = self.run_fixture(metadata=metadata, exit_code=1)
+        self.assertEqual(report["repo_status"], "failed")
+        self.assertNotIn("repo_metadata", report)
+
+    def test_measurement_output_cannot_replace_execution_identity(self):
+        from agent.repo_engine.repo_evidence import repo_collect_check_metadata
+        self.assertEqual(repo_collect_check_metadata([json.dumps({"repo_metadata": {
+            "repo_commit": "self-reported", "repo_changed_paths": [], "benchmark": {"repo_status": "passed"}
+        }})]), {"benchmark": {"repo_status": "passed"}})
+        self.assertEqual(repo_collect_check_metadata(["ok"]), {})
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            repo_collect_check_metadata([
+                json.dumps({"repo_metadata": {"benchmark": {"repo_status": "passed"}}}),
+                json.dumps({"repo_metadata": {"benchmark": {"repo_status": "failed"}}}),
+            ])
+
+    def test_failed_command_does_not_supply_performance_evidence(self):
+        from agent.repo_engine.repo_executor import run_repo_checks
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for command in (["git", "init", "-q"], ["git", "config", "user.name", "Fixture"],
+                            ["git", "config", "user.email", "fixture@example.invalid"],
+                            ["git", "commit", "--allow-empty", "-qm", "fixture"]):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+            output = json.dumps({"repo_metadata": {"benchmark": {"repo_status": "passed"}}})
+            check = RepoCheckSpec("benchmark", ("python3", "-c", "print(" + repr(output) + "); raise SystemExit(1)"))
+            result = run_repo_checks(root, {"repo_id": "fixture", "repo_acceptance": ["check:benchmark"]}, [check])
+            self.assertFalse(result.repo_evidence.repo_passed)
+            self.assertNotIn("benchmark", result.repo_evidence.repo_metadata)
+
+    def test_missing_acceptance_does_not_build_or_pass(self):
+        report = self.run_fixture(name="metaflux.fixture.unrelated")
+        self.assertEqual(report["repo_status"], "failed")
+        self.assertIn("No CTest matches", report["repo_blocker"])
+        self.assertFalse(any("--build" in command["repo_argv"] for command in report["repo_commands"]))
+
+    def test_failed_skipped_and_disabled_tests_cannot_satisfy_acceptance(self):
+        for values in ({"exit_code": 1}, {"exit_code": 77, "skip": True}, {"disabled": True}):
+            with self.subTest(values=values):
+                report = self.run_fixture(**values)
+                self.assertEqual(report["repo_status"], "failed", report)
+
+    def test_leaf_and_parent_integrate_without_manually_supplied_checks(self):
+        from agent.repo_engine.repo_plan import save_repo_plan
+        from agent.repo_engine.repo_scheduler import RepoScheduler
+        from agent.repo_engine.repo_executor import execute_repo_attempt
+        from agent.repo_engine.repo_integrator import RepoIntegrator
+        from agent.repo_engine.repo_write_boundary import repo_boundary_command
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = Path(__file__).resolve().parents[2]
+            for directory in ("repo_entry", "repo_engine"):
+                shutil.copytree(source / directory, root / "agent" / directory,
+                                ignore=shutil.ignore_patterns("__pycache__"))
+            (root / ".gitignore").write_text("agent/agent_tmp/\ntmp/\n")
+            (root / "CMakePresets.json").write_text(json.dumps({"version": 6,
+                "configurePresets": [{"name": "dev", "generator": "Ninja", "binaryDir": "${sourceDir}/tmp/build/dev"},
+                                     {"name": "release", "inherits": "dev", "binaryDir": "${sourceDir}/tmp/build/release"}],
+                "buildPresets": [{"name": "dev", "configurePreset": "dev"}, {"name": "release", "configurePreset": "release"}]}))
+            (root / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.25)\nproject(Fixture NONE)\nenable_testing()\n'
+                + 'add_test(NAME metaflux.fixture.leaf COMMAND "' + os.sys.executable + '" -c "from pathlib import Path; assert Path(\'' + str(root / 'result.txt') + '\').read_text() == \'verified\'")\n'
+                + 'add_test(NAME metaflux.fixture.parent COMMAND "' + os.sys.executable + '" -c "from pathlib import Path; assert Path(\'' + str(root / 'result.txt') + '\').read_text() == \'verified\'")\n')
+            # Tests inspect the current worktree and emit synthetic, captured qualification measurements.
+            receipt = "; import json; print(json.dumps({'repo_metadata': {'benchmark': {'repo_status': 'passed', 'repo_fixture': True}, 'qualification': {'repo_status': 'passed', 'repo_fixture': True}}}))"
+            cmake = (root / "CMakeLists.txt").read_text().replace(str(root), "${PROJECT_SOURCE_DIR}")
+            (root / "CMakeLists.txt").write_text(cmake.replace("verified'", "verified'" + receipt))
+            parent = {"repo_id": "parent", "repo_title": "Parent", "repo_task_kind": "coordination",
+                      "repo_risk": "release", "repo_scope": ["result.txt"], "repo_acceptance": ["check:parent"]}
+            leaf = {"repo_id": "leaf", "repo_title": "Leaf", "repo_task_kind": "execution", "repo_parent_task_id": "parent",
+                    "repo_risk": "release", "repo_scope": ["result.txt"], "repo_acceptance": ["check:leaf"]}
+            save_repo_plan(root, {"repo_schema_version": 3, "repo_plan_revision": 1, "repo_tasks": [parent, leaf]})
+            for command in (["git", "init", "-q"], ["git", "config", "user.name", "Acceptance Fixture"],
+                            ["git", "config", "user.email", "checks@example.invalid"], ["git", "add", "."], ["git", "commit", "-qm", "fixture"]):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+            scheduler = RepoScheduler(root)
+            scheduler.register(repo_agent_id="builder", repo_adapter="generic", repo_session_id="session", repo_capabilities=[])
+            claim = scheduler.claim(repo_agent_id="builder")
+            workspace = Path(claim["repo_workspace_path"])
+            (workspace / "result.txt").write_text("verified")
+            subprocess.run(["git", "add", "result.txt"], cwd=workspace, check=True)
+            subprocess.run(["git", "commit", "-qm", "product"], cwd=workspace, check=True)
+            def dispatch(root, environment, command, **kwargs):
+                return subprocess.run(repo_boundary_command(command, cwd=root), cwd=root, capture_output=True, text=True, **kwargs)
+            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=dispatch):
+                completed = execute_repo_attempt(scheduler, claim, repo_agent_id="builder", checks=resolve_repo_task_checks(claim["repo_task"]))
+                self.assertEqual(completed.repo_status, "delivered", completed.to_dict())
+                integrated = RepoIntegrator(scheduler).integrate_parent(repo_parent_task_id="parent")
+            self.assertEqual(integrated["repo_status"], "delivered", integrated)
+            for task in load_repo_plan(root)["repo_tasks"]:
+                self.assertEqual(task["repo_status"], "delivered")
+
+    def test_runner_requires_nix(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            report = run_repo_acceptance_check(Path(temporary), "acceptance")
+        self.assertEqual(report["repo_status"], "failed")
+        self.assertEqual(report["repo_commands"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

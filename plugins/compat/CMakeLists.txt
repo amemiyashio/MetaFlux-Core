@@ -1,5 +1,5 @@
 if(METAFLUX_BUILD_LLAMA_BACKEND)
-  add_subdirectory(llama)
+  add_subdirectory(llama_cpp)
 endif()
 
 if(

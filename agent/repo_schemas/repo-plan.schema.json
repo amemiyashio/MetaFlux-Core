@@ -31,11 +31,12 @@
         "repo_required_capabilities": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "repo_acceptance": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "repo_outcome": {"type": "string", "minLength": 1},
-        "repo_scope": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "repo_scope": {"description": "Actual editable implementation, test and build paths. Coordination scope also includes descendant scopes; owner cards are routing guidance.", "type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
         "repo_owner": {"type": "string", "minLength": 1},
         "repo_risk": {"enum": ["maintenance", "component", "cross-component", "performance", "release"]},
         "repo_shell_profile": {"type": ["string", "null"]},
         "repo_checks": {
+          "description": "Explicit checks plus automatically bound check:<id> acceptance commands. Omission uses automatic CTest binding.",
           "type": "array",
           "items": {
             "type": "object",

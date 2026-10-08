@@ -5,7 +5,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-MODULE="$(find "${REPO_ROOT}/tmp/build/llama-backend" -name 'libggml-metaflux.so' | head -1)"
+MODULE="$(find "${REPO_ROOT}/tmp/build/llama_cpp-backend" -name 'libggml-metaflux.so' | head -1)"
 CLIENT="$(find /nix/store -maxdepth 3 -name llama-cli -type f 2>/dev/null | head -1)"
 MODEL="${REPO_ROOT}/benchmark/models/qwen2.5-7b/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf"
 OUTPUT="$(mktemp)"
