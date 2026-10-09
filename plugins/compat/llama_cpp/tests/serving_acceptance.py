@@ -231,12 +231,24 @@ def _serving():
     inference_dispatches = dispatches - quality_dispatches
     quality_route = candidate.get("repo_route", {})
     if check == "w4a16-route":
-        if quality_route.get("repo_w4_dispatches") != quality_dispatches:
-            raise ValueError(f"quality internal dispatches ({quality_route.get('repo_w4_dispatches')}) differs from quality log trace ({quality_dispatches})")
-        if quality_route.get("repo_fallbacks") != 0:
-            raise ValueError(f"quality internal audit had unexpected fallbacks: {quality_route.get('repo_fallbacks')}")
+        quality_target = quality_route.get("repo_target_ops")
+        quality_w4 = quality_route.get("repo_w4_dispatches")
+        quality_fb = quality_route.get("repo_fallbacks")
+        quality_cpu = quality_route.get("repo_cpu_retained_ops")
+        if quality_w4 != quality_dispatches:
+            raise ValueError(f"quality internal dispatches ({quality_w4}) differs from quality log trace ({quality_dispatches})")
+        if quality_target != quality_dispatches:
+            raise ValueError(f"quality target ops ({quality_target}) differs from quality dispatches ({quality_dispatches})")
+        if quality_fb != 0:
+            raise ValueError(f"quality internal audit had unexpected fallbacks: {quality_fb}")
+        if quality_cpu != 476:
+            raise ValueError(f"quality cpu retention ops ({quality_cpu}) differs from expected 476 blk.0 ops")
+        if dispatches != quality_dispatches + inference_dispatches:
+            raise ValueError(f"dispatch identity mismatch: total ({dispatches}) != quality ({quality_dispatches}) + inference ({inference_dispatches})")
         if fallbacks != 0:
             raise ValueError(f"GPU execution had unclaimed fallbacks: {fallbacks}")
+        if prefill_dispatches <= 0 or decode_dispatches <= 0:
+            raise ValueError(f"route lacks prefill ({prefill_dispatches}) or decode ({decode_dispatches}) coverage")
     route_summary = {
         "repo_target_ops": dispatches + fallbacks,
         "repo_w4_dispatches": dispatches,
