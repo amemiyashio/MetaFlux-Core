@@ -60,6 +60,8 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
             if row is None or not row["repo_evidence_digest"] or not row["repo_commit"] or row["repo_candidate_status"] in {"discarded", "superseded"}:
                 raise RepoSchedulerError(f"dependency has no accepted attempt: {task_id}")
             attempt = dict(row)
+            if attempt["repo_contract_digest"] != repo_task_contract_digest(scheduler.root, dependency):
+                raise RepoSchedulerError(f"dependency acceptance uses an old task contract; replan and reverify: {task_id}")
             workspace = _assert_agent_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
             commit, digest = attempt["repo_commit"], attempt["repo_evidence_digest"]
         if workspace.is_dir():

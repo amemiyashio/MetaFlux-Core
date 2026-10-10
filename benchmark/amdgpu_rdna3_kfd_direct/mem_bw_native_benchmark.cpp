@@ -78,6 +78,8 @@ struct L2TriadArgs {
   uint32_t repeat_count;
 };
 
+#include "mem_bw_acceptance.hpp"
+
 /* Locate the repository root by walking up from a starting directory until the
  * manage-host-privilege helper script exists. The old implementation used a
  * relative path from the process CWD, which silently failed whenever the
@@ -167,18 +169,15 @@ bool bench_op(
   return true;
 }
 
-// XOR of a buffer of repeating 32-bit pattern (expected read-verify oracle).
-uint32_t expected_xor(uint32_t pattern, std::size_t total_u32) {
-  return (total_u32 & 1) ? pattern : 0u;
-}
-
 bool verify_read(
     KfdQueue& queue, KfdFence& fence, const KfdKernel& k_verify,
     std::shared_ptr<KfdBuffer> src, std::shared_ptr<KfdBuffer> sink,
     std::shared_ptr<KfdBuffer> kargs, uint64_t num_vecs, uint32_t num_wgs,
-    uint32_t block_x, uint32_t expected) {
-  uint32_t* slots = static_cast<uint32_t*>(sink->cpu_ptr());
-  std::memset(slots, 0, 4096);
+    uint32_t block_x, uint32_t pattern, bool vector_pattern = false) {
+  std::vector<uint32_t> input(num_vecs * 4);
+  for (std::size_t i = 0; i < input.size(); ++i) input[i] = pattern + (vector_pattern ? static_cast<uint32_t>(i % 4) : 0);
+  const auto reference = fingerprint(input);
+  std::memset(sink->cpu_ptr(), 0, 4096);
   ReadArgs args{ src->gpu_va(), sink->gpu_va(), num_vecs, num_wgs, 0 };
   std::memcpy(kargs->cpu_ptr(), &args, sizeof(args));
   fence.reset(1);
@@ -188,10 +187,8 @@ bool verify_read(
     std::fprintf(stderr, "read-verify kernel timed out\n");
     return false;
   }
-  uint32_t folded = 0;
-  for (uint32_t w = 0; w < num_wgs; ++w) folded ^= slots[w];
-  if (folded != expected) {
-    std::fprintf(stderr, "read verification FAILED: sink=0x%08x expected=0x%08x\n", folded, expected);
+  if (read_partials(*sink, num_wgs) != reference) {
+    std::fprintf(stderr, "read verification FAILED: indexed fingerprint differs\n");
     return false;
   }
   return true;
@@ -220,6 +217,11 @@ int main(int argc, char** argv) {
   // run in its own process to keep one platform fault from taking down the
   // whole sweep. "all" keeps the historical single-invocation behavior.
   const std::string section = (argc > 2) ? argv[2] : "all";
+  if (section == "sample" && argc == 9 && std::string(argv[3]) == "cpu") {
+    return acceptance_samples(argv[3], argv[4], argv[5], std::strtoull(argv[6], nullptr, 10),
+                              std::strtoull(argv[7], nullptr, 10), static_cast<uint32_t>(std::strtoul(argv[8], nullptr, 10)),
+                              nullptr, nullptr, nullptr, nullptr);
+  }
 
   // Initialization failures return 77 to honor the suite-wide SKIP_RETURN_CODE
   // contract (a machine without a gfx1103 GPU / /dev/kfd access skips, not fails).
@@ -269,6 +271,17 @@ int main(int argc, char** argv) {
   }
 
   std::printf("Successfully loaded all 9 memory hierarchy streaming kernels.\n");
+
+  if (section == "oracle") return acceptance_oracle(pool, queue, fence, k_read_verify);
+  if (section == "sample" && argc == 9) {
+    const std::string op = argv[5];
+    if ((std::string(argv[4]) != "shared-host" && std::string(argv[4]) != "coarse") ||
+        (op != "read" && op != "write" && op != "copy" && op != "triad")) return 2;
+    const KfdKernel* selected = op == "read" ? &k_read_verify : op == "write" ? &k_write : op == "copy" ? &k_copy : &k_triad;
+    return acceptance_samples(argv[3], argv[4], op, std::strtoull(argv[6], nullptr, 10),
+                              std::strtoull(argv[7], nullptr, 10), static_cast<uint32_t>(std::strtoul(argv[8], nullptr, 10)),
+                              &pool, &queue, &fence, selected);
+  }
 
   DpmGuard dpm(find_repo_root(std::filesystem::current_path()));
   dpm.lock_peak();
@@ -336,7 +349,7 @@ int main(int argc, char** argv) {
           continue;
         }
         ok = verify_read(queue, fence, k_read_verify, l2_c, sink, kargs,
-                         num_vecs, l2_wgs, block_x, 0u);
+                         num_vecs, l2_wgs, block_x, val, true);
       }
       std::printf("  L2 carveout read-verify (write->XOR roundtrip): %s\n",
                   ok ? "\033[1;32mPASSED\033[0m" : "\033[1;31mFAILED\033[0m");
@@ -415,7 +428,7 @@ int main(int argc, char** argv) {
     // Correctness gate 1: read oracle (XOR of the repeating pattern).
     if (!verify_read(queue, fence, k_read_verify, buf_a, buf_sink, kargs_buf,
                      num_vecs, dram_wgs, block_x,
-                     expected_xor(pattern_a, dram_bytes / 4))) {
+                     pattern_a)) {
       return 1;
     }
     std::printf("  DRAM read-verify (XOR oracle): \033[1;32mPASSED\033[0m\n");

@@ -381,15 +381,19 @@ void mem_stream_l2_triad_punchthrough(
     }
 }
 
-// 9. Read verification oracle: XOR-reduces the buffer, one partial per
-//    workgroup into sink[wg] (plain stores, no atomics); the host folds the
-//    partials. Used by the harness for correctness-gated read bandwidth
-//    measurements on both fine-grained host and coarse-grained carveout
-//    placements.
+// Every lane and tail contributes two position-sensitive 64-bit fingerprints.
+// Plain XOR misses paired bit flips and reordered elements.
+static ulong read_mix(ulong value) {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9UL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebUL;
+    return value ^ (value >> 31);
+}
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void mem_stream_read_verify(
     __global const uint4_vec* src,
-    __global uint* sink,          // [num_wgs] per-WG XOR partials (host folds)
+    __global ulong* sink,        // [2 * num_wgs], summed by the host
     ulong num_vecs,
     uint num_wgs) {
 
@@ -398,29 +402,28 @@ void mem_stream_read_verify(
     const ulong gid = wg * 256UL + tid;
     const ulong stride = (ulong)num_wgs * 256UL;
 
-    uint4_vec acc0 = (uint4_vec)(0, 0, 0, 0);
-    uint4_vec acc1 = (uint4_vec)(0, 0, 0, 0);
-    uint4_vec acc2 = (uint4_vec)(0, 0, 0, 0);
-    uint4_vec acc3 = (uint4_vec)(0, 0, 0, 0);
-
-    ulong idx = gid;
-    const ulong unroll_step = stride * 4UL;
-    while (idx + stride * 3UL < num_vecs) {
-        acc0 ^= src[idx];
-        acc1 ^= src[idx + stride];
-        acc2 ^= src[idx + stride * 2UL];
-        acc3 ^= src[idx + stride * 3UL];
-        idx += unroll_step;
+    ulong sum = 0, indexed = 0;
+    for (ulong idx = gid; idx < num_vecs; idx += stride) {
+        uint4_vec value = src[idx];
+        for (uint component = 0; component < 4; ++component) {
+            ulong word = value[component];
+            sum += word;
+            indexed += read_mix(word ^ read_mix(idx * 4UL + component));
+        }
     }
-    while (idx < num_vecs) {
-        acc0 ^= src[idx];
-        idx += stride;
+    __local ulong partial[512];
+    partial[tid] = sum;
+    partial[256UL + tid] = indexed;
+    __builtin_amdgcn_s_barrier();
+    for (uint step = 128; step; step >>= 1) {
+        if (tid < step) {
+            partial[tid] += partial[tid + step];
+            partial[256UL + tid] += partial[256UL + tid + step];
+        }
+        __builtin_amdgcn_s_barrier();
     }
-
-    uint4_vec final_acc = acc0 ^ acc1 ^ acc2 ^ acc3;
-    uint s = final_acc.x ^ final_acc.y ^ final_acc.z ^ final_acc.w;
-
     if (tid == 0) {
-        sink[wg] = s;
+        sink[wg * 2UL] = partial[0];
+        sink[wg * 2UL + 1UL] = partial[256];
     }
 }

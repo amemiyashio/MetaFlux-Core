@@ -128,6 +128,11 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     COMMAND ${CMAKE_COMMAND} -E create_symlink "${_client_lib_dir}/libggml-cpu.so" "$<TARGET_FILE_DIR:metaflux_serving_quality>/libggml-cpu.so"
   )
 
+  add_executable(metaflux_serving_selection tests/serving_selection.cpp)
+  target_include_directories(metaflux_serving_selection PRIVATE "${METAFLUX_LLAMA_CPP_SOURCE}/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include")
+  target_compile_features(metaflux_serving_selection PRIVATE cxx_std_17)
+  target_link_libraries(metaflux_serving_selection PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}" dl)
+
 
   if(BUILD_TESTING)
     add_test(

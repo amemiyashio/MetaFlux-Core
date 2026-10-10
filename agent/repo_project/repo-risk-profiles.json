@@ -129,12 +129,12 @@
         "tokens"
       ],
       "repo_min_quality_tokens": 8192,
-      "repo_max_quality_ratio": 1.03,
-      "repo_min_performance_pairs": 5,
-      "repo_min_throughput_ratio": 0.97,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 1,
+      "repo_contract_version": 3,
       "repo_check_id": "serving-baseline",
       "repo_required_kinds": [
         "quality",
@@ -145,7 +145,8 @@
       "repo_required_tests": [
         "metaflux.serving-baseline.parity",
         "metaflux.serving-baseline.direct_route"
-      ]
+      ],
+      "repo_decode_tokens": 256
     },
     {
       "repo_required_roles": [
@@ -156,12 +157,12 @@
         "tokens"
       ],
       "repo_min_quality_tokens": 8192,
-      "repo_max_quality_ratio": 1.03,
-      "repo_min_performance_pairs": 5,
-      "repo_min_throughput_ratio": 0.97,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 1,
+      "repo_contract_version": 3,
       "repo_check_id": "w4a16-route",
       "repo_required_kinds": [
         "boundary",
@@ -175,7 +176,8 @@
       "repo_required_tests": [
         "metaflux.w4a16-route.parity",
         "metaflux.w4a16-route.direct_route"
-      ]
+      ],
+      "repo_decode_tokens": 256
     },
     {
       "repo_required_roles": [
@@ -186,12 +188,12 @@
         "tokens"
       ],
       "repo_min_quality_tokens": 8192,
-      "repo_max_quality_ratio": 1.03,
-      "repo_min_performance_pairs": 5,
-      "repo_min_throughput_ratio": 0.97,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 1,
+      "repo_contract_version": 3,
       "repo_check_id": "swiglu-fusion",
       "repo_required_kinds": [
         "quality",
@@ -200,7 +202,8 @@
         "teardown",
         "traffic"
       ],
-      "repo_required_tests": []
+      "repo_required_tests": [],
+      "repo_decode_tokens": 256
     },
     {
       "repo_required_roles": [
@@ -211,12 +214,12 @@
         "tokens"
       ],
       "repo_min_quality_tokens": 8192,
-      "repo_max_quality_ratio": 1.03,
-      "repo_min_performance_pairs": 5,
-      "repo_min_throughput_ratio": 0.97,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 1,
+      "repo_contract_version": 3,
       "repo_check_id": "aql-chain",
       "repo_required_kinds": [
         "quality",
@@ -224,7 +227,8 @@
         "route",
         "teardown"
       ],
-      "repo_required_tests": []
+      "repo_required_tests": [],
+      "repo_decode_tokens": 256
     },
     {
       "repo_required_roles": [
@@ -235,12 +239,12 @@
         "tokens"
       ],
       "repo_min_quality_tokens": 8192,
-      "repo_max_quality_ratio": 1.03,
-      "repo_min_performance_pairs": 5,
-      "repo_min_throughput_ratio": 0.97,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 1,
+      "repo_contract_version": 3,
       "repo_check_id": "serving-qualification",
       "repo_required_kinds": [
         "quality",
@@ -249,7 +253,66 @@
         "teardown"
       ],
       "repo_required_tests": [],
-      "repo_min_decode_rate": 50.0
+      "repo_min_decode_rate": 50.0,
+      "repo_decode_tokens": 256
+    },
+    {
+      "repo_check_id": "memory-bandwidth",
+      "repo_contract_version": 4,
+      "repo_required_roles": [
+        "benchmark",
+        "kernel"
+      ],
+      "repo_required_tests": [
+        "metaflux.memory-bandwidth.oracle",
+        "metaflux.memory-bandwidth.matrix",
+        "metaflux.memory-bandwidth.selection"
+      ],
+      "repo_required_kinds": [
+        "read-oracle",
+        "memory-matrix",
+        "configuration-selection",
+        "configuration-inputs"
+      ],
+      "repo_required_oracle_cases": [
+        "legal",
+        "lane-nonzero",
+        "tail",
+        "paired-bit-flip",
+        "swapped-elements",
+        "missed-read",
+        "stale-output"
+      ],
+      "repo_min_bandwidth_samples": 10,
+      "repo_max_selection_gap": 0.01,
+      "repo_cpu_read_sizes": [
+        16384,
+        65536,
+        524288,
+        2097152,
+        8388608,
+        134217728
+      ],
+      "repo_gpu_buffer_sizes": [
+        262144,
+        524288,
+        1048576,
+        2097152,
+        4194304,
+        8388608,
+        33554432,
+        67108864,
+        134217728
+      ],
+      "repo_required_selection_workloads": [
+        "client-prefill",
+        "client-decode"
+      ],
+      "repo_search_samples": 10,
+      "repo_confirmation_samples": 20,
+      "repo_selection_microbatches": [64, 128],
+      "repo_selection_prefill_tokens": 512,
+      "repo_selection_decode_tokens": 256
     }
   ]
 }

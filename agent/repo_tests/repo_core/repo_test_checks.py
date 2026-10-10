@@ -55,7 +55,7 @@ class RepoAutomaticCheckTests(unittest.TestCase):
         self.assertEqual(checks[0].repo_argv, ("python3", "tests/unit.py"))
         self.assertFalse(checks[0].repo_optional)
 
-    def run_fixture(self, *, name="metaflux.fixture.acceptance", label=None, exit_code=0, skip=False, disabled=False, extra="", metadata=None):
+    def run_fixture(self, *, name="metaflux.fixture.acceptance", label=None, exit_code=0, skip=False, disabled=False, extra="", metadata=None, check_id="acceptance", policy=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "CMakePresets.json").write_text(json.dumps({"version": 6,
@@ -72,8 +72,16 @@ class RepoAutomaticCheckTests(unittest.TestCase):
             (root / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.25)\nproject(Fixture NONE)\nenable_testing()\n'
                 + 'add_test(NAME ' + name + ' COMMAND "' + os.sys.executable + '" "' + str(root / "check.py") + '")\n'
                 + property_line + extra)
-            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}):
-                report = run_repo_acceptance_check(root, "acceptance")
+            if policy is not None:
+                policy_path = root / "agent/repo_project/repo-risk-profiles.json"
+                policy_path.parent.mkdir(parents=True)
+                policy_path.write_text(json.dumps({"repo_acceptance_policies": [policy]}))
+            if check_id == "memory-bandwidth":
+                script = root / "plugins/compat/llama_cpp/build.sh"
+                script.parent.mkdir(parents=True)
+                script.write_text("#!/bin/sh\nexit 0\n")
+            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"):
+                report = run_repo_acceptance_check(root, check_id)
             if report.get("repo_result_path"):
                 self.assertTrue(Path(report["repo_result_path"]).is_relative_to(root / "agent/agent_tmp"))
             return report
@@ -96,6 +104,8 @@ class RepoAutomaticCheckTests(unittest.TestCase):
         self.assertEqual(report["repo_metadata"], metadata)
         report = self.run_fixture(metadata=metadata, exit_code=1)
         self.assertEqual(report["repo_status"], "failed")
+        self.assertTrue(any(row["repo_role"] == "ctest-log" for row in report["repo_artifacts"]))
+        self.assertTrue(any(row["repo_role"] == "command-log" for row in report["repo_artifacts"]))
         self.assertNotIn("repo_metadata", report)
 
     def test_measurement_output_cannot_replace_execution_identity(self):
@@ -187,11 +197,53 @@ class RepoAutomaticCheckTests(unittest.TestCase):
             for task in load_repo_plan(root)["repo_tasks"]:
                 self.assertEqual(task["repo_status"], "delivered")
 
+    def test_bandwidth_requires_all_subtests_and_enables_benchmark_targets(self):
+        from agent.repo_engine.repo_policy import load_repo_acceptance_policy
+        policy = load_repo_acceptance_policy("memory-bandwidth", Path(__file__).resolve().parents[3])
+        report = self.run_fixture(name=policy["repo_required_tests"][0], label="check:memory-bandwidth",
+                                  check_id="memory-bandwidth", policy=policy)
+        self.assertEqual(report["repo_status"], "failed", report)
+        self.assertIn("required acceptance tests are missing", report["repo_blocker"])
+        configure = next(command["repo_argv"] for command in report["repo_commands"] if command["repo_argv"][0] == "cmake")
+        self.assertIn("-DMETAFLUX_BUILD_BENCHMARKS=ON", configure)
+        self.assertIn("-DMETAFLUX_BUILD_LLAMA_BACKEND=ON", configure)
+        self.assertTrue(any("--client-only" in command["repo_argv"] for command in report["repo_commands"]))
+
+    def test_bandwidth_zero_exit_and_pass_flags_do_not_supply_raw_evidence(self):
+        from agent.repo_engine.repo_policy import load_repo_acceptance_policy
+        policy = load_repo_acceptance_policy("memory-bandwidth", Path(__file__).resolve().parents[3])
+        extra = "".join('add_test(NAME ' + name + ' COMMAND "' + os.sys.executable + '" -c "print(\'passed\')")\n'
+                        for name in policy["repo_required_tests"][1:])
+        report = self.run_fixture(name=policy["repo_required_tests"][0], label="check:memory-bandwidth",
+                                  extra=extra, check_id="memory-bandwidth", policy=policy,
+                                  metadata={"benchmark": {"repo_status": "passed"}})
+        self.assertEqual(report["repo_status"], "failed", report)
+        self.assertEqual(set(report["repo_selected_tests"]), set(policy["repo_required_tests"]))
+        self.assertIn("bandwidth input differs", report["repo_blocker"])
+
     def test_runner_requires_nix(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             report = run_repo_acceptance_check(Path(temporary), "acceptance")
         self.assertEqual(report["repo_status"], "failed")
         self.assertEqual(report["repo_commands"], [])
+
+    def test_timeout_preserves_partial_outputs_and_digest_bound_logs(self):
+        import hashlib
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict("os.environ", {"IN_NIX_SHELL": "pure"}), \
+                 patch("agent.repo_entry.repo_checkctl.subprocess.run",
+                       side_effect=subprocess.TimeoutExpired("cmake", 1, output=b"partial output\n", stderr=b"timeout diagnostic\n")):
+                report = run_repo_acceptance_check(root, "fixture")
+            self.assertEqual(report["repo_status"], "failed")
+            self.assertNotIn("repo_metadata", report)
+            self.assertTrue(report["repo_commands"][0]["repo_timeout"])
+            self.assertEqual(report["repo_commands"][0]["repo_stdout"], "partial output\n")
+            artifacts = report["repo_artifacts"]
+            self.assertEqual(len(artifacts), 2)
+            for row in artifacts:
+                self.assertEqual(hashlib.sha256((root / row["repo_path"]).read_bytes()).hexdigest(), row["repo_digest"])
 
 
 if __name__ == "__main__":

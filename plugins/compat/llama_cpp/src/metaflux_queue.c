@@ -11,11 +11,36 @@
 #include <string.h>
 
 #include <time.h>
+#include <stdatomic.h>
 
 static uint64_t g_queued;
 static uint64_t g_queued_total;
 static uint64_t g_flushes;
 static double g_wait_seconds;
+static atomic_uint_fast64_t g_repo_transfer_ns;
+static atomic_uint_fast64_t g_repo_submit_ns;
+static atomic_int g_repo_measurement_enabled = -1;
+
+uint64_t mf_repo_measurement_start(void) {
+    int enabled = atomic_load_explicit(&g_repo_measurement_enabled, memory_order_relaxed);
+    if (enabled < 0) {
+        enabled = getenv("MF_REPO_MEMORY_TIMING") != NULL;
+        atomic_store_explicit(&g_repo_measurement_enabled, enabled, memory_order_relaxed);
+    }
+    if (!enabled) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * UINT64_C(1000000000) + (uint64_t) ts.tv_nsec;
+}
+
+void mf_repo_measurement_transfer(uint64_t started) {
+    if (started) atomic_fetch_add_explicit(&g_repo_transfer_ns, mf_repo_measurement_start() - started, memory_order_relaxed);
+}
+
+void mf_repo_measurement_snapshot(uint64_t counters[2]) {
+    counters[0] = atomic_load_explicit(&g_repo_transfer_ns, memory_order_relaxed);
+    counters[1] = atomic_load_explicit(&g_repo_submit_ns, memory_order_relaxed);
+}
 
 double mf_queue_now(void) {
     struct timespec ts;
@@ -59,8 +84,11 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
     }
     if (!async_mode) {
         mf_queue_flush();
-        return mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
-                                           block_z, group_segment_size, 1) != 0;
+        const uint64_t started = mf_repo_measurement_start();
+        const bool result = mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
+                                                      block_z, group_segment_size, 1) != 0;
+        if (started) atomic_fetch_add_explicit(&g_repo_submit_ns, mf_repo_measurement_start() - started, memory_order_relaxed);
+        return result;
     }
     const uint32_t depth = mf_kfd_bridge_queue_depth();
     if (depth > 1U && g_queued + 1U >= depth / 2U) {

@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import re
+import random
 import statistics
 from typing import Any, Mapping, Sequence
 
@@ -54,6 +55,416 @@ def _require(condition: bool, message: str) -> None:
         raise RepoMeasurementError(message)
 
 
+def _validate_gpu_health(execution):
+    health = execution.get("repo_gpu_health")
+    _require(isinstance(health, dict), "driver reset and KFD teardown observations are missing")
+    _require(isinstance(health.get("repo_device"), str)
+             and re.fullmatch(r"/dev/dri/renderD[0-9]+", health["repo_device"]) is not None
+             and type(health.get("repo_device_number")) is int and health["repo_device_number"] > 0
+             and type(health.get("repo_context_id")) is int and health["repo_context_id"] >= 0,
+             "GPU health observation has no kernel device/context identity")
+    for key in ("repo_reset_flags_before", "repo_reset_flags_after"):
+        _require(type(health.get(key)) is int and health[key] == 0, "driver observed a GPU reset or device error")
+    pids = health.get("repo_observed_pids")
+    group = health.get("repo_process_group")
+    _require(type(group) is int and group > 0 and isinstance(pids, list) and group in pids
+             and all(type(pid) is int and pid > 0 for pid in pids), "GPU process ownership is unverified")
+    _require(health.get("repo_pid_scope") == "procfs" and health.get("repo_kfd_pid_scope") == "kernel-sysfs",
+             "GPU teardown mixes process and kernel PID namespaces")
+    for field in ("repo_kfd_pids_before", "repo_observed_kfd_pids"):
+        _require(isinstance(health.get(field), list) and all(type(pid) is int and pid > 0 for pid in health[field]),
+                 "kernel KFD process snapshot is missing")
+    _require(not set(health["repo_kfd_pids_before"]) & set(health["repo_observed_kfd_pids"]),
+             "KFD observation includes an existing unrelated context")
+    _require(health.get("repo_remaining_pids") == [] and health.get("repo_kfd_remaining_pids") == []
+             and health.get("repo_unexpected_children") is False, "GPU process/KFD teardown did not complete cleanly")
+
+
+REPO_BOOTSTRAP_SEED = 1729
+REPO_BOOTSTRAP_RESAMPLES = 10000
+
+
+def _interval(rows, statistic):
+    """Resample complete paired rounds; never independently shuffle backends."""
+    generator = random.Random(REPO_BOOTSTRAP_SEED)
+    count = len(rows)
+    values = sorted(statistic([rows[generator.randrange(count)] for _ in range(count)])
+                    for _ in range(REPO_BOOTSTRAP_RESAMPLES))
+    def quantile(fraction):
+        position = (len(values) - 1) * fraction
+        lower = int(position)
+        weight = position - lower
+        return values[lower] * (1 - weight) + values[min(lower + 1, len(values) - 1)] * weight
+    return {"repo_lower": quantile(0.025), "repo_upper": quantile(0.975),
+            "repo_confidence": 0.95, "repo_resamples": REPO_BOOTSTRAP_RESAMPLES,
+            "repo_seed": REPO_BOOTSTRAP_SEED}
+
+
+def _accept_ratio(ratio, interval, minimum, label):
+    _require(ratio >= minimum, f"{label}: ratio {ratio:.9g} is below policy minimum {minimum:g}")
+    _require(interval["repo_lower"] >= minimum,
+             f"{label}: measurement evidence is insufficient; 95% interval "
+             f"[{interval['repo_lower']:.9g}, {interval['repo_upper']:.9g}] crosses policy minimum {minimum:g}; "
+             "repeat the complete run with a new run ID and preserve these samples")
+
+
+def repo_configuration_order(configurations, round_id):
+    """A reproducible complete-round order for the product sampler and checker."""
+    order = sorted(configurations)
+    random.Random(REPO_BOOTSTRAP_SEED + round_id).shuffle(order)
+    return order
+
+
+def repo_serving_workload(command):
+    """Keep every option fixed; client/model identities are bound by digest."""
+    _require(isinstance(command, list) and bool(command) and all(isinstance(arg, str) and arg for arg in command),
+             "serving workload command is missing")
+    _require(command.count("-m") == 1 and command.index("-m") + 1 < len(command), "serving workload model option is missing")
+    workload = list(command)
+    workload[0] = "<client>"
+    workload[workload.index("-m") + 1] = "<model>"
+    return workload
+
+
+def _bandwidth_execution(artifact_id, paths, records, binding, *, gpu=True):
+    _require(artifact_id in paths and records[artifact_id].get("repo_role") == "bandwidth-log",
+             "bandwidth original execution log is missing")
+    _require(records[artifact_id].get("repo_run_id") == binding["repo_run_id"], "stale bandwidth execution artifact")
+    lines = paths[artifact_id].read_text(errors="replace").splitlines()
+    executions = [json.loads(line[len("MF_REPO_EXECUTION "):]) for line in lines if line.startswith("MF_REPO_EXECUTION ")]
+    _require(len(executions) == 1, "bandwidth log has no unique execution diagnostics")
+    execution = executions[0]
+    _require(isinstance(execution, dict), "bandwidth execution diagnostics must be an object")
+    for field in ("repo_run_id", "repo_head_revision", "repo_environment_digest", "repo_policy_digest"):
+        _require(execution.get(field) == binding[field], f"stale bandwidth execution: {field}")
+    _require(type(execution.get("repo_exit_code")) is int and execution["repo_exit_code"] == 0
+             and execution.get("repo_timeout") is False and execution.get("repo_gpu_reset") is False,
+             "bandwidth original execution failed, timed out or reset")
+    _number(execution.get("repo_elapsed_ns"), "bandwidth process duration", positive=True)
+    _require(type(execution.get("repo_started_ns")) is int and execution["repo_started_ns"] > 0,
+             "bandwidth original execution has no monotonic start identity")
+    if gpu:
+        _validate_gpu_health(execution)
+    return lines, execution
+
+
+def _bandwidth_samples(ids, paths, records, binding, seen, policy, *, case_id=None,
+                       configuration=None, workload=None, phase=None):
+    minimum = policy["repo_min_bandwidth_samples"] if phase is None else policy["repo_" + phase + "_samples"]
+    _require(isinstance(ids, list) and (len(ids) >= minimum if phase is None else len(ids) == minimum),
+             f"bandwidth requires {minimum} complete fresh samples for {phase or 'matrix'}")
+    samples = []
+    for artifact_id in ids:
+        _require(isinstance(artifact_id, str) and artifact_id in paths,
+                 "bandwidth sample log is missing")
+        _require(records[artifact_id].get("repo_role") == "sample-log", "bandwidth sample has the wrong artifact role")
+        sample = json.loads(paths[artifact_id].read_text())
+        _require(isinstance(sample, dict), "bandwidth sample must be an object")
+        for field in ("repo_run_id", "repo_head_revision", "repo_environment_digest", "repo_policy_digest"):
+            _require(sample.get(field) == binding[field], f"stale bandwidth sample: {field}")
+        _require(records[artifact_id].get("repo_run_id") == binding["repo_run_id"], "stale bandwidth sample artifact")
+        sample_id = sample.get("repo_sample_id")
+        _require(isinstance(sample_id, str) and bool(sample_id) and ("sample", sample_id) not in seen
+                 and ("artifact", artifact_id) not in seen,
+                 "bandwidth sample was reused or has no identity")
+        seen.update((("sample", sample_id), ("artifact", artifact_id)))
+        _require(sample.get("repo_exit_code") == 0 and not isinstance(sample.get("repo_exit_code"), bool)
+                 and sample.get("repo_timeout") is False and sample.get("repo_gpu_reset") is False,
+                 "bandwidth attempt failed, timed out, reset or lacks diagnostics")
+        if phase is not None or not case_id.startswith("cpu:"):
+            _validate_gpu_health(sample)
+        duration = _number(sample.get("repo_elapsed_ns"), "bandwidth latency", positive=True)
+        _require(isinstance(sample.get("repo_command"), list) and bool(sample["repo_command"])
+                 and all(isinstance(arg, str) and arg for arg in sample["repo_command"]), "sample command is missing")
+        if case_id is not None:
+            _require(sample.get("repo_case_id") == case_id, "bandwidth sample belongs to another matrix case")
+        if configuration is not None:
+            _require(sample.get("repo_configuration_id") == configuration and sample.get("repo_workload_id") == workload,
+                     "bandwidth sample belongs to another workload/configuration")
+            _require(sample.get("repo_phase") == phase, "bandwidth sample belongs to another sampling phase")
+            transfer = _number(sample.get("repo_transfer_ns"), "transfer latency")
+            dispatch = _number(sample.get("repo_submit_to_fence_ns"), "submit-to-fence latency", positive=True)
+            _require(transfer >= 0 and duration >= transfer + dispatch,
+                     "selection timing excludes transfer or completion cost")
+        source_id = sample.get("repo_execution_artifact_id")
+        lines, execution = _bandwidth_execution(source_id, paths, records, binding,
+                                               gpu=phase is not None or not case_id.startswith("cpu:"))
+        index = sample.get("repo_output_index")
+        _require(type(index) is int and index >= 0 and ("output", (source_id, index)) not in seen,
+                 "bandwidth original output was reused or has no index")
+        seen.add(("output", (source_id, index)))
+        prefix = "MF_REPO_SELECTION " if phase is not None else ""
+        values = [json.loads(line[len(prefix):]) for line in lines
+                  if line.startswith(prefix if prefix else '{"repo_elapsed_ns":')]
+        _require(index < len(values), "bandwidth original sample output is missing")
+        value = values[index]
+        _require(isinstance(value, dict), "bandwidth original sample must be an object")
+        for field, expected in execution.items():
+            if field in {"repo_round_id", "repo_order"}:
+                continue  # One native process emits multiple ordered matrix samples.
+            target = "repo_process_elapsed_ns" if field == "repo_elapsed_ns" else field
+            _require(sample.get(target) == expected, f"bandwidth sample contradicts original execution: {field}")
+        for field, expected in value.items():
+            _require(sample.get(field) == expected, f"bandwidth sample contradicts original output: {field}")
+        if case_id is not None:
+            _require(sample.get("repo_actual") == sample.get("repo_reference")
+                     and isinstance(sample.get("repo_actual"), list) and bool(sample["repo_actual"]),
+                     "bandwidth sample output differs from reference")
+            _require(sample.get("repo_actual_pool") == case_id.split(":")[1], "bandwidth sample placement silently fell back")
+        else:
+            _require(len(values) == 1, "selection execution must contain exactly one timing")
+            _require(execution.get("repo_phase") == phase and execution.get("repo_round_id") == str(sample["repo_round_id"])
+                     and execution.get("repo_order") == str(sample["repo_order"]),
+                     "configuration original phase/round/order differs from complete ordered samples")
+        samples.append(sample)
+    return samples
+
+
+def _selection_rounds(samples, phase):
+    count = len(next(iter(samples.values())))
+    for round_id in range(count):
+        order = repo_configuration_order(samples, round_id)
+        for configuration, rows in samples.items():
+            row = rows[round_id]
+            _require(type(row.get("repo_round_id")) is int and row["repo_round_id"] == round_id
+                     and type(row.get("repo_order")) is int and row["repo_order"] == order.index(configuration),
+                     f"{phase} samples lack complete ordered configuration rounds")
+    return [[samples[configuration][round_id]["repo_elapsed_ns"] for configuration in sorted(samples)]
+            for round_id in range(count)]
+
+
+def _validate_performance_baseline(root, perf, paths, records, policy, policy_root, head, environment):
+    manifest_id = perf.get("repo_baseline_manifest")
+    _require(manifest_id in paths and records[manifest_id].get("repo_role") == "baseline-manifest",
+             "fixed W4 baseline manifest is missing")
+    manifest = json.loads(paths[manifest_id].read_text())
+    _require(manifest.get("repo_format") == 2 and manifest.get("repo_weights_mode") == "w4",
+             "baseline is not the fixed W4 contract")
+    source_head = manifest.get("repo_source_head")
+    _require(isinstance(source_head, str) and re.fullmatch(r"[0-9a-f]{40}", source_head) is not None,
+             "baseline source commit is missing")
+    backend = records[perf["repo_baseline_backend"]]
+    _require(backend["repo_digest"] == manifest.get("repo_backend_digest"), "baseline backend identity changed")
+    _require(repo_serving_workload(perf.get("repo_argv")) == manifest.get("repo_workload"),
+             "performance workload differs from the fixed W4 baseline")
+    identity = manifest.get("repo_input_identity", {})
+    references = [r for r in records.values() if r.get("repo_role") == "quality-reference"]
+    _require(len(references) == 1 and references[0]["repo_digest"] == manifest.get("repo_reference_digest"),
+             "fixed CPU quality reference changed")
+    client_files = {Path(r["repo_path"]).name: r["repo_digest"] for r in records.values()
+                    if r.get("repo_role") in {"client", "client-library"}}
+    _require(client_files == manifest.get("repo_client_files") and bool(client_files), "baseline client package changed")
+    for role in ("client", "corpus", "tokens"):
+        matches = [r for r in records.values() if r.get("repo_role") == role]
+        _require(len(matches) == 1 and matches[0]["repo_digest"] == identity.get("repo_" + role + "_digest"),
+                 f"baseline input identity changed: {role}")
+    _require([records[i]["repo_digest"] for i in perf["repo_model_artifacts"]] == identity.get("repo_model_digests"),
+             "baseline model shards changed")
+    if policy["repo_check_id"] == "serving-baseline":
+        _require(source_head == head, "initial baseline commit differs from its checked tree")
+        current = [r for r in records.values() if r.get("repo_role") == "backend"]
+        _require(len(current) == 1 and current[0]["repo_digest"] == backend["repo_digest"],
+                 "initial baseline must measure the same W4 backend on both sides")
+    else:
+        receipt_id = perf.get("repo_baseline_acceptance")
+        _require(receipt_id in paths and records[receipt_id].get("repo_role") == "baseline-acceptance",
+                 "baseline has no independently verified acceptance")
+        receipt = json.loads(paths[receipt_id].read_text())
+        _require(receipt.get("repo_source_head") == source_head, "baseline acceptance commit differs")
+        baseline_policy = load_repo_acceptance_policy("serving-baseline", policy_root)
+        _require(baseline_policy is not None and receipt.get("repo_policy_digest") == repo_policy_digest(baseline_policy),
+                 "baseline acceptance uses an old contract")
+        # Replay the accepted raw bundle through this same validator. The
+        # baseline check itself has no receipt, so this recursion ends here.
+        _require(any(r.get("repo_role") == "baseline-manifest" and r.get("repo_digest") == records[manifest_id]["repo_digest"]
+                     for r in receipt.get("repo_artifacts", [])), "baseline acceptance manifest differs")
+        repo_validate_measurements(root, "serving-baseline", receipt["repo_artifacts"], receipt["repo_measurements"],
+                                   expected_head=source_head, expected_environment=environment,
+                                   policy_root=policy_root, expected_run=receipt["repo_run_id"])
+
+
+def _validate_bandwidth(kinds, policy, records, paths, binding):
+    oracle = kinds["read-oracle"]
+    _require(isinstance(oracle, list), "read oracle results must be an array")
+    cases = set()
+    for row in oracle:
+        _require(isinstance(row, dict), "read oracle case must be an object")
+        lines, _ = _bandwidth_execution(row.get("repo_execution_artifact_id"), paths, records, binding)
+        outputs = [json.loads(line)["repo_read_oracle"] for line in lines if line.startswith('{"repo_read_oracle":')]
+        _require(len(outputs) == 1 and {k: v for k, v in row.items() if k != "repo_execution_artifact_id"} in outputs[0],
+                 "read oracle contradicts original execution output")
+        case = row.get("repo_case")
+        _require(isinstance(case, str) and case not in cases, "duplicate read oracle case")
+        cases.add(case)
+        actual, reference = row.get("repo_actual"), row.get("repo_reference")
+        _require(isinstance(actual, list) and isinstance(reference, list) and bool(actual)
+                 and len(actual) == len(reference), "read oracle lacks actual/reference output")
+        _require(all(isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**64
+                     for value in actual + reference), "read oracle output is not a finite integer fingerprint")
+        _require((actual == reference) == (case == "legal"), f"read oracle missed injected fault or legal control: {case}")
+    _require(set(policy["repo_required_oracle_cases"]) <= cases, "read oracle fault coverage is incomplete")
+    oracle_sources = {row["repo_execution_artifact_id"] for row in oracle}
+    _require(len(oracle_sources) == 1 and len(outputs[0]) == len(oracle), "oracle omits original fault results")
+    matrix = kinds["memory-matrix"]
+    _require(isinstance(matrix, list), "memory matrix must be an array")
+    seen = set()
+    medians = {}
+    geometries = {}
+    for row in matrix:
+        _require(isinstance(row, dict), "memory matrix case must be an object")
+        device, pool, operation = (row.get(key) for key in ("repo_device", "repo_pool", "repo_operation"))
+        _require((device == "cpu" and pool == "host" and operation == "read") or
+                 (device == "gpu" and pool in {"shared-host", "coarse"} and operation in {"read", "write", "copy", "triad"}),
+                 "unknown memory matrix device/pool/operation")
+        size, repeats = row.get("repo_buffer_bytes"), row.get("repo_repeat_count")
+        _require(all(isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in (size, repeats)) and size < 2**64 and repeats < 2**32,
+                 "memory matrix size/repeat count is invalid")
+        actual, reference = row.get("repo_actual"), row.get("repo_reference")
+        _require(isinstance(actual, list) and isinstance(reference, list) and bool(actual)
+                 and len(actual) == len(reference), "memory matrix lacks actual/reference validation outputs")
+        for value in actual + reference:
+            _number(value, "memory validation output")
+        _require(actual == reference, "memory matrix output differs from reference")
+        _require(row.get("repo_actual_pool") == pool, "memory placement silently fell back")
+        _require(row.get("repo_metric") == "logical-bandwidth", "unsupported physical DRAM or exclusive cache assertion")
+        factor = {"read": 1, "write": 1, "copy": 2, "triad": 3}[operation]
+        _require(row.get("repo_resident_bytes") == size * factor, "multi-buffer residency is incorrect")
+        transferred = size * factor * repeats
+        _require(row.get("repo_transferred_bytes") == transferred, "logical byte count differs from workload")
+        case_id = f"{device}:{pool}:{operation}:{size}"
+        _require(case_id not in medians, "duplicate memory matrix case")
+        if device == "gpu":
+            geometry = tuple(row.get(key) for key in ("repo_workgroups", "repo_workgroup_size"))
+            _require(all(isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in geometry),
+                     "GPU geometry is missing or invalid")
+            key = (operation, size)
+            signature = (*geometry, repeats)
+            _require(key not in geometries or geometries[key] == signature, "pool comparison changed geometry or repeats")
+            geometries[key] = signature
+        samples = _bandwidth_samples(row.get("repo_samples"), paths, records, binding, seen, policy, case_id=case_id)
+        _require(all(sample["repo_actual"] == actual and sample["repo_reference"] == reference for sample in samples),
+                 "memory matrix summary contradicts individual outputs")
+        sources = {sample["repo_execution_artifact_id"] for sample in samples}
+        _require(len(sources) == 1 and [s["repo_output_index"] for s in samples] == list(range(len(samples))),
+                 "matrix samples omit or reorder original outputs")
+        lines, execution = _bandwidth_execution(next(iter(sources)), paths, records, binding, gpu=device == "gpu")
+        _require(sum(line.startswith('{"repo_elapsed_ns":') for line in lines) == len(samples),
+                 "matrix samples omit original slow or failed outputs")
+        command = execution.get("repo_command", [])
+        _require(len(command) == 9 and command[2:] == ["sample", device, pool, operation, str(size), str(len(samples)), str(row["repo_workgroups"])],
+                 "matrix command differs from recorded geometry/workload")
+        duration = statistics.median(sample["repo_elapsed_ns"] for sample in samples)
+        medians[case_id] = _number(transferred / duration, "logical bandwidth", positive=True)  # bytes/ns is decimal GB/s
+    required = {f"cpu:host:read:{size}" for size in policy["repo_cpu_read_sizes"]}
+    required.update(f"gpu:{pool}:{operation}:{size}" for pool in ("shared-host", "coarse")
+                    for operation in ("read", "write", "copy", "triad") for size in policy["repo_gpu_buffer_sizes"])
+    _require(required <= medians.keys(), "CPU/GPU memory matrix coverage is incomplete")
+    selections = kinds["configuration-selection"]
+    _require(isinstance(selections, list), "configuration selection must be an array")
+    inputs = kinds["configuration-inputs"]
+    _require(isinstance(inputs, dict), "configuration inputs must be an object")
+    def bound(field, role):
+        identity = inputs.get(field)
+        _require(identity in paths and records[identity].get("repo_role") == role,
+                 "configuration input artifact missing: " + role)
+        _require(records[identity].get("repo_run_id") == binding["repo_run_id"], "stale configuration input: " + role)
+        return identity
+    client_id, backend_id, driver_id, tokens_id, manifest_id = [bound(field, role) for field, role in
+        (("repo_client", "client"), ("repo_backend", "backend"), ("repo_driver", "selection-driver"),
+         ("repo_tokens", "tokens"), ("repo_baseline_manifest", "baseline-manifest"))]
+    model_ids, library_ids = inputs.get("repo_models"), inputs.get("repo_client_libraries")
+    _require(isinstance(model_ids, list) and bool(model_ids) and len(model_ids) == len(set(model_ids)), "configuration model shards missing or duplicated")
+    _require(isinstance(library_ids, list) and bool(library_ids) and len(library_ids) == len(set(library_ids)), "configuration fixed client libraries missing or duplicated")
+    for identity in model_ids + library_ids:
+        _require(identity in paths and records[identity].get("repo_role") == ("model" if identity in model_ids else "client-library")
+                 and records[identity].get("repo_run_id") == binding["repo_run_id"], "configuration input role or run differs")
+    manifest = json.loads(paths[manifest_id].read_text())
+    _require(isinstance(manifest, dict), "configuration baseline manifest must be an object")
+    _require(manifest.get("repo_format") == 2 and manifest.get("repo_weights_mode") == "w4", "configuration baseline is not fixed W4")
+    frozen = manifest.get("repo_input_identity", {})
+    _require(frozen.get("repo_client_digest") == records[client_id]["repo_digest"]
+             and frozen.get("repo_tokens_digest") == records[tokens_id]["repo_digest"]
+             and frozen.get("repo_model_digests") == [records[identity]["repo_digest"] for identity in model_ids],
+             "configuration client/model/token identity differs from the fixed baseline")
+    _require(manifest.get("repo_client_files") == {paths[identity].name: records[identity]["repo_digest"] for identity in [client_id] + library_ids},
+             "configuration client package differs from fixed baseline")
+    ratios = {}
+    intervals = {}
+    winners = {}
+    for row in selections:
+        _require(isinstance(row, dict), "configuration selection must be an object")
+        workload = row.get("repo_workload_id")
+        _require(isinstance(workload, str) and bool(workload) and workload not in ratios, "duplicate or missing selection workload")
+        search, confirmation = row.get("repo_search"), row.get("repo_confirmation")
+        _require(isinstance(search, dict) and isinstance(confirmation, dict) and len(search) >= 2
+                 and set(search) == set(confirmation), "all valid search configurations require independent confirmation")
+        _require(set(search) == {f"ubatch-{size}" for size in policy["repo_selection_microbatches"]},
+                 "configuration search differs from the bounded client microbatch sweep")
+        rates = {}
+        discovery = {}
+        search_samples, confirmation_samples = {}, {}
+        for configuration in search:
+            _require(isinstance(configuration, str) and bool(configuration), "configuration identity is missing")
+            search_samples[configuration] = _bandwidth_samples(search[configuration], paths, records, binding, seen, policy,
+                                                               configuration=configuration, workload=workload, phase="search")
+            confirmation_samples[configuration] = _bandwidth_samples(confirmation[configuration], paths, records, binding, seen, policy,
+                                                                     configuration=configuration, workload=workload, phase="confirmation")
+            microbatch = int(configuration.split("-")[1])
+            command = [str(paths[driver_id]), str(paths[model_ids[0]]), str(paths[tokens_id]), workload,
+                       str(microbatch), str(policy["repo_selection_decode_tokens"]), configuration]
+            tokens = policy["repo_selection_prefill_tokens"] if workload == "client-prefill" else policy["repo_selection_decode_tokens"]
+            for sample in search_samples[configuration] + confirmation_samples[configuration]:
+                _require(sample.get("repo_command") == command and sample.get("repo_weights_mode") == "w4"
+                         and sample.get("repo_backend_digest") == records[backend_id]["repo_digest"],
+                         "configuration command/backend or W4 mode differs")
+                _require(sample.get("repo_microbatch") == microbatch and sample.get("repo_workload_tokens") == tokens
+                         and sample.get("repo_timing_scope") == "metaflux-buffer-copy-and-synchronous-queue",
+                         "configuration changed input work or lacks actual buffer/completion timings")
+            discovery[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in search_samples[configuration])
+            rates[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in confirmation_samples[configuration])
+        for value in list(discovery.values()) + list(rates.values()):
+            _number(value, "configuration bandwidth", positive=True)
+        selected = row.get("repo_selected_id")
+        _require(selected in rates, "selected configuration was not independently measured")
+        _require(discovery[selected] == max(discovery.values()), "selected configuration was not the best discovery result")
+        ratio = rates[selected] / max(rates.values())
+        _selection_rounds(search_samples, "search")
+        rounds = _selection_rounds(confirmation_samples, "confirmation")
+        selected_index = sorted(confirmation_samples).index(selected)
+        def statistic(resampled):
+            medians = [statistics.median(row[i] for row in resampled) for i in range(len(rates))]
+            return min(medians) / medians[selected_index]
+        interval = _interval(rounds, statistic)
+        _accept_ratio(ratio, interval, 1 - policy["repo_max_selection_gap"], f"configuration selection {workload}")
+        intervals[workload] = interval
+        ratios[workload], winners[workload] = ratio, selected
+    _require(set(policy["repo_required_selection_workloads"]) <= ratios.keys(), "client prefill/decode confirmation is incomplete")
+    all_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "sample-log"}
+    _require(all_logs == {identity for kind, identity in seen if kind == "artifact"},
+             "sample logs were omitted from acceptance; retries or slow/failing runs must remain visible")
+    used_logs = {identity[0] for kind, identity in seen if kind == "output"}
+    used_logs.update(row["repo_execution_artifact_id"] for row in oracle)
+    _require(used_logs == {identity for identity, record in records.items() if record.get("repo_role") == "bandwidth-log"},
+             "original bandwidth logs were omitted from acceptance")
+    benchmark_paths = {path for identity, path in paths.items() if records[identity].get("repo_role") == "benchmark"}
+    kernel_paths = {path for identity, path in paths.items() if records[identity].get("repo_role") == "kernel"}
+    execution_ids = set()
+    for identity in sorted(used_logs):
+        _, execution = _bandwidth_execution(identity, paths, records, binding, gpu=False)
+        execution_id = (execution["repo_started_ns"], (execution.get("repo_gpu_health") or {}).get("repo_process_group"))
+        _require(execution_id not in execution_ids, "bandwidth original execution was copied and reused")
+        execution_ids.add(execution_id)
+        command = execution.get("repo_command", [])
+        if identity in oracle_sources or (len(command) == 9 and command[2] == "sample"):
+            _require(len(command) in {3, 9} and Path(command[0]).resolve() in benchmark_paths
+                     and Path(command[1]).resolve() in kernel_paths, "native command differs from bound benchmark/kernel artifacts")
+        if identity in oracle_sources:
+            _require(len(command) == 3 and command[2] == "oracle", "oracle command differs from fault suite")
+    return {"repo_metric": "logical-bandwidth", "repo_bandwidth_case_count": len(medians),
+            "repo_bandwidth_medians_gb_s": medians, "repo_selected_configurations": winners,
+            "repo_selection_ratios": ratios, "repo_selection_intervals": intervals}
+
+
 def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Mapping], measurements: Sequence[Mapping],
                                *, expected_head: str | None = None, expected_environment: str | None = None,
                                policy_root: Path | None = None, expected_run: str | None = None) -> dict:
@@ -64,6 +475,7 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
     _require(bool(relevant), f"{check_id}: required raw measurements are missing")
     records = {}
     paths = {}
+    sample_paths = set()
     for artifact in artifacts:
         if artifact.get("repo_check_id") != check_id:
             continue
@@ -73,6 +485,9 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         _require(path.is_relative_to(root.resolve()) and path.is_file(), f"artifact missing or outside workspace: {artifact_id}")
         _require(repo_file_digest(path) == artifact.get("repo_digest"), f"artifact digest mismatch: {artifact_id}")
         _require(path.stat().st_size == artifact.get("repo_size"), f"artifact size mismatch: {artifact_id}")
+        if artifact.get("repo_role") in {"sample-log", "bandwidth-log"}:
+            _require(path not in sample_paths, "bandwidth source/sample file was reused under another artifact ID")
+            sample_paths.add(path)
         records[artifact_id], paths[artifact_id] = artifact, path
     kinds = {}
     run_ids = set()
@@ -147,6 +562,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         quality = kinds["quality"]
         reference_id, candidate_id = quality["repo_reference_artifact"], quality["repo_candidate_artifact"]
         _require(reference_id in paths and candidate_id in paths, "quality raw artifacts are missing")
+        _require(records[reference_id].get("repo_role") == "quality-reference"
+                 and records[candidate_id].get("repo_role") == "quality-candidate", "quality artifact roles differ")
         reference_doc = json.loads(paths[reference_id].read_text())
         candidate_doc = json.loads(paths[candidate_id].read_text())
         reference, candidate = reference_doc["repo_nll"], candidate_doc["repo_nll"]
@@ -155,14 +572,18 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         _require(len(reference_doc["repo_predicted_tokens"]) == len(reference), "quality token count differs from NLL count")
         tokens_id = next(raw["repo_inputs"]["tokens"] for measurement in relevant
                          for raw in [json.loads(paths[measurement["repo_raw_artifact_id"]].read_text())])
-        token_ids = [int(value) for value in paths[tokens_id].read_text().split()]
+        try:
+            token_ids = [int(value) for value in paths[tokens_id].read_text().split()]
+        except ValueError as error:
+            raise RepoMeasurementError("pinned token sequence is malformed") from error
         predicted = [token_ids[start + i + 1] for start in range(0, len(token_ids) - 511, 512) for i in range(511)]
         _require(predicted == reference_doc["repo_predicted_tokens"], "quality token sequence differs from pinned tokens")
         ref_mean = statistics.fmean(_number(value, "reference NLL") for value in reference)
         candidate_mean = statistics.fmean(_number(value, "candidate NLL") for value in candidate)
         _require(ref_mean >= 0 and candidate_mean >= 0, "negative cross-entropy")
         delta = candidate_mean - ref_mean
-        _require(delta <= math.log(policy["repo_max_quality_ratio"]), "perplexity degradation exceeds 3%")
+        _require(delta <= math.log(policy["repo_max_quality_ratio"]),
+                 f"perplexity ratio exceeds policy maximum {policy['repo_max_quality_ratio']:g}")
         computed["repo_quality_ratio"] = math.exp(delta)
     if "route" in kinds:
         route = kinds["route"]
@@ -172,7 +593,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
     if "performance" in kinds:
         perf = kinds["performance"]
         pairs = perf.get("repo_pairs", [])
-        _require(len(pairs) >= policy["repo_min_performance_pairs"], "five paired performance samples are required")
+        _require(len(pairs) == policy["repo_min_performance_pairs"],
+                 f"{policy['repo_min_performance_pairs']} complete paired performance samples are required")
         model_artifacts = perf.get("repo_model_artifacts", [])
         _require(bool(model_artifacts), "performance workload has no model shard artifacts")
         baseline_backend = perf.get("repo_baseline_backend")
@@ -181,36 +603,109 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         for artifact_id in model_artifacts:
             _require(artifact_id in records and records[artifact_id].get("repo_role") == "model",
                      "performance workload is missing a model shard artifact")
-        _require(len(perf.get("repo_warmup_logs", [])) >= 2, "both backends require warmup")
+        _require(len(perf.get("repo_warmup_logs", [])) == 2, "both backends require exactly one warmup")
+        argv = perf.get("repo_argv", [])
+        token_count = policy["repo_decode_tokens"]
+        _require(argv.count("-n") == 1 and argv.index("-n") + 1 < len(argv)
+                 and argv[argv.index("-n") + 1] == str(token_count)
+                 and argv.count("--ignore-eos") == 1,
+                 f"performance workload requires {token_count} generated tokens with EOS disabled")
         def rate(artifact_id):
             _require(artifact_id in records and records[artifact_id].get("repo_run_id") in run_ids, "performance log is missing or stale")
-            matches = re.findall(r"Generation:\s*([0-9.eE+\-]+)", paths[artifact_id].read_text(errors="replace"))
-            _require(bool(matches), "raw log has no generation rate")
-            return _number(float(matches[-1]), "generation rate", positive=True)
+            matches = re.findall(r"^MF_REPO_TIMING (\{[^\n]+\})$", paths[artifact_id].read_text(errors="replace"), re.MULTILINE)
+            _require(len(matches) == 1, "raw log lacks a unique high-precision decode timing")
+            timing = json.loads(matches[0])
+            tokens = timing.get("repo_generated_tokens")
+            _require(type(tokens) is int and tokens == token_count,
+                     f"incomplete steady decode: expected {token_count} generated tokens, observed {tokens}")
+            elapsed = _number(timing.get("repo_decode_elapsed_ms"), "decode elapsed time", positive=True)
+            return _number(tokens * 1000 / elapsed, "generation rate", positive=True)
         used = []
-        for pair in pairs:
+        execution_identity = {}
+        for round_id, pair in enumerate(pairs):
+            expected_order = ["baseline", "candidate"] if round_id % 2 == 0 else ["candidate", "baseline"]
+            _require(type(pair.get("repo_round_id")) is int and pair["repo_round_id"] == round_id
+                     and pair.get("repo_execution_order") == expected_order, "performance pairs lack alternating complete rounds")
             used.extend([pair["repo_baseline_log"], pair["repo_candidate_log"]])
+            for role in expected_order:
+                execution_identity[pair["repo_" + role + "_log"]] = (role, round_id, expected_order.index(role))
         used.extend(perf["repo_warmup_logs"])
+        for position, artifact_id in enumerate(perf["repo_warmup_logs"]):
+            execution_identity[artifact_id] = (["baseline", "candidate"][position], -1, position)
         _require(len(used) == len(set(used)), "performance samples reuse the same log")
+        all_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "performance-log"}
+        _require(all_logs == set(used), "performance logs were omitted; failed or slow executions must remain visible")
+        for artifact_id in used:
+            _require(records[artifact_id].get("repo_role") == "performance-log", "performance artifact has the wrong role")
+            log = paths[artifact_id].read_text(errors="replace")
+            executions = re.findall(r"^MF_REPO_EXECUTION (\{[^\n]+\})$", log, re.MULTILINE)
+            _require(len(executions) == 1, "performance log has no unique execution diagnostics")
+            execution = json.loads(executions[0])
+            role, round_id, position = execution_identity[artifact_id]
+            backend_ids = [artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "backend"]
+            _require(len(backend_ids) == 1, "candidate backend identity is missing or ambiguous")
+            expected_backend = perf["repo_baseline_backend"] if role == "baseline" else backend_ids[0]
+            _require(execution.get("repo_backend_digest") == records[expected_backend]["repo_digest"]
+                     and execution.get("repo_round_id") == str(round_id) and execution.get("repo_order") == str(position),
+                     "performance execution backend or round identity differs")
+            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == relevant[0]["repo_head_revision"]
+                     and execution.get("repo_environment_digest") == relevant[0]["repo_environment_digest"]
+                     and execution.get("repo_policy_digest") == repo_policy_digest(policy), "stale performance execution")
+            _require(type(execution.get("repo_exit_code")) is int and execution["repo_exit_code"] == 0
+                     and execution.get("repo_timeout") is False and execution.get("repo_gpu_reset") is False,
+                     "performance execution failed, timed out, reset or lacks diagnostics")
+            _number(execution.get("repo_elapsed_ns"), "process duration", positive=True)
+            _require(execution.get("repo_command") == perf.get("repo_argv") and bool(perf.get("repo_argv")), "performance command differs from workload")
+            _require(execution.get("repo_weights_mode") == "w4", "performance comparison changed the W4 quantization mode")
+            _validate_gpu_health(execution)
+        _validate_performance_baseline(root, perf, paths, records, policy, policy_root or root,
+                                       relevant[0]["repo_head_revision"], relevant[0]["repo_environment_digest"])
+        for artifact_id in perf["repo_warmup_logs"]:
+            rate(artifact_id)
         baselines = [rate(pair["repo_baseline_log"]) for pair in pairs]
         candidates = [rate(pair["repo_candidate_log"]) for pair in pairs]
         ratio = statistics.median(candidates) / statistics.median(baselines)
-        _require(ratio >= policy["repo_min_throughput_ratio"], "decode throughput regression exceeds 3%")
+        interval = _interval(list(zip(baselines, candidates)),
+                             lambda rows: statistics.median(row[1] for row in rows) / statistics.median(row[0] for row in rows))
+        _accept_ratio(ratio, interval, policy["repo_min_throughput_ratio"], "decode throughput")
         if "repo_min_decode_rate" in policy:
-            _require(all(value > policy["repo_min_decode_rate"] for value in candidates), "sustained decode must exceed 50 tokens/s")
-        computed.update(repo_baseline_rates=baselines, repo_candidate_rates=candidates, repo_throughput_ratio=ratio)
+            _require(all(value > policy["repo_min_decode_rate"] for value in candidates),
+                     f"every sustained decode sample must exceed {policy['repo_min_decode_rate']:g} tokens/s")
+        computed.update(repo_baseline_rates=baselines, repo_candidate_rates=candidates,
+                        repo_throughput_ratio=ratio, repo_throughput_interval=interval)
     if "teardown" in kinds:
         result = kinds["teardown"]
         probe_id = result.get("repo_lock_probe")
         _require(probe_id in paths, "GPU lock teardown raw probe is missing")
         probe = json.loads(paths[probe_id].read_text())
-        _require(probe.get("repo_exit_code") == 17 and probe.get("repo_reacquired") is True,
+        _require(probe.get("repo_exit_code") == 17 and probe.get("repo_owner_exit_code") == 23 and probe.get("repo_reacquired") is True,
                  "GPU lock/abnormal-exit teardown is unverified")
-        _require(bool(result.get("repo_exit_codes")) and all(code == 0 for code in result["repo_exit_codes"]), "GPU execution did not exit cleanly")
+        execution_logs = result.get("repo_execution_logs")
+        expected_logs = {identity for identity, record in records.items()
+                         if record.get("repo_role") in {"performance-log", "quality-log", "parity-log"}}
+        _require(sum(r.get("repo_role") == "quality-log" for r in records.values()) == (2 if check_id == "serving-baseline" else 1),
+                 "teardown omitted quality execution evidence")
+        if check_id == "w4a16-route":
+            _require(sum(r.get("repo_role") == "parity-log" for r in records.values()) == 1,
+                     "teardown omitted parity execution evidence")
+        _require(isinstance(execution_logs, list) and bool(execution_logs) and len(set(execution_logs)) == len(execution_logs)
+                 and set(execution_logs) == expected_logs, "teardown omitted execution logs")
+        for identity in execution_logs:
+            matches = re.findall(r"^MF_REPO_EXECUTION (\{[^\n]+\})$", paths[identity].read_text(errors="replace"), re.MULTILINE)
+            _require(len(matches) == 1, "teardown lacks unique execution diagnostics")
+            execution = json.loads(matches[0])
+            _require(execution.get("repo_exit_code") == 0 and execution.get("repo_timeout") is False
+                     and execution.get("repo_gpu_reset") is False, "teardown execution failed or reset")
+            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == relevant[0]["repo_head_revision"]
+                     and execution.get("repo_environment_digest") == relevant[0]["repo_environment_digest"]
+                     and execution.get("repo_policy_digest") == repo_policy_digest(policy), "stale teardown execution")
+            _validate_gpu_health(execution)
     if "traffic" in kinds:
         result = kinds["traffic"]
         _require(_number(result.get("repo_intermediate_dram_bytes"), "intermediate DRAM traffic") == 0,
                  "FFN intermediate DRAM traffic was not eliminated")
+    if check_id == "memory-bandwidth":
+        computed.update(_validate_bandwidth(kinds, policy, records, paths, relevant[0]))
     for measurement in relevant:
         for key, value in measurement.get("repo_claimed_results", {}).items():
             _require(key in computed, f"unverifiable result declaration: {key}")
@@ -221,4 +716,4 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
     return computed
 
 
-__all__ = ["RepoMeasurementError", "repo_file_digest", "repo_policy_digest", "repo_artifact_record", "repo_validate_measurements"]
+__all__ = ["RepoMeasurementError", "repo_file_digest", "repo_policy_digest", "repo_artifact_record", "repo_validate_measurements", "repo_configuration_order", "repo_serving_workload"]

@@ -92,6 +92,10 @@ class RepoIntegrator:
         if merge.returncode != 0:
             raise ValueError(merge.stderr.strip() or "integrated branch is not a fast-forward from project root")
 
+        if (integration_path / "agent/agent_tmp/serving-baseline/repo-baseline.json").is_file():
+            from .repo_baseline import repo_inherit_serving_baseline
+            repo_inherit_serving_baseline(scheduler.root, repo_source_root=integration_path)
+
         snapshot = repo_snapshot(scheduler.root)
         changed = tuple(
             line for line in subprocess.run(

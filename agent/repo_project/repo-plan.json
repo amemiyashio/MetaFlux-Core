@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 108,
+  "repo_plan_revision": 112,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -26,7 +26,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Integrate baseline, W4A16, SwiGLU macro-fusion and AQL results into the stock llama.cpp direct backend; rerun all focused checks on the final integrated tree and qualify real Radeon 780M token generation above 50 tokens/s. The daemon route is checked when shared queue APIs change, but daemon/kernel microbenchmarks alone do not prove the client token stream. Product acceptance does not activate or publish the deferred release.",
+      "repo_description": "Integrate the verified W4 baseline, bandwidth, SwiGLU and AQL results in order. Rerun correctness, quality, routing, memory configuration and performance on the integrated exact tree. Every one of the 20 valid sustained candidate decode samples must exceed 50 tokens/s. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "goal-serving",
       "repo_outcome": "An integrated direct-client serving pipeline with correctness, trace and >50 tokens/s hardware qualification.",
       "repo_owner": "project",
@@ -68,9 +68,10 @@
         "README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
-      "repo_title": "Deliver verified direct-client high-throughput serving"
+      "repo_title": "Deliver verified direct-client high-throughput serving",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -96,7 +97,7 @@
       "repo_depends_on": [
         "task-serving-baseline"
       ],
-      "repo_description": "Audit existing mf_pack_column_w4, mf_weights_are_w4 and gemv_w4a16_nibble_x4_split_k selection in plugins/compat/llama_cpp/src/metaflux_matmul.c against the baseline; implement only uncovered packing, scaling, selection and bounds gaps. Verify CPU-reference parity, quantization error budget, decode and prefill shapes, tails, unsupported-input behavior and actual W4 dispatch through the stock client. Register check:w4a16-route and compare real device measurements using the baseline workload; existing source symbols are not completion evidence.",
+      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-w4a16-route",
       "repo_outcome": "The real stock-client W4 route is correct, demonstrably exercised and measured against the baseline.",
       "repo_owner": "compatibility",
@@ -115,10 +116,10 @@
         "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
-      "repo_validation_revision": 1
+      "repo_validation_revision": 2
     },
     {
       "repo_acceptance": [
@@ -144,7 +145,7 @@
       "repo_depends_on": [
         "task-bandwidth-maximize"
       ],
-      "repo_description": "The current ggml GLU path dispatches glu_silu_mul_f32 and is not proof of whole-FFN fusion. Inspect graph traversal and quantized weights, match supported gate/up/SiLU/down patterns, and integrate a kernel matching the actual layout. Preserve graph order, aliases and unsupported patterns; validate reference parity, stock-client generation and eliminated intermediate DRAM traffic by trace/measurement. Register check:swiglu-fusion. Serialize after W4 because graph, packing, kernel blob and test registration files are shared.",
+      "repo_description": "After accepted bandwidth optimization, integrate the supported whole-FFN gate/up/SiLU/down fusion into the actual client graph, preserving layout, aliases, order and unsupported cases. Prove reference correctness and eliminated intermediate traffic with raw trace/measurement; inherit the verified dependency commits, W4 baseline and confirmed memory configuration. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-swiglu-fusion",
       "repo_outcome": "Supported stock-client FFN graphs execute verified macro-fusion with measured intermediate-traffic elimination.",
       "repo_owner": "compatibility",
@@ -165,7 +166,8 @@
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate verified whole-FFN SwiGLU macro-fusion into the client graph"
+      "repo_title": "Integrate verified whole-FFN SwiGLU macro-fusion into the client graph",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -192,7 +194,7 @@
         "task-w4a16-route",
         "task-swiglu-fusion"
       ],
-      "repo_description": "Start from plugins/compat/llama_cpp/src/metaflux_queue.c and its KFD bridge, then apply ordered batch submission to the validated serving sequence. Check publication order, one final completion fence, visibility, lifetime and error recovery, and register check:aql-chain with reference and stock-client traces. If backend queue/bridge interfaces change, include daemon route regression tests in services/metafluxd; a daemon-only chain does not satisfy the client route requirement.",
+      "repo_description": "After W4/SwiGLU acceptance, implement ordered client AQL submissions with correct publication, final completion, visibility, lifetime and error recovery. Regress shared daemon/bridge changes. Inherit verified dependencies and record actual client routing and queue evidence; daemon-only microbenchmarks do not discharge this task. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-aql-chain",
       "repo_outcome": "The real client submits a coherent AQL sequence with correct completion and shared-route regressions.",
       "repo_owner": "backend",
@@ -221,7 +223,8 @@
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate ordered AQL batching into the actual client queue"
+      "repo_title": "Integrate ordered AQL batching into the actual client queue",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -262,7 +265,7 @@
       "repo_depends_on": [
         "task-aql-chain"
       ],
-      "repo_description": "Use the pinned baseline client/model/workload on real Radeon 780M, rerun operator and whole-graph correctness, long generation, repeated steady-state performance, fallback/dispatch audit and resource teardown. Separate load/packing/prefill from decode timing. Register check:serving-qualification that fails missing hardware, missing inputs, skipped checks, incorrect output or decode <=50 tokens/s. Capture exact HEAD, command, model/client hashes, device and environment identities plus raw results and comparison; the parent reruns this check after integration. Release remains deferred. Rerun check:memory-bandwidth on the final integrated client/backend tree, preserving the measured cache-aware path and the distinction between physical, cache and equivalent traffic. The serving-qualification aggregate must rerun this bandwidth check so parent integration verifies it too.",
+      "repo_description": "On the final integrated client tree rerun memory bandwidth/configuration, W4 correctness, SwiGLU and queue acceptance, fixed CPU quality and end-to-end generation. All 20 valid sustained candidate samples must individually exceed 50 tokens/s. Preserve original logs and environment identities; accepted product qualification does not publish the deferred release. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-serving-qualification",
       "repo_outcome": "The exact integrated stock-client pipeline passes real-device correctness and sustained decode >50 tokens/s.",
       "repo_owner": "compatibility",
@@ -281,7 +284,8 @@
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput"
+      "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -305,7 +309,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Use the existing plugins/compat/llama_cpp direct in-process backend, not a daemon proxy or a retired interposition harness. Pin the unmodified llama.cpp client, GGUF model hashes, prompt, token count, offload and thread settings. Build the manifest-pinned unmodified client and headers using declared rocm Flake tools inside repository tmp/; do not discover an arbitrary installed client by scanning /nix/store. Missing declared build dependencies are a concrete environment blocker to resolve before a fresh attempt; never change pinned Nix inputs inside an active attempt; configure optimized builds and register focused serving CTests. Record repeated real gfx1103 generation, numerical/reference checks, dispatch/fallback trace and throughput baseline. The existing verify_direct_route.sh 12 tokens/s gate and historical README rates are not the project >50 tokens/s acceptance. Establish measurements before choosing additional optimizations. Keep downloads, models, build output and measurements inside repository tmp/ or agent/agent_tmp/.",
+      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-serving-baseline",
       "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
@@ -325,9 +329,10 @@
         "toolchains/llama-cpp-client-1.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests"
+      "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
+      "repo_validation_revision": 1
     },
     {
       "repo_acceptance": [
@@ -369,9 +374,9 @@
         "task-serving-baseline",
         "task-w4a16-route"
       ],
-      "repo_description": "FIRST REMAINING PRODUCT TASK, before SwiGLU fusion and AQL batching. Start from the delivered serving baseline and W4A16 commit. Ignored cache-audit and bandwidth-audit reports are diagnostic leads, not accepted product evidence. 1. Establish trustworthy measurement: record actual CPU/GPU identity, CPU L1/L2/L3 and GPU L2 capacities, configured memory data rate/channel width when readable, exact backend/build/HSACO/Flake hashes and observed clock/power conditions. Keep host sysfs read-only and use existing approved execution settings. Missing counters, memory rate or locked clocks must be explicit; omit unsupported saturation claims. 2. Repair the read oracle in mem_bw_direct_stream.cl: use non-degenerate inputs, reduce all workitems, verify the full measured set and prove corruption outside lane zero is detected. Verify repeated-read and triad outputs, prevent loop/load elimination, and account for CPU submission/fence overhead. Save every raw latency sample; report all-sample p50 and spread separately from optimistic topMed/peak. Retain failed runs and retries instead of suppressing their output in mem_bw_retry.cmake. 3. Register check:memory-bandwidth in the bench preset for CPU L1/L2/L3/DRAM controls and GPU read/write/copy/triad across shared-host and coarse pools. Include 256/512 KiB and 1/2/4/8/32 MiB read sets, and 64/128 MiB physical streaming; triad residency is three buffers. Compare identical kernels, geometry and workloads, record actual allocation-region/coherence properties, and reject silent placement fallback. Distinguish logical cache traffic, estimated operand traffic, FP16-equivalent traffic and measured physical traffic. Hardware counters are required for actual DRAM-byte or exclusive L2-hit assertions; their absence must not masquerade as such measurement. 4. Inspect ggml_metaflux_backend.c, metaflux_matmul.c and kfd_driver_bridge.c. The real client maps host tensor arenas; the daemon already has MF_AMD_OPERAND_PLACEMENT. Optimize the client using measured reuse: compare shared-host, persistent coarse operands and GPU staging including transfer cost; sweep bounded tile/workgroup/unroll/prefetch variants. Do not assume streaming W4/GEMV weights fit L2. Preserve CPU-retained operators, ownership, aliases, visibility and resource lifetime; regress the daemon if shared APIs change. CPU cache measurements are controls, not GPU-bandwidth evidence. 5. Warm up once and run at least five alternating baseline/candidate pairs on the same pinned client/model/tokens and decode/prefill workload under the repository GPU lock. Select the best correct placement/kernel for each representative workload, include staging and synchronization in net timing, and require the selected median within 3% of the best independently remeasured valid configuration in the recorded bounded sweep. Preserve client throughput ratio >=0.97, perplexity ratio <=1.03 on the fixed >=8192 prediction-token corpus, GEMV/Split-K mixed error <=1e-4, WMMA error <=5e-3 and zero undeclared fallback. Reject nonfinite values, missing samples and unbound artifacts. 6. Deliver optimized client/backend code with automated checks, exact-tree raw evidence, comparison results and remaining bottlenecks. Correct README/benchmark claims: GPU-cache throughput is not physical DRAM bandwidth or token throughput. An rc=0, a TB/s microbenchmark or equivalent-byte estimate alone does not satisfy acceptance; >50 tokens/s stays final parent qualification. Tests and generated data/locks stay in agent/agent_tmp/ or repository tmp/ through the write hook and rocm Nix shell. Downstream tasks inherit the verified commit and rerun bandwidth/regression checks in final integration.",
+      "repo_description": "First optimization after fresh baseline/W4 qualification. Verify all-workitem indexed fingerprints with legal, nonzero-lane, tail, paired-bit-flip, swap, missed-read and stale-output controls. Run the 78-case CPU/GPU matrix across host/shared-host/coarse pools with at least 10 complete chronological samples per case; preserve geometry, logical byte counts and actual placement. The shared validator must independently replay each digest-bound native output and execution, not trust copied summaries. Build and run the actual pinned llama API selection driver: fixed 512-token prefill and 256-token decode replay, bounded microbatch 64/128, 10 search rounds and 20 independent confirmation rounds with deterministic complete-round order. Measure actual backend buffer memcpy and synchronous submit-to-fence costs; compare end-to-end phase latency. Confirmed selection point and 95% bootstrap lower bound must reach 0.99 of the confirmed best. This bounded microbatch sweep is the executable starting search, not a claim of globally optimal pool/tile/prefetch placement; additional memory variants require actual implementation and a revised executable contract. Preserve fixed W4 arithmetic and CPU-retained operators while optimizing the actual tensor arena and operand placement; rerun W4 acceptance on the exact changed tree. Report logical/cache traffic only; physical DRAM or exclusive-cache assertions require hardware counters, repeat scaling and ISA evidence. Device-lock, driver-reset and process/KFD teardown failures block acceptance; diagnostic retries never replace failed acceptance. All output remains in repository tmp/ or agent/agent_tmp/. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
       "repo_id": "task-bandwidth-maximize",
-      "repo_outcome": "A verified cache-aware direct-client memory path using the best measured correct placement and kernel configuration, with truthful CPU/GPU/DRAM metrics and no quality or throughput regression.",
+      "repo_outcome": "The actual client uses the best independently confirmed correct memory configuration from a bounded sweep; full-workitem fault controls, CPU/GPU memory matrix and exact-tree W4/quality/performance checks pass with raw evidence.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 110,
@@ -405,7 +410,8 @@
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Maximize verified memory bandwidth utilization in the actual client route"
+      "repo_title": "Maximize verified memory bandwidth utilization in the actual client route",
+      "repo_validation_revision": 1
     }
   ],
   "repo_work_item": "work-item-high-throughput-serving-0001"

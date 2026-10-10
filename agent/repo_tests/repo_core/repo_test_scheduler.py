@@ -412,6 +412,23 @@ class SchedulerTests(unittest.TestCase):
         worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True)
         self.assertEqual(worktrees.count("worktree "), 1)
 
+    def test_attempt_budget_changes_only_with_task_contract(self) -> None:
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=1)
+        first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
+        scheduler.inspect()
+        before = scheduler.inspect()["repo_plan"]["repo_plan_revision"]
+        unrelated = scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-b", "repo_priority": 9},)))
+        self.assertEqual(unrelated["repo_plan_revision"], before + 1)
+        with self.assertRaises(RepoSchedulerError):
+            scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_validation_revision": 1},)))
+        second = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.assertNotEqual(first["repo_attempt_id"], second["repo_attempt_id"])
+        attempts = scheduler.inspect()["repo_attempts"]
+        self.assertEqual(len([item for item in attempts if item["repo_task_id"] == "child-a"]), 2)
+        self.assertEqual(next(item for item in attempts if item["repo_attempt_id"] == second["repo_attempt_id"])["repo_attempt_number"], 1)
+        self.assertTrue(Path(first["repo_workspace_path"]).is_dir())
+
     def test_replan_rejects_active_edits_and_reopens_delivered_evidence(self) -> None:
         claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         with self.assertRaisesRegex(RepoSchedulerError, "active lease"):

@@ -201,6 +201,11 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
   if (target_region.handle == 0) {
     target_region = impl_->host_region;
   }
+  uint32_t region_flags = 0;
+  if (hsa_region_get_info(target_region, HSA_REGION_INFO_GLOBAL_FLAGS, &region_flags) != HSA_STATUS_SUCCESS ||
+      (!map_cpu && !(region_flags & HSA_REGION_GLOBAL_FLAG_COARSE_GRAINED))) {
+    return nullptr;  // A requested coarse placement must never fall back.
+  }
 
   void* ptr = nullptr;
   hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
@@ -211,7 +216,7 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
   auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
   // kfd_fd = -1 signifies HSA-managed allocation
   return std::make_shared<KfdBuffer>(
-      1, gpu_va, ptr, size, flags, -1, impl_->gpu_id);
+      1, gpu_va, ptr, size, flags | region_flags, -1, impl_->gpu_id);
 }
 
 std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_shared_host(std::size_t size) {

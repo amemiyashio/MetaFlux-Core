@@ -28,12 +28,31 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
     run_id = uuid.uuid4().hex
     execution_env = dict(os.environ)
     report = {"repo_id": check_id, "repo_status": "failed", "repo_commands": [], "repo_selected_tests": [], "repo_run_id": run_id}
+    directory = repo_writable_path(root / "agent/agent_tmp/acceptance", root=root)
+    directory.mkdir(parents=True, exist_ok=True)
+    junit = directory / (run_id + ".xml")
+    full_log = directory / (run_id + ".log")
 
     def command(argv):
-        completed = subprocess.run(repo_boundary_command(argv, cwd=root), cwd=root,
-                                   capture_output=True, text=True, timeout=7200 if policy else 1500, env=execution_env)
-        report["repo_commands"].append({"repo_argv": argv, "repo_returncode": completed.returncode,
-                                        "repo_stdout": completed.stdout, "repo_stderr": completed.stderr})
+        index = len(report["repo_commands"])
+        try:
+            completed = subprocess.run(repo_boundary_command(argv, cwd=root), cwd=root,
+                                       capture_output=True, text=True, timeout=7200 if policy else 1500, env=execution_env)
+        except subprocess.TimeoutExpired as error:
+            completed = subprocess.CompletedProcess(argv, None, error.stdout or "", error.stderr or "")
+        record = {"repo_argv": argv, "repo_returncode": completed.returncode,
+                  "repo_timeout": completed.returncode is None}
+        for stream in ("stdout", "stderr"):
+            output = getattr(completed, stream)
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            record["repo_" + stream] = output
+            path = directory / f"{run_id}-command-{index}-{stream}.log"
+            path.write_text(output)
+            record["repo_" + stream + "_path"] = str(path.relative_to(root))
+        report["repo_commands"].append(record)
+        if record["repo_timeout"]:
+            raise ValueError("acceptance command timed out: " + " ".join(argv))
         if completed.returncode:
             raise ValueError("acceptance command failed: " + " ".join(argv))
         return completed.stdout
@@ -55,11 +74,16 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                  METAFLUX_REPO_HEAD_REVISION=head, METAFLUX_REPO_ENVIRONMENT_DIGEST=environment_digest,
                                  METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy))
         configure = ["cmake", "--preset", preset]
-        if policy:
+        if policy and ("backend" in policy["repo_required_roles"] or check_id == "memory-bandwidth"):
+            if check_id != "serving-baseline":
+                from agent.repo_engine.repo_baseline import repo_inherit_serving_baseline
+                repo_inherit_serving_baseline(root)
             command(["bash", "plugins/compat/llama_cpp/build.sh", "--client-only"])
             configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
                               "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
                               "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
+        if check_id == "memory-bandwidth":
+            configure.append("-DMETAFLUX_BUILD_BENCHMARKS=ON")
         command(configure)
         build = repo_writable_path(root / "tmp/build" / preset, root=root)
         catalog = json.loads(command(["ctest", "--test-dir", str(build), "--show-only=json-v1"]))
@@ -95,16 +119,28 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             output.text or "" for case in cases for output in case.findall("system-out"))
         report["repo_artifacts"], report["repo_measurements"] = repo_collect_check_records(
             output.text or "" for case in cases for output in case.findall("system-out"))
-        report["repo_artifacts"].extend([
-            repo_artifact_record(root, full_log, "ctest-log", run_id + "-ctest", check_id=check_id, run_id=run_id),
-            repo_artifact_record(root, junit, "junit", run_id + "-junit", check_id=check_id, run_id=run_id)])
         if policy:
             expected_backend = (build / "plugins/compat/llama_cpp/libggml-metaflux.so").resolve()
             backends = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "backend"]
-            if not backends or any((root / artifact["repo_path"]).resolve() != expected_backend for artifact in backends):
+            if "backend" in policy["repo_required_roles"] and (not backends or any((root / artifact["repo_path"]).resolve() != expected_backend for artifact in backends)):
                 raise ValueError("acceptance backend differs from this check's build artifact")
+            if check_id == "memory-bandwidth":
+                expected_inputs = {
+                    "benchmark": build / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark",
+                    "kernel": build / "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_direct_stream.hsaco",
+                    "backend": expected_backend,
+                    "selection-driver": build / "plugins/compat/llama_cpp/metaflux_serving_selection",
+                }
+                for role, expected_input in expected_inputs.items():
+                    bound = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == role]
+                    if not bound or any((root / artifact["repo_path"]).resolve() != expected_input.resolve()
+                                        for artifact in bound):
+                        raise ValueError("bandwidth input differs from this check's build artifact: " + role)
             computed = repo_validate_measurements(root, check_id, report["repo_artifacts"], report["repo_measurements"],
                                                  expected_head=head, expected_environment=environment_digest, expected_run=run_id)
+            if check_id == "serving-baseline":
+                from agent.repo_engine.repo_baseline import repo_accept_serving_baseline
+                repo_accept_serving_baseline(root, report["repo_artifacts"], report["repo_measurements"], run_id)
             report["repo_metadata"].update(benchmark={"repo_status": "passed", "repo_passed": True, "repo_regression": False, **computed},
                                          hardware={"repo_status": "passed", "repo_available": True},
                                          qualification={"repo_status": "passed", "repo_passed": True, **computed})
@@ -112,6 +148,22 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
         report["repo_status"] = "passed"
     except (OSError, ValueError, subprocess.SubprocessError, ET.ParseError, KeyError, TypeError) as error:
         report["repo_blocker"] = str(error)
+        report.pop("repo_metadata", None)
+    finally:
+        # Keep diagnostics even when CTest exits before JUnit parsing or a
+        # producer fails before printing its structured result.
+        artifacts = report.setdefault("repo_artifacts", [])
+        known = {item["repo_path"] for item in artifacts}
+        paths = [(full_log, "ctest-log"), (junit, "junit")]
+        paths.extend((root / command["repo_" + stream + "_path"], "command-log")
+                     for command in report["repo_commands"] for stream in ("stdout", "stderr"))
+        result_directory = directory / run_id
+        if result_directory.is_dir():
+            paths.extend((path, "failure-diagnostic") for path in sorted(result_directory.rglob("*")) if path.is_file())
+        for index, (path, role) in enumerate(paths):
+            if path.is_file() and str(path.relative_to(root)) not in known:
+                artifacts.append(repo_artifact_record(root, path, role, f"{run_id}-diagnostic-{index}",
+                                                       check_id=check_id, run_id=run_id))
     return report
 
 

@@ -17,7 +17,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
-from agent.repo_engine.repo_measurements import repo_artifact_record, repo_file_digest, repo_policy_digest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gpu_acceptance import execute
+from agent.repo_engine.repo_measurements import repo_artifact_record, repo_file_digest, repo_policy_digest, repo_serving_workload
 from agent.repo_engine.repo_policy import load_repo_acceptance_policy
 from agent.repo_engine.repo_write_boundary import repo_writable_path
 
@@ -48,23 +50,50 @@ def _gpu_lock():
 
 def _run(argv, output, *, env=None, stderr_output=None):
     output.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(3):
+    if output.exists() or (stderr_output is not None and stderr_output.exists()):
+        raise ValueError(f"refusing to overwrite an execution log: {output}")
+    start = time.monotonic_ns()
+    timeout = False
+    returncode = None
+    health = None
+    try:
         if stderr_output is None:
-            with output.open("w") as log:
-                completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
-                                           stderr=subprocess.STDOUT, timeout=7000)
+            with output.open("x") as log:
+                returncode, timeout, health = execute([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
+                                                     stderr=subprocess.STDOUT, timeout=7000)
         else:
             stderr_output.parent.mkdir(parents=True, exist_ok=True)
-            with output.open("w") as log, stderr_output.open("w") as error_log:
-                completed = subprocess.run([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
-                                           stderr=error_log, timeout=7000)
-        if completed.returncode == 0:
-            return 0
-        if attempt < 2:
-            time.sleep(10)
-    if completed.returncode:
-        raise ValueError(f"command failed ({completed.returncode}), raw output: {output.relative_to(ROOT)}")
-    return completed.returncode
+            with output.open("x") as log, stderr_output.open("x") as error_log:
+                returncode, timeout, health = execute([str(arg) for arg in argv], cwd=ROOT, env=env, stdout=log,
+                                                     stderr=error_log, timeout=7000)
+    except subprocess.TimeoutExpired:
+        timeout = True
+    finally:
+        diagnostic = output.read_text(errors="replace")
+        if stderr_output is not None and stderr_output.is_file():
+            diagnostic += "\n" + stderr_output.read_text(errors="replace")
+        execution = {"repo_command": [str(arg) for arg in argv], "repo_exit_code": returncode,
+                     "repo_started_ns": start,
+                     "repo_timeout": timeout, "repo_elapsed_ns": time.monotonic_ns() - start,
+                     "repo_gpu_health": health,
+                     "repo_gpu_reset": health is None or bool(health["repo_reset_flags_before"] or health["repo_reset_flags_after"])
+                                       or bool(re.search(r"GPU reset|GPU hang|queue error|HSA_STATUS_ERROR", diagnostic, re.I)),
+                     "repo_weights_mode": (env or {}).get("MF_METAFLUX_WEIGHTS"),
+                     "repo_backend_digest": repo_file_digest(Path(env["GGML_BACKEND_PATH"])) if env and env.get("GGML_BACKEND_PATH") else None,
+                     "repo_round_id": (env or {}).get("MF_REPO_ROUND_ID"),
+                     "repo_order": (env or {}).get("MF_REPO_ORDER"),
+                     "repo_phase": (env or {}).get("METAFLUX_REPO_SAMPLE_PHASE"),
+                     "repo_configuration_id": (env or {}).get("METAFLUX_REPO_CONFIGURATION_ID"),
+                     "repo_workload_id": (env or {}).get("METAFLUX_REPO_WORKLOAD_ID")}
+        for variable, field in (("METAFLUX_REPO_RUN_ID", "repo_run_id"), ("METAFLUX_REPO_HEAD_REVISION", "repo_head_revision"),
+                                ("METAFLUX_REPO_ENVIRONMENT_DIGEST", "repo_environment_digest"), ("METAFLUX_REPO_POLICY_DIGEST", "repo_policy_digest")):
+            execution[field] = (env or os.environ).get(variable)
+        with output.open("a") as log:
+            log.write("\nMF_REPO_EXECUTION " + json.dumps(execution, allow_nan=False) + "\n")
+    if (returncode != 0 or timeout or execution["repo_gpu_reset"] or health["repo_remaining_pids"]
+            or health["repo_kfd_remaining_pids"] or health["repo_unexpected_children"]):
+        raise ValueError(f"command failed ({returncode}, timeout={timeout}, gpu_reset={execution['repo_gpu_reset']}), raw output: {output}")
+    return returncode
 
 
 def _state():
@@ -91,10 +120,15 @@ def _probe_lock(directory):
         fcntl.flock(lock, fcntl.LOCK_UN)
     if child.returncode != 17:
         raise ValueError("GPU lock probe did not observe exclusion")
+    owner = subprocess.run([sys.executable, "-B", "-c",
+        "import fcntl,os,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); os._exit(23)", str(path)], timeout=30)
+    if owner.returncode != 23:
+        raise ValueError("GPU lock abnormal-owner probe did not execute")
     with path.open("a") as reacquired:
         fcntl.flock(reacquired, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(reacquired, fcntl.LOCK_UN)
-    _write(directory / "lock-probe.json", {"repo_exit_code": child.returncode, "repo_reacquired": True})
+    _write(directory / "lock-probe.json", {"repo_exit_code": child.returncode,
+                                          "repo_owner_exit_code": owner.returncode, "repo_reacquired": True})
 
 def _parity(args):
     check, run, directory = _state()
@@ -144,21 +178,25 @@ def _serving():
     baseline = check == "serving-baseline"
     if baseline:
         baseline_dir.mkdir(parents=True, exist_ok=True)
-        baseline_module = baseline_dir / "libggml-metaflux.so"
+        capsule = baseline_dir / run
+        capsule.mkdir(exist_ok=False)
+        baseline_module = capsule / "libggml-metaflux.so"
         shutil.copyfile(module, baseline_module)
-        tokens = baseline_dir / "tokens.txt"
-        reference_file = baseline_dir / "reference-quality.json"
+        shutil.copytree(client.parent, capsule / "client", symlinks=False)
+        client = capsule / "client/llama-cli"
+        tokens = capsule / "tokens.txt"
+        reference_file = capsule / "reference-quality.json"
     else:
         if not baseline_manifest.is_file():
             raise ValueError("accepted serving baseline must be inherited before candidate measurements")
         saved = json.loads(baseline_manifest.read_text())
-        for record in saved["repo_artifacts"]:
-            path = ROOT / record["repo_path"]
-            if not path.is_file() or repo_file_digest(path) != record["repo_digest"]:
-                raise ValueError("inherited baseline artifact changed: " + record["repo_role"])
+        if saved.get("repo_format") != 2 or saved.get("repo_weights_mode") != "w4":
+            raise ValueError("fresh accepted W4 baseline required; old W8 records are diagnostic only")
+        capsule = ROOT / saved["repo_directory"]
+        client = capsule / "client/llama-cli"
         actual = {"repo_client_digest": repo_file_digest(client), "repo_model_digests": [repo_file_digest(path) for path in models],
                   "repo_corpus_digest": repo_file_digest(corpus)}
-        if saved["repo_input_identity"] != actual:
+        if any(saved["repo_input_identity"].get(k) != v for k, v in actual.items()):
             raise ValueError("candidate differs from baseline client/model/corpus")
         baseline_module = ROOT / saved["repo_backend_path"]
         tokens = ROOT / saved["repo_tokens_path"]
@@ -174,8 +212,8 @@ def _serving():
     model_ids = [inputs["model"]] + [artifact(path, "model", f"model-{index}") for index, path in enumerate(models[1:], 1)]
     env = dict(os.environ)
     env.update(GGML_BACKEND_PATH=str(module), MF_REPO_ROUTE_TRACE="1", MF_METAFLUX_WEIGHTS="w4",
-               METAFLUX_CLIENT_DIR=str(client.parent))
-    exits, pairs, warmup = [], [], []
+               METAFLUX_CLIENT_DIR=str(client.parent), MF_REPO_ACCEPTANCE_TIMING="1", LD_LIBRARY_PATH=str(client.parent))
+    pairs, warmup = [], []
     with _gpu_lock():
         if baseline:
             cpu_env = dict(env)
@@ -183,21 +221,21 @@ def _serving():
             cpu_backend = client.parent / "libggml-cpu.so"
             if cpu_backend.is_file():
                 cpu_env["GGML_BACKEND_PATH"] = str(cpu_backend)
-            exits.append(_run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env))
-        exits.append(_run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env))
-        time.sleep(6)
+            _run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env)
+        _run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env)
         prompt = "Explain how rotary position embeddings work in a transformer."
         argv = [client, "-m", models[0], "--device", "MetaFlux0", "-ngl", "28", "-t", "8", "-c", "512",
-                "--no-repack", "--temp", "0", "-p", prompt, "-n", "64", "-st", "--simple-io"]
-        for index in range(6):
-            pair = {}
-            for role, backend in (("baseline", baseline_module), ("candidate", module)):
+                "--no-repack", "--temp", "0", "--seed", "42", "-p", prompt,
+                "-n", str(policy["repo_decode_tokens"]), "--ignore-eos", "-st", "--simple-io"]
+        backends = {"baseline": baseline_module, "candidate": module}
+        for index in range(policy["repo_min_performance_pairs"] + 1):
+            order = ["baseline", "candidate"] if index == 0 or (index - 1) % 2 == 0 else ["candidate", "baseline"]
+            pair = {"repo_round_id": index - 1, "repo_execution_order": order}
+            for position, role in enumerate(order):
+                backend = backends[role]
                 path = directory / f"{role}-{index}.log"
-                process_env = dict(env, GGML_BACKEND_PATH=str(backend))
-                if role == "baseline":
-                    process_env["MF_METAFLUX_WEIGHTS"] = "w8"
-                exits.append(_run(argv, path, env=process_env))
-                time.sleep(4)
+                process_env = dict(env, GGML_BACKEND_PATH=str(backend), MF_REPO_ROUND_ID=str(index - 1), MF_REPO_ORDER=str(position))
+                _run(argv, path, env=process_env)
                 log_id = artifact(path, "performance-log", f"{role}-{index}")
                 if index == 0: warmup.append(log_id)
                 else: pair[f"repo_{role}_log"] = log_id
@@ -215,7 +253,30 @@ def _serving():
     artifact(directory / "candidate-quality.log", "quality-log", "candidate-quality-log")
     baseline_id = artifact(baseline_module, "baseline-backend", "baseline-backend")
     probe_id = artifact(directory / "lock-probe.json", "teardown-log", "lock-probe")
-    candidate_logs = [directory / "candidate-quality.log"] + [directory / f"candidate-{index}.log" for index in range(6)]
+    for library in sorted(client.parent.iterdir()):
+        if library.is_file() and library != client:
+            artifact(library, "client-library", "client-library-" + library.name)
+    if baseline:
+        saved = {"repo_format": 2, "repo_weights_mode": "w4", "repo_directory": str(capsule.relative_to(ROOT)),
+                 "repo_input_identity": {"repo_client_digest": repo_file_digest(client),
+                     "repo_model_digests": [repo_file_digest(path) for path in models],
+                     "repo_corpus_digest": repo_file_digest(corpus), "repo_tokens_digest": repo_file_digest(tokens)},
+                 "repo_client_files": {p.name: repo_file_digest(p) for p in sorted(client.parent.iterdir()) if p.is_file()},
+                 "repo_backend_path": str(baseline_module.relative_to(ROOT)), "repo_backend_digest": repo_file_digest(baseline_module),
+                 "repo_tokens_path": str(tokens.relative_to(ROOT)), "repo_reference_path": str(reference_file.relative_to(ROOT)),
+                 "repo_reference_digest": repo_file_digest(reference_file),
+                 "repo_source_head": os.environ["METAFLUX_REPO_HEAD_REVISION"],
+                 "repo_workload": repo_serving_workload([str(arg) for arg in argv])}
+        _write(capsule / "repo-baseline.json", saved)
+        if baseline_manifest.is_file():
+            archive = baseline_dir / "historical" / (repo_file_digest(baseline_manifest) + ".json")
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            if not archive.exists():
+                shutil.copyfile(baseline_manifest, archive)
+        _write(baseline_manifest, saved)
+    manifest_id = artifact(capsule / "repo-baseline.json", "baseline-manifest", "baseline-manifest")
+    acceptance_id = None if baseline else artifact(capsule / "repo-baseline-acceptance.json", "baseline-acceptance", "baseline-acceptance")
+    candidate_logs = [directory / "candidate-quality.log"] + [directory / f"candidate-{index}.log" for index in range(policy["repo_min_performance_pairs"] + 1)]
     route_lines = "\n".join(path.read_text(errors="replace") for path in candidate_logs)
     dispatches = len(re.findall(r"MF_ROUTE_DISPATCH\s+w4=1\b", route_lines))
     fallbacks = len(re.findall(r"matmul not claimed", route_lines))
@@ -282,8 +343,9 @@ def _serving():
     observations = {"quality": {"repo_reference_artifact": reference_id, "repo_candidate_artifact": candidate_id},
                     "route": route,
                     "performance": {"repo_pairs": pairs, "repo_warmup_logs": warmup, "repo_baseline_backend": baseline_id,
+                                         "repo_baseline_manifest": manifest_id, "repo_baseline_acceptance": acceptance_id,
                                          "repo_argv": [str(arg) for arg in argv], "repo_model_artifacts": model_ids},
-                    "teardown": {"repo_lock_probe": probe_id, "repo_exit_codes": exits}}
+                    "teardown": {"repo_lock_probe": probe_id}}
     if check == "w4a16-route":
         parity = directory / "parity.json"
         if not parity.is_file():
@@ -291,6 +353,8 @@ def _serving():
         observations.update(json.loads(parity.read_text()))
         artifact(directory / "parity.log", "parity-log", "parity-log")
         artifact(directory / "parity.stderr", "parity-stderr", "parity-stderr")
+    observations["teardown"]["repo_execution_logs"] = [record["repo_id"] for record in artifacts
+        if record["repo_role"] in {"performance-log", "quality-log", "parity-log"}]
     binding = {"repo_check_id": check, "repo_run_id": run,
                "repo_policy_digest": repo_policy_digest(policy),
                "repo_head_revision": os.environ["METAFLUX_REPO_HEAD_REVISION"],
@@ -299,13 +363,6 @@ def _serving():
     raw_path = directory / "measurements.json"
     _write(raw_path, raw)
     raw_id = artifact(raw_path, "raw-result", "measurements")
-    if baseline:
-        saved = {"repo_input_identity": {"repo_client_digest": repo_file_digest(client), "repo_model_digests": [repo_file_digest(path) for path in models],
-                                          "repo_corpus_digest": repo_file_digest(corpus)},
-                 "repo_backend_path": str(baseline_module.relative_to(ROOT)), "repo_tokens_path": str(tokens.relative_to(ROOT)),
-                 "repo_reference_path": str(reference_file.relative_to(ROOT)), "repo_artifacts": artifacts,
-                 "repo_source_head": binding["repo_head_revision"]}
-        _write(baseline_manifest, saved)
     print(json.dumps({"repo_artifacts": artifacts, "repo_measurements": [{**binding, "repo_raw_artifact_id": raw_id}]}))
 
 

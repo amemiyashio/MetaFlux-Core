@@ -22,6 +22,34 @@ def digest(path: pathlib.Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+def _instrument_acceptance(source_dir: pathlib.Path) -> None:
+    """Expose the pinned client's actual server timing, without changing math."""
+    header = source_dir / "tools/cli/cli-context.h"
+    source = source_dir / "tools/cli/cli-context.cpp"
+    replacements = {
+        header: [("    double predicted_per_second = 0.0;",
+                  "    double predicted_per_second = 0.0;\n    int predicted_n = 0;\n    double predicted_ms = 0.0;")],
+        source: [("#include <algorithm>", "#include <algorithm>\n#include <cstdio>\n#include <cstdlib>"),
+                 ('            timings.predicted_per_second = t.value("predicted_per_second", 0.0);',
+                  '            timings.predicted_per_second = t.value("predicted_per_second", 0.0);\n'
+                  '            timings.predicted_n = t.value("predicted_n", 0);\n'
+                  '            timings.predicted_ms = t.value("predicted_ms", 0.0);'),
+                 ("        if (params.show_timings) {",
+                  '        if (std::getenv("MF_REPO_ACCEPTANCE_TIMING")) {\n'
+                  '            const json raw = {{"repo_generated_tokens", timings.predicted_n},\n'
+                  '                              {"repo_decode_elapsed_ms", timings.predicted_ms}};\n'
+                  '            std::fprintf(stderr, "\\nMF_REPO_TIMING %s\\n", raw.dump().c_str());\n'
+                  '        }\n\n        if (params.show_timings) {')],
+    }
+    for path, changes in replacements.items():
+        text = path.read_text()
+        for old, new in changes:
+            if text.count(old) != 1:
+                raise ValueError(f"pinned client telemetry anchor changed: {path}: {old}")
+            text = text.replace(old, new, 1)
+        path.write_text(text)
+
+
 def _find_cached_archive(expected: str, search_dirs: list[pathlib.Path]) -> pathlib.Path | None:
     for search_dir in search_dirs:
         for candidate in search_dir.glob("**/llama.cpp-pinned.tar.gz"):
@@ -31,6 +59,23 @@ def _find_cached_archive(expected: str, search_dirs: list[pathlib.Path]) -> path
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] in {"--cache-valid", "--record-cache"}:
+        manifest, client = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+        stamp = client / "repo-client-build.json"
+        try:
+            files = {p.name: digest(p) for p in sorted((client / "bin").iterdir()) if p.is_file()}
+            current = {"repo_manifest_digest": digest(manifest), "repo_telemetry_digest": digest(pathlib.Path(__file__)),
+                       "repo_build_recipe_digest": digest(pathlib.Path(__file__).with_name("build.sh")),
+                       "repo_nix_inputs": {str(p.relative_to(manifest.parent.parent)): digest(p) for p in sorted([
+                           manifest.parent.parent / "flake.nix", manifest.parent.parent / "flake.lock",
+                           *(manifest.parent.parent / "nix").rglob("*.nix")])},
+                       "repo_files": files}
+            if sys.argv[1] == "--record-cache":
+                stamp.write_text(json.dumps(current, sort_keys=True) + "\n")
+                return 0
+            return 0 if "llama-cli" in files and "llama-server" in files and json.loads(stamp.read_text()) == current else 1
+        except (OSError, ValueError):
+            return 1
     extract_all = "--extract-all" in sys.argv
     args = [a for a in sys.argv[1:] if a != "--extract-all"]
     if len(args) != 3:
@@ -70,6 +115,7 @@ def main() -> int:
                 if len(parts) > 1:
                     member.name = "/".join(parts[1:])
                     tar.extract(member, path=source_dir, filter="data")
+        _instrument_acceptance(source_dir)
         print(f"full client source materialized in {source_dir} from {manifest['installed_client']['commit']}")
         return 0
 

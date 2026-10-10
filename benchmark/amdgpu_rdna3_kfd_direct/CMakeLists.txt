@@ -542,6 +542,23 @@ target_link_libraries(
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark CXX)
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+foreach(operation oracle matrix selection)
+  add_test(
+    NAME metaflux.memory-bandwidth.${operation}
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_acceptance.py" ${operation}
+      --binary "$<TARGET_FILE:metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark>"
+      --module "${MEM_BW_DIRECT_STREAM_HSACO}"
+  )
+  set_tests_properties(metaflux.memory-bandwidth.${operation} PROPERTIES
+    LABELS "check:memory-bandwidth;amdgpu_rdna3_kfd_direct"
+    TIMEOUT 7000 RUN_SERIAL TRUE)
+endforeach()
+if(TARGET metaflux_serving_selection)
+  set_tests_properties(metaflux.memory-bandwidth.selection PROPERTIES
+    ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_ggml_backend>;METAFLUX_SELECTION_BINARY=$<TARGET_FILE:metaflux_serving_selection>")
+endif()
+
 add_executable(
   metaflux_amdgpu_rdna3_kfd_direct_breakthrough_benchmark
   breakthrough_benchmark.cpp
@@ -699,17 +716,9 @@ set_tests_properties(
     SKIP_RETURN_CODE 77
 )
 
-# The gfx1103 KFD path can fault on freshly allocated pages at the first
-# dispatch (driver page-instantiation race; see mem_bw_native_benchmark.cpp).
-# Retrying in a fresh process gets a fresh KFD context and recovers cleanly.
 add_test(
   NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_l2
-  COMMAND "${CMAKE_COMMAND}"
-    "-Dbinary=$<TARGET_FILE:metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark>"
-    "-Dhsaco=${MEM_BW_DIRECT_STREAM_HSACO}"
-    "-Dsection=l2"
-    "-Dattempts=3"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_retry.cmake"
+  COMMAND metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark "${MEM_BW_DIRECT_STREAM_HSACO}" l2
 )
 
 set_tests_properties(
@@ -722,12 +731,7 @@ set_tests_properties(
 
 add_test(
   NAME metaflux.benchmark.amdgpu_rdna3_kfd_direct.mem_bw_dram
-  COMMAND "${CMAKE_COMMAND}"
-    "-Dbinary=$<TARGET_FILE:metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark>"
-    "-Dhsaco=${MEM_BW_DIRECT_STREAM_HSACO}"
-    "-Dsection=dram"
-    "-Dattempts=3"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/mem_bw_retry.cmake"
+  COMMAND metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark "${MEM_BW_DIRECT_STREAM_HSACO}" dram
 )
 
 set_tests_properties(

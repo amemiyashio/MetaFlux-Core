@@ -34,4 +34,10 @@ uint64_t mf_queue_queued(void);
 uint64_t mf_queue_flushes(void);
 double mf_queue_wait_seconds(void);
 
+/* Opt-in acceptance probes; counters measure buffer memcpy and synchronous
+ * submit-to-completion calls, not physical DRAM traffic. */
+uint64_t mf_repo_measurement_start(void);
+void mf_repo_measurement_transfer(uint64_t started);
+void mf_repo_measurement_snapshot(uint64_t counters[2]);
+
 #endif /* METAFLUX_LLAMA_QUEUE_H */

@@ -125,8 +125,10 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         candidate_plan = deepcopy(plan)
         for task_id in affected:
             task = next((item for item in candidate_plan["repo_tasks"] if item["repo_id"] == task_id), None)
-            if task and task.get("repo_status") == "delivered":
+            if task and task.get("repo_status") in {"delivered", "blocked"}:
                 repo_transition_task(candidate_plan, repo_task_id=task_id, repo_status="ready", repo_reason="replan")
+        # Reopening the affected chain belongs to this one atomic replan.
+        candidate_plan["repo_plan_revision"] = old_revision
         try:
             apply_repo_plan_patch(candidate_plan, patch)
         except RepoPlanError as error:

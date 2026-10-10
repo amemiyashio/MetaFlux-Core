@@ -442,13 +442,17 @@ static void metaflux_buffer_memset(ggml_backend_buffer_t buffer, struct ggml_ten
 static void metaflux_buffer_set(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
                                 size_t offset, size_t size) {
     (void) buffer;
+    const uint64_t started = mf_repo_measurement_start();
     memcpy((char *) tensor->data + offset, data, size);
+    mf_repo_measurement_transfer(started);
 }
 
 static void metaflux_buffer_get(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
                                 size_t offset, size_t size) {
     (void) buffer;
+    const uint64_t started = mf_repo_measurement_start();
     memcpy(data, (const char *) tensor->data + offset, size);
+    mf_repo_measurement_transfer(started);
 }
 
 static void metaflux_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
