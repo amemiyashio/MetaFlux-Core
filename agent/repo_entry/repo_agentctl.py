@@ -26,6 +26,7 @@ from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writabl
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
 from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_scheduler_plan import repo_scheduler_decompose
+from agent.repo_engine.repo_scheduler_support import repo_task_contract_digest
 from agent.repo_engine.repo_executor import execute_repo_attempt
 from agent.repo_engine.repo_integrator import RepoIntegrator
 from agent.repo_engine.repo_project_view import load_repo_goal_objective, repo_accepted_root_tasks
@@ -79,6 +80,23 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         and (task.get("repo_task_kind") == "coordination" or not task.get("repo_candidate_group_id"))
     ]
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
+    latest_checked = {}
+    for attempt in scheduler_view["repo_attempts"]:
+        if attempt.get("repo_evidence_digest"):
+            latest_checked.setdefault(attempt["repo_task_id"], attempt)
+    blockers = []
+    for task in tasks:
+        attempt = latest_checked.get(task["repo_id"])
+        if (not attempt or task.get("repo_candidate_group_id") or task.get("repo_status") == "delivered"
+                or attempt.get("repo_acceptance_passed") or not attempt.get("repo_blocking_findings")
+                or attempt.get("repo_contract_digest") != repo_task_contract_digest(root, task)):
+            continue
+        try:
+            evidence_path = (Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json").resolve().relative_to(root.resolve())
+            location = str(evidence_path)
+        except ValueError:
+            location = "invalid repository worktree; inspect scheduler diagnostics"
+        blockers.append(f"{task['repo_id']}: acceptance failed with {attempt['repo_blocking_findings']} blocking findings; evidence: {location}")
     ready = list(plan_view.get("repo_ready_tasks", []))
     decomposition_required = list(plan_view.get("repo_decomposition_required", []))
     integration_ready = any(task.get("repo_status") == "checking" and task.get("repo_task_kind") == "coordination" for task in tasks)
@@ -103,12 +121,14 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         "repo_status": "blocked" if blocked else ("delivered" if roots and len(delivered) == len(roots) else "ready"),
         "repo_next_action": next_action,
         "repo_objective": objective,
+        "repo_blockers": blockers,
         "repo_project_view": {
             "repo_goal": objective,
             "repo_acceptance_progress": {"repo_required": len(conditions), "repo_passed": sum(item["repo_status"] == "passed" for item in conditions), "repo_conditions": conditions},
             "repo_delivered_blocks": delivered,
             "repo_active_product_tasks": active,
             "repo_blocked_product_tasks": blocked,
+            "repo_blockers": blockers,
             "repo_next_project_action": next_action,
         },
         "repo_plan": plan_view,

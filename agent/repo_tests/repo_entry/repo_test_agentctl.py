@@ -60,6 +60,36 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(document["repo_next_action"], "run")
         self.assertEqual(document["repo_project_view"]["repo_active_product_tasks"], [])
 
+    def test_failed_acceptance_stays_visible_after_requeue_and_clears_after_recheck(self) -> None:
+        self.configure_delivery()
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            code, failed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf",
+                                       "--repo-execute", "--repo-check", "leaf:python3 -c 'raise SystemExit(1)'")
+            self.assertEqual(code, 0, failed)
+            self.assertEqual(failed["repo_status"], "ready")
+            code, view = self.invoke("inspect")
+            self.assertEqual(code, 0, view)
+            self.assertIn("leaf: acceptance failed", view["repo_blockers"][0])
+            self.assertEqual(view["repo_project_view"]["repo_blockers"], view["repo_blockers"])
+            self.assertEqual(view["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
+            code, checked = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf",
+                                        "--repo-execute", "--repo-check", "leaf:python3 -c pass")
+            self.assertEqual(checked["repo_status"], "delivered", checked)
+            code, view = self.invoke("inspect")
+            self.assertEqual(view["repo_blockers"], [])
+            self.assertEqual(view["repo_project_view"]["repo_acceptance_progress"]["repo_passed"], 0)
+
+    def test_old_contract_findings_do_not_block_replanned_acceptance(self) -> None:
+        self.configure_delivery()
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf",
+                        "--repo-execute", "--repo-check", "leaf:python3 -c 'raise SystemExit(1)'")
+        self.assertTrue(self.invoke("inspect")[1]["repo_blockers"])
+        patch_value = {"repo_parent_task_id": "parent", "repo_update_tasks": [{"repo_id": "leaf", "repo_validation_revision": 2}]}
+        code, replanned = self.invoke("replan", "--repo-patch", json.dumps(patch_value))
+        self.assertEqual(code, 0, replanned)
+        self.assertEqual(self.invoke("inspect")[1]["repo_blockers"], [])
+
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
     def test_planner_failure_is_persisted_and_recoverable(self, run_planner) -> None:
         self.configure_delivery()
