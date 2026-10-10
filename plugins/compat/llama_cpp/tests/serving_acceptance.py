@@ -212,7 +212,8 @@ def _serving():
     model_ids = [inputs["model"]] + [artifact(path, "model", f"model-{index}") for index, path in enumerate(models[1:], 1)]
     env = dict(os.environ)
     env.update(GGML_BACKEND_PATH=str(module), MF_REPO_ROUTE_TRACE="1", MF_METAFLUX_WEIGHTS="w4",
-               METAFLUX_CLIENT_DIR=str(client.parent), MF_REPO_ACCEPTANCE_TIMING="1", LD_LIBRARY_PATH=str(client.parent))
+               METAFLUX_CLIENT_DIR=str(client.parent), MF_REPO_ACCEPTANCE_TIMING="1",
+               LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(client.parent), env.get("LD_LIBRARY_PATH")))))
     pairs, warmup = [], []
     with _gpu_lock():
         if baseline:
