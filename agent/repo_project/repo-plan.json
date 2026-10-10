@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 107,
+  "repo_plan_revision": 108,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -57,7 +57,15 @@
         "CMakePresets.json",
         "plugins/compat/llama_cpp/build.sh",
         "plugins/compat/llama_cpp/materialize_client_headers.py",
-        "toolchains/llama-cpp-client-1.json"
+        "toolchains/llama-cpp-client-1.json",
+        "benchmark/amdgpu_rdna3_kfd_direct/",
+        "benchmark/run_benchmark.py",
+        "benchmark/README.md",
+        "benchmark/CMakeLists.txt",
+        "plugins/backend/amd/direct/rdna3/src/memory.cpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "README.md"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "implementing",
@@ -134,7 +142,7 @@
         }
       ],
       "repo_depends_on": [
-        "task-w4a16-route"
+        "task-bandwidth-maximize"
       ],
       "repo_description": "The current ggml GLU path dispatches glu_silu_mul_f32 and is not proof of whole-FFN fusion. Inspect graph traversal and quantized weights, match supported gate/up/SiLU/down patterns, and integrate a kernel matching the actual layout. Preserve graph order, aliases and unsupported patterns; validate reference parity, stock-client generation and eliminated intermediate DRAM traffic by trace/measurement. Register check:swiglu-fusion. Serialize after W4 because graph, packing, kernel blob and test registration files are shared.",
       "repo_id": "task-swiglu-fusion",
@@ -217,7 +225,8 @@
     },
     {
       "repo_acceptance": [
-        "check:serving-qualification"
+        "check:serving-qualification",
+        "check:memory-bandwidth"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -234,12 +243,26 @@
           "repo_id": "serving-qualification",
           "repo_optional": false,
           "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "memory-bandwidth",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "memory-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
         }
       ],
       "repo_depends_on": [
         "task-aql-chain"
       ],
-      "repo_description": "Use the pinned baseline client/model/workload on real Radeon 780M, rerun operator and whole-graph correctness, long generation, repeated steady-state performance, fallback/dispatch audit and resource teardown. Separate load/packing/prefill from decode timing. Register check:serving-qualification that fails missing hardware, missing inputs, skipped checks, incorrect output or decode <=50 tokens/s. Capture exact HEAD, command, model/client hashes, device and environment identities plus raw results and comparison; the parent reruns this check after integration. Release remains deferred.",
+      "repo_description": "Use the pinned baseline client/model/workload on real Radeon 780M, rerun operator and whole-graph correctness, long generation, repeated steady-state performance, fallback/dispatch audit and resource teardown. Separate load/packing/prefill from decode timing. Register check:serving-qualification that fails missing hardware, missing inputs, skipped checks, incorrect output or decode <=50 tokens/s. Capture exact HEAD, command, model/client hashes, device and environment identities plus raw results and comparison; the parent reruns this check after integration. Release remains deferred. Rerun check:memory-bandwidth on the final integrated client/backend tree, preserving the measured cache-aware path and the distinction between physical, cache and equivalent traffic. The serving-qualification aggregate must rerun this bandwidth check so parent integration verifies it too.",
       "repo_id": "task-serving-qualification",
       "repo_outcome": "The exact integrated stock-client pipeline passes real-device correctness and sustained decode >50 tokens/s.",
       "repo_owner": "compatibility",
@@ -305,6 +328,84 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests"
+    },
+    {
+      "repo_acceptance": [
+        "check:memory-bandwidth",
+        "check:w4a16-route"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "memory-bandwidth",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "memory-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "w4a16-route",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "w4a16-route",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        }
+      ],
+      "repo_depends_on": [
+        "task-serving-baseline",
+        "task-w4a16-route"
+      ],
+      "repo_description": "FIRST REMAINING PRODUCT TASK, before SwiGLU fusion and AQL batching. Start from the delivered serving baseline and W4A16 commit. Ignored cache-audit and bandwidth-audit reports are diagnostic leads, not accepted product evidence. 1. Establish trustworthy measurement: record actual CPU/GPU identity, CPU L1/L2/L3 and GPU L2 capacities, configured memory data rate/channel width when readable, exact backend/build/HSACO/Flake hashes and observed clock/power conditions. Keep host sysfs read-only and use existing approved execution settings. Missing counters, memory rate or locked clocks must be explicit; omit unsupported saturation claims. 2. Repair the read oracle in mem_bw_direct_stream.cl: use non-degenerate inputs, reduce all workitems, verify the full measured set and prove corruption outside lane zero is detected. Verify repeated-read and triad outputs, prevent loop/load elimination, and account for CPU submission/fence overhead. Save every raw latency sample; report all-sample p50 and spread separately from optimistic topMed/peak. Retain failed runs and retries instead of suppressing their output in mem_bw_retry.cmake. 3. Register check:memory-bandwidth in the bench preset for CPU L1/L2/L3/DRAM controls and GPU read/write/copy/triad across shared-host and coarse pools. Include 256/512 KiB and 1/2/4/8/32 MiB read sets, and 64/128 MiB physical streaming; triad residency is three buffers. Compare identical kernels, geometry and workloads, record actual allocation-region/coherence properties, and reject silent placement fallback. Distinguish logical cache traffic, estimated operand traffic, FP16-equivalent traffic and measured physical traffic. Hardware counters are required for actual DRAM-byte or exclusive L2-hit assertions; their absence must not masquerade as such measurement. 4. Inspect ggml_metaflux_backend.c, metaflux_matmul.c and kfd_driver_bridge.c. The real client maps host tensor arenas; the daemon already has MF_AMD_OPERAND_PLACEMENT. Optimize the client using measured reuse: compare shared-host, persistent coarse operands and GPU staging including transfer cost; sweep bounded tile/workgroup/unroll/prefetch variants. Do not assume streaming W4/GEMV weights fit L2. Preserve CPU-retained operators, ownership, aliases, visibility and resource lifetime; regress the daemon if shared APIs change. CPU cache measurements are controls, not GPU-bandwidth evidence. 5. Warm up once and run at least five alternating baseline/candidate pairs on the same pinned client/model/tokens and decode/prefill workload under the repository GPU lock. Select the best correct placement/kernel for each representative workload, include staging and synchronization in net timing, and require the selected median within 3% of the best independently remeasured valid configuration in the recorded bounded sweep. Preserve client throughput ratio >=0.97, perplexity ratio <=1.03 on the fixed >=8192 prediction-token corpus, GEMV/Split-K mixed error <=1e-4, WMMA error <=5e-3 and zero undeclared fallback. Reject nonfinite values, missing samples and unbound artifacts. 6. Deliver optimized client/backend code with automated checks, exact-tree raw evidence, comparison results and remaining bottlenecks. Correct README/benchmark claims: GPU-cache throughput is not physical DRAM bandwidth or token throughput. An rc=0, a TB/s microbenchmark or equivalent-byte estimate alone does not satisfy acceptance; >50 tokens/s stays final parent qualification. Tests and generated data/locks stay in agent/agent_tmp/ or repository tmp/ through the write hook and rocm Nix shell. Downstream tasks inherit the verified commit and rerun bandwidth/regression checks in final integration.",
+      "repo_id": "task-bandwidth-maximize",
+      "repo_outcome": "A verified cache-aware direct-client memory path using the best measured correct placement and kernel configuration, with truthful CPU/GPU/DRAM metrics and no quality or throughput regression.",
+      "repo_owner": "backend",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 110,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/amdgpu_rdna3_kfd_direct/",
+        "benchmark/run_benchmark.py",
+        "benchmark/README.md",
+        "benchmark/CMakeLists.txt",
+        "benchmark/serving/",
+        "plugins/backend/amd/direct/rdna3/src/memory.cpp",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp",
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/README.md",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.hpp",
+        "services/metafluxd/tests/",
+        "services/metafluxd/CMakeLists.txt",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "CMakePresets.json",
+        "README.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Maximize verified memory bandwidth utilization in the actual client route"
     }
   ],
   "repo_work_item": "work-item-high-throughput-serving-0001"

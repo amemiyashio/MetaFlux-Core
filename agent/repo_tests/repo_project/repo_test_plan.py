@@ -30,6 +30,7 @@ class RepoPlanTests(unittest.TestCase):
             "goal-serving",
             "task-serving-baseline",
             "task-w4a16-route",
+            "task-bandwidth-maximize",
             "task-swiglu-fusion",
             "task-aql-chain",
             "task-serving-qualification",
@@ -43,7 +44,19 @@ class RepoPlanTests(unittest.TestCase):
         self.assertIn("plugins/compat/llama_cpp/src/", tasks["task-w4a16-route"]["repo_scope"])
         self.assertNotIn("runtime/", tasks["task-w4a16-route"]["repo_scope"])
         self.assertEqual(tasks["task-w4a16-route"]["repo_depends_on"], ["task-serving-baseline"])
-        self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-w4a16-route"])
+        bandwidth = tasks["task-bandwidth-maximize"]
+        self.assertEqual(bandwidth["repo_depends_on"], ["task-serving-baseline", "task-w4a16-route"])
+        self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-bandwidth-maximize"])
+        self.assertGreater(bandwidth["repo_priority"], tasks["task-serving-baseline"]["repo_priority"])
+        self.assertEqual(bandwidth["repo_shell_profile"], "rocm")
+        self.assertEqual(bandwidth["repo_acceptance"], ["check:memory-bandwidth", "check:w4a16-route"])
+        self.assertIn("check:memory-bandwidth", tasks["task-serving-qualification"]["repo_acceptance"])
+        # Completed prerequisites expose bandwidth first; later leaves wait for it.
+        progressed = copy.deepcopy(self.plan)
+        for item in progressed["repo_tasks"]:
+            if item["repo_id"] in bandwidth["repo_depends_on"]:
+                item["repo_status"] = "delivered"
+        self.assertEqual(repo_plan_view(progressed)["repo_ready_tasks"], ["task-bandwidth-maximize"])
         self.assertEqual(tasks["task-serving-baseline"]["repo_priority"], 100)
         root = Path(__file__).resolve().parents[3]
         queue_paths = tasks["task-aql-chain"]["repo_scope"]
