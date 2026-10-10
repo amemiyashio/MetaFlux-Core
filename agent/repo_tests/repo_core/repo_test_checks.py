@@ -48,6 +48,21 @@ class RepoAutomaticCheckTests(unittest.TestCase):
                 checks = resolve_repo_task_checks({"repo_acceptance": ["check:unit"], **values})
                 self.assertEqual(checks[0].repo_argv[-1], expected)
 
+    def test_automatic_rebinding_preserves_declared_timeout(self):
+        task = {"repo_risk": "release", "repo_acceptance": ["check:memory-bandwidth"],
+                "repo_checks": [{"repo_id": "memory-bandwidth", "repo_timeout_seconds": 15000,
+                                 "repo_optional": True,
+                                 "repo_argv": ["python3", "-B", "agent/repo_entry/repo_checkctl.py",
+                                               "--repo-check-id", "memory-bandwidth", "--repo-preset", "dev"]}]}
+        check, = resolve_repo_task_checks(task)
+        self.assertEqual(check.repo_timeout_seconds, 15000)
+        self.assertEqual(check.repo_argv[-1], "release")
+        self.assertFalse(check.repo_optional)
+
+    def test_bandwidth_default_covers_full_confirmation(self):
+        check, = resolve_repo_task_checks({"repo_acceptance": ["check:memory-bandwidth"]})
+        self.assertEqual(check.repo_timeout_seconds, 14400)
+
     def test_explicit_checks_preserved_and_partial_coverage_filled(self):
         checks = resolve_repo_task_checks({"repo_acceptance": ["check:unit", "check:integration"],
             "repo_checks": [{"repo_id": "unit", "repo_argv": ["python3", "tests/unit.py"], "repo_optional": True}]})

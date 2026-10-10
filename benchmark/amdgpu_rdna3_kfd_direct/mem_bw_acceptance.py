@@ -136,7 +136,8 @@ def collect(args):
                                     {"METAFLUX_REPO_CONFIGURATION_ID": name, "METAFLUX_REPO_WORKLOAD_ID": workload,
                                      "METAFLUX_REPO_SAMPLE_PHASE": phase, "MF_REPO_ROUND_ID": str(round_id), "MF_REPO_ORDER": str(order),
                                      "GGML_BACKEND_PATH": str(module), "METAFLUX_CLIENT_DIR": str(client.parent),
-                                     "LD_LIBRARY_PATH": str(client.parent), "MF_METAFLUX_WEIGHTS": "w4", "MF_METAFLUX_ASYNC": "0",
+                                     "LD_LIBRARY_PATH": os.pathsep.join(filter(None, (str(client.parent), os.environ.get("LD_LIBRARY_PATH")))),
+                                     "MF_METAFLUX_WEIGHTS": "w4", "MF_METAFLUX_ASYNC": "0",
                                      "MF_REPO_MEMORY_TIMING": "1", "MF_REPO_ROUTE_TRACE": "1"})
                                 matches = re.findall(r"^MF_REPO_SELECTION (\{[^\n]+\})$", text, re.MULTILINE)
                                 if len(matches) != 1:

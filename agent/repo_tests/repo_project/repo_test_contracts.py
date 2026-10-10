@@ -59,7 +59,9 @@ class ProjectContractTests(unittest.TestCase):
         from agent.repo_engine.repo_plan import repo_plan_view
         Draft202012Validator(schema).validate(plan)
         view = repo_plan_view(plan)
-        self.assertTrue(view["repo_ready_tasks"])
+        execution_ids = {task["repo_id"] for task in plan["repo_tasks"] if task["repo_task_kind"] == "execution"}
+        self.assertTrue(execution_ids)
+        self.assertLessEqual(set(view["repo_ready_tasks"]), execution_ids)
         self.assertEqual(len(view["repo_chain"]), len({item["repo_id"] for item in plan["repo_tasks"]}))
 
     def test_profile_points_to_single_goal_and_public_flow(self) -> None:

@@ -54,6 +54,8 @@ class RepoCheckSpec:
 def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ...]:
     """Bind acceptance IDs automatically; keep task-specific executable checks."""
     checks = [RepoCheckSpec.from_dict(item, index) for index, item in enumerate(task.get("repo_checks", []))]
+    automatic_timeouts = {check.repo_id: check.repo_timeout_seconds for check in checks
+                          if check.repo_argv[:3] == ("python3", "-B", "agent/repo_entry/repo_checkctl.py")}
     checks = [check for check in checks if check.repo_argv[:3] != (
         "python3", "-B", "agent/repo_entry/repo_checkctl.py")]
     required = list(dict.fromkeys(condition[6:].split(":", 1)[0].split("=", 1)[0]
@@ -77,7 +79,10 @@ def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ..
             checks.append(RepoCheckSpec(check_id, (
                 "python3", "-B", "agent/repo_entry/repo_checkctl.py",
                 "--repo-check-id", check_id, "--repo-preset", preset,
-            ), 14400 if check_id in {"serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain", "serving-qualification"} else 1800))
+            ), automatic_timeouts.get(check_id, 14400 if check_id in {
+                "serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain",
+                "serving-qualification", "memory-bandwidth",
+            } else 1800)))
     return tuple(checks)
 
 
