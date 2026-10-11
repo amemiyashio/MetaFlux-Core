@@ -406,6 +406,10 @@ int main(int argc, char ** argv) {
         all_ok = false;
     }
 
+    /* Cover a complete prefill tile and the non-full stripe in the WMMA grid. */
+    if (!test_w4_matmul(backend, buft, 128, 2176, 256, GGML_TYPE_Q4_0, 5e-3f,
+                       "Full prefill tile with stripe tail", "prefill-128-stripe-tail")) all_ok = false;
+
     signed_pattern = true;
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Signed inputs", "signed")) all_ok = false;
     act_multiplier = 1e-6f;

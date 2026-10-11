@@ -87,6 +87,7 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> predicted;
     int vocabulary_size = llama_vocab_n_tokens(vocab);
     for (size_t start = 0; start + 512 <= tokens.size(); start += 512) {
+        std::cerr << "quality block " << start / 512 + 1 << "/" << tokens.size() / 512 << " started" << std::endl;
         llama_memory_clear(llama_get_memory(ctx), true);
         auto batch = llama_batch_init(512, 0, 1);
         batch.n_tokens = 512;
@@ -123,6 +124,7 @@ int main(int argc, char ** argv) {
             nll.push_back(value); predicted.push_back(token);
         }
         llama_batch_free(batch);
+        std::cerr << "quality block " << start / 512 + 1 << " completed, predicted tokens=" << nll.size() << std::endl;
     }
     llama_free(ctx); llama_model_free(model); llama_backend_free();
     std::ofstream output(argv[4]);

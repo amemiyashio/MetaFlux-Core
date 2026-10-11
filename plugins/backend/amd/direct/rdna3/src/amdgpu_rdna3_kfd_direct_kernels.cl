@@ -1668,7 +1668,6 @@ void gemm_wmma_w4a16_128_core(
     const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
     const uint b_sub_col = lane & 15;
     const uint ktiles = k / BK128;
-    const uint lds_b_base = (uint)(uintptr_t)&lds_b[warp_n + b_sub_col];
 
     for (uint t = 0; t < ktiles; ++t) {
         #pragma unroll
@@ -1715,7 +1714,7 @@ void gemm_wmma_w4a16_128_core(
             }
         }
 
-        __asm__ volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+        barrier(CLK_LOCAL_MEM_FENCE);
 
         // kf = 0
         {
@@ -1725,56 +1724,15 @@ void gemm_wmma_w4a16_128_core(
                 const uint r = warp_m + i * 16 + a_sub_row;
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0]);
             }
-            uint8 b_reg[2];
-            __asm__ volatile (
-                "ds_load_u16_d16 %0, %16 offset:0\n"
-                "ds_load_u16_d16 %1, %16 offset:544\n"
-                "ds_load_u16_d16 %2, %16 offset:1088\n"
-                "ds_load_u16_d16 %3, %16 offset:1632\n"
-                "ds_load_u16_d16 %4, %16 offset:2176\n"
-                "ds_load_u16_d16 %5, %16 offset:2720\n"
-                "ds_load_u16_d16 %6, %16 offset:3264\n"
-                "ds_load_u16_d16 %7, %16 offset:3808\n"
-                "ds_load_u16_d16 %8, %16 offset:32\n"
-                "ds_load_u16_d16 %9, %16 offset:576\n"
-                "ds_load_u16_d16 %10, %16 offset:1120\n"
-                "ds_load_u16_d16 %11, %16 offset:1664\n"
-                "ds_load_u16_d16 %12, %16 offset:2208\n"
-                "ds_load_u16_d16 %13, %16 offset:2752\n"
-                "ds_load_u16_d16 %14, %16 offset:3296\n"
-                "ds_load_u16_d16 %15, %16 offset:3840\n"
-                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
-                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
-                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
-                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b_base)
-            );
-            __asm__ volatile (
-                "ds_load_u16_d16_hi %0, %16 offset:272\n"
-                "ds_load_u16_d16_hi %1, %16 offset:816\n"
-                "ds_load_u16_d16_hi %2, %16 offset:1360\n"
-                "ds_load_u16_d16_hi %3, %16 offset:1904\n"
-                "ds_load_u16_d16_hi %4, %16 offset:2448\n"
-                "ds_load_u16_d16_hi %5, %16 offset:2992\n"
-                "ds_load_u16_d16_hi %6, %16 offset:3536\n"
-                "ds_load_u16_d16_hi %7, %16 offset:4080\n"
-                "ds_load_u16_d16_hi %8, %16 offset:304\n"
-                "ds_load_u16_d16_hi %9, %16 offset:848\n"
-                "ds_load_u16_d16_hi %10, %16 offset:1392\n"
-                "ds_load_u16_d16_hi %11, %16 offset:1936\n"
-                "ds_load_u16_d16_hi %12, %16 offset:2480\n"
-                "ds_load_u16_d16_hi %13, %16 offset:3024\n"
-                "ds_load_u16_d16_hi %14, %16 offset:3568\n"
-                "ds_load_u16_d16_hi %15, %16 offset:4112\n"
-                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
-                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
-                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
-                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
-                : "v"(lds_b_base)
-            );
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                short16 b_frag = as_short16(b_reg[j]);
+                /* Typed LDS loads let the compiler track asynchronous reads
+                 * and their register dependencies before each WMMA consumes them. */
+                short16 b_frag;
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    b_frag[r] = lds_b[(0 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
+                }
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     __asm__ volatile (
@@ -1794,56 +1752,15 @@ void gemm_wmma_w4a16_128_core(
                 const uint r = warp_m + i * 16 + a_sub_row;
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16]);
             }
-            uint8 b_reg[2];
-            __asm__ volatile (
-                "ds_load_u16_d16 %0, %16 offset:4352\n"
-                "ds_load_u16_d16 %1, %16 offset:4896\n"
-                "ds_load_u16_d16 %2, %16 offset:5440\n"
-                "ds_load_u16_d16 %3, %16 offset:5984\n"
-                "ds_load_u16_d16 %4, %16 offset:6528\n"
-                "ds_load_u16_d16 %5, %16 offset:7072\n"
-                "ds_load_u16_d16 %6, %16 offset:7616\n"
-                "ds_load_u16_d16 %7, %16 offset:8160\n"
-                "ds_load_u16_d16 %8, %16 offset:4384\n"
-                "ds_load_u16_d16 %9, %16 offset:4928\n"
-                "ds_load_u16_d16 %10, %16 offset:5472\n"
-                "ds_load_u16_d16 %11, %16 offset:6016\n"
-                "ds_load_u16_d16 %12, %16 offset:6560\n"
-                "ds_load_u16_d16 %13, %16 offset:7104\n"
-                "ds_load_u16_d16 %14, %16 offset:7648\n"
-                "ds_load_u16_d16 %15, %16 offset:8192\n"
-                : "=v"(b_reg[0].s0), "=v"(b_reg[0].s1), "=v"(b_reg[0].s2), "=v"(b_reg[0].s3),
-                  "=v"(b_reg[0].s4), "=v"(b_reg[0].s5), "=v"(b_reg[0].s6), "=v"(b_reg[0].s7),
-                  "=v"(b_reg[1].s0), "=v"(b_reg[1].s1), "=v"(b_reg[1].s2), "=v"(b_reg[1].s3),
-                  "=v"(b_reg[1].s4), "=v"(b_reg[1].s5), "=v"(b_reg[1].s6), "=v"(b_reg[1].s7)
-                : "v"(lds_b_base)
-            );
-            __asm__ volatile (
-                "ds_load_u16_d16_hi %0, %16 offset:4624\n"
-                "ds_load_u16_d16_hi %1, %16 offset:5168\n"
-                "ds_load_u16_d16_hi %2, %16 offset:5712\n"
-                "ds_load_u16_d16_hi %3, %16 offset:6256\n"
-                "ds_load_u16_d16_hi %4, %16 offset:6800\n"
-                "ds_load_u16_d16_hi %5, %16 offset:7344\n"
-                "ds_load_u16_d16_hi %6, %16 offset:7888\n"
-                "ds_load_u16_d16_hi %7, %16 offset:8432\n"
-                "ds_load_u16_d16_hi %8, %16 offset:4656\n"
-                "ds_load_u16_d16_hi %9, %16 offset:5200\n"
-                "ds_load_u16_d16_hi %10, %16 offset:5744\n"
-                "ds_load_u16_d16_hi %11, %16 offset:6288\n"
-                "ds_load_u16_d16_hi %12, %16 offset:6832\n"
-                "ds_load_u16_d16_hi %13, %16 offset:7376\n"
-                "ds_load_u16_d16_hi %14, %16 offset:7920\n"
-                "ds_load_u16_d16_hi %15, %16 offset:8464\n"
-                : "+v"(b_reg[0].s0), "+v"(b_reg[0].s1), "+v"(b_reg[0].s2), "+v"(b_reg[0].s3),
-                  "+v"(b_reg[0].s4), "+v"(b_reg[0].s5), "+v"(b_reg[0].s6), "+v"(b_reg[0].s7),
-                  "+v"(b_reg[1].s0), "+v"(b_reg[1].s1), "+v"(b_reg[1].s2), "+v"(b_reg[1].s3),
-                  "+v"(b_reg[1].s4), "+v"(b_reg[1].s5), "+v"(b_reg[1].s6), "+v"(b_reg[1].s7)
-                : "v"(lds_b_base)
-            );
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                short16 b_frag = as_short16(b_reg[j]);
+                /* Typed LDS loads let the compiler track asynchronous reads
+                 * and their register dependencies before each WMMA consumes them. */
+                short16 b_frag;
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    b_frag[r] = lds_b[(16 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
+                }
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     __asm__ volatile (
@@ -1854,7 +1771,7 @@ void gemm_wmma_w4a16_128_core(
                 }
             }
         }
-        __asm__ volatile("s_barrier" ::: "memory");
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     #pragma unroll
@@ -2885,9 +2802,8 @@ void rope_neox_f32(
 // key's dot product once and keeps the scores in local memory, the maximum and
 // the sum are reduced across the workgroup, and the value pass then walks the
 // keys once per output element. A key the mask marks as excluded scores minus
-// infinity and therefore contributes nothing. The value accumulator is rounded
-// to f16 after every step, which is what the stock implementation does for an
-// f16 cache.
+// infinity and therefore contributes nothing. Values from the f16 cache accumulate
+// in f32, matching the precision accepted by the backend contract.
 #define MFA_MAX_KV 4096U
 #define MFA_RED 256U
 #define MFA_RED_PER_KEY 8U
