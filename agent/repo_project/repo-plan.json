@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 224,
+  "repo_plan_revision": 227,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -118,7 +118,7 @@
         "benchmark/serving/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
       "repo_validation_revision": 3
