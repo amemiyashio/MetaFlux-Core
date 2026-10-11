@@ -486,8 +486,12 @@ typedef struct RegisteredRange {
 #define MAX_REGISTERED_RANGES 1024
 static RegisteredRange s_registered[MAX_REGISTERED_RANGES];
 static size_t s_registered_count = 0;
+#define MAX_FRESH_LOCKS 64U
+static void* s_fresh_lock_bases[MAX_FRESH_LOCKS];
+static size_t s_fresh_lock_count;
 
 static void release_host_ranges(void) {
+  mf_kfd_bridge_release_fresh();
   for (size_t i = 0; i < s_registered_count; ++i) {
     (void)s_fn.memory_unlock(s_registered[i].lock_base);
   }
@@ -517,8 +521,24 @@ int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
       locked == NULL) {
     return -1;
   }
+  if (s_fresh_lock_count == MAX_FRESH_LOCKS) {
+    (void)s_fn.memory_unlock((void*)base);
+    return -1;
+  }
+  s_fresh_lock_bases[s_fresh_lock_count++] = (void*)base;
   *out_gpu_va = (uint64_t)(uintptr_t)locked + offset;
   return 0;
+}
+
+void mf_kfd_bridge_release_fresh(void) {
+  if (s_fn.memory_unlock == NULL) {
+    s_fresh_lock_count = 0;
+    return;
+  }
+  for (size_t i = 0; i < s_fresh_lock_count; ++i) {
+    (void)s_fn.memory_unlock(s_fresh_lock_bases[i]);
+  }
+  s_fresh_lock_count = 0;
 }
 
 int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {

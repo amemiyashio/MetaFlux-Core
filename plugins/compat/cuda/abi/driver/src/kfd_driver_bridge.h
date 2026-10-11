@@ -29,6 +29,8 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
 
 /* Locks the range fresh, bypassing the cache (diagnostic) */
 int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va);
+/* Releases temporary host mappings created by lock_fresh after a fence. */
+void mf_kfd_bridge_release_fresh(void);
 
 /* Kernel object symbol resolution */
 uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name);

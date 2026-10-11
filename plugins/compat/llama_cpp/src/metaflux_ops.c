@@ -15,7 +15,6 @@
  */
 
 #include "metaflux_ops.h"
-#include "ggml-backend.h"
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
@@ -54,23 +53,6 @@ static uint64_t mf_hash_bytes(const void * data, size_t bytes) {
 static uint64_t g_attn_hash_k_before;
 static uint64_t g_attn_hash_v_before;
 static uint64_t g_attn_hash_q_before;
-
-/* Register the complete backing allocation for a tensor view. KV tensors expose
- * a growing logical length while their buffer is fixed; mapping only
- * ggml_nbytes(view) forces an unlock/relock on every decode step and can leave
- * the queue with a stale page mapping. */
-static size_t mf_tensor_mapping_bytes(const struct ggml_tensor * tensor) {
-    if (tensor == NULL || tensor->buffer == NULL || tensor->data == NULL) {
-        return 0;
-    }
-    const uintptr_t base = (uintptr_t)ggml_backend_buffer_get_base(tensor->buffer);
-    const uintptr_t data = (uintptr_t)tensor->data;
-    const size_t capacity = ggml_backend_buffer_get_size(tensor->buffer);
-    if (data < base || data - base >= capacity) {
-        return 0;
-    }
-    return capacity - (size_t)(data - base);
-}
 
 static float mf_op_param_f32(const struct ggml_tensor * node, int index) {
     float value = 0.0f;
@@ -378,27 +360,17 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
      * pass per long generation, which then poisons the cache for the rest of
      * that conversation. The storage size is fixed at allocation, so the
      * pointer-keyed cache holds one mapping per tensor for the process's life. */
-    static int fresh_locks = -1;
-    if (fresh_locks < 0) {
-        const char * value = getenv("MF_ATTN_FRESH_LOCKS");
-        fresh_locks = (value != NULL) ? atoi(value) : 0;
-    }
-    int (*const pin)(void *, size_t, uint64_t *) =
-        fresh_locks ? mf_kfd_bridge_lock_fresh : mf_kfd_bridge_register_host_range;
-    const size_t out_bytes = mf_tensor_mapping_bytes(node);
-    const size_t q_bytes = mf_tensor_mapping_bytes(q);
-    const size_t k_bytes = mf_tensor_mapping_bytes(k);
-    const size_t v_bytes = mf_tensor_mapping_bytes(v);
-    if (out_bytes == 0 || q_bytes == 0 || k_bytes == 0 || v_bytes == 0 ||
-        pin(node->data, out_bytes, &out_va) != 0 ||
-        pin(q->data, q_bytes, &q_va) != 0 ||
-        pin(k->data, k_bytes, &k_va) != 0 ||
-        pin(v->data, v_bytes, &v_va) != 0) {
+    int (*const pin)(void *, size_t, uint64_t *) = mf_kfd_bridge_lock_fresh;
+    if (pin(node->data, ggml_nbytes(node), &out_va) != 0 ||
+        pin(q->data, ggml_nbytes(q), &q_va) != 0 ||
+        pin(k->data, ggml_nbytes(k), &k_va) != 0 ||
+        pin(v->data, ggml_nbytes(v), &v_va) != 0) {
+        mf_kfd_bridge_release_fresh();
         return false;
     }
     if (mask != NULL) {
-        const size_t mask_bytes = mf_tensor_mapping_bytes(mask);
-        if (mask_bytes == 0 || pin(mask->data, mask_bytes, &mask_va) != 0) {
+        if (pin(mask->data, ggml_nbytes(mask), &mask_va) != 0) {
+            mf_kfd_bridge_release_fresh();
             return false;
         }
     }
@@ -451,7 +423,10 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
                                           1U, 1U, lds);
     if (launched) {
         mf_queue_flush();
+        mf_kfd_bridge_release_fresh();
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
+    } else {
+        mf_kfd_bridge_release_fresh();
     }
     return launched;
 }
