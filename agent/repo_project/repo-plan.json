@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 121,
+  "repo_plan_revision": 134,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -309,7 +309,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries or fixed delays do not turn that failure into accepted evidence.",
+      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries or fixed delays do not turn that failure into accepted evidence. Contract revision 3 uses fresh attention host mappings released after each completion fence, with bridge regression coverage for mapping ownership and teardown.",
       "repo_id": "task-serving-baseline",
       "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
@@ -336,7 +336,7 @@
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 2
+      "repo_validation_revision": 3
     },
     {
       "repo_acceptance": [
