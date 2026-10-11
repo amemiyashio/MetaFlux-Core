@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 134,
+  "repo_plan_revision": 179,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -65,7 +65,9 @@
         "plugins/backend/amd/direct/rdna3/src/memory.cpp",
         "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp",
         "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
-        "README.md"
+        "README.md",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -97,7 +99,7 @@
       "repo_depends_on": [
         "task-serving-baseline"
       ],
-      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline.",
       "repo_id": "task-w4a16-route",
       "repo_outcome": "The real stock-client W4 route is correct, demonstrably exercised and measured against the baseline.",
       "repo_owner": "compatibility",
@@ -119,7 +121,7 @@
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
-      "repo_validation_revision": 2
+      "repo_validation_revision": 3
     },
     {
       "repo_acceptance": [
@@ -183,7 +185,7 @@
             "--repo-check-id",
             "aql-chain",
             "--repo-preset",
-            "dev"
+            "release"
           ],
           "repo_id": "aql-chain",
           "repo_optional": false,
@@ -301,7 +303,7 @@
             "--repo-check-id",
             "serving-baseline",
             "--repo-preset",
-            "dev"
+            "release"
           ],
           "repo_id": "serving-baseline",
           "repo_optional": false,
@@ -309,7 +311,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries or fixed delays do not turn that failure into accepted evidence. Contract revision 3 uses fresh attention host mappings released after each completion fence, with bridge regression coverage for mapping ownership and teardown.",
+      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries or fixed delays do not turn that failure into accepted evidence. Contract revision 5 requires stable backing-buffer mappings across operators, masked-cache attention regressions (NaN/Inf padding and wholly masked query rows), explicit rejection of non-finite arithmetic, and byte-for-byte kernel artifact verification using the pinned LLVM compiler. Preserve Nix runtime library paths and bind model shards inside the attempt workspace before execution. Temporary tensor views must preserve their backing allocation mappings. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline.",
       "repo_id": "task-serving-baseline",
       "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
@@ -330,13 +332,15 @@
         "plugins/compat/llama_cpp/src/",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
-        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl"
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 3
+      "repo_validation_revision": 6
     },
     {
       "repo_acceptance": [

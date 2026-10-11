@@ -307,7 +307,9 @@ def _cmd_self_check(root: Path, args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_review(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     gate = review_repo_self_check(root, repo_report_path=Path(args.repo_report),
-                                  repo_decision=args.repo_decision, repo_reviewer=args.repo_reviewer)
+                                  repo_decision=args.repo_decision, repo_reviewer=args.repo_reviewer,
+                                  repo_paths=tuple(args.repo_path), repo_access=args.repo_access,
+                                  repo_reason=args.repo_reason, repo_revoke_paths=tuple(args.repo_revoke_path))
     return {"repo_status": "ready" if gate["repo_gate_status"] == "approved" else "blocked",
             "repo_project_action": "review", "repo_admission": gate}
 
@@ -325,6 +327,10 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--repo-report", required=True, help="exact current self-check report path")
     review.add_argument("--repo-decision", required=True, choices=("approve", "reject"))
     review.add_argument("--repo-reviewer", required=True, help="identity of the human making the decision")
+    review.add_argument("--repo-path", action="append", default=[], help="explicitly approved external directory")
+    review.add_argument("--repo-access", choices=("read", "write"), default="read")
+    review.add_argument("--repo-reason", default="", help="purpose of the human directory decision")
+    review.add_argument("--repo-revoke-path", action="append", default=[])
     inspect = subparsers.add_parser("inspect", help="show the project summary and next action")
     inspect.add_argument("--detail", action="store_true", help="include scheduler and execution diagnostics")
     run = subparsers.add_parser("run", help="claim and prepare the next executable project task")

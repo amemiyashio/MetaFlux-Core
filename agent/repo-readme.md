@@ -95,18 +95,22 @@ project profile describe entrypoints and project context. The CLI and JSON
 schemas define the operation and data contracts.
 
 Commands execute directly on the host through the pinned Nix environment.
-The hook checks the working directory and resolved native read/edit targets,
-and sets repository-local temporary/cache paths. External directories need
-explicit human approval with a read or write scope and purpose. Current grants
-live in ignored `agent_tmp/harness/repo-access.json`; the same hook records or
-revokes them. Declare external shell targets with `--repo-read-path` or
+The hook checks the working directory, literal command paths, redirections,
+quoted inline paths, and resolved native read/edit targets. It sets
+repository-local temporary/cache paths. External directories need explicit
+human approval with a read or write scope and purpose. `agentctl review` records
+or revokes those grants on the exact current self-check report; the single
+ignored `agent_tmp/harness/repo-admission.json` contains them. Changed harness
+inputs or a new self-check invalidate these grants. Declare external shell targets with `--repo-read-path` or
 `--repo-write-path`. Every shell write target must follow the granted scope;
-arbitrary subprocess writes are not contained
-by the launcher. Host `ps` and separate hook commands see the actual PIDs.
+computed paths and script-internal writes remain the executing Agent's rule
+obligation. The launcher performs no syscall containment. Host `ps` and separate
+hook commands see the actual PIDs.
 For debugging, use the write hook with
 `ps -eo pid,ppid,pgid,etime,pcpu,stat,wchan:24,args --forest`, then inspect the
 selected PID's command and working directory through `/proc/<pid>/cmdline` and
-`/proc/<pid>/cwd`. Existing processes retain the environment they started with
+`/proc/<pid>/cwd` after human approval of the external diagnostic directory.
+Existing processes retain the environment they started with
 until they finish or are restarted.
 
 Long checks renew their lease automatically. Integration holds only a parent
@@ -123,6 +127,10 @@ tree; additional agents, attempts, or hierarchy levels do not increase it.
 All scheduler-created worktrees, integration trees, locks, evidence, and
 runtime databases stay under `agent/agent_tmp/`. The scheduler rejects any
 derived path outside that boundary before creating it.
+Acceptance and host-helper entries verify current admission against a real
+live lease or recorded parent integration. Copying an old context does not
+authorize execution. Completed worktree cleanup checks shared attempts and
+leases; active or recoverable handoff worktrees are retained.
 
 Claim verifies completed dependencies and merges their checked commits into
 the new worktree before recording its base revision. A leaf's implementation

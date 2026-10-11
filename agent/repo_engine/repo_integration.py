@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
 import subprocess
 import sqlite3
 from typing import Any, Mapping, Sequence
@@ -19,6 +20,7 @@ from .repo_scheduler_support import (
     _required_check_ids,
     _slug,
     _utc_now,
+    repo_task_contract_digest,
 )
 from .repo_challenge import challenge_repo_task
 from .repo_context import RepoCheckSpec
@@ -70,6 +72,17 @@ def _run_integration_checks(
     metadata: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], Any, dict[str, Any]]:
     environment = resolve_repo_environment(scheduler.root, task) if (scheduler.root / "flake.nix").is_file() else None
+    context = {"repo_scheduler_root": str(scheduler.root), "repo_task_id": task["repo_id"],
+               "repo_integration_id": integration_path.name,
+               "repo_base_revision": base_revision,
+               "repo_process_id": os.getpid(),
+               **(environment.to_dict() if environment else {})}
+    with scheduler._transaction() as connection:
+        scheduler._event(connection, "parent-integration-started", {
+            **context, "repo_workspace_path": str(integration_path),
+            "repo_contract_digest": repo_task_contract_digest(scheduler.root, task),
+        }, task_id=task["repo_id"])
+    scheduler._write_context(integration_path, context)
     acceptance_ids = sorted(_required_check_ids(task.get("repo_acceptance", [])))
     specs = [command if isinstance(command, RepoCheckSpec) else RepoCheckSpec(acceptance_ids[index] if index < len(acceptance_ids) else f"integration-check-{index + 1}", tuple(command)) for index, command in enumerate(commands)]
     execution = run_repo_checks(

@@ -107,7 +107,7 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         self.assertEqual((self.root / "nested").read_text(), "ok")
 
     def test_sibling_hooks_observe_the_actual_process_id(self):
-        code = "import json,os,sys; print(json.dumps({'repo_pid':os.getpid(), 'repo_pid_namespace':os.readlink('/proc/self/ns/pid')}), flush=True); sys.stdin.read(1)"
+        code = "import json,os,sys; print(json.dumps({'repo_pid':os.getpid(), 'repo_cwd':os.getcwd()}), flush=True); sys.stdin.read(1)"
         hook = REPO_WORKSPACE / "agent/repo_entry/repo_write_hook.py"
         command = [sys.executable, "-B", str(hook), "--cwd", str(self.root), "--", sys.executable, "-B", "-c", code]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -115,7 +115,7 @@ class RepoWriteBoundaryTests(unittest.TestCase):
             self.assertTrue(select.select([process.stdout], [], [], 10)[0], "child did not announce its PID")
             identity = json.loads(process.stdout.readline())
             self.assertEqual(identity["repo_pid"], process.pid)
-            self.assertEqual(identity["repo_pid_namespace"], os.readlink("/proc/self/ns/pid"))
+            self.assertEqual(identity["repo_cwd"], str(self.root))
             sibling_code = f"import subprocess; result=subprocess.run(['ps','-p',{str(process.pid)!r},'-o','pid='], capture_output=True, text=True, check=True); assert int(result.stdout) == {process.pid}"
             sibling = subprocess.run([sys.executable, "-B", str(hook), "--cwd", str(self.root), "--", sys.executable, "-B", "-c", sibling_code], capture_output=True, text=True)
             self.assertEqual(sibling.returncode, 0, sibling.stderr)
@@ -132,7 +132,7 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         entry = self.root / "agent/repo_entry"
         engine.mkdir(parents=True)
         entry.mkdir(parents=True)
-        for relative in ("agent/repo_engine/repo_write_boundary.py", "agent/repo_engine/repo_access.py", "agent/repo_engine/repo_locks.py", "agent/repo_entry/repo_write_hook.py"):
+        for relative in ("agent/repo_engine/repo_write_boundary.py", "agent/repo_engine/repo_access.py", "agent/repo_engine/repo_admission.py", "agent/repo_engine/repo_command_paths.py", "agent/repo_engine/repo_locks.py", "agent/repo_entry/repo_write_hook.py"):
             shutil.copyfile(REPO_WORKSPACE / relative, self.root / relative)
         for command in (["git", "init", "-q"], ["git", "add", "agent"], ["git", "-c", "user.name=Boundary Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"]):
             subprocess.run(command, cwd=self.root, check=True, capture_output=True)
@@ -161,6 +161,46 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(self.event("Write", {"file_path": str(self.outside)})), capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_shell_literal_paths_are_rejected_before_launch(self):
+        hook = REPO_WORKSPACE / "agent/repo_entry/repo_write_hook.py"
+        for command in (f"printf x > {self.outside}",
+                        f"python3 -c 'from pathlib import Path; Path(\"{self.outside}\").write_text(\"x\")'",
+                        f"cat {self.outside}"):
+            with self.subTest(command=command):
+                with self.assertRaises(RepoWriteBoundaryError):
+                    repo_check_tool(self.event("Bash", {"command": command}))
+                with self.assertRaises(RepoWriteBoundaryError):
+                    repo_boundary_command(["bash", "-c", command], cwd=self.root)
+                result = subprocess.run([sys.executable, "-B", str(hook), "--cwd", str(self.root),
+                                         "--shell", command], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(self.outside.exists())
+
+    def test_plain_relative_symlink_target_is_rejected(self):
+        (self.root / "escape").symlink_to("/tmp", target_is_directory=True)
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_check_tool(self.event("Bash", {"command": "cat escape"}))
+
+    def test_native_tools_do_not_edit_permission_records(self):
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_check_tool(self.event("Write", {"file_path": "agent/agent_tmp/harness/repo-admission.json"}))
+        for command in (
+            "printf '{}' > agent/agent_tmp/harness/repo-admission.json",
+            "python3 -c 'from pathlib import Path; Path(\"agent/agent_tmp/harness/repo-admission.json\").write_text(\"{}\")'",
+        ):
+            with self.subTest(command=command), self.assertRaises(RepoWriteBoundaryError):
+                repo_check_tool(self.event("Bash", {"command": command}))
+
+    def test_review_target_exception_only_applies_to_the_repository_entry(self):
+        entry = REPO_WORKSPACE / "agent/repo_entry/repo_agentctl.py"
+        command = f"python3 -B {entry} --json review --repo-path {self.outside}"
+        self.assertEqual(repo_check_tool(self.event("Bash", {"command": command}))[
+            "hookSpecificOutput"]["permissionDecision"], "allow")
+        fake = self.root / "repo_agentctl.py"
+        fake.write_text("# fixture: never executed\n")
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_check_tool(self.event("Bash", {"command": f"python3 {fake} review --repo-path {self.outside}"}))
 
     def test_project_execution_config_uses_hook_path_policy(self):
         config = tomllib.loads((REPO_WORKSPACE / ".codex/config.toml").read_text())

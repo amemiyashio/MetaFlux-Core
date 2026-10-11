@@ -122,8 +122,20 @@ def inspect_repo_admission(root: Path) -> dict[str, Any]:
         _validate_report(root, _read(path))
         review = gate.get("repo_review")
         if review is not None:
-            if not isinstance(review, dict) or review.get("repo_decision") != "approve":
+            if (not isinstance(review, dict) or review.get("repo_decision") != "approve"
+                or not isinstance(review.get("repo_reviewer"), str) or not review["repo_reviewer"].strip()
+                or not isinstance(review.get("repo_reviewed_at"), str) or not review["repo_reviewed_at"].strip()):
                 raise RepoAdmissionError("human review rejected this rehearsal")
+            grants = review.get("repo_path_grants", [])
+            if not isinstance(grants, list) or any(
+                not isinstance(grant, dict) or not isinstance(grant.get("repo_path"), str)
+                or not Path(grant["repo_path"]).is_absolute()
+                or Path(grant["repo_path"]).is_relative_to(root)
+                or grant.get("repo_access") not in {"read", "write"}
+                or not isinstance(grant.get("repo_reason"), str) or not grant["repo_reason"].strip()
+                for grant in grants
+            ):
+                raise RepoAdmissionError("invalid reviewed path grants")
             result.update(repo_gate_status="approved", repo_next_action="run")
         else:
             result.update(repo_gate_status="awaiting-human-review", repo_next_action="review")
@@ -132,7 +144,9 @@ def inspect_repo_admission(root: Path) -> dict[str, Any]:
     return result
 
 
-def review_repo_self_check(root: Path, *, repo_report_path: Path, repo_decision: str, repo_reviewer: str) -> dict[str, Any]:
+def review_repo_self_check(root: Path, *, repo_report_path: Path, repo_decision: str, repo_reviewer: str,
+                          repo_paths: tuple[str, ...] = (), repo_access: str = "read",
+                          repo_reason: str = "", repo_revoke_paths: tuple[str, ...] = ()) -> dict[str, Any]:
     """Record a human decision for the exact current report, never claim work."""
     if repo_decision not in {"approve", "reject"} or not repo_reviewer.strip():
         raise RepoAdmissionError("review requires approve/reject and a named human reviewer")
@@ -140,14 +154,34 @@ def review_repo_self_check(root: Path, *, repo_report_path: Path, repo_decision:
     target = _gate_path(root)
     with RepoFileLock(target.with_suffix(".lock")):
         current = inspect_repo_admission(root)
-        if current["repo_gate_status"] != "awaiting-human-review":
+        path_decision = bool(repo_paths or repo_revoke_paths)
+        if current["repo_gate_status"] != "awaiting-human-review" and not (
+            path_decision and current["repo_gate_status"] == "approved"
+        ):
             raise RepoAdmissionError("review requires a current passed self-check awaiting human review")
         path = repo_writable_path(repo_report_path, root=root)
         if str(path) != current["repo_report_path"]:
             raise RepoAdmissionError("review must name the current exact self-check report")
         gate = _read(target)
+        grants = list((gate.get("repo_review") or {}).get("repo_path_grants", []))
+        if path_decision and (repo_decision != "approve" or repo_access not in {"read", "write"}
+                              or not repo_reason.strip()):
+            raise RepoAdmissionError("path review requires approve, read/write access and a purpose")
+        if any(not Path(name).is_absolute() for name in repo_revoke_paths):
+            raise RepoAdmissionError("revoked path must be an absolute directory")
+        revoked = {str(Path(name).resolve()) for name in repo_revoke_paths}
+        revoked.update(os.path.abspath(name) for name in repo_revoke_paths)
+        grants = [grant for grant in grants if grant["repo_path"] not in revoked]
+        for name in repo_paths:
+            directory = Path(name).resolve(strict=True)
+            if not Path(name).is_absolute() or not directory.is_dir() or directory.is_relative_to(root):
+                raise RepoAdmissionError("reviewed path must be an absolute existing external directory")
+            grants = [grant for grant in grants if grant["repo_path"] != str(directory)]
+            grants.append({"repo_path": str(directory), "repo_access": repo_access, "repo_reason": repo_reason.strip()})
         gate["repo_review"] = {"repo_decision": repo_decision, "repo_reviewer": repo_reviewer,
                                "repo_reviewed_at": datetime.now(timezone.utc).isoformat()}
+        if grants and repo_decision == "approve":
+            gate["repo_review"]["repo_path_grants"] = grants
         _write(target, gate)
     return inspect_repo_admission(root)
 

@@ -120,7 +120,8 @@ class RepoAutomaticCheckTests(unittest.TestCase):
                 script = root / "plugins/compat/llama_cpp/build.sh"
                 script.parent.mkdir(parents=True)
                 script.write_text("#!/bin/sh\nexit 0\n")
-            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"):
+            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"), \
+                 patch("agent.repo_entry.repo_checkctl.require_repo_execution_context"):
                 report = run_repo_acceptance_check(root, check_id)
             if report.get("repo_result_path"):
                 self.assertTrue(Path(report["repo_result_path"]).is_relative_to(root / "agent/agent_tmp"))
@@ -221,6 +222,8 @@ class RepoAutomaticCheckTests(unittest.TestCase):
                             ["git", "config", "user.email", "checks@example.invalid"], ["git", "add", "."], ["git", "commit", "-qm", "fixture"]):
                 subprocess.run(command, cwd=root, check=True, capture_output=True)
             scheduler = RepoScheduler(root)
+            from agent.repo_tests.repo_fixtures import repo_fixture_self_check
+            repo_fixture_self_check(root)
             scheduler.register(repo_agent_id="builder", repo_adapter="generic", repo_session_id="session", repo_capabilities=[])
             claim = scheduler.claim(repo_agent_id="builder")
             workspace = Path(claim["repo_workspace_path"])
@@ -262,7 +265,8 @@ class RepoAutomaticCheckTests(unittest.TestCase):
         self.assertIn("bandwidth input differs", report["repo_blocker"])
 
     def test_runner_requires_nix(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True), \
+             patch("agent.repo_entry.repo_checkctl.require_repo_execution_context"):
             report = run_repo_acceptance_check(Path(temporary), "acceptance")
         self.assertEqual(report["repo_status"], "failed")
         self.assertEqual(report["repo_commands"], [])
@@ -273,6 +277,7 @@ class RepoAutomaticCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.dict("os.environ", {"IN_NIX_SHELL": "pure"}), \
+                 patch("agent.repo_entry.repo_checkctl.require_repo_execution_context"), \
                  patch("agent.repo_entry.repo_checkctl.subprocess.run",
                        side_effect=subprocess.TimeoutExpired("cmake", 1, output=b"partial output\n", stderr=b"timeout diagnostic\n")):
                 report = run_repo_acceptance_check(root, "fixture")

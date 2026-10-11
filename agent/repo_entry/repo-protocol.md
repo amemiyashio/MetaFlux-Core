@@ -67,7 +67,8 @@ plan files remain versioned and workers only read the goal.
 
 The repository workspace is the default scope for project file access. The
 shared PreToolUse hook `repo_write_hook.py` checks resolved native read/edit
-targets and launches shell commands directly with a checked working directory.
+targets and literal shell paths, including redirections and quoted inline
+code. Commands execute directly with a checked working directory.
 External directories require an explicit human decision specifying read or
 write access and purpose. Repository
 `agent/agent_tmp/tmp` and `agent/agent_tmp/cache` supply temporary storage and
@@ -75,17 +76,22 @@ caches; direct CLI entries prepare the same context. Agents are responsible for
 keeping every shell write target inside the workspace or an approved write
 directory. Declare external targets with `--repo-read-path` or
 `--repo-write-path` before `--`. The hook does not parse
-arbitrary subprocess behavior or enforce kernel filesystem isolation. Actual
+computed paths, script internals or arbitrary subprocess behavior; these remain
+the invoking Agent's rule obligation. It performs no kernel filesystem isolation. Actual
 host process IDs and normal device access remain available for debugging.
 Unknown file tool contracts are denied until classified; web and host
 presentation tools are outside the file hook matcher. Nix/system dependency
 loading belongs to the authorized execution environment.
 
-After explicit human approval, record the exact directory decision through
-`repo_write_hook.py --repo-approve-path ABS_DIRECTORY --repo-access read|write
---repo-reviewer HUMAN_NAME --repo-reason PURPOSE`. Use `--repo-revoke-path
-ABS_DIRECTORY` to revoke it. The ignored `agent/agent_tmp/harness/repo-access.json`
-contains current workspace-bound grants. Read permission never permits writes,
+After explicit human approval, record the directory decision through the
+existing `review --repo-report EXACT_REPORT --repo-decision approve
+--repo-reviewer HUMAN_NAME --repo-path ABS_DIRECTORY --repo-access read|write
+--repo-reason PURPOSE`. On the same review command, use `--repo-revoke-path
+ABS_DIRECTORY --repo-reason PURPOSE` to revoke it. A directory decision can
+extend an already approved current report. The single ignored
+`agent/agent_tmp/harness/repo-admission.json` contains these grants in its
+review; a stale report, changed harness or a new self-check invalidates them.
+Read permission never permits writes,
 and retargeting a symlink does not move a grant. Agents do not approve themselves
 or edit this record to manufacture permissions. Harness worktrees, caches and
 result files continue to use repository-local paths.
@@ -113,6 +119,10 @@ Parent integration uses the same binding. Absent, skipped, disabled or failing
 tests fail acceptance; the implementing Agent adds the required regression test
 and retries within the existing lifecycle. Optional commands cannot discharge
 required acceptance. Explicit task checks remain available for non-CTest tools.
+The internal checker and host-helper entry require current human admission
+and a real active task lease or recorded parent integration. They reject
+missing, invented, expired, handed-off, or contract-mismatched execution
+contexts before running commands. Invoke acceptance through `run` or `settle`.
 
 Successful acceptance tests may emit a JSON object with `repo_metadata` on a
 standalone stdout line. The existing measurement sections `benchmark`,

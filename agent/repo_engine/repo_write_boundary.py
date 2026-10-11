@@ -53,8 +53,9 @@ def repo_boundary_command(command: Sequence[str], *, cwd: str | Path = REPO_WORK
     """Validate cwd and supply local scratch paths; execute without isolation.
 
     Native write targets and harness output paths use repo_writable_path.
-    Shell commands must follow the repository write rule themselves; this
-    launcher does not inspect or contain arbitrary subprocess writes.
+    Literal command paths use the same preflight as host hooks. Computed paths
+    and script-internal accesses remain the executing Agent's rule obligation;
+    this launcher does not intercept arbitrary subprocess writes.
     """
     from .repo_access import repo_access_path
     directory = repo_access_path(cwd)
@@ -62,6 +63,8 @@ def repo_boundary_command(command: Sequence[str], *, cwd: str | Path = REPO_WORK
         raise RepoWriteBoundaryError(f"working directory does not exist: {directory}")
     if not command or not all(isinstance(item, str) and item for item in command):
         raise RepoWriteBoundaryError("expected a non-empty command argv")
+    from .repo_command_paths import repo_check_command_paths
+    repo_check_command_paths(command, cwd=directory)
     executable = shutil.which("env")
     if executable is None:
         raise RepoWriteBoundaryError("command environment utility is missing")

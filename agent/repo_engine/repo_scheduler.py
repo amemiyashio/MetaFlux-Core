@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import subprocess
 import sqlite3
@@ -355,6 +356,35 @@ class RepoScheduler:
                 if running is None:
                     repo_transition_task(plan, repo_task_id=task_id, repo_status="ready")
                     repaired.append({"repo_task_id": task_id, "repo_action": "implementing-to-ready"})
+            # A parent integration writes its start event before launching
+            # checks. If that process disappears before a terminal event, the
+            # task must stop presenting a stale checking context as live.
+            for task_id, task in tasks.items():
+                if task.get("repo_task_kind") != "coordination" or task.get("repo_status") != "checking":
+                    continue
+                started = connection.execute(
+                    "SELECT repo_event_id, repo_payload_json FROM repo_events "
+                    "WHERE repo_event_type = 'parent-integration-started' AND repo_task_id = ? "
+                    "ORDER BY repo_event_id DESC LIMIT 1", (task_id,),
+                ).fetchone()
+                terminal = connection.execute(
+                    "SELECT repo_event_id FROM repo_events WHERE repo_event_type IN "
+                    "('parent-integrated', 'parent-integration-blocked') AND repo_task_id = ? "
+                    "ORDER BY repo_event_id DESC LIMIT 1", (task_id,),
+                ).fetchone()
+                if started is None or (terminal is not None and terminal[0] > started[0]):
+                    continue
+                try:
+                    payload = json.loads(started[1])
+                    workspace = _assert_agent_tmp_path(self, Path(str(payload.get("repo_workspace_path", ""))))
+                    process_id = int(payload.get("repo_process_id", 0))
+                    os.kill(process_id, 0)
+                    live = workspace.is_dir() and process_id > 0
+                except (OSError, TypeError, ValueError, RepoSchedulerError):
+                    live = False
+                if not live:
+                    repo_transition_task(plan, repo_task_id=task_id, repo_status="blocked", repo_reason="integration")
+                    repaired.append({"repo_task_id": task_id, "repo_action": "stale-integration-to-blocked", "repo_event_id": started[0]})
             structural_digest = _plan_digest(plan)
             for attempt in connection.execute("SELECT * FROM repo_attempts WHERE repo_status = 'running'").fetchall():
                 if attempt["repo_plan_digest"] and attempt["repo_plan_digest"] != structural_digest:

@@ -20,10 +20,15 @@ from agent.repo_engine.repo_evidence import repo_collect_check_metadata, repo_co
 from agent.repo_engine.repo_measurements import repo_artifact_record, repo_validate_measurements, repo_policy_digest
 from agent.repo_engine.repo_policy import load_repo_acceptance_policy
 from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_prepare_execution, repo_writable_path
+from agent.repo_engine.repo_execution_context import require_repo_execution_context
 
 
 def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") -> dict:
     root = repo_writable_path(root)
+    try:
+        require_repo_execution_context(root, repo_check_id=check_id)
+    except ValueError as error:
+        return {"repo_id": check_id, "repo_status": "blocked", "repo_commands": [], "repo_blocker": str(error)}
     policy = load_repo_acceptance_policy(check_id, root)
     run_id = uuid.uuid4().hex
     execution_env = dict(os.environ)
@@ -167,11 +172,11 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
     return report
 
 
-def repo_main() -> int:
+def repo_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-check-id", required=True)
     parser.add_argument("--repo-preset", choices=("dev", "release", "provider", "vulkan"), default="dev")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     report = run_repo_acceptance_check(Path.cwd(), args.repo_check_id, args.repo_preset)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["repo_status"] == "passed" else 2

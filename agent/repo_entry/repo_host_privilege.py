@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Run the repository's small, allowlisted host helper interface.
 
-This entry point is intentionally separate from task state. Benchmark and
-driver qualification tools use it for the few host operations they already
-support; it does not grow a second workflow system.
+Benchmark and driver qualification tools call this internal entry from their
+current task lease or parent integration. It uses the host's existing helper
+allowlist and sudo permissions without creating another lifecycle stage.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -102,11 +103,19 @@ def _commands(parsed: argparse.Namespace) -> tuple[tuple[str, ...], ...]:
 def repo_main(argv: list[str] | None = None) -> int:
     parsed = _parser().parse_args(argv)
     try:
+        from agent.repo_engine.repo_execution_context import require_repo_execution_context
+        require_repo_execution_context(Path.cwd())
+        # System mutations remain distinct from ordinary repository execution.
+        # The explicit helper permission belongs to the host's sudo policy.
+        if not os.environ.get("IN_NIX_SHELL"):
+            raise ValueError("host helper requires the task's Nix environment")
         commands = _commands(parsed)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"host helper rejected request: {error}", file=sys.stderr)
         return 2
     for command in commands:
+        # Every executable and argument above has been checked against the
+        # dedicated helper contract; host sudo policy governs these operations.
         result = subprocess.run(repo_boundary_command(command), check=False)
         if result.returncode:
             return result.returncode

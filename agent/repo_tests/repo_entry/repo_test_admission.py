@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -154,3 +155,84 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
         schema = json.loads((source / "repo_schemas/repo-admission.schema.json").read_text())
         document = json.loads((self.root / "agent/agent_tmp/harness/repo-admission.json").read_text())
         self.assertEqual([], list(Draft202012Validator(schema).iter_errors(document)))
+
+    def test_internal_check_needs_live_task_context_and_current_admission(self):
+        from agent.repo_engine.repo_execution_context import require_repo_execution_context
+        from agent.repo_entry.repo_checkctl import run_repo_acceptance_check
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(self.root, repo_check_id="unit")
+        report = run_repo_acceptance_check(self.root, "unit")
+        self.assertEqual(report["repo_status"], "blocked")
+        self.assertEqual(report["repo_commands"], [])
+        self.assertFalse((self.root / "agent/agent_tmp/acceptance").exists())
+        repo_fixture_self_check(self.root)
+        code, result = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "task-w4a16-route")
+        self.assertEqual(code, 0, result)
+        claim = result["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        context = require_repo_execution_context(workspace, repo_check_id="unit")
+        self.assertEqual(context["repo_attempt_id"], claim["repo_attempt_id"])
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(workspace, repo_check_id="other")
+        (self.root / "AGENTS.md").write_text("changed policy")
+        with self.assertRaises(RepoAdmissionError):
+            require_repo_execution_context(workspace, repo_check_id="unit")
+        self.invoke("handoff", "--repo-agent-id", "worker", "--repo-lease-id", claim["repo_lease_id"], "--repo-reason", "fixture switch")
+        repo_fixture_self_check(self.root)
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(workspace, repo_check_id="unit")
+
+    def test_context_file_alone_does_not_authorize_execution(self):
+        from agent.repo_engine.repo_execution_context import require_repo_execution_context
+        repo_fixture_self_check(self.root)
+        code, result = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "task-w4a16-route")
+        claim = result["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        path = workspace / "agent/agent_tmp/harness/repo-scheduler.json"
+        context = json.loads(path.read_text())
+        context["repo_attempt_id"] = "invented"
+        path.write_text(json.dumps(context))
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(workspace, repo_check_id="unit")
+
+    def test_host_helper_blocks_before_starting_subprocess_without_context(self):
+        from agent.repo_entry.repo_host_privilege import repo_main as host_main
+        with patch("agent.repo_entry.repo_host_privilege.Path.cwd", return_value=self.root), \
+             patch("agent.repo_entry.repo_host_privilege.subprocess.run") as runner, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(host_main(["driver", "gpu-recover"]), 2)
+        runner.assert_not_called()
+
+    def test_expired_lease_and_changed_contract_reject_internal_checks(self):
+        from agent.repo_engine.repo_execution_context import require_repo_execution_context
+        repo_fixture_self_check(self.root)
+        code, result = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "task-w4a16-route")
+        self.assertEqual(code, 0, result)
+        claim = result["repo_scheduler"]
+        workspace = Path(claim["repo_workspace_path"])
+        database = self.root / "agent/agent_tmp/harness/metaflux-agent-scheduler.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            connection.execute("UPDATE repo_leases SET repo_expires_at = 0 WHERE repo_lease_id = ?", (claim["repo_lease_id"],))
+            connection.commit()
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(workspace, repo_check_id="unit")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            connection.execute("UPDATE repo_leases SET repo_expires_at = 1e20 WHERE repo_lease_id = ?", (claim["repo_lease_id"],))
+            connection.commit()
+        path = self.root / "agent/repo_project/repo-plan.json"
+        plan = json.loads(path.read_text())
+        next(task for task in plan["repo_tasks"] if task["repo_id"] == claim["repo_task_id"])["repo_outcome"] = "Changed acceptance contract"
+        path.write_text(json.dumps(plan))
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(workspace, repo_check_id="unit")
+
+    def test_fabricated_parent_context_requires_a_real_integration_event(self):
+        from agent.repo_engine.repo_execution_context import require_repo_execution_context
+        from agent.repo_engine.repo_scheduler import RepoScheduler
+        repo_fixture_self_check(self.root)
+        RepoScheduler(self.root)
+        context = self.root / "agent/agent_tmp/harness/repo-scheduler.json"
+        context.write_text(json.dumps({"repo_scheduler_root": str(self.root),
+            "repo_task_id": "goal-serving", "repo_integration_id": "invented"}))
+        with self.assertRaises(ValueError):
+            require_repo_execution_context(self.root, repo_check_id="integrated")

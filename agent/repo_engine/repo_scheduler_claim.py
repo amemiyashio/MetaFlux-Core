@@ -271,6 +271,14 @@ def _cleanup_attempt(scheduler, *, repo_attempt_id: str) -> dict[str, Any]:
             if not parent or parent.get("repo_status") != "delivered":
                 raise RepoSchedulerError("selected candidate worktree must be retained for guarded integration")
         workspace = _assert_agent_tmp_path(scheduler, Path(attempt["repo_workspace_path"]))
+        shared = connection.execute(
+            "SELECT 1 FROM repo_attempts a LEFT JOIN repo_leases l ON l.repo_attempt_id = a.repo_attempt_id "
+            "WHERE a.repo_workspace_path = ? AND (l.repo_status = 'active' OR a.repo_status = 'running' "
+            "OR (a.repo_started_at > ? AND a.repo_status NOT IN ('completed', 'abandoned'))) LIMIT 1",
+            (str(workspace), attempt["repo_started_at"]),
+        ).fetchone()
+        if shared:
+            raise RepoSchedulerError("worktree belongs to an active or recoverable attempt; preserve it")
         status = subprocess.run(["git", "status", "--porcelain"], cwd=workspace, capture_output=True, text=True, check=False)
         if status.returncode != 0:
             raise RepoSchedulerError(f"could not inspect worktree: {status.stderr.strip()}")

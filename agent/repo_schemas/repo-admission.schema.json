@@ -50,6 +50,19 @@
             "repo_reviewed_at": {
               "type": "string",
               "minLength": 1
+            },
+            "repo_path_grants": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo_path", "repo_access", "repo_reason"],
+                "properties": {
+                  "repo_path": {"type": "string", "minLength": 1},
+                  "repo_access": {"enum": ["read", "write"]},
+                  "repo_reason": {"type": "string", "minLength": 1}
+                }
+              }
             }
           }
         }

@@ -324,6 +324,43 @@ class SchedulerTests(unittest.TestCase):
             self.scheduler._cleanup(repo_attempt_id=result["repo_winner_attempt_id"])
         self.assertTrue(Path(first["repo_workspace_path"]).is_dir())
 
+    def test_cleanup_of_old_attempt_preserves_shared_handoff_worktree(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_reason="switch")
+        second = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.assertEqual(first["repo_workspace_path"], second["repo_workspace_path"])
+        # A completed historical row still must not authorize deleting a path
+        # now reused by another active or interrupted attempt.
+        with closing(self.scheduler._connect()) as connection:
+            connection.execute("UPDATE repo_attempts SET repo_status = 'completed' WHERE repo_attempt_id = ?",
+                               (first["repo_attempt_id"],))
+            connection.commit()
+        with self.assertRaisesRegex(RepoSchedulerError, "active or recoverable"):
+            self.scheduler._cleanup(repo_attempt_id=first["repo_attempt_id"])
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=second["repo_lease_id"], repo_reason="pause")
+        with self.assertRaisesRegex(RepoSchedulerError, "active or recoverable"):
+            self.scheduler._cleanup(repo_attempt_id=first["repo_attempt_id"])
+        self.assertTrue(Path(first["repo_workspace_path"]).is_dir())
+
+    def test_reconcile_blocks_parent_after_integration_process_disappears(self) -> None:
+        plan = load_repo_plan(self.root)
+        next(item for item in plan["repo_tasks"] if item["repo_id"] == "parent")["repo_status"] = "checking"
+        save_repo_plan(self.root, plan)
+        integration_path = self.root / "agent/agent_tmp/integrations/stale-parent"
+        with closing(self.scheduler._connect()) as connection:
+            self.scheduler._event(
+                connection,
+                "parent-integration-started",
+                {"repo_workspace_path": str(integration_path), "repo_integration_id": "stale-parent",
+                 "repo_process_id": 999999999, "repo_contract_digest": "stale"},
+                task_id="parent",
+            )
+            connection.commit()
+        repairs = self.scheduler.reconcile()["repo_repairs"]
+        self.assertTrue(any(item["repo_action"] == "stale-integration-to-blocked" for item in repairs))
+        current = load_repo_plan(self.root)
+        self.assertEqual(next(item for item in current["repo_tasks"] if item["repo_id"] == "parent")["repo_status"], "blocked")
+
     def test_proposal_rejects_missing_dependency(self) -> None:
         with self.assertRaises(Exception):
             self.scheduler.propose(repo_parent_task_id="parent", repo_candidate_group_id="group-b", repo_title="Invalid", repo_description="bad", repo_depends_on=["missing"])

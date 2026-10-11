@@ -14,7 +14,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command
-from agent.repo_engine.repo_access import repo_access_path, repo_set_path_access
+from agent.repo_engine.repo_access import repo_access_path, repo_tool_path
+from agent.repo_engine.repo_command_paths import repo_check_command_paths
 
 
 def repo_check_tool(document: dict) -> dict:
@@ -31,6 +32,7 @@ def repo_check_tool(document: dict) -> dict:
         if not isinstance(command, str) or not command.strip():
             raise RepoWriteBoundaryError("shell command is missing")
         cwd = repo_access_path(cwd / (payload.get("workdir") or "."))
+        repo_check_command_paths(command, cwd=cwd)
         # Preserve the script as one argv element, with an explicit validated
         # working directory and repository-local temporary/cache environment.
         launcher = shlex.join([
@@ -52,12 +54,12 @@ def repo_check_tool(document: dict) -> dict:
         if not targets:
             raise RepoWriteBoundaryError("patch has no verifiable file targets")
         for target in targets:
-            repo_access_path(cwd / target, repo_access="write")
+            repo_tool_path(cwd / target, repo_access="write")
     elif tool in {"Write", "Edit", "MultiEdit", "NotebookEdit"}:
         target = payload.get("file_path", payload.get("notebook_path"))
         if not isinstance(target, str) or not target:
             raise RepoWriteBoundaryError("write tool has no file target")
-        repo_access_path(cwd / target, repo_access="write")
+        repo_tool_path(cwd / target, repo_access="write")
     elif tool in {"Read", "Glob", "Grep"}:
         target = payload.get("file_path", payload.get("path"))
         if tool == "Read" and (not isinstance(target, str) or not target):
@@ -76,25 +78,11 @@ def repo_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Repository path policy and direct command launcher")
     parser.add_argument("--cwd", default=str(REPO_WORKSPACE))
     parser.add_argument("--shell")
-    access = parser.add_mutually_exclusive_group()
-    access.add_argument("--repo-approve-path")
-    access.add_argument("--repo-revoke-path")
-    parser.add_argument("--repo-access", choices=("read", "write"), default="read")
-    parser.add_argument("--repo-reviewer", default="")
-    parser.add_argument("--repo-reason", default="")
     parser.add_argument("--repo-read-path", action="append", default=[])
     parser.add_argument("--repo-write-path", action="append", default=[])
     parser.add_argument("repo_command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:
-        if args.repo_approve_path or args.repo_revoke_path:
-            if args.shell is not None or args.repo_command:
-                raise RepoWriteBoundaryError("access decisions cannot be combined with command execution")
-            result = repo_set_path_access(args.repo_approve_path or args.repo_revoke_path,
-                repo_access=args.repo_access if args.repo_approve_path else None,
-                repo_reviewer=args.repo_reviewer, repo_reason=args.repo_reason)
-            print(json.dumps(result))
-            return 0
         if args.shell is not None or args.repo_command:
             command = ["/bin/bash", "--noprofile", "--norc", "-c", args.shell] if args.shell is not None else args.repo_command
             if command[0] == "--":
@@ -102,7 +90,7 @@ def repo_main(argv: list[str] | None = None) -> int:
             for target in args.repo_read_path:
                 repo_access_path(Path(args.cwd) / target)
             for target in args.repo_write_path:
-                repo_access_path(Path(args.cwd) / target, repo_access="write")
+                repo_tool_path(Path(args.cwd) / target, repo_access="write")
             bounded = repo_boundary_command(command, cwd=args.cwd)
             os.execv(bounded[0], bounded)
         document = json.load(sys.stdin)
