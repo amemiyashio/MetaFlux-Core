@@ -511,10 +511,22 @@ int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
-  const size_t page = 4096U;
+  /* Allocated tensors already have a mapping owned by their backing buffer.
+   * A temporary view must not relock or unlock that owner during attention. */
   const uintptr_t raw = (uintptr_t)ptr;
+  for (size_t i = 0; i < s_owned_count; ++i) {
+    const uintptr_t owner = (uintptr_t)s_owned[i].cpu;
+    if (raw >= owner && raw - owner < s_owned[i].span) {
+      const size_t offset = raw - owner;
+      if (bytes > s_owned[i].span - offset) return -1;
+      *out_gpu_va = s_owned[i].gpu + offset;
+      return 0;
+    }
+  }
+  const size_t page = 4096U;
   const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
   const size_t offset = (size_t)(raw - base);
+  if (bytes > SIZE_MAX - offset - (page - 1U)) return -1;
   const size_t span = ((offset + bytes + page - 1U) / page) * page;
   void* locked = NULL;
   if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &locked) != HSA_STATUS_SUCCESS ||

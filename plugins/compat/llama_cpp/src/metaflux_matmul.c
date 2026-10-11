@@ -17,6 +17,7 @@
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
+#include "metaflux_tensor.h"
 
 #include "ggml-backend.h"
 
@@ -518,7 +519,8 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
     const bool w4 = mf_weights_are_w4();
     const size_t row_floats = (size_t) node->ne[0];
     float worst = 0.0f;
-    for (uint32_t probe = 0; probe < 2U && probe < n; probe += (n > 1U) ? n / 2U : 1U) {
+    for (uint32_t pi = 0; pi < 2U; ++pi) {
+        const uint32_t probe = pi ? n - 1U : 0U;
         float acc = 0.0f;
         for (uint32_t g = 0; g < k / MF_W_GROUP_SIZE; ++g) {
             const float scale = f16_bits(scales[(size_t) g * n + probe]);
@@ -549,14 +551,14 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
         }
         const float want = acc;
         const float got = ((const float *) node->data)[(size_t) m * row_floats - row_floats + probe];
-        const float rel = (fabsf(want) > 1e-6f) ? fabsf(got - want) / fabsf(want) : fabsf(got - want);
+        const float rel = (!isfinite(want) || !isfinite(got)) ? INFINITY : fabsf(got - want) / fmaxf(1.0f, fabsf(want));
         if (rel > worst) {
             worst = rel;
         }
     }
-    if (worst > 2e-2f) {
+    if (worst > 5e-3f) {
         fprintf(stderr,
-                "MetaFlux backend: GEMV AUDIT MISMATCH n=%u k=%u m=%u worst rel=%.4g (w4=%d)\n", n, k, m,
+                "MetaFlux backend: MATMUL AUDIT MISMATCH n=%u k=%u m=%u worst rel=%.4g (w4=%d)\n", n, k, m,
                 (double) worst, (int) w4);
         fflush(stderr);
     }
@@ -587,9 +589,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     }
     uint64_t activation_va = 0;
     uint64_t node_va = 0;
-    if (mf_kfd_bridge_register_host_range(activation->data, ggml_nbytes(activation),
-                                          &activation_va) != 0 ||
-        mf_kfd_bridge_register_host_range(node->data, ggml_nbytes(node), &node_va) != 0) {
+    if (!mf_tensor_address(activation, &activation_va) || !mf_tensor_address(node, &node_va)) {
         return false;
     }
     struct mf_cast_args {
@@ -650,6 +650,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
             memcpy((char *) node->data + (size_t) r * node->nb[1], tile + (size_t) r * n,
                    (size_t) n * sizeof(float));
         }
+        mf_gemv_audit(node, weight, m);
         g_prefill_dispatches++;
     } else {
         /* The nibble decode kernel covers four columns per thread, so its grid is

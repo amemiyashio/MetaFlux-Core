@@ -141,7 +141,7 @@ def _parity(args):
             row = json.loads(line)
             kind = row.pop("repo_kind")
             observations[kind].append(row)
-    if not all(observations.values()):
+    if args.suite == "w4" and not all(observations.values()):
         raise ValueError("parity suite omitted structured boundary/scaling/parity results")
     _write(directory / "parity.json", observations)
     _probe_lock(directory)
@@ -373,6 +373,7 @@ def main():
     parity = sub.add_parser("parity")
     parity.add_argument("--binary", required=True)
     parity.add_argument("--module", required=True)
+    parity.add_argument("--suite", choices=("w4", "operators"), default="w4")
     sub.add_parser("serving")
     args = parser.parse_args()
     try:

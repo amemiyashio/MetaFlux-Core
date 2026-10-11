@@ -40,6 +40,49 @@ static float reference_rms_norm(uint32_t i, const float * x, uint32_t hidden,
     return x[row * hidden + column] * scale;
 }
 
+/* Masked cache slots may contain arbitrary prior data. They must contribute
+ * neither scores nor values, including when the whole query row is masked. */
+static bool attention_mask_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    const int d = 128, nq = 8, nk = 512, heads = 2;
+    struct ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true};
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nq, heads);
+    struct ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, nk, 1);
+    struct ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, nk, 1);
+    struct ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nk, 16);
+    struct ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / sqrtf((float)d), 0.0f, 0.0f);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer || !ggml_backend_supports_op(backend, out)) return false;
+    memset(q->data, 0, ggml_nbytes(q));
+    _Float16 * keys = k->data, * values = v->data, * masks = mask->data;
+    bool ok = true;
+    for (int poison = 0; poison < 3; ++poison) {
+        for (int i = 0; i < nk * d; ++i) {
+            keys[i] = poison == 1 && i >= 2 * d ? (_Float16)NAN : 0;
+            values[i] = poison == 2 ? (i < nk * d / 2 ? 1 : 1.0f / 1024.0f)
+                : i < d ? 1 : i < 2 * d ? 3 : (poison == 1 ? (_Float16)INFINITY : 0);
+        }
+        for (int row = 0; row < 16; ++row)
+            for (int col = 0; col < nk; ++col)
+                masks[row * nk + col] = row > 0 && (poison == 2 || col < 2) ? 0 : -INFINITY;
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) { ok = false; break; }
+        for (int row = 0; row < nq; ++row)
+            for (int head = 0; head < heads; ++head)
+                for (int col = 0; col < d; ++col) {
+                    float got;
+                    ggml_backend_tensor_get(out, &got, (size_t)row * out->nb[2] + (size_t)head * out->nb[1] + col * sizeof(float), sizeof(float));
+                    float want = row == 0 ? 0 : poison == 2 ? 0.50048828125f : 2;
+                    if (!isfinite(got) || fabsf(got - want) > 1e-5f) ok = false;
+                }
+        printf("backend_parity: masked attention (%s cache) %s\n", poison == 2 ? "FP32 accumulation" : poison ? "NaN/Inf" : "finite", ok ? "PASS" : "FAIL");
+    }
+    ggml_backend_buffer_free(buffer); ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -131,6 +174,10 @@ int main(int argc, char ** argv) {
                            scale_data[i];
         float got = 0.0f;
         ggml_backend_tensor_get(shifted, &got, i * sizeof(float), sizeof(float));
+        if (!isfinite(got) || !isfinite(want)) {
+            fprintf(stderr, "backend_parity: non-finite arithmetic at element %u\n", i);
+            return 1;
+        }
         const float diff = fabsf(got - want);
         if (diff > worst_abs) {
             worst_abs = diff;
@@ -160,7 +207,7 @@ int main(int argc, char ** argv) {
            (double) worst_rel);
     printf("backend_parity: row 0 scale device %.9g host %.9g (relative %.3g)\n", (double) device_scale,
            (double) host_scale, (double) (fabsf(device_scale - host_scale) / host_scale));
-    const int ok = worst_abs < 1e-5f;
+    const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

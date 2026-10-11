@@ -27,6 +27,7 @@
 #include "metaflux_matmul.h"
 #include "metaflux_ops.h"
 #include "metaflux_queue.h"
+#include "metaflux_tensor.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -54,20 +55,6 @@ static bool metaflux_bridge_up(void) {
         }
     }
     return metaflux_bridge_state == 1;
-}
-
-/* A device address for a client tensor. The bridge pins the range once and
- * caches it by (pointer, length), so a tensor reused by every graph execution
- * is registered once. */
-static bool metaflux_tensor_address(const struct ggml_tensor * tensor, uint64_t * out_va) {
-    if (tensor == NULL || tensor->data == NULL || out_va == NULL) {
-        return false;
-    }
-    const size_t bytes = ggml_nbytes(tensor);
-    if (bytes == 0) {
-        return false;
-    }
-    return mf_kfd_bridge_register_host_range(tensor->data, bytes, out_va) == 0;
 }
 
 static float metaflux_op_param_f32(const struct ggml_tensor * node, int index) {
@@ -196,11 +183,11 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
         uint32_t pad;
     } args;
     memset(&args, 0, sizeof(args));
-    if (!metaflux_tensor_address(node, &args.y) || !metaflux_tensor_address(node->src[0], &args.x)) {
+    if (!mf_tensor_address(node, &args.y) || !mf_tensor_address(node->src[0], &args.x)) {
         return false;
     }
     if (node->src[1] != NULL) {
-        if (!metaflux_tensor_address(node->src[1], &args.gamma)) {
+        if (!mf_tensor_address(node->src[1], &args.gamma)) {
             return false;
         }
     } else if (!metaflux_unit_weight(hidden, &args.gamma)) {
@@ -232,8 +219,8 @@ static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
         uint32_t pad;
     } args;
     memset(&args, 0, sizeof(args));
-    if (!metaflux_tensor_address(node, &args.c) || !metaflux_tensor_address(node->src[0], &args.a) ||
-        !metaflux_tensor_address(node->src[1], &args.b)) {
+    if (!mf_tensor_address(node, &args.c) || !mf_tensor_address(node->src[0], &args.a) ||
+        !mf_tensor_address(node->src[1], &args.b)) {
         return false;
     }
     args.n = elements;

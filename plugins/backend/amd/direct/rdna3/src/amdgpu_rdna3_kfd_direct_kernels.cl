@@ -2955,8 +2955,11 @@ void flash_attn_f32(
     for (uint batch = 0; batch < n_batches; ++batch) {
         const uint key = batch * MFA_SCORE_LANES + lid / MFA_RED_PER_KEY;
         const uint lane = lid % MFA_RED_PER_KEY;
+        const float mask_value = (key < n_kv && mask_pass != 0U)
+            ? (float)as_half((ushort)mask_row[key]) : 0.0f;
+        const bool active = key < n_kv && mask_value != -INFINITY;
         float partial = 0.0f;
-        if (key < n_kv) {
+        if (active) {
             __global const short *k_row = k_base + (ulong)key * (ulong)kv_st_k;
             const uint begin = lane * chunk;
             const uint end = min(begin + chunk, dv);
@@ -2971,10 +2974,9 @@ void flash_attn_f32(
             for (uint i = 0U; i < MFA_RED_PER_KEY; ++i) {
                 s += red[lid + i];
             }
-            s *= scale;
-            if (mask_pass != 0U) {
-                s += (float)as_half((ushort)mask_row[key]);
-            }
+            /* A masked slot need not contain initialized K/V. Do not turn its
+             * NaN/Inf bytes into a score before applying the mask. */
+            s = active ? s * scale + mask_value : -INFINITY;
             scores[key] = s;
             local_max = fmax(local_max, s);
         }
@@ -2990,7 +2992,8 @@ void flash_attn_f32(
 
     float local_sum = 0.0f;
     for (uint kv = lid; kv < n_kv; kv += MFA_RED) {
-        const float p = exp(scores[kv] - m);
+        /* An entirely masked row has m == -Inf; exp(-Inf - -Inf) is NaN. */
+        const float p = scores[kv] == -INFINITY ? 0.0f : exp(scores[kv] - m);
         scores[kv] = p;
         local_sum += p;
     }
@@ -3010,7 +3013,7 @@ void flash_attn_f32(
             if (p == 0.0f) {
                 continue;
             }
-            acc = (float)(_Float16)(acc + p * (float)as_half((ushort)v_base[(ulong)kv * (ulong)kv_st_k + d]));
+            acc += p * (float)as_half((ushort)v_base[(ulong)kv * (ulong)kv_st_k + d]);
         }
         out[(ulong)token * (ulong)out_st_t + (ulong)head * (ulong)out_st_h + d] = acc * inverse;
     }

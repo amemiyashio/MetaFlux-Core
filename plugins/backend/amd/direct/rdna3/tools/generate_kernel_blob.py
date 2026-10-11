@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
+import json
 import shutil
 import subprocess
 import sys
@@ -46,21 +48,27 @@ COMPILE_FLAGS = [
 def find_clang(explicit: str | None) -> str | None:
     if explicit:
         return explicit
-    # The unwrapped toolchain compiler is preferred: the wrapper on PATH adds
-    # hardening flags the device target rejects.
-    for candidate in sorted(pathlib.Path("/nix/store").glob("*/bin/clang-2*")):
-        if candidate.is_file():
-            return str(candidate)
-    return shutil.which("clang")
-
-
-def read_existing_size(header: pathlib.Path) -> int | None:
-    if not header.exists():
+    compiler = shutil.which("clang")
+    if compiler is None:
         return None
-    for line in header.read_text().splitlines():
-        if "kernels_hsaco_size" in line and "=" in line:
-            return int(line.rsplit("=", 1)[1].strip().rstrip(";"))
-    return None
+    selected = pathlib.Path(compiler).resolve()
+    origin = selected.parent.parent / "nix-support/orig-cc"
+    if origin.is_file():
+        unwrapped = pathlib.Path(origin.read_text().strip()) / "bin/clang"
+        return str(unwrapped) if unwrapped.is_file() else None
+    return str(selected)
+
+
+def read_existing_payload(header: pathlib.Path) -> bytes:
+    text = header.read_text()
+    size = re.search(r"kernels_hsaco_size\s*=\s*(\d+)\s*;", text)
+    array = re.search(r"kernels_hsaco\[\d+\]\s*=\s*\{(.*?)\};", text, re.S)
+    if not size or not array:
+        raise ValueError("invalid kernel blob header")
+    payload = bytes(int(value, 16) for value in re.findall(r"0x([0-9a-fA-F]{2})", array.group(1)))
+    if len(payload) != int(size.group(1)):
+        raise ValueError("kernel blob size does not match its payload")
+    return payload
 
 
 def main() -> int:
@@ -73,6 +81,11 @@ def main() -> int:
     clang = find_clang(args.clang)
     if clang is None:
         print("no clang found; run this through the clean Nix entry", file=sys.stderr)
+        return 1
+    expected_version = json.loads((REPO_ROOT / "toolchains/compiler-epoch-1.json").read_text())["llvm_version"]
+    version = subprocess.run([clang, "--version"], capture_output=True, text=True, check=False)
+    if version.returncode != 0 or f"clang version {expected_version}" not in version.stdout:
+        print(f"kernel compiler must match the pinned LLVM {expected_version}", file=sys.stderr)
         return 1
     if not KERNEL_SOURCE.exists():
         print(f"missing kernel source: {KERNEL_SOURCE}", file=sys.stderr)
@@ -92,11 +105,15 @@ def main() -> int:
 
     payload = object_path.read_bytes()
     if args.check:
-        committed = read_existing_size(BLOB_HEADER)
-        if committed == len(payload):
-            print(f"the committed code object matches the source ({committed} bytes)")
+        try:
+            committed = read_existing_payload(BLOB_HEADER)
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        if committed == payload:
+            print(f"the committed code object matches the source byte-for-byte ({len(payload)} bytes)")
             return 0
-        print(f"the committed code object is stale: {committed} bytes against {len(payload)}")
+        print(f"the committed code object is stale: content differs ({len(committed)} / {len(payload)} bytes)")
         return 1
 
     body = ",\n  ".join(

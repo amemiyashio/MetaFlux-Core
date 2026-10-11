@@ -1,0 +1,28 @@
+/* Bind tensor views to their backing allocation, whose extent stays fixed. */
+#ifndef METAFLUX_LLAMA_TENSOR_H
+#define METAFLUX_LLAMA_TENSOR_H
+#include "ggml-backend.h"
+#include "kfd_driver_bridge.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+static inline bool mf_tensor_address(const struct ggml_tensor * tensor, uint64_t * address) {
+    if (tensor == NULL || tensor->data == NULL || address == NULL) return false;
+    const size_t bytes = ggml_nbytes(tensor);
+    if (bytes == 0) return false;
+    const struct ggml_tensor * storage = tensor;
+    while (storage->buffer == NULL && storage->view_src != NULL) storage = storage->view_src;
+    if (storage->buffer == NULL) {
+        return mf_kfd_bridge_register_host_range(tensor->data, bytes, address) == 0;
+    }
+    if (!ggml_backend_buffer_is_host(storage->buffer)) return false;
+    void * base = ggml_backend_buffer_get_base(storage->buffer);
+    const size_t size = ggml_backend_buffer_get_size(storage->buffer);
+    const uintptr_t start = (uintptr_t)base, data = (uintptr_t)tensor->data;
+    if (base == NULL || data < start || data - start >= size || bytes > size - (data - start)) return false;
+    uint64_t device = 0;
+    if (mf_kfd_bridge_register_host_range(base, size, &device) != 0) return false;
+    *address = device + (data - start);
+    return true;
+}
+#endif

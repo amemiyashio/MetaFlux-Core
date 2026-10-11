@@ -18,6 +18,7 @@
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
+#include "metaflux_tensor.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -170,8 +171,7 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
                         freq_scale, attn_factor);
 
     uint64_t dst_va = 0, src_va = 0;
-    if (mf_kfd_bridge_register_host_range(node->data, ggml_nbytes(node), &dst_va) != 0 ||
-        mf_kfd_bridge_register_host_range(node->src[0]->data, ggml_nbytes(node->src[0]), &src_va) != 0) {
+    if (!mf_tensor_address(node, &dst_va) || !mf_tensor_address(node->src[0], &src_va)) {
         return false;
     }
     struct {
@@ -251,9 +251,8 @@ static bool mf_glu_dispatch(struct ggml_tensor * node) {
     }
     uint64_t c = 0, a = 0, b = 0;
     const size_t bytes = (size_t) elements * sizeof(float);
-    if (mf_kfd_bridge_register_host_range(node->data, bytes, &c) != 0 ||
-        mf_kfd_bridge_register_host_range(node->src[0]->data, bytes, &a) != 0 ||
-        mf_kfd_bridge_register_host_range(node->src[1]->data, bytes, &b) != 0) {
+    if (!mf_tensor_address(node, &c) || !mf_tensor_address(node->src[0], &a) ||
+        !mf_tensor_address(node->src[1], &b)) {
         return false;
     }
     struct {
@@ -352,27 +351,12 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     const struct ggml_tensor * v = node->src[2];
     const struct ggml_tensor * mask = node->src[3];
     uint64_t out_va = 0, q_va = 0, k_va = 0, v_va = 0, mask_va = 0;
-    /* Register the tensors' full storage, not the logical length of this step:
-     * a key or value cache grows by one row per generated token, so a
-     * length-keyed registration would unlock and relock overlapping pages on
-     * every step, and the remap can race the next dispatch's page-table state
-     * even under per-dispatch waits - measured as one abruptly corrupt forward
-     * pass per long generation, which then poisons the cache for the rest of
-     * that conversation. The storage size is fixed at allocation, so the
-     * pointer-keyed cache holds one mapping per tensor for the process's life. */
-    int (*const pin)(void *, size_t, uint64_t *) = mf_kfd_bridge_lock_fresh;
-    if (pin(node->data, ggml_nbytes(node), &out_va) != 0 ||
-        pin(q->data, ggml_nbytes(q), &q_va) != 0 ||
-        pin(k->data, ggml_nbytes(k), &k_va) != 0 ||
-        pin(v->data, ggml_nbytes(v), &v_va) != 0) {
-        mf_kfd_bridge_release_fresh();
+    /* Cache one mapping per backing buffer; temporary unlocks of overlapping
+     * tensor views can invalidate another operator's still-live device address. */
+    if (!mf_tensor_address(node, &out_va) || !mf_tensor_address(q, &q_va) ||
+        !mf_tensor_address(k, &k_va) || !mf_tensor_address(v, &v_va) ||
+        (mask != NULL && !mf_tensor_address(mask, &mask_va))) {
         return false;
-    }
-    if (mask != NULL) {
-        if (pin(mask->data, ggml_nbytes(mask), &mask_va) != 0) {
-            mf_kfd_bridge_release_fresh();
-            return false;
-        }
     }
     struct {
         uint64_t out;
@@ -423,10 +407,7 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
                                           1U, 1U, lds);
     if (launched) {
         mf_queue_flush();
-        mf_kfd_bridge_release_fresh();
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
-    } else {
-        mf_kfd_bridge_release_fresh();
     }
     return launched;
 }
@@ -527,8 +508,7 @@ static void mf_attn_audit(const struct ggml_tensor * node, uint32_t d, uint32_t 
             }
             const float p = expf(s * scale + mv - m);
             sum += p;
-            acc = (float) (_Float16) (acc + p * f16_bits(vh[(size_t) kv_head * kv_st_g +
-                                                            (size_t) kv * kv_st_k + probe_dim]));
+            acc += p * f16_bits(vh[(size_t) kv_head * kv_st_g + (size_t) kv * kv_st_k + probe_dim]);
         }
     }
     const float want = (sum == 0.0f) ? 0.0f : acc / sum;
@@ -537,7 +517,7 @@ static void mf_attn_audit(const struct ggml_tensor * node, uint32_t d, uint32_t 
     const uint64_t k_after = mf_hash_bytes(k->data, ggml_nbytes(k));
     const uint64_t v_after = mf_hash_bytes(v->data, ggml_nbytes(v));
     const uint64_t q_after = mf_hash_bytes(q->data, ggml_nbytes(q));
-    if (rel > 5e-3f) {
+    if (!isfinite(want) || !isfinite(got) || rel > 5e-3f) {
         fprintf(stderr,
                 "MetaFlux backend: AUDIT MISMATCH attn head0 token%u dim0 want=%.6g got=%.6g rel=%.4g "
                 "(n_kv=%u n_q=%u) | input stable: k=%d v=%d q=%d\n",
