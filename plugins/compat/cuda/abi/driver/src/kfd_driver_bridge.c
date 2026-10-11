@@ -382,6 +382,8 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
   return status == HSA_STATUS_SUCCESS ? 0 : -1;
 }
 
+static void release_host_ranges(void);
+
 void mf_kfd_bridge_shutdown(void) {
   if (!s_kfd_active) return;
   s_kfd_active = 0;
@@ -420,6 +422,9 @@ void mf_kfd_bridge_shutdown(void) {
     s_queue_hw = NULL;
     s_ring_packets = NULL;
   }
+  release_host_ranges();
+  s_kernel_cache_count = 0;
+  s_kernarg_offset = 0;
   if (s_fn.shut_down) {
     s_fn.shut_down();
   }
@@ -429,8 +434,18 @@ void mf_kfd_bridge_shutdown(void) {
   }
 }
 
+typedef struct OwnedAllocation {
+  void* cpu;
+  size_t span;
+  uint64_t gpu;
+} OwnedAllocation;
+#define MAX_OWNED_ALLOCATIONS 1024U
+static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
+static size_t s_owned_count;
+
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
-  if (!s_kfd_active || bytes == 0 || out_cpu_ptr == NULL || out_gpu_va == NULL) {
+  if (!s_kfd_active || bytes == 0 || bytes > SIZE_MAX - 4095U ||
+      s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
   }
   const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
@@ -447,6 +462,7 @@ int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) 
   }
   *out_cpu_ptr = cpu_ptr;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
+  s_owned[s_owned_count++] = (OwnedAllocation){cpu_ptr, aligned_bytes, *out_gpu_va};
   return 0;
 }
 
@@ -470,6 +486,18 @@ typedef struct RegisteredRange {
 #define MAX_REGISTERED_RANGES 1024
 static RegisteredRange s_registered[MAX_REGISTERED_RANGES];
 static size_t s_registered_count = 0;
+
+static void release_host_ranges(void) {
+  for (size_t i = 0; i < s_registered_count; ++i) {
+    (void)s_fn.memory_unlock(s_registered[i].lock_base);
+  }
+  s_registered_count = 0;
+  for (size_t i = 0; i < s_owned_count; ++i) {
+    (void)s_fn.memory_unlock(s_owned[i].cpu);
+    munmap(s_owned[i].cpu, s_owned[i].span);
+  }
+  s_owned_count = 0;
+}
 
 /* Diagnostic: locks the range without consulting or updating the cache. Used
  * to distinguish a stale cached device address from a kernel fault: if results
@@ -496,6 +524,20 @@ int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
 int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
+  }
+
+  /* Tensor views inside a bridge allocation already have one live mapping.
+   * Relocking their overlapping pages creates registrations whose later growth
+   * can unlock storage still referenced by other tensors. */
+  for (size_t i = 0; i < s_owned_count; ++i) {
+    const uintptr_t base = (uintptr_t)s_owned[i].cpu;
+    const uintptr_t raw = (uintptr_t)ptr;
+    if (raw >= base && raw - base < s_owned[i].span) {
+      const size_t offset = raw - base;
+      if (bytes > s_owned[i].span - offset) return -1;
+      *out_gpu_va = s_owned[i].gpu + offset;
+      return 0;
+    }
   }
 
   /* A growing tensor - a key/value cache is the everyday case - must not lock
@@ -554,10 +596,18 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
 }
 
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
-  if (!s_kfd_active || cpu_ptr == NULL) {
+  if (!s_kfd_active || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
     return -1;
   }
   const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+  size_t owner = s_owned_count;
+  for (size_t i = 0; i < s_owned_count; ++i) {
+    if (s_owned[i].cpu == cpu_ptr && s_owned[i].span == aligned_bytes) {
+      owner = i;
+      break;
+    }
+  }
+  if (owner == s_owned_count) return -1;
 
   /* Drop every registration that points into the range being freed. The
    * allocator reuses a just-unmapped address immediately, so a stale entry would
@@ -569,7 +619,7 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
   for (size_t i = 0; i < s_registered_count; ++i) {
     const uintptr_t range_begin = (uintptr_t)cpu_ptr;
     const uintptr_t range_end = range_begin + aligned_bytes;
-    const uintptr_t entry_begin = (uintptr_t)s_registered[i].host_ptr;
+    const uintptr_t entry_begin = (uintptr_t)s_registered[i].lock_base;
     const uintptr_t entry_end = entry_begin + s_registered[i].locked_span;
     const bool inside = entry_begin < range_end && range_begin < entry_end;
     if (!inside) {
@@ -580,6 +630,7 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
 
   s_fn.memory_unlock(cpu_ptr);
   munmap(cpu_ptr, aligned_bytes);
+  s_owned[owner] = s_owned[--s_owned_count];
   return 0;
 }
 
@@ -771,6 +822,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
   s_signal_cursor++;
   s_last_signal = completion;
   pkt->completion_signal = completion.handle;
+  /* The command processor may observe a valid header before the doorbell.
+   * Reset the signal while the packet is still invalid, before publication. */
+  s_fn.signal_store_screlease(completion, 1);
 
   const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
                                      AQL_HEADER_BARRIER_BIT |
@@ -779,8 +833,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
 
-  /* Reset this dispatch's signal and trigger MMIO doorbell write (0 syscalls) */
-  s_fn.signal_store_screlease(completion, 1);
+  /* Trigger MMIO doorbell write (0 syscalls). */
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
   if (wait_completion) {

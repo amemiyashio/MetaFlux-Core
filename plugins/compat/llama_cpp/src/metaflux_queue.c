@@ -69,14 +69,9 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
     if (mf_kfd_bridge_is_wedged()) {
         return false;
     }
-    /* Dispatching without waiting exposed a race measured at roughly one long
-     * generation in seven: the output is correct for a while and then abruptly
-     * turns to garbage, across weight modes and registration strategies, while
-     * the identical runs with a wait after every dispatch were clean in every
-     * attempt - so the fault sits in the asynchronous window, not in the
-     * kernels. Waiting costs about four percent of decode rate, so the safe
-     * order is the default; MF_METAFLUX_ASYNC=1 opts into the queued mode for
-     * the attribution work that will isolate it. */
+    /* Synchronous dispatch is the default. MF_METAFLUX_ASYNC=1 enables queued
+     * dispatch for separate diagnostics; completion waits alone do not prove
+     * correctness of kernel addresses or memory registration lifetimes. */
     static int async_mode = -1;
     if (async_mode < 0) {
         const char * value = getenv("MF_METAFLUX_ASYNC");

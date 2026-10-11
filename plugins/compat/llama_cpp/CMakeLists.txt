@@ -135,6 +135,12 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
 
   if(BUILD_TESTING)
+    add_executable(metaflux_kfd_bridge_regression tests/kfd_bridge_regression.c)
+    target_include_directories(metaflux_kfd_bridge_regression PRIVATE "${_hsa_include_dir}")
+    target_link_libraries(metaflux_kfd_bridge_regression PRIVATE dl)
+    add_test(NAME metaflux.serving-baseline.kfd_bridge COMMAND metaflux_kfd_bridge_regression)
+    set_tests_properties(metaflux.serving-baseline.kfd_bridge PROPERTIES LABELS "check:serving-baseline")
+
     add_test(
       NAME metaflux.serving-baseline.parity
       COMMAND metaflux_ggml_backend_parity "$<TARGET_FILE:metaflux_ggml_backend>"

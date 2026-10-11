@@ -418,9 +418,7 @@ static void metaflux_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer->context == NULL) {
         return;
     }
-    if (mf_kfd_bridge_free(buffer->context, buffer->size) != 0) {
-        free(buffer->context);
-    }
+    mf_kfd_bridge_free(buffer->context, buffer->size);
 }
 
 static void * metaflux_buffer_base(ggml_backend_buffer_t buffer) {
@@ -485,11 +483,8 @@ static ggml_backend_buffer_t metaflux_buft_alloc_buffer(ggml_backend_buffer_type
         memset(base, 0, size);
         return ggml_backend_buffer_init(buft, metaflux_buffer_iface, base, size);
     }
-    if (posix_memalign(&base, 4096, size) != 0) {
-        return NULL;
-    }
-    memset(base, 0, size);
-    return ggml_backend_buffer_init(buft, metaflux_buffer_iface, base, size);
+    /* A device buffer must have a live mapping; surface allocation failure. */
+    return NULL;
 }
 
 static const struct ggml_backend_buffer_type_i metaflux_buft_iface = {
