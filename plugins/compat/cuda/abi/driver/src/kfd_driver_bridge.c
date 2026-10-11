@@ -89,6 +89,11 @@ typedef struct HsaFunctions {
                                              hsa_wait_state_t wait_state_hint);
   hsa_status_t (*memory_lock)(void* host_ptr, size_t size, hsa_agent_t* agents, int num_agents, void** agent_ptr);
   hsa_status_t (*memory_unlock)(void* host_ptr);
+  hsa_status_t (*agent_iterate_regions)(hsa_agent_t agent,
+      hsa_status_t (*callback)(hsa_region_t region, void* data), void* data);
+  hsa_status_t (*region_get_info)(hsa_region_t region, hsa_region_info_t attribute, void* value);
+  hsa_status_t (*memory_allocate)(hsa_region_t region, size_t size, void** ptr);
+  hsa_status_t (*memory_free)(void* ptr);
   hsa_status_t (*code_object_reader_create_from_memory)(const void* mem, size_t size, hsa_code_object_reader_t* reader);
   hsa_status_t (*code_object_reader_destroy)(hsa_code_object_reader_t reader);
   hsa_status_t (*executable_create_alt)(hsa_profile_t profile, hsa_default_float_rounding_mode_t default_float_rounding_mode,
@@ -112,6 +117,8 @@ static void* s_hsa_lib = NULL;
 static HsaFunctions s_fn;
 static int s_kfd_active = 0;
 static hsa_agent_t s_gpu_agent = {0};
+static hsa_region_t s_host_region = {0};
+static hsa_region_t s_kernarg_region = {0};
 static hsa_queue_t* s_hsa_queue = NULL;
 static AmdQueueHw* s_queue_hw = NULL;
 static AqlKernelDispatchPacket* s_ring_packets = NULL;
@@ -161,6 +168,24 @@ static hsa_status_t find_gpu_agent_callback(hsa_agent_t agent, void* data) {
       return HSA_STATUS_INFO_BREAK;
     }
   }
+  return HSA_STATUS_SUCCESS;
+}
+
+/* CPU and GPU share fine-grained allocations. Kernel arguments additionally
+ * require the KERNARG flag; a pinned anonymous host range does not prove it. */
+static hsa_status_t find_host_region_callback(hsa_region_t region, void* data) {
+  (void)data;
+  hsa_region_segment_t segment;
+  uint32_t flags = 0;
+  bool alloc_allowed = false;
+  if (s_fn.region_get_info(region, HSA_REGION_INFO_SEGMENT, &segment) != HSA_STATUS_SUCCESS ||
+      segment != HSA_REGION_SEGMENT_GLOBAL ||
+      s_fn.region_get_info(region, HSA_REGION_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed) != HSA_STATUS_SUCCESS ||
+      !alloc_allowed ||
+      s_fn.region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS ||
+      !(flags & HSA_REGION_GLOBAL_FLAG_FINE_GRAINED)) return HSA_STATUS_SUCCESS;
+  if (!s_host_region.handle) s_host_region = region;
+  if (flags & HSA_REGION_GLOBAL_FLAG_KERNARG) s_kernarg_region = region;
   return HSA_STATUS_SUCCESS;
 }
 
@@ -222,6 +247,10 @@ int mf_kfd_bridge_init(void) {
   LOAD_SYM("hsa_signal_wait_scacquire", signal_wait_scacquire);
   LOAD_SYM("hsa_amd_memory_lock", memory_lock);
   LOAD_SYM("hsa_amd_memory_unlock", memory_unlock);
+  LOAD_SYM("hsa_agent_iterate_regions", agent_iterate_regions);
+  LOAD_SYM("hsa_region_get_info", region_get_info);
+  LOAD_SYM("hsa_memory_allocate", memory_allocate);
+  LOAD_SYM("hsa_memory_free", memory_free);
   LOAD_SYM("hsa_code_object_reader_create_from_memory", code_object_reader_create_from_memory);
   LOAD_SYM("hsa_code_object_reader_destroy", code_object_reader_destroy);
   LOAD_SYM("hsa_executable_create_alt", executable_create_alt);
@@ -242,6 +271,16 @@ int mf_kfd_bridge_init(void) {
   s_gpu_agent.handle = 0;
   s_fn.iterate_agents(find_gpu_agent_callback, &s_gpu_agent);
   if (s_gpu_agent.handle == 0) {
+    s_fn.shut_down();
+    dlclose(s_hsa_lib);
+    s_hsa_lib = NULL;
+    return -1;
+  }
+
+  s_host_region.handle = 0;
+  s_kernarg_region.handle = 0;
+  s_fn.agent_iterate_regions(s_gpu_agent, find_host_region_callback, NULL);
+  if (!s_host_region.handle || !s_kernarg_region.handle) {
     s_fn.shut_down();
     dlclose(s_hsa_lib);
     s_hsa_lib = NULL;
@@ -273,33 +312,26 @@ int mf_kfd_bridge_init(void) {
     s_signal_pool_count = i + 1U;
   }
   if (s_signal_pool_count == 0) {
+    s_kfd_active = 1;
+    mf_kfd_bridge_shutdown();
     return -1;
   }
   s_last_signal = s_signal_pool[0];
   if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
-    s_fn.queue_destroy(s_hsa_queue);
-    s_hsa_queue = NULL;
-    s_fn.shut_down();
-    dlclose(s_hsa_lib);
-    s_hsa_lib = NULL;
+    s_kfd_active = 1;
+    mf_kfd_bridge_shutdown();
     return -1;
   }
 
-  /* Allocate and lock kernarg ring buffer */
-  s_kernarg_cpu = mmap(NULL, (size_t)KFD_KERNARG_RING_SIZE,
-                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (s_kernarg_cpu == MAP_FAILED) {
-    s_kernarg_cpu = NULL;
-  } else {
-    void* gpu_va_ptr = NULL;
-    if (s_fn.memory_lock(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE, &s_gpu_agent, 1, &gpu_va_ptr) == HSA_STATUS_SUCCESS) {
-      s_kernarg_gpu_va = (uint64_t)(uintptr_t)gpu_va_ptr;
-    } else {
-      munmap(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE);
-      s_kernarg_cpu = NULL;
-      s_kernarg_gpu_va = 0;
-    }
+  /* Allocate the argument ring from the runtime's coherent kernarg region. */
+  if (s_fn.memory_allocate(s_kernarg_region, (size_t)KFD_KERNARG_RING_SIZE,
+                           &s_kernarg_cpu) != HSA_STATUS_SUCCESS || s_kernarg_cpu == NULL) {
+    s_kfd_active = 1;
+    mf_kfd_bridge_shutdown();
+    return -1;
   }
+  memset(s_kernarg_cpu, 0, (size_t)KFD_KERNARG_RING_SIZE);
+  s_kernarg_gpu_va = (uint64_t)(uintptr_t)s_kernarg_cpu;
 
   /* Load embedded native RDNA3 code object */
   #if HAVE_KFD_KERNELS_BLOB
@@ -388,6 +420,14 @@ void mf_kfd_bridge_shutdown(void) {
   if (!s_kfd_active) return;
   s_kfd_active = 0;
 
+  /* Retire the queue before releasing code, arguments or completion signals. */
+  if (s_hsa_queue != NULL && s_fn.queue_destroy) {
+    s_fn.queue_destroy(s_hsa_queue);
+    s_hsa_queue = NULL;
+    s_queue_hw = NULL;
+    s_ring_packets = NULL;
+  }
+
   if (s_executable.handle != 0 && s_fn.executable_destroy) {
     s_fn.executable_destroy(s_executable);
     s_executable.handle = 0;
@@ -396,9 +436,8 @@ void mf_kfd_bridge_shutdown(void) {
     s_fn.code_object_reader_destroy(s_reader);
     s_reader.handle = 0;
   }
-  if (s_kernarg_cpu != NULL && s_fn.memory_unlock) {
-    s_fn.memory_unlock(s_kernarg_cpu);
-    munmap(s_kernarg_cpu, (size_t)KFD_KERNARG_RING_SIZE);
+  if (s_kernarg_cpu != NULL && s_fn.memory_free) {
+    s_fn.memory_free(s_kernarg_cpu);
     s_kernarg_cpu = NULL;
     s_kernarg_gpu_va = 0;
   }
@@ -416,15 +455,11 @@ void mf_kfd_bridge_shutdown(void) {
     s_fn.signal_destroy(s_completion_signal);
     s_completion_signal.handle = 0;
   }
-  if (s_hsa_queue != NULL && s_fn.queue_destroy) {
-    s_fn.queue_destroy(s_hsa_queue);
-    s_hsa_queue = NULL;
-    s_queue_hw = NULL;
-    s_ring_packets = NULL;
-  }
   release_host_ranges();
   s_kernel_cache_count = 0;
   s_kernarg_offset = 0;
+  s_host_region.handle = 0;
+  s_kernarg_region.handle = 0;
   if (s_fn.shut_down) {
     s_fn.shut_down();
   }
@@ -449,17 +484,13 @@ int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) 
     return -1;
   }
   const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
-  void* cpu_ptr = mmap(NULL, aligned_bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (cpu_ptr == MAP_FAILED) {
-    return -1;
-  }
-  void* locked_gpu_va = NULL;
-  if (s_fn.memory_lock(cpu_ptr, aligned_bytes, &s_gpu_agent, 1, &locked_gpu_va) != HSA_STATUS_SUCCESS ||
-      locked_gpu_va == NULL) {
-    munmap(cpu_ptr, aligned_bytes);
-    return -1;
-  }
+  void* cpu_ptr = NULL;
+  if (!s_host_region.handle || s_fn.memory_allocate == NULL ||
+      s_fn.memory_allocate(s_host_region, aligned_bytes, &cpu_ptr) != HSA_STATUS_SUCCESS ||
+      cpu_ptr == NULL) return -1;
+  /* Callers rely on zeroed tile padding, as with the previous anonymous mmap. */
+  memset(cpu_ptr, 0, aligned_bytes);
+  void* locked_gpu_va = cpu_ptr;
   *out_cpu_ptr = cpu_ptr;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
   s_owned[s_owned_count++] = (OwnedAllocation){cpu_ptr, aligned_bytes, *out_gpu_va};
@@ -497,8 +528,7 @@ static void release_host_ranges(void) {
   }
   s_registered_count = 0;
   for (size_t i = 0; i < s_owned_count; ++i) {
-    (void)s_fn.memory_unlock(s_owned[i].cpu);
-    munmap(s_owned[i].cpu, s_owned[i].span);
+    (void)s_fn.memory_free(s_owned[i].cpu);
   }
   s_owned_count = 0;
 }
@@ -660,8 +690,7 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
   }
   s_registered_count = out;
 
-  s_fn.memory_unlock(cpu_ptr);
-  munmap(cpu_ptr, aligned_bytes);
+  if (s_fn.memory_free(cpu_ptr) != HSA_STATUS_SUCCESS) return -1;
   s_owned[owner] = s_owned[--s_owned_count];
   return 0;
 }

@@ -9,7 +9,21 @@ size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t b) { return b->size; }
 bool ggml_backend_buffer_is_host(ggml_backend_buffer_t b) { return b->host; }
 size_t ggml_nbytes(const struct ggml_tensor * t) { return (size_t)t->ne[0] * sizeof(float); }
 
-static unsigned locks, unlocks;
+static unsigned locks, unlocks, allocations, frees;
+static int fail_allocation;
+static hsa_status_t allocate_memory(hsa_region_t region, size_t size, void **ptr) {
+    if (region.handle != 11 || fail_allocation) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    *ptr = aligned_alloc(4096, size);
+    if (!*ptr) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    memset(*ptr, 0xa5, size);
+    ++allocations;
+    return HSA_STATUS_SUCCESS;
+}
+static hsa_status_t free_memory(void *ptr) {
+    ++frees;
+    free(ptr);
+    return HSA_STATUS_SUCCESS;
+}
 static int published_before_reset;
 static AqlKernelDispatchPacket packet;
 static hsa_status_t lock_memory(void *host, size_t bytes, hsa_agent_t *agents,
@@ -38,22 +52,29 @@ int main(void) {
     s_kfd_active = 1;
     s_fn.memory_lock = lock_memory;
     s_fn.memory_unlock = unlock_memory;
+    s_fn.memory_allocate = allocate_memory;
+    s_fn.memory_free = free_memory;
+    s_host_region.handle = 11;
     void *host = NULL;
     uint64_t device = 0, view = 0;
     int failures = 0;
-    if (mf_kfd_bridge_alloc(8192, &host, &device) != 0) return 1;
+    fail_allocation = 1;
+    if (mf_kfd_bridge_alloc(8192, &host, &device) != -1 || s_owned_count != 0 || locks != 0) return 1;
+    fail_allocation = 0;
+    if (mf_kfd_bridge_alloc(8192, &host, &device) != 0 || device != (uintptr_t)host) return 1;
+    for (size_t i = 0; i < 8192; ++i) if (((unsigned char *)host)[i] != 0) return 1;
     if (mf_kfd_bridge_register_host_range((char *)host + 128, 1024, &view) != 0 ||
-        view != device + 128 || locks != 1) {
+        view != device + 128 || locks != 0) {
         fprintf(stderr, "FAIL: an allocated view must reuse its existing device mapping\n");
         ++failures;
     }
     if (mf_kfd_bridge_register_host_range((char *)host + 128, 4096, &view) != 0 ||
-        view != device + 128 || locks != 1 || unlocks != 0) {
+        view != device + 128 || locks != 0 || unlocks != 0) {
         fprintf(stderr, "FAIL: growing a view within its allocation must not remap pages\n");
         ++failures;
     }
     if (mf_kfd_bridge_lock_fresh((char *)host + 128, 1024, &view) != 0 ||
-        view != device + 128 || locks != 1 || s_fresh_lock_count != 0) {
+        view != device + 128 || locks != 0 || s_fresh_lock_count != 0) {
         fprintf(stderr, "FAIL: a temporary view must preserve its backing allocation mapping\n");
         ++failures;
     }
@@ -67,9 +88,9 @@ int main(void) {
         fprintf(stderr, "FAIL: out-of-range views and partial frees must be rejected\n");
         ++failures;
     }
-    if (mf_kfd_bridge_free(host, 8192) != 0 || unlocks != 1 ||
+    if (mf_kfd_bridge_free(host, 8192) != 0 || unlocks != 0 ||
         mf_kfd_bridge_free(host, 8192) != -1) {
-        fprintf(stderr, "FAIL: an allocation must unlock once when freed\n");
+        fprintf(stderr, "FAIL: an allocation must be returned to the runtime once when freed\n");
         ++failures;
     }
 
@@ -77,17 +98,17 @@ int main(void) {
     struct ggml_backend_buffer backing = {arena, sizeof(arena), true};
     struct ggml_tensor tensor = {.buffer = &backing, .data = arena + 128};
     tensor.ne[0] = 256;
-    if (!mf_tensor_address(&tensor, &view) || view != (uintptr_t)arena + 4096 + 128 || locks != 2) ++failures;
+    if (!mf_tensor_address(&tensor, &view) || view != (uintptr_t)arena + 4096 + 128 || locks != 1) ++failures;
     tensor.ne[0] = 1024;
-    if (!mf_tensor_address(&tensor, &view) || locks != 2 || unlocks != 1) {
+    if (!mf_tensor_address(&tensor, &view) || locks != 1 || unlocks != 0) {
         fprintf(stderr, "FAIL: a growing tensor view must reuse its full backing buffer\n");
         ++failures;
     }
     struct ggml_tensor alias = {.data = arena + 4096, .view_src = &tensor};
     alias.ne[0] = 16;
-    if (!mf_tensor_address(&alias, &view) || view != (uintptr_t)arena + 8192 || locks != 2) ++failures;
+    if (!mf_tensor_address(&alias, &view) || view != (uintptr_t)arena + 8192 || locks != 1) ++failures;
     alias.data = arena + 8160;
-    if (mf_tensor_address(&alias, &view) || locks != 2) {
+    if (mf_tensor_address(&alias, &view) || locks != 1) {
         fprintf(stderr, "FAIL: a view extending past its backing buffer must be rejected\n");
         ++failures;
     }
@@ -115,7 +136,7 @@ int main(void) {
     }
     if (mf_kfd_bridge_alloc(4096, &host, &device) != 0) return 1;
     mf_kfd_bridge_shutdown();
-    if (s_owned_count || s_registered_count || unlocks != 3) {
+    if (s_owned_count || s_registered_count || unlocks != 1 || allocations != 2 || frees != 2) {
         fprintf(stderr, "FAIL: shutdown must release mappings and clear their cache\n");
         ++failures;
     }
