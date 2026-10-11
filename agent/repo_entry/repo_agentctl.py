@@ -22,7 +22,7 @@ from agent.repo_engine.repo_admission import RepoAdmissionError, inspect_repo_ad
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError, resolve_repo_task_checks
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
-from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writable_path
+from agent.repo_engine.repo_write_boundary import repo_prepare_execution, repo_writable_path
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
 from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_scheduler_plan import repo_scheduler_decompose
@@ -410,5 +410,5 @@ def repo_main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+    repo_prepare_execution()
     raise SystemExit(repo_main())

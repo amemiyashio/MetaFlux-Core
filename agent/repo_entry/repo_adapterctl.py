@@ -13,7 +13,7 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(repository))
 
 from agent.repo_adapters.repo_runtime import RepoAdapterRuntime, RepoAdapterRuntimeError, run_repo_stream
-from agent.repo_engine.repo_write_boundary import repo_guard_entry, repo_writable_path
+from agent.repo_engine.repo_write_boundary import repo_prepare_execution, repo_writable_path
 
 
 def repo_main(argv: list[str] | None = None) -> int:
@@ -30,5 +30,5 @@ def repo_main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+    repo_prepare_execution()
     raise SystemExit(repo_main())

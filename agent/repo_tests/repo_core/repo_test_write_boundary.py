@@ -1,16 +1,18 @@
-"""Exercise host-hook decisions and actual kernel write denial."""
+"""Exercise repository path rules and direct command execution."""
 
 from __future__ import annotations
 
 import json
+import os
+import select
 import shutil
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
-from unittest.mock import patch
 import uuid
 
 from agent.repo_engine.repo_scheduler import RepoScheduler, repo_scheduler_database_path
@@ -26,12 +28,13 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=base)
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
+        # This path is used only as rejected hook/path input, never executed.
         self.outside = Path("/tmp") / ("metaflux-denied-" + uuid.uuid4().hex)
 
     def event(self, tool, payload):
         return {"hook_event_name": "PreToolUse", "cwd": str(self.root), "tool_name": tool, "tool_input": payload}
 
-    def run_bounded(self, code):
+    def run_command(self, code):
         return subprocess.run(repo_boundary_command([sys.executable, "-B", "-c", code], cwd=self.root), capture_output=True, text=True)
 
     def test_paths_resolve_traversal_and_symlinks(self):
@@ -54,6 +57,8 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         ]:
             with self.subTest(tool=tool), self.assertRaises(RepoWriteBoundaryError):
                 repo_check_tool(self.event(tool, payload))
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_check_tool({**self.event("Write", {"file_path": "../outside"}), "cwd": str(REPO_WORKSPACE)})
 
     def test_unknown_and_malformed_tools_fail_closed(self):
         for tool, payload in [("mcp__filesystem__write_file", {"path": str(self.outside)}), ("Write", {}), ("Bash", {})]:
@@ -62,63 +67,72 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         with self.assertRaises(RepoWriteBoundaryError):
             repo_check_tool({"tool_name": "Write", "tool_input": {"file_path": "x"}})
 
-    def test_missing_runtime_has_no_unrestricted_fallback(self):
-        with patch("agent.repo_engine.repo_write_boundary.shutil.which", return_value=None), patch("agent.repo_engine.repo_write_boundary.Path.is_file", return_value=False):
-            with self.assertRaises(RepoWriteBoundaryError):
-                repo_boundary_command(["true"])
+    def test_shell_and_launcher_reject_external_working_directories(self):
+        for payload in [{"command": "true", "workdir": "/tmp"}, {"cmd": "true", "workdir": str(self.outside)}]:
+            with self.subTest(payload=payload), self.assertRaises(RepoWriteBoundaryError):
+                repo_check_tool(self.event("Bash", payload))
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_boundary_command(["true"], cwd="/tmp")
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_boundary_command(["true"], cwd=self.root / "missing")
+        for command in ([], [""], [None]):
+            with self.subTest(command=command), self.assertRaises(RepoWriteBoundaryError):
+                repo_boundary_command(command, cwd=self.root)
 
-    def test_kernel_blocks_creation_truncation_rename_and_symlink_escape(self):
-        (self.root / "escape").symlink_to("/tmp", target_is_directory=True)
-        source = self.root / "source"
-        source.write_text("preserved")
-        code = f"""
-from pathlib import Path
-outside=Path({str(self.outside)!r})
-operations=[lambda: outside.mkdir(), lambda: outside.write_text('bad'),
-    lambda: Path('source').rename(outside),
-    lambda: Path('escape/{self.outside.name}').write_text('bad'),
-    lambda: Path('/etc/hosts').chmod(0o600)]
-for operation in operations:
-    try:
-        operation()
-    except OSError:
-        continue
-    raise AssertionError('external mutation was allowed')
-Path('allowed').write_text('ok')
-"""
-        result = self.run_bounded(code)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.outside.exists())
-        self.assertEqual(source.read_text(), "preserved")
-        self.assertEqual((self.root / "allowed").read_text(), "ok")
-
-    def test_rewritten_shell_contains_all_redirection_and_subprocesses(self):
-        script = f"printf ok > allowed; python3 -B -c {shlex.quote('from pathlib import Path; Path(' + repr(str(self.outside)) + ').write_text("bad")')}"
+    def test_rewritten_shell_preserves_redirects_and_subprocesses(self):
+        code = "from pathlib import Path; Path('child').write_text('child output')"
+        script = f"printf ok > allowed; python3 -B -c {shlex.quote(code)}"
         result = repo_check_tool(self.event("Bash", {"command": script}))
         rewritten = result["hookSpecificOutput"]["updatedInput"]["command"]
         completed = subprocess.run(rewritten, shell=True, cwd=self.root, capture_output=True, text=True)
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertFalse(self.outside.exists())
+        self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual((self.root / "allowed").read_text(), "ok")
+        self.assertEqual((self.root / "child").read_text(), "child output")
 
-    def test_interactive_input_and_temporary_files_inherit_the_boundary(self):
-        process = subprocess.run(repo_boundary_command([sys.executable, "-B", "-"], cwd=self.root), input=f"from pathlib import Path\nPath({str(self.outside)!r}).write_text('bad')\n", capture_output=True, text=True)
-        self.assertNotEqual(process.returncode, 0)
-        self.assertFalse(self.outside.exists())
-        result = self.run_bounded("import tempfile; from pathlib import Path; p=Path(tempfile.gettempdir()); assert p.is_relative_to(Path(" + repr(str(REPO_WORKSPACE)) + ")); print(p)")
+    def test_interactive_input_and_temporary_files_stay_in_the_repository(self):
+        code = "from pathlib import Path\nPath('allowed').write_text('stdin output')\n"
+        process = subprocess.run(repo_boundary_command([sys.executable, "-B", "-"], cwd=self.root), input=code, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual((self.root / "allowed").read_text(), "stdin output")
+        result = self.run_command("import tempfile,os; from pathlib import Path; "
+                                  + "p=Path(tempfile.gettempdir()); assert p.is_relative_to(Path(" + repr(str(REPO_WORKSPACE)) + ")); "
+                                  + "assert Path(os.environ['XDG_CACHE_HOME']).is_relative_to(Path(" + repr(str(REPO_WORKSPACE)) + ")); "
+                                  + "f=tempfile.TemporaryFile(); f.write(b'fixture'); f.close()")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_nested_boundaries_work_without_environment_bypass(self):
-        command = repo_boundary_command(repo_boundary_command([sys.executable, "-B", "-c", "from pathlib import Path; Path('nested').write_text('ok')"], cwd=self.root), cwd=self.root)
+    def test_nested_launchers_preserve_working_directory(self):
+        command = repo_boundary_command(repo_boundary_command([sys.executable, "-B", "-c", "from pathlib import Path; Path('nested').write_text('ok')"], cwd=self.root), cwd=REPO_WORKSPACE)
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "nested").read_text(), "ok")
+
+    def test_sibling_hooks_observe_the_actual_process_id(self):
+        code = "import json,os,sys; print(json.dumps({'repo_pid':os.getpid(), 'repo_pid_namespace':os.readlink('/proc/self/ns/pid')}), flush=True); sys.stdin.read(1)"
+        hook = REPO_WORKSPACE / "agent/repo_entry/repo_write_hook.py"
+        command = [sys.executable, "-B", str(hook), "--cwd", str(self.root), "--", sys.executable, "-B", "-c", code]
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(select.select([process.stdout], [], [], 10)[0], "child did not announce its PID")
+            identity = json.loads(process.stdout.readline())
+            self.assertEqual(identity["repo_pid"], process.pid)
+            self.assertEqual(identity["repo_pid_namespace"], os.readlink("/proc/self/ns/pid"))
+            sibling_code = f"import subprocess; result=subprocess.run(['ps','-p',{str(process.pid)!r},'-o','pid='], capture_output=True, text=True, check=True); assert int(result.stdout) == {process.pid}"
+            sibling = subprocess.run([sys.executable, "-B", str(hook), "--cwd", str(self.root), "--", sys.executable, "-B", "-c", sibling_code], capture_output=True, text=True)
+            self.assertEqual(sibling.returncode, 0, sibling.stderr)
+            self.assertEqual(Path(f"/proc/{process.pid}/cwd").resolve(), self.root)
+            _, stderr = process.communicate(input="x", timeout=10)
+            self.assertEqual(process.returncode, 0, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
 
     def test_internal_worktree_keeps_git_metadata_inside_the_main_workspace(self):
         engine = self.root / "agent/repo_engine"
         entry = self.root / "agent/repo_entry"
         engine.mkdir(parents=True)
         entry.mkdir(parents=True)
-        for relative in ("agent/repo_engine/repo_write_boundary.py", "agent/repo_entry/repo_write_hook.py"):
+        for relative in ("agent/repo_engine/repo_write_boundary.py", "agent/repo_engine/repo_access.py", "agent/repo_engine/repo_locks.py", "agent/repo_entry/repo_write_hook.py"):
             shutil.copyfile(REPO_WORKSPACE / relative, self.root / relative)
         for command in (["git", "init", "-q"], ["git", "add", "agent"], ["git", "-c", "user.name=Boundary Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"]):
             subprocess.run(command, cwd=self.root, check=True, capture_output=True)
@@ -129,17 +143,6 @@ Path('allowed').write_text('ok')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("passed", (self.root / ".git/config").read_text())
         subprocess.run(["git", "worktree", "remove", str(workspace)], cwd=self.root, check=True, capture_output=True)
-
-    def test_guard_detection_rejects_an_extra_writable_host_mount(self):
-        probe = "from agent.repo_engine.repo_write_boundary import repo_boundary_active; assert not repo_boundary_active()"
-        command = repo_boundary_command([sys.executable, "-B", "-c", probe])
-        index = command.index("--proc")
-        # A bind of the already read-only host /tmp stays read-only when this
-        # test itself is bounded. Use an empty namespace-local mount to probe
-        # detection of extra writable roots without any host scratch writes.
-        command[index:index] = ["--tmpfs", "/tmp"]
-        result = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_scheduler_rejects_tmp_root_and_database_symlink_escapes(self):
         (self.root / "agent").mkdir()
@@ -159,11 +162,16 @@ Path('allowed').write_text('ok')
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_project_execution_config_uses_hook_path_policy(self):
+        config = tomllib.loads((REPO_WORKSPACE / ".codex/config.toml").read_text())
+        self.assertEqual(config["sandbox_mode"], "danger-full-access")
+        self.assertNotIn("sandbox_workspace_write", config)
+
     def test_both_tracked_hosts_install_the_same_pre_tool_guard(self):
         for name in (".codex/hooks.json", ".claude/settings.json"):
             config = json.loads((REPO_WORKSPACE / name).read_text())
             hook = config["hooks"]["PreToolUse"][0]
-            expected = "Bash|apply_patch|Edit|Write" if name.startswith(".codex") else "Bash|Edit|Write|MultiEdit|NotebookEdit"
+            expected = "Bash|apply_patch|Edit|Write|Read|Glob|Grep" if name.startswith(".codex") else "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Glob|Grep"
             self.assertEqual(hook["matcher"], expected)
             self.assertIn("repo_write_hook.py", hook["hooks"][0]["command"])
 

@@ -41,8 +41,8 @@ class GpuObserver:
             raise
 
     def _kfd_pids(self):
-        # Sysfs identifiers need not match /proc inside bubblewrap's PID
-        # namespace. Observe kernel context identities separately.
+        # Track KFD contexts separately from the supervised process group;
+        # device activity can also originate from other callers.
         return {int(path.name) for path in self.proc.iterdir() if path.name.isdigit()}
 
     def observe(self):

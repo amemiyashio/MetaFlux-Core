@@ -199,8 +199,9 @@ class RecursiveHarnessTests(unittest.TestCase):
                 with self.assertRaises(RepoDecompositionError):
                     validate_repo_plan_patch(plan, RepoPlanPatch("root", (leaf,)))
 
+    @patch("agent.repo_engine.repo_decompose.resolve_repo_environment")
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
-    def test_planner_rejects_malformed_or_empty_output_and_wrong_parent(self, run_planner) -> None:
+    def test_planner_rejects_malformed_or_empty_output_and_wrong_parent(self, run_planner, resolve_environment) -> None:
         import json
         plan = {"repo_tasks": [task("root", kind="coordination"), task("other", kind="coordination")]}
         outputs = ["not-json", "[]", json.dumps({"repo_parent_task_id": "other"}),
@@ -214,8 +215,9 @@ class RecursiveHarnessTests(unittest.TestCase):
                     run_repo_decomposer(".", plan, repo_parent_task_id="root", repo_command=("planner",))
                 self.assertEqual(plan, original)
 
+    @patch("agent.repo_engine.repo_decompose.resolve_repo_environment")
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
-    def test_planner_timeout_is_a_reported_decomposition_failure(self, run_planner) -> None:
+    def test_planner_timeout_is_a_reported_decomposition_failure(self, run_planner, resolve_environment) -> None:
         plan = {"repo_tasks": [task("root", kind="coordination")]}
         run_planner.side_effect = subprocess.TimeoutExpired(["planner"], 1)
         with self.assertRaisesRegex(RepoDecompositionError, "timed out"):
@@ -230,8 +232,9 @@ class RecursiveHarnessTests(unittest.TestCase):
         apply_repo_plan_patch(plan, result)
         self.assertEqual(set(repo_plan_view(plan)["repo_ready_tasks"]), {"left", "right"})
 
+    @patch("agent.repo_engine.repo_decompose.resolve_repo_environment")
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
-    def test_planner_output_is_validated_before_becoming_a_patch(self, run_planner) -> None:
+    def test_planner_output_is_validated_before_becoming_a_patch(self, run_planner, resolve_environment) -> None:
         plan = {"repo_tasks": [task("parent", kind="coordination", acceptance=["check:unit"])]}
         run_planner.return_value = subprocess.CompletedProcess(
             ["planner"], 0,

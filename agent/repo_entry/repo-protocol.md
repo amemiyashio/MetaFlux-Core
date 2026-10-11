@@ -65,21 +65,38 @@ The ignored runtime directory `agent/agent_tmp/` contains evidence, findings,
 integration records, delivery receipts, and scheduler context. Product goal and
 plan files remain versioned and workers only read the goal.
 
-Writes are restricted to the repository workspace. The shared PreToolUse hook
-`repo_write_hook.py` checks native edit targets and rewrites shell commands into
-the mandatory bubblewrap launcher. Host filesystems are read-only, including
-home directories and host `/tmp`; repository `agent/agent_tmp/tmp` and
-`agent/agent_tmp/cache` supply temporary storage and caches. CLI entries and check
-runners enforce the same boundary independently of host hooks. Missing runtime
-support stops the command. Unknown write tool contracts are denied until
-classified; unrelated read-only and host presentation tools are outside the
-write hook matcher.
+The repository workspace is the default scope for project file access. The
+shared PreToolUse hook `repo_write_hook.py` checks resolved native read/edit
+targets and launches shell commands directly with a checked working directory.
+External directories require an explicit human decision specifying read or
+write access and purpose. Repository
+`agent/agent_tmp/tmp` and `agent/agent_tmp/cache` supply temporary storage and
+caches; direct CLI entries prepare the same context. Agents are responsible for
+keeping every shell write target inside the workspace or an approved write
+directory. Declare external targets with `--repo-read-path` or
+`--repo-write-path` before `--`. The hook does not parse
+arbitrary subprocess behavior or enforce kernel filesystem isolation. Actual
+host process IDs and normal device access remain available for debugging.
+Unknown file tool contracts are denied until classified; web and host
+presentation tools are outside the file hook matcher. Nix/system dependency
+loading belongs to the authorized execution environment.
+
+After explicit human approval, record the exact directory decision through
+`repo_write_hook.py --repo-approve-path ABS_DIRECTORY --repo-access read|write
+--repo-reviewer HUMAN_NAME --repo-reason PURPOSE`. Use `--repo-revoke-path
+ABS_DIRECTORY` to revoke it. The ignored `agent/agent_tmp/harness/repo-access.json`
+contains current workspace-bound grants. Read permission never permits writes,
+and retargeting a symlink does not move a grant. Agents do not approve themselves
+or edit this record to manufacture permissions. Harness worktrees, caches and
+result files continue to use repository-local paths.
 
 Codex and Claude hook registrations are tracked in their project configuration.
 Changed Codex hook definitions require host trust review (`/hooks`). Repository
 configuration does not change an already-running host's permissions or protect
-tool paths that the host excludes from hooks. Keep the host in workspace-write
-mode as well; never extend writable roots outside the repository.
+tool paths that the host excludes from hooks. The Codex project configuration
+uses direct host execution; directory grants are checked by the hook. Any
+additional host permission prompt is managed by that application and must match
+the human's explicit decision.
 
 The repository Skill `.agents/skills/repo-agent-conformance/SKILL.md` guides
 this same `self-check` and human review flow. Its implementation lives in

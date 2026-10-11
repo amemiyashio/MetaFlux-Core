@@ -94,6 +94,21 @@ responsibilities; executable checks are declared on each task. Manifest and
 project profile describe entrypoints and project context. The CLI and JSON
 schemas define the operation and data contracts.
 
+Commands execute directly on the host through the pinned Nix environment.
+The hook checks the working directory and resolved native read/edit targets,
+and sets repository-local temporary/cache paths. External directories need
+explicit human approval with a read or write scope and purpose. Current grants
+live in ignored `agent_tmp/harness/repo-access.json`; the same hook records or
+revokes them. Declare external shell targets with `--repo-read-path` or
+`--repo-write-path`. Every shell write target must follow the granted scope;
+arbitrary subprocess writes are not contained
+by the launcher. Host `ps` and separate hook commands see the actual PIDs.
+For debugging, use the write hook with
+`ps -eo pid,ppid,pgid,etime,pcpu,stat,wchan:24,args --forest`, then inspect the
+selected PID's command and working directory through `/proc/<pid>/cmdline` and
+`/proc/<pid>/cwd`. Existing processes retain the environment they started with
+until they finish or are restarted.
+
 Long checks renew their lease automatically. Integration holds only a parent
 lock while Git and Nix commands run; scheduler transactions remain short.
 Plan mutations persist a rollback snapshot before replacing the plan, and the

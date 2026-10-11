@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if __package__ in {None, ""}:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_guard_entry
+from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_prepare_execution
 REPO_SUDO = "/usr/bin/sudo"
 REPO_PACMAN_HELPER = "/usr/local/libexec/metaflux-pacman-install"
 REPO_DRIVER_HELPER = "/usr/local/libexec/metaflux-driver-debug"
@@ -114,5 +114,5 @@ def repo_main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+    repo_prepare_execution()
     raise SystemExit(repo_main())

@@ -23,6 +23,7 @@ let
           pkgs.git
           pkgs.nix
           pkgs.ripgrep
+          pkgs.procps
         ]
         ++ packages;
       shellHook = ''
@@ -168,6 +169,7 @@ in
       pkgs.git
       pkgs.nix
       pkgs.ripgrep
+      pkgs.procps
       pkgs.cmake
       pkgs.python3
       pkgs.gcc

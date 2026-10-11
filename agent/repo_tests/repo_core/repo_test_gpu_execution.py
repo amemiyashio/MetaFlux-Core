@@ -65,7 +65,7 @@ class RepoGpuExecutionTests(unittest.TestCase):
         with patch.object(self.module.fcntl, "ioctl", side_effect=ioctl):
             self.assertEqual(observer._flags(), 33)
 
-    def test_kernel_pids_are_observed_independently_of_sandbox_pids(self):
+    def test_kernel_contexts_are_observed_independently_of_process_groups(self):
         with tempfile.TemporaryDirectory() as directory:
             observer = self.module.GpuObserver.__new__(self.module.GpuObserver)
             observer.proc = Path(directory)

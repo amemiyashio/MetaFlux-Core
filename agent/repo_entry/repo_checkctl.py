@@ -19,7 +19,7 @@ if __package__ in {None, ""}:
 from agent.repo_engine.repo_evidence import repo_collect_check_metadata, repo_collect_check_records
 from agent.repo_engine.repo_measurements import repo_artifact_record, repo_validate_measurements, repo_policy_digest
 from agent.repo_engine.repo_policy import load_repo_acceptance_policy
-from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_guard_entry, repo_writable_path
+from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_prepare_execution, repo_writable_path
 
 
 def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") -> dict:
@@ -178,5 +178,5 @@ def repo_main() -> int:
 
 
 if __name__ == "__main__":
-    repo_guard_entry([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+    repo_prepare_execution()
     raise SystemExit(repo_main())
