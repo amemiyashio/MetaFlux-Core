@@ -167,25 +167,78 @@ def _inputs():
     return client, module, quality, models, corpus
 
 
+
+def _release_build_cache(module):
+    build_root = ROOT / "tmp/build"
+    if not module.resolve().is_relative_to(build_root.resolve()):
+        raise ValueError("serving backend must be this workspace's CMake build artifact")
+    cache = next((parent / "CMakeCache.txt" for parent in module.parents
+                  if parent.is_relative_to(build_root) and (parent / "CMakeCache.txt").is_file()), None)
+    if cache is None:
+        raise ValueError("serving backend has no CMake build provenance")
+    fields = cache.read_text().splitlines()
+    if fields.count("CMAKE_BUILD_TYPE:STRING=Release") != 1:
+        raise ValueError("serving performance acceptance requires a Release backend")
+    homes = [line.split("=", 1)[1] for line in fields if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=")]
+    if len(homes) != 1 or Path(homes[0]).resolve() != ROOT.resolve():
+        raise ValueError("serving backend CMake source differs from this checked workspace")
+    return cache
+
+
+def _baseline_build_cache(saved, capsule):
+    if saved.get("repo_build_type") != "Release":
+        raise ValueError("fixed W4 baseline must be requalified as Release")
+    cache = ROOT / saved["repo_build_cache_path"]
+    if not cache.resolve().is_relative_to(capsule.resolve()):
+        raise ValueError("fixed baseline build provenance must be inside its immutable capsule")
+    if repo_file_digest(cache) != saved["repo_build_cache_digest"]:
+        raise ValueError("fixed baseline CMake provenance digest differs")
+    if cache.read_text().splitlines().count("CMAKE_BUILD_TYPE:STRING=Release") != 1:
+        raise ValueError("fixed baseline CMake provenance is not Release")
+    backend = ROOT / saved["repo_backend_path"]
+    if repo_file_digest(backend) != saved["repo_backend_digest"]:
+        raise ValueError("fixed baseline backend differs from its build provenance")
+    return cache
+
+
 def _serving():
     check, run, directory = _state()
     client, module, quality, models, corpus = _inputs()
+    build_cache = _release_build_cache(module)
+    candidate_cache = directory / "candidate-CMakeCache.txt"
+    shutil.copyfile(build_cache, candidate_cache)
     policy = load_repo_acceptance_policy(check, ROOT)
     if not policy:
         raise ValueError("serving check has no project acceptance policy")
     baseline_dir = ROOT / "agent/agent_tmp/serving-baseline"
     baseline_manifest = baseline_dir / "repo-baseline.json"
     baseline = check == "serving-baseline"
+    previous = json.loads(baseline_manifest.read_text()) if baseline_manifest.is_file() else None
     if baseline:
         baseline_dir.mkdir(parents=True, exist_ok=True)
         capsule = baseline_dir / run
         capsule.mkdir(exist_ok=False)
         baseline_module = capsule / "libggml-metaflux.so"
         shutil.copyfile(module, baseline_module)
+        baseline_cache = capsule / "CMakeCache.txt"
+        shutil.copyfile(build_cache, baseline_cache)
         shutil.copytree(client.parent, capsule / "client", symlinks=False)
         client = capsule / "client/llama-cli"
         tokens = capsule / "tokens.txt"
         reference_file = capsule / "reference-quality.json"
+        if previous is not None:
+            identity = {"repo_client_digest": repo_file_digest(client),
+                        "repo_model_digests": [repo_file_digest(path) for path in models],
+                        "repo_corpus_digest": repo_file_digest(corpus)}
+            if any(previous["repo_input_identity"].get(k) != v for k, v in identity.items()):
+                raise ValueError("Release requalification changed the fixed client/model/corpus")
+            client_files = {p.name: repo_file_digest(p) for p in sorted(client.parent.iterdir()) if p.is_file()}
+            if client_files != previous["repo_client_files"]:
+                raise ValueError("Release requalification changed the fixed client libraries")
+            pinned = ROOT / previous["repo_tokens_path"]
+            if repo_file_digest(pinned) != previous["repo_input_identity"]["repo_tokens_digest"]:
+                raise ValueError("previous fixed token sequence digest differs")
+            shutil.copyfile(pinned, tokens)
     else:
         if not baseline_manifest.is_file():
             raise ValueError("accepted serving baseline must be inherited before candidate measurements")
@@ -193,6 +246,7 @@ def _serving():
         if saved.get("repo_format") != 2 or saved.get("repo_weights_mode") != "w4":
             raise ValueError("fresh accepted W4 baseline required; old W8 records are diagnostic only")
         capsule = ROOT / saved["repo_directory"]
+        baseline_cache = _baseline_build_cache(saved, capsule)
         client = capsule / "client/llama-cli"
         actual = {"repo_client_digest": repo_file_digest(client), "repo_model_digests": [repo_file_digest(path) for path in models],
                   "repo_corpus_digest": repo_file_digest(corpus)}
@@ -253,12 +307,16 @@ def _serving():
         artifact(directory / "reference-quality.log", "quality-log", "reference-quality-log")
     artifact(directory / "candidate-quality.log", "quality-log", "candidate-quality-log")
     baseline_id = artifact(baseline_module, "baseline-backend", "baseline-backend")
+    artifact(candidate_cache, "build-config", "candidate-build-config")
+    artifact(baseline_cache, "build-config", "baseline-build-config")
     probe_id = artifact(directory / "lock-probe.json", "teardown-log", "lock-probe")
     for library in sorted(client.parent.iterdir()):
         if library.is_file() and library != client:
             artifact(library, "client-library", "client-library-" + library.name)
     if baseline:
         saved = {"repo_format": 2, "repo_weights_mode": "w4", "repo_directory": str(capsule.relative_to(ROOT)),
+                 "repo_build_type": "Release", "repo_build_cache_path": str(baseline_cache.relative_to(ROOT)),
+                 "repo_build_cache_digest": repo_file_digest(baseline_cache),
                  "repo_input_identity": {"repo_client_digest": repo_file_digest(client),
                      "repo_model_digests": [repo_file_digest(path) for path in models],
                      "repo_corpus_digest": repo_file_digest(corpus), "repo_tokens_digest": repo_file_digest(tokens)},

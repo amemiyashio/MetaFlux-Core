@@ -138,6 +138,9 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     add_executable(metaflux_kfd_bridge_regression tests/kfd_bridge_regression.c)
     target_include_directories(metaflux_kfd_bridge_regression PRIVATE "${_hsa_include_dir}" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include" "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/abi/driver/src")
     target_link_libraries(metaflux_kfd_bridge_regression PRIVATE dl)
+    add_test(NAME metaflux.serving-baseline.build_identity
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serving_build.py")
+    set_tests_properties(metaflux.serving-baseline.build_identity PROPERTIES LABELS "check:serving-baseline;check:w4a16-route")
     add_test(NAME metaflux.serving-baseline.kernel_verifier
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernel_blob.py")
     set_tests_properties(metaflux.serving-baseline.kernel_verifier PROPERTIES LABELS "check:serving-baseline")
