@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 183,
+  "repo_plan_revision": 222,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -70,7 +70,7 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver verified direct-client high-throughput serving",
       "repo_validation_revision": 1
@@ -311,7 +311,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries or fixed delays do not turn that failure into accepted evidence. Contract revision 5 requires stable backing-buffer mappings across operators, masked-cache attention regressions (NaN/Inf padding and wholly masked query rows), explicit rejection of non-finite arithmetic, and byte-for-byte kernel artifact verification using the pinned LLVM compiler. Preserve Nix runtime library paths and bind model shards inside the attempt workspace before execution. Temporary tensor views must preserve their backing allocation mappings. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline.",
+      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries, sleep or fixed delays do not turn that failure into accepted evidence. Contract revision 7 requires repairing and verifying activation scratch tail padding when m < tiled_m, adding an executable regression test that runs large m followed by m=40 to verify the padded region is deterministically zeroed and repeated runs produce consistent results. Contract revision 9 requires repeating the complete Release serving baseline qualification run after verifying memory pressure prefault and pagecache release fixes. Preserve stable backing-buffer mappings across operators, masked-cache attention regressions (NaN/Inf padding and wholly masked query rows), explicit rejection of non-finite arithmetic, and byte-for-byte kernel artifact verification using the pinned LLVM compiler. Preserve Nix runtime library paths and bind model shards inside the attempt workspace before execution. Temporary tensor views must preserve their backing allocation mappings. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline.",
       "repo_id": "task-serving-baseline",
       "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
@@ -337,10 +337,10 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 6
+      "repo_validation_revision": 9
     },
     {
       "repo_acceptance": [
