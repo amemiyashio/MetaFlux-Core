@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from .repo_environment import REPO_NIX_PROFILES, RepoEnvironmentError, repo_select_shell_profile
+from .repo_policy import load_repo_acceptance_policy
 
 
 class RepoContextError(ValueError):
@@ -69,6 +70,9 @@ def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ..
     for check_id in required:
         if not check_id:
             raise RepoContextError("acceptance check needs a non-empty ID")
+        policy = load_repo_acceptance_policy(check_id)
+        measured = policy and set(policy.get("repo_required_kinds", [])) & {"performance", "memory-matrix", "configuration-selection"}
+        check_preset = "release" if measured else preset
         matches = [check for check in checks if check.repo_id == check_id]
         if matches:
             # An acceptance obligation is always required, even if its command
@@ -78,7 +82,7 @@ def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ..
         else:
             checks.append(RepoCheckSpec(check_id, (
                 "python3", "-B", "agent/repo_entry/repo_checkctl.py",
-                "--repo-check-id", check_id, "--repo-preset", preset,
+                "--repo-check-id", check_id, "--repo-preset", check_preset,
             ), automatic_timeouts.get(check_id, 14400 if check_id in {
                 "serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain",
                 "serving-qualification", "memory-bandwidth",

@@ -59,6 +59,31 @@ class RepoAutomaticCheckTests(unittest.TestCase):
         self.assertEqual(check.repo_argv[-1], "release")
         self.assertFalse(check.repo_optional)
 
+    def test_measured_acceptance_uses_release_independent_of_task_risk(self):
+        for check_id in ("serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain", "serving-qualification", "memory-bandwidth"):
+            for risk in ("maintenance", "component", "cross-component", "performance", "release"):
+                with self.subTest(check=check_id, risk=risk):
+                    task = {"repo_risk": risk, "repo_shell_profile": "rocm", "repo_acceptance": ["check:" + check_id],
+                            "repo_checks": [{"repo_id": check_id, "repo_timeout_seconds": 15000,
+                                             "repo_argv": ["python3", "-B", "agent/repo_entry/repo_checkctl.py",
+                                                           "--repo-check-id", check_id, "--repo-preset", "dev"]}]}
+                    check, = resolve_repo_task_checks(task)
+                    self.assertEqual(check.repo_argv[-1], "release")
+                    self.assertEqual(check.repo_timeout_seconds, 15000)
+
+    def test_baseline_replan_cannot_normalize_back_to_debug(self):
+        parent = {"repo_id": "root", "repo_title": "Root", "repo_task_kind": "coordination", "repo_acceptance": ["check:serving-baseline"]}
+        plan = {"repo_tasks": [parent], "repo_plan_revision": 1}
+        leaf = {"repo_id": "baseline", "repo_parent_task_id": "root", "repo_scope": ["plugins/compat/llama_cpp/"],
+                "repo_outcome": "verified W4 baseline", "repo_risk": "cross-component", "repo_shell_profile": "rocm",
+                "repo_acceptance": ["check:serving-baseline"]}
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", (leaf,)))
+        task = next(task for task in plan["repo_tasks"] if task["repo_id"] == "baseline")
+        self.assertEqual(task["repo_checks"][0]["repo_argv"][-1], "release")
+        apply_repo_plan_patch(plan, RepoPlanPatch("root", repo_update_tasks=({"repo_id": "baseline", "repo_validation_revision": 2},)))
+        task = next(task for task in plan["repo_tasks"] if task["repo_id"] == "baseline")
+        self.assertEqual(task["repo_checks"][0]["repo_argv"][-1], "release")
+
     def test_bandwidth_default_covers_full_confirmation(self):
         check, = resolve_repo_task_checks({"repo_acceptance": ["check:memory-bandwidth"]})
         self.assertEqual(check.repo_timeout_seconds, 14400)
