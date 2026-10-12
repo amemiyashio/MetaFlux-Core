@@ -899,8 +899,21 @@ static void emit_acceptance_records(void) {
   size_t backend_size = 0;
   if (sha256_file(backend_abs, backend_digest, &backend_size) != 0) return;
 
+  char root_dir[1024];
+  snprintf(root_dir, sizeof(root_dir), "%s", build_dir);
+  char* root_sub = strstr(root_dir, "/tmp/build");
+  if (root_sub) {
+    *root_sub = '\0';
+  } else {
+    root_dir[0] = '\0';
+  }
+
   char acc_dir[1024];
-  snprintf(acc_dir, sizeof(acc_dir), "agent/agent_tmp/acceptance/%s", run_id);
+  if (root_dir[0] != '\0') {
+    snprintf(acc_dir, sizeof(acc_dir), "%s/agent/agent_tmp/acceptance/%s", root_dir, run_id);
+  } else {
+    snprintf(acc_dir, sizeof(acc_dir), "agent/agent_tmp/acceptance/%s", run_id);
+  }
   char mkdir_cmd[1024];
   snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", acc_dir);
   int sys_rc = system(mkdir_cmd);
@@ -938,6 +951,9 @@ static void emit_acceptance_records(void) {
   size_t raw_size = 0;
   if (sha256_file(raw_path, raw_digest, &raw_size) != 0) return;
 
+  char raw_rel[1024];
+  snprintf(raw_rel, sizeof(raw_rel), "agent/agent_tmp/acceptance/%s/measurements.json", run_id);
+
   printf("{\"repo_artifacts\": ["
          "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-backend\", \"repo_path\": \"%s\", \"repo_role\": \"backend\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
          "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-raw-result\", \"repo_path\": \"%s\", \"repo_role\": \"raw-result\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}"
@@ -946,7 +962,7 @@ static void emit_acceptance_records(void) {
          "{\"repo_check_id\": \"%s\", \"repo_environment_digest\": \"%s\", \"repo_head_revision\": \"%s\", \"repo_policy_digest\": \"%s\", \"repo_raw_artifact_id\": \"kfd-repair-raw-result\", \"repo_run_id\": \"%s\"}"
          "]}\n",
          check_id, backend_digest, backend_rel, run_id, backend_size,
-         check_id, raw_digest, raw_path, run_id, raw_size,
+         check_id, raw_digest, raw_rel, run_id, raw_size,
          check_id, env_digest, head_rev, policy_digest, run_id);
 }
 
