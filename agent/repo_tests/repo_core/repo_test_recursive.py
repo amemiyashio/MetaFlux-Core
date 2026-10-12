@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 import subprocess
+import json
 from pathlib import Path
 import tempfile
 from copy import deepcopy
@@ -13,6 +14,7 @@ from agent.repo_engine.repo_decompose import RepoDecompositionError, RepoPlanPat
 from agent.repo_engine.repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, repo_nix_command, repo_select_shell_profile, resolve_repo_environment, validate_repo_environment
 from agent.repo_engine.repo_lifecycle import repo_transition_task
 from agent.repo_engine.repo_plan import RepoPlanError, repo_plan_add_task, repo_plan_view
+from agent.repo_entry.repo_agentctl import _cmd_replan, _parser
 
 
 def task(task_id: str, *, parent: str | None = None, kind: str = "execution", scope: list[str] | None = None, acceptance: list[str] | None = None) -> dict:
@@ -27,6 +29,20 @@ def task(task_id: str, *, parent: str | None = None, kind: str = "execution", sc
 
 
 class RecursiveHarnessTests(unittest.TestCase):
+    def test_replan_accepts_long_inline_json_and_repository_file(self) -> None:
+        document = {"repo_parent_task_id": "root", "repo_reason": "correction " * 100}
+        inline = json.dumps(document)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "patch.json"
+            path.write_text(inline)
+            with patch("agent.repo_entry.repo_agentctl.RepoScheduler") as scheduler:
+                scheduler.return_value.replan.return_value = {"repo_status": "replanned"}
+                for value in (inline, "patch.json"):
+                    result = _cmd_replan(root, _parser().parse_args(["replan", "--repo-patch", value]))
+                    self.assertEqual(result["repo_status"], "replanned")
+                    self.assertEqual(scheduler.return_value.replan.call_args.args[0].repo_reason, document["repo_reason"])
+
     def test_plan_view_derives_waiting_without_mutating_the_input(self) -> None:
         plan = {"repo_tasks": [
             {"repo_id": "a", "repo_title": "A"},
@@ -36,6 +52,11 @@ class RecursiveHarnessTests(unittest.TestCase):
         view = repo_plan_view(plan)
         self.assertEqual(view["repo_ready_tasks"], ["a"])
         self.assertEqual(view["repo_planned_tasks"], ["b"])
+        by_id = {item["repo_id"]: item for item in view["repo_tasks"]}
+        self.assertTrue(by_id["a"]["repo_claimable"])
+        self.assertFalse(by_id["b"]["repo_claimable"])
+        self.assertEqual(by_id["b"]["repo_status"], "ready")
+        self.assertEqual(by_id["b"]["repo_waiting_on"], ["a"])
         self.assertEqual(plan, original)
 
     def test_recursive_lifecycle_requires_each_parent_integration(self) -> None:

@@ -215,7 +215,13 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         "repo_plan_revision": repo_plan.get("repo_plan_revision", 1),
         "repo_initiative": repo_plan.get("repo_initiative"),
         "repo_work_item": repo_plan.get("repo_work_item"),
-        "repo_tasks": [tasks[task_id] for task_id in chain],
+        "repo_tasks": [
+            dict(tasks[task_id], repo_claimable=task_id in ready,
+                 repo_waiting_on=sorted(dependency for dependency in _task_dependencies(tasks, task_id)
+                                        if tasks[dependency].get("repo_status") != "delivered")
+                 if tasks[task_id].get("repo_task_kind") == "execution" and tasks[task_id].get("repo_status") == "ready" else [])
+            for task_id in chain
+        ],
         "repo_chain": chain,
         "repo_ready_tasks": ready,
         "repo_decomposition_required": decomposition_required,

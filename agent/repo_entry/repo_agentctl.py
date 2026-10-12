@@ -19,6 +19,7 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_repository))
 
 from agent.repo_engine.repo_admission import RepoAdmissionError, inspect_repo_admission, require_repo_admission, review_repo_self_check
+from agent.repo_engine.repo_access import repo_access_path
 from agent.repo_engine.repo_context import RepoCheckSpec, RepoContextError, resolve_repo_task_checks
 from agent.repo_engine.repo_locks import RepoLockError, repo_task_lock
 from agent.repo_engine.repo_environment import RepoEnvironmentError
@@ -65,6 +66,11 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
         print(f"blocker: {item}")
     for finding in document.get("repo_findings", []):
         print(f"finding: {finding.get('repo_severity', 'unknown')} {finding.get('repo_id', '')}: {finding.get('repo_claim', '')}")
+    view = document.get("repo_project_view", {})
+    for task_id in view.get("repo_claimable_tasks", []):
+        print(f"claimable: {task_id}")
+    for task in view.get("repo_waiting_tasks", []):
+        print(f"waiting: {task['repo_id']} -> {', '.join(task['repo_waiting_on'])}")
 
 
 
@@ -128,6 +134,9 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
             "repo_delivered_blocks": delivered,
             "repo_active_product_tasks": active,
             "repo_blocked_product_tasks": blocked,
+            "repo_claimable_tasks": ready,
+            "repo_waiting_tasks": [{"repo_id": task["repo_id"], "repo_waiting_on": task["repo_waiting_on"]}
+                                   for task in tasks if task.get("repo_waiting_on")],
             "repo_blockers": blockers,
             "repo_next_project_action": next_action,
         },
@@ -275,7 +284,8 @@ def _cmd_replan(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         )
         return {"repo_project_action": "replan", **result}
     else:
-        raw = _read_json(Path(args.repo_patch), None) if Path(args.repo_patch).is_file() else json.loads(args.repo_patch)
+        raw = (json.loads(args.repo_patch) if args.repo_patch.lstrip().startswith("{")
+               else _read_json(repo_access_path(root / args.repo_patch), None))
         if not isinstance(raw, Mapping):
             raise RepoHarnessError("repo patch must be a JSON object")
         patch = RepoPlanPatch.from_dict(raw)

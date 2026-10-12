@@ -15,6 +15,7 @@ import statistics
 from typing import Any, Mapping, Sequence
 
 from .repo_policy import load_repo_acceptance_policy
+from .repo_route import repo_summarize_route
 
 
 class RepoMeasurementError(ValueError):
@@ -585,11 +586,46 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         _require(delta <= math.log(policy["repo_max_quality_ratio"]),
                  f"perplexity ratio exceeds policy maximum {policy['repo_max_quality_ratio']:g}")
         computed["repo_quality_ratio"] = math.exp(delta)
+        computed.update(repo_input_token_count=len(token_ids), repo_scored_token_count=len(reference),
+                        repo_reference_mean_nll=ref_mean, repo_candidate_mean_nll=candidate_mean)
     if "route" in kinds:
         route = kinds["route"]
         target, dispatched, fallback = (route.get(key) for key in ("repo_target_ops", "repo_w4_dispatches", "repo_fallbacks"))
         _require(all(isinstance(value, int) and not isinstance(value, bool) for value in (target, dispatched, fallback)), "route counters are missing")
         _require(target > 0 and dispatched == target and fallback == 0, "declared supported W4 route is incomplete or falls back")
+        route_id = route.get("repo_route_artifact")
+        _require(route_id in paths and records[route_id].get("repo_role") == "route-log", "raw route artifact is missing")
+        performance = kinds.get("performance", {})
+        candidate_logs = [pair["repo_candidate_log"] for pair in performance.get("repo_pairs", [])]
+        warmups = performance.get("repo_warmup_logs", [])
+        if len(warmups) == 2:
+            candidate_logs.append(warmups[1])
+        quality_logs = [identity for identity, record in records.items() if record.get("repo_role") == "quality-log"]
+        _require(bool(quality_logs) and bool(candidate_logs) and all(identity in paths for identity in candidate_logs),
+                 "route replay lacks quality or candidate execution logs")
+        candidate_doc = json.loads(paths[kinds["quality"]["repo_candidate_artifact"]].read_text())
+        require_named = policy.get("repo_require_named_route_trace", False)
+        try:
+            replay = repo_summarize_route((paths[i].read_text(errors="replace") for i in quality_logs),
+                                          (paths[i].read_text(errors="replace") for i in candidate_logs),
+                                          model_layers=candidate_doc.get("repo_model_layers"), require_named=require_named)
+        except ValueError as error:
+            raise RepoMeasurementError(str(error)) from error
+        document = json.loads(paths[route_id].read_text())
+        for key in ("repo_target_ops", "repo_w4_dispatches", "repo_fallbacks"):
+            _require(replay[key] == route[key] == document.get(key), "route declaration contradicts raw execution traces")
+        if require_named or "repo_quality" in document or "repo_inference" in document:
+            _require(document == replay, "scoped route artifact contradicts raw execution traces")
+        audit = candidate_doc.get("repo_route", {})
+        if require_named:
+            _require(bool(audit), "named route requires the independent quality audit")
+        if audit:
+            for key in ("repo_target_ops", "repo_w4_dispatches", "repo_fallbacks"):
+                _require(audit.get(key) == replay["repo_quality"][key], "quality audit differs from raw quality route")
+            if require_named:
+                _require(audit.get("repo_cpu_retained_ops") == replay["repo_quality"]["repo_cpu_retained_ops"],
+                         "CPU retention audit differs from raw quality route")
+        computed["repo_route"] = replay
     if "performance" in kinds:
         perf = kinds["performance"]
         pairs = perf.get("repo_pairs", [])

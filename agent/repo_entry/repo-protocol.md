@@ -12,6 +12,8 @@ inspect -> self-check -> human review -> run -> settle -> deliver
 active or blocked product tasks, and one next project action. `--detail` adds
 scheduler diagnostics. Before admission, the next action is `self-check` or
 `review`, while the product task graph and acceptance progress remain visible.
+Each task exposes derived `repo_claimable` and `repo_waiting_on`; a stored
+`ready` task with unfinished dependencies is waiting and cannot be claimed.
 
 `self-check` runs the Nix-bound conformance suite and a recursive fixture
 rehearsal, records the exact report, and stops at `awaiting-human-review`.
@@ -38,6 +40,9 @@ edited the worktree, so implementation and verification remain one operation.
 Passing checks run the task challenge, produce an evidence bundle and findings,
 and close the leaf attempt as `delivered` only when the challenge also passes;
 the parent remains pending until `settle` integrates it.
+Reports distinguish a passed attempt, a delivered leaf, verified parent
+integration and publication into the project root. A leaf's branch commit does
+not imply that the main branch contains it or that the root goal is accepted.
 
 `handoff` releases an interrupted lease while preserving the worktree, branch,
 attempt, evidence, and event history for the next agent.
@@ -132,6 +137,12 @@ challenge. A section must be an object; conflicting summaries fail validation.
 Emit one canonical summary per section, with detailed samples nested inside it.
 Failed commands and skipped tests supply no successful measurements. Execution
 identity, changed paths and accepted progress always come from the harness.
+Serving quality reports input tokens separately from scored prediction tokens.
+Route acceptance replays digest-bound raw logs: quality and generation counts
+have separate scopes, and generation prefill plus decode equals generation
+dispatches. Layer and projection coverage requires named target and successful
+dispatch events in each phase; copied counts or a coverage string supply no
+proof. The policy requires explicit CPU-retention observations for W4 routing.
 
 Example checker output (values must come from its actual assertions and
 measurements):

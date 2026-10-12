@@ -25,6 +25,12 @@ scopes. A leased task needs handoff before scope expansion through `replan`.
 
 The current serving graph is in `repo-plan.json`; `inspect` provides its live
 readiness and accepted progress. Its execution order is:
+Tasks with stored `ready` status may still wait on dependencies. Use
+`repo_claimable_tasks` and each task's `repo_waiting_on` to select work.
+Leaf delivery validates its contract; parent integration and root acceptance
+remain separate results. Report the measured decode rate alongside the final
+50 tokens/s target, without treating a relative non-regression pass as that
+target's completion.
 
 | Task | Concrete outcome | Acceptance |
 | --- | --- | --- |

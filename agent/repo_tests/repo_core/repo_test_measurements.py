@@ -145,6 +145,74 @@ class RepoServingMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "policy minimum 0.99"):
             self.validate()
 
+    def test_input_and_scored_tokens_are_reported_separately(self):
+        result = self.validate()
+        self.assertEqual(result["repo_input_token_count"], 8704)
+        self.assertEqual(result["repo_scored_token_count"], 8687)
+        self.assertEqual(result["repo_reference_mean_nll"], 3.0)
+
+    def _route_measurement(self, *, named=False):
+        from agent.repo_engine.repo_route import repo_summarize_route
+        from agent.repo_tests.repo_core.repo_test_route import _quality, _trace
+        self.policy["repo_required_kinds"].append("route")
+        self.policy["repo_require_named_route_trace"] = named
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding["repo_policy_digest"] = repo_policy_digest(self.policy)
+        self.raw.update(self.binding)
+        self.measurement.update(self.binding)
+        line = _trace(40) + _trace(1) if named else "MF_ROUTE_DISPATCH w4=1 m=1 n=128 k=256\n"
+        quality_path = self.root / "quality.log"
+        quality_path.write_text(_quality() if named else line.replace("m=1", "m=128"))
+        self.artifact(quality_path, "quality-log", "quality-log")
+        candidates = []
+        for record in list(self.artifacts):
+            if record["repo_role"] == "performance-log":
+                self.change_log(record["repo_id"], **self.binding)
+                if record["repo_id"].startswith("candidate-"):
+                    path = self.root / record["repo_path"]
+                    path.write_text(path.read_text() + line)
+                    candidates.append(path.read_text())
+                    self.artifact(path, "performance-log", record["repo_id"])
+        route = repo_summarize_route([quality_path.read_text()], candidates, model_layers=2 if named else None, require_named=named)
+        if named:
+            candidate = self.root / self.record("candidate")["repo_path"]
+            document = json.loads(candidate.read_text())
+            document.update(repo_model_layers=2, repo_route={key: route["repo_quality"][key]
+                            for key in ("repo_target_ops", "repo_w4_dispatches", "repo_fallbacks", "repo_cpu_retained_ops")})
+            candidate.write_text(json.dumps(document))
+            self.artifact(candidate, "quality-candidate", "candidate")
+        route_path = self.root / "route.json"
+        route_path.write_text(json.dumps(route))
+        self.artifact(route_path, "route-log", "route")
+        self.raw["repo_observations"]["route"] = {key: route[key] for key in ("repo_target_ops", "repo_w4_dispatches", "repo_fallbacks")}
+        self.raw["repo_observations"]["route"]["repo_route_artifact"] = "route"
+        return route, route_path
+
+    def test_route_summary_is_replayed_from_quality_and_generation_logs(self):
+        route, route_path = self._route_measurement()
+        self.assertEqual(self.validate()["repo_route"]["repo_inference"]["repo_w4_dispatches"], 21)
+        route["repo_inference"]["repo_prefill_dispatches"] = 22
+        route_path.write_text(json.dumps(route))
+        self.artifact(route_path, "route-log", "route")
+        with self.assertRaisesRegex(RepoMeasurementError, "scoped route artifact"):
+            self.validate()
+
+    def test_named_route_requires_coverage_and_independent_quality_audit(self):
+        self._route_measurement(named=True)
+        self.assertTrue(self.validate()["repo_route"]["repo_layer_coverage"]["repo_verified"])
+        candidate = self.root / self.record("candidate")["repo_path"]
+        document = json.loads(candidate.read_text())
+        document["repo_route"] = {}
+        candidate.write_text(json.dumps(document))
+        self.artifact(candidate, "quality-candidate", "candidate")
+        with self.assertRaisesRegex(RepoMeasurementError, "independent quality audit"):
+            self.validate()
+        document["repo_route"] = {"repo_target_ops": 7, "repo_w4_dispatches": 7, "repo_fallbacks": 0, "repo_cpu_retained_ops": 7}
+        candidate.write_text(json.dumps(document))
+        self.artifact(candidate, "quality-candidate", "candidate")
+        with self.assertRaisesRegex(RepoMeasurementError, "CPU retention audit"):
+            self.validate()
+
     def test_point_estimate_without_confident_nonregression_is_rejected(self):
         for i, pair in enumerate(self.perf["repo_pairs"]):
             self.change_log(pair["repo_candidate_log"], rate=9.8 if i < 10 else 10.2)
