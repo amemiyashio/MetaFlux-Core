@@ -162,7 +162,7 @@
       "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 4,
+      "repo_contract_version": 5,
       "repo_check_id": "w4a16-route",
       "repo_require_named_route_trace": true,
       "repo_required_kinds": [

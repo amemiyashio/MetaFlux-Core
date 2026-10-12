@@ -12,12 +12,54 @@ _WEIGHT = re.compile(r"blk\.(\d+)\.([a-z_]+)\.weight")
 _RETAINED = re.compile(r"^MF_ROUTE_RETAINED weight=(\S+)$")
 
 
+def _graph_events(events: list[tuple], expected_layers: set[int]):
+    """Replay the pinned single-sequence graph, including output-row pruning."""
+    expected = {f"blk.{layer}.{projection}.weight" for layer in expected_layers
+                for projection in REPO_ROUTE_PROJECTIONS}
+    first_query = f"blk.{min(expected_layers)}.attn_q.weight"
+    targets, dispatched = Counter(), Counter()
+    phase = None
+    pending = []
+
+    def finish():
+        if phase is None:
+            return
+        if targets != dispatched:
+            raise ValueError("raw graph target and dispatch identities differ")
+        names = Counter(identity[0] for identity in dispatched.elements())
+        if set(names) != expected or any(count != 1 for count in names.values()):
+            raise ValueError("raw graph has incomplete or duplicate layer/projection coverage")
+
+    for kind, identity in events:
+        name, m, _, _ = identity
+        if kind == "TARGET" and name == first_query:
+            finish()
+            for item in pending:
+                yield phase, item
+            pending = []
+            targets, dispatched = Counter(), Counter()
+            # The query input defines the graph's token batch. A last-layer
+            # FFN can have m=1 after output-row selection in the same prefill.
+            phase = "prefill" if m > 1 else "decode"
+        if phase is None:
+            raise ValueError("raw graph lacks its first query layer/projection")
+        if kind == "TARGET":
+            targets[identity] += 1
+        else:
+            dispatched[identity] += 1
+            pending.append(identity)
+    finish()
+    for item in pending:
+        yield phase, item
+
+
 def _scope(logs: Iterable[str], *, require_named: bool, expected_layers: set[int], phases: tuple[str, ...]) -> dict:
     totals = Counter()
     weights = {"prefill": Counter(), "decode": Counter()}
     retained = Counter()
     for log in logs:
         targets, dispatched = Counter(), Counter()
+        events = []
         process_weights = {"prefill": set(), "decode": set()}
         for line in log.splitlines():
             # The client streams tokens without a newline. A complete stderr
@@ -43,20 +85,25 @@ def _scope(logs: Iterable[str], *, require_named: bool, expected_layers: set[int
             if require_named and (not name or _WEIGHT.fullmatch(name) is None):
                 raise ValueError("raw route event lacks a transformer weight identity")
             identity = (name, int(m), int(n), int(k))
+            events.append((kind, identity))
             if kind == "TARGET":
                 targets[identity] += 1
             else:
                 dispatched[identity] += 1
-                phase = "prefill" if int(m) >= 16 else "decode"
-                totals[f"repo_{phase}_dispatches"] += 1
-                if name:
-                    weights[phase][name] += 1
-                    process_weights[phase].add(name)
         # A target event is emitted before execution, a dispatch after success.
         # Compare each process independently; another run cannot fill a gap.
         if require_named or targets:
             if targets != dispatched:
                 raise ValueError("raw route targets and successful dispatch identities differ")
+        classified = (_graph_events(events, expected_layers) if require_named else
+                      (("prefill" if identity[1] >= 16 else "decode", identity)
+                       for kind, identity in events if kind == "DISPATCH"))
+        for phase, identity in classified:
+            totals[f"repo_{phase}_dispatches"] += 1
+            name = identity[0]
+            if name:
+                weights[phase][name] += 1
+                process_weights[phase].add(name)
         if require_named:
             for phase in phases:
                 layers = {}
@@ -72,6 +119,7 @@ def _scope(logs: Iterable[str], *, require_named: bool, expected_layers: set[int
         totals["repo_w4_dispatches"] += sum(dispatched.values())
     return {key: totals[key] for key in ("repo_target_ops", "repo_w4_dispatches", "repo_prefill_dispatches", "repo_decode_dispatches")} | {
         "repo_fallbacks": 0,
+        "repo_phase_basis": "single-sequence-query-graph" if require_named else "unverified-batch-shape",
         "repo_prefill_weight_dispatches": dict(sorted(weights["prefill"].items())),
         "repo_decode_weight_dispatches": dict(sorted(weights["decode"].items())),
         "repo_cpu_retained_ops": sum(retained.values()), "repo_cpu_retained_weights": dict(sorted(retained.items())),

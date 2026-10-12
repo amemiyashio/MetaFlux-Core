@@ -141,7 +141,13 @@ Serving quality reports input tokens separately from scored prediction tokens.
 Route acceptance replays digest-bound raw logs: quality and generation counts
 have separate scopes, and generation prefill plus decode equals generation
 dispatches. Layer and projection coverage requires named target and successful
-dispatch events in each phase; copied counts or a coverage string supply no
+dispatch events for every graph. For the pinned single-sequence workload, the
+first GPU query starts each graph and its input row count determines prefill
+(more than one row) or decode (one row). Output-row selection can reduce a
+prefill's final FFN to one row; those operators retain the graph's phase.
+Small client warmup graphs are also prefill computations. Historical unnamed
+logs expose unverified shape buckets and do not establish phase or layer coverage.
+Copied counts or a coverage string supply no
 proof. The policy requires explicit CPU-retention observations for W4 routing.
 
 Example checker output (values must come from its actual assertions and
