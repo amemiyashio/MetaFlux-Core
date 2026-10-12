@@ -24,19 +24,27 @@ class RepoPlanTests(unittest.TestCase):
         for task in self.plan["repo_tasks"]:
             task["repo_status"] = "ready"
 
-    def test_current_plan_has_stable_chain_and_ready_roots(self) -> None:
-        view = repo_plan_view(self.plan)
-        self.assertEqual(view["repo_chain"], [
-            "goal-serving",
+    def test_current_plan_unlocks_leaves_then_requires_parent_integration(self) -> None:
+        tasks = {item["repo_id"]: item for item in self.plan["repo_tasks"]}
+        sequence = [
+            "task-kfd-driver-repair",
+            "task-aql-chain",
             "task-serving-baseline",
             "task-w4a16-route",
+            "task-performance-contracts",
             "task-bandwidth-maximize",
+            "task-compute-kernels",
             "task-swiglu-fusion",
-            "task-aql-chain",
-            "task-serving-qualification",
-        ])
-        self.assertEqual(view["repo_ready_tasks"], ["task-serving-baseline"])
-        self.assertTrue(all(task["repo_status"] == "ready" for task in view["repo_tasks"]))
+        ]
+        for task_id in sequence:
+            with self.subTest(task_id=task_id):
+                self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], [task_id])
+                tasks[task_id]["repo_status"] = "delivered"
+        # Child completion does not discharge the compute parent's integration.
+        self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], [])
+        tasks["task-compute-maximize"]["repo_status"] = "delivered"
+        self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], ["task-serving-qualification"])
+        self.assertEqual(tasks["goal-serving"]["repo_status"], "ready")
 
     def test_product_plan_uses_actual_client_route_and_replays_as_valid_patch(self) -> None:
         from agent.repo_engine.repo_decompose import RepoPlanPatch, validate_repo_plan_patch
@@ -45,26 +53,38 @@ class RepoPlanTests(unittest.TestCase):
         self.assertNotIn("runtime/", tasks["task-w4a16-route"]["repo_scope"])
         self.assertEqual(tasks["task-w4a16-route"]["repo_depends_on"], ["task-serving-baseline"])
         bandwidth = tasks["task-bandwidth-maximize"]
-        self.assertEqual(bandwidth["repo_depends_on"], ["task-serving-baseline", "task-w4a16-route"])
-        self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-bandwidth-maximize"])
-        self.assertGreater(bandwidth["repo_priority"], tasks["task-serving-baseline"]["repo_priority"])
+        self.assertEqual(bandwidth["repo_depends_on"], ["task-w4a16-route", "task-performance-contracts"])
+        self.assertEqual(tasks["task-performance-contracts"]["repo_depends_on"], ["task-w4a16-route"])
+        self.assertEqual(tasks["task-compute-maximize"]["repo_task_kind"], "coordination")
+        self.assertEqual(tasks["task-compute-maximize"]["repo_depends_on"], ["task-bandwidth-maximize"])
+        self.assertEqual(tasks["task-compute-kernels"]["repo_parent_task_id"], "task-compute-maximize")
+        self.assertEqual(tasks["task-swiglu-fusion"]["repo_parent_task_id"], "task-compute-maximize")
+        self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-compute-kernels"])
+        self.assertEqual(tasks["task-serving-qualification"]["repo_depends_on"], ["task-compute-maximize"])
+        self.assertLess(bandwidth["repo_priority"], tasks["task-serving-baseline"]["repo_priority"])
         self.assertEqual(bandwidth["repo_shell_profile"], "rocm")
         self.assertEqual(bandwidth["repo_acceptance"], ["check:memory-bandwidth", "check:w4a16-route"])
         self.assertIn("check:memory-bandwidth", tasks["task-serving-qualification"]["repo_acceptance"])
-        # Completed prerequisites expose bandwidth first; later leaves wait for it.
+        # W4 unlocks the contract task; tuning remains gated by its delivery.
         progressed = copy.deepcopy(self.plan)
-        for item in progressed["repo_tasks"]:
-            if item["repo_id"] in bandwidth["repo_depends_on"]:
-                item["repo_status"] = "delivered"
-        self.assertEqual(repo_plan_view(progressed)["repo_ready_tasks"], ["task-bandwidth-maximize"])
+        progressed_tasks = {item["repo_id"]: item for item in progressed["repo_tasks"]}
+        progressed_tasks["task-w4a16-route"]["repo_status"] = "delivered"
+        self.assertEqual(set(repo_plan_view(progressed)["repo_ready_tasks"]),
+                         {"task-kfd-driver-repair", "task-performance-contracts"})
+        progressed_tasks["task-performance-contracts"]["repo_status"] = "delivered"
+        self.assertEqual(set(repo_plan_view(progressed)["repo_ready_tasks"]),
+                         {"task-kfd-driver-repair", "task-bandwidth-maximize"})
+        self.assertIn("task-bandwidth-maximize", next(item for item in repo_plan_view(self.plan)["repo_tasks"]
+                      if item["repo_id"] == "task-compute-kernels")["repo_waiting_on"])
+        for task_id in ("task-bandwidth-maximize", "task-compute-kernels", "task-swiglu-fusion"):
+            self.assertFalse(any(path.startswith("agent/") for path in tasks[task_id]["repo_scope"]))
         self.assertEqual(tasks["task-serving-baseline"]["repo_priority"], 100)
         root = Path(__file__).resolve().parents[3]
         queue_paths = tasks["task-aql-chain"]["repo_scope"]
         self.assertIn("services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp", queue_paths)
         for item in tasks.values():
             for path in item["repo_scope"]:
-                if path != "benchmark/serving/":
-                    self.assertTrue((root / path).exists(), path)
+                self.assertTrue((root / path).exists(), path)
         for item in tasks.values():
             self.assertTrue(set(item["repo_scope"]) <= set(tasks["goal-serving"]["repo_scope"]))
         # Exercise normal replan checks: shared files need ordering, not waived conflicts.
@@ -105,7 +125,7 @@ class RepoPlanTests(unittest.TestCase):
         view = repo_plan_view(plan)
         task = next(item for item in view["repo_tasks"] if item["repo_id"] == "task-serving-baseline")
         self.assertEqual(task["repo_status"], "delivered")
-        self.assertEqual(view["repo_ready_tasks"], ["task-w4a16-route"])
+        self.assertEqual(view["repo_ready_tasks"], ["task-kfd-driver-repair", "task-w4a16-route"])
         with self.assertRaisesRegex(RepoPlanError, "unknown repo plan status"):
             repo_transition_task(plan, repo_task_id="task-serving-baseline", repo_status="completed")
 

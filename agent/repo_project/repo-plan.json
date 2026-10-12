@@ -1,12 +1,16 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 234,
+  "repo_plan_revision": 241,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
       "repo_acceptance": [
-        "check:serving-qualification"
+        "check:serving-qualification",
+        "check:kfd-driver-repair",
+        "check:kfd-submit-overhead",
+        "check:memory-bandwidth",
+        "check:compute-throughput"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -23,10 +27,66 @@
           "repo_id": "serving-qualification",
           "repo_optional": false,
           "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-driver-repair",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "kfd-driver-repair",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-submit-overhead",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "kfd-submit-overhead",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "memory-bandwidth",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "memory-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-throughput",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "compute-throughput",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Integrate the verified W4 baseline, bandwidth, SwiGLU and AQL results in order. Rerun correctness, quality, routing, memory configuration and performance on the integrated exact tree. Every one of the 20 valid sustained candidate decode samples must exceed 50 tokens/s. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "Advance in dependency order: KFD repair, verified minimal AQL submission, fixed Release baseline, W4 acceptance, executable performance contracts, bandwidth maximization (CPU/GPU caches and movement), compute maximization (kernel efficiency, CPU assistance and SwiGLU), then integrated qualification. Settle integrates every required child and reruns serving, KFD, bandwidth and compute checks on the exact final tree. All 20 valid sustained candidate decode samples must exceed 50 tokens/s; CPU-reference PPL <=1.01 and relative throughput point/paired-bootstrap 95% lower bound >=0.99. Incorrect output, undeclared fallback, unexpected reset/timeout, invalid attribution or missing evidence blocks acceptance. Accepted project progress comes only from integrated results.",
       "repo_id": "goal-serving",
       "repo_outcome": "An integrated direct-client serving pipeline with correctness, trace and >50 tokens/s hardware qualification.",
       "repo_owner": "project",
@@ -42,7 +102,6 @@
         "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
         "plugins/backend/amd/direct/rdna3/tests/",
         "cmake/MetaFluxKfdKernels.cmake",
-        "benchmark/serving/",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
         "plugins/backend/amd/direct/rdna3/src/queue.cpp",
@@ -73,13 +132,35 @@
         "agent/repo_tests/",
         "agent/repo_project/repo-risk-profiles.json",
         "agent/repo_entry/repo-protocol.md",
-        "agent/repo_project/repo-readme.md"
+        "agent/repo_project/repo-readme.md",
+        "plugins/compat/cuda/abi/driver/CMakeLists.txt",
+        "plugins/compat/cuda/abi/driver/tests/",
+        "plugins/backend/amd/direct/rdna3/src/",
+        "plugins/backend/amd/direct/rdna3/include/",
+        "agent/repo_engine/repo_measurements.py",
+        "agent/repo_tests/repo_core/repo_test_measurements.py",
+        "agent/repo_schemas/repo-evidence.schema.json",
+        "benchmark/cpu_backend/",
+        "plugins/backend/amd/direct/rdna3/tools/",
+        "agent/repo_engine/repo_policy.py",
+        "agent/repo_tests/repo_core/repo_test_bandwidth.py",
+        "agent/repo_tests/repo_core/repo_test_policy.py",
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_acceptance.py",
+        "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_acceptance.hpp",
+        "plugins/compat/llama_cpp/tests/serving_acceptance.py",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_engine/repo_plan.py",
+        "agent/repo_tests/repo_core/repo_test_checks.py",
+        "agent/repo_tests/repo_core/repo_test_recursive.py",
+        "agent/repo_tests/repo_project/repo_test_plan.py",
+        "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
-      "repo_title": "Deliver verified direct-client high-throughput serving",
-      "repo_validation_revision": 1
+      "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
+      "repo_validation_revision": 3
     },
     {
       "repo_acceptance": [
@@ -105,7 +186,7 @@
       "repo_depends_on": [
         "task-serving-baseline"
       ],
-      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline. Contract revision 5 requires independently replayed quality/inference route traces with target and dispatch weight identities and complete, paired projections in every graph. For the pinned single-sequence workload, the first GPU query defines the graph phase: multiple input rows are prefill and one input row is decode. Final-layer output-row selection does not change the phase of that graph; small client warmup graphs remain prefill computations. Reject incomplete or duplicate graph projections and cross-graph compensation. Per-scope phase totals must reconcile without mixing quality and generation. Layer/projection coverage comes only from named raw events, with explicit CPU retention and no hardcoded coverage assertion. Distinguish input tokens from scored prediction tokens and report only dependency-satisfied tasks as claimable.",
+      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline. Contract revision 5 requires independently replayed quality/inference route traces with target and dispatch weight identities and complete, paired projections in every graph. For the pinned single-sequence workload, the first GPU query defines the graph phase: multiple input rows are prefill and one input row is decode. Final-layer output-row selection does not change the phase of that graph; small client warmup graphs remain prefill computations. Reject incomplete or duplicate graph projections and cross-graph compensation. Per-scope phase totals must reconcile without mixing quality and generation. Layer/projection coverage comes only from named raw events, with explicit CPU retention and no hardcoded coverage assertion. Distinguish input tokens from scored prediction tokens and report only dependency-satisfied tasks as claimable. Inherit the requalified baseline containing the accepted KFD repair and steady-submit path; retain the named graph trace and CPU retention fixes.",
       "repo_id": "task-w4a16-route",
       "repo_outcome": "The real stock-client W4 route is correct, demonstrably exercised and measured against the baseline.",
       "repo_owner": "compatibility",
@@ -121,7 +202,6 @@
         "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
         "plugins/backend/amd/direct/rdna3/tests/",
         "cmake/MetaFluxKfdKernels.cmake",
-        "benchmark/serving/",
         "agent/repo_engine/",
         "agent/repo_entry/repo_agentctl.py",
         "agent/repo_tests/",
@@ -133,7 +213,7 @@
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
-      "repo_validation_revision": 5
+      "repo_validation_revision": 6
     },
     {
       "repo_acceptance": [
@@ -157,13 +237,13 @@
         }
       ],
       "repo_depends_on": [
-        "task-bandwidth-maximize"
+        "task-compute-kernels"
       ],
-      "repo_description": "After accepted bandwidth optimization, integrate the supported whole-FFN gate/up/SiLU/down fusion into the actual client graph, preserving layout, aliases, order and unsupported cases. Prove reference correctness and eliminated intermediate traffic with raw trace/measurement; inherit the verified dependency commits, W4 baseline and confirmed memory configuration. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "After accepted kernel/CPU compute optimization and its inherited bandwidth/cache configuration, implement whole-FFN gate/up/SiLU/down fusion in the actual client graph. Preserve layouts, aliases, synchronization, exact numerical contract and unsupported cases. Demonstrate eliminated intermediate traffic and useful computation/critical-path improvement from raw graph traces and before/after results, separately from earlier memory and kernel gains. Retain the fixed W4 baseline, model/corpus/token identities and KFD completion contract. Run the existing check:swiglu-fusion with registered positive/negative regressions, CPU-reference PPL <=1.01 and 20 alternating paired generations requiring throughput point/95% bootstrap lower bound >=0.99, no undeclared fallback/reset/timeout and clean teardown. Keep KISS and Occam's razor. Leaf delivery remains subject to task-compute-maximize parent integration and revalidation.",
       "repo_id": "task-swiglu-fusion",
       "repo_outcome": "Supported stock-client FFN graphs execute verified macro-fusion with measured intermediate-traffic elimination.",
       "repo_owner": "compatibility",
-      "repo_parent_task_id": "goal-serving",
+      "repo_parent_task_id": "task-compute-maximize",
       "repo_priority": 80,
       "repo_required_capabilities": [],
       "repo_risk": "performance",
@@ -174,18 +254,18 @@
         "plugins/compat/llama_cpp/README.md",
         "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
         "plugins/backend/amd/direct/rdna3/tests/",
-        "cmake/MetaFluxKfdKernels.cmake",
-        "benchmark/serving/"
+        "cmake/MetaFluxKfdKernels.cmake"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Integrate verified whole-FFN SwiGLU macro-fusion into the client graph",
-      "repo_validation_revision": 1
+      "repo_validation_revision": 2
     },
     {
       "repo_acceptance": [
-        "check:aql-chain"
+        "check:kfd-submit-overhead",
+        "check:kfd-driver-repair"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -195,55 +275,81 @@
             "-B",
             "agent/repo_entry/repo_checkctl.py",
             "--repo-check-id",
-            "aql-chain",
+            "kfd-submit-overhead",
             "--repo-preset",
             "release"
           ],
-          "repo_id": "aql-chain",
+          "repo_id": "kfd-submit-overhead",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-driver-repair",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "kfd-driver-repair",
           "repo_optional": false,
           "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
-        "task-w4a16-route",
-        "task-swiglu-fusion"
+        "task-kfd-driver-repair"
       ],
-      "repo_description": "After W4/SwiGLU acceptance, implement ordered client AQL submissions with correct publication, final completion, visibility, lifetime and error recovery. Regress shared daemon/bridge changes. Inherit verified dependencies and record actual client routing and queue evidence; daemon-only microbenchmarks do not discharge this task. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "After accepted KFD repair, use preallocated resident buffers, reusable queue/kernarg/signal capacity and the verified ordering/error semantics. Define zero overhead by observable operations in a warmed steady submission window with available capacity: repo_hotpath_allocations=0, repo_hotpath_registrations=0, repo_hotpath_tensor_copy_bytes=0, repo_hotpath_blocking_waits=0 and repo_hotpath_syscalls=0. Packet/kernarg writes and required publication fences are real work; measure them rather than claiming zero nanoseconds. Initialization, device completion, capacity backpressure, cold registration, teardown and diagnostic tracing are separate measured costs and remain visible in whole-run totals. Remove per-operator host waits and redundant tensor movement only where verified dependency publication and final completion preserve correctness. Defaults must use the accepted steady path; an opt-in diagnostic switch does not prove production use. Exercise both the actual client bridge and daemon/native caller. Register check:kfd-submit-overhead correctness and raw-counter/timing tests, including deliberate nonzero allocation, registration, copy, wait and syscall cases that the validator must reject. Extend the existing acceptance policy and shared measurement validator for this check instead of creating a separate rule engine; validate raw records/digests and reject missing, stale, non-finite or self-declared-zero results. Run 20 complete alternating paired rounds of the caller route versus the minimal native direct submission path on the same fixed packet workload, kernels, queue depth, completion semantics and Nix environment. Record warmup, all samples, order, CPU submit p50/p95/p99/max, packet/batch counts, GPU completion time and all slow-path events. Both median submit-throughput ratio and its fixed-seed 10000-resample paired-bootstrap 95% lower bound must be >=0.99. Use identical instrumentation for comparisons and separate diagnostic overhead from production timing without dropping it from whole-run accounting. Preserve memory ordering, bounds, timeout/reset rejection and all KFD repair regressions. Harness/policy changes follow full self-check and exact human review before product acceptance. Use this existing AQL task for the actual client/daemon integration and complete producer-consumer graph boundary regressions before baseline creation. Preserve inherited product fixes and immutable client/model/token inputs; historical baseline receipts are diagnostic inputs only.",
       "repo_id": "task-aql-chain",
-      "repo_outcome": "The real client submits a coherent AQL sequence with correct completion and shared-route regressions.",
+      "repo_outcome": "The actual client and daemon KFD submission paths add zero avoidable hot-path resource operations, with measured CPU cost and correct completion.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 70,
+      "repo_priority": 120,
       "repo_required_capabilities": [],
-      "repo_risk": "cross-component",
+      "repo_risk": "performance",
       "repo_scope": [
-        "plugins/compat/llama_cpp/src/",
-        "plugins/compat/llama_cpp/CMakeLists.txt",
-        "plugins/compat/llama_cpp/tests/",
-        "plugins/compat/llama_cpp/README.md",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
         "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
-        "plugins/backend/amd/direct/rdna3/src/queue.cpp",
-        "plugins/backend/amd/direct/rdna3/src/fence.cpp",
-        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp",
-        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp",
+        "plugins/compat/cuda/abi/driver/CMakeLists.txt",
+        "plugins/compat/cuda/abi/driver/tests/",
+        "plugins/backend/amd/direct/rdna3/src/",
+        "plugins/backend/amd/direct/rdna3/include/",
         "plugins/backend/amd/direct/rdna3/tests/",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py",
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/README.md",
         "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp",
         "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.hpp",
-        "services/metafluxd/CMakeLists.txt",
         "services/metafluxd/tests/",
-        "benchmark/serving/"
+        "services/metafluxd/CMakeLists.txt",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "CMakePresets.json",
+        "benchmark/amdgpu_rdna3_kfd_direct/",
+        "benchmark/CMakeLists.txt",
+        "benchmark/README.md",
+        "agent/repo_project/repo-risk-profiles.json",
+        "agent/repo_engine/repo_measurements.py",
+        "agent/repo_tests/repo_core/repo_test_measurements.py",
+        "agent/repo_schemas/repo-evidence.schema.json"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate ordered AQL batching into the actual client queue",
-      "repo_validation_revision": 1
+      "repo_title": "Integrate and verify zero extra steady KFD/AQL submission operations",
+      "repo_validation_revision": 2
     },
     {
       "repo_acceptance": [
         "check:serving-qualification",
-        "check:memory-bandwidth"
+        "check:memory-bandwidth",
+        "check:kfd-driver-repair",
+        "check:kfd-submit-overhead",
+        "check:compute-throughput"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -274,12 +380,54 @@
           "repo_id": "memory-bandwidth",
           "repo_optional": false,
           "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-driver-repair",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "kfd-driver-repair",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-submit-overhead",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "kfd-submit-overhead",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-throughput",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "compute-throughput",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
         }
       ],
       "repo_depends_on": [
-        "task-aql-chain"
+        "task-compute-maximize"
       ],
-      "repo_description": "On the final integrated client tree rerun memory bandwidth/configuration, W4 correctness, SwiGLU and queue acceptance, fixed CPU quality and end-to-end generation. All 20 valid sustained candidate samples must individually exceed 50 tokens/s. Preserve original logs and environment identities; accepted product qualification does not publish the deferred release. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "Qualify the exact integrated client tree after KFD repair/AQL, fixed baseline/W4, CPU+GPU bandwidth/cache optimization and integrated compute maximization (kernels, CPU arithmetic assistance and SwiGLU). Rerun serving-qualification, memory-bandwidth, compute-throughput, KFD repair and raw submission-overhead checks on the final tree; preserve fixed client/model/corpus/tokens and backend/environment provenance. Include controlled cache regimes, useful CPU/GPU throughput, contention/phase latency and named route evidence. All 20 valid sustained candidate decode samples individually exceed 50 tokens/s; CPU-reference PPL <=1.01 and relative throughput point/paired-bootstrap 95% lower bound >=0.99. Incorrect results, reset/timeout, undeclared fallback, forbidden steady resource operations, unsupported attribution or missing raw evidence fail acceptance. Retain all samples and diagnostic failures; retry does not erase failure. Keep the smallest implementation with demonstrated value. Final root integration must pass again before product acceptance.",
       "repo_id": "task-serving-qualification",
       "repo_outcome": "The exact integrated stock-client pipeline passes real-device correctness and sustained decode >50 tokens/s.",
       "repo_owner": "compatibility",
@@ -292,14 +440,13 @@
         "plugins/compat/llama_cpp/CMakeLists.txt",
         "plugins/compat/llama_cpp/tests/",
         "plugins/compat/llama_cpp/README.md",
-        "benchmark/serving/",
         "CMakePresets.json"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Qualify end-to-end AMD Radeon 780M decode throughput",
-      "repo_validation_revision": 1
+      "repo_validation_revision": 4
     },
     {
       "repo_acceptance": [
@@ -322,8 +469,10 @@
           "repo_timeout_seconds": 14400
         }
       ],
-      "repo_depends_on": [],
-      "repo_description": "Establish the reproducible optimization-before W4 backend and immutable client package, model shards, corpus, token sequence and >=8192-token CPU NLL reference. Save the accepted raw receipt and complete backend/environment identities for downstream inheritance. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Reproduce and repair the recorded gfx1103 W4 prefill GPU Hang/reset before accepting this baseline. Preserve the failed run and prove clean driver/process teardown; retries, sleep or fixed delays do not turn that failure into accepted evidence. Contract revision 7 requires repairing and verifying activation scratch tail padding when m < tiled_m, adding an executable regression test that runs large m followed by m=40 to verify the padded region is deterministically zeroed and repeated runs produce consistent results. Contract revision 9 requires repeating the complete Release serving baseline qualification run after verifying memory pressure prefault and pagecache release fixes. Preserve stable backing-buffer mappings across operators, masked-cache attention regressions (NaN/Inf padding and wholly masked query rows), explicit rejection of non-finite arithmetic, and byte-for-byte kernel artifact verification using the pinned LLVM compiler. Preserve Nix runtime library paths and bind model shards inside the attempt workspace before execution. Temporary tensor views must preserve their backing allocation mappings. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline.",
+      "repo_depends_on": [
+        "task-aql-chain"
+      ],
+      "repo_description": "Repair and requalify the fixed Release W4 baseline before downstream optimization. Preserve the immutable stock client package, model shards, corpus, pinned token sequence and >=8192 scored-token CPU NLL reference. Reproduce and diagnose the gfx1103 W4 prefill GPU Hang/reset recorded in W4 run 4494448f565b40baa2d1e6f185ea2d02, baseline-16.log, using backend digest 73e60ed2af4f7461d1eaeb1a59a81d87c41e141f286b0b910b82b9603033debb; that process exited -6 and kernel reset flags changed from 0 to 1. Preserve the failed run and clean process/KFD teardown evidence. Prior scratch-padding, userptr prefault and model-pagecache fixes did not eliminate this observed failure; establish a tested cause before claiming repair and add an executable regression for the demonstrated defect. Retries, sleep, fixed delays or omitted failed samples do not produce acceptance. Keep activation scratch tails deterministically zero, stable backing-buffer mappings across operators and temporary tensor views, masked-cache attention regressions, finite arithmetic, pinned LLVM kernel artifact verification and Nix runtime library paths. Bind model shards inside the attempt workspace and require verified Release build provenance before GPU measurement. After repair, establish a new fixed optimization-before W4 backend capsule while preserving client, model, corpus and token identities. Run one warmup per backend followed by all 20 alternating paired 256-token generations; require zero GPU reset, timeout, undeclared fallback and leftover process/KFD context. Recompute CPU-reference PPL ratio <=1.01, throughput point estimate >=0.99 and paired-bootstrap 95% lower bound >=0.99 from complete raw output. Save the accepted raw receipt and backend/environment identities for downstream inheritance. Old baseline and downstream acceptance remain historical until this revision passes. Inherit the accepted KFD repair and steady-submit commits and verify their raw receipts before creating this baseline. Preserve fixed client/model/corpus/token identities; discarded historical baseline receipts are not dependency acceptance.",
       "repo_id": "task-serving-baseline",
       "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
       "repo_owner": "compatibility",
@@ -337,7 +486,6 @@
         "plugins/compat/llama_cpp/verify_direct_route.sh",
         "plugins/compat/llama_cpp/CMakeLists.txt",
         "plugins/compat/llama_cpp/tests/",
-        "benchmark/serving/",
         "CMakePresets.json",
         "cmake/MetaFluxKfdKernels.cmake",
         "toolchains/llama-cpp-client-1.json",
@@ -349,10 +497,10 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 9
+      "repo_validation_revision": 12
     },
     {
       "repo_acceptance": [
@@ -391,15 +539,15 @@
         }
       ],
       "repo_depends_on": [
-        "task-serving-baseline",
-        "task-w4a16-route"
+        "task-w4a16-route",
+        "task-performance-contracts"
       ],
-      "repo_description": "First optimization after fresh baseline/W4 qualification. Verify all-workitem indexed fingerprints with legal, nonzero-lane, tail, paired-bit-flip, swap, missed-read and stale-output controls. Run the 78-case CPU/GPU matrix across host/shared-host/coarse pools with at least 10 complete chronological samples per case; preserve geometry, logical byte counts and actual placement. The shared validator must independently replay each digest-bound native output and execution, not trust copied summaries. Build and run the actual pinned llama API selection driver: fixed 512-token prefill and 256-token decode replay, bounded microbatch 64/128, 10 search rounds and 20 independent confirmation rounds with deterministic complete-round order. Measure actual backend buffer memcpy and synchronous submit-to-fence costs; compare end-to-end phase latency. Confirmed selection point and 95% bootstrap lower bound must reach 0.99 of the confirmed best. This bounded microbatch sweep is the executable starting search, not a claim of globally optimal pool/tile/prefetch placement; additional memory variants require actual implementation and a revised executable contract. Preserve fixed W4 arithmetic and CPU-retained operators while optimizing the actual tensor arena and operand placement; rerun W4 acceptance on the exact changed tree. Report logical/cache traffic only; physical DRAM or exclusive-cache assertions require hardware counters, repeat scaling and ISA evidence. Device-lock, driver-reset and process/KFD teardown failures block acceptance; diagnostic retries never replace failed acceptance. All output remains in repository tmp/ or agent/agent_tmp/. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid.",
+      "repo_description": "Maximize useful memory bandwidth and cache reuse for the fixed actual serving workload, using both GPU and CPU caches. This leaf owns storage, locality and data movement; preserve W4 arithmetic and the accepted KFD/AQL path.\nIdentify CPU L1/L2/L3 topology and GPU cache/coherence behavior from device information and measurements. Distinguish CPU caches, GPU caches, LDS/register reuse and backing system memory. An APU allocation name or physical residency alone does not establish cacheability. Use validated cold/warm preparation, working sets below/near/above measured cache capacity and a separate streaming regime; retain raw commands, preparation order, sizes, logical bytes and counters. Without hardware counters mark cache-hit attribution and physical DRAM-byte claims unverified, while reporting observed latency/logical bandwidth.\nProfile actual weight/scale reads, activations, CPU-retained operations, token preparation, reusable staging and command metadata. Reduce redundant reads/copies, improve coalescing, locality, tile reuse and persistent placement. CPU assistance must have measured value; sweep bounded thread count/affinity/layout choices and account for CPU/GPU contention on shared DRAM, last-level cache, package power and thermal state. Keep one ownership/completion contract, avoid false sharing and preserve coherence. Retain only measured beneficial prefetch/staging/cache choices; no extra hot-path allocations, registrations, tensor copies, syscalls or waits against the inherited KFD contract.\nKeep the indexed all-workitem oracle and fault controls. Retain the 78-case memory matrix with at least 10 chronological samples per case. Consume the executable cache/bandwidth contract produced by task-performance-contracts; this leaf changes the product route and benchmark implementation, while raw evidence remains validated by the shared contract. Run the pinned 512-token prefill and 256-token decode selection workload: 10 search rounds and 20 independent complete confirmation rounds with fixed-seed order. Record the search space and select within 1% of its independently confirmed best, with point estimate and bootstrap lower bound >=0.99; claim only the tested space's best, not a global maximum. Compare GPU-only/CPU-assist variants on the same workload and retain all samples, including losing and failed variants.\nRerun exact-tree W4 acceptance using fixed client/model/corpus/token/environment identities, CPU-reference PPL <=1.01 and 20 alternating paired generation rounds. Throughput point and 95% paired-bootstrap lower bound must be >=0.99; passing this budget proves non-regression, while an acceleration claim needs a reproducible measured gain. Reject incorrect results, undeclared fallback, reset/timeout, stale/missing evidence or dirty teardown. Extend the existing evidence path rather than adding a rule engine; Harness changes require their own full self-check and exact human review. Keep KISS and Occam's razor: retain the smallest effective path, delete superseded code, and keep outputs inside agent/agent_tmp/ or tmp/.",
       "repo_id": "task-bandwidth-maximize",
-      "repo_outcome": "The actual client uses the best independently confirmed correct memory configuration from a bounded sweep; full-workitem fault controls, CPU/GPU memory matrix and exact-tree W4/quality/performance checks pass with raw evidence.",
+      "repo_outcome": "A minimal measured CPU/GPU placement and cache-reuse path selects the best independently confirmed bandwidth configuration and assists the actual serving workload.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
-      "repo_priority": 110,
+      "repo_priority": 85,
       "repo_required_capabilities": [],
       "repo_risk": "performance",
       "repo_scope": [
@@ -407,7 +555,6 @@
         "benchmark/run_benchmark.py",
         "benchmark/README.md",
         "benchmark/CMakeLists.txt",
-        "benchmark/serving/",
         "plugins/backend/amd/direct/rdna3/src/memory.cpp",
         "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp",
         "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
@@ -425,12 +572,315 @@
         "services/metafluxd/CMakeLists.txt",
         "cmake/MetaFluxKfdKernels.cmake",
         "CMakePresets.json",
-        "README.md"
+        "README.md",
+        "benchmark/cpu_backend/",
+        "plugins/backend/amd/direct/rdna3/tools/",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Maximize verified memory bandwidth utilization in the actual client route",
+      "repo_title": "Maximize GPU and CPU cache reuse and useful memory bandwidth",
+      "repo_validation_revision": 4
+    },
+    {
+      "repo_acceptance": [
+        "check:kfd-driver-repair"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "kfd-driver-repair",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "kfd-driver-repair",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Read the actual C bridge, native KfdQueue/KfdFence/KfdMemoryPool, client queue and daemon consumers before restructuring. Make resource ownership, initialization, buffer registration, submission, completion and teardown explicit; share proven core behavior without a second scheduler or abstraction layer. Start from preserved product fixes and the failed fixed-backend snapshot rather than discarding prior scratch-padding, mapping and prefault repairs. Reproduce and diagnose the baseline-16 prefill Hang/reset in run 4494448f565b40baa2d1e6f185ea2d02, backend digest 73e60ed2af4f7461d1eaeb1a59a81d87c41e141f286b0b910b82b9603033debb. Kernel reset flags changed 0 to 1 and the process exited -6. Preserve that failed run and use a before/after reproducer to establish causality; do not assume a driver or kernel cause from the final log line. Audit AQL reservation/publication, read/write index capacity, packet and kernarg ring wrap, signal reuse only after completion, producer concurrency, buffer/view lifetime, visibility and queue error propagation. Add registered check:kfd-driver-repair regressions for ring wrap beyond queue capacity, asynchronous producer/consumer dependencies, temporary views, registration reuse, timeout/reset handling, partial initialization failure and repeated teardown. Test the C bridge, native backend, client and daemon consumers against the same ownership/completion semantics. Repeated real-device reproducer runs must finish with correct output, no unexpected reset/timeout, no stale signal or overwritten in-flight resources, and no surviving process/KFD context. Keep intentional fault-injection tests separately identified and verify their error reporting and cleanup. No retry, sleep or omitted failed run proves repair. Register missing acceptance tests with the implementation; missing/skipped tests fail. Preserve raw commands, outputs, binary/kernel digests and driver observations in repository-local evidence.",
+      "repo_id": "task-kfd-driver-repair",
+      "repo_outcome": "A coherent KFD queue/memory/completion implementation with a demonstrated reset fix and executable lifecycle regressions.",
+      "repo_owner": "backend",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 130,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c",
+        "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.h",
+        "plugins/compat/cuda/abi/driver/CMakeLists.txt",
+        "plugins/compat/cuda/abi/driver/tests/",
+        "plugins/backend/amd/direct/rdna3/src/",
+        "plugins/backend/amd/direct/rdna3/include/",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py",
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/README.md",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp",
+        "services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.hpp",
+        "services/metafluxd/tests/",
+        "services/metafluxd/CMakeLists.txt",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "CMakePresets.json"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Consolidate KFD ownership and repair the recorded prefill reset",
+      "repo_validation_revision": 1
+    },
+    {
+      "repo_acceptance": [
+        "check:performance-contracts"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "performance-contracts",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "performance-contracts",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        }
+      ],
+      "repo_depends_on": [
+        "task-w4a16-route"
+      ],
+      "repo_description": "Close the shared performance-evidence gaps before any bandwidth or compute optimization is accepted. This is a Harness/product-check contract task, not a tuning task. Add and validate the executable check:compute-throughput policy, CTest registration and raw-result validator; extend memory-bandwidth evidence for CPU cache locality, GPU cache regimes, cold/warm preparation, working-set size, CPU/GPU contention, thread/affinity configuration, phase latency and power/thermal or unavailable-state reporting. Preserve logical-bandwidth semantics and prohibit unsupported physical DRAM, exclusive-cache or cache-hit claims without counters. Ensure all raw outputs bind to HEAD, backend, client, model, token input, Nix environment and policy digest; recompute ratios, rates and intervals from raw samples; reject fixed PASS, missing measurements, NaN/Inf, reused samples, changed inputs, stale summaries and omitted slow/failed runs. Add negative tests for 0.991/0.989 thresholds, confidence intervals crossing 0.99, cache attribution without counters, CPU/GPU contention omissions, wrong backend and stale evidence. Register required CTest tests and ensure checkctl invokes them through the existing runner. Keep KISS: extend the existing policy and shared validator, do not add a new rules language or parallel evidence store. After this task, downstream bandwidth and compute leaves consume the frozen contract; any later policy change requires a new self-check, review and plan revision. Update the existing check runner so compute-throughput enables the required benchmark/backend build and binds the exact resulting artifacts, rather than registering unreachable CTests. Register focused non-hardware contract tests under check:performance-contracts; that check must fail when the compute policy, required tests or shared validation are missing. Include dependency/readiness tests: inspect ordering must use the same inherited parent prerequisites as claim, and final qualification stays unclaimable until compute-parent integration passes. Keep default adapter workers eligible without invented mandatory capability tags. Synchronize plan regression expectations and project guidance with the actual dependency graph. Harness changes made by this task require a full self-check and explicit review of that exact report before product acceptance; never self-approve or consume the previous report.",
+      "repo_id": "task-performance-contracts",
+      "repo_outcome": "The shared performance contract validates CPU/GPU cache evidence, bandwidth, compute throughput and negative cases from raw digest-bound results.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 89,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "agent/repo_project/repo-risk-profiles.json",
+        "agent/repo_engine/repo_measurements.py",
+        "agent/repo_engine/repo_policy.py",
+        "agent/repo_tests/repo_core/repo_test_bandwidth.py",
+        "agent/repo_tests/repo_core/repo_test_measurements.py",
+        "agent/repo_tests/repo_core/repo_test_policy.py",
+        "agent/repo_schemas/repo-evidence.schema.json",
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_acceptance.py",
+        "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_acceptance.hpp",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/tests/serving_acceptance.py",
+        "CMakePresets.json",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_engine/repo_plan.py",
+        "agent/repo_tests/repo_core/repo_test_checks.py",
+        "agent/repo_tests/repo_core/repo_test_recursive.py",
+        "agent/repo_tests/repo_project/repo_test_plan.py",
+        "tests/architecture/registration.cmake",
+        "agent/repo_project/repo-readme.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Close executable bandwidth and compute acceptance gaps",
+      "repo_validation_revision": 1
+    },
+    {
+      "repo_acceptance": [
+        "check:compute-throughput",
+        "check:swiglu-fusion",
+        "check:memory-bandwidth",
+        "check:w4a16-route"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-throughput",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "compute-throughput",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "swiglu-fusion",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "swiglu-fusion",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "memory-bandwidth",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "memory-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "w4a16-route",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "w4a16-route",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        }
+      ],
+      "repo_depends_on": [
+        "task-bandwidth-maximize"
+      ],
+      "repo_description": "Coordinate useful computational throughput after accepted bandwidth/cache optimization. First verify GPU kernel efficiency and CPU arithmetic assistance, then integrate the existing SwiGLU whole-FFN fusion on those accepted commits. Both children are required complementary results; no candidate group chooses one over the other. This parent owns no implementation worktree. Settle merges both child results and reruns compute-throughput, SwiGLU, memory-bandwidth and W4 correctness/quality/performance on the exact integrated tree. Reject any apparent compute gain that regresses accepted locality, zero-extra KFD resource semantics, route coverage, quality or device stability. Keep KISS and Occam's razor and use actual critical-path/serving gains as the reason to retain code.",
+      "repo_id": "task-compute-maximize",
+      "repo_outcome": "Verified kernel efficiency, CPU assistance and whole-FFN fusion jointly improve useful serving computation while preserving accepted bandwidth/cache and KFD behavior.",
+      "repo_owner": "backend",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 84,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "plugins/backend/amd/direct/rdna3/tools/",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/README.md",
+        "benchmark/amdgpu_rdna3_kfd_direct/",
+        "benchmark/cpu_backend/",
+        "benchmark/CMakeLists.txt",
+        "benchmark/README.md",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "CMakePresets.json"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Maximize useful GPU compute with CPU assistance",
+      "repo_validation_revision": 1
+    },
+    {
+      "repo_acceptance": [
+        "check:compute-throughput",
+        "check:w4a16-route",
+        "check:memory-bandwidth"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-throughput",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "compute-throughput",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "w4a16-route",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "w4a16-route",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "memory-bandwidth",
+            "--repo-preset",
+            "release"
+          ],
+          "repo_id": "memory-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 14400
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Maximize useful CPU/GPU computational throughput after accepted cache/bandwidth optimization. Profile prefill and decode separately on actual workload shapes; use critical-path latency and end-to-end generation as outcome metrics. Arithmetic-unit utilization is diagnostic, not acceptance by itself.\nOptimize supported W4 GEMV, Split-K, WMMA and vectorized unpacking without changing quantization, numerical semantics, CPU-retained operators or accepted route coverage. Measure tile/workgroup/wave choices, register pressure, occupancy, spills, LDS usage, instruction mix and execution latency when counters or disassembly are available. Mark unavailable utilization observations unverified. Reuse the bandwidth task's selected placement; distinguish reduced memory stalls from increased useful arithmetic throughput. Never fabricate TFLOPS from repeated/cache traffic or mix effective dense-equivalent operation counts with executed instruction counts.\nUse CPU SIMD/vectorization, bounded threading and overlap only for supported CPU-retained arithmetic and independent preparation through the fixed client's interfaces. Preserve validated CPU/GPU dependencies and measure shared-memory/cache/package contention; select CPU participation for net critical-path gain, not maximum CPU activity. Do not expand GPU offload coverage or alter the fixed client binary/algorithm merely to raise utilization. Preserve the KFD zero-extra submission/resource contract.\nConsume the check:compute-throughput policy, shared measurement validator and CTest registration produced by task-performance-contracts. Add only the product-side kernel/CPU measurements and before/after outputs required by that contract; do not create a second evidence framework. Bind binaries, kernels, shapes and inputs to HEAD/environment digests and reject missing/stale/non-finite/fixed-PASS evidence. Run 10 search rounds and 20 independent complete confirmation rounds for a documented bounded kernel/thread configuration set; selected-to-best point/95% bootstrap lower bound >=0.99. Recompute useful throughput and phase latency independently from raw results. Preserve fixed CPU reference PPL <=1.01 and complete 20 paired actual-client generations with throughput point/95% lower bound >=0.99, plus zero undeclared fallback/reset/timeout and clean teardown. Any speedup statement must include actual rates, all samples and uncertainty; non-regression is not proof of acceleration. Harness/policy changes require full self-check and exact human review before product acceptance. Keep the smallest effective implementation and discard speculative abstractions and superseded tuning paths. Whole-FFN fusion remains the separate existing SwiGLU child so kernel and graph gains are independently testable.",
+      "repo_id": "task-compute-kernels",
+      "repo_outcome": "Digest-bound real-workload kernels and CPU assistance achieve independently confirmed useful computational throughput with unchanged W4 arithmetic, quality and route semantics.",
+      "repo_owner": "backend",
+      "repo_parent_task_id": "task-compute-maximize",
+      "repo_priority": 83,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "plugins/backend/amd/direct/rdna3/src/amdgpu_rdna3_kfd_direct_kernels.cl",
+        "plugins/backend/amd/direct/rdna3/tests/",
+        "plugins/backend/amd/direct/rdna3/tools/",
+        "plugins/backend/amd/direct/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "plugins/backend/amd/direct/rdna3/CMakeLists.txt",
+        "plugins/compat/llama_cpp/src/",
+        "plugins/compat/llama_cpp/tests/",
+        "plugins/compat/llama_cpp/CMakeLists.txt",
+        "plugins/compat/llama_cpp/README.md",
+        "benchmark/amdgpu_rdna3_kfd_direct/",
+        "benchmark/cpu_backend/",
+        "benchmark/CMakeLists.txt",
+        "benchmark/README.md",
+        "cmake/MetaFluxKfdKernels.cmake",
+        "CMakePresets.json"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Optimize GPU kernels and CPU arithmetic assistance",
       "repo_validation_revision": 1
     }
   ],

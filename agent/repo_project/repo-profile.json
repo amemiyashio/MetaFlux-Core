@@ -34,6 +34,11 @@
     "repo_evidence_required_for_delivery": true,
     "repo_blocking_findings_stop_delivery": true,
     "repo_goal_is_read_only_to_workers": true,
-    "repo_adapter_policy_isolation": true
+    "repo_adapter_policy_isolation": true,
+    "repo_smallest_correct_change": true,
+    "repo_occams_razor_for_code": true,
+    "repo_no_speculative_abstraction": true,
+    "repo_remove_superseded_paths": true,
+    "repo_measure_before_optimizing": true
   }
 }

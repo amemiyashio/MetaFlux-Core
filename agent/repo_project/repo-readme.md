@@ -10,10 +10,20 @@ The project flow is:
 inspect -> run -> settle -> deliver
 ```
 
-`run` executes a ready leaf in its isolated Nix environment. `handoff` preserves
+`run` executes a claimable leaf in its worktree through the pinned Nix shell. `handoff` preserves
 an interrupted attempt for a successor. `replan` updates the graph and invalidates
 affected evidence. `settle` integrates and verifies child results. `deliver`
 advances the verified parent result into the project root.
+
+## Code design rule
+
+Every generated implementation follows KISS and Occam's razor: choose the
+smallest change that satisfies a measured contract, reuse an existing path
+before adding an abstraction, and remove superseded branches after migration.
+A new layer, option, cache strategy or state field needs a reproducible
+benefit and a focused check; otherwise it is rejected during challenge.
+Measure the actual bottleneck before tuning, keep one owner for each fact, and
+keep diagnostics out of the product hot path.
 
 ## Planning from product code
 
@@ -24,30 +34,46 @@ context, not an exclusive write fence. Parent integration inherits descendant
 scopes. A leased task needs handoff before scope expansion through `replan`.
 
 The current serving graph is in `repo-plan.json`; `inspect` provides its live
-readiness and accepted progress. Its execution order is:
-Tasks with stored `ready` status may still wait on dependencies. Use
-`repo_claimable_tasks` and each task's `repo_waiting_on` to select work.
-Leaf delivery validates its contract; parent integration and root acceptance
-remain separate results. Report the measured decode rate alongside the final
-50 tokens/s target, without treating a relative non-regression pass as that
-target's completion.
+readiness and accepted progress. Tasks with stored `ready` status may still
+wait on direct or inherited parent dependencies. Use `repo_claimable_tasks`
+and each task's `repo_waiting_on` to select work. Leaf delivery validates its
+contract; parent integration and root acceptance remain separate results.
+Report the measured decode rate alongside the final 50 tokens/s target,
+without treating a relative non-regression pass as that target's completion.
+
+The execution order is:
 
 | Task | Concrete outcome | Acceptance |
 | --- | --- | --- |
-| `task-serving-baseline` | Pin/build the stock client, model and workload; register focused checks; capture repeated actual-device baseline and dispatch/fallback traces. | `check:serving-baseline` |
-| `task-w4a16-route` | Audit existing W4 packing and selection; close actual gaps with parity, bounds, stock-client dispatch and baseline comparison. | `check:w4a16-route` |
-| `task-bandwidth-maximize` | Establish trustworthy CPU/GPU/cache/DRAM measurements and integrate the best correct memory placement and kernel configuration into the actual client route. | `check:memory-bandwidth`, `check:w4a16-route` |
-| `task-swiglu-fusion` | Match the client FFN graph and integrate validated gate/up/SiLU/down macro-fusion with measured intermediate-traffic elimination. | `check:swiglu-fusion` |
-| `task-aql-chain` | Batch the actual client's queue with verified ordering, visibility, final completion and recovery; regress the daemon when shared APIs change. | `check:aql-chain` |
-| `task-serving-qualification` | Rerun memory-bandwidth validation and qualify the integrated client on Radeon 780M: correctness, long generation, fallback audit and sustained decode above 50 tokens/s. | `check:serving-qualification`, `check:memory-bandwidth` |
-| `goal-serving` | Integrate all child commits and rerun final hardware qualification on the exact resulting tree. | `check:serving-qualification` |
+| `task-kfd-driver-repair` | Repair KFD allocation, queue, synchronization and teardown; preserve the recorded failure and verify bounded resource behavior. | `check:kfd-driver-repair` |
+| `task-aql-chain` | Verify minimal queue submission and completion overhead on the repaired KFD path, without added steady allocations, copies or waits. | `check:kfd-submit-overhead`, `check:kfd-driver-repair` |
+| `task-serving-baseline` | Freeze the Release W4 backend, client, model, corpus, tokens and repeated actual-device baseline. | `check:serving-baseline` |
+| `task-w4a16-route` | Verify packing, bounds, scaling, arithmetic, named route coverage and fixed-baseline non-regression. | `check:w4a16-route` |
+| `task-performance-contracts` | Implement the compute acceptance policy, runner/build registration, shared cache/contention evidence validation and negative tests before tuning. | `check:performance-contracts` |
+| `task-bandwidth-maximize` | Maximize useful CPU/GPU cache reuse and memory bandwidth within an independently confirmed configuration space. | `check:memory-bandwidth`, `check:w4a16-route` |
+| `task-compute-kernels` | Optimize useful GPU kernel throughput and measured CPU arithmetic assistance without changing W4 semantics or accepted memory placement. | `check:compute-throughput`, `check:w4a16-route`, `check:memory-bandwidth` |
+| `task-swiglu-fusion` | Integrate gate/up/SiLU/down whole-FFN fusion after kernel optimization, with independently measured critical-path and intermediate-traffic effects. | `check:swiglu-fusion` |
+| `task-compute-maximize` | Integrate both required compute children and revalidate their combined result before qualification. This is a coordination parent. | `check:compute-throughput`, `check:swiglu-fusion`, `check:memory-bandwidth`, `check:w4a16-route` |
+| `task-serving-qualification` | Qualify the exact integrated client tree, including useful memory/compute throughput, quality, routing and all twenty sustained decode samples above 50 tokens/s. | `check:serving-qualification`, `check:memory-bandwidth`, `check:compute-throughput`, `check:kfd-driver-repair`, `check:kfd-submit-overhead` |
+| `goal-serving` | Integrate all required child commits and repeat final acceptance on the exact resulting tree. | `check:serving-qualification`, `check:memory-bandwidth`, `check:compute-throughput`, `check:kfd-driver-repair`, `check:kfd-submit-overhead` |
 
-Baseline and W4 route results are prerequisites. Bandwidth maximization has
-priority 110 and is the first remaining leaf; SwiGLU, AQL and qualification
-follow it through explicit dependencies. They intentionally share graph,
-packing, kernel and registration files, so their current execution order is
-serial. Parallelism requires a
-validated decomposition into disjoint paths or explicit alternative candidates.
+KFD repair is the first claimable leaf. AQL, baseline and W4 delivery precede
+the performance-contract task. Bandwidth optimization waits for that executable
+contract; compute children inherit the bandwidth prerequisite from their parent.
+SwiGLU follows kernel optimization, and qualification waits for verified compute
+parent integration. These tasks share product and registration paths, so their
+execution is serial. Parallelism requires a validated decomposition into disjoint
+paths or explicit alternative candidates.
+
+The new `performance-contracts` and `compute-throughput` checks are implementation
+requirements owned by `task-performance-contracts`; declaring them in the graph
+does not make them registered or accepted. That task also closes the inspect
+ordering gap so presentation and claim use the same inherited prerequisites.
+Policy and Harness changes require a fresh full self-check and explicit review
+of its exact report before product acceptance. Cache attribution without counters
+remains unverified; zero extra hot-path operations does not claim zero elapsed
+physical submission time. Retain only code with a measured benefit under the
+shared KISS and Occam's razor rule.
 
 Bandwidth acceptance separates CPU cache, GPU cache and streaming DRAM results.
 It repairs the all-thread read oracle, retains complete samples and retry logs,
@@ -243,5 +269,7 @@ New acceptance contracts reopen baseline/W4 verification through the existing
 replan operation; a prepared patch stays under `agent/agent_tmp/` until the
 current self-check receives explicit human review. Stored old task states do
 not constitute acceptance under the tightened contract. Bandwidth remains the
-first optimization, followed by SwiGLU, AQL and final qualification. Every final
+first optimization after KFD/AQL, baseline/W4 and executable performance
+contracts, followed by compute kernels, SwiGLU, compute-parent integration and
+final qualification. Every final
 candidate sample must exceed 50 tokens/s.
