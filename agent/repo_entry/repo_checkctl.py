@@ -80,7 +80,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                  METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy))
         configure = ["cmake", "--preset", preset]
         if policy and ("backend" in policy["repo_required_roles"] or check_id == "memory-bandwidth"):
-            if check_id != "serving-baseline":
+            if check_id not in {"serving-baseline", "kfd-driver-repair"}:
                 from agent.repo_engine.repo_baseline import repo_inherit_serving_baseline
                 repo_inherit_serving_baseline(root)
             command(["bash", "plugins/compat/llama_cpp/build.sh", "--client-only"])
