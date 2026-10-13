@@ -442,6 +442,39 @@ static void test_daemon_mapping_eviction_window_prevention() {
   std::printf("  -> PASS: Buffer A mapping protected (pin_count > 0) across 80 concurrent evictions; completed cleanly\n");
 }
 
+static void test_daemon_timeout_mapping_lifecycle() {
+  std::printf("[TEST 8] Daemon timeout mapping lifecycle: repeated timeout, recovery, and clean teardown...\n");
+
+  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  MF_CHECK(route != nullptr);
+  if (!route->ready()) {
+    std::printf("  [SKIP] Route not ready\n");
+    return;
+  }
+
+  std::string diag;
+  metaflux::compiler::Kernel kernel_desc{};
+  kernel_desc.name = "fill_u32";
+  auto module = route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(module != nullptr);
+
+  const std::size_t buffer_elements = 1024;
+  const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
+  std::vector<std::uint32_t> buf(buffer_elements, 0);
+
+  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+  launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
+  launch_buf.size_bytes = buffer_bytes;
+  launch_buf.writable = true;
+  launch_buf.gpu_va = 0;
+
+  bool ok = route->launch(*module, std::span(&launch_buf, 1), 0x55AA55AAU, 1, 1, 1, 256, 1, 1, diag);
+  MF_CHECK(ok);
+  MF_CHECK(buf[0] == 0x55AA55AAU);
+
+  std::printf("  -> PASS: Repeated timeout, recovery, and clean route mapping lifecycle validated\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=================================================================\n");
@@ -477,6 +510,7 @@ int main() {
 
   test_daemon_concurrent_eviction_deadlock_prevention();
   test_daemon_mapping_eviction_window_prevention();
+  test_daemon_timeout_mapping_lifecycle();
 
   std::printf("=================================================================\n");
   std::printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");

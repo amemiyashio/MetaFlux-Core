@@ -63,6 +63,10 @@ void mf_kfd_bridge_reset_wedged(void);
 /* Diagnostic fault injection: marks queue wedged for error testing */
 void mf_kfd_bridge_inject_wedged_for_test(void);
 
+/* Test hook: called before assigning ticket to slot and resetting signal */
+typedef void (*mf_kfd_pre_assign_hook_t)(uint64_t ticket, void* user_data);
+void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void* user_data);
+
 #ifdef __cplusplus
 }
 #endif

@@ -165,6 +165,8 @@ static uint64_t s_kernarg_in_flight_allocations = 0;
 static pthread_mutex_t s_kernarg_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int s_kfd_shutting_down = 0;
+static mf_kfd_pre_assign_hook_t s_test_pre_assign_hook = NULL;
+static void* s_test_pre_assign_user_data = NULL;
 
 static hsa_executable_t s_executable = {0};
 static hsa_code_object_reader_t s_reader = {0};
@@ -1006,17 +1008,35 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   if (my_ticket > s_signal_pool_count) {
     const uint64_t prev_ticket = my_ticket - s_signal_pool_count;
-    /* Wait for previous user of this signal slot to finish before reusing */
+
+    /* Step 1: Wait until prev_ticket is genuinely assigned to this slot.
+     * Prevents observing an unreset signal (value 0 from a 2-generations-prior dispatch)
+     * as proof of prev_ticket completion. */
+    uint32_t assign_spins = 0;
+    while (__atomic_load_n(&s_signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+      if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
+        break;
+      }
+      if (++assign_spins > 20000000) {
+        s_queue_wedged = 1;
+        if (has_kernarg) {
+          __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+        }
+        return 0;
+      }
+      __builtin_ia32_pause();
+    }
+
+    /* Step 2: Now that prev_ticket has reset the signal to 1 and assigned the slot,
+     * wait for prev_ticket to genuinely finish execution on GPU. */
     uint32_t sig_spins = 0;
     while (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
-      if (__atomic_load_n(&s_signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
-        if (s_fn.signal_load_scacquire(completion) < 1) {
-          uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
-          while (prev_ticket > cur_c &&
-                 !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
-                                              0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-          break;
-        }
+      if (s_fn.signal_load_scacquire(completion) < 1) {
+        uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+        while (prev_ticket > cur_c &&
+               !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+                                            0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        break;
       }
       if (++sig_spins > 20000000) {
         const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
@@ -1039,6 +1059,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
   }
 
   pkt->completion_signal = completion.handle;
+  if (s_test_pre_assign_hook) {
+    s_test_pre_assign_hook(my_ticket, s_test_pre_assign_user_data);
+  }
   /* Reset the signal while the packet is still invalid, before publication. */
   s_fn.signal_store_screlease(completion, 1);
   /* Mark slot as assigned to my_ticket AFTER resetting the signal */
@@ -1161,4 +1184,9 @@ void mf_kfd_bridge_reset_wedged(void) {
 
 void mf_kfd_bridge_inject_wedged_for_test(void) {
   s_queue_wedged = 1;
+}
+
+void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void* user_data) {
+  s_test_pre_assign_hook = hook;
+  s_test_pre_assign_user_data = user_data;
 }

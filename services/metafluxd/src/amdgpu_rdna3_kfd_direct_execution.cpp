@@ -111,6 +111,7 @@ struct QueueSlot final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdFence> launch_fence;
   std::vector<std::shared_ptr<backend::amdgpu_rdna3_kfd_direct::KfdBuffer>> staging_buffers;
   std::vector<bool> staging_local;  // staging_buffers[i] is carveout-backed
+  std::vector<std::vector<void*>> pending_timeout_pins;
   std::mutex mutex;
 };
 
@@ -131,6 +132,25 @@ struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
 
   bool initialized = false;
 };
+
+static void drain_pending_timeout_pins_locked(
+    AmdgpuRdna3KfdDirectExecutionRoute::State* state, QueueSlot& slot, bool force) {
+  if (slot.pending_timeout_pins.empty()) {
+    return;
+  }
+  if (force || (slot.launch_fence && slot.launch_fence->read_value() == 0)) {
+    std::lock_guard<std::mutex> pin_lock(state->pinned_cache_mutex);
+    for (const auto& ptrs : slot.pending_timeout_pins) {
+      for (void* ptr : ptrs) {
+        auto it = state->pinned_cache.find(ptr);
+        if (it != state->pinned_cache.end() && it->second.pin_count > 0) {
+          it->second.pin_count--;
+        }
+      }
+    }
+    slot.pending_timeout_pins.clear();
+  }
+}
 
 struct PinScopeGuard final {
   AmdgpuRdna3KfdDirectExecutionRoute::State* state = nullptr;
@@ -201,6 +221,7 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
       if (state_->queues[i].queue) {
         state_->queues[i].queue->shutdown();
       }
+      drain_pending_timeout_pins_locked(state_.get(), state_->queues[i], true);
       state_->queues[i].launch_fence.reset();
       state_->queues[i].staging_buffers.clear();
     }
@@ -665,6 +686,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
   }
   auto& slot = state_->queues[chosen_idx];
+  drain_pending_timeout_pins_locked(state_.get(), slot, false);
 
   std::vector<std::uint64_t> effective_gpu_vas = pinned_gpu_vas;
 
@@ -1621,6 +1643,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   // Hot-path hardware completion wait via lock-free signal polling
   const bool wait_ok = slot.launch_fence->wait_equal(0, std::chrono::seconds(5));
   if (!wait_ok) {
+    if (!pin_guard.pinned_ptrs.empty()) {
+      slot.pending_timeout_pins.push_back(std::move(pin_guard.pinned_ptrs));
+    }
     pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch: fence wait timed out";
     return false;
@@ -1733,6 +1758,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
       state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
   auto& slot = state_->queues[queue_idx];
   std::lock_guard<std::mutex> lock(slot.mutex);
+  drain_pending_timeout_pins_locked(state_.get(), slot, false);
 
   // 1. Packet 1: Fused Gate+Up SwiGLU GEMV (x, w_gate, w_up -> act_scratch)
   struct SwiGLUGemvArgs {
@@ -1819,6 +1845,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
 
   // Active spin-wait on launch fence
   if (!slot.launch_fence->wait_equal(0, std::chrono::milliseconds(500))) {
+    if (!pin_guard.pinned_ptrs.empty()) {
+      slot.pending_timeout_pins.push_back(std::move(pin_guard.pinned_ptrs));
+    }
     pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: execution timeout";
     return false;

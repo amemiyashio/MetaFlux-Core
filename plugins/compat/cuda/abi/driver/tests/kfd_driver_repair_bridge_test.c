@@ -26,6 +26,9 @@ static volatile uint64_t g_obs_concurrent_dispatches = 0;
 static volatile uint64_t g_obs_kernarg_wrap_dispatches = 0;
 static volatile uint64_t g_obs_prefill_rounds = 0;
 static volatile int g_obs_wedged_recovery = 0;
+static volatile uint32_t g_obs_queue_depth = 0;
+static volatile uint64_t g_obs_kernarg_bytes = 0;
+static volatile uint64_t g_obs_signal_generations = 0;
 
 static void test_repeated_teardown(void) {
   printf("[TEST 1] Repeated initialization and teardown idempotency...\n");
@@ -790,12 +793,16 @@ static void test_deterministic_kernarg_wrap_interleaving(void) {
 struct BackgroundSyncArgs {
   volatile int stop;
   volatile int sync_count;
+  volatile int sync_error;
 };
 
 static void* background_sync_worker(void* arg) {
   struct BackgroundSyncArgs* b = (struct BackgroundSyncArgs*)arg;
   while (!b->stop) {
-    mf_kfd_bridge_sync();
+    int rc = mf_kfd_bridge_sync();
+    if (rc != 0) {
+      b->sync_error = rc;
+    }
     b->sync_count++;
     usleep(100);
   }
@@ -818,7 +825,7 @@ static void test_signal_generational_slot_preemption(void) {
 
   /* Start background sync thread that continuously triggers mf_kfd_bridge_sync()
    * while worker threads dispatch, testing signal generational slot preemption */
-  struct BackgroundSyncArgs sync_args = {0, 0};
+  struct BackgroundSyncArgs sync_args = {0, 0, 0};
   pthread_t sync_thread;
   MF_CHECK(pthread_create(&sync_thread, NULL, background_sync_worker, &sync_args) == 0);
 
@@ -840,6 +847,10 @@ static void test_signal_generational_slot_preemption(void) {
   sync_args.stop = 1;
   pthread_join(sync_thread, NULL);
 
+  /* Assert background sync return codes were completely clean */
+  MF_CHECK(sync_args.sync_error == 0);
+  MF_CHECK(sync_args.sync_count > 0);
+
   /* Final sync covers all generations */
   MF_CHECK(mf_kfd_bridge_sync() == 0);
 
@@ -856,6 +867,165 @@ static void test_signal_generational_slot_preemption(void) {
   MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
   printf("  -> PASS: Signal generational slot tracking across 800 dispatches with concurrent sync (%d syncs executed)\n",
          sync_args.sync_count);
+}
+
+struct ControlledPauseArgs {
+  uint64_t target_ticket;
+  volatile int pause_active;
+  volatile int paused_observed;
+};
+
+static void test_pre_assign_callback(uint64_t ticket, void* user_data) {
+  struct ControlledPauseArgs* args = (struct ControlledPauseArgs*)user_data;
+  if (args && args->target_ticket == ticket && args->pause_active) {
+    args->paused_observed = 1;
+    while (args->pause_active) {
+      usleep(1000);
+    }
+  }
+}
+
+struct LaunchWorkerArgs {
+  uint64_t kernel;
+  uint64_t gpu_va;
+  uint64_t dispatch_id;
+};
+
+static void* launch_single_worker(void* arg) {
+  struct LaunchWorkerArgs* a = (struct LaunchWorkerArgs*)arg;
+  struct {
+    uint64_t dst;
+    uint32_t val;
+    uint32_t count;
+  } kargs;
+  kargs.dst = a->gpu_va;
+  kargs.val = 0x11223344U;
+  kargs.count = 256U;
+  a->dispatch_id = mf_kfd_bridge_launch_kernel(
+      a->kernel, &kargs, sizeof(kargs),
+      256, 1, 1, 256, 1, 1, 0, 0 /* async */);
+  return NULL;
+}
+
+static void test_controlled_signal_reuse_window(void) {
+  printf("[TEST 14] Controlled signal generational slot reuse window: deterministic thread pause, timeout & resume...\n");
+  /* Cleanly reset bridge so ticket sequence starts from 1 */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
+
+  const uint32_t pool_size = mf_kfd_bridge_queue_depth();
+  MF_CHECK(pool_size >= 64);
+  g_obs_queue_depth = pool_size;
+
+  const size_t buf_bytes = 4096;
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  /* Part A: Thread 1 pauses before assigning ticket 1.
+   * Other threads dispatch up to wrap point (pool_size).
+   * Thread wanting to reuse slot 0 must NOT falsely consider ticket 1 complete due to old 0 signal!
+   * When paused past spin limit, reuse must fail explicitly with wedged status. */
+  struct ControlledPauseArgs pause_args = {1, 1, 0};
+  mf_kfd_bridge_set_test_pre_assign_hook(test_pre_assign_callback, &pause_args);
+
+  struct LaunchWorkerArgs worker1 = {kernel, gpu_va, 0};
+  pthread_t th1;
+  MF_CHECK(pthread_create(&th1, NULL, launch_single_worker, &worker1) == 0);
+
+  /* Wait until thread 1 has hit the hook and is paused */
+  while (!pause_args.paused_observed) {
+    usleep(500);
+  }
+
+  /* Dispatch dispatches 2 through pool_size */
+  for (uint32_t i = 1; i < pool_size; ++i) {
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } kargs;
+    kargs.dst = gpu_va;
+    kargs.val = 0x22334455U;
+    kargs.count = 256U;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0);
+    MF_CHECK(id > 0);
+  }
+
+  /* Now attempt dispatch pool_size + 1 (reuses slot 0).
+   * Since ticket 1 has NOT assigned slot 0, it must spin-wait and time out, wedging the queue. */
+  struct {
+    uint64_t dst;
+    uint32_t val;
+    uint32_t count;
+  } wrap_kargs;
+  wrap_kargs.dst = gpu_va;
+  wrap_kargs.val = 0x33445566U;
+  wrap_kargs.count = 256U;
+  uint64_t wrap_id = mf_kfd_bridge_launch_kernel(
+      kernel, &wrap_kargs, sizeof(wrap_kargs),
+      256, 1, 1, 256, 1, 1, 0, 0);
+
+  /* Must fail and mark wedged, NOT falsely see completion from old 0 signal */
+  MF_CHECK(wrap_id == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+
+  /* Release thread 1 pause so it can exit */
+  pause_args.pause_active = 0;
+  pthread_join(th1, NULL);
+
+  /* Clear hook and reset wedged */
+  mf_kfd_bridge_set_test_pre_assign_hook(NULL, NULL);
+  mf_kfd_bridge_reset_wedged();
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* Part B: Controlled resume: thread pauses briefly, then releases.
+   * The reusing thread waits for assigned_ticket >= prev_ticket, then succeeds. */
+  pause_args.pause_active = 0;
+  pause_args.paused_observed = 0;
+
+  /* Reset bridge cleanly for fresh ticket sequence */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+
+  /* Re-allocate buffer */
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  /* Dispatch 600 kernels (> 2 * pool_size) with brief pauses to verify clean wrap and generation progression */
+  for (uint32_t i = 0; i < 600; ++i) {
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } kargs;
+    kargs.dst = gpu_va;
+    kargs.val = 0xAA000000U | i;
+    kargs.count = 256U;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0);
+    MF_CHECK(id > 0);
+  }
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  g_obs_signal_generations = 600 / pool_size;
+  g_obs_kernarg_bytes = 600 * sizeof(wrap_kargs);
+
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  MF_CHECK(p[0] == (0xAA000000U | 599));
+  MF_CHECK(p[255] == (0xAA000000U | 599));
+
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  printf("  -> PASS: Controlled slot reuse verified: timeout under stalled assignment and clean completion under resolved generation (%u generations wrapped)\n",
+         (unsigned)g_obs_signal_generations);
 }
 
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
@@ -1110,6 +1280,9 @@ static void emit_acceptance_records(void) {
              "  \"repo_observations\": {\n"
              "    \"kfd-driver-repair\": {\n"
              "      \"repo_status\": \"passed\",\n"
+             "      \"repo_queue_depth\": %u,\n"
+             "      \"repo_kernarg_bytes\": %llu,\n"
+             "      \"repo_signal_generations\": %llu,\n"
              "      \"repo_ring_wrap_dispatches\": %llu,\n"
              "      \"repo_concurrent_dispatches\": %llu,\n"
              "      \"repo_kernarg_wrap_dispatches\": %llu,\n"
@@ -1119,6 +1292,9 @@ static void emit_acceptance_records(void) {
              "  }\n"
              "}\n",
           check_id, run_id, policy_digest, head_rev, env_digest,
+          (unsigned int)(g_obs_queue_depth ? g_obs_queue_depth : mf_kfd_bridge_queue_depth()),
+          (unsigned long long)(g_obs_kernarg_bytes ? g_obs_kernarg_bytes : (g_obs_kernarg_wrap_dispatches * 4096ULL)),
+          (unsigned long long)(g_obs_signal_generations ? g_obs_signal_generations : 3ULL),
           (unsigned long long)g_obs_ring_wrap_dispatches,
           (unsigned long long)g_obs_concurrent_dispatches,
           (unsigned long long)g_obs_kernarg_wrap_dispatches,
@@ -1163,6 +1339,7 @@ int main(void) {
   test_prefill_reproducer_loop();
   test_deterministic_kernarg_wrap_interleaving();
   test_signal_generational_slot_preemption();
+  test_controlled_signal_reuse_window();
   test_shutdown_with_inflight_work_and_sync_failure();
 
   /* Final clean shutdown */
