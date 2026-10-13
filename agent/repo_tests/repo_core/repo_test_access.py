@@ -45,6 +45,52 @@ class RepoAccessTests(unittest.TestCase):
             repo_revoke_paths=(str(self.external),), repo_reviewer="simulated-fixture-reviewer",
             repo_reason="revoke fixture permission")
 
+    def read_policy(self, directories):
+        profile = self.root / "agent/repo_project/repo-profile.json"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(json.dumps({"repo_read_only_directories": directories}))
+
+    def test_project_read_policy_works_before_review_and_after_harness_change(self):
+        self.read_policy([str(self.external)])
+        for tool in ("Read", "Glob", "Grep"):
+            self.assertEqual(repo_check_tool(self.event(tool, self.external / "input"))["hookSpecificOutput"]["permissionDecision"], "allow")
+        repo_check_command_paths(["cat", str(self.external / "input")], cwd=self.root)
+        record_repo_self_check(self.root, self.report)
+        (self.root / "AGENTS.md").write_text("changed harness")
+        self.assertEqual(repo_access_path(self.external / "input"), self.external / "input")
+
+    def test_project_read_policy_rejects_writes_and_neighbor_paths(self):
+        self.read_policy([str(self.external)])
+        for tool in ("Write", "Edit"):
+            with self.subTest(tool=tool), self.assertRaises(RepoWriteBoundaryError):
+                repo_check_tool(self.event(tool, self.external / "output"))
+        for command in (f"cat input > {self.external}/output", f"find . -fprint {self.external}/output"):
+            with self.subTest(command=command), self.assertRaises(RepoWriteBoundaryError):
+                repo_check_command_paths(command, cwd=self.root)
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_access_path(self.other / "input")
+
+    def test_project_read_policy_resolves_symlinks_without_expanding_scope(self):
+        self.read_policy([str(self.external)])
+        (self.root / "read-link").symlink_to(self.external, target_is_directory=True)
+        self.assertEqual(repo_access_path(self.root / "read-link/input"), self.external / "input")
+        (self.external / "outside-link").symlink_to(self.other, target_is_directory=True)
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_access_path(self.external / "outside-link/input")
+        (self.external / "outside-link").unlink()
+        self.external.rmdir()
+        self.external.symlink_to(self.other, target_is_directory=True)
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_access_path(self.external / "input")
+
+    def test_malformed_project_read_policy_fails_closed(self):
+        for directories in ("/external", ["relative"], [None], [str(self.external / "../external-neighbor")]):
+            with self.subTest(directories=directories):
+                self.read_policy(directories)
+                with self.assertRaisesRegex(RepoWriteBoundaryError, "invalid project read-only directories"):
+                    repo_access_path(self.external / "input")
+                self.assertEqual(repo_access_path(self.root / "allowed"), self.root / "allowed")
+
     def test_external_read_write_and_symlink_access_require_approval(self):
         (self.root / "link").symlink_to(self.external, target_is_directory=True)
         for tool in ("Read", "Glob", "Grep", "Write", "Edit"):

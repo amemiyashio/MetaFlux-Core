@@ -578,10 +578,29 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "positive number"):
             self._validate(obs)
 
+    def test_ring_wrap_below_threshold_rejected(self):
+        for count in (1, 499):
+            obs = dict(self.valid_observation, repo_ring_wrap_dispatches=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "at least 500 ring wrap dispatches"):
+                self._validate(obs)
+
+    def test_concurrent_below_threshold_rejected(self):
+        for count in (1, 499):
+            obs = dict(self.valid_observation, repo_concurrent_dispatches=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "at least 500 concurrent dispatches"):
+                self._validate(obs)
+
+    def test_kernarg_wrap_below_threshold_rejected(self):
+        for count in (1, 999):
+            obs = dict(self.valid_observation, repo_kernarg_wrap_dispatches=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "at least 1000 kernarg wrap dispatches"):
+                self._validate(obs)
+
     def test_insufficient_prefill_rounds_rejected(self):
-        obs = dict(self.valid_observation, repo_prefill_rounds=10)
-        with self.assertRaisesRegex(RepoMeasurementError, "at least 20 prefill rounds"):
-            self._validate(obs)
+        for count in (1, 10, 19):
+            obs = dict(self.valid_observation, repo_prefill_rounds=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "at least 20 prefill rounds"):
+                self._validate(obs)
 
     def test_wedged_recovery_false_rejected(self):
         obs = dict(self.valid_observation, repo_wedged_recovery=False)

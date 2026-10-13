@@ -1054,16 +1054,18 @@ uint64_t mf_kfd_bridge_launch_kernel(
   /* Trigger MMIO doorbell write (0 syscalls). */
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
-  /* This dispatch has rung the doorbell: release kernarg in-flight reservation */
-  if (has_kernarg) {
-    __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
-  }
-
-  /* Record highest submitted ticket */
+  /* Record highest submitted ticket BEFORE decrementing in-flight reservation.
+   * Ensures any concurrent thread wrapping kernargs and calling sync() will
+   * observe this ticket in s_highest_submitted_ticket and wait for it. */
   uint64_t cur_sub = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
   while (my_ticket > cur_sub &&
          !__atomic_compare_exchange_n(&s_highest_submitted_ticket, &cur_sub, my_ticket,
                                       0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+
+  /* This dispatch has rung the doorbell and recorded its ticket: release kernarg in-flight reservation */
+  if (has_kernarg) {
+    __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+  }
 
   if (wait_completion) {
     int spins = 0;
@@ -1106,11 +1108,14 @@ int mf_kfd_bridge_sync(void) {
     if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
       continue;
     }
-    /* Wait until the thread owning ticket t has actually claimed the slot and reset the signal */
+    /* Wait until the thread owning ticket t has actually claimed the slot and reset the signal.
+     * If this times out, ticket t is stalled/wedged; we MUST NOT fall through to inspect an old signal! */
     uint32_t wait_spins = 0;
     while (__atomic_load_n(&s_signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < t) {
       if (++wait_spins > 20000000) {
-        break;
+        s_queue_wedged = 1;
+        pthread_mutex_unlock(&s_sync_mutex);
+        return -1;
       }
       __builtin_ia32_pause();
     }

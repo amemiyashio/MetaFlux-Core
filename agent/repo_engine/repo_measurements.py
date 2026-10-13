@@ -744,9 +744,12 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         kfd = kinds["kfd-driver-repair"]
         _require(isinstance(kfd, dict) and bool(kfd), "kfd-driver-repair observation must be a non-empty object")
         _require(kfd.get("repo_status") == "passed", "kfd-driver-repair observation failed")
-        _number(kfd.get("repo_ring_wrap_dispatches"), "ring wrap dispatches", positive=True)
-        _number(kfd.get("repo_concurrent_dispatches"), "concurrent dispatches", positive=True)
-        _number(kfd.get("repo_kernarg_wrap_dispatches"), "kernarg wrap dispatches", positive=True)
+        ring_wrap = _number(kfd.get("repo_ring_wrap_dispatches"), "ring wrap dispatches", positive=True)
+        _require(ring_wrap >= 500, "kfd-driver-repair requires at least 500 ring wrap dispatches")
+        concurrent = _number(kfd.get("repo_concurrent_dispatches"), "concurrent dispatches", positive=True)
+        _require(concurrent >= 500, "kfd-driver-repair requires at least 500 concurrent dispatches")
+        kernarg_wrap = _number(kfd.get("repo_kernarg_wrap_dispatches"), "kernarg wrap dispatches", positive=True)
+        _require(kernarg_wrap >= 1000, "kfd-driver-repair requires at least 1000 kernarg wrap dispatches")
         rounds = _number(kfd.get("repo_prefill_rounds"), "prefill rounds", positive=True)
         _require(rounds >= 20, "kfd-driver-repair requires at least 20 prefill rounds")
         _require(kfd.get("repo_wedged_recovery") is True,

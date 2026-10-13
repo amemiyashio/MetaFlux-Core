@@ -135,9 +135,12 @@ struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
 struct PinScopeGuard final {
   AmdgpuRdna3KfdDirectExecutionRoute::State* state = nullptr;
   std::vector<void*> pinned_ptrs;
+  bool active = true;
+
+  void dismiss() noexcept { active = false; }
 
   ~PinScopeGuard() {
-    if (state != nullptr && !pinned_ptrs.empty()) {
+    if (active && state != nullptr && !pinned_ptrs.empty()) {
       std::lock_guard<std::mutex> lock(state->pinned_cache_mutex);
       for (void* ptr : pinned_ptrs) {
         auto it = state->pinned_cache.find(ptr);
@@ -1618,6 +1621,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   // Hot-path hardware completion wait via lock-free signal polling
   const bool wait_ok = slot.launch_fence->wait_equal(0, std::chrono::seconds(5));
   if (!wait_ok) {
+    pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch: fence wait timed out";
     return false;
   }
@@ -1815,6 +1819,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
 
   // Active spin-wait on launch fence
   if (!slot.launch_fence->wait_equal(0, std::chrono::milliseconds(500))) {
+    pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: execution timeout";
     return false;
   }

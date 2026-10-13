@@ -21,6 +21,12 @@
     } \
   } while (0)
 
+static volatile uint64_t g_obs_ring_wrap_dispatches = 0;
+static volatile uint64_t g_obs_concurrent_dispatches = 0;
+static volatile uint64_t g_obs_kernarg_wrap_dispatches = 0;
+static volatile uint64_t g_obs_prefill_rounds = 0;
+static volatile int g_obs_wedged_recovery = 0;
+
 static void test_repeated_teardown(void) {
   printf("[TEST 1] Repeated initialization and teardown idempotency...\n");
   for (int iter = 0; iter < 4; ++iter) {
@@ -214,6 +220,7 @@ static void test_wedged_queue_and_reset(void) {
     MF_CHECK(rec_p[255] == 0x55AA1234U);
 
     MF_CHECK(mf_kfd_bridge_free(rec_cpu, rec_bytes) == 0);
+    g_obs_wedged_recovery = 1;
   }
 
   printf("  -> PASS: Wedged queue rejection, reset recovery, and post-reset real compute validated\n");
@@ -266,10 +273,7 @@ static void test_ring_wrap_and_signal_pool_reuse(void) {
     kernel = mf_kfd_bridge_get_kernel_object("elementwise_add_f32");
   }
 
-  if (kernel == 0) {
-    printf("  [SKIP] No fill or add kernel in blob, skipping live dispatch\n");
-    return;
-  }
+  MF_CHECK(kernel != 0);
 
   /* 1. Launch 300 dispatches (> signal pool 256) to exercise signal pool wrap */
   printf("  [Phase A] Submitting 300 dispatches (exceeding signal pool of %u)...\n", depth);
@@ -338,6 +342,7 @@ static void test_ring_wrap_and_signal_pool_reuse(void) {
     MF_CHECK(p_b[i * 256 + 255] == expected_val);
   }
   MF_CHECK(mf_kfd_bridge_free(cpu_buf_b, phase_b_bytes) == 0);
+  g_obs_ring_wrap_dispatches += 1200;
   printf("  -> PASS: All 1200 dispatches produced independent verified outputs\n");
 
   /* 3. Launch 1000 dispatches concurrently across 4 threads with independent slots */
@@ -376,6 +381,7 @@ static void test_ring_wrap_and_signal_pool_reuse(void) {
     }
   }
   MF_CHECK(mf_kfd_bridge_free(cpu_buf_c, phase_c_bytes) == 0);
+  g_obs_concurrent_dispatches += 1000;
   printf("  -> PASS: 4 threads x 250 dispatches (all 1000 distinct outputs verified)\n");
 }
 
@@ -388,10 +394,7 @@ static void test_prefill_reproducer_loop(void) {
     gemm_kernel = mf_kfd_bridge_get_kernel_object("gemm_wmma_128");
   }
 
-  if (gemm_kernel == 0) {
-    printf("  [SKIP] GEMM kernel not resolved, skipping prefill loop\n");
-    return;
-  }
+  MF_CHECK(gemm_kernel != 0);
 
   const uint32_t m = 40;
   const uint32_t tiled_m = 128;
@@ -502,6 +505,7 @@ static void test_prefill_reproducer_loop(void) {
         MF_CHECK(results[0] == sample_3584);
       }
     }
+    g_obs_prefill_rounds++;
   }
 
   MF_CHECK(mf_kfd_bridge_free(a_cpu, a_bytes) == 0);
@@ -551,7 +555,7 @@ static void test_concurrent_kernarg_wrap(void) {
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
   if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-  if (kernel == 0) return;
+  MF_CHECK(kernel != 0);
 
   const size_t total_dispatches = 1200;
   const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
@@ -588,6 +592,7 @@ static void test_concurrent_kernarg_wrap(void) {
     }
   }
   MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  g_obs_kernarg_wrap_dispatches += 1200;
   printf("  -> PASS: 4 threads x 300 dispatches (4.9MB kernargs > 4MB ring) wrapped cleanly with zero parameter corruption\n");
 }
 
@@ -625,7 +630,7 @@ static void test_out_of_order_completion_sync_barrier(void) {
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
   if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-  if (kernel == 0) return;
+  MF_CHECK(kernel != 0);
 
   const size_t total_dispatches = 100;
   const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
@@ -673,10 +678,7 @@ static void test_producer_consumer_data_pipeline(void) {
   uint64_t add_k = mf_kfd_bridge_get_kernel_object("elementwise_add_f32");
   if (add_k == 0) add_k = mf_kfd_bridge_get_kernel_object("add_f32");
 
-  if (fill_k == 0 || add_k == 0) {
-    printf("  [SKIP] Required kernels not available for producer-consumer test\n");
-    return;
-  }
+  MF_CHECK(fill_k != 0 && add_k != 0);
 
   const size_t num_elems = 4096;
   const size_t buf_bytes = num_elems * sizeof(float);
@@ -737,73 +739,29 @@ static void test_producer_consumer_data_pipeline(void) {
 }
 
 static void test_deterministic_kernarg_wrap_interleaving(void) {
-  printf("[TEST 11] Deterministic kernarg wrap interleaving: no circular wait, no parameter overwrite...\n");
+  printf("[TEST 11] Deterministic kernarg wrap interleaving across 4MB ring (4 threads x 300 dispatches, 4.8MB > 4MB)...\n");
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
   if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-  if (kernel == 0) return;
+  MF_CHECK(kernel != 0);
 
-  const size_t total_dispatches = 64;
+  const size_t total_dispatches = 1200;
   const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
   void* cpu_buf = NULL;
   uint64_t gpu_va = 0;
   int rc = mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va);
   MF_CHECK(rc == 0 && cpu_buf != NULL && gpu_va != 0);
 
-  /* Two threads:
-   * Thread 1 uses 4KB kernargs repeatedly.
-   * Thread 2 launches right as Thread 1 wraps, ensuring both threads interleave.
-   * Verify neither thread hangs in circular wait, and all written values are strictly intact. */
-  pthread_t th1, th2;
-  KernargWrapWorkerArgs args1 = {kernel, gpu_va, 0, 32};
-  KernargWrapWorkerArgs args2 = {kernel, gpu_va, 1, 32};
-
-  MF_CHECK(pthread_create(&th1, NULL, concurrent_kernarg_worker, &args1) == 0);
-  MF_CHECK(pthread_create(&th2, NULL, concurrent_kernarg_worker, &args2) == 0);
-
-  pthread_join(th1, NULL);
-  pthread_join(th2, NULL);
-
-  rc = mf_kfd_bridge_sync();
-  MF_CHECK(rc == 0);
-
-  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
-  for (uint32_t t = 0; t < 2; ++t) {
-    for (uint32_t i = 0; i < 32; ++i) {
-      uint32_t idx = t * 32 + i;
-      uint32_t expected = 0xCC000000U | ((t + 1) << 16) | i;
-      MF_CHECK(p[idx * 256] == expected);
-      MF_CHECK(p[idx * 256 + 255] == expected);
-    }
-  }
-
-  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
-  printf("  -> PASS: Deterministic kernarg wrap interleaving verified without circular wait or overwrite\n");
-}
-
-static void test_signal_generational_slot_preemption(void) {
-  printf("[TEST 12] Signal generational tracking: exclusive slot ownership and preemption safety...\n");
-  MF_CHECK(mf_kfd_bridge_is_active() == 1);
-
-  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
-  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-  if (kernel == 0) return;
-
-  const size_t total_dispatches = 512; /* > 256 signal pool slots: forces slot reuse / generation wrap */
-  const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
-  void* cpu_buf = NULL;
-  uint64_t gpu_va = 0;
-  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
-
-  /* Launch 512 dispatches across 4 threads with interleaved sync calls to test signal generation reuse */
+  /* 4 threads: each thread uses 4KB kernargs repeatedly (4.8MB total),
+   * interleaving across the 4MB ring boundary to verify zero circular wait and zero overwrite */
   pthread_t threads[4];
   KernargWrapWorkerArgs args[4];
   for (int t = 0; t < 4; ++t) {
     args[t].kernel = kernel;
     args[t].gpu_va = gpu_va;
     args[t].thread_id = (uint32_t)t;
-    args[t].dispatches_per_thread = 128; /* 4 * 128 = 512 > 256 */
+    args[t].dispatches_per_thread = 300;
     MF_CHECK(pthread_create(&threads[t], NULL, concurrent_kernarg_worker, &args[t]) == 0);
   }
 
@@ -811,13 +769,14 @@ static void test_signal_generational_slot_preemption(void) {
     pthread_join(threads[t], NULL);
   }
 
-  /* Sync covers all generations */
-  MF_CHECK(mf_kfd_bridge_sync() == 0);
+  rc = mf_kfd_bridge_sync();
+  MF_CHECK(rc == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
 
   volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
   for (uint32_t t = 0; t < 4; ++t) {
-    for (uint32_t i = 0; i < 128; ++i) {
-      uint32_t idx = t * 128 + i;
+    for (uint32_t i = 0; i < 300; ++i) {
+      uint32_t idx = t * 300 + i;
       uint32_t expected = 0xCC000000U | ((t + 1) << 16) | i;
       MF_CHECK(p[idx * 256] == expected);
       MF_CHECK(p[idx * 256 + 255] == expected);
@@ -825,7 +784,78 @@ static void test_signal_generational_slot_preemption(void) {
   }
 
   MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
-  printf("  -> PASS: Signal generational slot tracking and reuse across 512 dispatches validated\n");
+  printf("  -> PASS: Deterministic kernarg wrap interleaving verified without circular wait or overwrite across 1200 dispatches (4.8MB > 4MB ring)\n");
+}
+
+struct BackgroundSyncArgs {
+  volatile int stop;
+  volatile int sync_count;
+};
+
+static void* background_sync_worker(void* arg) {
+  struct BackgroundSyncArgs* b = (struct BackgroundSyncArgs*)arg;
+  while (!b->stop) {
+    mf_kfd_bridge_sync();
+    b->sync_count++;
+    usleep(100);
+  }
+  return NULL;
+}
+
+static void test_signal_generational_slot_preemption(void) {
+  printf("[TEST 12] Signal generational tracking: exclusive slot ownership and preemption safety (800 dispatches)...\n");
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
+
+  const size_t total_dispatches = 800; /* > 256 * 3 signal pool slots: forces multiple generational slot wraps */
+  const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  /* Start background sync thread that continuously triggers mf_kfd_bridge_sync()
+   * while worker threads dispatch, testing signal generational slot preemption */
+  struct BackgroundSyncArgs sync_args = {0, 0};
+  pthread_t sync_thread;
+  MF_CHECK(pthread_create(&sync_thread, NULL, background_sync_worker, &sync_args) == 0);
+
+  /* Launch 800 dispatches across 4 threads */
+  pthread_t threads[4];
+  KernargWrapWorkerArgs args[4];
+  for (int t = 0; t < 4; ++t) {
+    args[t].kernel = kernel;
+    args[t].gpu_va = gpu_va;
+    args[t].thread_id = (uint32_t)t;
+    args[t].dispatches_per_thread = 200; /* 4 * 200 = 800 > 256 * 3 */
+    MF_CHECK(pthread_create(&threads[t], NULL, concurrent_kernarg_worker, &args[t]) == 0);
+  }
+
+  for (int t = 0; t < 4; ++t) {
+    pthread_join(threads[t], NULL);
+  }
+
+  sync_args.stop = 1;
+  pthread_join(sync_thread, NULL);
+
+  /* Final sync covers all generations */
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  for (uint32_t t = 0; t < 4; ++t) {
+    for (uint32_t i = 0; i < 200; ++i) {
+      uint32_t idx = t * 200 + i;
+      uint32_t expected = 0xCC000000U | ((t + 1) << 16) | i;
+      MF_CHECK(p[idx * 256] == expected);
+      MF_CHECK(p[idx * 256 + 255] == expected);
+    }
+  }
+
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  printf("  -> PASS: Signal generational slot tracking across 800 dispatches with concurrent sync (%d syncs executed)\n",
+         sync_args.sync_count);
 }
 
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
@@ -834,7 +864,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
   if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-  if (kernel == 0) return;
+  MF_CHECK(kernel != 0);
 
   const size_t buf_bytes = 16 * 256 * sizeof(uint32_t);
   void* cpu_buf = NULL;
@@ -1080,15 +1110,20 @@ static void emit_acceptance_records(void) {
              "  \"repo_observations\": {\n"
              "    \"kfd-driver-repair\": {\n"
              "      \"repo_status\": \"passed\",\n"
-             "      \"repo_ring_wrap_dispatches\": 1200,\n"
-             "      \"repo_concurrent_dispatches\": 1000,\n"
-             "      \"repo_kernarg_wrap_dispatches\": 1200,\n"
-             "      \"repo_prefill_rounds\": 20,\n"
-             "      \"repo_wedged_recovery\": true\n"
+             "      \"repo_ring_wrap_dispatches\": %llu,\n"
+             "      \"repo_concurrent_dispatches\": %llu,\n"
+             "      \"repo_kernarg_wrap_dispatches\": %llu,\n"
+             "      \"repo_prefill_rounds\": %llu,\n"
+             "      \"repo_wedged_recovery\": %s\n"
              "    }\n"
              "  }\n"
              "}\n",
-          check_id, run_id, policy_digest, head_rev, env_digest);
+          check_id, run_id, policy_digest, head_rev, env_digest,
+          (unsigned long long)g_obs_ring_wrap_dispatches,
+          (unsigned long long)g_obs_concurrent_dispatches,
+          (unsigned long long)g_obs_kernarg_wrap_dispatches,
+          (unsigned long long)g_obs_prefill_rounds,
+          g_obs_wedged_recovery ? "true" : "false");
   fclose(f);
 
   char raw_digest[65];

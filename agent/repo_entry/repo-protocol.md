@@ -74,8 +74,12 @@ The repository workspace is the default scope for project file access. The
 shared PreToolUse hook `repo_write_hook.py` checks resolved native read/edit
 targets and literal shell paths, including redirections and quoted inline
 code. Commands execute directly with a checked working directory.
-External directories require an explicit human decision specifying read or
-write access and purpose. Repository
+The human-approved `repo_read_only_directories` in
+`agent/repo_project/repo-profile.json` grants persistent read access to
+`/home/amamiya/.codex/`, including attachments, independently of product
+admission. It does not grant write access or follow symlinks into another
+directory. Other external directories require an explicit human decision
+specifying read or write access and purpose. Repository
 `agent/agent_tmp/tmp` and `agent/agent_tmp/cache` supply temporary storage and
 caches; direct CLI entries prepare the same context. Agents are responsible for
 keeping every shell write target inside the workspace or an approved write
