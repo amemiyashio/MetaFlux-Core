@@ -352,6 +352,96 @@ static void test_daemon_concurrent_eviction_deadlock_prevention() {
   std::printf("  -> PASS: 4 threads x 20 dispatches (80 distinct buffers > 64 cache) executed with real daemon eviction without deadlock\n");
 }
 
+static void test_daemon_mapping_eviction_window_prevention() {
+  std::printf("[TEST 7] Daemon mapping lifetime guarantee: forced pause after preparation, concurrent eviction of >64 buffers...\n");
+
+  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  MF_CHECK(route != nullptr);
+  if (!route->ready()) {
+    std::printf("  [SKIP] Route not ready\n");
+    return;
+  }
+
+  std::string diag;
+  metaflux::compiler::Kernel kernel_desc{};
+  kernel_desc.name = "fill_u32";
+  auto module = route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(module != nullptr);
+
+  const std::size_t buffer_elements = 1024;
+  const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
+
+  // Buffer A: target buffer that will be prepared by Thread 1, paused, and subjected to eviction pressure
+  std::vector<std::uint32_t> buffer_a(buffer_elements, 0);
+  const std::uint32_t fill_val_a = 0x11223344U;
+
+  // 80 distinct background buffers to force multiple cache evictions (> 64 cache size)
+  const std::size_t num_evict_buffers = 80;
+  std::vector<std::vector<std::uint32_t>> evict_buffers(num_evict_buffers, std::vector<std::uint32_t>(buffer_elements, 0));
+
+  struct SyncState {
+    std::atomic<bool> phase1_entered{false};
+    std::atomic<bool> evictions_done{false};
+  } sync_state;
+
+  route->set_test_pre_launch_hook([](void* user_data) {
+    auto* s = static_cast<SyncState*>(user_data);
+    s->phase1_entered.store(true, std::memory_order_release);
+    // Pause thread 1 until thread 2 has executed 80 buffer allocations/evictions
+    while (!s->evictions_done.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }, &sync_state);
+
+  std::atomic<bool> thread1_ok{false};
+  std::string thread1_diag;
+
+  // Thread 1: launches buffer_a, will hit the pre-launch hook and pause
+  std::thread th1([&]() {
+    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+    launch_buf.bytes = reinterpret_cast<std::byte*>(buffer_a.data());
+    launch_buf.size_bytes = buffer_bytes;
+    launch_buf.writable = true;
+    launch_buf.gpu_va = 0;
+
+    bool ok = route->launch(*module, std::span(&launch_buf, 1), fill_val_a, 1, 1, 1, 256, 1, 1, thread1_diag);
+    thread1_ok.store(ok, std::memory_order_release);
+  });
+
+  // Main thread (Thread 2): wait for Thread 1 to finish Phase 1 (pinning buffer_a)
+  while (!sync_state.phase1_entered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  // Now Thread 1 is paused between Phase 1 and Phase 2.
+  // Temporarily reset test hook so Thread 2's launches don't pause themselves
+  route->set_test_pre_launch_hook(nullptr, nullptr);
+
+  // Thread 2 runs 80 distinct launches, overflowing the 64-entry cache and forcing evictions
+  for (std::size_t i = 0; i < num_evict_buffers; ++i) {
+    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer evict_buf{};
+    evict_buf.bytes = reinterpret_cast<std::byte*>(evict_buffers[i].data());
+    evict_buf.size_bytes = buffer_bytes;
+    evict_buf.writable = true;
+    evict_buf.gpu_va = 0;
+
+    std::string evict_diag;
+    bool ok = route->launch(*module, std::span(&evict_buf, 1), static_cast<std::uint32_t>(0xE0000000U + i),
+                            1, 1, 1, 256, 1, 1, evict_diag);
+    MF_CHECK(ok);
+  }
+
+  // Signal Thread 1 to resume Phase 2 (queue acquisition and submission)
+  sync_state.evictions_done.store(true, std::memory_order_release);
+  th1.join();
+
+  MF_CHECK(thread1_ok.load(std::memory_order_acquire));
+  MF_CHECK(buffer_a[0] == fill_val_a);
+  MF_CHECK(buffer_a[buffer_elements - 1] == fill_val_a);
+
+  std::printf("  -> PASS: Buffer A mapping protected (pin_count > 0) across 80 concurrent evictions; completed cleanly\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=================================================================\n");
@@ -386,6 +476,7 @@ int main() {
   dev.shutdown();
 
   test_daemon_concurrent_eviction_deadlock_prevention();
+  test_daemon_mapping_eviction_window_prevention();
 
   std::printf("=================================================================\n");
   std::printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");

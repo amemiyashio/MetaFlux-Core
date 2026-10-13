@@ -493,5 +493,101 @@ class RepoServingSamplerTests(unittest.TestCase):
             self.assertIn("GPU reset", error_path.read_text())
 
 
+class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "-qm", "fixture"], cwd=self.root, check=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.policy = {
+            "repo_check_id": "kfd-driver-repair",
+            "repo_contract_version": 1,
+            "repo_required_roles": ["backend"],
+            "repo_required_tests": ["metaflux.kfd-driver-repair.native"],
+            "repo_required_kinds": ["kfd-driver-repair"],
+        }
+        self.policy_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        self.policy_path.parent.mkdir(parents=True)
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding = {
+            "repo_check_id": "kfd-driver-repair",
+            "repo_run_id": "kfd-run-1",
+            "repo_head_revision": head,
+            "repo_environment_digest": "fixture-environment",
+            "repo_policy_digest": repo_policy_digest(self.policy),
+        }
+        backend_file = self.root / "tmp/libggml-metaflux.so"
+        backend_file.parent.mkdir(parents=True, exist_ok=True)
+        backend_file.write_text("backend binary")
+        self.backend_artifact = repo_artifact_record(self.root, backend_file, "backend", "kfd-repair-backend",
+                                                     check_id="kfd-driver-repair", run_id="kfd-run-1")
+        self.valid_observation = {
+            "repo_status": "passed",
+            "repo_ring_wrap_dispatches": 1200,
+            "repo_concurrent_dispatches": 1000,
+            "repo_kernarg_wrap_dispatches": 1200,
+            "repo_prefill_rounds": 20,
+            "repo_wedged_recovery": True,
+        }
+
+    def _validate(self, obs):
+        measurements_doc = {
+            **self.binding,
+            "repo_inputs": {"backend": "kfd-repair-backend"},
+            "repo_observations": {"kfd-driver-repair": obs} if obs is not None else {},
+        }
+        raw_path = self.root / "measurements.json"
+        raw_path.write_text(json.dumps(measurements_doc))
+        raw_artifact = repo_artifact_record(self.root, raw_path, "raw-result", "kfd-repair-raw-result",
+                                            check_id="kfd-driver-repair", run_id="kfd-run-1")
+        artifacts = [self.backend_artifact, raw_artifact]
+        measurements = [{
+            **self.binding,
+            "repo_raw_artifact_id": "kfd-repair-raw-result",
+        }]
+        return repo_validate_measurements(
+            self.root, "kfd-driver-repair", artifacts, measurements,
+            expected_head=self.binding["repo_head_revision"],
+            expected_environment=self.binding["repo_environment_digest"],
+            expected_run=self.binding["repo_run_id"],
+        )
+
+    def test_valid_kfd_measurement_passes(self):
+        computed = self._validate(self.valid_observation)
+        self.assertEqual(computed.get("repo_kfd_status"), "passed")
+        self.assertEqual(computed.get("repo_ring_wrap_dispatches"), 1200)
+
+    def test_missing_observation_rejected(self):
+        with self.assertRaisesRegex(RepoMeasurementError, "required observation kinds missing"):
+            self._validate(None)
+
+    def test_empty_observation_rejected(self):
+        with self.assertRaisesRegex(RepoMeasurementError, "non-empty object"):
+            self._validate({})
+
+    def test_failed_status_rejected(self):
+        obs = dict(self.valid_observation, repo_status="failed")
+        with self.assertRaisesRegex(RepoMeasurementError, "observation failed"):
+            self._validate(obs)
+
+    def test_zero_dispatches_rejected(self):
+        obs = dict(self.valid_observation, repo_ring_wrap_dispatches=0)
+        with self.assertRaisesRegex(RepoMeasurementError, "positive number"):
+            self._validate(obs)
+
+    def test_insufficient_prefill_rounds_rejected(self):
+        obs = dict(self.valid_observation, repo_prefill_rounds=10)
+        with self.assertRaisesRegex(RepoMeasurementError, "at least 20 prefill rounds"):
+            self._validate(obs)
+
+    def test_wedged_recovery_false_rejected(self):
+        obs = dict(self.valid_observation, repo_wedged_recovery=False)
+        with self.assertRaisesRegex(RepoMeasurementError, "wedged queue recovery"):
+            self._validate(obs)
+
+
 if __name__ == "__main__":
     unittest.main()

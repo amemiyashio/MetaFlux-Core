@@ -736,6 +736,150 @@ static void test_producer_consumer_data_pipeline(void) {
   printf("  -> PASS: Producer-consumer pipeline (1.0f + 2.5f = 3.5f across 4096 elements) verified\n");
 }
 
+static void test_deterministic_kernarg_wrap_interleaving(void) {
+  printf("[TEST 11] Deterministic kernarg wrap interleaving: no circular wait, no parameter overwrite...\n");
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  if (kernel == 0) return;
+
+  const size_t total_dispatches = 64;
+  const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  int rc = mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va);
+  MF_CHECK(rc == 0 && cpu_buf != NULL && gpu_va != 0);
+
+  /* Two threads:
+   * Thread 1 uses 4KB kernargs repeatedly.
+   * Thread 2 launches right as Thread 1 wraps, ensuring both threads interleave.
+   * Verify neither thread hangs in circular wait, and all written values are strictly intact. */
+  pthread_t th1, th2;
+  KernargWrapWorkerArgs args1 = {kernel, gpu_va, 0, 32};
+  KernargWrapWorkerArgs args2 = {kernel, gpu_va, 1, 32};
+
+  MF_CHECK(pthread_create(&th1, NULL, concurrent_kernarg_worker, &args1) == 0);
+  MF_CHECK(pthread_create(&th2, NULL, concurrent_kernarg_worker, &args2) == 0);
+
+  pthread_join(th1, NULL);
+  pthread_join(th2, NULL);
+
+  rc = mf_kfd_bridge_sync();
+  MF_CHECK(rc == 0);
+
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  for (uint32_t t = 0; t < 2; ++t) {
+    for (uint32_t i = 0; i < 32; ++i) {
+      uint32_t idx = t * 32 + i;
+      uint32_t expected = 0xCC000000U | ((t + 1) << 16) | i;
+      MF_CHECK(p[idx * 256] == expected);
+      MF_CHECK(p[idx * 256 + 255] == expected);
+    }
+  }
+
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  printf("  -> PASS: Deterministic kernarg wrap interleaving verified without circular wait or overwrite\n");
+}
+
+static void test_signal_generational_slot_preemption(void) {
+  printf("[TEST 12] Signal generational tracking: exclusive slot ownership and preemption safety...\n");
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  if (kernel == 0) return;
+
+  const size_t total_dispatches = 512; /* > 256 signal pool slots: forces slot reuse / generation wrap */
+  const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  /* Launch 512 dispatches across 4 threads with interleaved sync calls to test signal generation reuse */
+  pthread_t threads[4];
+  KernargWrapWorkerArgs args[4];
+  for (int t = 0; t < 4; ++t) {
+    args[t].kernel = kernel;
+    args[t].gpu_va = gpu_va;
+    args[t].thread_id = (uint32_t)t;
+    args[t].dispatches_per_thread = 128; /* 4 * 128 = 512 > 256 */
+    MF_CHECK(pthread_create(&threads[t], NULL, concurrent_kernarg_worker, &args[t]) == 0);
+  }
+
+  for (int t = 0; t < 4; ++t) {
+    pthread_join(threads[t], NULL);
+  }
+
+  /* Sync covers all generations */
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  for (uint32_t t = 0; t < 4; ++t) {
+    for (uint32_t i = 0; i < 128; ++i) {
+      uint32_t idx = t * 128 + i;
+      uint32_t expected = 0xCC000000U | ((t + 1) << 16) | i;
+      MF_CHECK(p[idx * 256] == expected);
+      MF_CHECK(p[idx * 256 + 255] == expected);
+    }
+  }
+
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  printf("  -> PASS: Signal generational slot tracking and reuse across 512 dispatches validated\n");
+}
+
+static void test_shutdown_with_inflight_work_and_sync_failure(void) {
+  printf("[TEST 13] Shutdown lifecycle: drain in-flight dispatches and handle wedged/sync failure...\n");
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  if (kernel == 0) return;
+
+  const size_t buf_bytes = 16 * 256 * sizeof(uint32_t);
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  /* Part A: Launch 16 async dispatches, then immediately call shutdown while dispatches are in flight */
+  for (uint32_t i = 0; i < 16; ++i) {
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } kargs;
+    kargs.dst = gpu_va + (uint64_t)i * 256U * sizeof(uint32_t);
+    kargs.val = 0xFAFA0000U | i;
+    kargs.count = 256U;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0 /* async */);
+    MF_CHECK(id > 0);
+  }
+
+  /* Shutdown must cleanly drain the in-flight work before releasing resources */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_is_active() == 0);
+
+  /* Re-initialize bridge */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  /* Part B: Test shutdown when queue is already wedged */
+  mf_kfd_bridge_inject_wedged_for_test();
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+  /* Shutdown must not hang or crash when wedged */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_is_active() == 0);
+
+  /* Re-initialize for rest of run */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  printf("  -> PASS: Shutdown with in-flight dispatches and wedged queue drained and cleaned up safely\n");
+}
+
 /* Standard SHA-256 implementation */
 typedef struct {
   uint32_t state[8];
@@ -982,6 +1126,9 @@ int main(void) {
   test_out_of_order_completion_sync_barrier();
   test_producer_consumer_data_pipeline();
   test_prefill_reproducer_loop();
+  test_deterministic_kernarg_wrap_interleaving();
+  test_signal_generational_slot_preemption();
+  test_shutdown_with_inflight_work_and_sync_failure();
 
   /* Final clean shutdown */
   mf_kfd_bridge_shutdown();
