@@ -740,6 +740,28 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         result = kinds["traffic"]
         _require(_number(result.get("repo_intermediate_dram_bytes"), "intermediate DRAM traffic") == 0,
                  "FFN intermediate DRAM traffic was not eliminated")
+    if "kfd-driver-repair" in kinds:
+        kfd = kinds["kfd-driver-repair"]
+        _require(isinstance(kfd, dict) and bool(kfd), "kfd-driver-repair observation must be a non-empty object")
+        _require(kfd.get("repo_status") == "passed", "kfd-driver-repair observation failed")
+        ring_wrap = _number(kfd.get("repo_ring_wrap_dispatches"), "ring wrap dispatches", positive=True)
+        _require(ring_wrap >= 500, "kfd-driver-repair requires at least 500 ring wrap dispatches")
+        concurrent = _number(kfd.get("repo_concurrent_dispatches"), "concurrent dispatches", positive=True)
+        _require(concurrent >= 500, "kfd-driver-repair requires at least 500 concurrent dispatches")
+        kernarg_wrap = _number(kfd.get("repo_kernarg_wrap_dispatches"), "kernarg wrap dispatches", positive=True)
+        _require(kernarg_wrap >= 1000, "kfd-driver-repair requires at least 1000 kernarg wrap dispatches")
+        rounds = _number(kfd.get("repo_prefill_rounds"), "prefill rounds", positive=True)
+        _require(rounds >= 20, "kfd-driver-repair requires at least 20 prefill rounds")
+        _require(kfd.get("repo_wedged_recovery") is True,
+                 "kfd-driver-repair wedged queue recovery must be verified")
+        computed.update(
+            repo_kfd_status="passed",
+            repo_ring_wrap_dispatches=kfd["repo_ring_wrap_dispatches"],
+            repo_concurrent_dispatches=kfd["repo_concurrent_dispatches"],
+            repo_kernarg_wrap_dispatches=kfd["repo_kernarg_wrap_dispatches"],
+            repo_prefill_rounds=kfd["repo_prefill_rounds"],
+            repo_wedged_recovery=True,
+        )
     if check_id == "memory-bandwidth":
         computed.update(_validate_bandwidth(kinds, policy, records, paths, relevant[0]))
     for measurement in relevant:

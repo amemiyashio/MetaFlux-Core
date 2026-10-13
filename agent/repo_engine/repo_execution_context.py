@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .repo_admission import require_repo_admission
+from .repo_admission import require_repo_admission, repo_harness_digest
 from .repo_context import resolve_repo_task_checks
 from .repo_plan import load_repo_plan
 from .repo_scheduler_support import repo_task_contract_digest
@@ -22,6 +22,8 @@ def require_repo_execution_context(workspace: Path, *, repo_check_id: str | None
         context = json.loads(context_path.read_text())
         owner = repo_writable_path(context["repo_scheduler_root"])
         require_repo_admission(owner)
+        if workspace.resolve() != owner.resolve() and repo_harness_digest(workspace) != repo_harness_digest(owner):
+            raise ValueError("execution worktree harness does not match admitted owner harness")
         task = next(task for task in load_repo_plan(owner)["repo_tasks"] if task["repo_id"] == context["repo_task_id"])
         if repo_check_id is not None and repo_check_id not in {check.repo_id for check in resolve_repo_task_checks(task)}:
             raise ValueError("check is outside the current task contract")

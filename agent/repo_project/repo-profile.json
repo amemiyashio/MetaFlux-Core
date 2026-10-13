@@ -40,5 +40,8 @@
     "repo_no_speculative_abstraction": true,
     "repo_remove_superseded_paths": true,
     "repo_measure_before_optimizing": true
-  }
+  },
+  "repo_read_only_directories": [
+    "/home/amamiya/.codex"
+  ]
 }
