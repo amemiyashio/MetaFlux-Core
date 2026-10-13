@@ -57,6 +57,12 @@ uint32_t mf_kfd_bridge_queue_depth(void);
 /* Whether a dispatch timed out and the queue is no longer usable */
 int mf_kfd_bridge_is_wedged(void);
 
+/* Resets wedged state for recovery or testing */
+void mf_kfd_bridge_reset_wedged(void);
+
+/* Diagnostic fault injection: marks queue wedged for error testing */
+void mf_kfd_bridge_inject_wedged_for_test(void);
+
 #ifdef __cplusplus
 }
 #endif

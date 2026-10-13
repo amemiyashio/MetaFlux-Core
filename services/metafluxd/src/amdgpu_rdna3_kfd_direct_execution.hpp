@@ -74,8 +74,13 @@ public:
                                             std::uint32_t n, std::uint32_t k,
                                             std::string& diagnostic);
 
-private:
+  // Test hook: called between Phase 1 (buffer pinning/resolution) and Phase 2 (queue acquisition)
+  using PreLaunchHook = void (*)(void* user_data);
+  void set_test_pre_launch_hook(PreLaunchHook hook, void* user_data = nullptr) noexcept;
+
   struct State;
+
+private:
   std::unique_ptr<State> state_;
 
   friend std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route();

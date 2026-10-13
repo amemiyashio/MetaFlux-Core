@@ -103,6 +103,7 @@ struct PinnedBufferEntry final {
   void* host_ptr = nullptr;
   std::size_t size_bytes = 0;
   std::uint64_t gpu_va = 0;
+  std::uint32_t pin_count = 0;
 };
 
 struct QueueSlot final {
@@ -125,7 +126,30 @@ struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
   std::mutex pinned_cache_mutex;
   std::unordered_map<void*, PinnedBufferEntry> pinned_cache;
 
+  PreLaunchHook pre_launch_hook = nullptr;
+  void* pre_launch_hook_user_data = nullptr;
+
   bool initialized = false;
+};
+
+struct PinScopeGuard final {
+  AmdgpuRdna3KfdDirectExecutionRoute::State* state = nullptr;
+  std::vector<void*> pinned_ptrs;
+  bool active = true;
+
+  void dismiss() noexcept { active = false; }
+
+  ~PinScopeGuard() {
+    if (active && state != nullptr && !pinned_ptrs.empty()) {
+      std::lock_guard<std::mutex> lock(state->pinned_cache_mutex);
+      for (void* ptr : pinned_ptrs) {
+        auto it = state->pinned_cache.find(ptr);
+        if (it != state->pinned_cache.end() && it->second.pin_count > 0) {
+          it->second.pin_count--;
+        }
+      }
+    }
+  }
 };
 
 AmdgpuRdna3KfdDirectKernelModule::AmdgpuRdna3KfdDirectKernelModule() : state_(std::make_unique<State>()) {}
@@ -168,6 +192,20 @@ AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state
 
 AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
   if (state_ != nullptr) {
+    // 1. Drain in-flight work and shutdown queues first so GPU never accesses unmapped pages
+    for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+      std::lock_guard<std::mutex> q_lock(state_->queues[i].mutex);
+      if (state_->queues[i].launch_fence) {
+        (void)state_->queues[i].launch_fence->wait_equal(0, std::chrono::seconds(2));
+      }
+      if (state_->queues[i].queue) {
+        state_->queues[i].queue->shutdown();
+      }
+      state_->queues[i].launch_fence.reset();
+      state_->queues[i].staging_buffers.clear();
+    }
+
+    // 2. Unlock cached pinned host memory safely
     {
       std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
       for (auto& [ptr, entry] : state_->pinned_cache) {
@@ -176,14 +214,6 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
         }
       }
       state_->pinned_cache.clear();
-    }
-
-    for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
-      state_->queues[i].launch_fence.reset();
-      state_->queues[i].staging_buffers.clear();
-      if (state_->queues[i].queue) {
-        state_->queues[i].queue->shutdown();
-      }
     }
 
     if (state_->pool) {
@@ -196,6 +226,13 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
 bool AmdgpuRdna3KfdDirectExecutionRoute::ready() const noexcept {
   return state_ != nullptr && state_->initialized && state_->device.is_valid() &&
          state_->queues[0].queue != nullptr && state_->queues[0].queue->is_valid();
+}
+
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_pre_launch_hook(PreLaunchHook hook, void* user_data) noexcept {
+  if (state_) {
+    state_->pre_launch_hook = hook;
+    state_->pre_launch_hook_user_data = user_data;
+  }
 }
 
 std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule>
@@ -533,7 +570,84 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     }
   }
 
-  // 2. Acquire an available hardware queue slot (try_lock to avoid contention, fallback to round-robin)
+  // Phase 1: Resolve and register/pin input buffers without holding any queue locks.
+  // This establishes a strict lock hierarchy: pinned_cache_mutex (Level 1) is never
+  // acquired while holding any queue mutex (Level 2), completely eliminating AB-BA deadlocks.
+  PinScopeGuard pin_guard{state_.get(), {}};
+  std::vector<std::uint64_t> pinned_gpu_vas(buffers.size(), 0U);
+  for (std::size_t i = 0; i < buffers.size(); ++i) {
+    if (buffers[i].gpu_va != 0U) {
+      pinned_gpu_vas[i] = buffers[i].gpu_va;
+      continue;
+    }
+
+    if (!(i == 0 && is_gemm && gemm_is_f16) && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
+      // Step A: Check pinned memory cache (zero-syscall hot path for reused host pointers)
+      {
+        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        auto it = state_->pinned_cache.find(buffers[i].bytes);
+        if (it != state_->pinned_cache.end()) {
+          if (it->second.size_bytes >= buffers[i].size_bytes) {
+            it->second.pin_count++;
+            pin_guard.pinned_ptrs.push_back(buffers[i].bytes);
+            pinned_gpu_vas[i] = it->second.gpu_va;
+            continue;
+          } else {
+            // Buffer expanded: unpin previous registration only if not in use
+            if (it->second.pin_count == 0) {
+              hsa_amd_memory_unlock(it->second.host_ptr);
+              state_->pinned_cache.erase(it);
+            }
+          }
+        }
+      }
+
+      // Step B: Check if pointer is already registered in HSA runtime
+      hsa_amd_pointer_info_t ptr_info{};
+      ptr_info.size = sizeof(ptr_info);
+      if (hsa_amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) == HSA_STATUS_SUCCESS &&
+          ptr_info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && ptr_info.agentBaseAddress != nullptr) {
+        pinned_gpu_vas[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr_info.agentBaseAddress));
+        continue;
+      }
+
+      // Step C: Pin host memory into GPUVM page tables and persist in cache
+      hsa_agent_t agent{state_->device.agent_handle()};
+      void* locked_gpu_ptr = nullptr;
+      if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
+          locked_gpu_ptr != nullptr) {
+        const auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
+        pinned_gpu_vas[i] = gpu_va;
+
+        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        if (state_->pinned_cache.size() >= State::MAX_PINNED_CACHE_ENTRIES) {
+          // Evict only an entry that has pin_count == 0 (not in use by any in-flight launch)
+          auto evict_it = state_->pinned_cache.end();
+          for (auto it = state_->pinned_cache.begin(); it != state_->pinned_cache.end(); ++it) {
+            if (it->second.pin_count == 0) {
+              evict_it = it;
+              break;
+            }
+          }
+          if (evict_it != state_->pinned_cache.end()) {
+            hsa_amd_memory_unlock(evict_it->second.host_ptr);
+            state_->pinned_cache.erase(evict_it);
+          }
+        }
+        state_->pinned_cache[buffers[i].bytes] = PinnedBufferEntry{
+            buffers[i].bytes, buffers[i].size_bytes, gpu_va, 1};
+        pin_guard.pinned_ptrs.push_back(buffers[i].bytes);
+      }
+    }
+  }
+
+  // Pre-launch test hook between Phase 1 and Phase 2
+  if (state_->pre_launch_hook != nullptr) {
+    state_->pre_launch_hook(state_->pre_launch_hook_user_data);
+  }
+
+  // Phase 2: Acquire an available hardware queue slot (Level 2 lock).
+  // Notice: pinned_cache_mutex is NOT held here, ensuring strict lock hierarchy.
   std::size_t chosen_idx = 0;
   std::unique_lock<std::mutex> slot_lock;
   for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
@@ -552,7 +666,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   }
   auto& slot = state_->queues[chosen_idx];
 
-  std::vector<std::uint64_t> effective_gpu_vas(buffers.size(), 0U);
+  std::vector<std::uint64_t> effective_gpu_vas = pinned_gpu_vas;
 
   if (slot.staging_buffers.size() < buffers.size()) {
     slot.staging_buffers.resize(buffers.size());
@@ -587,11 +701,6 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     }
     slot.staging_local[i] = false;
 
-    if (buffers[i].gpu_va != 0U) {
-      effective_gpu_vas[i] = buffers[i].gpu_va;
-      continue;
-    }
-
     // L2 placement path: reuse-bearing input operands execute from the
     // carveout. Fresh copy per launch keeps client mutations correct; on
     // any carveout failure fall through to the standard pin path.
@@ -610,53 +719,10 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       }
       staged = nullptr;
       slot.staging_local[i] = false;
-      // Fall through: standard pin/staging path below.
     }
 
-    if (!(i == 0 && is_gemm && gemm_is_f16) && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
-      // Step A: Check pinned memory cache (zero-syscall hot path for reused host pointers)
-      {
-        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
-        auto it = state_->pinned_cache.find(buffers[i].bytes);
-        if (it != state_->pinned_cache.end()) {
-          if (it->second.size_bytes >= buffers[i].size_bytes) {
-            effective_gpu_vas[i] = it->second.gpu_va;
-            continue;
-          } else {
-            // Buffer expanded: unpin previous registration and re-pin below
-            hsa_amd_memory_unlock(it->second.host_ptr);
-            state_->pinned_cache.erase(it);
-          }
-        }
-      }
-
-      // Step B: Check if pointer is already registered in HSA runtime
-      hsa_amd_pointer_info_t ptr_info{};
-      ptr_info.size = sizeof(ptr_info);
-      if (hsa_amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) == HSA_STATUS_SUCCESS &&
-          ptr_info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && ptr_info.agentBaseAddress != nullptr) {
-        effective_gpu_vas[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr_info.agentBaseAddress));
-        continue;
-      }
-
-      // Step C: Pin host memory into GPUVM page tables and persist in cache
-      hsa_agent_t agent{state_->device.agent_handle()};
-      void* locked_gpu_ptr = nullptr;
-      if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
-          locked_gpu_ptr != nullptr) {
-        const auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
-        effective_gpu_vas[i] = gpu_va;
-
-        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
-        if (state_->pinned_cache.size() >= State::MAX_PINNED_CACHE_ENTRIES) {
-          auto evict_it = state_->pinned_cache.begin();
-          hsa_amd_memory_unlock(evict_it->second.host_ptr);
-          state_->pinned_cache.erase(evict_it);
-        }
-        state_->pinned_cache[buffers[i].bytes] = PinnedBufferEntry{
-            buffers[i].bytes, buffers[i].size_bytes, gpu_va};
-        continue;
-      }
+    if (effective_gpu_vas[i] != 0U) {
+      continue;
     }
 
     // Fallback: staging buffer
@@ -1555,6 +1621,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   // Hot-path hardware completion wait via lock-free signal polling
   const bool wait_ok = slot.launch_fence->wait_equal(0, std::chrono::seconds(5));
   if (!wait_ok) {
+    pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch: fence wait timed out";
     return false;
   }
@@ -1622,11 +1689,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
     return false;
   }
 
-  const std::size_t queue_idx =
-      state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
-  auto& slot = state_->queues[queue_idx];
-  std::lock_guard<std::mutex> lock(slot.mutex);
-
+  PinScopeGuard pin_guard{state_.get(), {}};
   std::vector<std::uint64_t> effective_gpu_vas;
   effective_gpu_vas.reserve(buffers.size());
   for (const auto& buf : buffers) {
@@ -1635,6 +1698,8 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
       std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
       auto it = state_->pinned_cache.find(buf.bytes);
       if (it != state_->pinned_cache.end()) {
+        it->second.pin_count++;
+        pin_guard.pinned_ptrs.push_back(buf.bytes);
         va = it->second.gpu_va;
       } else {
         void* agent_ptr = nullptr;
@@ -1642,12 +1707,32 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
         hsa_status_t s = hsa_amd_memory_lock(buf.bytes, buf.size_bytes, &agent, 1, &agent_ptr);
         if (s == HSA_STATUS_SUCCESS && agent_ptr != nullptr) {
           va = reinterpret_cast<std::uint64_t>(agent_ptr);
-          state_->pinned_cache[buf.bytes] = PinnedBufferEntry{buf.bytes, buf.size_bytes, va};
+          if (state_->pinned_cache.size() >= State::MAX_PINNED_CACHE_ENTRIES) {
+            auto evict_it = state_->pinned_cache.end();
+            for (auto eit = state_->pinned_cache.begin(); eit != state_->pinned_cache.end(); ++eit) {
+              if (eit->second.pin_count == 0) {
+                evict_it = eit;
+                break;
+              }
+            }
+            if (evict_it != state_->pinned_cache.end()) {
+              hsa_amd_memory_unlock(evict_it->second.host_ptr);
+              state_->pinned_cache.erase(evict_it);
+            }
+          }
+          state_->pinned_cache[buf.bytes] = PinnedBufferEntry{buf.bytes, buf.size_bytes, va, 1};
+          pin_guard.pinned_ptrs.push_back(buf.bytes);
         }
       }
     }
     effective_gpu_vas.push_back(va);
   }
+
+  // Phase 2: Acquire hardware queue slot (Level 2 lock) after Level 1 locks are released
+  const std::size_t queue_idx =
+      state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
+  auto& slot = state_->queues[queue_idx];
+  std::lock_guard<std::mutex> lock(slot.mutex);
 
   // 1. Packet 1: Fused Gate+Up SwiGLU GEMV (x, w_gate, w_up -> act_scratch)
   struct SwiGLUGemvArgs {
@@ -1734,6 +1819,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
 
   // Active spin-wait on launch fence
   if (!slot.launch_fence->wait_equal(0, std::chrono::milliseconds(500))) {
+    pin_guard.dismiss();
     diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: execution timeout";
     return false;
   }

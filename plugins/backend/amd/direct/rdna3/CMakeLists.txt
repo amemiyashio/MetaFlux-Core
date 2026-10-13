@@ -39,6 +39,9 @@ target_link_libraries(
   PUBLIC MetaFlux::BackendPluginApi MetaFlux::OperatorTargetAmdRdna3
   PRIVATE ${CMAKE_DL_LIBS} Threads::Threads ${HSA_RUNTIME_LIB}
 )
+if(DEFINED ENV{ROCM_PATH})
+  target_link_options(metaflux_backend_amdgpu_rdna3_kfd_direct PUBLIC "-Wl,-rpath,$ENV{ROCM_PATH}/lib")
+endif()
 metaflux_configure_target(metaflux_backend_amdgpu_rdna3_kfd_direct CXX)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
