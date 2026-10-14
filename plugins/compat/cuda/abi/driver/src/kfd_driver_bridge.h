@@ -57,6 +57,29 @@ uint32_t mf_kfd_bridge_queue_depth(void);
 /* Whether a dispatch timed out and the queue is no longer usable */
 int mf_kfd_bridge_is_wedged(void);
 
+/* Resets wedged state for recovery or testing */
+void mf_kfd_bridge_reset_wedged(void);
+
+/* Diagnostic fault injection: marks queue wedged for error testing */
+void mf_kfd_bridge_inject_wedged_for_test(void);
+
+/* Test hooks */
+typedef void (*mf_kfd_pre_assign_hook_t)(uint64_t ticket, void* user_data);
+void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void* user_data);
+
+typedef void (*mf_kfd_slot_wait_hook_t)(uint64_t ticket, uint64_t prev_ticket, void* user_data);
+void mf_kfd_bridge_set_test_slot_wait_hook(mf_kfd_slot_wait_hook_t hook, void* user_data);
+
+int mf_kfd_bridge_sync_ticket(uint64_t target);
+
+/* Real runtime metrics and capacities */
+uint32_t mf_kfd_bridge_aql_queue_capacity(void);
+uint32_t mf_kfd_bridge_signal_pool_capacity(void);
+uint64_t mf_kfd_bridge_kernarg_allocated_bytes(void);
+uint64_t mf_kfd_bridge_kernarg_wrap_events(void);
+uint64_t mf_kfd_bridge_completed_dispatches(void);
+void mf_kfd_bridge_reset_metrics(void);
+
 #ifdef __cplusplus
 }
 #endif

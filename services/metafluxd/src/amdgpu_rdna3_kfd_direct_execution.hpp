@@ -3,12 +3,19 @@
 
 #include "metaflux/compiler/kernel_ir.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+
+namespace metaflux::backend::amdgpu_rdna3_kfd_direct {
+class KfdFence;
+class KfdMemoryPool;
+}
 
 namespace metaflux::service {
 
@@ -74,8 +81,25 @@ public:
                                             std::uint32_t n, std::uint32_t k,
                                             std::string& diagnostic);
 
-private:
+  // Test hook: called between Phase 1 (buffer pinning/resolution) and Phase 2 (queue acquisition)
+  using PreLaunchHook = void (*)(void* user_data);
+  void set_test_pre_launch_hook(PreLaunchHook hook, void* user_data = nullptr) noexcept;
+
+  // Test helpers for timeout, mapping lifecycle, and slot reuse verification
+  void set_test_fence_timeout_override(std::optional<std::chrono::milliseconds> timeout) noexcept;
+  void set_test_forced_queue_idx(std::optional<std::size_t> queue_idx) noexcept;
+  void set_test_gate_fence(backend::amdgpu_rdna3_kfd_direct::KfdFence* fence) noexcept;
+  [[nodiscard]] backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool& test_pool() noexcept;
+  [[nodiscard]] std::size_t test_pinned_cache_size() const noexcept;
+  [[nodiscard]] std::uint32_t test_pin_count(void* host_ptr) const noexcept;
+  [[nodiscard]] std::size_t test_pending_timeout_pins_count(std::size_t queue_idx) const noexcept;
+  [[nodiscard]] bool test_queue_timed_out_in_flight(std::size_t queue_idx) const noexcept;
+  [[nodiscard]] backend::amdgpu_rdna3_kfd_direct::KfdFence* test_queue_launch_fence(std::size_t queue_idx) noexcept;
+  [[nodiscard]] void* test_queue_staging_ptr(std::size_t queue_idx, std::size_t buffer_idx) noexcept;
+
   struct State;
+
+private:
   std::unique_ptr<State> state_;
 
   friend std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route();
