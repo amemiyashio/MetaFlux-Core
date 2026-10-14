@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 368,
+  "repo_plan_revision": 388,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -497,10 +497,10 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 12
+      "repo_validation_revision": 14
     },
     {
       "repo_acceptance": [
