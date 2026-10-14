@@ -560,6 +560,47 @@ if(TARGET metaflux_serving_selection)
 endif()
 
 add_executable(
+  metaflux_kfd_submit_overhead_benchmark
+  kfd_submit_overhead_benchmark.cpp
+)
+
+target_include_directories(
+  metaflux_kfd_submit_overhead_benchmark
+  PRIVATE
+    "${CMAKE_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/tests"
+    "${CMAKE_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/include"
+)
+
+target_link_libraries(
+  metaflux_kfd_submit_overhead_benchmark
+  PRIVATE
+    MetaFlux::AmdgpuRdna3KfdDirectBackend
+)
+
+if(DEFINED ENV{ROCM_PATH})
+  target_link_options(metaflux_kfd_submit_overhead_benchmark PRIVATE "-Wl,-rpath,$ENV{ROCM_PATH}/lib")
+endif()
+
+metaflux_configure_target(metaflux_kfd_submit_overhead_benchmark CXX)
+
+add_custom_command(
+  TARGET metaflux_kfd_submit_overhead_benchmark POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "$<TARGET_FILE:metaflux_kfd_submit_overhead_benchmark>"
+    "${CMAKE_CURRENT_SOURCE_DIR}/metaflux_kfd_submit_overhead_benchmark"
+  COMMENT "Copying metaflux_kfd_submit_overhead_benchmark to source directory"
+)
+
+add_test(
+  NAME metaflux.kfd-submit-overhead.benchmark
+  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/kfd_submit_overhead_acceptance.py"
+    --binary "$<TARGET_FILE:metaflux_kfd_submit_overhead_benchmark>"
+)
+set_tests_properties(metaflux.kfd-submit-overhead.benchmark PROPERTIES
+  LABELS "check:kfd-submit-overhead;amdgpu_rdna3_kfd_direct"
+  TIMEOUT 7000 RUN_SERIAL TRUE)
+
+add_executable(
   metaflux_amdgpu_rdna3_kfd_direct_breakthrough_benchmark
   breakthrough_benchmark.cpp
 )

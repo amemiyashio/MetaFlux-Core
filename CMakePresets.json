@@ -40,7 +40,8 @@
       "displayName": "MetaFlux release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "METAFLUX_ENABLE_LTO": "ON"
+        "METAFLUX_ENABLE_LTO": "ON",
+        "METAFLUX_BUILD_BENCHMARKS": "ON"
       }
     },
     {
