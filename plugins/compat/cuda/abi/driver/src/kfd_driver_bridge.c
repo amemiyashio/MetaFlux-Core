@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sched.h>
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -924,7 +925,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
           pthread_mutex_unlock(&s_kernarg_mutex);
           return 0;
         }
-        __builtin_ia32_pause();
+        if ((drain_spins & 0x7F) == 0) {
+          sched_yield();
+        } else {
+          __builtin_ia32_pause();
+        }
       }
       if (mf_kfd_bridge_sync() != 0) {
         s_queue_wedged = 1;
@@ -957,7 +962,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
         }
         return 0;
       }
-      __builtin_ia32_pause();
+      if ((ring_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
       current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
       continue;
     }
@@ -1036,7 +1045,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
         }
         return 0;
       }
-      __builtin_ia32_pause();
+      if ((assign_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
     }
 
     /* Step 2: Now that prev_ticket has reset the signal to 1 and assigned the slot,
@@ -1050,9 +1063,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
                                             0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
         break;
       }
-      if (++sig_spins > 20000000) {
+      if (++sig_spins > 100000) {
         const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
-            completion, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+            completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
         if (settled >= 1) {
           s_queue_wedged = 1;
           if (has_kernarg) {
@@ -1066,7 +1079,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
                                             0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
         break;
       }
-      __builtin_ia32_pause();
+      if ((sig_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
     }
   }
 
@@ -1136,7 +1153,11 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
         pthread_mutex_unlock(&s_sync_mutex);
         return -1;
       }
-      __builtin_ia32_pause();
+      if ((wait_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
     }
     if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
       continue;
@@ -1144,7 +1165,7 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
     const hsa_signal_t sig = s_signal_slots[slot_idx].signal;
     if (s_fn.signal_load_scacquire(sig) >= 1) {
       hsa_signal_value_t val = s_fn.signal_wait_scacquire(
-          sig, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
+          sig, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
       if (val >= 1) {
         s_queue_wedged = 1;
         pthread_mutex_unlock(&s_sync_mutex);

@@ -476,6 +476,10 @@ static void test_prefill_reproducer_loop(void) {
         gx, gy, 1,
         256, 1, 1,
         lds, 1 /* wait */);
+    if (id == 0) {
+      fprintf(stderr, "FATAL: launch_kernel returned 0 at round %d (cur_n=%u, wedged=%d)\n",
+              round, cur_n, mf_kfd_bridge_is_wedged());
+    }
     MF_CHECK(id > 0);
     MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
 
