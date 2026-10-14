@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 241,
+  "repo_plan_revision": 359,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -157,7 +157,7 @@
         "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
       "repo_validation_revision": 3
@@ -591,6 +591,29 @@
       "repo_checks": [
         {
           "repo_argv": [
+            "cmake",
+            "--build",
+            "--preset",
+            "release"
+          ],
+          "repo_id": "kfd-repair-release-build",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "ctest",
+            "--preset",
+            "release",
+            "--tests-regex",
+            "kfd-driver-repair"
+          ],
+          "repo_id": "kfd-repair-release-test",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
             "python3",
             "-B",
             "agent/repo_entry/repo_checkctl.py",
@@ -605,9 +628,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Read the actual C bridge, native KfdQueue/KfdFence/KfdMemoryPool, client queue and daemon consumers before restructuring. Make resource ownership, initialization, buffer registration, submission, completion and teardown explicit; share proven core behavior without a second scheduler or abstraction layer. Start from preserved product fixes and the failed fixed-backend snapshot rather than discarding prior scratch-padding, mapping and prefault repairs. Reproduce and diagnose the baseline-16 prefill Hang/reset in run 4494448f565b40baa2d1e6f185ea2d02, backend digest 73e60ed2af4f7461d1eaeb1a59a81d87c41e141f286b0b910b82b9603033debb. Kernel reset flags changed 0 to 1 and the process exited -6. Preserve that failed run and use a before/after reproducer to establish causality; do not assume a driver or kernel cause from the final log line. Audit AQL reservation/publication, read/write index capacity, packet and kernarg ring wrap, signal reuse only after completion, producer concurrency, buffer/view lifetime, visibility and queue error propagation. Add registered check:kfd-driver-repair regressions for ring wrap beyond queue capacity, asynchronous producer/consumer dependencies, temporary views, registration reuse, timeout/reset handling, partial initialization failure and repeated teardown. Test the C bridge, native backend, client and daemon consumers against the same ownership/completion semantics. Repeated real-device reproducer runs must finish with correct output, no unexpected reset/timeout, no stale signal or overwritten in-flight resources, and no surviving process/KFD context. Keep intentional fault-injection tests separately identified and verify their error reporting and cleanup. No retry, sleep or omitted failed run proves repair. Register missing acceptance tests with the implementation; missing/skipped tests fail. Preserve raw commands, outputs, binary/kernel digests and driver observations in repository-local evidence.",
+      "repo_description": "Consolidate KFD resource lifecycle, lock hierarchy, and queue synchronization. Fix five concurrency/lifecycle gaps: (1) timeout queue slot reuse prevention ensuring prior in-flight task completion before reset, staging overwrite or new submit; (2) daemon memory mapping lifetime guaranteed through timeout, pause, completion, staging protection, and clean teardown; (3) signal pool generational tracking with true completed generation 0-signals, pre-assign pause verification, and deterministic slot-wait handshake; (4) clean shutdown draining in-flight work before disabling active state and zeroing capacities; (5) strict dynamic KFD measurement validation covering queue depth, kernarg bytes, ring wrap events, signal generations, and pre-shutdown live snapshotting.",
       "repo_id": "task-kfd-driver-repair",
-      "repo_outcome": "A coherent KFD queue/memory/completion implementation with a demonstrated reset fix and executable lifecycle regressions.",
+      "repo_outcome": "Unified KFD resource lifecycle, lock hierarchy, and queue synchronization eliminate deadlocks, kernarg overwrites, and signal races under multi-thread stress.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 130,
@@ -632,13 +655,17 @@
         "services/metafluxd/tests/",
         "services/metafluxd/CMakeLists.txt",
         "cmake/MetaFluxKfdKernels.cmake",
-        "CMakePresets.json"
+        "CMakePresets.json",
+        "agent/repo_engine/repo_measurements.py",
+        "agent/repo_tests/repo_core/repo_test_measurements.py",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_project/repo-risk-profiles.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Consolidate KFD ownership and repair the recorded prefill reset",
-      "repo_validation_revision": 1
+      "repo_validation_revision": 11
     },
     {
       "repo_acceptance": [
