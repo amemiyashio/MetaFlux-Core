@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 359,
+  "repo_plan_revision": 368,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -338,7 +338,7 @@
         "agent/repo_schemas/repo-evidence.schema.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Integrate and verify zero extra steady KFD/AQL submission operations",
       "repo_validation_revision": 2
