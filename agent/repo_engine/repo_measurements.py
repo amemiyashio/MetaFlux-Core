@@ -51,6 +51,16 @@ def _number(value: Any, label: str, *, positive: bool = False) -> float:
     return float(value)
 
 
+def _integer(value: Any, label: str, *, positive: bool = False, non_negative: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or type(value) is not int:
+        raise RepoMeasurementError(f"{label}: expected an integer")
+    if positive and value <= 0:
+        raise RepoMeasurementError(f"{label}: expected a positive integer")
+    if non_negative and value < 0:
+        raise RepoMeasurementError(f"{label}: expected a non-negative integer")
+    return value
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise RepoMeasurementError(message)
@@ -744,16 +754,29 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         kfd = kinds["kfd-driver-repair"]
         _require(isinstance(kfd, dict) and bool(kfd), "kfd-driver-repair observation must be a non-empty object")
         _require(kfd.get("repo_status") == "passed", "kfd-driver-repair observation failed")
-        ring_wrap = _number(kfd.get("repo_ring_wrap_dispatches"), "ring wrap dispatches", positive=True)
-        _require(ring_wrap >= 500, "kfd-driver-repair requires at least 500 ring wrap dispatches")
-        concurrent = _number(kfd.get("repo_concurrent_dispatches"), "concurrent dispatches", positive=True)
-        _require(concurrent >= 500, "kfd-driver-repair requires at least 500 concurrent dispatches")
-        kernarg_wrap = _number(kfd.get("repo_kernarg_wrap_dispatches"), "kernarg wrap dispatches", positive=True)
-        _require(kernarg_wrap >= 1000, "kfd-driver-repair requires at least 1000 kernarg wrap dispatches")
-        rounds = _number(kfd.get("repo_prefill_rounds"), "prefill rounds", positive=True)
-        _require(rounds >= 20, "kfd-driver-repair requires at least 20 prefill rounds")
         _require(kfd.get("repo_wedged_recovery") is True,
                  "kfd-driver-repair wedged queue recovery must be verified")
+        aql_cap = _integer(kfd.get("repo_aql_queue_capacity"), "AQL queue capacity", positive=True)
+        _require(aql_cap >= 64, "kfd-driver-repair requires valid AQL queue capacity >= 64")
+        sig_cap = _integer(kfd.get("repo_signal_pool_capacity"), "signal pool capacity", positive=True)
+        _require(sig_cap >= 64, "kfd-driver-repair requires valid signal pool capacity >= 64")
+        ring_wrap = _integer(kfd.get("repo_ring_wrap_dispatches"), "ring wrap dispatches", positive=True)
+        _require(ring_wrap >= 500, "kfd-driver-repair requires at least 500 ring wrap dispatches")
+        _require(ring_wrap > aql_cap, f"kfd-driver-repair ring wrap dispatches ({ring_wrap}) must exceed AQL queue capacity ({aql_cap})")
+        _require(ring_wrap > sig_cap, f"kfd-driver-repair ring wrap dispatches ({ring_wrap}) must exceed signal pool capacity ({sig_cap})")
+        concurrent = _integer(kfd.get("repo_concurrent_dispatches"), "concurrent dispatches", positive=True)
+        _require(concurrent >= 500, "kfd-driver-repair requires at least 500 concurrent dispatches")
+        kernarg_wrap = _integer(kfd.get("repo_kernarg_wrap_dispatches"), "kernarg wrap dispatches", positive=True)
+        _require(kernarg_wrap >= 1000, "kfd-driver-repair requires at least 1000 kernarg wrap dispatches")
+        rounds = _integer(kfd.get("repo_prefill_rounds"), "prefill rounds", positive=True)
+        _require(rounds >= 20, "kfd-driver-repair requires at least 20 prefill rounds")
+        kernarg_bytes = _integer(kfd.get("repo_kernarg_allocated_bytes"), "kernarg allocated bytes", positive=True)
+        _require(kernarg_bytes >= 4 * 1024 * 1024, "kfd-driver-repair requires kernarg allocated bytes to exceed 4MB ring")
+        wrap_events = _integer(kfd.get("repo_kernarg_wrap_events"), "kernarg wrap events", positive=True)
+        _require(wrap_events >= 1, "kfd-driver-repair requires at least 1 actual kernarg wrap event")
+        completed = _integer(kfd.get("repo_completed_dispatches"), "completed dispatches", positive=True)
+        _require(completed >= 1000, "kfd-driver-repair requires at least 1000 completed dispatches")
+        _require(completed >= ring_wrap, "kfd-driver-repair completed dispatches cannot be less than ring wrap dispatches")
         computed.update(
             repo_kfd_status="passed",
             repo_ring_wrap_dispatches=kfd["repo_ring_wrap_dispatches"],
@@ -761,6 +784,11 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             repo_kernarg_wrap_dispatches=kfd["repo_kernarg_wrap_dispatches"],
             repo_prefill_rounds=kfd["repo_prefill_rounds"],
             repo_wedged_recovery=True,
+            repo_aql_queue_capacity=kfd["repo_aql_queue_capacity"],
+            repo_signal_pool_capacity=kfd["repo_signal_pool_capacity"],
+            repo_kernarg_allocated_bytes=kfd["repo_kernarg_allocated_bytes"],
+            repo_kernarg_wrap_events=kfd["repo_kernarg_wrap_events"],
+            repo_completed_dispatches=kfd["repo_completed_dispatches"],
         )
     if check_id == "memory-bandwidth":
         computed.update(_validate_bandwidth(kinds, policy, records, paths, relevant[0]))
