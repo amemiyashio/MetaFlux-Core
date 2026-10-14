@@ -125,8 +125,10 @@ int main(void) {
     s_ring_packet_count = 1;
     s_ring_packets = &packet;
     s_signal_pool_count = 1;
-    s_signal_pool[0].handle = 7;
-    s_signal_cursor = 0;
+    s_signal_slots[0].signal.handle = 7;
+    s_signal_slots[0].completed_ticket = 0;
+    s_dispatch_ticket = 0;
+    s_highest_submitted_ticket = 0;
     s_fn.signal_store_screlease = store_signal;
     s_fn.signal_load_scacquire = load_signal;
     if (!mf_kfd_bridge_launch_kernel(1, NULL, 0, 256, 1, 1, 256, 1, 1, 0, 1) ||

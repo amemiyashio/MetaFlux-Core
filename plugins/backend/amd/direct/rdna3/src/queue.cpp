@@ -105,9 +105,31 @@ std::uint64_t KfdQueue::submit_barrier(
     bool ring_doorbell) {
   if (!is_valid()) return 0;
 
-  // Direct lock-free atomic release increment on hardware queue descriptor
-  const std::uint64_t index = __atomic_fetch_add(
-      &impl_->queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
+  // Atomic CAS backpressure loop: atomically reserve slot in queue ring buffer
+  std::uint64_t current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+  std::uint32_t spins = 0;
+  std::uint64_t index = 0;
+  while (true) {
+    std::uint64_t read_id = __atomic_load_n(&impl_->queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
+    if (current_write - read_id >= impl_->ring_packet_count) {
+      if (++spins > 50000000) {
+        return 0; // Queue stalled
+      }
+      __builtin_ia32_pause();
+      current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&impl_->queue_hw->write_dispatch_id,
+                                    &current_write,
+                                    current_write + 1U,
+                                    false,
+                                    __ATOMIC_RELEASE,
+                                    __ATOMIC_ACQUIRE)) {
+      index = current_write;
+      break;
+    }
+  }
+
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
   const std::uint16_t acquire = (coherence == AqlCoherenceScope::Agent)
@@ -122,6 +144,9 @@ std::uint64_t KfdQueue::submit_barrier(
 
   // In-place packet write directly into ring buffer without stack copy or memcpy
   auto* dest = reinterpret_cast<AqlBarrierPacket*>(&impl_->ring_packets[slot]);
+  // Invalidate header first so hardware CP ignores partially written packet
+  __atomic_store_n(&dest->header, AQL_PACKET_TYPE_INVALID, __ATOMIC_RELEASE);
+
   dest->reserved0 = 0;
   dest->reserved1 = 0;
   for (std::size_t i = 0; i < 5; ++i) {
@@ -159,9 +184,31 @@ std::uint64_t KfdQueue::submit_kernel(
     bool ring_doorbell) {
   if (!is_valid() || kernel_object == 0) return 0;
 
-  // Direct lock-free atomic release increment on hardware queue descriptor
-  const std::uint64_t index = __atomic_fetch_add(
-      &impl_->queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
+  // Atomic CAS backpressure loop: atomically reserve slot in queue ring buffer
+  std::uint64_t current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+  std::uint32_t spins = 0;
+  std::uint64_t index = 0;
+  while (true) {
+    std::uint64_t read_id = __atomic_load_n(&impl_->queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
+    if (current_write - read_id >= impl_->ring_packet_count) {
+      if (++spins > 50000000) {
+        return 0; // Queue stalled
+      }
+      __builtin_ia32_pause();
+      current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&impl_->queue_hw->write_dispatch_id,
+                                    &current_write,
+                                    current_write + 1U,
+                                    false,
+                                    __ATOMIC_RELEASE,
+                                    __ATOMIC_ACQUIRE)) {
+      index = current_write;
+      break;
+    }
+  }
+
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
   const std::uint16_t acquire = (coherence == AqlCoherenceScope::Agent)
@@ -180,6 +227,8 @@ std::uint64_t KfdQueue::submit_kernel(
 
   // In-place zero-copy packet setup directly into mapped AQL ring buffer
   auto* dest = &impl_->ring_packets[slot];
+  // Invalidate header first so hardware CP ignores partially written packet
+  __atomic_store_n(&dest->header, AQL_PACKET_TYPE_INVALID, __ATOMIC_RELEASE);
   dest->setup = dimensions;
   dest->workgroup_size_x = block_x;
   dest->workgroup_size_y = block_y;
