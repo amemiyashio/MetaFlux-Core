@@ -692,14 +692,10 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
         *out_gpu_va = s_registered[i].gpu_base + offset;
         return 0;
       }
-      if (s_fn.memory_unlock != NULL) {
-        (void)s_fn.memory_unlock(s_registered[i].lock_base);
-      }
+      /* Regrow without unlocking existing pages to ensure live GPU mappings remain stable */
       void* regrown = NULL;
       if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &regrown) != HSA_STATUS_SUCCESS ||
           regrown == NULL) {
-        s_registered[i] = s_registered[s_registered_count - 1];
-        s_registered_count--;
         return -1;
       }
       s_registered[i].lock_base = (void*)base;

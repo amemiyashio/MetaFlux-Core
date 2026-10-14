@@ -13,7 +13,14 @@ static inline bool mf_tensor_address(const struct ggml_tensor * tensor, uint64_t
     const struct ggml_tensor * storage = tensor;
     while (storage->buffer == NULL && storage->view_src != NULL) storage = storage->view_src;
     if (storage->buffer == NULL) {
-        return mf_kfd_bridge_register_host_range(tensor->data, bytes, address) == 0;
+        void * base = storage->data;
+        const size_t size = ggml_nbytes(storage);
+        const uintptr_t start = (uintptr_t)base, data = (uintptr_t)tensor->data;
+        if (base == NULL || data < start || data - start >= size || bytes > size - (data - start)) return false;
+        uint64_t device = 0;
+        if (mf_kfd_bridge_register_host_range(base, size, &device) != 0) return false;
+        *address = device + (data - start);
+        return true;
     }
     if (!ggml_backend_buffer_is_host(storage->buffer)) return false;
     void * base = ggml_backend_buffer_get_base(storage->buffer);

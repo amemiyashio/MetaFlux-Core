@@ -167,6 +167,22 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     set_tests_properties(metaflux.scratch_pad PROPERTIES
       LABELS "check:serving-baseline;check:w4a16-route;check:kfd-driver-repair" RESOURCE_LOCK "metaflux-gfx1103")
 
+    add_executable(metaflux_prefill_mapping_regression tests/prefill_mapping_regression.c)
+    target_include_directories(metaflux_prefill_mapping_regression PRIVATE
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/abi/driver/src"
+    )
+    target_compile_features(metaflux_prefill_mapping_regression PRIVATE c_std_17)
+    target_link_libraries(metaflux_prefill_mapping_regression PRIVATE
+      dl
+    )
+    add_test(NAME metaflux.prefill_map
+      COMMAND metaflux_prefill_mapping_regression)
+    set_tests_properties(metaflux.prefill_map PROPERTIES
+      LABELS "check:serving-baseline;check:w4a16-route" RESOURCE_LOCK "metaflux-gfx1103")
+
     add_test(
       NAME metaflux.serving-baseline.parity
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/serving_acceptance.py" parity

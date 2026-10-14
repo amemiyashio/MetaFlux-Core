@@ -161,11 +161,17 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
         if (table_cpu != NULL) {
             mf_kfd_bridge_free(table_cpu, table_capacity);
             table_cpu = NULL;
+            table_capacity = 0;
         }
-        if (mf_kfd_bridge_alloc(needed, (void **) &table_cpu, &table_va) != 0) {
+        size_t alloc_needed = needed;
+        const size_t min_table = 512U * 128U * sizeof(float);
+        if (alloc_needed < min_table) {
+            alloc_needed = min_table;
+        }
+        if (mf_kfd_bridge_alloc(alloc_needed, (void **) &table_cpu, &table_va) != 0) {
             return false;
         }
-        table_capacity = needed;
+        table_capacity = alloc_needed;
     }
     mf_build_rope_table(table_cpu, n_tokens, n_dims, (const int32_t *) node->src[1]->data, freq_base,
                         freq_scale, attn_factor);
@@ -268,8 +274,7 @@ static bool mf_glu_dispatch(struct ggml_tensor * node) {
     args.b = b;
     args.n = elements;
     const uint32_t groups = (elements + 255U) / 256U;
-    return mf_kfd_bridge_launch_kernel(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U,
-                                       0U, 1) != 0;
+    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
 }
 
 /* -------------------------------------------------------------- attention */
