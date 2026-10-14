@@ -123,7 +123,7 @@ static hsa_region_t s_kernarg_region = {0};
 static hsa_queue_t* s_hsa_queue = NULL;
 static AmdQueueHw* s_queue_hw = NULL;
 static AqlKernelDispatchPacket* s_ring_packets = NULL;
-static uint32_t s_ring_packet_count = 1024;
+static uint32_t s_ring_packet_count = 0;
 static hsa_signal_t s_completion_signal = {0};
 
 /* A dispatch whose completion signal never arrives leaves the queue wedged: the
@@ -167,6 +167,11 @@ static pthread_mutex_t s_kernarg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int s_kfd_shutting_down = 0;
 static mf_kfd_pre_assign_hook_t s_test_pre_assign_hook = NULL;
 static void* s_test_pre_assign_user_data = NULL;
+static mf_kfd_slot_wait_hook_t s_test_slot_wait_hook = NULL;
+static void* s_test_slot_wait_user_data = NULL;
+static uint64_t s_kernarg_total_allocated_bytes = 0;
+static uint64_t s_kernarg_wrap_events = 0;
+static uint64_t s_total_completed_dispatches = 0;
 
 static hsa_executable_t s_executable = {0};
 static hsa_code_object_reader_t s_reader = {0};
@@ -473,6 +478,7 @@ void mf_kfd_bridge_shutdown(void) {
     s_queue_hw = NULL;
     s_ring_packets = NULL;
   }
+  s_ring_packet_count = 0;
 
   if (s_executable.handle != 0 && s_fn.executable_destroy) {
     s_fn.executable_destroy(s_executable);
@@ -926,9 +932,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
         return 0;
       }
       s_kernarg_offset = 0;
+      __atomic_fetch_add(&s_kernarg_wrap_events, 1U, __ATOMIC_RELEASE);
     }
     const uint64_t off = s_kernarg_offset;
     s_kernarg_offset += aligned_karg;
+    __atomic_fetch_add(&s_kernarg_total_allocated_bytes, (uint64_t)aligned_karg, __ATOMIC_RELEASE);
     memcpy((char*)s_kernarg_cpu + off, kernarg_data, kernarg_size);
     karg_gpu_va = s_kernarg_gpu_va + off;
     __atomic_fetch_add(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
@@ -1008,6 +1016,10 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   if (my_ticket > s_signal_pool_count) {
     const uint64_t prev_ticket = my_ticket - s_signal_pool_count;
+
+    if (s_test_slot_wait_hook) {
+      s_test_slot_wait_hook(my_ticket, prev_ticket, s_test_slot_wait_user_data);
+    }
 
     /* Step 1: Wait until prev_ticket is genuinely assigned to this slot.
      * Prevents observing an unreset signal (value 0 from a 2-generations-prior dispatch)
@@ -1091,40 +1103,24 @@ uint64_t mf_kfd_bridge_launch_kernel(
   }
 
   if (wait_completion) {
-    int spins = 0;
-    while (s_fn.signal_load_scacquire(completion) >= 1) {
-      if (++spins > 20000000) {
-        const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
-            completion, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
-        if (settled >= 1) {
-          s_queue_wedged = 1;
-          return 0;
-        }
-        break;
-      }
-      __builtin_ia32_pause();
+    if (mf_kfd_bridge_sync_ticket(my_ticket) != 0) {
+      return 0;
     }
-    uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
-    while (my_ticket > cur_c &&
-           !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, my_ticket,
-                                        0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
   }
 
   return index + 1U;
 }
 
-/* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
- * Covers the full calling convention without premature return from out-of-order completions. */
-int mf_kfd_bridge_sync(void) {
+/* Synchronizes all submitted dispatches across all threads up to target ticket.
+ * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
+int mf_kfd_bridge_sync_ticket(uint64_t target) {
   if (!s_kfd_active || s_queue_wedged) {
     return s_queue_wedged ? -1 : 0;
   }
-  pthread_mutex_lock(&s_sync_mutex);
-  const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
   if (target == 0) {
-    pthread_mutex_unlock(&s_sync_mutex);
     return 0;
   }
+  pthread_mutex_lock(&s_sync_mutex);
   uint64_t start = __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE);
   for (uint64_t t = start; t <= target; ++t) {
     const uint32_t slot_idx = (uint32_t)((t - 1U) % s_signal_pool_count);
@@ -1160,9 +1156,26 @@ int mf_kfd_bridge_sync(void) {
            !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, t,
                                         0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
   }
-  __atomic_store_n(&s_lowest_uncompleted_ticket, target + 1U, __ATOMIC_RELEASE);
+  if (target >= start) {
+    const uint64_t newly_completed = target - start + 1U;
+    __atomic_fetch_add(&s_total_completed_dispatches, newly_completed, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_lowest_uncompleted_ticket, target + 1U, __ATOMIC_RELEASE);
+  }
   pthread_mutex_unlock(&s_sync_mutex);
   return 0;
+}
+
+/* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
+ * Covers the full calling convention without premature return from out-of-order completions. */
+int mf_kfd_bridge_sync(void) {
+  if (!s_kfd_active || s_queue_wedged) {
+    return s_queue_wedged ? -1 : 0;
+  }
+  const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+  if (target == 0) {
+    return 0;
+  }
+  return mf_kfd_bridge_sync_ticket(target);
 }
 
 /* Whether a dispatch has timed out and the queue is no longer usable. A caller
@@ -1189,4 +1202,35 @@ void mf_kfd_bridge_inject_wedged_for_test(void) {
 void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void* user_data) {
   s_test_pre_assign_hook = hook;
   s_test_pre_assign_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_slot_wait_hook(mf_kfd_slot_wait_hook_t hook, void* user_data) {
+  s_test_slot_wait_hook = hook;
+  s_test_slot_wait_user_data = user_data;
+}
+
+uint32_t mf_kfd_bridge_aql_queue_capacity(void) {
+  return s_ring_packet_count;
+}
+
+uint32_t mf_kfd_bridge_signal_pool_capacity(void) {
+  return s_signal_pool_count;
+}
+
+uint64_t mf_kfd_bridge_kernarg_allocated_bytes(void) {
+  return __atomic_load_n(&s_kernarg_total_allocated_bytes, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_kernarg_wrap_events(void) {
+  return __atomic_load_n(&s_kernarg_wrap_events, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_completed_dispatches(void) {
+  return __atomic_load_n(&s_total_completed_dispatches, __ATOMIC_ACQUIRE);
+}
+
+void mf_kfd_bridge_reset_metrics(void) {
+  __atomic_store_n(&s_kernarg_total_allocated_bytes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_kernarg_wrap_events, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_total_completed_dispatches, 0, __ATOMIC_RELEASE);
 }

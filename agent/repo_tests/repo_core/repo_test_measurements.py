@@ -531,6 +531,11 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
             "repo_kernarg_wrap_dispatches": 1200,
             "repo_prefill_rounds": 20,
             "repo_wedged_recovery": True,
+            "repo_aql_queue_capacity": 1024,
+            "repo_signal_pool_capacity": 256,
+            "repo_kernarg_allocated_bytes": 4915200,
+            "repo_kernarg_wrap_events": 2,
+            "repo_completed_dispatches": 1200,
         }
 
     def _validate(self, obs):
@@ -575,7 +580,7 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
 
     def test_zero_dispatches_rejected(self):
         obs = dict(self.valid_observation, repo_ring_wrap_dispatches=0)
-        with self.assertRaisesRegex(RepoMeasurementError, "positive number"):
+        with self.assertRaisesRegex(RepoMeasurementError, "positive integer"):
             self._validate(obs)
 
     def test_ring_wrap_below_threshold_rejected(self):
@@ -606,6 +611,69 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         obs = dict(self.valid_observation, repo_wedged_recovery=False)
         with self.assertRaisesRegex(RepoMeasurementError, "wedged queue recovery"):
             self._validate(obs)
+
+    def test_aql_queue_capacity_below_threshold_rejected(self):
+        for count in (1, 63):
+            obs = dict(self.valid_observation, repo_aql_queue_capacity=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "valid AQL queue capacity >= 64"):
+                self._validate(obs)
+
+    def test_signal_pool_capacity_below_threshold_rejected(self):
+        for count in (1, 63):
+            obs = dict(self.valid_observation, repo_signal_pool_capacity=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "valid signal pool capacity >= 64"):
+                self._validate(obs)
+
+    def test_kernarg_allocated_bytes_below_4mb_rejected(self):
+        for count in (1, 9600, 4 * 1024 * 1024 - 1):
+            obs = dict(self.valid_observation, repo_kernarg_allocated_bytes=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "kernarg allocated bytes to exceed 4MB ring"):
+                self._validate(obs)
+
+    def test_kernarg_wrap_events_zero_rejected(self):
+        obs = dict(self.valid_observation, repo_kernarg_wrap_events=0)
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
+            self._validate(obs)
+
+    def test_completed_dispatches_below_threshold_rejected(self):
+        for count in (1, 999):
+            obs = dict(self.valid_observation, repo_completed_dispatches=count)
+            with self.assertRaisesRegex(RepoMeasurementError, "at least 1000 completed dispatches"):
+                self._validate(obs)
+
+    def test_missing_wrap_events_rejected(self):
+        obs = dict(self.valid_observation)
+        del obs["repo_kernarg_wrap_events"]
+        with self.assertRaisesRegex(RepoMeasurementError, "kernarg wrap events"):
+            self._validate(obs)
+
+    def test_ring_wrap_does_not_exceed_aql_queue_capacity_rejected(self):
+        obs = dict(self.valid_observation, repo_ring_wrap_dispatches=500, repo_aql_queue_capacity=1024)
+        with self.assertRaisesRegex(RepoMeasurementError, "must exceed AQL queue capacity"):
+            self._validate(obs)
+
+    def test_ring_wrap_does_not_exceed_signal_pool_capacity_rejected(self):
+        obs = dict(self.valid_observation, repo_ring_wrap_dispatches=1200, repo_signal_pool_capacity=2048)
+        with self.assertRaisesRegex(RepoMeasurementError, "must exceed signal pool capacity"):
+            self._validate(obs)
+
+    def test_decimal_dispatches_or_capacity_rejected(self):
+        for field in ("repo_ring_wrap_dispatches", "repo_concurrent_dispatches",
+                      "repo_kernarg_wrap_dispatches", "repo_completed_dispatches",
+                      "repo_aql_queue_capacity", "repo_signal_pool_capacity",
+                      "repo_kernarg_wrap_events"):
+            val = 1200.5 if "dispatches" in field else 64.5
+            obs = dict(self.valid_observation, **{field: val})
+            with self.subTest(field=field), self.assertRaisesRegex(RepoMeasurementError, "expected an integer"):
+                self._validate(obs)
+
+    def test_zero_capacity_rejected(self):
+        obs_aql = dict(self.valid_observation, repo_aql_queue_capacity=0)
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
+            self._validate(obs_aql)
+        obs_sig = dict(self.valid_observation, repo_signal_pool_capacity=0)
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
+            self._validate(obs_sig)
 
 
 if __name__ == "__main__":

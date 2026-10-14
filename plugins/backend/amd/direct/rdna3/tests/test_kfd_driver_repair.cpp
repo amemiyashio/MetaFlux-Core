@@ -443,14 +443,13 @@ static void test_daemon_mapping_eviction_window_prevention() {
 }
 
 static void test_daemon_timeout_mapping_lifecycle() {
-  std::printf("[TEST 8] Daemon timeout mapping lifecycle: repeated timeout, recovery, and clean teardown...\n");
+  std::printf("[TEST 8] Daemon timeout mapping lifecycle: repeated timeout, in-flight protection, rejection, and recovery...\n");
 
   auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
   MF_CHECK(route != nullptr);
-  if (!route->ready()) {
-    std::printf("  [SKIP] Route not ready\n");
-    return;
-  }
+  MF_CHECK(route->ready());
+
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
 
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
@@ -460,19 +459,88 @@ static void test_daemon_timeout_mapping_lifecycle() {
 
   const std::size_t buffer_elements = 1024;
   const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
-  std::vector<std::uint32_t> buf(buffer_elements, 0);
 
-  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
-  launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
-  launch_buf.size_bytes = buffer_bytes;
-  launch_buf.writable = true;
-  launch_buf.gpu_va = 0;
+  for (std::uint32_t iter = 0; iter < 3U; ++iter) {
+    std::vector<std::uint32_t> buf(buffer_elements, 0);
+    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+    launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
+    launch_buf.size_bytes = buffer_bytes;
+    launch_buf.writable = true;
+    launch_buf.gpu_va = 0;
 
-  bool ok = route->launch(*module, std::span(&launch_buf, 1), 0x55AA55AAU, 1, 1, 1, 256, 1, 1, diag);
-  MF_CHECK(ok);
-  MF_CHECK(buf[0] == 0x55AA55AAU);
+    // Force queue 0 so timeout and reuse happen deterministically on the exact same queue slot
+    route->set_test_forced_queue_idx(0);
 
-  std::printf("  -> PASS: Repeated timeout, recovery, and clean route mapping lifecycle validated\n");
+    // Set up gate fence in un-signaled state (value 1) so GPU CP barrier holds before kernel dispatch
+    gate_fence.reset(1);
+    route->set_test_gate_fence(&gate_fence);
+
+    // Prepare staging buffer canary on slot 0
+    void* staging_ptr = route->test_queue_staging_ptr(0, 0);
+    MF_CHECK(staging_ptr != nullptr);
+    std::memset(staging_ptr, 0x5A, 64);
+
+    // 1. Force timeout on slot 0 by overriding fence timeout to 0ms
+    route->set_test_fence_timeout_override(std::chrono::milliseconds(0));
+    std::string timeout_diag;
+    bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xDEAD0000U + iter,
+                            1, 1, 1, 256, 1, 1, timeout_diag);
+    MF_CHECK(!ok);
+    MF_CHECK(timeout_diag.find("timed out") != std::string::npos);
+
+    // 2. Assert queue 0 is marked in-flight and pending pins are preserved
+    MF_CHECK(route->test_queue_timed_out_in_flight(0) == true);
+    MF_CHECK(route->test_pending_timeout_pins_count(0) >= 1);
+    MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+
+    // 3. Test in-flight slot reuse rejection while prior task is not completed
+    auto* old_fence = route->test_queue_launch_fence(0);
+    MF_CHECK(old_fence != nullptr);
+    MF_CHECK(old_fence->read_value() != 0);
+
+    std::string reject_diag;
+    bool reuse_ok = route->launch(*module, std::span(&launch_buf, 1), 0xBAAD0000U + iter,
+                                  1, 1, 1, 256, 1, 1, reject_diag);
+    MF_CHECK(!reuse_ok);
+    MF_CHECK(reject_diag.find("busy with in-flight timed-out task") != std::string::npos);
+
+    // Assert staging buffer, old fence, and pinned mapping remain intact and protected during rejection
+    MF_CHECK(route->test_queue_launch_fence(0) == old_fence);
+    MF_CHECK(route->test_queue_staging_ptr(0, 0) == staging_ptr);
+    MF_CHECK(reinterpret_cast<const uint8_t*>(staging_ptr)[0] == 0x5A);
+    MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+
+    // 4. Release gate fence so GPU CP clears barrier and executes the kernel
+    gate_fence.reset(0);
+
+    // 5. Wait for the old GPU kernel to settle
+    MF_CHECK(old_fence->wait_equal(0, std::chrono::seconds(5)));
+    MF_CHECK(old_fence->read_value() == 0);
+
+    // 6. Clear test gate and restore normal fence timeout
+    route->set_test_gate_fence(nullptr);
+    route->set_test_fence_timeout_override(std::nullopt);
+
+    // 7. Relaunch on the same slot 0: recovers cleanly, drains pins, allocates fresh fence, and succeeds
+    std::string recover_diag;
+    const std::uint32_t expected_val = 0x55AA0000U + iter;
+    bool recover_ok = route->launch(*module, std::span(&launch_buf, 1), expected_val,
+                                    1, 1, 1, 256, 1, 1, recover_diag);
+    MF_CHECK(recover_ok);
+    MF_CHECK(buf[0] == expected_val);
+    MF_CHECK(buf[buffer_elements - 1] == expected_val);
+
+    // 8. Verify slot 0 state is recovered and pending pins are drained
+    MF_CHECK(route->test_queue_timed_out_in_flight(0) == false);
+    MF_CHECK(route->test_pending_timeout_pins_count(0) == 0);
+    MF_CHECK(route->test_pin_count(buf.data()) == 0);
+  }
+
+  route->set_test_forced_queue_idx(std::nullopt);
+  route->set_test_gate_fence(nullptr);
+  route->set_test_fence_timeout_override(std::nullopt);
+
+  std::printf("  -> PASS: 3 iterations of real timeout, in-flight pin protection, slot rejection, and recovery validated\n");
 }
 
 int main() {

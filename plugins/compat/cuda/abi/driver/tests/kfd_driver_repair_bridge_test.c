@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +28,6 @@ static volatile uint64_t g_obs_concurrent_dispatches = 0;
 static volatile uint64_t g_obs_kernarg_wrap_dispatches = 0;
 static volatile uint64_t g_obs_prefill_rounds = 0;
 static volatile int g_obs_wedged_recovery = 0;
-static volatile uint32_t g_obs_queue_depth = 0;
-static volatile uint64_t g_obs_kernarg_bytes = 0;
-static volatile uint64_t g_obs_signal_generations = 0;
 
 static void test_repeated_teardown(void) {
   printf("[TEST 1] Repeated initialization and teardown idempotency...\n");
@@ -791,19 +790,19 @@ static void test_deterministic_kernarg_wrap_interleaving(void) {
 }
 
 struct BackgroundSyncArgs {
-  volatile int stop;
-  volatile int sync_count;
-  volatile int sync_error;
+  atomic_int stop;
+  atomic_int sync_count;
+  atomic_int sync_error;
 };
 
 static void* background_sync_worker(void* arg) {
   struct BackgroundSyncArgs* b = (struct BackgroundSyncArgs*)arg;
-  while (!b->stop) {
+  while (!atomic_load_explicit(&b->stop, memory_order_relaxed)) {
     int rc = mf_kfd_bridge_sync();
     if (rc != 0) {
-      b->sync_error = rc;
+      atomic_store_explicit(&b->sync_error, rc, memory_order_relaxed);
     }
-    b->sync_count++;
+    atomic_fetch_add_explicit(&b->sync_count, 1, memory_order_relaxed);
     usleep(100);
   }
   return NULL;
@@ -825,7 +824,10 @@ static void test_signal_generational_slot_preemption(void) {
 
   /* Start background sync thread that continuously triggers mf_kfd_bridge_sync()
    * while worker threads dispatch, testing signal generational slot preemption */
-  struct BackgroundSyncArgs sync_args = {0, 0, 0};
+  struct BackgroundSyncArgs sync_args;
+  atomic_init(&sync_args.stop, 0);
+  atomic_init(&sync_args.sync_count, 0);
+  atomic_init(&sync_args.sync_error, 0);
   pthread_t sync_thread;
   MF_CHECK(pthread_create(&sync_thread, NULL, background_sync_worker, &sync_args) == 0);
 
@@ -844,12 +846,12 @@ static void test_signal_generational_slot_preemption(void) {
     pthread_join(threads[t], NULL);
   }
 
-  sync_args.stop = 1;
+  atomic_store_explicit(&sync_args.stop, 1, memory_order_release);
   pthread_join(sync_thread, NULL);
 
   /* Assert background sync return codes were completely clean */
-  MF_CHECK(sync_args.sync_error == 0);
-  MF_CHECK(sync_args.sync_count > 0);
+  MF_CHECK(atomic_load_explicit(&sync_args.sync_error, memory_order_acquire) == 0);
+  MF_CHECK(atomic_load_explicit(&sync_args.sync_count, memory_order_acquire) > 0);
 
   /* Final sync covers all generations */
   MF_CHECK(mf_kfd_bridge_sync() == 0);
@@ -871,18 +873,24 @@ static void test_signal_generational_slot_preemption(void) {
 
 struct ControlledPauseArgs {
   uint64_t target_ticket;
-  volatile int pause_active;
-  volatile int paused_observed;
+  int pause_active;
+  int paused_observed;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
 };
 
 static void test_pre_assign_callback(uint64_t ticket, void* user_data) {
   struct ControlledPauseArgs* args = (struct ControlledPauseArgs*)user_data;
-  if (args && args->target_ticket == ticket && args->pause_active) {
+  if (!args) return;
+  pthread_mutex_lock(&args->mutex);
+  if (args->target_ticket == ticket && args->pause_active) {
     args->paused_observed = 1;
+    pthread_cond_broadcast(&args->cond);
     while (args->pause_active) {
-      usleep(1000);
+      pthread_cond_wait(&args->cond, &args->mutex);
     }
   }
+  pthread_mutex_unlock(&args->mutex);
 }
 
 struct LaunchWorkerArgs {
@@ -907,6 +915,24 @@ static void* launch_single_worker(void* arg) {
   return NULL;
 }
 
+struct SlotWaitHandshake {
+  uint64_t target_ticket;
+  int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_slot_wait_callback(uint64_t ticket, uint64_t prev_ticket, void* user_data) {
+  (void)prev_ticket;
+  struct SlotWaitHandshake* h = (struct SlotWaitHandshake*)user_data;
+  if (h && ticket == h->target_ticket) {
+    pthread_mutex_lock(&h->mutex);
+    h->entered = 1;
+    pthread_cond_signal(&h->cond);
+    pthread_mutex_unlock(&h->mutex);
+  }
+}
+
 static void test_controlled_signal_reuse_window(void) {
   printf("[TEST 14] Controlled signal generational slot reuse window: deterministic thread pause, timeout & resume...\n");
   /* Cleanly reset bridge so ticket sequence starts from 1 */
@@ -918,114 +944,183 @@ static void test_controlled_signal_reuse_window(void) {
   if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
   MF_CHECK(kernel != 0);
 
-  const uint32_t pool_size = mf_kfd_bridge_queue_depth();
+  const uint32_t pool_size = mf_kfd_bridge_signal_pool_capacity();
   MF_CHECK(pool_size >= 64);
-  g_obs_queue_depth = pool_size;
 
   const size_t buf_bytes = 4096;
   void* cpu_buf = NULL;
   uint64_t gpu_va = 0;
   MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
 
-  /* Part A: Thread 1 pauses before assigning ticket 1.
-   * Other threads dispatch up to wrap point (pool_size).
-   * Thread wanting to reuse slot 0 must NOT falsely consider ticket 1 complete due to old 0 signal!
-   * When paused past spin limit, reuse must fail explicitly with wedged status. */
-  struct ControlledPauseArgs pause_args = {1, 1, 0};
-  mf_kfd_bridge_set_test_pre_assign_hook(test_pre_assign_callback, &pause_args);
-
-  struct LaunchWorkerArgs worker1 = {kernel, gpu_va, 0};
-  pthread_t th1;
-  MF_CHECK(pthread_create(&th1, NULL, launch_single_worker, &worker1) == 0);
-
-  /* Wait until thread 1 has hit the hook and is paused */
-  while (!pause_args.paused_observed) {
-    usleep(500);
-  }
-
-  /* Dispatch dispatches 2 through pool_size */
-  for (uint32_t i = 1; i < pool_size; ++i) {
-    struct {
-      uint64_t dst;
-      uint32_t val;
-      uint32_t count;
-    } kargs;
-    kargs.dst = gpu_va;
-    kargs.val = 0x22334455U;
-    kargs.count = 256U;
-    uint64_t id = mf_kfd_bridge_launch_kernel(
-        kernel, &kargs, sizeof(kargs),
-        256, 1, 1, 256, 1, 1, 0, 0);
-    MF_CHECK(id > 0);
-  }
-
-  /* Now attempt dispatch pool_size + 1 (reuses slot 0).
-   * Since ticket 1 has NOT assigned slot 0, it must spin-wait and time out, wedging the queue. */
+  /* Step 1: Generation 1 - Dispatch ticket 1 on slot 0 and wait for GPU completion!
+   * This guarantees slot 0's hardware completion signal holds a genuine completed value of 0. */
   struct {
     uint64_t dst;
     uint32_t val;
     uint32_t count;
-  } wrap_kargs;
-  wrap_kargs.dst = gpu_va;
-  wrap_kargs.val = 0x33445566U;
-  wrap_kargs.count = 256U;
-  uint64_t wrap_id = mf_kfd_bridge_launch_kernel(
-      kernel, &wrap_kargs, sizeof(wrap_kargs),
-      256, 1, 1, 256, 1, 1, 0, 0);
+  } kargs;
+  kargs.dst = gpu_va;
+  kargs.val = 0x11111111U;
+  kargs.count = 256U;
+  uint64_t t1 = mf_kfd_bridge_launch_kernel(
+      kernel, &kargs, sizeof(kargs),
+      256, 1, 1, 256, 1, 1, 0, 1 /* wait completion to get genuine 0 signal */);
+  MF_CHECK(t1 == 1);
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  MF_CHECK(p[0] == 0x11111111U);
 
-  /* Must fail and mark wedged, NOT falsely see completion from old 0 signal */
-  MF_CHECK(wrap_id == 0);
-  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
-
-  /* Release thread 1 pause so it can exit */
-  pause_args.pause_active = 0;
-  pthread_join(th1, NULL);
-
-  /* Clear hook and reset wedged */
-  mf_kfd_bridge_set_test_pre_assign_hook(NULL, NULL);
-  mf_kfd_bridge_reset_wedged();
-  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
-
-  /* Part B: Controlled resume: thread pauses briefly, then releases.
-   * The reusing thread waits for assigned_ticket >= prev_ticket, then succeeds. */
-  pause_args.pause_active = 0;
-  pause_args.paused_observed = 0;
-
-  /* Reset bridge cleanly for fresh ticket sequence */
-  mf_kfd_bridge_shutdown();
-  MF_CHECK(mf_kfd_bridge_init() == 0);
-
-  /* Re-allocate buffer */
-  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
-
-  /* Dispatch 600 kernels (> 2 * pool_size) with brief pauses to verify clean wrap and generation progression */
-  for (uint32_t i = 0; i < 600; ++i) {
-    struct {
-      uint64_t dst;
-      uint32_t val;
-      uint32_t count;
-    } kargs;
-    kargs.dst = gpu_va;
-    kargs.val = 0xAA000000U | i;
-    kargs.count = 256U;
+  /* Fill out Generation 1 for remaining slots 1..(pool_size - 1) */
+  for (uint32_t i = 2; i <= pool_size; ++i) {
+    kargs.val = 0x22000000U | i;
     uint64_t id = mf_kfd_bridge_launch_kernel(
         kernel, &kargs, sizeof(kargs),
         256, 1, 1, 256, 1, 1, 0, 0);
-    MF_CHECK(id > 0);
+    MF_CHECK(id == i);
   }
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+
+  /* Step 2: Generation 2 - Set pre-assign hook on ticket (pool_size + 1), which maps to slot 0.
+   * Background thread launches ticket (pool_size + 1) and pauses in hook BEFORE resetting signal
+   * and assigning slot 0. Slot 0 still carries the genuine 0 signal from ticket 1! */
+  struct ControlledPauseArgs pause_args;
+  pause_args.target_ticket = pool_size + 1;
+  pause_args.pause_active = 1;
+  pause_args.paused_observed = 0;
+  pthread_mutex_init(&pause_args.mutex, NULL);
+  pthread_cond_init(&pause_args.cond, NULL);
+
+  mf_kfd_bridge_set_test_pre_assign_hook(test_pre_assign_callback, &pause_args);
+
+  struct LaunchWorkerArgs worker_gen2 = {kernel, gpu_va, 0};
+  pthread_t th_gen2;
+  MF_CHECK(pthread_create(&th_gen2, NULL, launch_single_worker, &worker_gen2) == 0);
+
+  pthread_mutex_lock(&pause_args.mutex);
+  while (!pause_args.paused_observed) {
+    pthread_cond_wait(&pause_args.cond, &pause_args.mutex);
+  }
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  /* Dispatch remaining dispatches of Generation 2: (pool_size + 2) through (2 * pool_size) */
+  for (uint32_t i = pool_size + 2; i <= 2 * pool_size; ++i) {
+    kargs.val = 0x33000000U | i;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0);
+    MF_CHECK(id == i);
+  }
+
+  /* Step 3: Generation 3 arrives! Ticket (2 * pool_size + 1) attempts to reuse slot 0.
+   * Its prev_ticket is (pool_size + 1).
+   * While ticket (pool_size + 1) is paused before assignment, slot 0 still has ticket 1's 0-signal!
+   * The reusing thread MUST NOT mistake ticket 1's old 0-signal as completion of ticket (pool_size + 1)!
+   * Under pause, it must spin-wait for assigned_ticket >= (pool_size + 1), time out, and wedge. */
+  kargs.val = 0x44444444U;
+  uint64_t wrap_id = mf_kfd_bridge_launch_kernel(
+      kernel, &kargs, sizeof(kargs),
+      256, 1, 1, 256, 1, 1, 0, 0);
+
+  MF_CHECK(wrap_id == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+
+  /* Step 4: Release pause so ticket (pool_size + 1) thread can complete */
+  pthread_mutex_lock(&pause_args.mutex);
+  pause_args.pause_active = 0;
+  pthread_cond_broadcast(&pause_args.cond);
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  pthread_join(th_gen2, NULL);
+  mf_kfd_bridge_set_test_pre_assign_hook(NULL, NULL);
+  pthread_mutex_destroy(&pause_args.mutex);
+  pthread_cond_destroy(&pause_args.cond);
+
+  /* Reset wedged state */
+  mf_kfd_bridge_reset_wedged();
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* Step 5: Test clean resume: fresh sequence, brief pause, verified seamless continuation */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+
+  pause_args.target_ticket = pool_size + 1;
+  pause_args.pause_active = 1;
+  pause_args.paused_observed = 0;
+  pthread_mutex_init(&pause_args.mutex, NULL);
+  pthread_cond_init(&pause_args.cond, NULL);
+  mf_kfd_bridge_set_test_pre_assign_hook(test_pre_assign_callback, &pause_args);
+
+  for (uint32_t i = 1; i <= pool_size; ++i) {
+    kargs.val = 0x55000000U | i;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0);
+    MF_CHECK(id == i);
+  }
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+
+  struct LaunchWorkerArgs worker_resume = {kernel, gpu_va, 0};
+  pthread_t th_resume;
+  MF_CHECK(pthread_create(&th_resume, NULL, launch_single_worker, &worker_resume) == 0);
+
+  pthread_mutex_lock(&pause_args.mutex);
+  while (!pause_args.paused_observed) {
+    pthread_cond_wait(&pause_args.cond, &pause_args.mutex);
+  }
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  for (uint32_t i = pool_size + 2; i <= 2 * pool_size; ++i) {
+    kargs.val = 0x66000000U | i;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0);
+    MF_CHECK(id == i);
+  }
+
+  struct SlotWaitHandshake wait_handshake;
+  wait_handshake.target_ticket = 2 * pool_size + 1;
+  wait_handshake.entered = 0;
+  pthread_mutex_init(&wait_handshake.mutex, NULL);
+  pthread_cond_init(&wait_handshake.cond, NULL);
+  mf_kfd_bridge_set_test_slot_wait_hook(test_slot_wait_callback, &wait_handshake);
+
+  struct LaunchWorkerArgs worker_gen3 = {kernel, gpu_va, 0};
+  pthread_t th_gen3;
+  MF_CHECK(pthread_create(&th_gen3, NULL, launch_single_worker, &worker_gen3) == 0);
+
+  /* Deterministically wait for th_gen3 to enter slot wait */
+  pthread_mutex_lock(&wait_handshake.mutex);
+  while (!wait_handshake.entered) {
+    pthread_cond_wait(&wait_handshake.cond, &wait_handshake.mutex);
+  }
+  pthread_mutex_unlock(&wait_handshake.mutex);
+
+  /* Now th_gen3 is confirmed waiting for ticket (pool_size + 1).
+   * Release pause so ticket (pool_size + 1) completes assignment and proceeds! */
+  pthread_mutex_lock(&pause_args.mutex);
+  pause_args.pause_active = 0;
+  pthread_cond_broadcast(&pause_args.cond);
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  pthread_join(th_resume, NULL);
+  pthread_join(th_gen3, NULL);
+
+  mf_kfd_bridge_set_test_pre_assign_hook(NULL, NULL);
+  mf_kfd_bridge_set_test_slot_wait_hook(NULL, NULL);
+  pthread_mutex_destroy(&pause_args.mutex);
+  pthread_cond_destroy(&pause_args.cond);
+  pthread_mutex_destroy(&wait_handshake.mutex);
+  pthread_cond_destroy(&wait_handshake.cond);
+
+  MF_CHECK(worker_resume.dispatch_id == pool_size + 1);
+  MF_CHECK(worker_gen3.dispatch_id == 2 * pool_size + 1);
   MF_CHECK(mf_kfd_bridge_sync() == 0);
   MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
 
-  g_obs_signal_generations = 600 / pool_size;
-  g_obs_kernarg_bytes = 600 * sizeof(wrap_kargs);
-
-  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
-  MF_CHECK(p[0] == (0xAA000000U | 599));
-  MF_CHECK(p[255] == (0xAA000000U | 599));
-
   MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
-  printf("  -> PASS: Controlled slot reuse verified: timeout under stalled assignment and clean completion under resolved generation (%u generations wrapped)\n",
-         (unsigned)g_obs_signal_generations);
+  printf("  -> PASS: Controlled slot reuse verified: timeout under stalled assignment and clean completion under resolved generation (%u pool size)\n",
+         (unsigned)pool_size);
 }
 
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
@@ -1208,7 +1303,21 @@ static int sha256_file(const char* path, char hex_out[65], size_t* out_size) {
   return 0;
 }
 
-static void emit_acceptance_records(void) {
+typedef struct {
+  uint32_t aql_queue_capacity;
+  uint32_t signal_pool_capacity;
+  uint64_t kernarg_allocated_bytes;
+  uint64_t kernarg_wrap_events;
+  uint64_t completed_dispatches;
+  uint64_t ring_wrap_dispatches;
+  uint64_t concurrent_dispatches;
+  uint64_t kernarg_wrap_dispatches;
+  uint64_t prefill_rounds;
+  int wedged_recovery;
+} KfdMeasurementSnapshot;
+
+static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
+  if (snap == NULL) return;
   const char* run_id = getenv("METAFLUX_REPO_RUN_ID");
   if (run_id == NULL || strlen(run_id) == 0) {
     return;
@@ -1268,6 +1377,7 @@ static void emit_acceptance_records(void) {
 
   FILE* f = fopen(raw_path, "w");
   if (!f) return;
+
   fprintf(f, "{\n"
              "  \"repo_check_id\": \"%s\",\n"
              "  \"repo_run_id\": \"%s\",\n"
@@ -1281,8 +1391,12 @@ static void emit_acceptance_records(void) {
              "    \"kfd-driver-repair\": {\n"
              "      \"repo_status\": \"passed\",\n"
              "      \"repo_queue_depth\": %u,\n"
+             "      \"repo_aql_queue_capacity\": %u,\n"
+             "      \"repo_signal_pool_capacity\": %u,\n"
              "      \"repo_kernarg_bytes\": %llu,\n"
-             "      \"repo_signal_generations\": %llu,\n"
+             "      \"repo_kernarg_allocated_bytes\": %llu,\n"
+             "      \"repo_kernarg_wrap_events\": %llu,\n"
+             "      \"repo_completed_dispatches\": %llu,\n"
              "      \"repo_ring_wrap_dispatches\": %llu,\n"
              "      \"repo_concurrent_dispatches\": %llu,\n"
              "      \"repo_kernarg_wrap_dispatches\": %llu,\n"
@@ -1292,14 +1406,18 @@ static void emit_acceptance_records(void) {
              "  }\n"
              "}\n",
           check_id, run_id, policy_digest, head_rev, env_digest,
-          (unsigned int)(g_obs_queue_depth ? g_obs_queue_depth : mf_kfd_bridge_queue_depth()),
-          (unsigned long long)(g_obs_kernarg_bytes ? g_obs_kernarg_bytes : (g_obs_kernarg_wrap_dispatches * 4096ULL)),
-          (unsigned long long)(g_obs_signal_generations ? g_obs_signal_generations : 3ULL),
-          (unsigned long long)g_obs_ring_wrap_dispatches,
-          (unsigned long long)g_obs_concurrent_dispatches,
-          (unsigned long long)g_obs_kernarg_wrap_dispatches,
-          (unsigned long long)g_obs_prefill_rounds,
-          g_obs_wedged_recovery ? "true" : "false");
+          (unsigned int)snap->aql_queue_capacity,
+          (unsigned int)snap->aql_queue_capacity,
+          (unsigned int)snap->signal_pool_capacity,
+          (unsigned long long)snap->kernarg_allocated_bytes,
+          (unsigned long long)snap->kernarg_allocated_bytes,
+          (unsigned long long)snap->kernarg_wrap_events,
+          (unsigned long long)snap->completed_dispatches,
+          (unsigned long long)snap->ring_wrap_dispatches,
+          (unsigned long long)snap->concurrent_dispatches,
+          (unsigned long long)snap->kernarg_wrap_dispatches,
+          (unsigned long long)snap->prefill_rounds,
+          snap->wedged_recovery ? "true" : "false");
   fclose(f);
 
   char raw_digest[65];
@@ -1342,11 +1460,33 @@ int main(void) {
   test_controlled_signal_reuse_window();
   test_shutdown_with_inflight_work_and_sync_failure();
 
-  /* Final clean shutdown */
-  mf_kfd_bridge_shutdown();
+  /* Capture live measurements snapshot BEFORE final teardown */
+  KfdMeasurementSnapshot snapshot;
+  snapshot.aql_queue_capacity = mf_kfd_bridge_aql_queue_capacity();
+  snapshot.signal_pool_capacity = mf_kfd_bridge_signal_pool_capacity();
+  snapshot.kernarg_allocated_bytes = mf_kfd_bridge_kernarg_allocated_bytes();
+  snapshot.kernarg_wrap_events = mf_kfd_bridge_kernarg_wrap_events();
+  snapshot.completed_dispatches = mf_kfd_bridge_completed_dispatches();
+  snapshot.ring_wrap_dispatches = g_obs_ring_wrap_dispatches;
+  snapshot.concurrent_dispatches = g_obs_concurrent_dispatches;
+  snapshot.kernarg_wrap_dispatches = g_obs_kernarg_wrap_dispatches;
+  snapshot.prefill_rounds = g_obs_prefill_rounds;
+  snapshot.wedged_recovery = g_obs_wedged_recovery;
 
-  /* Emit acceptance records if running under repo_checkctl */
-  emit_acceptance_records();
+  /* Verify capacities were genuine and non-zero while bridge was active */
+  MF_CHECK(snapshot.aql_queue_capacity >= 64);
+  MF_CHECK(snapshot.signal_pool_capacity >= 64);
+  MF_CHECK(snapshot.kernarg_allocated_bytes >= 4 * 1024 * 1024);
+  MF_CHECK(snapshot.kernarg_wrap_events >= 1);
+  MF_CHECK(snapshot.completed_dispatches >= 1000);
+
+  /* Final clean shutdown and verify teardown cleanly zeroed capacities */
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_aql_queue_capacity() == 0);
+  MF_CHECK(mf_kfd_bridge_signal_pool_capacity() == 0);
+
+  /* Emit acceptance records with verified live snapshot if running under repo_checkctl */
+  emit_acceptance_records(&snapshot);
 
   printf("=================================================================\n");
   printf(" RESULT: ALL KFD DRIVER REPAIR BRIDGE REGRESSIONS PASSED\n");

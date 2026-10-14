@@ -112,6 +112,7 @@ struct QueueSlot final {
   std::vector<std::shared_ptr<backend::amdgpu_rdna3_kfd_direct::KfdBuffer>> staging_buffers;
   std::vector<bool> staging_local;  // staging_buffers[i] is carveout-backed
   std::vector<std::vector<void*>> pending_timeout_pins;
+  bool timed_out_in_flight = false;
   std::mutex mutex;
 };
 
@@ -129,6 +130,10 @@ struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
 
   PreLaunchHook pre_launch_hook = nullptr;
   void* pre_launch_hook_user_data = nullptr;
+
+  std::optional<std::chrono::milliseconds> test_fence_timeout_override;
+  std::optional<std::size_t> test_forced_queue_idx;
+  backend::amdgpu_rdna3_kfd_direct::KfdFence* test_gate_fence = nullptr;
 
   bool initialized = false;
 };
@@ -254,6 +259,82 @@ void AmdgpuRdna3KfdDirectExecutionRoute::set_test_pre_launch_hook(PreLaunchHook 
     state_->pre_launch_hook = hook;
     state_->pre_launch_hook_user_data = user_data;
   }
+}
+
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_fence_timeout_override(
+    std::optional<std::chrono::milliseconds> timeout) noexcept {
+  if (state_) {
+    state_->test_fence_timeout_override = timeout;
+  }
+}
+
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_forced_queue_idx(
+    std::optional<std::size_t> queue_idx) noexcept {
+  if (state_) {
+    state_->test_forced_queue_idx = queue_idx;
+  }
+}
+
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_gate_fence(
+    backend::amdgpu_rdna3_kfd_direct::KfdFence* fence) noexcept {
+  if (state_) {
+    state_->test_gate_fence = fence;
+  }
+}
+
+backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool& AmdgpuRdna3KfdDirectExecutionRoute::test_pool() noexcept {
+  return *state_->pool;
+}
+
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pinned_cache_size() const noexcept {
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->pinned_cache_mutex);
+  return state_->pinned_cache.size();
+}
+
+std::uint32_t AmdgpuRdna3KfdDirectExecutionRoute::test_pin_count(void* host_ptr) const noexcept {
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->pinned_cache_mutex);
+  auto it = state_->pinned_cache.find(host_ptr);
+  return it != state_->pinned_cache.end() ? it->second.pin_count : 0U;
+}
+
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pending_timeout_pins_count(std::size_t queue_idx) const noexcept {
+  if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return 0;
+  std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
+  return state_->queues[queue_idx].pending_timeout_pins.size();
+}
+
+bool AmdgpuRdna3KfdDirectExecutionRoute::test_queue_timed_out_in_flight(std::size_t queue_idx) const noexcept {
+  if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return false;
+  std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
+  return state_->queues[queue_idx].timed_out_in_flight;
+}
+
+backend::amdgpu_rdna3_kfd_direct::KfdFence*
+AmdgpuRdna3KfdDirectExecutionRoute::test_queue_launch_fence(std::size_t queue_idx) noexcept {
+  if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return nullptr;
+  std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
+  return state_->queues[queue_idx].launch_fence.get();
+}
+
+void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(
+    std::size_t queue_idx, std::size_t buffer_idx) noexcept {
+  if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return nullptr;
+  auto& slot = state_->queues[queue_idx];
+  std::lock_guard<std::mutex> lock(slot.mutex);
+  if (buffer_idx >= slot.staging_buffers.size() || slot.staging_buffers[buffer_idx] == nullptr) {
+    if (state_->pool != nullptr) {
+      if (slot.staging_buffers.size() <= buffer_idx) {
+        slot.staging_buffers.resize(buffer_idx + 1);
+        slot.staging_local.resize(buffer_idx + 1, false);
+      }
+      slot.staging_buffers[buffer_idx] = state_->pool->allocate_shared_host(4096);
+    }
+  }
+  return (buffer_idx < slot.staging_buffers.size() && slot.staging_buffers[buffer_idx] != nullptr)
+      ? slot.staging_buffers[buffer_idx]->cpu_ptr()
+      : nullptr;
 }
 
 std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule>
@@ -671,22 +752,49 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   // Notice: pinned_cache_mutex is NOT held here, ensuring strict lock hierarchy.
   std::size_t chosen_idx = 0;
   std::unique_lock<std::mutex> slot_lock;
-  for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
-    const std::size_t idx =
-        (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
-    if (state_->queues[idx].mutex.try_lock()) {
-      slot_lock = std::unique_lock<std::mutex>(state_->queues[idx].mutex, std::adopt_lock);
-      chosen_idx = idx;
-      break;
+  if (state_->test_forced_queue_idx.has_value()) {
+    chosen_idx = *state_->test_forced_queue_idx % State::QUEUE_POOL_SIZE;
+    slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
+  } else {
+    for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
+      const std::size_t idx =
+          (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+      if (state_->queues[idx].mutex.try_lock()) {
+        if (state_->queues[idx].timed_out_in_flight &&
+            state_->queues[idx].launch_fence &&
+            state_->queues[idx].launch_fence->read_value() != 0) {
+          state_->queues[idx].mutex.unlock();
+          continue;
+        }
+        slot_lock = std::unique_lock<std::mutex>(state_->queues[idx].mutex, std::adopt_lock);
+        chosen_idx = idx;
+        break;
+      }
+    }
+    if (!slot_lock.owns_lock()) {
+      chosen_idx =
+          (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+      slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
     }
   }
-  if (!slot_lock.owns_lock()) {
-    chosen_idx =
-        (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
-    slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
-  }
   auto& slot = state_->queues[chosen_idx];
-  drain_pending_timeout_pins_locked(state_.get(), slot, false);
+  if (slot.timed_out_in_flight) {
+    if (slot.launch_fence && slot.launch_fence->read_value() != 0) {
+      // Prior task timed out and is still in flight on GPU!
+      // Pause/wait for prior task to settle before reusing the slot.
+      const auto in_flight_timeout = state_->test_fence_timeout_override.value_or(std::chrono::milliseconds(500));
+      const bool drained = slot.launch_fence->wait_equal(0, in_flight_timeout);
+      if (!drained || slot.launch_fence->read_value() != 0) {
+        diagnostic = "amdgpu_rdna3_kfd_direct: queue slot busy with in-flight timed-out task";
+        return false;
+      }
+    }
+    drain_pending_timeout_pins_locked(state_.get(), slot, false);
+    slot.timed_out_in_flight = false;
+    slot.launch_fence = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
+  } else {
+    drain_pending_timeout_pins_locked(state_.get(), slot, false);
+  }
 
   std::vector<std::uint64_t> effective_gpu_vas = pinned_gpu_vas;
 
@@ -780,6 +888,12 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     slot.launch_fence = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
   }
   slot.launch_fence->reset(1);
+
+  if (state_->test_gate_fence != nullptr) {
+    const backend::amdgpu_rdna3_kfd_direct::KfdFence* deps[1] = {state_->test_gate_fence};
+    static_cast<void>(slot.queue->submit_barrier(
+        nullptr, deps, 1, backend::amdgpu_rdna3_kfd_direct::AqlCoherenceScope::System, true));
+  }
 
   backend::amdgpu_rdna3_kfd_direct::KernargAllocation kernarg_alloc{};
 
@@ -1641,12 +1755,14 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   }
 
   // Hot-path hardware completion wait via lock-free signal polling
-  const bool wait_ok = slot.launch_fence->wait_equal(0, std::chrono::seconds(5));
+  const auto wait_timeout = state_->test_fence_timeout_override.value_or(std::chrono::seconds(5));
+  const bool wait_ok = slot.launch_fence->wait_equal(0, wait_timeout);
   if (!wait_ok) {
     if (!pin_guard.pinned_ptrs.empty()) {
       slot.pending_timeout_pins.push_back(std::move(pin_guard.pinned_ptrs));
     }
     pin_guard.dismiss();
+    slot.timed_out_in_flight = true;
     diagnostic = "amdgpu_rdna3_kfd_direct launch: fence wait timed out";
     return false;
   }
@@ -1754,11 +1870,49 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
   }
 
   // Phase 2: Acquire hardware queue slot (Level 2 lock) after Level 1 locks are released
-  const std::size_t queue_idx =
-      state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
+  std::size_t queue_idx = 0;
+  std::unique_lock<std::mutex> slot_lock;
+  if (state_->test_forced_queue_idx.has_value()) {
+    queue_idx = *state_->test_forced_queue_idx % State::QUEUE_POOL_SIZE;
+    slot_lock = std::unique_lock<std::mutex>(state_->queues[queue_idx].mutex);
+  } else {
+    for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
+      const std::size_t idx =
+          (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+      if (state_->queues[idx].mutex.try_lock()) {
+        if (state_->queues[idx].timed_out_in_flight &&
+            state_->queues[idx].launch_fence &&
+            state_->queues[idx].launch_fence->read_value() != 0) {
+          state_->queues[idx].mutex.unlock();
+          continue;
+        }
+        slot_lock = std::unique_lock<std::mutex>(state_->queues[idx].mutex, std::adopt_lock);
+        queue_idx = idx;
+        break;
+      }
+    }
+    if (!slot_lock.owns_lock()) {
+      queue_idx =
+          (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+      slot_lock = std::unique_lock<std::mutex>(state_->queues[queue_idx].mutex);
+    }
+  }
   auto& slot = state_->queues[queue_idx];
-  std::lock_guard<std::mutex> lock(slot.mutex);
-  drain_pending_timeout_pins_locked(state_.get(), slot, false);
+  if (slot.timed_out_in_flight) {
+    if (slot.launch_fence && slot.launch_fence->read_value() != 0) {
+      const auto in_flight_timeout = state_->test_fence_timeout_override.value_or(std::chrono::milliseconds(500));
+      const bool drained = slot.launch_fence->wait_equal(0, in_flight_timeout);
+      if (!drained || slot.launch_fence->read_value() != 0) {
+        diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: queue slot busy with in-flight timed-out task";
+        return false;
+      }
+    }
+    drain_pending_timeout_pins_locked(state_.get(), slot, false);
+    slot.timed_out_in_flight = false;
+    slot.launch_fence = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
+  } else {
+    drain_pending_timeout_pins_locked(state_.get(), slot, false);
+  }
 
   // 1. Packet 1: Fused Gate+Up SwiGLU GEMV (x, w_gate, w_up -> act_scratch)
   struct SwiGLUGemvArgs {
@@ -1844,11 +1998,13 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
   }
 
   // Active spin-wait on launch fence
-  if (!slot.launch_fence->wait_equal(0, std::chrono::milliseconds(500))) {
+  const auto wait_timeout = state_->test_fence_timeout_override.value_or(std::chrono::milliseconds(500));
+  if (!slot.launch_fence->wait_equal(0, wait_timeout)) {
     if (!pin_guard.pinned_ptrs.empty()) {
       slot.pending_timeout_pins.push_back(std::move(pin_guard.pinned_ptrs));
     }
     pin_guard.dismiss();
+    slot.timed_out_in_flight = true;
     diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: execution timeout";
     return false;
   }
@@ -1917,6 +2073,16 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
   diagnostic = "amdgpu_rdna3_kfd_direct execution route is not built into this daemon";
   return false;
 }
+
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_pre_launch_hook(PreLaunchHook, void*) noexcept {}
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_fence_timeout_override(std::optional<std::chrono::milliseconds>) noexcept {}
+void AmdgpuRdna3KfdDirectExecutionRoute::set_test_forced_queue_idx(std::optional<std::size_t>) noexcept {}
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pinned_cache_size() const noexcept { return 0; }
+std::uint32_t AmdgpuRdna3KfdDirectExecutionRoute::test_pin_count(void*) const noexcept { return 0; }
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pending_timeout_pins_count(std::size_t) const noexcept { return 0; }
+bool AmdgpuRdna3KfdDirectExecutionRoute::test_queue_timed_out_in_flight(std::size_t) const noexcept { return false; }
+backend::amdgpu_rdna3_kfd_direct::KfdFence* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_launch_fence(std::size_t) noexcept { return nullptr; }
+void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(std::size_t, std::size_t) noexcept { return nullptr; }
 
 std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route() { return nullptr; }
 
