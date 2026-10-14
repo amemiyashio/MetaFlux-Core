@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -122,7 +124,7 @@ static hsa_region_t s_kernarg_region = {0};
 static hsa_queue_t* s_hsa_queue = NULL;
 static AmdQueueHw* s_queue_hw = NULL;
 static AqlKernelDispatchPacket* s_ring_packets = NULL;
-static uint32_t s_ring_packet_count = 1024;
+static uint32_t s_ring_packet_count = 0;
 static hsa_signal_t s_completion_signal = {0};
 
 /* A dispatch whose completion signal never arrives leaves the queue wedged: the
@@ -142,16 +144,35 @@ static int s_queue_wedged = 0;
  * caller may queue; reusing a signal while its previous dispatch is still in
  * flight is what the flush bound in the caller prevents. */
 #define MF_KFD_SIGNAL_POOL 256U
-static hsa_signal_t s_signal_pool[MF_KFD_SIGNAL_POOL];
+typedef struct {
+  hsa_signal_t signal;
+  uint64_t assigned_ticket;  /* Ticket currently assigned to this slot (0 if unassigned) */
+  uint64_t completed_ticket; /* Highest dispatch ticket completed on this slot */
+} SignalPoolSlot;
+
+static SignalPoolSlot s_signal_slots[MF_KFD_SIGNAL_POOL];
 static uint32_t s_signal_pool_count = 0;
-static uint32_t s_signal_cursor = 0;
-static hsa_signal_t s_last_signal = {0};
+static uint64_t s_dispatch_ticket = 0;
+static uint64_t s_highest_submitted_ticket = 0;
+static uint64_t s_lowest_uncompleted_ticket = 1;
+static pthread_mutex_t s_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Kernarg ring buffer */
 #define KFD_KERNARG_RING_SIZE (4ULL * 1024ULL * 1024ULL)
 static void* s_kernarg_cpu = NULL;
 static uint64_t s_kernarg_gpu_va = 0;
-static volatile uint64_t s_kernarg_offset = 0;
+static uint64_t s_kernarg_offset = 0;
+static uint64_t s_kernarg_in_flight_allocations = 0;
+static pthread_mutex_t s_kernarg_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int s_kfd_shutting_down = 0;
+static mf_kfd_pre_assign_hook_t s_test_pre_assign_hook = NULL;
+static void* s_test_pre_assign_user_data = NULL;
+static mf_kfd_slot_wait_hook_t s_test_slot_wait_hook = NULL;
+static void* s_test_slot_wait_user_data = NULL;
+static uint64_t s_kernarg_total_allocated_bytes = 0;
+static uint64_t s_kernarg_wrap_events = 0;
+static uint64_t s_total_completed_dispatches = 0;
 
 static hsa_executable_t s_executable = {0};
 static hsa_code_object_reader_t s_reader = {0};
@@ -203,74 +224,89 @@ int mf_kfd_bridge_init(void) {
   }
   close(kfd_fd);
 
-  (void)0;
-  /* Try multiple DSO names for ROCm runtime */
-  const char* lib_candidates[] = {
-      "libhsa-runtime64.so.1",
-      "libhsa-runtime64.so",
-      "/opt/rocm/lib/libhsa-runtime64.so.1",
-      "/opt/rocm/lib/libhsa-runtime64.so",
-      NULL
-  };
+  if (!s_hsa_lib) {
+    char rocm_candidate_so1[512];
+    char rocm_candidate_so[512];
+    const char* rocm_path = getenv("ROCM_PATH");
+    if (!rocm_path || rocm_path[0] == '\0') {
+      rocm_path = getenv("ROCM_HOME");
+    }
 
-  void* lib = NULL;
-  for (size_t i = 0; lib_candidates[i] != NULL; ++i) {
-    lib = dlopen(lib_candidates[i], RTLD_NOW | RTLD_LOCAL);
-    if (lib != NULL) break;
-  }
-  if (!lib) {
-    return -1;
-  }
+    /* Try multiple DSO names for ROCm runtime */
+    const char* lib_candidates[8];
+    size_t n = 0;
+    if (rocm_path && rocm_path[0] != '\0') {
+      snprintf(rocm_candidate_so1, sizeof(rocm_candidate_so1), "%s/lib/libhsa-runtime64.so.1", rocm_path);
+      lib_candidates[n++] = rocm_candidate_so1;
+      snprintf(rocm_candidate_so, sizeof(rocm_candidate_so), "%s/lib/libhsa-runtime64.so", rocm_path);
+      lib_candidates[n++] = rocm_candidate_so;
+    }
+    lib_candidates[n++] = "libhsa-runtime64.so.1";
+    lib_candidates[n++] = "libhsa-runtime64.so";
+    lib_candidates[n++] = "/opt/rocm/lib/libhsa-runtime64.so.1";
+    lib_candidates[n++] = "/opt/rocm/lib/libhsa-runtime64.so";
+    lib_candidates[n] = NULL;
 
-  s_hsa_lib = lib;
+    void* lib = NULL;
+    for (size_t i = 0; lib_candidates[i] != NULL; ++i) {
+      lib = dlopen(lib_candidates[i], RTLD_NOW | RTLD_LOCAL);
+      if (lib != NULL) break;
+    }
+    if (!lib) {
+      return -1;
+    }
 
-  #define LOAD_SYM(name, field) \
-    do { \
-      *(void**)(&s_fn.field) = dlsym(s_hsa_lib, name); \
-      if (!s_fn.field) { \
-        dlclose(s_hsa_lib); \
-        s_hsa_lib = NULL; \
-        return -1; \
-      } \
-    } while (0)
+    s_hsa_lib = lib;
 
-  LOAD_SYM("hsa_init", init);
-  LOAD_SYM("hsa_shut_down", shut_down);
-  LOAD_SYM("hsa_iterate_agents", iterate_agents);
-  LOAD_SYM("hsa_agent_get_info", agent_get_info);
-  LOAD_SYM("hsa_queue_create", queue_create);
-  LOAD_SYM("hsa_queue_destroy", queue_destroy);
-  LOAD_SYM("hsa_signal_create", signal_create);
-  LOAD_SYM("hsa_signal_destroy", signal_destroy);
-  LOAD_SYM("hsa_signal_load_scacquire", signal_load_scacquire);
-  LOAD_SYM("hsa_signal_store_screlease", signal_store_screlease);
-  LOAD_SYM("hsa_signal_wait_scacquire", signal_wait_scacquire);
-  LOAD_SYM("hsa_amd_memory_lock", memory_lock);
-  LOAD_SYM("hsa_amd_memory_unlock", memory_unlock);
-  LOAD_SYM("hsa_agent_iterate_regions", agent_iterate_regions);
-  LOAD_SYM("hsa_region_get_info", region_get_info);
-  LOAD_SYM("hsa_memory_allocate", memory_allocate);
-  LOAD_SYM("hsa_memory_free", memory_free);
-  LOAD_SYM("hsa_code_object_reader_create_from_memory", code_object_reader_create_from_memory);
-  LOAD_SYM("hsa_code_object_reader_destroy", code_object_reader_destroy);
-  LOAD_SYM("hsa_executable_create_alt", executable_create_alt);
-  LOAD_SYM("hsa_executable_destroy", executable_destroy);
-  LOAD_SYM("hsa_executable_load_agent_code_object", executable_load_agent_code_object);
-  LOAD_SYM("hsa_executable_freeze", executable_freeze);
-  LOAD_SYM("hsa_executable_get_symbol_by_name", executable_get_symbol_by_name);
-  LOAD_SYM("hsa_executable_symbol_get_info", executable_symbol_get_info);
-  #undef LOAD_SYM
+    #define LOAD_SYM(name, field) \
+      do { \
+        *(void**)(&s_fn.field) = dlsym(s_hsa_lib, name); \
+        if (!s_fn.field) { \
+          dlclose(s_hsa_lib); \
+          s_hsa_lib = NULL; \
+          return -1; \
+        } \
+      } while (0)
 
-  if (s_fn.init() != HSA_STATUS_SUCCESS) {
-    dlclose(s_hsa_lib);
-    s_hsa_lib = NULL;
-    return -1;
+    LOAD_SYM("hsa_init", init);
+    LOAD_SYM("hsa_shut_down", shut_down);
+    LOAD_SYM("hsa_iterate_agents", iterate_agents);
+    LOAD_SYM("hsa_agent_get_info", agent_get_info);
+    LOAD_SYM("hsa_queue_create", queue_create);
+    LOAD_SYM("hsa_queue_destroy", queue_destroy);
+    LOAD_SYM("hsa_signal_create", signal_create);
+    LOAD_SYM("hsa_signal_destroy", signal_destroy);
+    LOAD_SYM("hsa_signal_load_scacquire", signal_load_scacquire);
+    LOAD_SYM("hsa_signal_store_screlease", signal_store_screlease);
+    LOAD_SYM("hsa_signal_wait_scacquire", signal_wait_scacquire);
+    LOAD_SYM("hsa_amd_memory_lock", memory_lock);
+    LOAD_SYM("hsa_amd_memory_unlock", memory_unlock);
+    LOAD_SYM("hsa_agent_iterate_regions", agent_iterate_regions);
+    LOAD_SYM("hsa_region_get_info", region_get_info);
+    LOAD_SYM("hsa_memory_allocate", memory_allocate);
+    LOAD_SYM("hsa_memory_free", memory_free);
+    LOAD_SYM("hsa_code_object_reader_create_from_memory", code_object_reader_create_from_memory);
+    LOAD_SYM("hsa_code_object_reader_destroy", code_object_reader_destroy);
+    LOAD_SYM("hsa_executable_create_alt", executable_create_alt);
+    LOAD_SYM("hsa_executable_destroy", executable_destroy);
+    LOAD_SYM("hsa_executable_load_agent_code_object", executable_load_agent_code_object);
+    LOAD_SYM("hsa_executable_freeze", executable_freeze);
+    LOAD_SYM("hsa_executable_get_symbol_by_name", executable_get_symbol_by_name);
+    LOAD_SYM("hsa_executable_symbol_get_info", executable_symbol_get_info);
+    #undef LOAD_SYM
+
+    if (s_fn.init() != HSA_STATUS_SUCCESS) {
+      dlclose(s_hsa_lib);
+      s_hsa_lib = NULL;
+      return -1;
+    }
   }
 
   /* Discover AMD GPU agent */
   s_gpu_agent.handle = 0;
   s_fn.iterate_agents(find_gpu_agent_callback, &s_gpu_agent);
   if (s_gpu_agent.handle == 0) {
+    fprintf(stderr, "DEBUG: s_gpu_agent.handle == 0\n");
     s_fn.shut_down();
     dlclose(s_hsa_lib);
     s_hsa_lib = NULL;
@@ -281,6 +317,7 @@ int mf_kfd_bridge_init(void) {
   s_kernarg_region.handle = 0;
   s_fn.agent_iterate_regions(s_gpu_agent, find_host_region_callback, NULL);
   if (!s_host_region.handle || !s_kernarg_region.handle) {
+    fprintf(stderr, "DEBUG: find_host_region failed\n");
     s_fn.shut_down();
     dlclose(s_hsa_lib);
     s_hsa_lib = NULL;
@@ -303,12 +340,16 @@ int mf_kfd_bridge_init(void) {
   s_ring_packets = (AqlKernelDispatchPacket*)q->base_address;
   s_queue_hw = (AmdQueueHw*)q;
 
-  /* Create completion signal */
+  /* Create completion signals in pool with explicit ticket tracking */
   for (uint32_t i = 0; i < MF_KFD_SIGNAL_POOL; ++i) {
-    if (s_fn.signal_create(1, 0, NULL, &s_signal_pool[i]) != HSA_STATUS_SUCCESS) {
+    hsa_signal_t sig = {0};
+    if (s_fn.signal_create(1, 0, NULL, &sig) != HSA_STATUS_SUCCESS) {
       s_signal_pool_count = i;
       break;
     }
+    s_signal_slots[i].signal = sig;
+    __atomic_store_n(&s_signal_slots[i].assigned_ticket, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_signal_slots[i].completed_ticket, 0, __ATOMIC_RELAXED);
     s_signal_pool_count = i + 1U;
   }
   if (s_signal_pool_count == 0) {
@@ -316,7 +357,11 @@ int mf_kfd_bridge_init(void) {
     mf_kfd_bridge_shutdown();
     return -1;
   }
-  s_last_signal = s_signal_pool[0];
+  s_kfd_shutting_down = 0;
+  __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
   if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
     s_kfd_active = 1;
     mf_kfd_bridge_shutdown();
@@ -418,7 +463,14 @@ static void release_host_ranges(void);
 
 void mf_kfd_bridge_shutdown(void) {
   if (!s_kfd_active) return;
+  s_kfd_shutting_down = 1;
+
+  /* Drain any in-flight dispatch before destroying queue or freeing resources.
+   * Note: s_kfd_active is STILL 1 here so mf_kfd_bridge_sync() actually waits for in-flight work. */
+  (void)mf_kfd_bridge_sync();
+
   s_kfd_active = 0;
+  s_kfd_shutting_down = 0;
 
   /* Retire the queue before releasing code, arguments or completion signals. */
   if (s_hsa_queue != NULL && s_fn.queue_destroy) {
@@ -427,10 +479,15 @@ void mf_kfd_bridge_shutdown(void) {
     s_queue_hw = NULL;
     s_ring_packets = NULL;
   }
+  s_ring_packet_count = 0;
 
   if (s_executable.handle != 0 && s_fn.executable_destroy) {
     s_fn.executable_destroy(s_executable);
     s_executable.handle = 0;
+  }
+  if (s_extra_executable.handle != 0 && s_fn.executable_destroy) {
+    s_fn.executable_destroy(s_extra_executable);
+    s_extra_executable.handle = 0;
   }
   if (s_reader.handle != 0 && s_fn.code_object_reader_destroy) {
     s_fn.code_object_reader_destroy(s_reader);
@@ -443,13 +500,14 @@ void mf_kfd_bridge_shutdown(void) {
   }
   if (s_fn.signal_destroy) {
     for (uint32_t i = 0; i < s_signal_pool_count; ++i) {
-      if (s_signal_pool[i].handle != 0) {
-        s_fn.signal_destroy(s_signal_pool[i]);
+      if (s_signal_slots[i].signal.handle != 0) {
+        s_fn.signal_destroy(s_signal_slots[i].signal);
+        s_signal_slots[i].signal.handle = 0;
       }
+      __atomic_store_n(&s_signal_slots[i].assigned_ticket, 0, __ATOMIC_RELAXED);
+      __atomic_store_n(&s_signal_slots[i].completed_ticket, 0, __ATOMIC_RELAXED);
     }
     s_signal_pool_count = 0;
-    s_signal_cursor = 0;
-    s_last_signal.handle = 0;
   }
   if (s_completion_signal.handle != 0 && s_fn.signal_destroy) {
     s_fn.signal_destroy(s_completion_signal);
@@ -458,15 +516,13 @@ void mf_kfd_bridge_shutdown(void) {
   release_host_ranges();
   s_kernel_cache_count = 0;
   s_kernarg_offset = 0;
+  __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
+  s_queue_wedged = 0;
   s_host_region.handle = 0;
   s_kernarg_region.handle = 0;
-  if (s_fn.shut_down) {
-    s_fn.shut_down();
-  }
-  if (s_hsa_lib) {
-    dlclose(s_hsa_lib);
-    s_hsa_lib = NULL;
-  }
 }
 
 typedef struct OwnedAllocation {
@@ -558,6 +614,10 @@ int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   const size_t offset = (size_t)(raw - base);
   if (bytes > SIZE_MAX - offset - (page - 1U)) return -1;
   const size_t span = ((offset + bytes + page - 1U) / page) * page;
+  volatile const char* fresh_touch = (volatile const char*)base;
+  for (size_t off = 0; off < span; off += page) {
+    (void)fresh_touch[off];
+  }
   void* locked = NULL;
   if (s_fn.memory_lock((void*)base, span, &s_gpu_agent, 1, &locked) != HSA_STATUS_SUCCESS ||
       locked == NULL) {
@@ -613,6 +673,17 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   const uintptr_t raw = (uintptr_t)ptr;
   const uintptr_t base = raw & ~(uintptr_t)(page - 1U);
   const size_t offset = (size_t)(raw - base);
+  /* Check if [raw, raw + bytes] is enclosed within an existing locked range */
+  for (size_t i = 0; i < s_registered_count; ++i) {
+    const uintptr_t reg_base = (uintptr_t)s_registered[i].lock_base;
+    const uintptr_t reg_end = reg_base + s_registered[i].locked_span;
+    if (raw >= reg_base && (raw + bytes) <= reg_end) {
+      const size_t off = (size_t)(raw - reg_base);
+      *out_gpu_va = s_registered[i].gpu_base + off;
+      return 0;
+    }
+  }
+
   const size_t span = ((offset + bytes + page - 1U) / page) * page;
 
   for (size_t i = 0; i < s_registered_count; ++i) {
@@ -827,25 +898,89 @@ uint64_t mf_kfd_bridge_launch_kernel(
     uint16_t block_x, uint16_t block_y, uint16_t block_z,
     uint32_t group_segment_size,
     int wait_completion) {
-  if (!s_kfd_active || s_queue_wedged || kernel_object == 0 || s_hsa_queue == NULL ||
-      s_queue_hw == NULL) {
+  if (!s_kfd_active || s_kfd_shutting_down || s_queue_wedged || kernel_object == 0 ||
+      s_hsa_queue == NULL || s_queue_hw == NULL) {
     return 0;
   }
 
-  /* Direct lock-free atomic release increment on hardware queue descriptor */
-  const uint64_t index = __atomic_fetch_add(
-      &s_queue_hw->write_dispatch_id, 1U, __ATOMIC_RELEASE);
-  const uint32_t slot = (uint32_t)(index % s_ring_packet_count);
-
-  /* Allocate slot in kernarg ring */
+  /* Step 1: Allocate slot in kernarg ring BEFORE reserving queue slot.
+   * This completely prevents circular wait / deadlock: a thread waiting on
+   * kernarg wrap never holds an unwritten hardware queue slot. */
   uint64_t karg_gpu_va = 0;
-  if (kernarg_data != NULL && kernarg_size > 0 && s_kernarg_cpu != NULL) {
+  const int has_kernarg = (kernarg_data != NULL && kernarg_size > 0 && s_kernarg_cpu != NULL);
+  if (has_kernarg) {
     const size_t aligned_karg = (kernarg_size + 15U) & ~15U;
-    const uint64_t off = __atomic_fetch_add(&s_kernarg_offset, (uint64_t)aligned_karg, __ATOMIC_RELAXED);
-    const uint64_t wrapped_off = off % (KFD_KERNARG_RING_SIZE - 4096U);
-    memcpy((char*)s_kernarg_cpu + wrapped_off, kernarg_data, kernarg_size);
-    karg_gpu_va = s_kernarg_gpu_va + wrapped_off;
+    const uint64_t max_off = KFD_KERNARG_RING_SIZE - 4096U;
+
+    pthread_mutex_lock(&s_kernarg_mutex);
+    if (s_kernarg_offset + aligned_karg > max_off) {
+      /* Kernarg ring full: wait for all prior allocated dispatches to ring their doorbells,
+       * then synchronize with the GPU before wrapping to offset 0.
+       * All concurrent producers are held by s_kernarg_mutex so none can overwrite
+       * the wrapped region until sync succeeds. */
+      uint32_t drain_spins = 0;
+      while (__atomic_load_n(&s_kernarg_in_flight_allocations, __ATOMIC_ACQUIRE) > 0) {
+        if (++drain_spins > 50000000) {
+          s_queue_wedged = 1;
+          pthread_mutex_unlock(&s_kernarg_mutex);
+          return 0;
+        }
+        if ((drain_spins & 0x7F) == 0) {
+          sched_yield();
+        } else {
+          __builtin_ia32_pause();
+        }
+      }
+      if (mf_kfd_bridge_sync() != 0) {
+        s_queue_wedged = 1;
+        pthread_mutex_unlock(&s_kernarg_mutex);
+        return 0;
+      }
+      s_kernarg_offset = 0;
+      __atomic_fetch_add(&s_kernarg_wrap_events, 1U, __ATOMIC_RELEASE);
+    }
+    const uint64_t off = s_kernarg_offset;
+    s_kernarg_offset += aligned_karg;
+    __atomic_fetch_add(&s_kernarg_total_allocated_bytes, (uint64_t)aligned_karg, __ATOMIC_RELEASE);
+    memcpy((char*)s_kernarg_cpu + off, kernarg_data, kernarg_size);
+    karg_gpu_va = s_kernarg_gpu_va + off;
+    __atomic_fetch_add(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s_kernarg_mutex);
   }
+
+  /* Step 2: Capacity backpressure: atomically reserve slot in queue ring buffer via CAS */
+  uint64_t current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+  uint32_t ring_spins = 0;
+  uint64_t index = 0;
+  while (1) {
+    uint64_t current_read = __atomic_load_n(&s_queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
+    if (current_write - current_read >= s_ring_packet_count) {
+      if (++ring_spins > 50000000) {
+        s_queue_wedged = 1;
+        if (has_kernarg) {
+          __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+        }
+        return 0;
+      }
+      if ((ring_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
+      current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&s_queue_hw->write_dispatch_id,
+                                    &current_write,
+                                    current_write + 1U,
+                                    0,
+                                    __ATOMIC_RELEASE,
+                                    __ATOMIC_ACQUIRE)) {
+      index = current_write;
+      break;
+    }
+  }
+  const uint32_t slot = (uint32_t)(index % s_ring_packet_count);
 
   const uint32_t wg_x = block_x > 0 ? (uint32_t)block_x : 1U;
   const uint32_t wg_y = block_y > 0 ? (uint32_t)block_y : 1U;
@@ -866,6 +1001,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   /* Formulate 64-byte AQL packet directly in hardware queue memory ring */
   AqlKernelDispatchPacket* pkt = &s_ring_packets[slot];
+  /* Mark packet header invalid first so CP ignores partially written packet */
+  __atomic_store_n(&pkt->header, (uint16_t)1 /* AQL_PACKET_TYPE_INVALID */, __ATOMIC_RELEASE);
+
   pkt->setup = (uint16_t)(aql_grid_z > 1 ? 3 : (aql_grid_y > 1 ? 2 : 1));
   pkt->workgroup_size_x = (uint16_t)wg_x;
   pkt->workgroup_size_y = (uint16_t)wg_y;
@@ -879,13 +1017,84 @@ uint64_t mf_kfd_bridge_launch_kernel(
   pkt->kernel_object = kernel_object;
   pkt->kernarg_address = karg_gpu_va;
   pkt->reserved2 = 0;
-  const hsa_signal_t completion = s_signal_pool[s_signal_cursor % s_signal_pool_count];
-  s_signal_cursor++;
-  s_last_signal = completion;
+
+  /* Reserve completion signal slot with explicit ticket ownership */
+  const uint64_t my_ticket = __atomic_fetch_add(&s_dispatch_ticket, 1U, __ATOMIC_ACQ_REL) + 1U;
+  const uint32_t slot_idx = (uint32_t)((my_ticket - 1U) % s_signal_pool_count);
+  const hsa_signal_t completion = s_signal_slots[slot_idx].signal;
+
+  if (my_ticket > s_signal_pool_count) {
+    const uint64_t prev_ticket = my_ticket - s_signal_pool_count;
+
+    if (s_test_slot_wait_hook) {
+      s_test_slot_wait_hook(my_ticket, prev_ticket, s_test_slot_wait_user_data);
+    }
+
+    /* Step 1: Wait until prev_ticket is genuinely assigned to this slot.
+     * Prevents observing an unreset signal (value 0 from a 2-generations-prior dispatch)
+     * as proof of prev_ticket completion. */
+    uint32_t assign_spins = 0;
+    while (__atomic_load_n(&s_signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+      if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
+        break;
+      }
+      if (++assign_spins > 20000000) {
+        s_queue_wedged = 1;
+        if (has_kernarg) {
+          __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+        }
+        return 0;
+      }
+      if ((assign_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
+    }
+
+    /* Step 2: Now that prev_ticket has reset the signal to 1 and assigned the slot,
+     * wait for prev_ticket to genuinely finish execution on GPU. */
+    uint32_t sig_spins = 0;
+    while (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+      if (s_fn.signal_load_scacquire(completion) < 1) {
+        uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+        while (prev_ticket > cur_c &&
+               !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+                                            0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        break;
+      }
+      if (++sig_spins > 100000) {
+        const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
+            completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
+        if (settled >= 1) {
+          s_queue_wedged = 1;
+          if (has_kernarg) {
+            __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+          }
+          return 0;
+        }
+        uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+        while (prev_ticket > cur_c &&
+               !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+                                            0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        break;
+      }
+      if ((sig_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
+    }
+  }
+
   pkt->completion_signal = completion.handle;
-  /* The command processor may observe a valid header before the doorbell.
-   * Reset the signal while the packet is still invalid, before publication. */
+  if (s_test_pre_assign_hook) {
+    s_test_pre_assign_hook(my_ticket, s_test_pre_assign_user_data);
+  }
+  /* Reset the signal while the packet is still invalid, before publication. */
   s_fn.signal_store_screlease(completion, 1);
+  /* Mark slot as assigned to my_ticket AFTER resetting the signal */
+  __atomic_store_n(&s_signal_slots[slot_idx].assigned_ticket, my_ticket, __ATOMIC_RELEASE);
 
   const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
                                      AQL_HEADER_BARRIER_BIT |
@@ -897,45 +1106,97 @@ uint64_t mf_kfd_bridge_launch_kernel(
   /* Trigger MMIO doorbell write (0 syscalls). */
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
+  /* Record highest submitted ticket BEFORE decrementing in-flight reservation.
+   * Ensures any concurrent thread wrapping kernargs and calling sync() will
+   * observe this ticket in s_highest_submitted_ticket and wait for it. */
+  uint64_t cur_sub = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+  while (my_ticket > cur_sub &&
+         !__atomic_compare_exchange_n(&s_highest_submitted_ticket, &cur_sub, my_ticket,
+                                      0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+
+  /* This dispatch has rung the doorbell and recorded its ticket: release kernarg in-flight reservation */
+  if (has_kernarg) {
+    __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+  }
+
   if (wait_completion) {
-    /* Poll the completion signal directly before handing control to the runtime
-     * wait: a single-dispatch round trip is otherwise dominated by the runtime's
-     * wait granularity, which costs milliseconds per launch. */
-    int spins = 0;
-    while (s_fn.signal_load_scacquire(completion) >= 1) {
-      if (++spins > 20000000) {
-        const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
-            completion, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
-        if (settled >= 1) {
-          /* The dispatch did not finish within the timeout: the queue is wedged.
-           * Report failure so the caller stops, rather than continuing as if the
-           * kernel had run. */
-          s_queue_wedged = 1;
-          return 0;
-        }
-        break;
-      }
-      __builtin_ia32_pause();
+    if (mf_kfd_bridge_sync_ticket(my_ticket) != 0) {
+      return 0;
     }
   }
 
   return index + 1U;
 }
 
-/* Waits for the most recently queued dispatch. Because one hardware queue runs
- * its packets in order, that dispatch finishing proves every earlier queued one
- * finished too, so a caller may queue a whole graph and call this once. */
-int mf_kfd_bridge_sync(void) {
-  if (!s_kfd_active || s_last_signal.handle == 0) {
+/* Synchronizes all submitted dispatches across all threads up to target ticket.
+ * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
+int mf_kfd_bridge_sync_ticket(uint64_t target) {
+  if (!s_kfd_active || s_queue_wedged) {
+    return s_queue_wedged ? -1 : 0;
+  }
+  if (target == 0) {
     return 0;
   }
-  hsa_signal_value_t val = s_fn.signal_wait_scacquire(
-      s_last_signal, HSA_SIGNAL_CONDITION_LT, 1, 2000000000ULL, HSA_WAIT_STATE_ACTIVE);
-  if (val >= 1) {
-    s_queue_wedged = 1;
-    return -1;
+  pthread_mutex_lock(&s_sync_mutex);
+  uint64_t start = __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE);
+  for (uint64_t t = start; t <= target; ++t) {
+    const uint32_t slot_idx = (uint32_t)((t - 1U) % s_signal_pool_count);
+    if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
+      continue;
+    }
+    /* Wait until the thread owning ticket t has actually claimed the slot and reset the signal.
+     * If this times out, ticket t is stalled/wedged; we MUST NOT fall through to inspect an old signal! */
+    uint32_t wait_spins = 0;
+    while (__atomic_load_n(&s_signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < t) {
+      if (++wait_spins > 20000000) {
+        s_queue_wedged = 1;
+        pthread_mutex_unlock(&s_sync_mutex);
+        return -1;
+      }
+      if ((wait_spins & 0x7F) == 0) {
+        sched_yield();
+      } else {
+        __builtin_ia32_pause();
+      }
+    }
+    if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
+      continue;
+    }
+    const hsa_signal_t sig = s_signal_slots[slot_idx].signal;
+    if (s_fn.signal_load_scacquire(sig) >= 1) {
+      hsa_signal_value_t val = s_fn.signal_wait_scacquire(
+          sig, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
+      if (val >= 1) {
+        s_queue_wedged = 1;
+        pthread_mutex_unlock(&s_sync_mutex);
+        return -1;
+      }
+    }
+    uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+    while (t > cur_c &&
+           !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, t,
+                                        0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
   }
+  if (target >= start) {
+    const uint64_t newly_completed = target - start + 1U;
+    __atomic_fetch_add(&s_total_completed_dispatches, newly_completed, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_lowest_uncompleted_ticket, target + 1U, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&s_sync_mutex);
   return 0;
+}
+
+/* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
+ * Covers the full calling convention without premature return from out-of-order completions. */
+int mf_kfd_bridge_sync(void) {
+  if (!s_kfd_active || s_queue_wedged) {
+    return s_queue_wedged ? -1 : 0;
+  }
+  const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+  if (target == 0) {
+    return 0;
+  }
+  return mf_kfd_bridge_sync_ticket(target);
 }
 
 /* Whether a dispatch has timed out and the queue is no longer usable. A caller
@@ -949,4 +1210,48 @@ int mf_kfd_bridge_is_wedged(void) {
  * that queues more than this must synchronize in between. */
 uint32_t mf_kfd_bridge_queue_depth(void) {
   return s_signal_pool_count > 0 ? s_signal_pool_count : 1;
+}
+
+void mf_kfd_bridge_reset_wedged(void) {
+  s_queue_wedged = 0;
+}
+
+void mf_kfd_bridge_inject_wedged_for_test(void) {
+  s_queue_wedged = 1;
+}
+
+void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void* user_data) {
+  s_test_pre_assign_hook = hook;
+  s_test_pre_assign_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_slot_wait_hook(mf_kfd_slot_wait_hook_t hook, void* user_data) {
+  s_test_slot_wait_hook = hook;
+  s_test_slot_wait_user_data = user_data;
+}
+
+uint32_t mf_kfd_bridge_aql_queue_capacity(void) {
+  return s_ring_packet_count;
+}
+
+uint32_t mf_kfd_bridge_signal_pool_capacity(void) {
+  return s_signal_pool_count;
+}
+
+uint64_t mf_kfd_bridge_kernarg_allocated_bytes(void) {
+  return __atomic_load_n(&s_kernarg_total_allocated_bytes, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_kernarg_wrap_events(void) {
+  return __atomic_load_n(&s_kernarg_wrap_events, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_completed_dispatches(void) {
+  return __atomic_load_n(&s_total_completed_dispatches, __ATOMIC_ACQUIRE);
+}
+
+void mf_kfd_bridge_reset_metrics(void) {
+  __atomic_store_n(&s_kernarg_total_allocated_bytes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_kernarg_wrap_events, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_total_completed_dispatches, 0, __ATOMIC_RELEASE);
 }

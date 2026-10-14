@@ -142,3 +142,39 @@ if(METAFLUX_NVIDIA_HEADER_DIR)
     PROPERTIES LABELS "abi;provider"
   )
 endif()
+
+include(MetaFluxKfdKernels)
+metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
+
+add_executable(
+  metaflux_kfd_driver_repair_bridge_test
+  kfd_driver_repair_bridge_test.c
+  ../src/kfd_driver_bridge.c
+)
+target_include_directories(
+  metaflux_kfd_driver_repair_bridge_test
+  PRIVATE
+    ../src
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    ${HSA_HEADER_DIR}
+)
+target_link_libraries(
+  metaflux_kfd_driver_repair_bridge_test
+  PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m
+)
+if(DEFINED ENV{ROCM_PATH})
+  target_link_options(metaflux_kfd_driver_repair_bridge_test PRIVATE "-Wl,-rpath,$ENV{ROCM_PATH}/lib")
+endif()
+metaflux_configure_target(metaflux_kfd_driver_repair_bridge_test C)
+
+add_test(
+  NAME metaflux.kfd-driver-repair.bridge
+  COMMAND metaflux_kfd_driver_repair_bridge_test
+)
+set_tests_properties(
+  metaflux.kfd-driver-repair.bridge
+  PROPERTIES
+    LABELS "check:kfd-driver-repair;backend;driver"
+    RESOURCE_LOCK "metaflux-gfx1103"
+    TIMEOUT 600
+)

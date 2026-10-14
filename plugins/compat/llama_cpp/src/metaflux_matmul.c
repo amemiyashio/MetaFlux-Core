@@ -587,6 +587,10 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
                                         (size_t) tiled_m * k * sizeof(uint16_t))) {
         return false;
     }
+    if (tiled_m > m) {
+        memset((uint16_t *) g_a_cpu + (size_t) m * k, 0,
+               (size_t) (tiled_m - m) * k * sizeof(uint16_t));
+    }
     uint64_t activation_va = 0;
     uint64_t node_va = 0;
     if (!mf_tensor_address(activation, &activation_va) || !mf_tensor_address(node, &node_va)) {
@@ -624,6 +628,10 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
         if (!mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
                                (size_t) tiled_m * n * sizeof(float))) {
             return false;
+        }
+        if (tiled_m > m) {
+            memset((float *) g_c_cpu + (size_t) m * n, 0,
+                   (size_t) (tiled_m - m) * n * sizeof(float));
         }
         struct mf_wmma_args args;
         memset(&args, 0, sizeof(args));
@@ -716,4 +724,15 @@ bool mf_mul_mat_dispatch(struct ggml_tensor * node) {
     g_gpu_seconds += (mf_now() - gpu_launch_start);
     if (getenv("MF_REPO_ROUTE_TRACE")) fprintf(stderr, "MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n", mf_weights_are_w4(), m, n, k);
     return true;
+}
+
+const void * mf_activation_scratch_ptr(size_t * out_capacity) {
+    if (out_capacity != NULL) {
+        *out_capacity = g_a_capacity;
+    }
+    return g_a_cpu;
+}
+
+uint64_t mf_activation_scratch_va(void) {
+    return g_a_va;
 }

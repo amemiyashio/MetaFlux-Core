@@ -150,6 +150,23 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     add_test(NAME metaflux.serving-baseline.kfd_bridge COMMAND metaflux_kfd_bridge_regression)
     set_tests_properties(metaflux.serving-baseline.kfd_bridge PROPERTIES LABELS "check:serving-baseline")
 
+    add_executable(metaflux_scratch_padding_regression tests/scratch_padding_regression.c)
+    target_include_directories(metaflux_scratch_padding_regression PRIVATE
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_features(metaflux_scratch_padding_regression PRIVATE c_std_17)
+    target_link_libraries(metaflux_scratch_padding_regression PRIVATE
+      "${METAFLUX_LLAMA_CPP_LIBRARY}"
+      m
+      dl
+    )
+    add_test(NAME metaflux.scratch_pad
+      COMMAND metaflux_scratch_padding_regression "$<TARGET_FILE:metaflux_ggml_backend>")
+    set_tests_properties(metaflux.scratch_pad PROPERTIES
+      LABELS "check:serving-baseline;check:w4a16-route;check:kfd-driver-repair" RESOURCE_LOCK "metaflux-gfx1103")
+
     add_test(
       NAME metaflux.serving-baseline.parity
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/serving_acceptance.py" parity
