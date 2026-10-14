@@ -48,7 +48,22 @@ def _gpu_lock():
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _drop_file_cache(*paths):
+    for path in paths:
+        try:
+            p = Path(path)
+            if p.is_file():
+                fd = os.open(str(p), os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+
+
 def _run(argv, output, *, env=None, stderr_output=None):
+    _drop_file_cache(*(arg for arg in argv if str(arg).endswith(".gguf")))
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() or (stderr_output is not None and stderr_output.exists()):
         raise ValueError(f"refusing to overwrite an execution log: {output}")
@@ -69,6 +84,7 @@ def _run(argv, output, *, env=None, stderr_output=None):
     except subprocess.TimeoutExpired:
         timeout = True
     finally:
+        _drop_file_cache(*(arg for arg in argv if str(arg).endswith(".gguf")))
         diagnostic = output.read_text(errors="replace")
         if stderr_output is not None and stderr_output.is_file():
             diagnostic += "\n" + stderr_output.read_text(errors="replace")
@@ -277,7 +293,9 @@ def _serving():
             if cpu_backend.is_file():
                 cpu_env["GGML_BACKEND_PATH"] = str(cpu_backend)
             _run([quality, models[0], corpus, tokens, reference_file, "cpu"], directory / "reference-quality.log", env=cpu_env)
+        _drop_file_cache(*models)
         _run([quality, models[0], corpus, tokens, candidate_file, "metaflux"], directory / "candidate-quality.log", env=env)
+        _drop_file_cache(*models)
         prompt = "Explain how rotary position embeddings work in a transformer."
         argv = [client, "-m", models[0], "--device", "MetaFlux0", "-ngl", "28", "-t", "8", "-c", "512",
                 "--no-repack", "--temp", "0", "--seed", "42", "-p", prompt,
@@ -291,6 +309,7 @@ def _serving():
                 path = directory / f"{role}-{index}.log"
                 process_env = dict(env, GGML_BACKEND_PATH=str(backend), MF_REPO_ROUND_ID=str(index - 1), MF_REPO_ORDER=str(position))
                 _run(argv, path, env=process_env)
+                _drop_file_cache(*models)
                 log_id = artifact(path, "performance-log", f"{role}-{index}")
                 if index == 0: warmup.append(log_id)
                 else: pair[f"repo_{role}_log"] = log_id

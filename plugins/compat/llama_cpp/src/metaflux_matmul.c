@@ -422,15 +422,21 @@ static bool mf_ensure_scratch(void ** cpu, uint64_t * va, size_t * capacity, siz
     if (*cpu != NULL && *capacity >= bytes) {
         return true;
     }
+    size_t alloc_bytes = bytes;
+    const size_t min_scratch = 16ULL * 1024ULL * 1024ULL;
+    if (alloc_bytes < min_scratch) {
+        alloc_bytes = min_scratch;
+    }
     if (*cpu != NULL) {
         mf_kfd_bridge_free(*cpu, *capacity);
         *cpu = NULL;
+        *capacity = 0;
     }
-    if (mf_kfd_bridge_alloc(bytes, cpu, va) != 0) {
+    if (mf_kfd_bridge_alloc(alloc_bytes, cpu, va) != 0) {
         return false;
     }
-    memset(*cpu, 0, bytes);
-    *capacity = bytes;
+    memset(*cpu, 0, alloc_bytes);
+    *capacity = alloc_bytes;
     return true;
 }
 
