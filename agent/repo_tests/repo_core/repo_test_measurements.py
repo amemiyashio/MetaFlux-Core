@@ -16,7 +16,9 @@ import unittest
 from unittest.mock import patch
 
 from agent.repo_engine.repo_baseline import repo_accept_serving_baseline, repo_inherit_serving_baseline
-from agent.repo_engine.repo_measurements import RepoMeasurementError, repo_artifact_record, repo_policy_digest, repo_validate_measurements
+from agent.repo_engine.repo_measurements import (
+    RepoMeasurementError, _percentile, repo_artifact_record, repo_command_digest, repo_policy_digest, repo_validate_measurements
+)
 
 
 def _health():
@@ -674,6 +676,710 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         obs_sig = dict(self.valid_observation, repo_signal_pool_capacity=0)
         with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
             self._validate(obs_sig)
+
+
+class RepoKfdSubmitOverheadMeasurementTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "-qm", "fixture"], cwd=self.root, check=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.policy = {
+            "repo_check_id": "kfd-submit-overhead",
+            "repo_contract_version": 1,
+            "repo_required_roles": ["benchmark"],
+            "repo_required_tests": ["metaflux.kfd-submit-overhead.benchmark"],
+            "repo_required_kinds": ["kfd-submit-overhead"],
+            "repo_required_command": [
+                "benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark",
+                "--workload",
+                "kfd_submit_overhead_1000",
+            ],
+            "repo_min_throughput_ratio": 0.99,
+            "repo_min_paired_rounds": 20,
+        }
+        self.policy_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        self.policy_path.parent.mkdir(parents=True)
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding = {
+            "repo_check_id": "kfd-submit-overhead",
+            "repo_run_id": "kfd-overhead-run-1",
+            "repo_head_revision": head,
+            "repo_environment_digest": "fixture-environment",
+            "repo_policy_digest": repo_policy_digest(self.policy),
+        }
+        benchmark_file = self.root / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark"
+        benchmark_file.parent.mkdir(parents=True, exist_ok=True)
+        benchmark_file.write_text("benchmark binary")
+        self.benchmark_artifact = repo_artifact_record(self.root, benchmark_file, "benchmark", "kfd-submit-overhead-benchmark",
+                                                      check_id="kfd-submit-overhead", run_id="kfd-overhead-run-1")
+
+        self.artifacts = [self.benchmark_artifact]
+        pairs = []
+        base_latencies = [900.0 + (k % 200) for k in range(1000)]
+        cand_latencies = [890.0 + (k % 200) for k in range(1000)]
+
+        benchmark_cmd = ["benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark", "--workload", "kfd_submit_overhead_1000"]
+        cmd_digest = repo_command_digest(benchmark_cmd)
+        self.benchmark_cmd = benchmark_cmd
+        self.cmd_digest = cmd_digest
+
+        current_time = 1000000000
+
+        for i in range(20):
+            order = ["baseline", "candidate"] if i % 2 == 0 else ["candidate", "baseline"]
+
+            for role in order:
+                log_file = self.root / f"logs/sample_{i}_{role}.log"
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                sample_elapsed = 1000000 if role == "baseline" else (995000 if i % 2 == 0 else 1002000)
+                sample_latencies = list(base_latencies if role == "baseline" else cand_latencies)
+                exec_diag = {
+                    "repo_exit_code": 0,
+                    "repo_timeout": False,
+                    "repo_gpu_reset": False,
+                    "repo_has_error": False,
+                    "repo_run_id": "kfd-overhead-run-1",
+                    "repo_sample_id": f"sample-{i}-{role}",
+                    "repo_command": benchmark_cmd,
+                    "repo_command_digest": cmd_digest,
+                    "repo_environment_digest": "fixture-environment",
+                    "repo_backend_digest": "fixture-backend-digest",
+                    "repo_client_digest": "fixture-client-digest",
+                    "repo_kernel_digest": "fixture-kernel-digest",
+                    "repo_queue_depth": 1024,
+                    "repo_workload": "kfd_submit_overhead_1000",
+                    "repo_completion_semantics": "signal_event",
+                    "repo_started_ns": current_time,
+                    "repo_ended_ns": current_time + sample_elapsed,
+                    "repo_submit_elapsed_ns": float(sample_elapsed),
+                    "repo_packets_submitted": 1000,
+                    "repo_latencies_ns": sample_latencies,
+                    "repo_hotpath_allocations": 0,
+                    "repo_hotpath_registrations": 0,
+                    "repo_hotpath_tensor_copy_bytes": 0,
+                    "repo_hotpath_blocking_waits": 0,
+                    "repo_hotpath_syscalls": 0,
+                    "repo_hotpath_packets_written": 1000,
+                    "repo_hotpath_publication_fences": 1000,
+                    "repo_hotpath_kernarg_bytes_written": 65536,
+                }
+                current_time += sample_elapsed + 10000000
+                log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(exec_diag)}\n")
+                artifact = repo_artifact_record(self.root, log_file, "sample-log", f"kfd-overhead-sample-log-{i}-{role}",
+                                                check_id="kfd-submit-overhead", run_id="kfd-overhead-run-1")
+                self.artifacts.append(artifact)
+
+            base_sample = {
+                "repo_sample_id": f"sample-{i}-baseline",
+                "repo_log_artifact_id": f"kfd-overhead-sample-log-{i}-baseline",
+                "repo_packets_submitted": 1000,
+                "repo_submit_elapsed_ns": 1000000.0,
+                "repo_latencies_ns": list(base_latencies),
+                "repo_p50_submit_ns": _percentile(base_latencies, 0.50),
+                "repo_p95_submit_ns": _percentile(base_latencies, 0.95),
+                "repo_p99_submit_ns": _percentile(base_latencies, 0.99),
+                "repo_max_submit_ns": max(base_latencies),
+                "repo_gpu_elapsed_ns": 1200000.0,
+                "repo_hotpath_allocations": 0,
+                "repo_hotpath_registrations": 0,
+                "repo_hotpath_tensor_copy_bytes": 0,
+                "repo_hotpath_blocking_waits": 0,
+                "repo_hotpath_syscalls": 0,
+                "repo_hotpath_packets_written": 1000,
+                "repo_hotpath_publication_fences": 1000,
+                "repo_hotpath_kernarg_bytes_written": 65536,
+            }
+            cand_sample = {
+                "repo_sample_id": f"sample-{i}-candidate",
+                "repo_log_artifact_id": f"kfd-overhead-sample-log-{i}-candidate",
+                "repo_packets_submitted": 1000,
+                "repo_submit_elapsed_ns": 995000.0 if i % 2 == 0 else 1002000.0,
+                "repo_latencies_ns": list(cand_latencies),
+                "repo_p50_submit_ns": _percentile(cand_latencies, 0.50),
+                "repo_p95_submit_ns": _percentile(cand_latencies, 0.95),
+                "repo_p99_submit_ns": _percentile(cand_latencies, 0.99),
+                "repo_max_submit_ns": max(cand_latencies),
+                "repo_gpu_elapsed_ns": 1190000.0,
+                "repo_hotpath_allocations": 0,
+                "repo_hotpath_registrations": 0,
+                "repo_hotpath_tensor_copy_bytes": 0,
+                "repo_hotpath_blocking_waits": 0,
+                "repo_hotpath_syscalls": 0,
+                "repo_hotpath_packets_written": 1000,
+                "repo_hotpath_publication_fences": 1000,
+                "repo_hotpath_kernarg_bytes_written": 65536,
+            }
+
+            pairs.append({
+                "repo_round_id": i,
+                "repo_execution_order": order,
+                "repo_baseline_sample": base_sample,
+                "repo_candidate_sample": cand_sample,
+            })
+
+        self.valid_observation = {
+            "repo_status": "passed",
+            "repo_hotpath_allocations": 0,
+            "repo_hotpath_registrations": 0,
+            "repo_hotpath_tensor_copy_bytes": 0,
+            "repo_hotpath_blocking_waits": 0,
+            "repo_hotpath_syscalls": 0,
+            "repo_hotpath_packets_written": 20000,
+            "repo_hotpath_kernarg_bytes_written": 1310720,
+            "repo_hotpath_publication_fences": 20000,
+            "repo_initialization_elapsed_ns": 5000000.0,
+            "repo_device_completion_elapsed_ns": 24000000.0,
+            "repo_teardown_elapsed_ns": 2000000.0,
+            "repo_initialization_source": "timer:init_ns",
+            "repo_device_completion_source": "timer:comp_ns",
+            "repo_teardown_source": "timer:teardown_ns",
+            "repo_lifecycle_sources": {
+                "init": "timer:init_ns",
+                "completion": "timer:comp_ns",
+                "teardown": "timer:teardown_ns",
+            },
+            "repo_capacity_backpressure_events": 0,
+            "repo_cold_registrations": 1,
+            "repo_client_bridge_verified": True,
+            "repo_daemon_caller_verified": True,
+            "repo_native_direct_verified": True,
+            "repo_producer_consumer_verified": True,
+            "repo_warmup_round": {
+                "repo_baseline_submit_elapsed_ns": 1200000.0,
+                "repo_candidate_submit_elapsed_ns": 1180000.0,
+            },
+            "repo_pairs": pairs,
+        }
+
+    def _validate(self, obs, artifacts=None):
+        measurements_doc = {
+            **self.binding,
+            "repo_inputs": {"benchmark": "kfd-submit-overhead-benchmark"},
+            "repo_observations": {"kfd-submit-overhead": obs} if obs is not None else {},
+        }
+        raw_path = self.root / "measurements.json"
+        raw_path.write_text(json.dumps(measurements_doc))
+        raw_artifact = repo_artifact_record(self.root, raw_path, "raw-result", "kfd-overhead-raw-result",
+                                            check_id="kfd-submit-overhead", run_id="kfd-overhead-run-1")
+        all_artifacts = list(self.artifacts) if artifacts is None else list(artifacts)
+        all_artifacts.append(raw_artifact)
+        measurements = [{
+            **self.binding,
+            "repo_raw_artifact_id": "kfd-overhead-raw-result",
+        }]
+        return repo_validate_measurements(
+            self.root, "kfd-submit-overhead", all_artifacts, measurements,
+            expected_head=self.binding["repo_head_revision"],
+            expected_environment=self.binding["repo_environment_digest"],
+            expected_run=self.binding["repo_run_id"],
+        )
+
+    def test_valid_kfd_submit_overhead_passes(self):
+        computed = self._validate(self.valid_observation)
+        self.assertEqual(computed.get("repo_kfd_submit_overhead_status"), "passed")
+        self.assertEqual(computed.get("repo_hotpath_allocations"), 0)
+        self.assertEqual(computed.get("repo_hotpath_registrations"), 0)
+        self.assertEqual(computed.get("repo_hotpath_tensor_copy_bytes"), 0)
+        self.assertEqual(computed.get("repo_hotpath_blocking_waits"), 0)
+        self.assertEqual(computed.get("repo_hotpath_syscalls"), 0)
+        self.assertEqual(computed.get("repo_hotpath_packets_written"), 20000)
+        self.assertEqual(computed.get("repo_hotpath_publication_fences"), 20000)
+        self.assertEqual(computed.get("repo_hotpath_kernarg_bytes_written"), 1310720)
+        self.assertGreaterEqual(computed.get("repo_throughput_ratio"), 0.99)
+        self.assertGreaterEqual(computed.get("repo_bootstrap_p95_lower"), 0.99)
+
+    def test_candidate_observation_elapsed_reduced_rejected(self):
+        """Negative test 1: Raw log unchanged, candidate observation elapsed reduced 100x to inflate throughput."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_submit_elapsed_ns"] /= 100.0
+        with self.assertRaisesRegex(RepoMeasurementError, "observation elapsed .* contradicts raw log"):
+            self._validate(obs)
+
+    def test_candidate_observation_latencies_forged_rejected(self):
+        """Negative test 2: Raw log unchanged, forged candidate observation latency array."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_latencies_ns"][0] += 50.0
+        with self.assertRaisesRegex(RepoMeasurementError, "observation latency at 0 .* contradicts raw log"):
+            self._validate(obs)
+
+    def test_command_or_command_digest_tampered_rejected(self):
+        """Negative test 3: Single sample command digest tampered or different command used."""
+        # 3a. Declared digest tampered (does not match recomputed from command)
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        tampered_diag_text = orig_text.replace(self.cmd_digest, "0" * 64)
+        log_file.write_text(tampered_diag_text)
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "contradicts recomputed"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+        # 3b. Different command used across samples (even if digest matches its own command)
+        diff_cmd = ["benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark", "--workload", "different"]
+        diff_digest = repo_command_digest(diff_cmd)
+        log_id1 = self.valid_observation["repo_pairs"][1]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file1 = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id1)["repo_path"]
+        orig_text1 = log_file1.read_text()
+        diff_text = orig_text1.replace(self.cmd_digest, diff_digest).replace("kfd_submit_overhead_1000", "different")
+        log_file1.write_text(diff_text)
+        bad_artifacts1 = [a if a["repo_id"] != log_id1 else repo_artifact_record(
+            self.root, log_file1, a["repo_role"], log_id1, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "contradicts policy repo_required_command"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts1)
+        log_file1.write_text(orig_text1)
+
+    def test_fake_benchmark_command_rejected(self):
+        """Negative test: all logs changed to fake benchmark command not existing in workspace."""
+        fake_cmd = ["benchmark/nonexistent/fake_benchmark", "--workload", "kfd_submit_overhead_1000"]
+        fake_digest = repo_command_digest(fake_cmd)
+        bad_artifacts = []
+        for a in self.artifacts:
+            if a["repo_role"] != "sample-log":
+                bad_artifacts.append(a)
+                continue
+            log_file = self.root / a["repo_path"]
+            orig_text = log_file.read_text()
+            diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+            diag["repo_command"] = fake_cmd
+            diag["repo_command_digest"] = fake_digest
+            log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+            bad_artifacts.append(repo_artifact_record(
+                self.root, log_file, a["repo_role"], a["repo_id"], check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+            ))
+        old_cmd = self.policy["repo_required_command"]
+        self.policy["repo_required_command"] = fake_cmd
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding["repo_policy_digest"] = repo_policy_digest(self.policy)
+        try:
+            with self.assertRaisesRegex(RepoMeasurementError, "benchmark command path not found in workspace"):
+                self._validate(self.valid_observation, artifacts=bad_artifacts)
+        finally:
+            self.policy["repo_required_command"] = old_cmd
+            self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+            self.binding["repo_policy_digest"] = repo_policy_digest(self.policy)
+            for a in self.artifacts:
+                if a["repo_role"] != "sample-log":
+                    continue
+                log_file = self.root / a["repo_path"]
+                orig_text = log_file.read_text()
+                diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+                diag["repo_command"] = old_cmd
+                diag["repo_command_digest"] = self.cmd_digest
+                log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+
+    def test_missing_repo_command_rejected(self):
+        """Negative test 4: Raw log missing actual repo_command."""
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        del diag["repo_command"]
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "lacks actual repo_command"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+    def test_raw_log_elapsed_mismatch_with_observation_rejected(self):
+        """Negative test 5: Raw log submit elapsed ns contradicts observation elapsed or duration."""
+        # 5a. Raw log submit elapsed contradicts started/ended duration (with repo_elapsed_ns bypass attempt)
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_submit_elapsed_ns"] = 500000.0  # contradicts duration (995000.0)
+        diag["repo_elapsed_ns"] = 500000.0  # bypass attempt
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "submit elapsed ns contradicts started/ended duration"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+        # 5b. Raw log elapsed internally consistent, but observation elapsed differs
+        diag2 = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag2["repo_ended_ns"] = diag2["repo_started_ns"] + 500000
+        diag2["repo_submit_elapsed_ns"] = 500000.0
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag2)}\n")
+        bad_artifacts2 = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "observation elapsed .* contradicts raw log"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts2)
+        log_file.write_text(orig_text)
+
+    def test_raw_log_latency_count_mismatches_packets_rejected(self):
+        """Negative test 6: Raw log latency count differs from packets submitted."""
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_latencies_ns"] = diag["repo_latencies_ns"][:999]  # 999 instead of 1000
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "latency count .* differs from packets"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+    def test_raw_log_quantiles_mismatch_observation_declared_rejected(self):
+        """Negative test 7: Raw log recomputed quantiles contradict observation declared quantiles."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_p50_submit_ns"] += 1.0
+        with self.assertRaisesRegex(RepoMeasurementError, "declared p50 .* contradicts recomputed"):
+            self._validate(obs)
+
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_p95_submit_ns"] += 1.0
+        with self.assertRaisesRegex(RepoMeasurementError, "declared p95 .* contradicts recomputed"):
+            self._validate(obs)
+
+    def test_sample_id_run_id_artifact_digest_mismatch_rejected(self):
+        """Negative test 8: Raw log sample ID, run ID, or artifact digest mismatch/tampered."""
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+
+        # 8a. Sample ID mismatch
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_sample_id"] = "tampered-sample-id"
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts1 = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "execution sample ID .* mismatch with observation"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts1)
+        log_file.write_text(orig_text)
+
+        # 8b. Run ID mismatch
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_run_id"] = "different-run-id"
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts2 = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "execution run ID .* mismatch with binding"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts2)
+        log_file.write_text(orig_text)
+
+        # 8c. Artifact digest mismatch (file modified on disk without updating artifact record)
+        log_file.write_text(orig_text + "appended tampered bytes\n")
+        with self.assertRaisesRegex(RepoMeasurementError, "artifact digest mismatch"):
+            self._validate(self.valid_observation)
+        log_file.write_text(orig_text)
+
+    def test_candidate_elapsed_inflated_rejected(self):
+        """Candidate elapsed multiplied by 100 while reported throughput is untouched."""
+        obs = copy.deepcopy(self.valid_observation)
+        bad_artifacts = list(self.artifacts)
+        t = 1000000000
+        for pair in obs["repo_pairs"]:
+            pair["repo_candidate_sample"]["repo_submit_elapsed_ns"] *= 100
+            pair["repo_candidate_sample"]["repo_submit_throughput"] = 2000000.0  # fabricated throughput ignored
+            for role in pair["repo_execution_order"]:
+                sample = pair[f"repo_{role}_sample"]
+                log_id = sample["repo_log_artifact_id"]
+                log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+                orig_text = log_file.read_text()
+                diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+                elapsed = int(sample["repo_submit_elapsed_ns"])
+                diag["repo_started_ns"] = t
+                diag["repo_ended_ns"] = t + elapsed
+                diag["repo_submit_elapsed_ns"] = sample["repo_submit_elapsed_ns"]
+                t += elapsed + 10000
+                log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+                bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+                    self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+                ) for a in bad_artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "below policy minimum"):
+            self._validate(obs, artifacts=bad_artifacts)
+
+    def test_candidate_baseline_packet_mismatch_rejected(self):
+        """Candidate 1 packet vs baseline 1000 packets."""
+        obs = copy.deepcopy(self.valid_observation)
+        cand = obs["repo_pairs"][0]["repo_candidate_sample"]
+        cand["repo_packets_submitted"] = 1
+        cand["repo_latencies_ns"] = [1000.0]
+        cand["repo_hotpath_packets_written"] = 1
+        cand["repo_p50_submit_ns"] = 1000.0
+        cand["repo_p95_submit_ns"] = 1000.0
+        cand["repo_p99_submit_ns"] = 1000.0
+        cand["repo_max_submit_ns"] = 1000.0
+        log_id = cand["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_packets_submitted"] = 1
+        diag["repo_latencies_ns"] = [1000.0]
+        diag["repo_hotpath_packets_written"] = 1
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "differs from baseline"):
+            self._validate(obs, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+    def test_p50_exceeds_max_rejected(self):
+        """Declared p50 > max."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_p50_submit_ns"] = 2000.0
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_max_submit_ns"] = 1000.0
+        with self.assertRaisesRegex(RepoMeasurementError, "declared p50 exceeds max"):
+            self._validate(obs)
+
+    def test_missing_or_empty_latencies_rejected(self):
+        """Missing or empty repo_latencies_ns in raw log or observation."""
+        log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+        orig_text = log_file.read_text()
+        diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+        diag["repo_latencies_ns"] = []
+        log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+        bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+            self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+        ) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "missing or empty repo_latencies_ns"):
+            self._validate(self.valid_observation, artifacts=bad_artifacts)
+        log_file.write_text(orig_text)
+
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_latencies_ns"] = []
+        with self.assertRaisesRegex(RepoMeasurementError, "observation latencies count .* contradicts raw log"):
+            self._validate(obs)
+
+    def test_duplicate_sample_id_rejected(self):
+        """Duplicate sample ID."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][1]["repo_candidate_sample"]["repo_sample_id"] = obs["repo_pairs"][0]["repo_candidate_sample"]["repo_sample_id"]
+        with self.assertRaisesRegex(RepoMeasurementError, "duplicate sample ID"):
+            self._validate(obs)
+
+    def test_reused_log_artifact_id_rejected(self):
+        """Baseline and candidate sharing same log artifact ID."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"] = obs["repo_pairs"][0]["repo_baseline_sample"]["repo_log_artifact_id"]
+        with self.assertRaisesRegex(RepoMeasurementError, "duplicate or reused log artifact ID"):
+            self._validate(obs)
+
+    def test_inconsistent_environment_and_metadata_rejected(self):
+        """Workload, kernel, queue depth, completion semantics, environment mismatch."""
+        obs = copy.deepcopy(self.valid_observation)
+        log_id = obs["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_rec = next(a for a in self.artifacts if a["repo_id"] == log_id)
+        log_file = self.root / log_rec["repo_path"]
+        orig_text = log_file.read_text()
+
+        # 1. Environment digest mismatch
+        log_file.write_text(orig_text.replace("fixture-environment", "altered-environment"))
+        bad_artifacts1 = [a if a["repo_id"] != log_id else repo_artifact_record(self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "environment digest mismatch"):
+            self._validate(obs, artifacts=bad_artifacts1)
+        log_file.write_text(orig_text)
+
+        # 2. Kernel digest mismatch across logs
+        log_id1 = obs["repo_pairs"][1]["repo_candidate_sample"]["repo_log_artifact_id"]
+        log_file1 = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id1)["repo_path"]
+        orig_text1 = log_file1.read_text()
+        log_file1.write_text(orig_text1.replace("fixture-kernel-digest", "altered-kernel-digest"))
+        bad_artifacts2 = [a if a["repo_id"] != log_id1 else repo_artifact_record(self.root, log_file1, a["repo_role"], log_id1, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "inconsistent repo_kernel_digest"):
+            self._validate(obs, artifacts=bad_artifacts2)
+        log_file1.write_text(orig_text1)
+
+        # 3. Queue depth mismatch across logs
+        log_file1.write_text(orig_text1.replace('"repo_queue_depth": 1024', '"repo_queue_depth": 512'))
+        bad_artifacts3 = [a if a["repo_id"] != log_id1 else repo_artifact_record(self.root, log_file1, a["repo_role"], log_id1, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "inconsistent queue depth"):
+            self._validate(obs, artifacts=bad_artifacts3)
+        log_file1.write_text(orig_text1)
+
+        # 4. Workload mismatch across logs
+        log_file1.write_text(orig_text1.replace('"repo_workload": "kfd_submit_overhead_1000"', '"repo_workload": "altered_workload"'))
+        bad_artifacts4 = [a if a["repo_id"] != log_id1 else repo_artifact_record(self.root, log_file1, a["repo_role"], log_id1, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "inconsistent workload"):
+            self._validate(obs, artifacts=bad_artifacts4)
+        log_file1.write_text(orig_text1)
+
+        # 5. Completion semantics mismatch across logs
+        log_file1.write_text(orig_text1.replace("signal_event", "polling"))
+        bad_artifacts5 = [a if a["repo_id"] != log_id1 else repo_artifact_record(self.root, log_file1, a["repo_role"], log_id1, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]) for a in self.artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "inconsistent completion semantics"):
+            self._validate(obs, artifacts=bad_artifacts5)
+        log_file1.write_text(orig_text1)
+
+    def test_top_level_zero_counters_inconsistent_rejected(self):
+        """Top-level and sample-level zero counters must be 0 and consistent with raw logs."""
+        for field in ("repo_hotpath_allocations", "repo_hotpath_registrations",
+                      "repo_hotpath_tensor_copy_bytes", "repo_hotpath_blocking_waits",
+                      "repo_hotpath_syscalls"):
+            obs = dict(self.valid_observation, **{field: 1})
+            with self.subTest(top_level=field), self.assertRaisesRegex(RepoMeasurementError, "must be 0"):
+                self._validate(obs)
+
+            # Observation has 1, raw log has 0 -> observation contradicts raw log
+            obs_sample = copy.deepcopy(self.valid_observation)
+            obs_sample["repo_pairs"][0]["repo_candidate_sample"][field] = 1
+            with self.subTest(sample_level_contradiction=field), self.assertRaisesRegex(RepoMeasurementError, "contradicts raw log"):
+                self._validate(obs_sample)
+
+            # Raw log has 1, observation has 1 -> raw log must be 0
+            log_id = self.valid_observation["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"]
+            log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+            orig_text = log_file.read_text()
+            diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+            diag[field] = 1
+            log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+            bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+                self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+            ) for a in self.artifacts]
+            with self.subTest(raw_log_non_zero=field), self.assertRaisesRegex(RepoMeasurementError, "must be 0"):
+                self._validate(obs_sample, artifacts=bad_artifacts)
+            log_file.write_text(orig_text)
+
+    def test_hotpath_sums_inconsistent_with_top_level_rejected(self):
+        """Candidate sum of packets, fences, kernarg inconsistent with top level."""
+        obs = dict(self.valid_observation, repo_hotpath_packets_written=25000)
+        with self.assertRaisesRegex(RepoMeasurementError, "sum of candidate packets .* differs from top-level"):
+            self._validate(obs)
+        obs = dict(self.valid_observation, repo_hotpath_publication_fences=25000)
+        with self.assertRaisesRegex(RepoMeasurementError, "sum of candidate publication fences .* differs from top-level"):
+            self._validate(obs)
+        obs = dict(self.valid_observation, repo_hotpath_kernarg_bytes_written=2000000)
+        with self.assertRaisesRegex(RepoMeasurementError, "sum of candidate kernarg bytes .* differs from top-level"):
+            self._validate(obs)
+
+    def test_candidate_fence_observation_and_raw_log_contradiction_rejected(self):
+        """Negative test: candidate fence=1 per round, top=20, but raw log=1000."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_hotpath_publication_fences"] = 20
+        for pair in obs["repo_pairs"]:
+            pair["repo_candidate_sample"]["repo_hotpath_publication_fences"] = 1
+        # Case 1: observation has 1 per round, raw log has 1000 -> observation contradicts raw log
+        with self.assertRaisesRegex(RepoMeasurementError, "observation publication fences .* contradicts raw log"):
+            self._validate(obs)
+
+        # Case 2: observation matches raw log (1000 per round), but top-level sum is 20 -> sum differs from top-level
+        obs2 = copy.deepcopy(self.valid_observation)
+        obs2["repo_hotpath_publication_fences"] = 20
+        with self.assertRaisesRegex(RepoMeasurementError, "sum of candidate publication fences .* differs from top-level"):
+            self._validate(obs2)
+
+    def test_kernarg_contradiction_with_raw_log_or_top_level_rejected(self):
+        """Negative test: kernarg bytes contradicts raw log or top level."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_hotpath_kernarg_bytes_written"] = 1000
+        with self.assertRaisesRegex(RepoMeasurementError, "observation kernarg bytes .* contradicts raw log"):
+            self._validate(obs)
+
+        obs2 = dict(self.valid_observation, repo_hotpath_kernarg_bytes_written=2000000)
+        with self.assertRaisesRegex(RepoMeasurementError, "sum of candidate kernarg bytes .* differs from top-level"):
+            self._validate(obs2)
+
+    def test_missing_raw_log_artifact_rejected(self):
+        """Summary without raw log artifact."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_log_artifact_id"] = "non-existent-log-artifact"
+        with self.assertRaisesRegex(RepoMeasurementError, "not found in artifacts"):
+            self._validate(obs)
+
+    def test_non_finite_latency_elapsed_packets_rejected(self):
+        """Non-finite latency, elapsed, or packets."""
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_latencies_ns"][0] = float("nan")
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a finite number"):
+            self._validate(obs)
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_latencies_ns"][0] = float("inf")
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a finite number"):
+            self._validate(obs)
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_submit_elapsed_ns"] = float("nan")
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a finite number"):
+            self._validate(obs)
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_packets_submitted"] = 0.5
+        with self.assertRaisesRegex(RepoMeasurementError, "expected an integer"):
+            self._validate(obs)
+
+    def test_paired_rounds_lifecycle_and_workload_acceptance(self):
+        """20 rounds alternating, bootstrap interval, non-zero workload verification."""
+        computed = self._validate(self.valid_observation)
+        self.assertEqual(computed.get("repo_kfd_submit_overhead_status"), "passed")
+        self.assertGreaterEqual(computed.get("repo_throughput_ratio"), 0.99)
+        self.assertGreaterEqual(computed.get("repo_bootstrap_p95_lower"), 0.99)
+
+        obs = dict(self.valid_observation, repo_pairs=self.valid_observation["repo_pairs"][:19])
+        with self.assertRaisesRegex(RepoMeasurementError, "requires at least 20 complete paired rounds"):
+            self._validate(obs)
+
+        broken_pairs = copy.deepcopy(self.valid_observation["repo_pairs"])
+        broken_pairs[1]["repo_execution_order"] = ["baseline", "candidate"]
+        obs = dict(self.valid_observation, repo_pairs=broken_pairs)
+        with self.assertRaisesRegex(RepoMeasurementError, "order must alternate"):
+            self._validate(obs)
+
+        obs = copy.deepcopy(self.valid_observation)
+        obs["repo_pairs"][0]["repo_candidate_sample"]["repo_packets_submitted"] = 0
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
+            self._validate(obs)
+
+        low_obs = copy.deepcopy(self.valid_observation)
+        bad_artifacts = list(self.artifacts)
+        for pair in low_obs["repo_pairs"]:
+            pair["repo_candidate_sample"]["repo_submit_elapsed_ns"] = pair["repo_baseline_sample"]["repo_submit_elapsed_ns"] * 1.15
+            log_id = pair["repo_candidate_sample"]["repo_log_artifact_id"]
+            log_file = self.root / next(a for a in self.artifacts if a["repo_id"] == log_id)["repo_path"]
+            orig_text = log_file.read_text()
+            diag = json.loads(orig_text.split("MF_REPO_EXECUTION ")[1].strip())
+            diag["repo_ended_ns"] = diag["repo_started_ns"] + int(pair["repo_candidate_sample"]["repo_submit_elapsed_ns"])
+            diag["repo_submit_elapsed_ns"] = pair["repo_candidate_sample"]["repo_submit_elapsed_ns"]
+            log_file.write_text(f"benchmark execution\nMF_REPO_EXECUTION {json.dumps(diag)}\n")
+            bad_artifacts = [a if a["repo_id"] != log_id else repo_artifact_record(
+                self.root, log_file, a["repo_role"], log_id, check_id="kfd-submit-overhead", run_id=a["repo_run_id"]
+            ) for a in bad_artifacts]
+        with self.assertRaisesRegex(RepoMeasurementError, "below policy minimum"):
+            self._validate(low_obs, artifacts=bad_artifacts)
+
+    def test_missing_observation_rejected(self):
+        with self.assertRaisesRegex(RepoMeasurementError, "required observation kinds missing"):
+            self._validate(None)
+
+    def test_empty_observation_rejected(self):
+        with self.assertRaisesRegex(RepoMeasurementError, "non-empty object"):
+            self._validate({})
+
+    def test_failed_status_rejected(self):
+        obs = dict(self.valid_observation, repo_status="failed")
+        with self.assertRaisesRegex(RepoMeasurementError, "observation failed"):
+            self._validate(obs)
+
+    def test_lifecycle_cost_source_missing_rejected(self):
+        for cost in ("repo_initialization_source", "repo_device_completion_source", "repo_teardown_source"):
+            obs = dict(self.valid_observation)
+            obs.pop(cost)
+            obs["repo_lifecycle_sources"] = {}
+            with self.subTest(cost=cost), self.assertRaisesRegex(RepoMeasurementError, "cost measurement source must be declared"):
+                self._validate(obs)
+
+    def test_unverified_routes_rejected(self):
+        for route in ("repo_client_bridge_verified", "repo_daemon_caller_verified",
+                      "repo_native_direct_verified", "repo_producer_consumer_verified"):
+            obs = dict(self.valid_observation, **{route: False})
+            with self.subTest(route=route), self.assertRaisesRegex(RepoMeasurementError, "must be verified"):
+                self._validate(obs)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@ def repo_policy_digest(policy: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def repo_command_digest(command: Sequence[str]) -> str:
+    _require(isinstance(command, list) and bool(command) and all(isinstance(arg, str) and bool(arg) for arg in command),
+             "repo_command must be a non-empty list of strings")
+    return hashlib.sha256(json.dumps(list(command), separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def repo_artifact_record(root: Path, path: Path, role: str, artifact_id: str, *, check_id: str, run_id: str) -> dict:
     resolved = path.resolve()
     if not resolved.is_relative_to(root.resolve()) or not resolved.is_file():
@@ -95,18 +101,22 @@ REPO_BOOTSTRAP_SEED = 1729
 REPO_BOOTSTRAP_RESAMPLES = 10000
 
 
+def _percentile(values: Sequence[float], fraction: float) -> float:
+    _require(bool(values), "cannot calculate percentile of empty values")
+    sorted_vals = sorted(values)
+    position = (len(sorted_vals) - 1) * fraction
+    lower = int(position)
+    weight = position - lower
+    return sorted_vals[lower] * (1.0 - weight) + sorted_vals[min(lower + 1, len(sorted_vals) - 1)] * weight
+
+
 def _interval(rows, statistic):
     """Resample complete paired rounds; never independently shuffle backends."""
     generator = random.Random(REPO_BOOTSTRAP_SEED)
     count = len(rows)
     values = sorted(statistic([rows[generator.randrange(count)] for _ in range(count)])
                     for _ in range(REPO_BOOTSTRAP_RESAMPLES))
-    def quantile(fraction):
-        position = (len(values) - 1) * fraction
-        lower = int(position)
-        weight = position - lower
-        return values[lower] * (1 - weight) + values[min(lower + 1, len(values) - 1)] * weight
-    return {"repo_lower": quantile(0.025), "repo_upper": quantile(0.975),
+    return {"repo_lower": _percentile(values, 0.025), "repo_upper": _percentile(values, 0.975),
             "repo_confidence": 0.95, "repo_resamples": REPO_BOOTSTRAP_RESAMPLES,
             "repo_seed": REPO_BOOTSTRAP_SEED}
 
@@ -476,6 +486,367 @@ def _validate_bandwidth(kinds, policy, records, paths, binding):
             "repo_selection_ratios": ratios, "repo_selection_intervals": intervals}
 
 
+def _validate_kfd_submit_overhead(kinds: Mapping[str, Any], policy: Mapping[str, Any],
+                                   records: Mapping[str, Mapping[str, Any]], paths: Mapping[str, Path],
+                                   binding: Mapping[str, Any], *, root: Path | None = None) -> dict[str, Any]:
+    kfd_overhead = kinds["kfd-submit-overhead"]
+    _require(isinstance(kfd_overhead, dict) and bool(kfd_overhead), "kfd-submit-overhead observation must be a non-empty object")
+    _require(kfd_overhead.get("repo_status") == "passed", "kfd-submit-overhead observation failed")
+
+    hotpath_allocs = _integer(kfd_overhead.get("repo_hotpath_allocations"), "hotpath allocations", non_negative=True)
+    _require(hotpath_allocs == 0, f"steady hotpath allocations must be 0, observed {hotpath_allocs}")
+    hotpath_regs = _integer(kfd_overhead.get("repo_hotpath_registrations"), "hotpath registrations", non_negative=True)
+    _require(hotpath_regs == 0, f"steady hotpath registrations must be 0, observed {hotpath_regs}")
+    hotpath_copies = _integer(kfd_overhead.get("repo_hotpath_tensor_copy_bytes"), "hotpath tensor copy bytes", non_negative=True)
+    _require(hotpath_copies == 0, f"steady hotpath tensor copy bytes must be 0, observed {hotpath_copies}")
+    hotpath_waits = _integer(kfd_overhead.get("repo_hotpath_blocking_waits"), "hotpath blocking waits", non_negative=True)
+    _require(hotpath_waits == 0, f"steady hotpath blocking waits must be 0, observed {hotpath_waits}")
+    hotpath_syscalls = _integer(kfd_overhead.get("repo_hotpath_syscalls"), "hotpath syscalls", non_negative=True)
+    _require(hotpath_syscalls == 0, f"steady hotpath syscalls must be 0, observed {hotpath_syscalls}")
+
+    packets_written = _integer(kfd_overhead.get("repo_hotpath_packets_written"), "hotpath packets written", positive=True)
+    kernarg_written = _integer(kfd_overhead.get("repo_hotpath_kernarg_bytes_written"), "hotpath kernarg bytes written", positive=True)
+    pub_fences = _integer(kfd_overhead.get("repo_hotpath_publication_fences"), "hotpath publication fences", positive=True)
+
+    init_ns = _number(kfd_overhead.get("repo_initialization_elapsed_ns"), "initialization elapsed ns", positive=True)
+    comp_ns = _number(kfd_overhead.get("repo_device_completion_elapsed_ns"), "device completion elapsed ns", positive=True)
+    teardown_ns = _number(kfd_overhead.get("repo_teardown_elapsed_ns"), "teardown elapsed ns", positive=True)
+    bp_events = _integer(kfd_overhead.get("repo_capacity_backpressure_events"), "capacity backpressure events", non_negative=True)
+    cold_regs = _integer(kfd_overhead.get("repo_cold_registrations"), "cold registrations", non_negative=True)
+
+    lifecycle_sources = kfd_overhead.get("repo_lifecycle_sources")
+    if isinstance(lifecycle_sources, dict):
+        init_src = lifecycle_sources.get("init") or lifecycle_sources.get("initialization")
+        comp_src = lifecycle_sources.get("completion") or lifecycle_sources.get("device_completion")
+        teardown_src = lifecycle_sources.get("teardown")
+    else:
+        init_src = kfd_overhead.get("repo_initialization_source")
+        comp_src = kfd_overhead.get("repo_device_completion_source") or kfd_overhead.get("repo_completion_source")
+        teardown_src = kfd_overhead.get("repo_teardown_source")
+    _require(isinstance(init_src, str) and bool(init_src), "initialization cost measurement source must be declared")
+    _require(isinstance(comp_src, str) and bool(comp_src), "device completion cost measurement source must be declared")
+    _require(isinstance(teardown_src, str) and bool(teardown_src), "teardown cost measurement source must be declared")
+
+    _require(kfd_overhead.get("repo_client_bridge_verified") is True, "client bridge route must be verified")
+    _require(kfd_overhead.get("repo_daemon_caller_verified") is True, "daemon caller route must be verified")
+    _require(kfd_overhead.get("repo_native_direct_verified") is True, "native direct route must be verified")
+    _require(kfd_overhead.get("repo_producer_consumer_verified") is True, "producer-consumer pipeline must be verified")
+
+    pairs = kfd_overhead.get("repo_pairs")
+    min_pairs = policy.get("repo_min_paired_rounds", 20)
+    _require(isinstance(pairs, list) and len(pairs) >= min_pairs, f"requires at least {min_pairs} complete paired rounds")
+
+    required_command = policy.get("repo_required_command")
+    _require(isinstance(required_command, list) and bool(required_command)
+             and all(isinstance(arg, str) and bool(arg) for arg in required_command),
+             "policy missing valid repo_required_command")
+
+    benchmark_paths = {path.resolve() for identity, path in paths.items() if records[identity].get("repo_role") == "benchmark"}
+    _require(bool(benchmark_paths), "bound benchmark artifact is missing")
+
+    seen_sample_ids: set[str] = set()
+    seen_log_ids: set[str] = set()
+    expected_provenance: dict[str, str] = {}
+    expected_workload_meta: dict[str, Any] = {}
+    prev_sample_end_ns: int | None = None
+
+    candidate_packets_sum = 0
+    candidate_kernarg_sum = 0
+    candidate_fences_sum = 0
+
+    baselines: list[float] = []
+    candidates: list[float] = []
+
+    def validate_sample(sample: Mapping[str, Any], role: str, round_index: int) -> tuple[float, int, int, int]:
+        nonlocal prev_sample_end_ns
+        _require(isinstance(sample, dict), f"round {round_index} {role} sample missing or not an object")
+
+        sample_id = sample.get("repo_sample_id")
+        _require(isinstance(sample_id, str) and bool(sample_id), f"round {round_index} {role} missing repo_sample_id")
+        _require(sample_id not in seen_sample_ids, f"duplicate sample ID: {sample_id}")
+        seen_sample_ids.add(sample_id)
+
+        log_id = sample.get("repo_log_artifact_id")
+        _require(isinstance(log_id, str) and bool(log_id), f"round {round_index} {role} missing repo_log_artifact_id")
+        _require(log_id not in seen_log_ids, f"duplicate or reused log artifact ID: {log_id}")
+        seen_log_ids.add(log_id)
+
+        _require(log_id in paths and log_id in records, f"sample log artifact {log_id} not found in artifacts")
+        log_rec = records[log_id]
+        _require(log_rec.get("repo_role") in {"raw-result", "sample-log", "benchmark-log"},
+                 f"log artifact {log_id} has invalid role: {log_rec.get('repo_role')}")
+        _require(log_rec.get("repo_run_id") == binding["repo_run_id"],
+                 f"log artifact {log_id} run ID mismatch")
+
+        log_content = paths[log_id].read_text(errors="replace")
+        exec_matches = re.findall(r"^MF_REPO_EXECUTION (\{[^\n]+\})$", log_content, re.MULTILINE)
+        _require(len(exec_matches) == 1, f"log artifact {log_id} must have exactly one MF_REPO_EXECUTION")
+        execution = json.loads(exec_matches[0])
+        _require(isinstance(execution, dict), f"MF_REPO_EXECUTION in {log_id} must be an object")
+
+        exec_run_id = execution.get("repo_run_id")
+        _require(isinstance(exec_run_id, str) and bool(exec_run_id),
+                 f"raw log {log_id} missing repo_run_id")
+        _require(exec_run_id == binding["repo_run_id"],
+                 f"raw log {log_id} execution run ID ({exec_run_id}) mismatch with binding ({binding['repo_run_id']})")
+        exec_sample_id = execution.get("repo_sample_id")
+        _require(isinstance(exec_sample_id, str) and bool(exec_sample_id),
+                 f"raw log {log_id} missing repo_sample_id")
+        _require(exec_sample_id == sample_id,
+                 f"raw log {log_id} execution sample ID ({exec_sample_id}) mismatch with observation ({sample_id})")
+
+        _require(type(execution.get("repo_exit_code")) is int and execution["repo_exit_code"] == 0,
+                 f"execution exit code non-zero in {log_id}")
+        _require(execution.get("repo_timeout") is False, f"execution timed out in {log_id}")
+        _require(execution.get("repo_gpu_reset") is False, f"execution observed GPU reset in {log_id}")
+        _require(not execution.get("repo_has_error") and not execution.get("repo_stderr") and not execution.get("repo_error"),
+                 f"execution contains unexpected error in {log_id}")
+
+        command = execution.get("repo_command")
+        _require(isinstance(command, list) and bool(command) and all(isinstance(arg, str) and bool(arg) for arg in command),
+                 f"raw log {log_id} lacks actual repo_command")
+        _require(command == required_command,
+                 f"raw log {log_id} repo_command ({command}) contradicts policy repo_required_command ({required_command})")
+
+        if root is not None:
+            cmd_path = (root / command[0]).resolve()
+            _require(cmd_path.is_relative_to(root.resolve()) and cmd_path.is_file(),
+                     f"raw log {log_id} benchmark command path not found in workspace: {command[0]}")
+            _require(cmd_path in benchmark_paths,
+                     f"raw log {log_id} benchmark command {command[0]} differs from bound benchmark artifact")
+
+        recomputed_cmd_digest = repo_command_digest(command)
+        declared_cmd_digest = execution.get("repo_command_digest")
+        _require(isinstance(declared_cmd_digest, str) and bool(declared_cmd_digest),
+                 f"raw log {log_id} missing repo_command_digest")
+        _require(declared_cmd_digest == recomputed_cmd_digest,
+                 f"raw log {log_id} declared command digest ({declared_cmd_digest}) contradicts recomputed ({recomputed_cmd_digest})")
+
+        _require(execution.get("repo_environment_digest") == binding["repo_environment_digest"],
+                 f"environment digest mismatch in {log_id}")
+
+        for key in ("repo_backend_digest", "repo_client_digest", "repo_kernel_digest"):
+            digest = execution.get(key)
+            _require(isinstance(digest, str) and bool(digest), f"missing {key} in {log_id}")
+            if key not in expected_provenance:
+                expected_provenance[key] = digest
+            else:
+                _require(digest == expected_provenance[key],
+                         f"inconsistent {key} in {log_id}: expected {expected_provenance[key]}, got {digest}")
+
+        queue_depth = _integer(execution.get("repo_queue_depth"), f"queue depth in {log_id}", positive=True)
+        workload = execution.get("repo_workload")
+        _require(isinstance(workload, str) and bool(workload), f"missing workload in {log_id}")
+        completion = execution.get("repo_completion_semantics")
+        _require(isinstance(completion, str) and bool(completion), f"missing completion semantics in {log_id}")
+
+        if not expected_workload_meta:
+            expected_workload_meta["command_digest"] = recomputed_cmd_digest
+            expected_workload_meta["command"] = command
+            expected_workload_meta["queue_depth"] = queue_depth
+            expected_workload_meta["workload"] = workload
+            expected_workload_meta["completion"] = completion
+        else:
+            _require(recomputed_cmd_digest == expected_workload_meta["command_digest"],
+                     f"inconsistent repo_command_digest across samples in {log_id}")
+            _require(command == expected_workload_meta["command"],
+                     f"inconsistent repo_command across samples in {log_id}")
+            _require(queue_depth == expected_workload_meta["queue_depth"],
+                     f"inconsistent queue depth in {log_id}")
+            _require(workload == expected_workload_meta["workload"],
+                     f"inconsistent workload in {log_id}")
+            _require(completion == expected_workload_meta["completion"],
+                     f"inconsistent completion semantics in {log_id}")
+
+        start_ns = _integer(execution.get("repo_started_ns"), f"started ns in {log_id}", positive=True)
+        end_ns = _integer(execution.get("repo_ended_ns"), f"ended ns in {log_id}", positive=True)
+        _require(end_ns > start_ns, f"ended ns ({end_ns}) must be greater than started ns ({start_ns}) in {log_id}")
+        duration_ns = float(end_ns - start_ns)
+
+        _require("repo_submit_elapsed_ns" in execution and execution["repo_submit_elapsed_ns"] is not None,
+                 f"raw log {log_id} missing repo_submit_elapsed_ns")
+        raw_elapsed_ns = _number(execution["repo_submit_elapsed_ns"], f"raw log {log_id} submit elapsed ns", positive=True)
+        _require(math.isclose(raw_elapsed_ns, duration_ns, rel_tol=1e-5, abs_tol=1.0),
+                 f"raw log {log_id} submit elapsed ns contradicts started/ended duration")
+
+        if prev_sample_end_ns is not None:
+            _require(start_ns >= prev_sample_end_ns,
+                     f"execution timeline overlap: sample {log_id} started at {start_ns} before prior sample ended at {prev_sample_end_ns}")
+        prev_sample_end_ns = end_ns
+
+        raw_latencies = execution.get("repo_latencies_ns")
+        _require(isinstance(raw_latencies, list) and bool(raw_latencies),
+                 f"raw log {log_id} missing or empty repo_latencies_ns")
+        for lat in raw_latencies:
+            _number(lat, f"raw log {log_id} latency sample", positive=True)
+
+        if "repo_packets_submitted" in execution and execution["repo_packets_submitted"] is not None:
+            raw_packets = _integer(execution["repo_packets_submitted"], f"raw log {log_id} packets submitted", positive=True)
+            _require(len(raw_latencies) == raw_packets,
+                     f"raw log {log_id} latency count ({len(raw_latencies)}) differs from packets ({raw_packets})")
+        else:
+            raw_packets = len(raw_latencies)
+
+        recomputed_throughput = raw_packets / (raw_elapsed_ns * 1e-9)
+        comp_p50 = _percentile(raw_latencies, 0.50)
+        comp_p95 = _percentile(raw_latencies, 0.95)
+        comp_p99 = _percentile(raw_latencies, 0.99)
+        comp_max = max(raw_latencies)
+        _require(comp_p50 <= comp_p95 <= comp_p99 <= comp_max,
+                 f"recomputed quantiles violate monotonicity in {log_id}")
+
+        obs_packets = _integer(sample.get("repo_packets_submitted"), f"round {round_index} {role} packets submitted", positive=True)
+        _require(obs_packets == raw_packets,
+                 f"round {round_index} {role} observation packets ({obs_packets}) contradicts raw log ({raw_packets})")
+
+        obs_elapsed = _number(sample.get("repo_submit_elapsed_ns"), f"round {round_index} {role} submit elapsed ns", positive=True)
+        _require(math.isclose(obs_elapsed, raw_elapsed_ns, rel_tol=1e-6, abs_tol=1e-6),
+                 f"round {round_index} {role} observation elapsed ({obs_elapsed}) contradicts raw log ({raw_elapsed_ns})")
+
+        obs_latencies = sample.get("repo_latencies_ns")
+        if obs_latencies is not None:
+            _require(isinstance(obs_latencies, list), f"round {round_index} {role} repo_latencies_ns must be a list")
+            _require(len(obs_latencies) == len(raw_latencies),
+                     f"round {round_index} {role} observation latencies count ({len(obs_latencies)}) contradicts raw log ({len(raw_latencies)})")
+            for idx, (o_val, r_val) in enumerate(zip(obs_latencies, raw_latencies)):
+                _require(math.isclose(_number(o_val, f"obs latency {idx}"), r_val, rel_tol=1e-6, abs_tol=1e-6),
+                         f"round {round_index} {role} observation latency at {idx} ({o_val}) contradicts raw log ({r_val})")
+
+        dec_p50 = sample.get("repo_p50_submit_ns")
+        dec_p95 = sample.get("repo_p95_submit_ns")
+        dec_p99 = sample.get("repo_p99_submit_ns")
+        dec_max = sample.get("repo_max_submit_ns")
+        if dec_p50 is not None and dec_max is not None:
+            _require(_number(dec_p50, "p50") <= _number(dec_max, "max"), f"declared p50 exceeds max in round {round_index}")
+        if dec_p50 is not None and dec_p95 is not None:
+            _require(_number(dec_p50, "p50") <= _number(dec_p95, "p95"), f"declared p50 exceeds p95 in round {round_index}")
+        if dec_p95 is not None and dec_p99 is not None:
+            _require(_number(dec_p95, "p95") <= _number(dec_p99, "p99"), f"declared p95 exceeds p99 in round {round_index}")
+        if dec_p99 is not None and dec_max is not None:
+            _require(_number(dec_p99, "p99") <= _number(dec_max, "max"), f"declared p99 exceeds max in round {round_index}")
+
+        for q_name, dec_val, c_val in (
+            ("p50", dec_p50, comp_p50),
+            ("p95", dec_p95, comp_p95),
+            ("p99", dec_p99, comp_p99),
+            ("max", dec_max, comp_max),
+        ):
+            if dec_val is not None:
+                dec_num = _number(dec_val, f"declared {q_name}", positive=True)
+                _require(math.isclose(dec_num, c_val, rel_tol=1e-6, abs_tol=1e-6),
+                         f"round {round_index} {role} declared {q_name} ({dec_num}) contradicts recomputed ({c_val})")
+
+
+        for counter in ("repo_hotpath_allocations", "repo_hotpath_registrations",
+                        "repo_hotpath_tensor_copy_bytes", "repo_hotpath_blocking_waits",
+                        "repo_hotpath_syscalls"):
+            log_c_val = _integer(execution.get(counter), f"raw log {log_id} {counter}", non_negative=True)
+            _require(log_c_val == 0, f"raw log {log_id} {counter} must be 0, observed {log_c_val}")
+
+            obs_c_val = _integer(sample.get(counter), f"round {round_index} {role} observation {counter}", non_negative=True)
+            _require(obs_c_val == log_c_val,
+                     f"round {round_index} {role} observation {counter} ({obs_c_val}) contradicts raw log ({log_c_val})")
+            _require(obs_c_val == 0, f"round {round_index} {role} {counter} must be 0, observed {obs_c_val}")
+
+        log_packets = _integer(execution.get("repo_hotpath_packets_written", raw_packets),
+                               f"raw log {log_id} hotpath packets written", positive=True)
+        _require(log_packets == raw_packets,
+                 f"raw log {log_id} hotpath packets written ({log_packets}) differs from packets submitted ({raw_packets})")
+        log_fences = _integer(execution.get("repo_hotpath_publication_fences"),
+                              f"raw log {log_id} hotpath publication fences", positive=True)
+        log_kernarg = _integer(execution.get("repo_hotpath_kernarg_bytes_written"),
+                               f"raw log {log_id} hotpath kernarg bytes written", positive=True)
+
+        obs_hotpath_pkts = _integer(sample.get("repo_hotpath_packets_written"),
+                                    f"round {round_index} {role} observation hotpath packets written", positive=True)
+        _require(obs_hotpath_pkts == log_packets,
+                 f"round {round_index} {role} observation hotpath packets ({obs_hotpath_pkts}) contradicts raw log ({log_packets})")
+
+        obs_fences = _integer(sample.get("repo_hotpath_publication_fences"),
+                              f"round {round_index} {role} observation publication fences", positive=True)
+        _require(obs_fences == log_fences,
+                 f"round {round_index} {role} observation publication fences ({obs_fences}) contradicts raw log ({log_fences})")
+
+        obs_kernarg = _integer(sample.get("repo_hotpath_kernarg_bytes_written"),
+                               f"round {round_index} {role} observation kernarg bytes written", positive=True)
+        _require(obs_kernarg == log_kernarg,
+                 f"round {round_index} {role} observation kernarg bytes ({obs_kernarg}) contradicts raw log ({log_kernarg})")
+
+        return recomputed_throughput, raw_packets, log_fences, log_kernarg
+
+    for index, pair in enumerate(pairs):
+        _require(isinstance(pair, dict), f"paired round {index} must be an object")
+        _require(pair.get("repo_round_id") == index, f"paired round id mismatch at index {index}")
+        order = pair.get("repo_execution_order")
+        _require(isinstance(order, list) and len(order) == 2 and set(order) == {"baseline", "candidate"},
+                 f"paired round {index} execution order must contain baseline and candidate")
+        expected_first = "baseline" if index % 2 == 0 else "candidate"
+        _require(order[0] == expected_first, f"paired round {index} order must alternate, expected first {expected_first}")
+
+        base_sample = pair.get("repo_baseline_sample")
+        cand_sample = pair.get("repo_candidate_sample")
+
+        if order[0] == "baseline":
+            base_thru, base_pkts, base_fences, base_kernarg = validate_sample(base_sample, "baseline", index)
+            cand_thru, cand_pkts, cand_fences, cand_kernarg = validate_sample(cand_sample, "candidate", index)
+        else:
+            cand_thru, cand_pkts, cand_fences, cand_kernarg = validate_sample(cand_sample, "candidate", index)
+            base_thru, base_pkts, base_fences, base_kernarg = validate_sample(base_sample, "baseline", index)
+
+        _require(base_pkts == cand_pkts,
+                 f"round {index} candidate workload ({cand_pkts}) differs from baseline ({base_pkts})")
+
+        baselines.append(base_thru)
+        candidates.append(cand_thru)
+
+        candidate_packets_sum += cand_pkts
+        candidate_fences_sum += cand_fences
+        candidate_kernarg_sum += cand_kernarg
+
+    _require(candidate_packets_sum == packets_written,
+             f"sum of candidate packets ({candidate_packets_sum}) differs from top-level repo_hotpath_packets_written ({packets_written})")
+    _require(candidate_fences_sum == pub_fences,
+             f"sum of candidate publication fences ({candidate_fences_sum}) differs from top-level repo_hotpath_publication_fences ({pub_fences})")
+    _require(candidate_kernarg_sum == kernarg_written,
+             f"sum of candidate kernarg bytes ({candidate_kernarg_sum}) differs from top-level repo_hotpath_kernarg_bytes_written ({kernarg_written})")
+
+    warmup = kfd_overhead.get("repo_warmup_round")
+    _require(isinstance(warmup, dict), "warmup round is missing")
+    _number(warmup.get("repo_baseline_submit_elapsed_ns"), "warmup baseline elapsed ns", positive=True)
+    _number(warmup.get("repo_candidate_submit_elapsed_ns"), "warmup candidate elapsed ns", positive=True)
+
+    ratio = statistics.median(candidates) / statistics.median(baselines)
+    interval = _interval(list(zip(baselines, candidates)),
+                         lambda rows: statistics.median(r[1] for r in rows) / statistics.median(r[0] for r in rows))
+    min_ratio = policy.get("repo_min_throughput_ratio", 0.99)
+    _accept_ratio(ratio, interval, min_ratio, "kfd submit throughput")
+
+    return {
+        "repo_kfd_submit_overhead_status": "passed",
+        "repo_hotpath_allocations": 0,
+        "repo_hotpath_registrations": 0,
+        "repo_hotpath_tensor_copy_bytes": 0,
+        "repo_hotpath_blocking_waits": 0,
+        "repo_hotpath_syscalls": 0,
+        "repo_hotpath_packets_written": packets_written,
+        "repo_hotpath_kernarg_bytes_written": kernarg_written,
+        "repo_hotpath_publication_fences": pub_fences,
+        "repo_initialization_elapsed_ns": init_ns,
+        "repo_device_completion_elapsed_ns": comp_ns,
+        "repo_teardown_elapsed_ns": teardown_ns,
+        "repo_capacity_backpressure_events": bp_events,
+        "repo_cold_registrations": cold_regs,
+        "repo_client_bridge_verified": True,
+        "repo_daemon_caller_verified": True,
+        "repo_native_direct_verified": True,
+        "repo_producer_consumer_verified": True,
+        "repo_throughput_ratio": ratio,
+        "repo_throughput_interval": interval,
+        "repo_bootstrap_p95_lower": interval["repo_lower"],
+    }
+
+
+
 def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Mapping], measurements: Sequence[Mapping],
                                *, expected_head: str | None = None, expected_environment: str | None = None,
                                policy_root: Path | None = None, expected_run: str | None = None) -> dict:
@@ -790,6 +1161,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             repo_kernarg_wrap_events=kfd["repo_kernarg_wrap_events"],
             repo_completed_dispatches=kfd["repo_completed_dispatches"],
         )
+    if "kfd-submit-overhead" in kinds:
+        computed.update(_validate_kfd_submit_overhead(kinds, policy, records, paths, relevant[0], root=root))
     if check_id == "memory-bandwidth":
         computed.update(_validate_bandwidth(kinds, policy, records, paths, relevant[0]))
     for measurement in relevant:
@@ -802,4 +1175,4 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
     return computed
 
 
-__all__ = ["RepoMeasurementError", "repo_file_digest", "repo_policy_digest", "repo_artifact_record", "repo_validate_measurements", "repo_configuration_order", "repo_serving_workload"]
+__all__ = ["RepoMeasurementError", "repo_file_digest", "repo_policy_digest", "repo_command_digest", "repo_artifact_record", "repo_validate_measurements", "repo_configuration_order", "repo_serving_workload", "_percentile"]

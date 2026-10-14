@@ -275,6 +275,26 @@
       ]
     },
     {
+      "repo_check_id": "kfd-submit-overhead",
+      "repo_contract_version": 1,
+      "repo_required_roles": [
+        "benchmark"
+      ],
+      "repo_required_tests": [
+        "metaflux.kfd-submit-overhead.benchmark"
+      ],
+      "repo_required_kinds": [
+        "kfd-submit-overhead"
+      ],
+      "repo_required_command": [
+        "benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark",
+        "--workload",
+        "kfd_submit_overhead_1000"
+      ],
+      "repo_min_throughput_ratio": 0.99,
+      "repo_min_paired_rounds": 20
+    },
+    {
       "repo_check_id": "memory-bandwidth",
       "repo_contract_version": 4,
       "repo_required_roles": [
