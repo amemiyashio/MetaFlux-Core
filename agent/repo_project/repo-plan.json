@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 427,
+  "repo_plan_revision": 444,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -157,7 +157,7 @@
         "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
       "repo_validation_revision": 3
@@ -592,6 +592,16 @@
         {
           "repo_argv": [
             "cmake",
+            "--preset",
+            "release"
+          ],
+          "repo_id": "kfd-repair-release-configure",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "cmake",
             "--build",
             "--preset",
             "release"
@@ -602,17 +612,15 @@
         },
         {
           "repo_argv": [
-            "python3",
-            "-B",
-            "agent/repo_entry/repo_checkctl.py",
-            "--repo-check-id",
-            "kfd-driver-repair",
-            "--repo-preset",
-            "release"
+            "ctest",
+            "--preset",
+            "release",
+            "--tests-regex",
+            "kfd-driver-repair"
           ],
           "repo_id": "kfd-repair-release-test",
           "repo_optional": false,
-          "repo_timeout_seconds": 7200
+          "repo_timeout_seconds": 1800
         },
         {
           "repo_argv": [
@@ -664,10 +672,10 @@
         "agent/repo_project/repo-risk-profiles.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Repair KFD reservation ordering, failed teardown and kernarg bounds with verified binaries",
-      "repo_validation_revision": 16
+      "repo_validation_revision": 17
     },
     {
       "repo_acceptance": [
