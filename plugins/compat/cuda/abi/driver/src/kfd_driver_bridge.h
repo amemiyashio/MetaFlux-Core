@@ -80,6 +80,14 @@ typedef void (*mf_kfd_bridge_shutdown_wait_hook_t)(void* user_data);
 void mf_kfd_bridge_set_test_shutdown_wait_hook(mf_kfd_bridge_shutdown_wait_hook_t hook, void* user_data);
 int mf_kfd_bridge_is_shutdown_waiting(void);
 
+typedef void (*mf_kfd_sync_pause_hook_t)(void* user_data);
+void mf_kfd_bridge_set_test_sync_pause_hook(mf_kfd_sync_pause_hook_t hook, void* user_data);
+uint32_t mf_kfd_bridge_active_syncs(void);
+
+typedef void (*mf_kfd_init_pause_hook_t)(void* user_data);
+void mf_kfd_bridge_set_test_init_pause_hook(mf_kfd_init_pause_hook_t hook, void* user_data);
+int mf_kfd_bridge_is_initializing(void);
+
 void mf_kfd_bridge_inject_queue_destroy_failure(int enable);
 void mf_kfd_bridge_inject_sync_failure(int enable);
 void mf_kfd_bridge_set_producer_drain_timeout_ms(uint32_t ms);

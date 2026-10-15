@@ -1203,6 +1203,58 @@ static void test_shutdown_wait_cb(void* user_data) {
   pthread_mutex_unlock(&hs->mutex);
 }
 
+struct SyncPauseArgs {
+  atomic_int pause_active;
+  atomic_int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_sync_pause_cb(void* user_data) {
+  struct SyncPauseArgs* args = (struct SyncPauseArgs*)user_data;
+  if (!args) return;
+  if (!atomic_load_explicit(&args->pause_active, memory_order_acquire)) return;
+  pthread_mutex_lock(&args->mutex);
+  atomic_store_explicit(&args->entered, 1, memory_order_release);
+  pthread_cond_broadcast(&args->cond);
+  while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+    pthread_cond_wait(&args->cond, &args->mutex);
+  }
+  pthread_mutex_unlock(&args->mutex);
+}
+
+static void* sync_runner_thread(void* arg) {
+  int* out_rc = (int*)arg;
+  *out_rc = mf_kfd_bridge_sync();
+  return NULL;
+}
+
+struct InitPauseArgs {
+  atomic_int pause_active;
+  atomic_int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_init_pause_cb(void* user_data) {
+  struct InitPauseArgs* args = (struct InitPauseArgs*)user_data;
+  if (!args) return;
+  if (!atomic_load_explicit(&args->pause_active, memory_order_acquire)) return;
+  pthread_mutex_lock(&args->mutex);
+  atomic_store_explicit(&args->entered, 1, memory_order_release);
+  pthread_cond_broadcast(&args->cond);
+  while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+    pthread_cond_wait(&args->cond, &args->mutex);
+  }
+  pthread_mutex_unlock(&args->mutex);
+}
+
+static void* init_runner_thread(void* arg) {
+  int* out_rc = (int*)arg;
+  *out_rc = mf_kfd_bridge_init();
+  return NULL;
+}
+
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   printf("[TEST 13] Shutdown lifecycle: drain in-flight dispatches and handle wedged/sync failure...\n");
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
@@ -1535,6 +1587,264 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     /* Clean shutdown */
     int post_shut_rc = mf_kfd_bridge_shutdown();
     MF_CHECK(post_shut_rc == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+  }
+
+  /* Part H: Sync vs Shutdown Lifetime Race:
+   * Pause sync after entry, concurrently initiate shutdown.
+   * Verify shutdown drains in-flight syncs without zero-capacity modulo or invalid signal access,
+   * resources are retained while sync is in-flight, clean reclamation on completion,
+   * and clean compute in subsequent fresh session. */
+  for (int iter = 0; iter < 2; ++iter) {
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+    kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(kernel != 0);
+
+    void* h_cpu = NULL;
+    uint64_t h_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &h_cpu, &h_va) == 0);
+
+    struct SyncPauseArgs h_sync_args;
+    atomic_init(&h_sync_args.pause_active, 1);
+    atomic_init(&h_sync_args.entered, 0);
+    pthread_mutex_init(&h_sync_args.mutex, NULL);
+    pthread_cond_init(&h_sync_args.cond, NULL);
+    mf_kfd_bridge_set_test_sync_pause_hook(test_sync_pause_cb, &h_sync_args);
+
+    struct ShutdownWaitHandshake h_shut_hs;
+    atomic_init(&h_shut_hs.entered, 0);
+    pthread_mutex_init(&h_shut_hs.mutex, NULL);
+    pthread_cond_init(&h_shut_hs.cond, NULL);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &h_shut_hs);
+
+    /* Launch an async dispatch */
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } h_kargs = {h_va, 0x11223344U + (uint32_t)iter, 1U};
+    uint64_t h_id = mf_kfd_bridge_launch_kernel(
+        kernel, &h_kargs, sizeof(h_kargs),
+        1, 1, 1, 1, 1, 1, 0, 0 /* async */);
+    MF_CHECK(h_id > 0);
+
+    /* Start sync in background thread */
+    int h_sync_rc = -999;
+    pthread_t th_sync_h;
+    MF_CHECK(pthread_create(&th_sync_h, NULL, sync_runner_thread, &h_sync_rc) == 0);
+
+    /* Wait for sync to reach pause callback */
+    pthread_mutex_lock(&h_sync_args.mutex);
+    while (!atomic_load_explicit(&h_sync_args.entered, memory_order_acquire)) {
+      pthread_cond_wait(&h_sync_args.cond, &h_sync_args.mutex);
+    }
+    pthread_mutex_unlock(&h_sync_args.mutex);
+    MF_CHECK(mf_kfd_bridge_active_syncs() >= 1);
+
+    /* Now concurrently start shutdown */
+    int h_shut_rc = -999;
+    pthread_t th_shut_h;
+    MF_CHECK(pthread_create(&th_shut_h, NULL, shutdown_runner_thread, &h_shut_rc) == 0);
+
+    /* Wait for shutdown to reach drain wait */
+    pthread_mutex_lock(&h_shut_hs.mutex);
+    while (!atomic_load_explicit(&h_shut_hs.entered, memory_order_acquire)) {
+      pthread_cond_wait(&h_shut_hs.cond, &h_shut_hs.mutex);
+    }
+    pthread_mutex_unlock(&h_shut_hs.mutex);
+
+    /* Assert shutdown is waiting for sync to drain */
+    MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 1);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+    MF_CHECK(mf_kfd_bridge_signal_pool_capacity() > 0);
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+
+    /* Resume the paused sync */
+    pthread_mutex_lock(&h_sync_args.mutex);
+    atomic_store_explicit(&h_sync_args.pause_active, 0, memory_order_release);
+    pthread_cond_broadcast(&h_sync_args.cond);
+    pthread_mutex_unlock(&h_sync_args.mutex);
+
+    /* Sync thread must finish cleanly */
+    pthread_join(th_sync_h, NULL);
+    MF_CHECK(h_sync_rc == 0);
+    MF_CHECK(mf_kfd_bridge_active_syncs() == 0);
+
+    /* Shutdown thread must finish cleanly with full resource reclamation */
+    pthread_join(th_shut_h, NULL);
+    MF_CHECK(h_shut_rc == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+    MF_CHECK(mf_kfd_bridge_is_active() == 0);
+
+    mf_kfd_bridge_set_test_sync_pause_hook(NULL, NULL);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
+    pthread_mutex_destroy(&h_sync_args.mutex);
+    pthread_cond_destroy(&h_sync_args.cond);
+    pthread_mutex_destroy(&h_shut_hs.mutex);
+    pthread_cond_destroy(&h_shut_hs.cond);
+
+    /* Clean fresh session re-initialization and compute check */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t fresh_k = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_k == 0) fresh_k = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_k != 0);
+
+    void* fresh_cpu = NULL;
+    uint64_t fresh_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpu, &fresh_va) == 0);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } fresh_kargs = {fresh_va, 0xBEEFCAFEU, 1U};
+    uint64_t fresh_id = mf_kfd_bridge_launch_kernel(
+        fresh_k, &fresh_kargs, sizeof(fresh_kargs),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_id > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_p = (volatile uint32_t*)fresh_cpu;
+    MF_CHECK(fresh_p[0] == 0xBEEFCAFEU);
+
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+  }
+
+  /* Part I: Init vs Producer Count Race:
+   * 1. Paused init rejects concurrent launch without counter increment/underflow and rejects concurrent init.
+   * 2. Active session with paused producer rejects init; after producer finishes, re-init succeeds.
+   * 3. Repeated iterations ensure counter remains strictly non-negative and fresh compute passes. */
+  for (int iter = 0; iter < 2; ++iter) {
+    MF_CHECK(mf_kfd_bridge_is_active() == 0);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    /* Case 1: Paused init */
+    struct InitPauseArgs i_init_args;
+    atomic_init(&i_init_args.pause_active, 1);
+    atomic_init(&i_init_args.entered, 0);
+    pthread_mutex_init(&i_init_args.mutex, NULL);
+    pthread_cond_init(&i_init_args.cond, NULL);
+    mf_kfd_bridge_set_test_init_pause_hook(test_init_pause_cb, &i_init_args);
+
+    int i_init_rc = -999;
+    pthread_t th_init_i;
+    MF_CHECK(pthread_create(&th_init_i, NULL, init_runner_thread, &i_init_rc) == 0);
+
+    pthread_mutex_lock(&i_init_args.mutex);
+    while (!atomic_load_explicit(&i_init_args.entered, memory_order_acquire)) {
+      pthread_cond_wait(&i_init_args.cond, &i_init_args.mutex);
+    }
+    pthread_mutex_unlock(&i_init_args.mutex);
+
+    MF_CHECK(mf_kfd_bridge_is_initializing() == 1);
+
+    /* Concurrent init must be rejected */
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+
+    /* Concurrent launch must be rejected without touching active_producers */
+    uint64_t rej_launch = mf_kfd_bridge_launch_kernel(
+        0x1000, NULL, 0, 1, 1, 1, 1, 1, 1, 0, 0);
+    MF_CHECK(rej_launch == 0);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    /* Resume init */
+    pthread_mutex_lock(&i_init_args.mutex);
+    atomic_store_explicit(&i_init_args.pause_active, 0, memory_order_release);
+    pthread_cond_broadcast(&i_init_args.cond);
+    pthread_mutex_unlock(&i_init_args.mutex);
+
+    pthread_join(th_init_i, NULL);
+    MF_CHECK(i_init_rc == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    MF_CHECK(mf_kfd_bridge_is_initializing() == 0);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    mf_kfd_bridge_set_test_init_pause_hook(NULL, NULL);
+    pthread_mutex_destroy(&i_init_args.mutex);
+    pthread_cond_destroy(&i_init_args.cond);
+
+    /* Case 2: Reverse race - paused producer vs concurrent init */
+    kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(kernel != 0);
+
+    void* i_cpu = NULL;
+    uint64_t i_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &i_cpu, &i_va) == 0);
+
+    struct ProducerShutdownPauseArgs i_prod_pause;
+    atomic_init(&i_prod_pause.pause_active, 1);
+    atomic_init(&i_prod_pause.entered, 0);
+    pthread_mutex_init(&i_prod_pause.mutex, NULL);
+    pthread_cond_init(&i_prod_pause.cond, NULL);
+    mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &i_prod_pause);
+
+    struct LaunchWorkerArgs i_worker_args = {kernel, i_va, 0};
+    pthread_t th_prod_i;
+    MF_CHECK(pthread_create(&th_prod_i, NULL, launch_single_worker, &i_worker_args) == 0);
+
+    pthread_mutex_lock(&i_prod_pause.mutex);
+    while (!atomic_load_explicit(&i_prod_pause.entered, memory_order_acquire)) {
+      pthread_cond_wait(&i_prod_pause.cond, &i_prod_pause.mutex);
+    }
+    pthread_mutex_unlock(&i_prod_pause.mutex);
+    MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+    /* init() must be rejected while producer is paused inside launch_kernel */
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+
+    /* Resume producer and wait for it to complete */
+    pthread_mutex_lock(&i_prod_pause.mutex);
+    atomic_store_explicit(&i_prod_pause.pause_active, 0, memory_order_release);
+    pthread_cond_broadcast(&i_prod_pause.cond);
+    pthread_mutex_unlock(&i_prod_pause.mutex);
+
+    pthread_join(th_prod_i, NULL);
+    MF_CHECK(i_worker_args.dispatch_id > 0);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
+    pthread_mutex_destroy(&i_prod_pause.mutex);
+    pthread_cond_destroy(&i_prod_pause.cond);
+
+    /* Clean shutdown */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+    MF_CHECK(mf_kfd_bridge_is_active() == 0);
+
+    /* Fresh session re-initialization and compute check */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t fresh_ki = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_ki == 0) fresh_ki = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_ki != 0);
+
+    void* fresh_cpui = NULL;
+    uint64_t fresh_vai = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpui, &fresh_vai) == 0);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } fresh_kargsi = {fresh_vai, 0xCAFEBABE, 1U};
+    uint64_t fresh_idi = mf_kfd_bridge_launch_kernel(
+        fresh_ki, &fresh_kargsi, sizeof(fresh_kargsi),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_idi > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_pi = (volatile uint32_t*)fresh_cpui;
+    MF_CHECK(fresh_pi[0] == 0xCAFEBABE);
+
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
   }
 
