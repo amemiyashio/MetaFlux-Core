@@ -1127,6 +1127,35 @@ static void test_controlled_signal_reuse_window(void) {
          (unsigned)pool_size);
 }
 
+struct ConcurrentShutdownWorkerArgs {
+  uint64_t kernel;
+  uint64_t gpu_va;
+  atomic_int stop;
+};
+
+static void* concurrent_shutdown_worker(void* arg) {
+  struct ConcurrentShutdownWorkerArgs* a = (struct ConcurrentShutdownWorkerArgs*)arg;
+  uint32_t count = 0;
+  while (!atomic_load_explicit(&a->stop, memory_order_relaxed)) {
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } kargs;
+    kargs.dst = a->gpu_va;
+    kargs.val = 0x55AA0000U | (count & 0xFFFF);
+    kargs.count = 256U;
+    (void)mf_kfd_bridge_launch_kernel(
+        a->kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0 /* async */);
+    count++;
+    if ((count & 0x1F) == 0) {
+      sched_yield();
+    }
+  }
+  return NULL;
+}
+
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   printf("[TEST 13] Shutdown lifecycle: drain in-flight dispatches and handle wedged/sync failure...\n");
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
@@ -1140,7 +1169,8 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   uint64_t gpu_va = 0;
   MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
 
-  /* Part A: Launch 16 async dispatches, then immediately call shutdown while dispatches are in flight */
+  /* Part A: Launch 16 async dispatches, then call shutdown while dispatches are in flight.
+   * GPU drains cleanly, so resources must be reclaimed. */
   for (uint32_t i = 0; i < 16; ++i) {
     struct {
       uint64_t dst;
@@ -1156,27 +1186,295 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(id > 0);
   }
 
-  /* Shutdown must cleanly drain the in-flight work before releasing resources */
   mf_kfd_bridge_shutdown();
   MF_CHECK(mf_kfd_bridge_is_active() == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
   /* Re-initialize bridge */
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
-  /* Part B: Test shutdown when queue is already wedged */
+  /* Part B: Test shutdown when queue is already wedged / sync fails.
+   * In-flight work cannot be verified complete: resources MUST be retained, not reclaimed. */
   mf_kfd_bridge_inject_wedged_for_test();
   MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
-  /* Shutdown must not hang or crash when wedged */
   mf_kfd_bridge_shutdown();
   MF_CHECK(mf_kfd_bridge_is_active() == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+
+  /* Re-initialize for Part C */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  /* Part C: Concurrent producers and concurrent shutdown */
+  void* conc_cpu = NULL;
+  uint64_t conc_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(4096, &conc_cpu, &conc_va) == 0);
+  struct ConcurrentShutdownWorkerArgs conc_args = {kernel, conc_va, 0};
+  pthread_t conc_threads[4];
+  for (int t = 0; t < 4; ++t) {
+    MF_CHECK(pthread_create(&conc_threads[t], NULL, concurrent_shutdown_worker, &conc_args) == 0);
+  }
+  usleep(5000); /* Let producers run */
+  mf_kfd_bridge_shutdown();
+  atomic_store_explicit(&conc_args.stop, 1, memory_order_relaxed);
+  for (int t = 0; t < 4; ++t) {
+    pthread_join(conc_threads[t], NULL);
+  }
+  MF_CHECK(mf_kfd_bridge_is_active() == 0);
+  MF_CHECK(mf_kfd_bridge_active_producers() == 0);
 
   /* Re-initialize for rest of run */
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
-  printf("  -> PASS: Shutdown with in-flight dispatches and wedged queue drained and cleaned up safely\n");
+  printf("  -> PASS: Shutdown lifecycle: active producer drain, clean resource reclamation, wedged safety, and concurrent teardown validated\n");
+}
+
+struct PostQueuePauseArgs {
+  uint64_t target_index;
+  atomic_int pause_active;
+  atomic_int paused_observed;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_post_queue_reserve_callback(uint64_t queue_index, void* user_data) {
+  struct PostQueuePauseArgs* args = (struct PostQueuePauseArgs*)user_data;
+  if (!args) return;
+  if (queue_index == args->target_index && atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+    pthread_mutex_lock(&args->mutex);
+    atomic_store_explicit(&args->paused_observed, 1, memory_order_release);
+    pthread_cond_broadcast(&args->cond);
+    while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+      pthread_cond_wait(&args->cond, &args->mutex);
+    }
+    pthread_mutex_unlock(&args->mutex);
+  }
+}
+
+struct ProducerBRunnerArgs {
+  uint64_t kernel;
+  uint64_t gpu_va;
+  uint32_t pool_size;
+  atomic_int submitted_count;
+};
+
+static void* producer_b_runner(void* arg) {
+  struct ProducerBRunnerArgs* b = (struct ProducerBRunnerArgs*)arg;
+  for (uint32_t i = 1; i <= b->pool_size; ++i) {
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } kargs;
+    kargs.dst = b->gpu_va + (uint64_t)i * 256U * sizeof(uint32_t);
+    kargs.val = 0xBB000000U | i;
+    kargs.count = 256U;
+    uint64_t id = mf_kfd_bridge_launch_kernel(
+        b->kernel, &kargs, sizeof(kargs),
+        256, 1, 1, 256, 1, 1, 0, 0 /* async */);
+    MF_CHECK(id > 0);
+    atomic_fetch_add_explicit(&b->submitted_count, 1, memory_order_release);
+  }
+  return NULL;
+}
+
+static void test_queue_reservation_and_signal_ticket_order(void) {
+  printf("[TEST 15] Queue reservation and completion-signal ownership order (Producer A pause, Producer B full generation, resume A)...\n");
+  mf_kfd_bridge_shutdown();
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
+
+  const uint32_t pool_size = mf_kfd_bridge_signal_pool_capacity();
+  MF_CHECK(pool_size >= 64);
+
+  const size_t total_dispatches = (size_t)pool_size + 1;
+  const size_t buf_bytes = total_dispatches * 256 * sizeof(uint32_t);
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
+  memset(cpu_buf, 0, buf_bytes);
+
+  struct PostQueuePauseArgs pause_args;
+  pause_args.target_index = 0;
+  atomic_init(&pause_args.pause_active, 1);
+  atomic_init(&pause_args.paused_observed, 0);
+  pthread_mutex_init(&pause_args.mutex, NULL);
+  pthread_cond_init(&pause_args.cond, NULL);
+
+  mf_kfd_bridge_set_test_post_queue_reserve_hook(test_post_queue_reserve_callback, &pause_args);
+
+  /* Producer A worker launches dispatch 0 (at queue index 0) and pauses after queue reservation */
+  struct LaunchWorkerArgs worker_a = {kernel, gpu_va, 0};
+  pthread_t th_a;
+  MF_CHECK(pthread_create(&th_a, NULL, launch_single_worker, &worker_a) == 0);
+
+  /* Main thread waits until Producer A has occupied queue index 0 and entered pause */
+  pthread_mutex_lock(&pause_args.mutex);
+  while (!atomic_load_explicit(&pause_args.paused_observed, memory_order_acquire)) {
+    pthread_cond_wait(&pause_args.cond, &pause_args.mutex);
+  }
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  /* Producer B submits a full signal-pool generation (pool_size dispatches: dispatches 1 .. pool_size) */
+  struct ProducerBRunnerArgs b_args = {kernel, gpu_va, pool_size, 0};
+  pthread_t th_b;
+  MF_CHECK(pthread_create(&th_b, NULL, producer_b_runner, &b_args) == 0);
+
+  /* Wait until Producer B has submitted at least pool_size - 1 dispatches */
+  while (atomic_load_explicit(&b_args.submitted_count, memory_order_acquire) < (int)(pool_size - 1)) {
+    usleep(1000);
+  }
+  usleep(10000); /* Brief settling period */
+
+  /* Resume Producer A */
+  pthread_mutex_lock(&pause_args.mutex);
+  atomic_store_explicit(&pause_args.pause_active, 0, memory_order_release);
+  pthread_cond_broadcast(&pause_args.cond);
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  /* Both threads must complete cleanly without circular wait or wedged queue */
+  pthread_join(th_a, NULL);
+  pthread_join(th_b, NULL);
+
+  mf_kfd_bridge_set_test_post_queue_reserve_hook(NULL, NULL);
+  pthread_mutex_destroy(&pause_args.mutex);
+  pthread_cond_destroy(&pause_args.cond);
+
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* Verify per-dispatch independent outputs */
+  volatile uint32_t* results = (volatile uint32_t*)cpu_buf;
+  /* Producer A output at index 0 (val = 0x11223344 from launch_single_worker) */
+  MF_CHECK(results[0] == 0x11223344U);
+  MF_CHECK(results[255] == 0x11223344U);
+
+  /* Producer B outputs at indices 1 .. pool_size */
+  for (uint32_t i = 1; i <= pool_size; ++i) {
+    uint32_t expected = 0xBB000000U | i;
+    MF_CHECK(results[i * 256] == expected);
+    MF_CHECK(results[i * 256 + 255] == expected);
+  }
+
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, buf_bytes) == 0);
+  printf("  -> PASS: Queue reservation & signal ticket order verified: Producer A and B completed without circular wait or wedged queue across %u unique outputs\n",
+         (unsigned)total_dispatches);
+}
+
+static void test_kernarg_boundary_validation(void) {
+  printf("[TEST 16] Kernarg boundary rejection, overflow protection, and unchanged-state canary verification...\n");
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+
+  uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
+
+  const uint64_t initial_offset = mf_kfd_bridge_current_kernarg_offset();
+  const uint64_t initial_dispatches = mf_kfd_bridge_completed_dispatches();
+
+  char dummy_payload[64];
+  memset(dummy_payload, 0x5A, sizeof(dummy_payload));
+
+  /* 1. Inconsistent pointer / size pairs:
+   * (a) NULL pointer with size > 0 */
+  uint64_t id = mf_kfd_bridge_launch_kernel(
+      kernel, NULL, 64, 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* (b) Non-NULL pointer with size == 0 */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, 0, 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* 2. Alignment addition overflow boundaries:
+   * (a) SIZE_MAX */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, SIZE_MAX, 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* (b) SIZE_MAX - 15U */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, SIZE_MAX - 15U, 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* (c) SIZE_MAX - 14U */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, SIZE_MAX - 14U, 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* 3. Capacity bounds:
+   * (a) Usable capacity + 1 */
+  const uint64_t max_usable = (4ULL * 1024ULL * 1024ULL) - 4096U;
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, (size_t)(max_usable + 1U), 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* (b) 4 MiB exact ring size */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, (size_t)(4ULL * 1024ULL * 1024ULL), 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* (c) > 4 MiB (5 MiB) */
+  id = mf_kfd_bridge_launch_kernel(
+      kernel, dummy_payload, (size_t)(5ULL * 1024ULL * 1024ULL), 256, 1, 1, 256, 1, 1, 0, 0);
+  MF_CHECK(id == 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() == initial_offset);
+  MF_CHECK(mf_kfd_bridge_completed_dispatches() == initial_dispatches);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+  /* 4. Valid legal dispatch succeeds and verifies state advances */
+  struct {
+    uint64_t dst;
+    uint32_t val;
+    uint32_t count;
+  } valid_args;
+  void* cpu_buf = NULL;
+  uint64_t gpu_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(4096, &cpu_buf, &gpu_va) == 0);
+  valid_args.dst = gpu_va;
+  valid_args.val = 0x12345678U;
+  valid_args.count = 256U;
+
+  uint64_t valid_id = mf_kfd_bridge_launch_kernel(
+      kernel, &valid_args, sizeof(valid_args),
+      256, 1, 1, 256, 1, 1, 0, 1 /* sync */);
+  MF_CHECK(valid_id > 0);
+  MF_CHECK(mf_kfd_bridge_current_kernarg_offset() > initial_offset);
+  volatile uint32_t* p = (volatile uint32_t*)cpu_buf;
+  MF_CHECK(p[0] == 0x12345678U);
+  MF_CHECK(mf_kfd_bridge_free(cpu_buf, 4096) == 0);
+
+  printf("  -> PASS: All kernarg boundary, overflow, and pointer/size mismatches rejected with unchanged state\n");
 }
 
 /* Standard SHA-256 implementation */
@@ -1341,6 +1639,16 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   if (len <= 0) return;
   exe_path[len] = '\0';
 
+  char bridge_abs[1024];
+  strncpy(bridge_abs, exe_path, sizeof(bridge_abs));
+  bridge_abs[sizeof(bridge_abs) - 1] = '\0';
+  const char* bridge_rel = strstr(bridge_abs, "tmp/build/");
+  if (!bridge_rel) return;
+
+  char bridge_digest[65];
+  size_t bridge_size = 0;
+  if (sha256_file(bridge_abs, bridge_digest, &bridge_size) != 0) return;
+
   char* sub = strstr(exe_path, "/plugins/compat/cuda");
   if (!sub) return;
   *sub = '\0';
@@ -1355,6 +1663,15 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   char backend_digest[65];
   size_t backend_size = 0;
   if (sha256_file(backend_abs, backend_digest, &backend_size) != 0) return;
+
+  char native_abs[1024];
+  snprintf(native_abs, sizeof(native_abs), "%s/plugins/backend/amd/direct/rdna3/tests/metaflux_kfd_driver_repair_native_test", build_dir);
+  const char* native_rel = strstr(native_abs, "tmp/build/");
+  if (!native_rel) return;
+
+  char native_digest[65];
+  size_t native_size = 0;
+  if (sha256_file(native_abs, native_digest, &native_size) != 0) return;
 
   char root_dir[1024];
   snprintf(root_dir, sizeof(root_dir), "%s", build_dir);
@@ -1376,6 +1693,24 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   int sys_rc = system(mkdir_cmd);
   (void)sys_rc;
 
+  size_t kernel_blob_size = 0;
+  const void* kernel_blob_data = mf_kfd_bridge_embedded_kernel_blob(&kernel_blob_size);
+  char kernel_path[1024];
+  snprintf(kernel_path, sizeof(kernel_path), "%s/kfd_kernels.hsaco", acc_dir);
+  if (kernel_blob_data != NULL && kernel_blob_size > 0) {
+    FILE* kf = fopen(kernel_path, "wb");
+    if (kf) {
+      fwrite(kernel_blob_data, 1, kernel_blob_size, kf);
+      fclose(kf);
+    }
+  }
+
+  char kernel_digest[65];
+  size_t kernel_file_size = 0;
+  if (sha256_file(kernel_path, kernel_digest, &kernel_file_size) != 0) return;
+  char kernel_rel[1024];
+  snprintf(kernel_rel, sizeof(kernel_rel), "agent/agent_tmp/acceptance/%s/kfd_kernels.hsaco", run_id);
+
   char raw_path[1024];
   snprintf(raw_path, sizeof(raw_path), "%s/measurements.json", acc_dir);
 
@@ -1389,7 +1724,10 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
              "  \"repo_head_revision\": \"%s\",\n"
              "  \"repo_environment_digest\": \"%s\",\n"
              "  \"repo_inputs\": {\n"
-             "    \"backend\": \"kfd-repair-backend\"\n"
+             "    \"backend\": \"kfd-repair-backend-%s\",\n"
+             "    \"kernel\": \"kfd-repair-kernel-%s\",\n"
+             "    \"bridge_test\": \"kfd-repair-bridge-test-%s\",\n"
+             "    \"native_test\": \"kfd-repair-native-test-%s\"\n"
              "  },\n"
              "  \"repo_observations\": {\n"
              "    \"kfd-driver-repair\": {\n"
@@ -1410,6 +1748,7 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
              "  }\n"
              "}\n",
           check_id, run_id, policy_digest, head_rev, env_digest,
+          run_id, run_id, run_id, run_id,
           (unsigned int)snap->aql_queue_capacity,
           (unsigned int)snap->aql_queue_capacity,
           (unsigned int)snap->signal_pool_capacity,
@@ -1432,15 +1771,21 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   snprintf(raw_rel, sizeof(raw_rel), "agent/agent_tmp/acceptance/%s/measurements.json", run_id);
 
   printf("{\"repo_artifacts\": ["
-         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-backend\", \"repo_path\": \"%s\", \"repo_role\": \"backend\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
-         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-raw-result\", \"repo_path\": \"%s\", \"repo_role\": \"raw-result\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}"
+         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-backend-%s\", \"repo_path\": \"%s\", \"repo_role\": \"backend\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
+         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-bridge-test-%s\", \"repo_path\": \"%s\", \"repo_role\": \"bridge-test\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
+         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-native-test-%s\", \"repo_path\": \"%s\", \"repo_role\": \"native-test\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
+         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-kernel-%s\", \"repo_path\": \"%s\", \"repo_role\": \"kernel\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "
+         "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-raw-result-%s\", \"repo_path\": \"%s\", \"repo_role\": \"raw-result\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}"
          "], "
          "\"repo_measurements\": ["
-         "{\"repo_check_id\": \"%s\", \"repo_environment_digest\": \"%s\", \"repo_head_revision\": \"%s\", \"repo_policy_digest\": \"%s\", \"repo_raw_artifact_id\": \"kfd-repair-raw-result\", \"repo_run_id\": \"%s\"}"
+         "{\"repo_check_id\": \"%s\", \"repo_environment_digest\": \"%s\", \"repo_head_revision\": \"%s\", \"repo_policy_digest\": \"%s\", \"repo_raw_artifact_id\": \"kfd-repair-raw-result-%s\", \"repo_run_id\": \"%s\"}"
          "]}\n",
-         check_id, backend_digest, backend_rel, run_id, backend_size,
-         check_id, raw_digest, raw_rel, run_id, raw_size,
-         check_id, env_digest, head_rev, policy_digest, run_id);
+         check_id, backend_digest, run_id, backend_rel, run_id, backend_size,
+         check_id, bridge_digest, run_id, bridge_rel, run_id, bridge_size,
+         check_id, native_digest, run_id, native_rel, run_id, native_size,
+         check_id, kernel_digest, run_id, kernel_rel, run_id, kernel_file_size,
+         check_id, raw_digest, run_id, raw_rel, run_id, raw_size,
+         check_id, env_digest, head_rev, policy_digest, run_id, run_id);
 }
 
 int main(void) {
@@ -1463,6 +1808,8 @@ int main(void) {
   test_signal_generational_slot_preemption();
   test_controlled_signal_reuse_window();
   test_shutdown_with_inflight_work_and_sync_failure();
+  test_queue_reservation_and_signal_ticket_order();
+  test_kernarg_boundary_validation();
 
   /* Capture live measurements snapshot BEFORE final teardown */
   KfdMeasurementSnapshot snapshot;

@@ -143,7 +143,10 @@ static void drain_pending_timeout_pins_locked(
   if (slot.pending_timeout_pins.empty()) {
     return;
   }
-  if (force || (slot.launch_fence && slot.launch_fence->read_value() == 0)) {
+  // Kernargs, staging, and pinned mappings remain valid until verified device completion.
+  // Never unpin if launch fence is still non-zero.
+  const bool fence_drained = (slot.launch_fence && slot.launch_fence->read_value() == 0);
+  if (fence_drained || (force && slot.launch_fence == nullptr)) {
     std::lock_guard<std::mutex> pin_lock(state->pinned_cache_mutex);
     for (const auto& ptrs : slot.pending_timeout_pins) {
       for (void* ptr : ptrs) {
@@ -217,22 +220,30 @@ AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state
 
 AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
   if (state_ != nullptr) {
+    bool all_queues_drained = true;
     // 1. Drain in-flight work and shutdown queues first so GPU never accesses unmapped pages
     for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
       std::lock_guard<std::mutex> q_lock(state_->queues[i].mutex);
+      bool queue_drained = true;
       if (state_->queues[i].launch_fence) {
-        (void)state_->queues[i].launch_fence->wait_equal(0, std::chrono::seconds(2));
+        bool wait_ok = state_->queues[i].launch_fence->wait_equal(0, std::chrono::seconds(2));
+        if (!wait_ok || state_->queues[i].launch_fence->read_value() != 0) {
+          queue_drained = false;
+          all_queues_drained = false;
+        }
       }
       if (state_->queues[i].queue) {
         state_->queues[i].queue->shutdown();
       }
-      drain_pending_timeout_pins_locked(state_.get(), state_->queues[i], true);
-      state_->queues[i].launch_fence.reset();
-      state_->queues[i].staging_buffers.clear();
+      if (queue_drained) {
+        drain_pending_timeout_pins_locked(state_.get(), state_->queues[i], false);
+        state_->queues[i].launch_fence.reset();
+        state_->queues[i].staging_buffers.clear();
+      }
     }
 
-    // 2. Unlock cached pinned host memory safely
-    {
+    // 2. Unlock cached pinned host memory safely only when all queues are verifiably quiescent
+    if (all_queues_drained) {
       std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
       for (auto& [ptr, entry] : state_->pinned_cache) {
         if (entry.host_ptr != nullptr) {
@@ -240,12 +251,12 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
         }
       }
       state_->pinned_cache.clear();
-    }
 
-    if (state_->pool) {
-      state_->pool->shutdown();
+      if (state_->pool) {
+        state_->pool->shutdown();
+      }
+      state_->device.shutdown();
     }
-    state_->device.shutdown();
   }
 }
 
