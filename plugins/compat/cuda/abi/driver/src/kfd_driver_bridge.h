@@ -82,7 +82,8 @@ int mf_kfd_bridge_is_shutdown_waiting(void);
 
 void mf_kfd_bridge_inject_queue_destroy_failure(int enable);
 void mf_kfd_bridge_inject_sync_failure(int enable);
-void mf_kfd_bridge_inject_producer_drain_timeout(int enable);
+void mf_kfd_bridge_set_producer_drain_timeout_ms(uint32_t ms);
+uint32_t mf_kfd_bridge_get_producer_drain_timeout_ms(void);
 
 int mf_kfd_bridge_test_has_reclaimed_resources(void);
 uint64_t mf_kfd_bridge_current_kernarg_offset(void);

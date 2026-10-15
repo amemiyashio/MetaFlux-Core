@@ -290,6 +290,71 @@ class RepoAutomaticCheckTests(unittest.TestCase):
             for row in artifacts:
                 self.assertEqual(hashlib.sha256((root / row["repo_path"]).read_bytes()).hexdigest(), row["repo_digest"])
 
+    def test_run_repo_checks_records_outer_duration(self):
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        from agent.repo_engine.repo_executor import run_repo_checks
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--allow-empty", "-qm", "fixture"], cwd=root, check=True)
+            task = {"repo_id": "test-task", "repo_shell_profile": "release", "repo_acceptance": []}
+            checks = [RepoCheckSpec("test-check", (os.sys.executable, "-c", "import time; time.sleep(0.01)"), 60)]
+            result = run_repo_checks(root, task, checks)
+            self.assertEqual(len(result.repo_evidence.repo_results), 1)
+            check_result = result.repo_evidence.repo_results[0]
+            self.assertEqual(check_result.repo_status, "passed")
+            self.assertGreater(check_result.repo_duration_ms, 0)
+
+    def test_run_repo_checks_preserves_duration_and_outputs_on_timeout(self):
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        from agent.repo_engine.repo_executor import run_repo_checks
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--allow-empty", "-qm", "fixture"], cwd=root, check=True)
+            task = {"repo_id": "test-task", "repo_shell_profile": "release", "repo_acceptance": []}
+            checks = [RepoCheckSpec("test-check", ("dummy",), 60)]
+            orig_run = subprocess.run
+            def side_effect(*args, **kwargs):
+                cmd = args[0] if args else kwargs.get("args", [])
+                if cmd and isinstance(cmd, (list, tuple)) and cmd[0] == "git":
+                    return orig_run(*args, **kwargs)
+                raise subprocess.TimeoutExpired("dummy", 60, output="timed out stdout", stderr="timed out stderr")
+            with patch("subprocess.run", side_effect=side_effect):
+                result = run_repo_checks(root, task, checks)
+            self.assertEqual(len(result.repo_evidence.repo_results), 1)
+            check_result = result.repo_evidence.repo_results[0]
+            self.assertEqual(check_result.repo_status, "timeout")
+            self.assertEqual(check_result.repo_stdout, "timed out stdout")
+            self.assertEqual(check_result.repo_stderr, "timed out stderr")
+            self.assertGreater(check_result.repo_duration_ms, 0)
+
+    def test_run_repo_checks_preserves_duration_and_error_on_exception(self):
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        from agent.repo_engine.repo_executor import run_repo_checks
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "--allow-empty", "-qm", "fixture"], cwd=root, check=True)
+            task = {"repo_id": "test-task", "repo_shell_profile": "release", "repo_acceptance": []}
+            checks = [RepoCheckSpec("test-check", ("dummy",), 60)]
+            orig_run = subprocess.run
+            def side_effect(*args, **kwargs):
+                cmd = args[0] if args else kwargs.get("args", [])
+                if cmd and isinstance(cmd, (list, tuple)) and cmd[0] == "git":
+                    return orig_run(*args, **kwargs)
+                raise RuntimeError("simulated failure")
+            with patch("subprocess.run", side_effect=side_effect):
+                result = run_repo_checks(root, task, checks)
+            self.assertEqual(len(result.repo_evidence.repo_results), 1)
+            check_result = result.repo_evidence.repo_results[0]
+            self.assertEqual(check_result.repo_status, "error")
+            self.assertIn("simulated failure", check_result.repo_stderr)
+            self.assertGreater(check_result.repo_duration_ms, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

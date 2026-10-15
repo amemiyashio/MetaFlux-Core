@@ -871,18 +871,36 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             _require(path not in sample_paths, "bandwidth source/sample file was reused under another artifact ID")
             sample_paths.add(path)
         records[artifact_id], paths[artifact_id] = artifact, path
-    kinds = {}
-    run_ids = set()
-    computed = {"repo_check_id": check_id, "repo_policy_digest": repo_policy_digest(policy)}
+    by_run: dict[str, list[Mapping]] = {}
     for measurement in relevant:
-        raw_id = measurement.get("repo_raw_artifact_id")
-        _require(raw_id in records and records[raw_id].get("repo_role") == "raw-result", "raw measurement artifact is missing")
-        raw = json.loads(paths[raw_id].read_text())
         run_id = measurement.get("repo_run_id")
         _require(isinstance(run_id, str) and bool(run_id), "measurement run ID is missing")
         if expected_run is not None:
             _require(run_id == expected_run, "stale check invocation")
-        run_ids.add(run_id)
+        by_run.setdefault(run_id, []).append(measurement)
+
+    computed = {}
+    for run_id, run_measurements in by_run.items():
+        computed = _validate_single_run(
+            root, check_id, policy, run_id, run_measurements,
+            records, paths, expected_head, expected_environment, policy_root
+        )
+    return computed
+
+
+def _validate_single_run(
+    root: Path, check_id: str, policy: Mapping, run_id: str,
+    run_measurements: Sequence[Mapping], records: dict, paths: dict,
+    expected_head: str | None, expected_environment: str | None,
+    policy_root: Path | None
+) -> dict:
+    kinds = {}
+    run_ids = {run_id}
+    computed = {"repo_check_id": check_id, "repo_policy_digest": repo_policy_digest(policy)}
+    for measurement in run_measurements:
+        raw_id = measurement.get("repo_raw_artifact_id")
+        _require(raw_id in records and records[raw_id].get("repo_role") == "raw-result", "raw measurement artifact is missing")
+        raw = json.loads(paths[raw_id].read_text())
         for field, expected in (("repo_run_id", run_id), ("repo_check_id", check_id),
                                 ("repo_policy_digest", repo_policy_digest(policy))):
             _require(measurement.get(field) == expected and raw.get(field) == expected,
@@ -902,9 +920,6 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         for kind, result in raw.get("repo_observations", {}).items():
             _require(kind not in kinds, f"duplicate observation kind: {kind}")
             kinds[kind] = result
-    # Multiple tests may contribute to one check, but only one controlled check
-    # invocation may supply its current measurement bundle.
-    _require(len(run_ids) == 1, "mixed measurement runs")
     _require(set(policy["repo_required_kinds"]) <= kinds.keys(),
              "required observation kinds missing: " + ", ".join(sorted(set(policy["repo_required_kinds"]) - kinds.keys())))
     if "boundary" in kinds:
@@ -952,7 +967,7 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         _require(reference_doc["repo_predicted_tokens"] == candidate_doc["repo_predicted_tokens"], "quality scored different tokens")
         _require(len(reference) == len(candidate) and len(reference) >= policy["repo_min_quality_tokens"], "quality token coverage is incomplete")
         _require(len(reference_doc["repo_predicted_tokens"]) == len(reference), "quality token count differs from NLL count")
-        tokens_id = next(raw["repo_inputs"]["tokens"] for measurement in relevant
+        tokens_id = next(raw["repo_inputs"]["tokens"] for measurement in run_measurements
                          for raw in [json.loads(paths[measurement["repo_raw_artifact_id"]].read_text())])
         try:
             token_ids = [int(value) for value in paths[tokens_id].read_text().split()]
@@ -981,7 +996,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         warmups = performance.get("repo_warmup_logs", [])
         if len(warmups) == 2:
             candidate_logs.append(warmups[1])
-        quality_logs = [identity for identity, record in records.items() if record.get("repo_role") == "quality-log"]
+        quality_logs = [identity for identity, record in records.items()
+                        if record.get("repo_role") == "quality-log" and record.get("repo_run_id") == run_id]
         _require(bool(quality_logs) and bool(candidate_logs) and all(identity in paths for identity in candidate_logs),
                  "route replay lacks quality or candidate execution logs")
         candidate_doc = json.loads(paths[kinds["quality"]["repo_candidate_artifact"]].read_text())
@@ -1050,7 +1066,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         for position, artifact_id in enumerate(perf["repo_warmup_logs"]):
             execution_identity[artifact_id] = (["baseline", "candidate"][position], -1, position)
         _require(len(used) == len(set(used)), "performance samples reuse the same log")
-        all_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "performance-log"}
+        all_logs = {artifact_id for artifact_id, record in records.items()
+                    if record.get("repo_role") == "performance-log" and record.get("repo_run_id") == run_id}
         _require(all_logs == set(used), "performance logs were omitted; failed or slow executions must remain visible")
         for artifact_id in used:
             _require(records[artifact_id].get("repo_role") == "performance-log", "performance artifact has the wrong role")
@@ -1059,14 +1076,15 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             _require(len(executions) == 1, "performance log has no unique execution diagnostics")
             execution = json.loads(executions[0])
             role, round_id, position = execution_identity[artifact_id]
-            backend_ids = [artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "backend"]
+            backend_ids = [artifact_id for artifact_id, record in records.items()
+                           if record.get("repo_role") == "backend" and record.get("repo_run_id") == run_id]
             _require(len(backend_ids) == 1, "candidate backend identity is missing or ambiguous")
             expected_backend = perf["repo_baseline_backend"] if role == "baseline" else backend_ids[0]
             _require(execution.get("repo_backend_digest") == records[expected_backend]["repo_digest"]
                      and execution.get("repo_round_id") == str(round_id) and execution.get("repo_order") == str(position),
                      "performance execution backend or round identity differs")
-            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == relevant[0]["repo_head_revision"]
-                     and execution.get("repo_environment_digest") == relevant[0]["repo_environment_digest"]
+            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == run_measurements[0]["repo_head_revision"]
+                     and execution.get("repo_environment_digest") == run_measurements[0]["repo_environment_digest"]
                      and execution.get("repo_policy_digest") == repo_policy_digest(policy), "stale performance execution")
             _require(type(execution.get("repo_exit_code")) is int and execution["repo_exit_code"] == 0
                      and execution.get("repo_timeout") is False and execution.get("repo_gpu_reset") is False,
@@ -1076,7 +1094,7 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             _require(execution.get("repo_weights_mode") == "w4", "performance comparison changed the W4 quantization mode")
             _validate_gpu_health(execution)
         _validate_performance_baseline(root, perf, paths, records, policy, policy_root or root,
-                                       relevant[0]["repo_head_revision"], relevant[0]["repo_environment_digest"])
+                                       run_measurements[0]["repo_head_revision"], run_measurements[0]["repo_environment_digest"])
         for artifact_id in perf["repo_warmup_logs"]:
             rate(artifact_id)
         baselines = [rate(pair["repo_baseline_log"]) for pair in pairs]
@@ -1099,11 +1117,12 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
                  "GPU lock/abnormal-exit teardown is unverified")
         execution_logs = result.get("repo_execution_logs")
         expected_logs = {identity for identity, record in records.items()
-                         if record.get("repo_role") in {"performance-log", "quality-log", "parity-log"}}
-        _require(sum(r.get("repo_role") == "quality-log" for r in records.values()) == (2 if check_id == "serving-baseline" else 1),
+                         if record.get("repo_role") in {"performance-log", "quality-log", "parity-log"}
+                         and record.get("repo_run_id") == run_id}
+        _require(sum(r.get("repo_role") == "quality-log" and r.get("repo_run_id") == run_id for r in records.values()) == (2 if check_id == "serving-baseline" else 1),
                  "teardown omitted quality execution evidence")
         if check_id == "w4a16-route":
-            _require(sum(r.get("repo_role") == "parity-log" for r in records.values()) == 1,
+            _require(sum(r.get("repo_role") == "parity-log" and r.get("repo_run_id") == run_id for r in records.values()) == 1,
                      "teardown omitted parity execution evidence")
         _require(isinstance(execution_logs, list) and bool(execution_logs) and len(set(execution_logs)) == len(execution_logs)
                  and set(execution_logs) == expected_logs, "teardown omitted execution logs")
@@ -1113,8 +1132,8 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             execution = json.loads(matches[0])
             _require(execution.get("repo_exit_code") == 0 and execution.get("repo_timeout") is False
                      and execution.get("repo_gpu_reset") is False, "teardown execution failed or reset")
-            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == relevant[0]["repo_head_revision"]
-                     and execution.get("repo_environment_digest") == relevant[0]["repo_environment_digest"]
+            _require(execution.get("repo_run_id") in run_ids and execution.get("repo_head_revision") == run_measurements[0]["repo_head_revision"]
+                     and execution.get("repo_environment_digest") == run_measurements[0]["repo_environment_digest"]
                      and execution.get("repo_policy_digest") == repo_policy_digest(policy), "stale teardown execution")
             _validate_gpu_health(execution)
     if "traffic" in kinds:
@@ -1162,10 +1181,10 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
             repo_completed_dispatches=kfd["repo_completed_dispatches"],
         )
     if "kfd-submit-overhead" in kinds:
-        computed.update(_validate_kfd_submit_overhead(kinds, policy, records, paths, relevant[0], root=root))
+        computed.update(_validate_kfd_submit_overhead(kinds, policy, records, paths, run_measurements[0], root=root))
     if check_id == "memory-bandwidth":
-        computed.update(_validate_bandwidth(kinds, policy, records, paths, relevant[0]))
-    for measurement in relevant:
+        computed.update(_validate_bandwidth(kinds, policy, records, paths, run_measurements[0]))
+    for measurement in run_measurements:
         for key, value in measurement.get("repo_claimed_results", {}).items():
             _require(key in computed, f"unverifiable result declaration: {key}")
             if isinstance(computed[key], (int, float)):

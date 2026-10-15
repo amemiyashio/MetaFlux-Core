@@ -1254,6 +1254,9 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
+  kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
 
   /* Part C: Concurrent producers and concurrent shutdown */
   void* conc_cpu = NULL;
@@ -1324,6 +1327,9 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
+  kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
 
   /* Part F: Producer pause & shutdown drain concurrency (deterministic condition variable handshake) */
   void* f_cpu = NULL;
@@ -1403,112 +1409,145 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   pthread_cond_destroy(&shut_hs.cond);
 
   /* Part G: Producer drain timeout: explicit failure, resource retention, refusal to re-init while producer active, and safe recovery after producer exit */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
-  MF_CHECK(mf_kfd_bridge_is_active() == 1);
-  mf_kfd_bridge_reset_wedged();
+  mf_kfd_bridge_set_producer_drain_timeout_ms(50);
+  for (int iter = 0; iter < 3; ++iter) {
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+    kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(kernel != 0);
 
-  void* g_cpu = NULL;
-  uint64_t g_va = 0;
-  MF_CHECK(mf_kfd_bridge_alloc(4096, &g_cpu, &g_va) == 0);
+    void* g_cpu = NULL;
+    uint64_t g_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &g_cpu, &g_va) == 0);
 
-  struct ProducerShutdownPauseArgs g_pause;
-  atomic_init(&g_pause.pause_active, 1);
-  atomic_init(&g_pause.entered, 0);
-  pthread_mutex_init(&g_pause.mutex, NULL);
-  pthread_cond_init(&g_pause.cond, NULL);
-  mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &g_pause);
+    struct ProducerShutdownPauseArgs g_pause;
+    atomic_init(&g_pause.pause_active, 1);
+    atomic_init(&g_pause.entered, 0);
+    pthread_mutex_init(&g_pause.mutex, NULL);
+    pthread_cond_init(&g_pause.cond, NULL);
+    mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &g_pause);
 
-  struct ShutdownWaitHandshake g_shut_hs;
-  atomic_init(&g_shut_hs.entered, 0);
-  pthread_mutex_init(&g_shut_hs.mutex, NULL);
-  pthread_cond_init(&g_shut_hs.cond, NULL);
-  mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &g_shut_hs);
+    struct ShutdownWaitHandshake g_shut_hs;
+    atomic_init(&g_shut_hs.entered, 0);
+    pthread_mutex_init(&g_shut_hs.mutex, NULL);
+    pthread_cond_init(&g_shut_hs.cond, NULL);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &g_shut_hs);
 
-  /* Inject drain timeout */
-  mf_kfd_bridge_inject_producer_drain_timeout(1);
+    struct LaunchWorkerArgs g_worker_args = {kernel, g_va, 0};
+    pthread_t th_prod_g;
+    MF_CHECK(pthread_create(&th_prod_g, NULL, launch_single_worker, &g_worker_args) == 0);
 
-  struct LaunchWorkerArgs g_worker_args = {kernel, g_va, 0};
-  pthread_t th_prod_g;
-  MF_CHECK(pthread_create(&th_prod_g, NULL, launch_single_worker, &g_worker_args) == 0);
+    pthread_mutex_lock(&g_pause.mutex);
+    while (!atomic_load_explicit(&g_pause.entered, memory_order_acquire)) {
+      pthread_cond_wait(&g_pause.cond, &g_pause.mutex);
+    }
+    pthread_mutex_unlock(&g_pause.mutex);
+    MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
 
-  pthread_mutex_lock(&g_pause.mutex);
-  while (!atomic_load_explicit(&g_pause.entered, memory_order_acquire)) {
-    pthread_cond_wait(&g_pause.cond, &g_pause.mutex);
+    /* Verify init() is rejected while producer is paused */
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+
+    int g_shut_rc = -999;
+    pthread_t th_shut_g;
+    MF_CHECK(pthread_create(&th_shut_g, NULL, shutdown_runner_thread, &g_shut_rc) == 0);
+
+    /* Wait for shutdown to reach drain wait */
+    pthread_mutex_lock(&g_shut_hs.mutex);
+    while (!atomic_load_explicit(&g_shut_hs.entered, memory_order_acquire)) {
+      pthread_cond_wait(&g_shut_hs.cond, &g_shut_hs.mutex);
+    }
+    pthread_mutex_unlock(&g_shut_hs.mutex);
+
+    /* Verify shutdown thread is waiting at drain */
+    MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 1);
+
+    /* Concurrency checks during shutdown wait: */
+    /* 1. init() must be rejected during shutdown */
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+    /* 2. launch_kernel must be rejected during shutdown */
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } reject_kargs_g = {g_va, 0x12345678U, 1U};
+    uint64_t reject_id_g = mf_kfd_bridge_launch_kernel(
+        kernel, &reject_kargs_g, sizeof(reject_kargs_g),
+        1, 1, 1, 1, 1, 1, 0, 0);
+    MF_CHECK(reject_id_g == 0);
+
+    /* Shutdown thread should exit with real 50ms timeout failure */
+    pthread_join(th_shut_g, NULL);
+    MF_CHECK(g_shut_rc == -1);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0); /* Resources retained! */
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+    MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+    /* Re-init MUST still be refused while old producer is still active */
+    MF_CHECK(mf_kfd_bridge_init() == -1);
+
+    /* Now resume and complete the paused producer */
+    pthread_mutex_lock(&g_pause.mutex);
+    atomic_store_explicit(&g_pause.pause_active, 0, memory_order_release);
+    pthread_cond_broadcast(&g_pause.cond);
+    pthread_mutex_unlock(&g_pause.mutex);
+
+    pthread_join(th_prod_g, NULL);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
+    pthread_mutex_destroy(&g_pause.mutex);
+    pthread_cond_destroy(&g_pause.cond);
+    pthread_mutex_destroy(&g_shut_hs.mutex);
+    pthread_cond_destroy(&g_shut_hs.cond);
+
+    /* Safe post-drain re-initialization and clean recovery */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    /* Re-fetch fresh kernel object for new session */
+    kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(kernel != 0);
+
+    /* Allocate fresh buffer in new session */
+    void* post_cpu = NULL;
+    uint64_t post_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &post_cpu, &post_va) == 0);
+
+    /* Verify normal dispatch works after clean recovery */
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } post_kargs = {post_va, 0xBEEFCAFEU, 1U};
+    uint64_t post_id = mf_kfd_bridge_launch_kernel(
+        kernel, &post_kargs, sizeof(post_kargs),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(post_id > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* post_p = (volatile uint32_t*)post_cpu;
+    MF_CHECK(post_p[0] == 0xBEEFCAFEU);
+
+    /* Clean shutdown */
+    int post_shut_rc = mf_kfd_bridge_shutdown();
+    MF_CHECK(post_shut_rc == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
   }
-  pthread_mutex_unlock(&g_pause.mutex);
-  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
 
-  int g_shut_rc = -999;
-  pthread_t th_shut_g;
-  MF_CHECK(pthread_create(&th_shut_g, NULL, shutdown_runner_thread, &g_shut_rc) == 0);
-
-  /* Wait for shutdown to reach drain wait */
-  pthread_mutex_lock(&g_shut_hs.mutex);
-  while (!atomic_load_explicit(&g_shut_hs.entered, memory_order_acquire)) {
-    pthread_cond_wait(&g_shut_hs.cond, &g_shut_hs.mutex);
-  }
-  pthread_mutex_unlock(&g_shut_hs.mutex);
-
-  /* Shutdown thread should exit with timeout failure */
-  pthread_join(th_shut_g, NULL);
-  MF_CHECK(g_shut_rc == -1);
-  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0); /* Resources retained! */
-  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
-  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
-
-  /* Re-init MUST be refused while old producer is still active */
-  MF_CHECK(mf_kfd_bridge_init() == -1);
-
-  /* Now resume and complete the paused producer */
-  pthread_mutex_lock(&g_pause.mutex);
-  atomic_store_explicit(&g_pause.pause_active, 0, memory_order_release);
-  pthread_cond_broadcast(&g_pause.cond);
-  pthread_mutex_unlock(&g_pause.mutex);
-
-  pthread_join(th_prod_g, NULL);
-  MF_CHECK(mf_kfd_bridge_active_producers() == 0);
-
-  mf_kfd_bridge_inject_producer_drain_timeout(0);
-  mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
-  mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
-  pthread_mutex_destroy(&g_pause.mutex);
-  pthread_cond_destroy(&g_pause.cond);
-  pthread_mutex_destroy(&g_shut_hs.mutex);
-  pthread_cond_destroy(&g_shut_hs.cond);
-
-  /* Safe post-drain re-initialization and clean recovery */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
-  MF_CHECK(mf_kfd_bridge_is_active() == 1);
-  mf_kfd_bridge_reset_wedged();
-
-  /* Allocate fresh buffer in new session */
-  void* post_cpu = NULL;
-  uint64_t post_va = 0;
-  MF_CHECK(mf_kfd_bridge_alloc(4096, &post_cpu, &post_va) == 0);
-
-  /* Verify normal dispatch works after clean recovery */
-  struct {
-    uint64_t dst;
-    uint32_t val;
-    uint32_t count;
-  } post_kargs = {post_va, 0xBEEFCAFEU, 1U};
-  uint64_t post_id = mf_kfd_bridge_launch_kernel(
-      kernel, &post_kargs, sizeof(post_kargs),
-      1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
-  MF_CHECK(post_id > 0);
-  MF_CHECK(mf_kfd_bridge_sync() == 0);
-  volatile uint32_t* post_p = (volatile uint32_t*)post_cpu;
-  MF_CHECK(post_p[0] == 0xBEEFCAFEU);
-
-  /* Clean shutdown */
-  int post_shut_rc = mf_kfd_bridge_shutdown();
-  MF_CHECK(post_shut_rc == 0);
-  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+  /* Restore default timeout 2000ms */
+  mf_kfd_bridge_set_producer_drain_timeout_ms(2000);
 
   /* Re-initialize for rest of run */
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
+  kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+  if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+  MF_CHECK(kernel != 0);
 
   printf("  -> PASS: Shutdown lifecycle: active producer drain, clean resource reclamation, wedged safety, injected failures, and concurrent teardown validated\n");
 }

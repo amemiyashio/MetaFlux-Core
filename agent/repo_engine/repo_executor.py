@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 from threading import Event, Thread
+import time
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 from .repo_context import RepoCheckSpec
@@ -108,17 +109,42 @@ def run_repo_checks(
     before = repo_snapshot(root_path)
     results: list[RepoCheckResult] = []
     for check in checks:
-        completed = (
-            run_repo_in_environment(root_path, environment, check.repo_argv, timeout=check.repo_timeout_seconds)
-            if environment is not None
-            else subprocess.run(repo_boundary_command(check.repo_argv, cwd=root_path), cwd=root_path, capture_output=True, text=True, timeout=check.repo_timeout_seconds)
-        )
-        results.append(RepoCheckResult(
-            repo_id=check.repo_id, repo_argv=check.repo_argv,
-            repo_status="passed" if completed.returncode == 0 else "failed",
-            repo_returncode=completed.returncode, repo_stdout=completed.stdout,
-            repo_stderr=completed.stderr, repo_optional=check.repo_optional,
-        ))
+        start_ns = time.monotonic_ns()
+        try:
+            completed = (
+                run_repo_in_environment(root_path, environment, check.repo_argv, timeout=check.repo_timeout_seconds)
+                if environment is not None
+                else subprocess.run(repo_boundary_command(check.repo_argv, cwd=root_path), cwd=root_path, capture_output=True, text=True, timeout=check.repo_timeout_seconds)
+            )
+            duration_ms = max(1, (time.monotonic_ns() - start_ns) // 1_000_000)
+            results.append(RepoCheckResult(
+                repo_id=check.repo_id, repo_argv=check.repo_argv,
+                repo_status="passed" if completed.returncode == 0 else "failed",
+                repo_returncode=completed.returncode, repo_stdout=completed.stdout,
+                repo_stderr=completed.stderr, repo_duration_ms=duration_ms, repo_optional=check.repo_optional,
+            ))
+        except subprocess.TimeoutExpired as exc:
+            duration_ms = max(1, (time.monotonic_ns() - start_ns) // 1_000_000)
+            stdout = exc.stdout or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode(errors="replace")
+            stderr = exc.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            results.append(RepoCheckResult(
+                repo_id=check.repo_id, repo_argv=check.repo_argv,
+                repo_status="timeout",
+                repo_returncode=None, repo_stdout=stdout,
+                repo_stderr=stderr, repo_duration_ms=duration_ms, repo_optional=check.repo_optional,
+            ))
+        except Exception as exc:
+            duration_ms = max(1, (time.monotonic_ns() - start_ns) // 1_000_000)
+            results.append(RepoCheckResult(
+                repo_id=check.repo_id, repo_argv=check.repo_argv,
+                repo_status="error",
+                repo_returncode=None, repo_stdout="",
+                repo_stderr=str(exc), repo_duration_ms=duration_ms, repo_optional=check.repo_optional,
+            ))
     artifacts, measurements = repo_collect_check_records(result.repo_stdout for result in results if result.repo_status == "passed")
     after = repo_snapshot(root_path)
     metadata = dict(repo_metadata or {})

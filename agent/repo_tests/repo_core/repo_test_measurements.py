@@ -677,6 +677,48 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
             self._validate(obs_sig)
 
+    def test_dual_run_dev_and_release_coexistence(self):
+        backend_dev = self.root / "tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so"
+        backend_dev.parent.mkdir(parents=True, exist_ok=True)
+        backend_dev.write_text("backend binary dev")
+        backend_rel = self.root / "tmp/build/release/plugins/compat/llama_cpp/libggml-metaflux.so"
+        backend_rel.parent.mkdir(parents=True, exist_ok=True)
+        backend_rel.write_text("backend binary release")
+
+        art_backend_dev = repo_artifact_record(self.root, backend_dev, "backend", "kfd-repair-backend-dev",
+                                               check_id="kfd-driver-repair", run_id="kfd-run-dev")
+        art_backend_rel = repo_artifact_record(self.root, backend_rel, "backend", "kfd-repair-backend-rel",
+                                               check_id="kfd-driver-repair", run_id="kfd-run-rel")
+
+        raw_dev_path = self.root / "measurements-dev.json"
+        raw_dev_path.write_text(json.dumps({
+            **self.binding, "repo_run_id": "kfd-run-dev",
+            "repo_inputs": {"backend": "kfd-repair-backend-dev"},
+            "repo_observations": {"kfd-driver-repair": self.valid_observation},
+        }))
+        art_raw_dev = repo_artifact_record(self.root, raw_dev_path, "raw-result", "kfd-repair-raw-dev",
+                                           check_id="kfd-driver-repair", run_id="kfd-run-dev")
+
+        raw_rel_path = self.root / "measurements-rel.json"
+        raw_rel_path.write_text(json.dumps({
+            **self.binding, "repo_run_id": "kfd-run-rel",
+            "repo_inputs": {"backend": "kfd-repair-backend-rel"},
+            "repo_observations": {"kfd-driver-repair": self.valid_observation},
+        }))
+        art_raw_rel = repo_artifact_record(self.root, raw_rel_path, "raw-result", "kfd-repair-raw-rel",
+                                           check_id="kfd-driver-repair", run_id="kfd-run-rel")
+
+        artifacts = [art_backend_dev, art_backend_rel, art_raw_dev, art_raw_rel]
+        measurements = [
+            {**self.binding, "repo_run_id": "kfd-run-dev", "repo_raw_artifact_id": "kfd-repair-raw-dev"},
+            {**self.binding, "repo_run_id": "kfd-run-rel", "repo_raw_artifact_id": "kfd-repair-raw-rel"},
+        ]
+        result = repo_validate_measurements(
+            self.root, "kfd-driver-repair", artifacts, measurements,
+            expected_head=self.binding["repo_head_revision"],
+        )
+        self.assertEqual(result.get("repo_kfd_status"), "passed")
+
 
 class RepoKfdSubmitOverheadMeasurementTests(unittest.TestCase):
     def setUp(self):
