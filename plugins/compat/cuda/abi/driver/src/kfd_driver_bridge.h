@@ -70,6 +70,14 @@ void mf_kfd_bridge_set_test_pre_assign_hook(mf_kfd_pre_assign_hook_t hook, void*
 typedef void (*mf_kfd_slot_wait_hook_t)(uint64_t ticket, uint64_t prev_ticket, void* user_data);
 void mf_kfd_bridge_set_test_slot_wait_hook(mf_kfd_slot_wait_hook_t hook, void* user_data);
 
+typedef void (*mf_kfd_post_queue_reserve_hook_t)(uint64_t queue_index, void* user_data);
+void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_hook_t hook, void* user_data);
+
+int mf_kfd_bridge_test_has_reclaimed_resources(void);
+uint64_t mf_kfd_bridge_current_kernarg_offset(void);
+uint32_t mf_kfd_bridge_active_producers(void);
+const void* mf_kfd_bridge_embedded_kernel_blob(size_t* out_size);
+
 int mf_kfd_bridge_sync_ticket(uint64_t target);
 
 /* Real runtime metrics and capacities */

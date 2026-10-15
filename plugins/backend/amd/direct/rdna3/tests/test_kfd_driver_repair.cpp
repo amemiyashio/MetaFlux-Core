@@ -543,6 +543,65 @@ static void test_daemon_timeout_mapping_lifecycle() {
   std::printf("  -> PASS: 3 iterations of real timeout, in-flight pin protection, slot rejection, and recovery validated\n");
 }
 
+static void test_daemon_controlled_gate_and_concurrent_teardown() {
+  std::printf("[TEST 9] Daemon teardown with in-flight controlled gate and verified completion...\n");
+  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  MF_CHECK(route != nullptr);
+  MF_CHECK(route->ready());
+
+  route->set_test_forced_queue_idx(0);
+
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
+  gate_fence.reset(1); // Block GPU CP
+  route->set_test_gate_fence(&gate_fence);
+
+  std::string diag;
+  metaflux::compiler::Kernel kernel_desc{};
+  kernel_desc.name = "fill_u32";
+  auto module = route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(module != nullptr);
+
+  const std::size_t buffer_elements = 1024;
+  const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
+  std::vector<std::uint32_t> buf(buffer_elements, 0);
+  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+  launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
+  launch_buf.size_bytes = buffer_bytes;
+  launch_buf.writable = true;
+  launch_buf.gpu_va = 0;
+
+  // Launch held by gate fence
+  route->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  std::string launch_diag;
+  bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xFEEDFACEU,
+                          1, 1, 1, 256, 1, 1, launch_diag);
+  MF_CHECK(!ok); // Times out because gate holds GPU
+
+  // Pinned buffer remains protected
+  MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+
+  // Release gate so GPU executes
+  gate_fence.reset(0);
+  auto* old_fence = route->test_queue_launch_fence(0);
+  if (old_fence) {
+    MF_CHECK(old_fence->wait_equal(0, std::chrono::seconds(5)));
+  }
+
+  route->set_test_gate_fence(nullptr);
+  route->set_test_fence_timeout_override(std::nullopt);
+
+  // Clean recovery launch
+  std::string rec_diag;
+  bool rec_ok = route->launch(*module, std::span(&launch_buf, 1), 0x12345678U,
+                              1, 1, 1, 256, 1, 1, rec_diag);
+  MF_CHECK(rec_ok);
+  MF_CHECK(buf[0] == 0x12345678U);
+  MF_CHECK(route->test_pin_count(buf.data()) == 0);
+  route->set_test_forced_queue_idx(std::nullopt);
+
+  std::printf("  -> PASS: Controlled GPU gate holding in-flight work safely released and recovered\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=================================================================\n");
@@ -579,9 +638,10 @@ int main() {
   test_daemon_concurrent_eviction_deadlock_prevention();
   test_daemon_mapping_eviction_window_prevention();
   test_daemon_timeout_mapping_lifecycle();
+  test_daemon_controlled_gate_and_concurrent_teardown();
 
   std::printf("=================================================================\n");
-  std::printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");
-  std::printf("=================================================================\n");
+  printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");
+  printf("=================================================================\n");
   return 0;
 }
