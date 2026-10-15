@@ -177,6 +177,9 @@ static mf_kfd_post_queue_reserve_hook_t s_test_post_queue_reserve_hook = NULL;
 static void* s_test_post_queue_reserve_user_data = NULL;
 static mf_kfd_producer_pause_hook_t s_test_producer_pause_hook = NULL;
 static void* s_test_producer_pause_user_data = NULL;
+static mf_kfd_bridge_shutdown_wait_hook_t s_test_shutdown_wait_hook = NULL;
+static void* s_test_shutdown_wait_user_data = NULL;
+static int s_shutdown_at_drain_wait = 0;
 static int s_inject_queue_destroy_failure = 0;
 static int s_inject_sync_failure = 0;
 static int s_inject_producer_drain_timeout = 0;
@@ -196,6 +199,15 @@ void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_ho
 void mf_kfd_bridge_set_test_producer_pause_hook(mf_kfd_producer_pause_hook_t hook, void* user_data) {
   s_test_producer_pause_hook = hook;
   s_test_producer_pause_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_shutdown_wait_hook(mf_kfd_bridge_shutdown_wait_hook_t hook, void* user_data) {
+  s_test_shutdown_wait_hook = hook;
+  s_test_shutdown_wait_user_data = user_data;
+}
+
+int mf_kfd_bridge_is_shutdown_waiting(void) {
+  return __atomic_load_n(&s_shutdown_at_drain_wait, __ATOMIC_ACQUIRE);
 }
 
 void mf_kfd_bridge_inject_queue_destroy_failure(int enable) {
@@ -275,11 +287,15 @@ static hsa_status_t find_host_region_callback(hsa_region_t region, void* data) {
 }
 
 int mf_kfd_bridge_is_active(void) {
-  return s_kfd_active;
+  return __atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE);
 }
 
 int mf_kfd_bridge_init(void) {
-  if (s_kfd_active && !s_queue_wedged && s_hsa_queue != NULL) return 0;
+  if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+    fprintf(stderr, "mf_kfd_bridge_init: cannot reinitialize while prior producers still active\n");
+    return -1;
+  }
+  if (__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) && !s_queue_wedged && s_hsa_queue != NULL) return 0;
 
   /* Handle ownership of residual resources from prior failed teardown */
   if (s_hsa_queue != NULL || s_executable.handle != 0 || s_extra_executable.handle != 0 ||
@@ -288,7 +304,7 @@ int mf_kfd_bridge_init(void) {
       fprintf(stderr, "mf_kfd_bridge_init: cannot reinitialize while prior producers still active\n");
       return -1;
     }
-    s_kfd_active = 1;
+    __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
     s_queue_wedged = 0;
     if (mf_kfd_bridge_shutdown() != 0) {
       fprintf(stderr, "mf_kfd_bridge_init: cannot reinitialize while prior resources cannot be drained\n");
@@ -432,11 +448,11 @@ int mf_kfd_bridge_init(void) {
     s_signal_pool_count = i + 1U;
   }
   if (s_signal_pool_count == 0) {
-    s_kfd_active = 1;
+    __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
     mf_kfd_bridge_shutdown();
     return -1;
   }
-  s_kfd_shutting_down = 0;
+  __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
   s_test_resources_reclaimed = 0;
   __atomic_store_n(&s_active_producers, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
@@ -444,7 +460,7 @@ int mf_kfd_bridge_init(void) {
   __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
   if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
-    s_kfd_active = 1;
+    __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
     mf_kfd_bridge_shutdown();
     return -1;
   }
@@ -452,7 +468,7 @@ int mf_kfd_bridge_init(void) {
   /* Allocate the argument ring from the runtime's coherent kernarg region. */
   if (s_fn.memory_allocate(s_kernarg_region, (size_t)KFD_KERNARG_RING_SIZE,
                            &s_kernarg_cpu) != HSA_STATUS_SUCCESS || s_kernarg_cpu == NULL) {
-    s_kfd_active = 1;
+    __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
     mf_kfd_bridge_shutdown();
     return -1;
   }
@@ -477,14 +493,14 @@ int mf_kfd_bridge_init(void) {
   }
   #endif
 
-  s_kfd_active = 1;
+  __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
   return 0;
 }
 
 /* Additional code objects supplied at runtime, kept separate from the embedded
  * blob so a caller can exercise kernels that are not part of it. */
 int mf_kfd_bridge_load_extra_code_object(const char* path) {
-  if (!s_kfd_active || path == NULL) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || path == NULL) {
     return -1;
   }
   FILE* stream = fopen(path, "rb");
@@ -541,25 +557,32 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
 static void release_host_ranges(void);
 
 int mf_kfd_bridge_shutdown(void) {
-  if (!s_kfd_active) return 0;
-  s_kfd_shutting_down = 1;
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE)) return 0;
+  __atomic_store_n(&s_kfd_shutting_down, 1, __ATOMIC_RELEASE);
 
   /* Drain any in-flight producers currently in launch_kernel */
   int producers_drained = 1;
   pthread_mutex_lock(&s_producer_mutex);
-  while (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
-    if (s_inject_producer_drain_timeout) {
-      producers_drained = 0;
-      break;
+  if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+    __atomic_store_n(&s_shutdown_at_drain_wait, 1, __ATOMIC_RELEASE);
+    if (s_test_shutdown_wait_hook) {
+      s_test_shutdown_wait_hook(s_test_shutdown_wait_user_data);
     }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 2;
-    int rc = pthread_cond_timedwait(&s_producer_cond, &s_producer_mutex, &ts);
-    if (rc == ETIMEDOUT && __atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
-      producers_drained = 0;
-      break;
+    while (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+      if (s_inject_producer_drain_timeout) {
+        producers_drained = 0;
+        break;
+      }
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec += 2;
+      int rc = pthread_cond_timedwait(&s_producer_cond, &s_producer_mutex, &ts);
+      if (rc == ETIMEDOUT && __atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+        producers_drained = 0;
+        break;
+      }
     }
+    __atomic_store_n(&s_shutdown_at_drain_wait, 0, __ATOMIC_RELEASE);
   }
   pthread_mutex_unlock(&s_producer_mutex);
 
@@ -637,8 +660,8 @@ int mf_kfd_bridge_shutdown(void) {
     release_host_ranges();
     s_test_resources_reclaimed = 1;
     s_queue_wedged = 0;
-    s_kfd_active = 0;
-    s_kfd_shutting_down = 0;
+    __atomic_store_n(&s_kfd_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
 
     s_kernel_cache_count = 0;
     s_kernarg_offset = 0;
@@ -669,7 +692,7 @@ static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
 static size_t s_owned_count;
 
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
-  if (!s_kfd_active || bytes == 0 || bytes > SIZE_MAX - 4095U ||
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || bytes == 0 || bytes > SIZE_MAX - 4095U ||
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
   }
@@ -728,7 +751,7 @@ static void release_host_ranges(void) {
  * become correct under fresh locks every time, the cached mapping - not the
  * kernel - was what went stale. */
 int mf_kfd_bridge_lock_fresh(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
-  if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
   /* Allocated tensors already have a mapping owned by their backing buffer.
@@ -778,7 +801,7 @@ void mf_kfd_bridge_release_fresh(void) {
 }
 
 int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
-  if (!s_kfd_active || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
 
@@ -859,7 +882,7 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
 }
 
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
-  if (!s_kfd_active || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
     return -1;
   }
   const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
@@ -943,7 +966,7 @@ static const SymbolAlias s_symbol_aliases[] = {
 };
 
 static int resolve_kernel_symbol(const char* symbol_name, hsa_executable_symbol_t* out_symbol) {
-  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0 || out_symbol == NULL) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || symbol_name == NULL || s_executable.handle == 0 || out_symbol == NULL) {
     return -1;
   }
 
@@ -979,7 +1002,7 @@ static int resolve_kernel_symbol(const char* symbol_name, hsa_executable_symbol_
 }
 
 uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
-  if (!s_kfd_active || symbol_name == NULL || s_executable.handle == 0) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || symbol_name == NULL || s_executable.handle == 0) {
     return 0;
   }
   /* Check cache first */
@@ -1037,17 +1060,17 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
 #define LAUNCH_RETURN(ret_val) do { \
   if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) { \
-    if (s_kfd_shutting_down) { \
-      pthread_mutex_lock(&s_producer_mutex); \
-      pthread_cond_broadcast(&s_producer_cond); \
-      pthread_mutex_unlock(&s_producer_mutex); \
-    } \
+    pthread_mutex_lock(&s_producer_mutex); \
+    pthread_cond_broadcast(&s_producer_cond); \
+    pthread_mutex_unlock(&s_producer_mutex); \
   } \
   return (ret_val); \
 } while (0)
 
   /* Fast boundary and state checks before mutating ring or taking locks */
-  if (!s_kfd_active || s_kfd_shutting_down || s_queue_wedged || kernel_object == 0 ||
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      s_queue_wedged || kernel_object == 0 ||
       s_hsa_queue == NULL || s_queue_hw == NULL) {
     LAUNCH_RETURN(0);
   }
@@ -1072,7 +1095,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
     LAUNCH_RETURN(0);
   }
 
-  if (!s_kfd_active || s_kfd_shutting_down || s_queue_wedged) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      s_queue_wedged) {
     LAUNCH_RETURN(0);
   }
 
@@ -1311,7 +1336,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
 /* Synchronizes all submitted dispatches across all threads up to target ticket.
  * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
 int mf_kfd_bridge_sync_ticket(uint64_t target) {
-  if (!s_kfd_active || s_queue_wedged) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || s_queue_wedged) {
     return s_queue_wedged ? -1 : 0;
   }
   if (target == 0) {
@@ -1369,7 +1394,7 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
 /* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
  * Covers the full calling convention without premature return from out-of-order completions. */
 int mf_kfd_bridge_sync(void) {
-  if (!s_kfd_active || s_queue_wedged) {
+  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || s_queue_wedged) {
     return s_queue_wedged ? -1 : 0;
   }
   const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
