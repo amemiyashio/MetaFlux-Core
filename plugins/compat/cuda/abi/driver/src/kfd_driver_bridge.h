@@ -76,6 +76,10 @@ void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_ho
 typedef void (*mf_kfd_producer_pause_hook_t)(void* user_data);
 void mf_kfd_bridge_set_test_producer_pause_hook(mf_kfd_producer_pause_hook_t hook, void* user_data);
 
+typedef void (*mf_kfd_bridge_shutdown_wait_hook_t)(void* user_data);
+void mf_kfd_bridge_set_test_shutdown_wait_hook(mf_kfd_bridge_shutdown_wait_hook_t hook, void* user_data);
+int mf_kfd_bridge_is_shutdown_waiting(void);
+
 void mf_kfd_bridge_inject_queue_destroy_failure(int enable);
 void mf_kfd_bridge_inject_sync_failure(int enable);
 void mf_kfd_bridge_inject_producer_drain_timeout(int enable);

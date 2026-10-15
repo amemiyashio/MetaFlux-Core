@@ -903,7 +903,10 @@ struct LaunchWorkerArgs {
   uint64_t dispatch_id;
 };
 
+static __thread int t_is_launch_worker_thread = 0;
+
 static void* launch_single_worker(void* arg) {
+  t_is_launch_worker_thread = 1;
   struct LaunchWorkerArgs* a = (struct LaunchWorkerArgs*)arg;
   struct {
     uint64_t dst;
@@ -1168,21 +1171,36 @@ struct ProducerShutdownPauseArgs {
 static void producer_shutdown_pause_cb(void* user_data) {
   struct ProducerShutdownPauseArgs* args = (struct ProducerShutdownPauseArgs*)user_data;
   if (!args) return;
-  if (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
-    pthread_mutex_lock(&args->mutex);
-    atomic_store_explicit(&args->entered, 1, memory_order_release);
-    pthread_cond_broadcast(&args->cond);
-    while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
-      pthread_cond_wait(&args->cond, &args->mutex);
-    }
-    pthread_mutex_unlock(&args->mutex);
+  if (!t_is_launch_worker_thread) return;
+  if (!atomic_load_explicit(&args->pause_active, memory_order_acquire)) return;
+  if (atomic_exchange_explicit(&args->entered, 1, memory_order_acq_rel) != 0) return;
+  pthread_mutex_lock(&args->mutex);
+  pthread_cond_broadcast(&args->cond);
+  while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+    pthread_cond_wait(&args->cond, &args->mutex);
   }
+  pthread_mutex_unlock(&args->mutex);
 }
 
 static void* shutdown_runner_thread(void* arg) {
   int* out_rc = (int*)arg;
   *out_rc = mf_kfd_bridge_shutdown();
   return NULL;
+}
+
+struct ShutdownWaitHandshake {
+  atomic_int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_shutdown_wait_cb(void* user_data) {
+  struct ShutdownWaitHandshake* hs = (struct ShutdownWaitHandshake*)user_data;
+  if (!hs) return;
+  pthread_mutex_lock(&hs->mutex);
+  atomic_store_explicit(&hs->entered, 1, memory_order_release);
+  pthread_cond_broadcast(&hs->cond);
+  pthread_mutex_unlock(&hs->mutex);
 }
 
 static void test_shutdown_with_inflight_work_and_sync_failure(void) {
@@ -1307,7 +1325,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
-  /* Part F: Producer pause & shutdown drain concurrency (deterministic condition variable) */
+  /* Part F: Producer pause & shutdown drain concurrency (deterministic condition variable handshake) */
   void* f_cpu = NULL;
   uint64_t f_va = 0;
   MF_CHECK(mf_kfd_bridge_alloc(4096, &f_cpu, &f_va) == 0);
@@ -1318,6 +1336,12 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   pthread_mutex_init(&pause_args.mutex, NULL);
   pthread_cond_init(&pause_args.cond, NULL);
   mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &pause_args);
+
+  struct ShutdownWaitHandshake shut_hs;
+  atomic_init(&shut_hs.entered, 0);
+  pthread_mutex_init(&shut_hs.mutex, NULL);
+  pthread_cond_init(&shut_hs.cond, NULL);
+  mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &shut_hs);
 
   struct LaunchWorkerArgs worker_args = {kernel, f_va, 0};
   pthread_t th_prod;
@@ -1334,8 +1358,28 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   pthread_t th_shut;
   MF_CHECK(pthread_create(&th_shut, NULL, shutdown_runner_thread, &shut_rc) == 0);
 
-  /* Verify shutdown thread is actively waiting while producer is held */
+  /* Deterministic handshake: wait until shutdown thread actively reaches drain wait point */
+  pthread_mutex_lock(&shut_hs.mutex);
+  while (!atomic_load_explicit(&shut_hs.entered, memory_order_acquire)) {
+    pthread_cond_wait(&shut_hs.cond, &shut_hs.mutex);
+  }
+  pthread_mutex_unlock(&shut_hs.mutex);
+
+  /* Verify shutdown thread is actively waiting at drain wait point */
+  MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 1);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+  /* Verify new submissions are rejected because admission is closed */
+  struct {
+    uint64_t dst;
+    uint32_t val;
+    uint32_t count;
+  } reject_kargs = {f_va, 0x12345678U, 1U};
+  uint64_t reject_id = mf_kfd_bridge_launch_kernel(
+      kernel, &reject_kargs, sizeof(reject_kargs),
+      1, 1, 1, 1, 1, 1, 0, 0);
+  MF_CHECK(reject_id == 0);
 
   /* Now resume the producer */
   pthread_mutex_lock(&pause_args.mutex);
@@ -1349,10 +1393,117 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(shut_rc == 0);
   MF_CHECK(mf_kfd_bridge_active_producers() == 0);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+  MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 0);
 
   mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
+  mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
   pthread_mutex_destroy(&pause_args.mutex);
   pthread_cond_destroy(&pause_args.cond);
+  pthread_mutex_destroy(&shut_hs.mutex);
+  pthread_cond_destroy(&shut_hs.cond);
+
+  /* Part G: Producer drain timeout: explicit failure, resource retention, refusal to re-init while producer active, and safe recovery after producer exit */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  void* g_cpu = NULL;
+  uint64_t g_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(4096, &g_cpu, &g_va) == 0);
+
+  struct ProducerShutdownPauseArgs g_pause;
+  atomic_init(&g_pause.pause_active, 1);
+  atomic_init(&g_pause.entered, 0);
+  pthread_mutex_init(&g_pause.mutex, NULL);
+  pthread_cond_init(&g_pause.cond, NULL);
+  mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &g_pause);
+
+  struct ShutdownWaitHandshake g_shut_hs;
+  atomic_init(&g_shut_hs.entered, 0);
+  pthread_mutex_init(&g_shut_hs.mutex, NULL);
+  pthread_cond_init(&g_shut_hs.cond, NULL);
+  mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &g_shut_hs);
+
+  /* Inject drain timeout */
+  mf_kfd_bridge_inject_producer_drain_timeout(1);
+
+  struct LaunchWorkerArgs g_worker_args = {kernel, g_va, 0};
+  pthread_t th_prod_g;
+  MF_CHECK(pthread_create(&th_prod_g, NULL, launch_single_worker, &g_worker_args) == 0);
+
+  pthread_mutex_lock(&g_pause.mutex);
+  while (!atomic_load_explicit(&g_pause.entered, memory_order_acquire)) {
+    pthread_cond_wait(&g_pause.cond, &g_pause.mutex);
+  }
+  pthread_mutex_unlock(&g_pause.mutex);
+  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+  int g_shut_rc = -999;
+  pthread_t th_shut_g;
+  MF_CHECK(pthread_create(&th_shut_g, NULL, shutdown_runner_thread, &g_shut_rc) == 0);
+
+  /* Wait for shutdown to reach drain wait */
+  pthread_mutex_lock(&g_shut_hs.mutex);
+  while (!atomic_load_explicit(&g_shut_hs.entered, memory_order_acquire)) {
+    pthread_cond_wait(&g_shut_hs.cond, &g_shut_hs.mutex);
+  }
+  pthread_mutex_unlock(&g_shut_hs.mutex);
+
+  /* Shutdown thread should exit with timeout failure */
+  pthread_join(th_shut_g, NULL);
+  MF_CHECK(g_shut_rc == -1);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0); /* Resources retained! */
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+  /* Re-init MUST be refused while old producer is still active */
+  MF_CHECK(mf_kfd_bridge_init() == -1);
+
+  /* Now resume and complete the paused producer */
+  pthread_mutex_lock(&g_pause.mutex);
+  atomic_store_explicit(&g_pause.pause_active, 0, memory_order_release);
+  pthread_cond_broadcast(&g_pause.cond);
+  pthread_mutex_unlock(&g_pause.mutex);
+
+  pthread_join(th_prod_g, NULL);
+  MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+  mf_kfd_bridge_inject_producer_drain_timeout(0);
+  mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
+  mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
+  pthread_mutex_destroy(&g_pause.mutex);
+  pthread_cond_destroy(&g_pause.cond);
+  pthread_mutex_destroy(&g_shut_hs.mutex);
+  pthread_cond_destroy(&g_shut_hs.cond);
+
+  /* Safe post-drain re-initialization and clean recovery */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  /* Allocate fresh buffer in new session */
+  void* post_cpu = NULL;
+  uint64_t post_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(4096, &post_cpu, &post_va) == 0);
+
+  /* Verify normal dispatch works after clean recovery */
+  struct {
+    uint64_t dst;
+    uint32_t val;
+    uint32_t count;
+  } post_kargs = {post_va, 0xBEEFCAFEU, 1U};
+  uint64_t post_id = mf_kfd_bridge_launch_kernel(
+      kernel, &post_kargs, sizeof(post_kargs),
+      1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+  MF_CHECK(post_id > 0);
+  MF_CHECK(mf_kfd_bridge_sync() == 0);
+  volatile uint32_t* post_p = (volatile uint32_t*)post_cpu;
+  MF_CHECK(post_p[0] == 0xBEEFCAFEU);
+
+  /* Clean shutdown */
+  int post_shut_rc = mf_kfd_bridge_shutdown();
+  MF_CHECK(post_shut_rc == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
   /* Re-initialize for rest of run */
   MF_CHECK(mf_kfd_bridge_init() == 0);
@@ -1776,22 +1927,36 @@ typedef struct {
   uint64_t kernarg_wrap_dispatches;
   uint64_t prefill_rounds;
   int wedged_recovery;
+  uint64_t elapsed_ns;
+  uint64_t duration_ms;
 } KfdMeasurementSnapshot;
 
 static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   if (snap == NULL) return;
+  char auto_run_id[64];
   const char* run_id = getenv("METAFLUX_REPO_RUN_ID");
   if (run_id == NULL || strlen(run_id) == 0) {
-    return;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    snprintf(auto_run_id, sizeof(auto_run_id), "kfd-run-%lx%08lx", (unsigned long)now.tv_sec, (unsigned long)now.tv_nsec);
+    run_id = auto_run_id;
   }
   const char* check_id = getenv("METAFLUX_REPO_CHECK_ID");
   if (check_id == NULL) check_id = "kfd-driver-repair";
+  char auto_head[65] = {0};
   const char* head_rev = getenv("METAFLUX_REPO_HEAD_REVISION");
-  if (head_rev == NULL) head_rev = "";
+  if (head_rev == NULL || strlen(head_rev) == 0) {
+    FILE* gf = popen("git rev-parse HEAD 2>/dev/null", "r");
+    if (gf) {
+      if (fscanf(gf, "%64s", auto_head) == 1) head_rev = auto_head;
+      pclose(gf);
+    }
+    if (head_rev == NULL || strlen(head_rev) == 0) head_rev = "unknown-head";
+  }
   const char* env_digest = getenv("METAFLUX_REPO_ENVIRONMENT_DIGEST");
-  if (env_digest == NULL) env_digest = "";
+  if (env_digest == NULL || strlen(env_digest) == 0) env_digest = "none";
   const char* policy_digest = getenv("METAFLUX_REPO_POLICY_DIGEST");
-  if (policy_digest == NULL) policy_digest = "";
+  if (policy_digest == NULL || strlen(policy_digest) == 0) policy_digest = "none";
 
   /* Determine build directory from executable path */
   char exe_path[1024];
@@ -1892,6 +2057,8 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
              "  \"repo_observations\": {\n"
              "    \"kfd-driver-repair\": {\n"
              "      \"repo_status\": \"passed\",\n"
+             "      \"repo_elapsed_ns\": %llu,\n"
+             "      \"repo_duration_ms\": %llu,\n"
              "      \"repo_queue_depth\": %u,\n"
              "      \"repo_aql_queue_capacity\": %u,\n"
              "      \"repo_signal_pool_capacity\": %u,\n"
@@ -1909,6 +2076,8 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
              "}\n",
           check_id, run_id, policy_digest, head_rev, env_digest,
           run_id, run_id, run_id, run_id,
+          (unsigned long long)snap->elapsed_ns,
+          (unsigned long long)snap->duration_ms,
           (unsigned int)snap->aql_queue_capacity,
           (unsigned int)snap->aql_queue_capacity,
           (unsigned int)snap->signal_pool_capacity,
@@ -1949,6 +2118,8 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
 }
 
 int main(void) {
+  struct timespec start_ts, end_ts;
+  clock_gettime(CLOCK_MONOTONIC, &start_ts);
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("=================================================================\n");
   printf(" MetaFlux KFD Driver Bridge Lifecycle & Repair Regression Test\n");
@@ -1971,8 +2142,16 @@ int main(void) {
   test_queue_reservation_and_signal_ticket_order();
   test_kernarg_boundary_validation();
 
+  clock_gettime(CLOCK_MONOTONIC, &end_ts);
+  uint64_t elapsed_ns = (uint64_t)(end_ts.tv_sec - start_ts.tv_sec) * 1000000000ULL +
+                        (uint64_t)(end_ts.tv_nsec - start_ts.tv_nsec);
+  uint64_t elapsed_ms = elapsed_ns / 1000000ULL;
+  if (elapsed_ms == 0) elapsed_ms = 1;
+
   /* Capture live measurements snapshot BEFORE final teardown */
   KfdMeasurementSnapshot snapshot;
+  snapshot.elapsed_ns = elapsed_ns;
+  snapshot.duration_ms = elapsed_ms;
   snapshot.aql_queue_capacity = mf_kfd_bridge_aql_queue_capacity();
   snapshot.signal_pool_capacity = mf_kfd_bridge_signal_pool_capacity();
   snapshot.kernarg_allocated_bytes = mf_kfd_bridge_kernarg_allocated_bytes();

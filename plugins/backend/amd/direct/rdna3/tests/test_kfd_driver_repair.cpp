@@ -678,6 +678,113 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   std::printf("  -> PASS: Destruction while gate blocked safely deferred reclamation and recovered cleanly\n");
 }
 
+static void test_daemon_multi_state_deferred_reclamation_and_retention() {
+  std::printf("[TEST 11] Multi-state deferred route reclamation: partial completion, retention of in-flight states, and memory lifetime...\n");
+
+  // Route A
+  auto route_a = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  MF_CHECK(route_a != nullptr && route_a->ready());
+  route_a->set_test_forced_queue_idx(0);
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_a(route_a->test_pool());
+  gate_fence_a.reset(1);
+  route_a->set_test_gate_fence(&gate_fence_a);
+
+  // Route B
+  auto route_b = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  MF_CHECK(route_b != nullptr && route_b->ready());
+  route_b->set_test_forced_queue_idx(0);
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_b(route_b->test_pool());
+  gate_fence_b.reset(1);
+  route_b->set_test_gate_fence(&gate_fence_b);
+
+  std::string diag;
+  metaflux::compiler::Kernel kernel_desc{};
+  kernel_desc.name = "fill_u32";
+  auto module_a = route_a->prepare(kernel_desc, 0, diag);
+  auto module_b = route_b->prepare(kernel_desc, 0, diag);
+  MF_CHECK(module_a != nullptr && module_b != nullptr);
+
+  const std::size_t n_elems = 1024;
+  std::vector<std::uint32_t> buf_a(n_elems, 0);
+  std::vector<std::uint32_t> buf_b(n_elems, 0);
+
+  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer lbuf_a{};
+  lbuf_a.bytes = reinterpret_cast<std::byte*>(buf_a.data());
+  lbuf_a.size_bytes = n_elems * sizeof(std::uint32_t);
+  lbuf_a.writable = true;
+  lbuf_a.gpu_va = 0;
+
+  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer lbuf_b{};
+  lbuf_b.bytes = reinterpret_cast<std::byte*>(buf_b.data());
+  lbuf_b.size_bytes = n_elems * sizeof(std::uint32_t);
+  lbuf_b.writable = true;
+  lbuf_b.gpu_va = 0;
+
+  // Launch A with timeout override
+  route_a->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  std::string diag_a;
+  bool ok_a = route_a->launch(*module_a, std::span(&lbuf_a, 1), 0xAAAA0001U,
+                              1, 1, 1, 256, 1, 1, diag_a);
+  MF_CHECK(!ok_a);
+
+  // Launch B with timeout override
+  route_b->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  std::string diag_b;
+  bool ok_b = route_b->launch(*module_b, std::span(&lbuf_b, 1), 0xBBBB0001U,
+                              1, 1, 1, 256, 1, 1, diag_b);
+  MF_CHECK(!ok_b);
+
+  auto* fence_a = route_a->test_queue_launch_fence(0);
+  auto* fence_b = route_b->test_queue_launch_fence(0);
+  MF_CHECK(fence_a != nullptr && fence_a->read_value() != 0);
+  MF_CHECK(fence_b != nullptr && fence_b->read_value() != 0);
+
+  // Destruct both routes while both gates are blocked
+  route_a.reset();
+  route_b.reset();
+
+  // Both should be deferred
+  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() >= 2);
+
+  // Release gate fence A ONLY. Gate fence B remains blocked!
+  gate_fence_a.reset(0);
+  MF_CHECK(fence_a->wait_equal(0, std::chrono::seconds(5)));
+  MF_CHECK(fence_a->read_value() == 0);
+  MF_CHECK(fence_b->read_value() != 0);
+
+  // Drain deferred reclamation: Route A should drain and reclaim, Route B must remain retained!
+  bool all_drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  MF_CHECK(!all_drained); // Not all drained because Route B is in-flight
+  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 1);
+
+  // Route B resources and fence remain valid and non-zero
+  MF_CHECK(fence_b->read_value() != 0);
+
+  // Now release gate fence B
+  gate_fence_b.reset(0);
+  MF_CHECK(fence_b->wait_equal(0, std::chrono::seconds(5)));
+  MF_CHECK(fence_b->read_value() == 0);
+
+  // Drain again: now everything should drain cleanly
+  all_drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  MF_CHECK(all_drained);
+  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 0);
+
+  // Subsequent clean execution
+  auto next_route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  MF_CHECK(next_route != nullptr && next_route->ready());
+  auto next_module = next_route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(next_module != nullptr);
+  std::string next_diag;
+  bool next_ok = next_route->launch(*next_module, std::span(&lbuf_a, 1), 0xFEEDFACEU,
+                                    1, 1, 1, 256, 1, 1, next_diag);
+  MF_CHECK(next_ok);
+  MF_CHECK(buf_a[0] == 0xFEEDFACEU);
+  MF_CHECK(buf_a[n_elems - 1] == 0xFEEDFACEU);
+
+  std::printf("  -> PASS: Multi-state deferred route reclamation, partial completion, and retention validated cleanly\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=================================================================\n");
@@ -716,6 +823,7 @@ int main() {
   test_daemon_timeout_mapping_lifecycle();
   test_daemon_controlled_gate_and_concurrent_teardown();
   test_daemon_teardown_while_gate_blocked_deferred_reclamation();
+  test_daemon_multi_state_deferred_reclamation_and_retention();
 
   std::printf("=================================================================\n");
   printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");

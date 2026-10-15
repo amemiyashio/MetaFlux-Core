@@ -221,26 +221,30 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept {
       }
     }
     if (all_drained) {
-      for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
-        if (def_state->queues[i].queue) {
-          def_state->queues[i].queue->shutdown();
-        }
-        drain_pending_timeout_pins_locked(def_state.get(), def_state->queues[i], false);
-        def_state->queues[i].launch_fence.reset();
-        def_state->queues[i].staging_buffers.clear();
-      }
-      std::lock_guard<std::mutex> pin_lock(def_state->pinned_cache_mutex);
-      for (auto& [ptr, entry] : def_state->pinned_cache) {
-        if (entry.host_ptr != nullptr) {
-          hsa_amd_memory_unlock(entry.host_ptr);
-        }
-      }
-      def_state->pinned_cache.clear();
-      if (def_state->pool) {
-        def_state->pool->shutdown();
-      }
-      def_state->device.shutdown();
+      auto state_to_drain = std::move(*it);
       it = g_deferred_states.erase(it);
+
+      for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+        if (state_to_drain->queues[i].queue) {
+          state_to_drain->queues[i].queue->shutdown();
+        }
+        drain_pending_timeout_pins_locked(state_to_drain.get(), state_to_drain->queues[i], false);
+        state_to_drain->queues[i].launch_fence.reset();
+        state_to_drain->queues[i].staging_buffers.clear();
+      }
+      {
+        std::lock_guard<std::mutex> pin_lock(state_to_drain->pinned_cache_mutex);
+        for (auto& [ptr, entry] : state_to_drain->pinned_cache) {
+          if (entry.host_ptr != nullptr) {
+            hsa_amd_memory_unlock(entry.host_ptr);
+          }
+        }
+        state_to_drain->pinned_cache.clear();
+      }
+      if (state_to_drain->pool) {
+        state_to_drain->pool->shutdown();
+      }
+      state_to_drain->device.shutdown();
     } else {
       ++it;
     }
