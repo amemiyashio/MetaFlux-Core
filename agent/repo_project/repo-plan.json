@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 413,
+  "repo_plan_revision": 422,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -157,7 +157,7 @@
         "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
       "repo_validation_revision": 3
@@ -629,7 +629,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Reopen the accepted KFD repair after the code/evidence audit of commit 1f05dd27. Preserve existing scratch padding, mapping, lock-order, signal-generation, kernarg-wrap and real-device correctness fixes. Close the following demonstrated code gaps in the existing implementation, using the smallest correct design and deleting superseded synchronization rather than adding parallel mechanisms. (1) Queue reservation and completion-signal ownership must preserve a compatible order. Add a deterministic regression that pauses producer A after reserving the queue head but before assigning a signal ticket, lets producer B submit a full signal-pool generation, then resumes A. Both producers and all unique outputs must complete without a circular wait, false wedged result or overwritten packet/signal; the existing pre-assign pause after ticket allocation does not cover this window. (2) Shutdown closes producer admission and accounts for producers already past the entry check before destroying resources. Treat failed sync, fence timeout and queue-destruction errors explicitly. Kernargs, signals, staging buffers and host pins remain valid until device completion or a verified cancellation/quiescence path; hsa_queue_destroy alone is not evidence of drain. Exercise bridge and daemon teardown while a controlled GPU gate still holds work in flight, including concurrent producer/shutdown and injected sync/cancellation failures, with bounded outcomes and independent resource-lifetime observations. No discarded wait result may authorize reclamation. (3) Reject oversized kernarg input, alignment/addition overflow and inconsistent pointer/size pairs before changing ring offsets or queue state. Cover the usable ring limit, limit+1, over-4MiB payloads and SIZE_MAX alignment boundaries with canaries and unchanged-state assertions. (4) Bind evidence to the exact Dev and Release bridge/native executables, loaded runtime/implementation artifacts and actual embedded or loaded kernel bytes, not only the unrelated llama backend shared object. Use run-scoped artifact IDs so both preset receipts coexist; source HEAD, environment, commands and file digests must agree. (5) Preserve existing 1200-dispatch queue wrap, 1000-dispatch multithread stress, 4MiB kernarg wrap, signal-generation, producer-consumer data checks, daemon eviction/timeout protection and 20 alternating prefill regressions. Counts come from successful live execution before shutdown, missing kernels or skipped required scenarios fail, and per-dispatch independent outputs detect loss or corruption. Distinguish injected software-wedged flag recovery from actual GPU Hang/reset recovery; resetting a flag is not queue repair. All new deterministic regressions belong to check:kfd-driver-repair and must pass in both Dev and Release with complete raw logs and no unexpected reset, timeout or stale evidence. Retain historical attempts and logs as diagnostics only. Harness or policy changes require a new full self-check and explicit review before product acceptance.",
+      "repo_description": "Harden KFD driver bridge and daemon resource lifecycle against 4 specific gaps: (1) Fix deferred reclamation mutex lifetime bug in drain_deferred_reclamation() ensuring lock guards exit before destroying State; verify multi-state deferred reclamation, completed object reclamation and in-flight object retention. (2) Eliminate data races between shutdown and producers on s_kfd_shutting_down/s_kfd_active with atomic synchronization; reject new submissions, fully account for and drain in-flight producers, retain resources on failure, refuse re-init while old producers active. (3) TEST 13 Part F deterministic handshake: verify shutdown thread has actively reached drain wait before releasing paused producer; add producer-drain-timeout test verifying resource retention and safe post-drain recovery without sleep. (4) Dev/Release run-scoped evidence binding for bridge/native binaries, loaded runtime, and kernel bytes with accurate monotonic clock duration (repo_duration_ms > 0).",
       "repo_id": "task-kfd-driver-repair",
       "repo_outcome": "KFD bridge and daemon pass deterministic reservation-order, failed-teardown and kernarg-boundary regressions in Dev and Release, with evidence bound to the executed binaries and kernels.",
       "repo_owner": "backend",
@@ -663,10 +663,10 @@
         "agent/repo_project/repo-risk-profiles.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Repair KFD reservation ordering, failed teardown and kernarg bounds with verified binaries",
-      "repo_validation_revision": 14
+      "repo_validation_revision": 15
     },
     {
       "repo_acceptance": [
