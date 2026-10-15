@@ -1972,8 +1972,32 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     pthread_mutex_destroy(&j_args.mutex);
     pthread_cond_destroy(&j_args.cond);
 
+    /* Verify new session can do verified compute with fresh kernel and fresh buffer */
+    uint64_t fresh_kj = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_kj == 0) fresh_kj = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_kj != 0);
+
+    void* fresh_cpuj = NULL;
+    uint64_t fresh_vaj = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpuj, &fresh_vaj) == 0);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } fresh_kargsj = {fresh_vaj, 0x11112222U, 1U};
+    uint64_t fresh_idj = mf_kfd_bridge_launch_kernel(
+        fresh_kj, &fresh_kargsj, sizeof(fresh_kargsj),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_idj > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_pj = (volatile uint32_t*)fresh_cpuj;
+    MF_CHECK(fresh_pj[0] == 0x11112222U);
+    MF_CHECK(mf_kfd_bridge_free(fresh_cpuj, 4096) == 0);
+
     /* Clean shutdown of session */
     MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
   }
 
   /* Part K: Sync pre-admission pause race:
@@ -2054,146 +2078,381 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     pthread_mutex_destroy(&k_args.mutex);
     pthread_cond_destroy(&k_args.cond);
 
-    /* Clean shutdown of session */
-    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
-  }
+    /* Verify new session can do verified compute with fresh kernel and fresh buffer */
+    uint64_t fresh_kk = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_kk == 0) fresh_kk = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_kk != 0);
 
-  /* Part L: Controlled GPU Gate Regression:
-   * Keep a real hardware task incomplete via gate hook.
-   * Concurrently trigger shutdown and sync.
-   * Verify sync does NOT prematurely report success (0) while task is incomplete.
-   * When gate releases / completes, verify sync and shutdown complete cleanly.
-   * When gate fails / times out, verify explicit failure -1 and resource retention. */
-  for (int iter = 0; iter < 2; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
-    MF_CHECK(mf_kfd_bridge_is_active() == 1);
-    mf_kfd_bridge_reset_wedged();
-
-    kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
-    if (kernel == 0) kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
-    MF_CHECK(kernel != 0);
-
-    void* l_cpu = NULL;
-    uint64_t l_va = 0;
-    MF_CHECK(mf_kfd_bridge_alloc(4096, &l_cpu, &l_va) == 0);
-
-    /* Case L1: Gate held incomplete, then opened -> genuine completion */
-    struct GpuGateHandshake l_gate;
-    atomic_init(&l_gate.gate_active, 1);
-    atomic_init(&l_gate.gate_mode, 0); /* 0 = complete on release */
-    atomic_init(&l_gate.entered, 0);
-    pthread_mutex_init(&l_gate.mutex, NULL);
-    pthread_cond_init(&l_gate.cond, NULL);
-    mf_kfd_bridge_set_test_gpu_gate_hook(test_gpu_gate_cb, &l_gate);
+    void* fresh_cpuk = NULL;
+    uint64_t fresh_vak = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpuk, &fresh_vak) == 0);
 
     struct {
       uint64_t dst;
       uint32_t val;
       uint32_t count;
-    } l_kargs = {l_va, 0x99887766U, 1U};
-    uint64_t l_id = mf_kfd_bridge_launch_kernel(
-        kernel, &l_kargs, sizeof(l_kargs),
-        1, 1, 1, 1, 1, 1, 0, 0 /* async */);
-    MF_CHECK(l_id == 1);
+    } fresh_kargsk = {fresh_vak, 0x33334444U, 1U};
+    uint64_t fresh_idk = mf_kfd_bridge_launch_kernel(
+        fresh_kk, &fresh_kargsk, sizeof(fresh_kargsk),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_idk > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_pk = (volatile uint32_t*)fresh_cpuk;
+    MF_CHECK(fresh_pk[0] == 0x33334444U);
+    MF_CHECK(mf_kfd_bridge_free(fresh_cpuk, 4096) == 0);
 
-    /* Launch concurrent sync thread */
+    /* Clean shutdown of session */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+  }
+
+  /* Part L: Controlled Hardware Device Gate and In-flight Hold Regression:
+   * Keep a real hardware task incomplete on GPU via AQL device barrier gate.
+   * Concurrently trigger shutdown and sync.
+   * Verify sync does NOT prematurely report success (0) while task is incomplete.
+   * When hardware gate releases, verify sync returns 0, shutdown completes cleanly,
+   * and computation output 0xCAFEBABE is verified.
+   * When hardware gate times out (50ms), verify explicit failure -1, wedged queue,
+   * and resource retention. */
+  for (int iter = 0; iter < 2; ++iter) {
+    /* Case L1: Real hardware AQL device barrier gate hold & release */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t l_kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (l_kernel == 0) l_kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(l_kernel != 0);
+
+    void* l_cpu = NULL;
+    MF_CHECK(posix_memalign(&l_cpu, 4096, 4096) == 0 && l_cpu != NULL);
+    memset(l_cpu, 0, 4096);
+    uint64_t l_va = 0;
+    MF_CHECK(mf_kfd_bridge_lock_fresh(l_cpu, 4096, &l_va) == 0 && l_va != 0);
+
+    uint64_t gate_sig = 0;
+    MF_CHECK(mf_kfd_bridge_create_signal(1, &gate_sig) == 0 && gate_sig != 0);
+    MF_CHECK(mf_kfd_bridge_load_signal(gate_sig) == 1);
+
+    /* Submit hardware barrier gate packet waiting on gate_sig */
+    MF_CHECK(mf_kfd_bridge_submit_barrier_gate(gate_sig) == 0);
+
+    /* Submit compute kernel dispatch into the queue behind the barrier gate */
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } l_kargs = {l_va, 0xCAFEBABE, 1U};
+    uint64_t l_id = mf_kfd_bridge_launch_kernel(
+        l_kernel, &l_kargs, sizeof(l_kargs),
+        1, 1, 1, 1, 1, 1, 0, 0 /* async */);
+    MF_CHECK(l_id > 0);
+
+    /* Verify device task is genuinely in-flight:
+     * gate signal is 1, buffer is still unwritten 0, lowest uncompleted ticket is l_id */
+    MF_CHECK(mf_kfd_bridge_load_signal(gate_sig) == 1);
+    volatile uint32_t* lp = (volatile uint32_t*)l_cpu;
+    MF_CHECK(lp[0] == 0);
+    MF_CHECK(mf_kfd_bridge_lowest_uncompleted_ticket() == l_id);
+
+    /* Concurrently launch sync */
     int l_sync_rc = -999;
     pthread_t th_l_sync;
     MF_CHECK(pthread_create(&th_l_sync, NULL, sync_runner_thread, &l_sync_rc) == 0);
 
-    /* Wait for sync to reach GPU gate */
-    pthread_mutex_lock(&l_gate.mutex);
-    while (!atomic_load_explicit(&l_gate.entered, memory_order_acquire)) {
-      pthread_cond_wait(&l_gate.cond, &l_gate.mutex);
-    }
-    pthread_mutex_unlock(&l_gate.mutex);
+    /* Small sleep to let sync thread enter wait on device completion signal */
+    usleep(5000);
 
     /* Verify sync is waiting: has NOT prematurely reported success */
     MF_CHECK(l_sync_rc == -999);
-    MF_CHECK(mf_kfd_bridge_lowest_uncompleted_ticket() == 1);
+    MF_CHECK(lp[0] == 0);
 
     /* Concurrently launch shutdown */
     int l_shut_rc = -999;
     pthread_t th_l_shut;
     MF_CHECK(pthread_create(&th_l_shut, NULL, shutdown_runner_thread, &l_shut_rc) == 0);
 
-    /* Verify while gate is active, neither sync nor shutdown has finished */
+    /* Small sleep to let shutdown thread reach drain wait */
+    usleep(5000);
+
+    /* Verify while hardware gate is held, neither sync nor shutdown has finished */
     MF_CHECK(l_sync_rc == -999);
     MF_CHECK(l_shut_rc == -999);
+    MF_CHECK(lp[0] == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
 
-    /* Now open the gate to allow task to finish */
-    pthread_mutex_lock(&l_gate.mutex);
-    atomic_store_explicit(&l_gate.gate_active, 0, memory_order_release);
-    pthread_cond_broadcast(&l_gate.cond);
-    pthread_mutex_unlock(&l_gate.mutex);
+    /* Now release hardware barrier gate by setting gate signal to 0.
+     * GPU CP hardware executes barrier release, then kernel dispatch executes and signals completion. */
+    mf_kfd_bridge_set_signal(gate_sig, 0);
 
     pthread_join(th_l_sync, NULL);
     MF_CHECK(l_sync_rc == 0);
 
     pthread_join(th_l_shut, NULL);
     MF_CHECK(l_shut_rc == 0);
+
+    /* Verify genuine hardware compute output */
+    MF_CHECK(lp[0] == 0xCAFEBABE);
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
     MF_CHECK(mf_kfd_bridge_is_active() == 0);
 
-    mf_kfd_bridge_set_test_gpu_gate_hook(NULL, NULL);
-    pthread_mutex_destroy(&l_gate.mutex);
-    pthread_cond_destroy(&l_gate.cond);
+    mf_kfd_bridge_destroy_signal(gate_sig);
+    free(l_cpu);
 
-    /* Case L2: Gate fails/times out -> explicit failure and resource retention */
+    /* Case L2: Real hardware device barrier gate timeout -> wedged & resource retention */
     MF_CHECK(mf_kfd_bridge_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
+    uint64_t l2_kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (l2_kernel == 0) l2_kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(l2_kernel != 0);
+
     void* l2_cpu = NULL;
     uint64_t l2_va = 0;
     MF_CHECK(mf_kfd_bridge_alloc(4096, &l2_cpu, &l2_va) == 0);
+    memset(l2_cpu, 0, 4096);
 
-    struct GpuGateHandshake l2_gate;
-    atomic_init(&l2_gate.gate_active, 1);
-    atomic_init(&l2_gate.gate_mode, 1); /* 1 = return failure from gate */
-    atomic_init(&l2_gate.entered, 0);
-    pthread_mutex_init(&l2_gate.mutex, NULL);
-    pthread_cond_init(&l2_gate.cond, NULL);
-    mf_kfd_bridge_set_test_gpu_gate_hook(test_gpu_gate_cb, &l2_gate);
+    mf_kfd_bridge_set_sync_timeout_ms(50);
+
+    uint64_t gate_sig2 = 0;
+    MF_CHECK(mf_kfd_bridge_create_signal(1, &gate_sig2) == 0 && gate_sig2 != 0);
+    MF_CHECK(mf_kfd_bridge_submit_barrier_gate(gate_sig2) == 0);
 
     struct {
       uint64_t dst;
       uint32_t val;
       uint32_t count;
-    } l2_kargs = {l2_va, 0x12344321U, 1U};
+    } l2_kargs = {l2_va, 0xDEADBEEFU, 1U};
     uint64_t l2_id = mf_kfd_bridge_launch_kernel(
-        kernel, &l2_kargs, sizeof(l2_kargs),
+        l2_kernel, &l2_kargs, sizeof(l2_kargs),
         1, 1, 1, 1, 1, 1, 0, 0 /* async */);
-    MF_CHECK(l2_id == 1);
+    MF_CHECK(l2_id > 0);
 
-    int l2_sync_rc = -999;
-    pthread_t th_l2_sync;
-    MF_CHECK(pthread_create(&th_l2_sync, NULL, sync_runner_thread, &l2_sync_rc) == 0);
-
-    pthread_mutex_lock(&l2_gate.mutex);
-    while (!atomic_load_explicit(&l2_gate.entered, memory_order_acquire)) {
-      pthread_cond_wait(&l2_gate.cond, &l2_gate.mutex);
-    }
-    pthread_mutex_unlock(&l2_gate.mutex);
-
-    /* Release gate to report failure */
-    pthread_mutex_lock(&l2_gate.mutex);
-    atomic_store_explicit(&l2_gate.gate_active, 0, memory_order_release);
-    pthread_cond_broadcast(&l2_gate.cond);
-    pthread_mutex_unlock(&l2_gate.mutex);
-
-    pthread_join(th_l2_sync, NULL);
-    /* Sync MUST report explicit failure -1, never success 0 */
+    /* Sync must time out after 50ms on real hardware gate hold */
+    int l2_sync_rc = mf_kfd_bridge_sync();
     MF_CHECK(l2_sync_rc == -1);
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
 
+    /* Shutdown must fail and retain resources */
     int l2_shut_rc = mf_kfd_bridge_shutdown();
-    /* Shutdown MUST fail because GPU work was not drained cleanly */
     MF_CHECK(l2_shut_rc == -1);
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
 
+    /* Release hardware gate and unwedge queue so GPU CP retires cleanly */
+    mf_kfd_bridge_set_sync_timeout_ms(2000);
+    mf_kfd_bridge_reset_wedged();
+    mf_kfd_bridge_set_signal(gate_sig2, 0);
+
+    /* Drain the retired work to ensure GPU is idle before signal destruction and shutdown */
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    mf_kfd_bridge_destroy_signal(gate_sig2);
+
+    /* Clean shutdown and fresh session compute check */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t fresh_kl2 = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_kl2 == 0) fresh_kl2 = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_kl2 != 0);
+
+    void* fresh_cpul2 = NULL;
+    uint64_t fresh_val2 = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpul2, &fresh_val2) == 0);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } fresh_kargsl2 = {fresh_val2, 0xABCDEF01U, 1U};
+    uint64_t fresh_idl2 = mf_kfd_bridge_launch_kernel(
+        fresh_kl2, &fresh_kargsl2, sizeof(fresh_kargsl2),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_idl2 > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_pl2 = (volatile uint32_t*)fresh_cpul2;
+    MF_CHECK(fresh_pl2[0] == 0xABCDEF01U);
+    MF_CHECK(mf_kfd_bridge_free(fresh_cpul2, 4096) == 0);
+
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+
+    /* Case L3: Supplementary simulated hook error injection */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t l3_kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (l3_kernel == 0) l3_kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(l3_kernel != 0);
+
+    void* l3_cpu = NULL;
+    uint64_t l3_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &l3_cpu, &l3_va) == 0);
+
+    struct GpuGateHandshake l3_gate;
+    atomic_init(&l3_gate.gate_active, 1);
+    atomic_init(&l3_gate.gate_mode, 1); /* 1 = return failure from gate */
+    atomic_init(&l3_gate.entered, 0);
+    pthread_mutex_init(&l3_gate.mutex, NULL);
+    pthread_cond_init(&l3_gate.cond, NULL);
+    mf_kfd_bridge_set_test_gpu_gate_hook(test_gpu_gate_cb, &l3_gate);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } l3_kargs = {l3_va, 0x12344321U, 1U};
+    uint64_t l3_launch_id = mf_kfd_bridge_launch_kernel(
+        l3_kernel, &l3_kargs, sizeof(l3_kargs),
+        1, 1, 1, 1, 1, 1, 0, 0 /* async */);
+    MF_CHECK(l3_launch_id == 1);
+
+    int l3_sync_rc = -999;
+    pthread_t th_l3_sync;
+    MF_CHECK(pthread_create(&th_l3_sync, NULL, sync_runner_thread, &l3_sync_rc) == 0);
+
+    pthread_mutex_lock(&l3_gate.mutex);
+    while (!atomic_load_explicit(&l3_gate.entered, memory_order_acquire)) {
+      pthread_cond_wait(&l3_gate.cond, &l3_gate.mutex);
+    }
+    pthread_mutex_unlock(&l3_gate.mutex);
+
+    /* Release gate to report injected failure */
+    pthread_mutex_lock(&l3_gate.mutex);
+    atomic_store_explicit(&l3_gate.gate_active, 0, memory_order_release);
+    pthread_cond_broadcast(&l3_gate.cond);
+    pthread_mutex_unlock(&l3_gate.mutex);
+
+    pthread_join(th_l3_sync, NULL);
+    MF_CHECK(l3_sync_rc == -1);
+
+    int l3_shut_rc = mf_kfd_bridge_shutdown();
+    MF_CHECK(l3_shut_rc == -1);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+
     mf_kfd_bridge_set_test_gpu_gate_hook(NULL, NULL);
-    pthread_mutex_destroy(&l2_gate.mutex);
-    pthread_cond_destroy(&l2_gate.cond);
+    pthread_mutex_destroy(&l3_gate.mutex);
+    pthread_cond_destroy(&l3_gate.cond);
+
+    mf_kfd_bridge_reset_wedged();
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+  }
+
+  /* Part M: Public mf_kfd_bridge_sync() outer admission race:
+   * Thread calls public mf_kfd_bridge_sync().
+   * Target ticket and old_session captured -> pauses before active_syncs is incremented.
+   * Concurrent shutdown completes and clean re-init creates a new session.
+   * Paused sync thread resumes: must be rejected with -1, must not touch new session or
+   * reclaimed resources, must not underflow active_syncs counter.
+   * New session's watermark, count, and wedged state remain pristine.
+   * Fresh session performs verified compute and checks output. */
+  for (int iter = 0; iter < 2; ++iter) {
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+    uint64_t old_session = mf_kfd_bridge_session_id();
+
+    uint64_t m_kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (m_kernel == 0) m_kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(m_kernel != 0);
+
+    void* m_cpu = NULL;
+    uint64_t m_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &m_cpu, &m_va) == 0);
+
+    /* Dispatch a kernel to get ticket 1 */
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } m_kargs = {m_va, 0x77778888U, 1U};
+    uint64_t t1 = mf_kfd_bridge_launch_kernel(
+        m_kernel, &m_kargs, sizeof(m_kargs),
+        1, 1, 1, 1, 1, 1, 0, 0 /* async */);
+    MF_CHECK(t1 == 1);
+
+    struct PreAdmissionPauseArgs m_args;
+    atomic_init(&m_args.pause_active, 1);
+    atomic_init(&m_args.entered, 0);
+    pthread_mutex_init(&m_args.mutex, NULL);
+    pthread_cond_init(&m_args.cond, NULL);
+    mf_kfd_bridge_set_test_sync_outer_pre_admission_pause_hook(test_pre_admission_pause_cb, &m_args);
+
+    int m_sync_rc = 999;
+    pthread_t th_m;
+    MF_CHECK(pthread_create(&th_m, NULL, sync_runner_thread, &m_sync_rc) == 0);
+
+    /* Wait for sync thread to enter outer pre-admission pause */
+    pthread_mutex_lock(&m_args.mutex);
+    while (!atomic_load_explicit(&m_args.entered, memory_order_acquire)) {
+      pthread_cond_wait(&m_args.cond, &m_args.mutex);
+    }
+    pthread_mutex_unlock(&m_args.mutex);
+
+    /* Active syncs must still be 0 */
+    MF_CHECK(mf_kfd_bridge_active_syncs() == 0);
+
+    /* Shutdown current session cleanly */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+
+    /* Re-init bridge to start fresh session */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    MF_CHECK(mf_kfd_bridge_session_id() > old_session);
+
+    uint64_t prev_completed = mf_kfd_bridge_completed_dispatches();
+
+    /* Resume paused sync thread */
+    pthread_mutex_lock(&m_args.mutex);
+    atomic_store_explicit(&m_args.pause_active, 0, memory_order_release);
+    pthread_cond_broadcast(&m_args.cond);
+    pthread_mutex_unlock(&m_args.mutex);
+
+    pthread_join(th_m, NULL);
+
+    /* Public sync() must have been rejected with -1 */
+    MF_CHECK(m_sync_rc == -1);
+    /* Active syncs must remain strictly 0 (no underflow) */
+    MF_CHECK(mf_kfd_bridge_active_syncs() == 0);
+    MF_CHECK(mf_kfd_bridge_lowest_uncompleted_ticket() == 1);
+    MF_CHECK(mf_kfd_bridge_completed_dispatches() == prev_completed);
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+    mf_kfd_bridge_set_test_sync_outer_pre_admission_pause_hook(NULL, NULL);
+    pthread_mutex_destroy(&m_args.mutex);
+    pthread_cond_destroy(&m_args.cond);
+
+    /* Fresh session compute check */
+    uint64_t fresh_km = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (fresh_km == 0) fresh_km = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(fresh_km != 0);
+
+    void* fresh_cpum = NULL;
+    uint64_t fresh_vam = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &fresh_cpum, &fresh_vam) == 0);
+
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } fresh_kargsm = {fresh_vam, 0x87654321U, 1U};
+    uint64_t fresh_idm = mf_kfd_bridge_launch_kernel(
+        fresh_km, &fresh_kargsm, sizeof(fresh_kargsm),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(fresh_idm > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* fresh_pm = (volatile uint32_t*)fresh_cpum;
+    MF_CHECK(fresh_pm[0] == 0x87654321U);
+    MF_CHECK(mf_kfd_bridge_free(fresh_cpum, 4096) == 0);
+
+    /* Clean shutdown of session */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
   }
 
   /* Restore default timeout 2000ms */

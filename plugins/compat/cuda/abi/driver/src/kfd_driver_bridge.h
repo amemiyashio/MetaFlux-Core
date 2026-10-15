@@ -118,6 +118,14 @@ void mf_kfd_bridge_set_sync_timeout_ms(uint32_t ms);
 typedef void (*mf_kfd_pre_admission_pause_hook_t)(void* user_data);
 void mf_kfd_bridge_set_test_launch_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
 void mf_kfd_bridge_set_test_sync_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
+void mf_kfd_bridge_set_test_sync_outer_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
+
+/* Real hardware AQL device barrier gate helpers */
+int mf_kfd_bridge_create_signal(uint32_t initial_value, uint64_t* out_signal_handle);
+void mf_kfd_bridge_set_signal(uint64_t signal_handle, int64_t value);
+int64_t mf_kfd_bridge_load_signal(uint64_t signal_handle);
+void mf_kfd_bridge_destroy_signal(uint64_t signal_handle);
+int mf_kfd_bridge_submit_barrier_gate(uint64_t gate_signal_handle);
 
 /* Controlled GPU gate hook: returns 0 if task completed, !=0 if task is held incomplete */
 typedef int (*mf_kfd_gpu_gate_hook_t)(uint64_t ticket, void* user_data);
