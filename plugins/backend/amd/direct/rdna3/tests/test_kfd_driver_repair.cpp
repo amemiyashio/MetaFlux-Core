@@ -602,6 +602,82 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
   std::printf("  -> PASS: Controlled GPU gate holding in-flight work safely released and recovered\n");
 }
 
+static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
+  std::printf("[TEST 10] Daemon route destruction with gate blocked: verify deferred reclamation...\n");
+
+  auto route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  MF_CHECK(route != nullptr);
+  MF_CHECK(route->ready());
+
+  route->set_test_forced_queue_idx(0);
+
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
+  gate_fence.reset(1); // Block GPU CP
+  route->set_test_gate_fence(&gate_fence);
+
+  std::string diag;
+  metaflux::compiler::Kernel kernel_desc{};
+  kernel_desc.name = "fill_u32";
+  auto module = route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(module != nullptr);
+
+  const std::size_t buffer_elements = 1024;
+  const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
+  std::vector<std::uint32_t> buf(buffer_elements, 0);
+  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+  launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
+  launch_buf.size_bytes = buffer_bytes;
+  launch_buf.writable = true;
+  launch_buf.gpu_va = 0;
+
+  // 1. Launch with timeout override: GPU is blocked by gate_fence, so launch times out
+  route->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  std::string launch_diag;
+  bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xCAFEBABEU,
+                          1, 1, 1, 256, 1, 1, launch_diag);
+  MF_CHECK(!ok); // Timed out
+
+  // 2. Buffer remains pinned and fence is non-zero
+  MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+  auto* launch_fence = route->test_queue_launch_fence(0);
+  MF_CHECK(launch_fence != nullptr);
+  MF_CHECK(launch_fence->read_value() != 0);
+
+  // 3. Destruct route while GPU gate is STILL holding the in-flight work
+  // Route destructor must NOT unpin buffer, destroy fence, free staging buffer, or destroy active queue!
+  route.reset();
+
+  // 4. Verify route was deferred and NOT prematurely reclaimed
+  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() >= 1);
+
+  // 5. Release gate fence: GPU CP clears barrier and completes the kernel
+  gate_fence.reset(0);
+  MF_CHECK(launch_fence->wait_equal(0, std::chrono::seconds(5)));
+  MF_CHECK(launch_fence->read_value() == 0);
+
+  // 6. Now that GPU is quiescent, drain deferred reclamation
+  bool drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  MF_CHECK(drained);
+  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 0);
+
+  // 7. Verify subsequent route creation and launch succeeds cleanly
+  auto next_route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  MF_CHECK(next_route != nullptr);
+  MF_CHECK(next_route->ready());
+
+  auto next_module = next_route->prepare(kernel_desc, 0, diag);
+  MF_CHECK(next_module != nullptr);
+
+  std::string next_diag;
+  bool next_ok = next_route->launch(*next_module, std::span(&launch_buf, 1), 0xCAFE0001U,
+                                    1, 1, 1, 256, 1, 1, next_diag);
+  MF_CHECK(next_ok);
+  MF_CHECK(buf[0] == 0xCAFE0001U);
+  MF_CHECK(buf[buffer_elements - 1] == 0xCAFE0001U);
+
+  std::printf("  -> PASS: Destruction while gate blocked safely deferred reclamation and recovered cleanly\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("=================================================================\n");
@@ -639,6 +715,7 @@ int main() {
   test_daemon_mapping_eviction_window_prevention();
   test_daemon_timeout_mapping_lifecycle();
   test_daemon_controlled_gate_and_concurrent_teardown();
+  test_daemon_teardown_while_gate_blocked_deferred_reclamation();
 
   std::printf("=================================================================\n");
   printf(" RESULT: ALL NATIVE KFD DRIVER REPAIR REGRESSIONS PASSED\n");

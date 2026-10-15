@@ -14,8 +14,8 @@ int mf_kfd_bridge_is_active(void);
 /* Attempts to initialize direct KFD / HSA queue execution; returns 0 on success, -1 on failure */
 int mf_kfd_bridge_init(void);
 
-/* Shuts down direct KFD / HSA queue execution */
-void mf_kfd_bridge_shutdown(void);
+/* Shuts down direct KFD / HSA queue execution; returns 0 on clean shutdown, -1 on timeout or failure */
+int mf_kfd_bridge_shutdown(void);
 
 /* Zero-copy host-registered memory allocation and freeing for unified APU memory */
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
@@ -72,6 +72,13 @@ void mf_kfd_bridge_set_test_slot_wait_hook(mf_kfd_slot_wait_hook_t hook, void* u
 
 typedef void (*mf_kfd_post_queue_reserve_hook_t)(uint64_t queue_index, void* user_data);
 void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_hook_t hook, void* user_data);
+
+typedef void (*mf_kfd_producer_pause_hook_t)(void* user_data);
+void mf_kfd_bridge_set_test_producer_pause_hook(mf_kfd_producer_pause_hook_t hook, void* user_data);
+
+void mf_kfd_bridge_inject_queue_destroy_failure(int enable);
+void mf_kfd_bridge_inject_sync_failure(int enable);
+void mf_kfd_bridge_inject_producer_drain_timeout(int enable);
 
 int mf_kfd_bridge_test_has_reclaimed_resources(void);
 uint64_t mf_kfd_bridge_current_kernarg_offset(void);

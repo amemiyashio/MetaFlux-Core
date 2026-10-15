@@ -1131,6 +1131,7 @@ struct ConcurrentShutdownWorkerArgs {
   uint64_t kernel;
   uint64_t gpu_va;
   atomic_int stop;
+  atomic_int launched_count;
 };
 
 static void* concurrent_shutdown_worker(void* arg) {
@@ -1148,11 +1149,39 @@ static void* concurrent_shutdown_worker(void* arg) {
     (void)mf_kfd_bridge_launch_kernel(
         a->kernel, &kargs, sizeof(kargs),
         256, 1, 1, 256, 1, 1, 0, 0 /* async */);
+    atomic_fetch_add_explicit(&a->launched_count, 1, memory_order_release);
     count++;
     if ((count & 0x1F) == 0) {
       sched_yield();
     }
   }
+  return NULL;
+}
+
+struct ProducerShutdownPauseArgs {
+  atomic_int pause_active;
+  atomic_int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void producer_shutdown_pause_cb(void* user_data) {
+  struct ProducerShutdownPauseArgs* args = (struct ProducerShutdownPauseArgs*)user_data;
+  if (!args) return;
+  if (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+    pthread_mutex_lock(&args->mutex);
+    atomic_store_explicit(&args->entered, 1, memory_order_release);
+    pthread_cond_broadcast(&args->cond);
+    while (atomic_load_explicit(&args->pause_active, memory_order_acquire)) {
+      pthread_cond_wait(&args->cond, &args->mutex);
+    }
+    pthread_mutex_unlock(&args->mutex);
+  }
+}
+
+static void* shutdown_runner_thread(void* arg) {
+  int* out_rc = (int*)arg;
+  *out_rc = mf_kfd_bridge_shutdown();
   return NULL;
 }
 
@@ -1186,7 +1215,8 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(id > 0);
   }
 
-  mf_kfd_bridge_shutdown();
+  int rc_a = mf_kfd_bridge_shutdown();
+  MF_CHECK(rc_a == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 0);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
@@ -1198,8 +1228,8 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * In-flight work cannot be verified complete: resources MUST be retained, not reclaimed. */
   mf_kfd_bridge_inject_wedged_for_test();
   MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
-  mf_kfd_bridge_shutdown();
-  MF_CHECK(mf_kfd_bridge_is_active() == 0);
+  int rc_b = mf_kfd_bridge_shutdown();
+  MF_CHECK(rc_b == -1);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
 
   /* Re-initialize for Part C */
@@ -1211,13 +1241,20 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   void* conc_cpu = NULL;
   uint64_t conc_va = 0;
   MF_CHECK(mf_kfd_bridge_alloc(4096, &conc_cpu, &conc_va) == 0);
-  struct ConcurrentShutdownWorkerArgs conc_args = {kernel, conc_va, 0};
+  struct ConcurrentShutdownWorkerArgs conc_args;
+  conc_args.kernel = kernel;
+  conc_args.gpu_va = conc_va;
+  atomic_init(&conc_args.stop, 0);
+  atomic_init(&conc_args.launched_count, 0);
   pthread_t conc_threads[4];
   for (int t = 0; t < 4; ++t) {
     MF_CHECK(pthread_create(&conc_threads[t], NULL, concurrent_shutdown_worker, &conc_args) == 0);
   }
-  usleep(5000); /* Let producers run */
-  mf_kfd_bridge_shutdown();
+  while (atomic_load_explicit(&conc_args.launched_count, memory_order_acquire) < 40) {
+    sched_yield();
+  }
+  int rc_c = mf_kfd_bridge_shutdown();
+  MF_CHECK(rc_c == 0);
   atomic_store_explicit(&conc_args.stop, 1, memory_order_relaxed);
   for (int t = 0; t < 4; ++t) {
     pthread_join(conc_threads[t], NULL);
@@ -1225,12 +1262,104 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_is_active() == 0);
   MF_CHECK(mf_kfd_bridge_active_producers() == 0);
 
+  /* Re-initialize for Part D */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  /* Part D: Injected queue destroy failure: resources must be retained */
+  mf_kfd_bridge_inject_queue_destroy_failure(1);
+  int q_fail_rc = mf_kfd_bridge_shutdown();
+  MF_CHECK(q_fail_rc == -1);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+  mf_kfd_bridge_inject_queue_destroy_failure(0);
+
+  /* Re-initialize: handles ownership and clean reclamation of residual failed resources */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  int q_clean_rc = mf_kfd_bridge_shutdown();
+  MF_CHECK(q_clean_rc == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+
+  /* Re-initialize for Part E */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  /* Part E: Injected sync failure: resources must be retained */
+  mf_kfd_bridge_inject_sync_failure(1);
+  int s_fail_rc = mf_kfd_bridge_shutdown();
+  MF_CHECK(s_fail_rc == -1);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+  MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+  mf_kfd_bridge_inject_sync_failure(0);
+
+  /* Re-initialize: handles ownership and clean reclamation of residual failed resources */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  int s_clean_rc = mf_kfd_bridge_shutdown();
+  MF_CHECK(s_clean_rc == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+
+  /* Re-initialize for Part F */
+  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_kfd_bridge_is_active() == 1);
+  mf_kfd_bridge_reset_wedged();
+
+  /* Part F: Producer pause & shutdown drain concurrency (deterministic condition variable) */
+  void* f_cpu = NULL;
+  uint64_t f_va = 0;
+  MF_CHECK(mf_kfd_bridge_alloc(4096, &f_cpu, &f_va) == 0);
+
+  struct ProducerShutdownPauseArgs pause_args;
+  atomic_init(&pause_args.pause_active, 1);
+  atomic_init(&pause_args.entered, 0);
+  pthread_mutex_init(&pause_args.mutex, NULL);
+  pthread_cond_init(&pause_args.cond, NULL);
+  mf_kfd_bridge_set_test_producer_pause_hook(producer_shutdown_pause_cb, &pause_args);
+
+  struct LaunchWorkerArgs worker_args = {kernel, f_va, 0};
+  pthread_t th_prod;
+  MF_CHECK(pthread_create(&th_prod, NULL, launch_single_worker, &worker_args) == 0);
+
+  pthread_mutex_lock(&pause_args.mutex);
+  while (!atomic_load_explicit(&pause_args.entered, memory_order_acquire)) {
+    pthread_cond_wait(&pause_args.cond, &pause_args.mutex);
+  }
+  pthread_mutex_unlock(&pause_args.mutex);
+  MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
+
+  int shut_rc = -999;
+  pthread_t th_shut;
+  MF_CHECK(pthread_create(&th_shut, NULL, shutdown_runner_thread, &shut_rc) == 0);
+
+  /* Verify shutdown thread is actively waiting while producer is held */
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+
+  /* Now resume the producer */
+  pthread_mutex_lock(&pause_args.mutex);
+  atomic_store_explicit(&pause_args.pause_active, 0, memory_order_release);
+  pthread_cond_broadcast(&pause_args.cond);
+  pthread_mutex_unlock(&pause_args.mutex);
+
+  pthread_join(th_prod, NULL);
+  pthread_join(th_shut, NULL);
+
+  MF_CHECK(shut_rc == 0);
+  MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+  MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+
+  mf_kfd_bridge_set_test_producer_pause_hook(NULL, NULL);
+  pthread_mutex_destroy(&pause_args.mutex);
+  pthread_cond_destroy(&pause_args.cond);
+
   /* Re-initialize for rest of run */
   MF_CHECK(mf_kfd_bridge_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
-  printf("  -> PASS: Shutdown lifecycle: active producer drain, clean resource reclamation, wedged safety, and concurrent teardown validated\n");
+  printf("  -> PASS: Shutdown lifecycle: active producer drain, clean resource reclamation, wedged safety, injected failures, and concurrent teardown validated\n");
 }
 
 struct PostQueuePauseArgs {
@@ -1260,7 +1389,21 @@ struct ProducerBRunnerArgs {
   uint64_t gpu_va;
   uint32_t pool_size;
   atomic_int submitted_count;
+  atomic_int at_slot_wait;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
 };
+
+static void test_slot_wait_callback_test15(uint64_t ticket, uint64_t prev_ticket, void* user_data) {
+  struct ProducerBRunnerArgs* b = (struct ProducerBRunnerArgs*)user_data;
+  if (!b) return;
+  if (ticket == (uint64_t)b->pool_size + 1U && prev_ticket == 1U) {
+    pthread_mutex_lock(&b->mutex);
+    atomic_store_explicit(&b->at_slot_wait, 1, memory_order_release);
+    pthread_cond_broadcast(&b->cond);
+    pthread_mutex_unlock(&b->mutex);
+  }
+}
 
 static void* producer_b_runner(void* arg) {
   struct ProducerBRunnerArgs* b = (struct ProducerBRunnerArgs*)arg;
@@ -1324,15 +1467,29 @@ static void test_queue_reservation_and_signal_ticket_order(void) {
   pthread_mutex_unlock(&pause_args.mutex);
 
   /* Producer B submits a full signal-pool generation (pool_size dispatches: dispatches 1 .. pool_size) */
-  struct ProducerBRunnerArgs b_args = {kernel, gpu_va, pool_size, 0};
+  struct ProducerBRunnerArgs b_args;
+  b_args.kernel = kernel;
+  b_args.gpu_va = gpu_va;
+  b_args.pool_size = pool_size;
+  atomic_init(&b_args.submitted_count, 0);
+  atomic_init(&b_args.at_slot_wait, 0);
+  pthread_mutex_init(&b_args.mutex, NULL);
+  pthread_cond_init(&b_args.cond, NULL);
+
+  mf_kfd_bridge_set_test_slot_wait_hook(test_slot_wait_callback_test15, &b_args);
+
   pthread_t th_b;
   MF_CHECK(pthread_create(&th_b, NULL, producer_b_runner, &b_args) == 0);
 
-  /* Wait until Producer B has submitted at least pool_size - 1 dispatches */
-  while (atomic_load_explicit(&b_args.submitted_count, memory_order_acquire) < (int)(pool_size - 1)) {
-    usleep(1000);
+  /* Main thread waits until Producer B has submitted pool_size - 1 dispatches and reached slot wait for ticket pool_size + 1 */
+  pthread_mutex_lock(&b_args.mutex);
+  while (!atomic_load_explicit(&b_args.at_slot_wait, memory_order_acquire)) {
+    pthread_cond_wait(&b_args.cond, &b_args.mutex);
   }
-  usleep(10000); /* Brief settling period */
+  pthread_mutex_unlock(&b_args.mutex);
+
+  /* Confirm Producer B has submitted exactly pool_size - 1 dispatches and paused deterministically at slot 0 wait point */
+  MF_CHECK(atomic_load_explicit(&b_args.submitted_count, memory_order_acquire) == (int)(pool_size - 1));
 
   /* Resume Producer A */
   pthread_mutex_lock(&pause_args.mutex);
@@ -1345,8 +1502,11 @@ static void test_queue_reservation_and_signal_ticket_order(void) {
   pthread_join(th_b, NULL);
 
   mf_kfd_bridge_set_test_post_queue_reserve_hook(NULL, NULL);
+  mf_kfd_bridge_set_test_slot_wait_hook(NULL, NULL);
   pthread_mutex_destroy(&pause_args.mutex);
   pthread_cond_destroy(&pause_args.cond);
+  pthread_mutex_destroy(&b_args.mutex);
+  pthread_cond_destroy(&b_args.cond);
 
   MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
   MF_CHECK(mf_kfd_bridge_sync() == 0);
