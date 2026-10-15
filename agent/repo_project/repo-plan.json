@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 388,
+  "repo_plan_revision": 391,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -157,7 +157,7 @@
         "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
       "repo_validation_revision": 3
@@ -301,9 +301,9 @@
       "repo_depends_on": [
         "task-kfd-driver-repair"
       ],
-      "repo_description": "After accepted KFD repair, use preallocated resident buffers, reusable queue/kernarg/signal capacity and the verified ordering/error semantics. Define zero overhead by observable operations in a warmed steady submission window with available capacity: repo_hotpath_allocations=0, repo_hotpath_registrations=0, repo_hotpath_tensor_copy_bytes=0, repo_hotpath_blocking_waits=0 and repo_hotpath_syscalls=0. Packet/kernarg writes and required publication fences are real work; measure them rather than claiming zero nanoseconds. Initialization, device completion, capacity backpressure, cold registration, teardown and diagnostic tracing are separate measured costs and remain visible in whole-run totals. Remove per-operator host waits and redundant tensor movement only where verified dependency publication and final completion preserve correctness. Defaults must use the accepted steady path; an opt-in diagnostic switch does not prove production use. Exercise both the actual client bridge and daemon/native caller. Register check:kfd-submit-overhead correctness and raw-counter/timing tests, including deliberate nonzero allocation, registration, copy, wait and syscall cases that the validator must reject. Extend the existing acceptance policy and shared measurement validator for this check instead of creating a separate rule engine; validate raw records/digests and reject missing, stale, non-finite or self-declared-zero results. Run 20 complete alternating paired rounds of the caller route versus the minimal native direct submission path on the same fixed packet workload, kernels, queue depth, completion semantics and Nix environment. Record warmup, all samples, order, CPU submit p50/p95/p99/max, packet/batch counts, GPU completion time and all slow-path events. Both median submit-throughput ratio and its fixed-seed 10000-resample paired-bootstrap 95% lower bound must be >=0.99. Use identical instrumentation for comparisons and separate diagnostic overhead from production timing without dropping it from whole-run accounting. Preserve memory ordering, bounds, timeout/reset rejection and all KFD repair regressions. Harness/policy changes follow full self-check and exact human review before product acceptance. Use this existing AQL task for the actual client/daemon integration and complete producer-consumer graph boundary regressions before baseline creation. Preserve inherited product fixes and immutable client/model/token inputs; historical baseline receipts are diagnostic inputs only.",
+      "repo_description": "Implement the actual steady KFD/AQL submission path after task-kfd-driver-repair passes its current contract. The accepted 4f6aa638 benchmark/runner is scaffolding only: its constructed timestamps, duration formulas, generated latency jitter, fixed counters/lifecycle costs and unconditional route/success flags are invalid measurement evidence. Complete this existing task in the following order; do not create a parallel lifecycle or measurement rule engine.\n1. Execute distinct native-direct, client-bridge and daemon caller routes. Integrate the production-default client/daemon path, preserving KFD reservation order, signal ownership, kernarg bounds, mapping lifetime and bounded failure handling. Prove producer -> dependency barrier -> consumer correctness using per-dispatch independent outputs; running one native loop under two role labels does not establish caller coverage.\n2. Measure actual monotonic start/end times around every submit, actual per-packet latencies, successful packet counts, kernarg bytes and publication fences. Observe allocation, registration, tensor-copy, blocking-wait and syscall operations at the real executing path. The warmed available-capacity hot path requires all five avoidable-operation counts to equal zero; packet/argument writes and necessary fences remain measured work, not zero nanoseconds. Record initialization, real warmup, final device completion, capacity backpressure, cold registration and teardown independently, retaining them in whole-run accounting. No slow or failed sample may be omitted to satisfy a budget.\n3. Establish native direct as the fixed comparison route. For each caller route separately, warm both compared paths once and run all 20 alternating baseline/candidate paired rounds of the same 1000-packet workload, kernel, queue capacity, completion semantics and Nix environment. Preserve every sample and route identity. Recompute packets/elapsed, p50/p95/p99/max and the median throughput ratio from raw observations; require both point estimate and fixed-seed 10000-resample paired-bootstrap 95% lower bound >=0.99 for each caller. No pooled summary may conceal a failing route. Bind route-specific implementation identities explicitly while proving equal workload/kernel/completion configuration.\n4. Execute the exact current CMake target from the attempt build tree under tmp/ and bind its digest, the actually loaded implementation/runtime artifacts and actual kernel bytes. Remove the source-directory executable copy and file-size-only reuse check. Source-file digests do not stand in for executed binary identities. Record actual argv, route/role, environment, HEAD, run/sample IDs and unique log artifacts; provenance validation must reject an older same-size executable and mismatched or substituted kernel/runtime artifacts.\n5. Missing hardware, failed init/submit/completion, incorrect output, unexpected timeout/reset/fallback or dirty teardown fails acceptance immediately. Preserve stdout, stderr, exit status, elapsed time and device/process diagnostics before raising on failure; enforce a bounded subprocess timeout. The repository device lock covers the execution and abnormal-exit cleanup. Never emit passed or zero-error flags after skipped/failed hardware work, and never use fixture provenance defaults for product acceptance.\n6. Register correctness, instrumentation and failure regressions under check:kfd-submit-overhead. Include deliberately nonzero allocation/registration/copy/wait/syscall operations, omitted caller execution, synthetic timing/latency records, forged zero counters, same-size stale binaries, missing device/kernel, failed submit/completion and timed-out child processes. Positive data must come from real named routes with independently checked outputs. Extend the existing policy/shared measurement validator and its negative tests so the old self-consistent synthetic report is rejected even when hashes match. Preserve complete failure artifacts and prove lock release. Re-run check:kfd-driver-repair in Release on this exact candidate.\n7. Deliver only after both caller comparisons, the mandatory regression cases and inherited KFD checks pass on the same clean tree. Old attempts and receipts remain diagnostics; do not restore the old PASS or throughput claims. The downstream baseline must inherit the new accepted commit and evidence before it can run. Keep KISS/Occam: the smallest correct implementation, no compatibility aliases, caches/results only under agent/agent_tmp/ or tmp/. All execution uses the write hook and the pinned rocm Nix shell. If policy or Harness code changes, complete a full self-check and obtain explicit review of that report before resuming product acceptance.",
       "repo_id": "task-aql-chain",
-      "repo_outcome": "The actual client and daemon KFD submission paths add zero avoidable hot-path resource operations, with measured CPU cost and correct completion.",
+      "repo_outcome": "Production client-bridge and daemon AQL routes preserve dependency correctness and KFD safety, independently pass real native-relative overhead measurements, and retain exact binary-bound success/failure evidence.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 120,
@@ -338,10 +338,10 @@
         "agent/repo_schemas/repo-evidence.schema.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Integrate and verify zero extra steady KFD/AQL submission operations",
-      "repo_validation_revision": 2
+      "repo_title": "Implement real client and daemon AQL submission with measured overhead and failure coverage",
+      "repo_validation_revision": 4
     },
     {
       "repo_acceptance": [
@@ -472,9 +472,9 @@
       "repo_depends_on": [
         "task-aql-chain"
       ],
-      "repo_description": "Repair and requalify the fixed Release W4 baseline before downstream optimization. Preserve the immutable stock client package, model shards, corpus, pinned token sequence and >=8192 scored-token CPU NLL reference. Reproduce and diagnose the gfx1103 W4 prefill GPU Hang/reset recorded in W4 run 4494448f565b40baa2d1e6f185ea2d02, baseline-16.log, using backend digest 73e60ed2af4f7461d1eaeb1a59a81d87c41e141f286b0b910b82b9603033debb; that process exited -6 and kernel reset flags changed from 0 to 1. Preserve the failed run and clean process/KFD teardown evidence. Prior scratch-padding, userptr prefault and model-pagecache fixes did not eliminate this observed failure; establish a tested cause before claiming repair and add an executable regression for the demonstrated defect. Retries, sleep, fixed delays or omitted failed samples do not produce acceptance. Keep activation scratch tails deterministically zero, stable backing-buffer mappings across operators and temporary tensor views, masked-cache attention regressions, finite arithmetic, pinned LLVM kernel artifact verification and Nix runtime library paths. Bind model shards inside the attempt workspace and require verified Release build provenance before GPU measurement. After repair, establish a new fixed optimization-before W4 backend capsule while preserving client, model, corpus and token identities. Run one warmup per backend followed by all 20 alternating paired 256-token generations; require zero GPU reset, timeout, undeclared fallback and leftover process/KFD context. Recompute CPU-reference PPL ratio <=1.01, throughput point estimate >=0.99 and paired-bootstrap 95% lower bound >=0.99 from complete raw output. Save the accepted raw receipt and backend/environment identities for downstream inheritance. Old baseline and downstream acceptance remain historical until this revision passes. Inherit the accepted KFD repair and steady-submit commits and verify their raw receipts before creating this baseline. Preserve fixed client/model/corpus/token identities; discarded historical baseline receipts are not dependency acceptance.",
+      "repo_description": "Repair and requalify the fixed Release W4 baseline before downstream optimization. Preserve the immutable stock client package, model shards, corpus, pinned token sequence and >=8192 scored-token CPU NLL reference. Reproduce and diagnose the gfx1103 W4 prefill GPU Hang/reset recorded in W4 run 4494448f565b40baa2d1e6f185ea2d02, baseline-16.log, using backend digest 73e60ed2af4f7461d1eaeb1a59a81d87c41e141f286b0b910b82b9603033debb; that process exited -6 and kernel reset flags changed from 0 to 1. Preserve the failed run and clean process/KFD teardown evidence. Prior scratch-padding, userptr prefault and model-pagecache fixes did not eliminate this observed failure; establish a tested cause before claiming repair and add an executable regression for the demonstrated defect. Retries, sleep, fixed delays or omitted failed samples do not produce acceptance. Keep activation scratch tails deterministically zero, stable backing-buffer mappings across operators and temporary tensor views, masked-cache attention regressions, finite arithmetic, pinned LLVM kernel artifact verification and Nix runtime library paths. Bind model shards inside the attempt workspace and require verified Release build provenance before GPU measurement. After repair, establish a new fixed optimization-before W4 backend capsule while preserving client, model, corpus and token identities. Run one warmup per backend followed by all 20 alternating paired 256-token generations; require zero GPU reset, timeout, undeclared fallback and leftover process/KFD context. Recompute CPU-reference PPL ratio <=1.01, throughput point estimate >=0.99 and paired-bootstrap 95% lower bound >=0.99 from complete raw output. Save the accepted raw receipt and backend/environment identities for downstream inheritance. Old baseline and downstream acceptance remain historical until this revision passes. Inherit the accepted KFD repair and steady-submit commits and verify their raw receipts before creating this baseline. Preserve fixed client/model/corpus/token identities; discarded historical baseline receipts are not dependency acceptance. Audit requalification requires the new KFD reservation/teardown/kernarg/binary-provenance contract and the replacement of synthetic AQL timing/counter evidence to pass first. Verify those new dependency commits and receipts before freezing the optimization-before W4 backend; receipts from the invalidated 1f05dd27/4f6aa638 acceptance chain are historical diagnostics, not current dependency acceptance. Keep the same stock client, model shards, corpus, token sequence and fixed CPU-reference identity. Rebuild and rerun the complete Release baseline on the repaired integrated dependency tree; preserve all 20 alternating pairs, raw high-precision timing, route/quality results and teardown evidence under the existing 1% budgets.",
       "repo_id": "task-serving-baseline",
-      "repo_outcome": "A pinned stock-client workload and repeatable real-device baseline with raw measurements and automated acceptance.",
+      "repo_outcome": "A fixed Release W4 baseline is requalified on the newly verified KFD and real AQL submission tree, preserving immutable client/model/token/CPU-reference inputs and complete hardware measurements.",
       "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 100,
@@ -497,10 +497,10 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
-      "repo_validation_revision": 14
+      "repo_validation_revision": 15
     },
     {
       "repo_acceptance": [
@@ -606,7 +606,8 @@
             "--preset",
             "release",
             "--tests-regex",
-            "kfd-driver-repair"
+            "kfd-driver-repair",
+            "--verbose"
           ],
           "repo_id": "kfd-repair-release-test",
           "repo_optional": false,
@@ -628,9 +629,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Consolidate KFD resource lifecycle, lock hierarchy, and queue synchronization. Fix five concurrency/lifecycle gaps: (1) timeout queue slot reuse prevention ensuring prior in-flight task completion before reset, staging overwrite or new submit; (2) daemon memory mapping lifetime guaranteed through timeout, pause, completion, staging protection, and clean teardown; (3) signal pool generational tracking with true completed generation 0-signals, pre-assign pause verification, and deterministic slot-wait handshake; (4) clean shutdown draining in-flight work before disabling active state and zeroing capacities; (5) strict dynamic KFD measurement validation covering queue depth, kernarg bytes, ring wrap events, signal generations, and pre-shutdown live snapshotting.",
+      "repo_description": "Reopen the accepted KFD repair after the code/evidence audit of commit 1f05dd27. Preserve existing scratch padding, mapping, lock-order, signal-generation, kernarg-wrap and real-device correctness fixes. Close the following demonstrated code gaps in the existing implementation, using the smallest correct design and deleting superseded synchronization rather than adding parallel mechanisms. (1) Queue reservation and completion-signal ownership must preserve a compatible order. Add a deterministic regression that pauses producer A after reserving the queue head but before assigning a signal ticket, lets producer B submit a full signal-pool generation, then resumes A. Both producers and all unique outputs must complete without a circular wait, false wedged result or overwritten packet/signal; the existing pre-assign pause after ticket allocation does not cover this window. (2) Shutdown closes producer admission and accounts for producers already past the entry check before destroying resources. Treat failed sync, fence timeout and queue-destruction errors explicitly. Kernargs, signals, staging buffers and host pins remain valid until device completion or a verified cancellation/quiescence path; hsa_queue_destroy alone is not evidence of drain. Exercise bridge and daemon teardown while a controlled GPU gate still holds work in flight, including concurrent producer/shutdown and injected sync/cancellation failures, with bounded outcomes and independent resource-lifetime observations. No discarded wait result may authorize reclamation. (3) Reject oversized kernarg input, alignment/addition overflow and inconsistent pointer/size pairs before changing ring offsets or queue state. Cover the usable ring limit, limit+1, over-4MiB payloads and SIZE_MAX alignment boundaries with canaries and unchanged-state assertions. (4) Bind evidence to the exact Dev and Release bridge/native executables, loaded runtime/implementation artifacts and actual embedded or loaded kernel bytes, not only the unrelated llama backend shared object. Use run-scoped artifact IDs so both preset receipts coexist; source HEAD, environment, commands and file digests must agree. (5) Preserve existing 1200-dispatch queue wrap, 1000-dispatch multithread stress, 4MiB kernarg wrap, signal-generation, producer-consumer data checks, daemon eviction/timeout protection and 20 alternating prefill regressions. Counts come from successful live execution before shutdown, missing kernels or skipped required scenarios fail, and per-dispatch independent outputs detect loss or corruption. Distinguish injected software-wedged flag recovery from actual GPU Hang/reset recovery; resetting a flag is not queue repair. All new deterministic regressions belong to check:kfd-driver-repair and must pass in both Dev and Release with complete raw logs and no unexpected reset, timeout or stale evidence. Retain historical attempts and logs as diagnostics only. Harness or policy changes require a new full self-check and explicit review before product acceptance.",
       "repo_id": "task-kfd-driver-repair",
-      "repo_outcome": "Unified KFD resource lifecycle, lock hierarchy, and queue synchronization eliminate deadlocks, kernarg overwrites, and signal races under multi-thread stress.",
+      "repo_outcome": "KFD bridge and daemon pass deterministic reservation-order, failed-teardown and kernarg-boundary regressions in Dev and Release, with evidence bound to the executed binaries and kernels.",
       "repo_owner": "backend",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 130,
@@ -662,10 +663,10 @@
         "agent/repo_project/repo-risk-profiles.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Consolidate KFD ownership and repair the recorded prefill reset",
-      "repo_validation_revision": 11
+      "repo_title": "Repair KFD reservation ordering, failed teardown and kernarg bounds with verified binaries",
+      "repo_validation_revision": 12
     },
     {
       "repo_acceptance": [
