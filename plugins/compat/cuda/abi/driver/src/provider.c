@@ -4857,7 +4857,9 @@ CUresult cuCtxSynchronize(void) {
       result = mf_cuda_take_async_error_locked(index, context->generation, UINT32_C(0),
                                                MF_CUDA_INDEX_NONE, UINT32_C(0), target_request);
     }
-    (void)mf_kfd_bridge_sync();
+    if (mf_kfd_bridge_is_active() && mf_kfd_bridge_sync() != 0 && result == CUDA_SUCCESS) {
+      result = CUDA_ERROR_LAUNCH_FAILED;
+    }
   }
   mf_cuda_unlock();
   return result;
@@ -6152,7 +6154,9 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
       result = mf_cuda_take_async_error_locked(context_index, context->generation, UINT32_C(1),
                                                stream_index, stream_generation, target_request);
     }
-    (void)mf_kfd_bridge_sync();
+    if (mf_kfd_bridge_is_active() && mf_kfd_bridge_sync() != 0 && result == CUDA_SUCCESS) {
+      result = CUDA_ERROR_LAUNCH_FAILED;
+    }
   }
   mf_cuda_unlock();
   return result;

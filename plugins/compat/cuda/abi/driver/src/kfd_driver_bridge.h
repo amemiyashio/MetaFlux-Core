@@ -108,6 +108,30 @@ uint64_t mf_kfd_bridge_kernarg_wrap_events(void);
 uint64_t mf_kfd_bridge_completed_dispatches(void);
 void mf_kfd_bridge_reset_metrics(void);
 
+/* Session tracking and admission inspection */
+uint64_t mf_kfd_bridge_session_id(void);
+uint64_t mf_kfd_bridge_lowest_uncompleted_ticket(void);
+uint64_t mf_kfd_bridge_highest_submitted_ticket(void);
+void mf_kfd_bridge_set_sync_timeout_ms(uint32_t ms);
+
+/* Pre-admission pause hooks: executed after entry checks pass, before active registration */
+typedef void (*mf_kfd_pre_admission_pause_hook_t)(void* user_data);
+void mf_kfd_bridge_set_test_launch_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
+void mf_kfd_bridge_set_test_sync_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
+
+/* Controlled GPU gate hook: returns 0 if task completed, !=0 if task is held incomplete */
+typedef int (*mf_kfd_gpu_gate_hook_t)(uint64_t ticket, void* user_data);
+void mf_kfd_bridge_set_test_gpu_gate_hook(mf_kfd_gpu_gate_hook_t hook, void* user_data);
+
+/* Test state simulation helpers for isolated negative regression testing */
+void mf_kfd_bridge_test_corrupt_signal_handle(uint32_t slot_idx, uint64_t handle);
+uint64_t mf_kfd_bridge_test_get_signal_handle(uint32_t slot_idx);
+void mf_kfd_bridge_test_set_signal_slot_tickets(uint32_t slot_idx, uint64_t assigned_ticket, uint64_t completed_ticket);
+void mf_kfd_bridge_test_set_signal_pool_count(uint32_t count);
+void mf_kfd_bridge_test_set_shutting_down(int shutting_down);
+void mf_kfd_bridge_test_set_highest_submitted_ticket(uint64_t ticket);
+void mf_kfd_bridge_test_set_lowest_uncompleted_ticket(uint64_t ticket);
+
 #ifdef __cplusplus
 }
 #endif

@@ -166,6 +166,15 @@ static uint64_t s_kernarg_offset = 0;
 static uint64_t s_kernarg_in_flight_allocations = 0;
 static pthread_mutex_t s_kernarg_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static uint64_t s_kfd_session_id = 0;
+static mf_kfd_pre_admission_pause_hook_t s_test_launch_pre_admission_pause_hook = NULL;
+static void* s_test_launch_pre_admission_user_data = NULL;
+static mf_kfd_pre_admission_pause_hook_t s_test_sync_pre_admission_pause_hook = NULL;
+static void* s_test_sync_pre_admission_user_data = NULL;
+static mf_kfd_gpu_gate_hook_t s_test_gpu_gate_hook = NULL;
+static void* s_test_gpu_gate_user_data = NULL;
+static uint64_t s_sync_timeout_ns = 5000000000ULL;
+
 static int s_kfd_shutting_down = 0;
 static volatile uint32_t s_active_producers = 0;
 static volatile uint32_t s_active_syncs = 0;
@@ -201,6 +210,73 @@ static pthread_cond_t s_sync_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t s_kernarg_total_allocated_bytes = 0;
 static uint64_t s_kernarg_wrap_events = 0;
 static uint64_t s_total_completed_dispatches = 0;
+
+void mf_kfd_bridge_set_test_launch_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data) {
+  s_test_launch_pre_admission_pause_hook = hook;
+  s_test_launch_pre_admission_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_sync_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data) {
+  s_test_sync_pre_admission_pause_hook = hook;
+  s_test_sync_pre_admission_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_gpu_gate_hook(mf_kfd_gpu_gate_hook_t hook, void* user_data) {
+  s_test_gpu_gate_hook = hook;
+  s_test_gpu_gate_user_data = user_data;
+}
+
+uint64_t mf_kfd_bridge_session_id(void) {
+  return __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_lowest_uncompleted_ticket(void) {
+  return __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_highest_submitted_ticket(void) {
+  return __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+}
+
+void mf_kfd_bridge_set_sync_timeout_ms(uint32_t ms) {
+  __atomic_store_n(&s_sync_timeout_ns, (uint64_t)ms * 1000000ULL, __ATOMIC_RELEASE);
+}
+
+void mf_kfd_bridge_test_corrupt_signal_handle(uint32_t slot_idx, uint64_t handle) {
+  if (slot_idx < MF_KFD_SIGNAL_POOL) {
+    s_signal_slots[slot_idx].signal.handle = handle;
+  }
+}
+
+uint64_t mf_kfd_bridge_test_get_signal_handle(uint32_t slot_idx) {
+  if (slot_idx < MF_KFD_SIGNAL_POOL) {
+    return s_signal_slots[slot_idx].signal.handle;
+  }
+  return 0;
+}
+
+void mf_kfd_bridge_test_set_signal_slot_tickets(uint32_t slot_idx, uint64_t assigned_ticket, uint64_t completed_ticket) {
+  if (slot_idx < MF_KFD_SIGNAL_POOL) {
+    __atomic_store_n(&s_signal_slots[slot_idx].assigned_ticket, assigned_ticket, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_signal_slots[slot_idx].completed_ticket, completed_ticket, __ATOMIC_RELEASE);
+  }
+}
+
+void mf_kfd_bridge_test_set_signal_pool_count(uint32_t count) {
+  s_signal_pool_count = count;
+}
+
+void mf_kfd_bridge_test_set_shutting_down(int shutting_down) {
+  __atomic_store_n(&s_kfd_shutting_down, shutting_down, __ATOMIC_RELEASE);
+}
+
+void mf_kfd_bridge_test_set_highest_submitted_ticket(uint64_t ticket) {
+  __atomic_store_n(&s_highest_submitted_ticket, ticket, __ATOMIC_RELEASE);
+}
+
+void mf_kfd_bridge_test_set_lowest_uncompleted_ticket(uint64_t ticket) {
+  __atomic_store_n(&s_lowest_uncompleted_ticket, ticket, __ATOMIC_RELEASE);
+}
 
 void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_hook_t hook, void* user_data) {
   s_test_post_queue_reserve_hook = hook;
@@ -569,6 +645,7 @@ int mf_kfd_bridge_init(void) {
     INIT_FAIL_RETURN(-1);
   }
 
+  __atomic_fetch_add(&s_kfd_session_id, 1U, __ATOMIC_RELEASE);
   __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&s_kfd_initializing, 0, __ATOMIC_RELEASE);
@@ -1182,22 +1259,39 @@ uint64_t mf_kfd_bridge_launch_kernel(
     uint16_t block_x, uint16_t block_y, uint16_t block_z,
     uint32_t group_segment_size,
     int wait_completion) {
-  /* Fast admission check before incrementing producer counter:
-   * Reject if bridge is not active, or is initializing, shutting down, or wedged */
-  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
-      kernel_object == 0) {
+  /* Fast sanity and bounds validation before admission or registration */
+  if (kernel_object == 0) return 0;
+  if ((kernarg_data == NULL && kernarg_size > 0) ||
+      (kernarg_data != NULL && kernarg_size == 0)) {
+    return 0;
+  }
+  if (kernarg_size > SIZE_MAX - 15U) {
+    return 0;
+  }
+  const uint64_t max_usable_karg = KFD_KERNARG_RING_SIZE - 4096U;
+  const size_t aligned_karg = (kernarg_size + 15U) & ~15U;
+  if (kernarg_size > max_usable_karg || aligned_karg > max_usable_karg) {
     return 0;
   }
 
-  /* Atomically enter admission window for active producers */
-  __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
-
-  if (s_test_producer_pause_hook) {
-    s_test_producer_pause_hook(s_test_producer_pause_user_data);
+  /* Step 1: Initial admission check & capture session ID */
+  uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
+  if (my_session == 0 ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+      s_hsa_queue == NULL || s_queue_hw == NULL) {
+    return 0;
   }
+
+  /* Pre-admission pause hook: between initial admission pass and active producer registration */
+  if (s_test_launch_pre_admission_pause_hook) {
+    s_test_launch_pre_admission_pause_hook(s_test_launch_pre_admission_user_data);
+  }
+
+  /* Step 2: In-flight registration */
+  __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
 
 #define LAUNCH_RETURN(ret_val) do { \
   if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) { \
@@ -1208,40 +1302,18 @@ uint64_t mf_kfd_bridge_launch_kernel(
   return (ret_val); \
 } while (0)
 
-  /* Fast boundary and state checks before mutating ring or taking locks */
-  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+  /* Step 3: Atomic re-verification of session identity & lifecycle under registration */
+  if (__atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE) != my_session ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) || kernel_object == 0 ||
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
       s_hsa_queue == NULL || s_queue_hw == NULL) {
     LAUNCH_RETURN(0);
   }
 
-  /* Inconsistent pointer / size validation: reject NULL with size>0 or non-NULL with size==0 */
-  if ((kernarg_data == NULL && kernarg_size > 0) ||
-      (kernarg_data != NULL && kernarg_size == 0)) {
-    LAUNCH_RETURN(0);
-  }
-
-  /* Check addition overflow: kernarg_size > SIZE_MAX - 15U */
-  if (kernarg_size > SIZE_MAX - 15U) {
-    LAUNCH_RETURN(0);
-  }
-
-  /* Usable kernarg capacity limit: KFD_KERNARG_RING_SIZE - 4096U */
-  const uint64_t max_usable_karg = KFD_KERNARG_RING_SIZE - 4096U;
-  const size_t aligned_karg = (kernarg_size + 15U) & ~15U;
-
-  /* Check capacity bounds: aligned_karg or kernarg_size cannot exceed max usable capacity */
-  if (kernarg_size > max_usable_karg || aligned_karg > max_usable_karg) {
-    LAUNCH_RETURN(0);
-  }
-
-  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
-    LAUNCH_RETURN(0);
+  if (s_test_producer_pause_hook) {
+    s_test_producer_pause_hook(s_test_producer_pause_user_data);
   }
 
   /* Step 1: Allocate slot in kernarg ring BEFORE reserving queue slot.
@@ -1479,6 +1551,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
 /* Internal ticket synchronization under s_sync_mutex.
  * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
 static int internal_sync_ticket_locked(uint64_t target) {
+  if (__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
+    return -1;
+  }
   if (target == 0) {
     return 0;
   }
@@ -1486,17 +1561,24 @@ static int internal_sync_ticket_locked(uint64_t target) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
       s_signal_pool_count == 0) {
-    int wedged = __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&s_sync_mutex);
-    return wedged ? -1 : 0;
+    return -1;
   }
   uint64_t start = __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE);
+  if (target < start) {
+    pthread_mutex_unlock(&s_sync_mutex);
+    return 0;
+  }
   for (uint64_t t = start; t <= target; ++t) {
     if (s_signal_pool_count == 0) {
-      break;
+      pthread_mutex_unlock(&s_sync_mutex);
+      return -1;
     }
     const uint32_t slot_idx = (uint32_t)((t - 1U) % s_signal_pool_count);
     if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
+      if (t == __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_lowest_uncompleted_ticket, t + 1U, __ATOMIC_RELEASE);
+      }
       continue;
     }
     /* Wait until the thread owning ticket t has actually claimed the slot and reset the signal.
@@ -1515,15 +1597,29 @@ static int internal_sync_ticket_locked(uint64_t target) {
       }
     }
     if (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= t) {
+      if (t == __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_lowest_uncompleted_ticket, t + 1U, __ATOMIC_RELEASE);
+      }
       continue;
     }
     const hsa_signal_t sig = s_signal_slots[slot_idx].signal;
     if (sig.handle == 0) {
-      continue;
+      pthread_mutex_unlock(&s_sync_mutex);
+      return -1;
     }
+
+    if (s_test_gpu_gate_hook) {
+      if (s_test_gpu_gate_hook(t, s_test_gpu_gate_user_data) != 0) {
+        pthread_mutex_unlock(&s_sync_mutex);
+        return -1;
+      }
+    }
+
     if (s_fn.signal_load_scacquire(sig) >= 1) {
+      uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
+      if (wait_timeout == 0) wait_timeout = 5000000000ULL;
       hsa_signal_value_t val = s_fn.signal_wait_scacquire(
-          sig, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
+          sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, HSA_WAIT_STATE_ACTIVE);
       if (val >= 1) {
         __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s_sync_mutex);
@@ -1534,11 +1630,11 @@ static int internal_sync_ticket_locked(uint64_t target) {
     while (t > cur_c &&
            !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, t,
                                         0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-  }
-  if (target >= start) {
-    const uint64_t newly_completed = target - start + 1U;
-    __atomic_fetch_add(&s_total_completed_dispatches, newly_completed, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_lowest_uncompleted_ticket, target + 1U, __ATOMIC_RELEASE);
+
+    if (t == __atomic_load_n(&s_lowest_uncompleted_ticket, __ATOMIC_ACQUIRE)) {
+      __atomic_store_n(&s_lowest_uncompleted_ticket, t + 1U, __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_add(&s_total_completed_dispatches, 1U, __ATOMIC_RELEASE);
   }
   pthread_mutex_unlock(&s_sync_mutex);
   return 0;
@@ -1546,16 +1642,46 @@ static int internal_sync_ticket_locked(uint64_t target) {
 
 /* Public entry point: synchronizes dispatches up to target ticket with in-flight sync tracking */
 int mf_kfd_bridge_sync_ticket(uint64_t target) {
-  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
-    return __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ? -1 : 0;
-  }
   if (target == 0) {
+    if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+        s_signal_pool_count == 0) {
+      return -1;
+    }
     return 0;
   }
 
+  /* Step 1: Initial admission check & capture session ID */
+  uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
+  if (my_session == 0 ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+      s_signal_pool_count == 0) {
+    return -1;
+  }
+
+  /* Pre-admission pause hook */
+  if (s_test_sync_pre_admission_pause_hook) {
+    s_test_sync_pre_admission_pause_hook(s_test_sync_pre_admission_user_data);
+  }
+
+  /* Step 2: In-flight registration */
   __atomic_fetch_add(&s_active_syncs, 1U, __ATOMIC_ACQ_REL);
+
+  /* Step 3: Re-verify session identity & lifecycle state under registration */
+  if (__atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE) != my_session ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+      s_signal_pool_count == 0) {
+    if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
+      pthread_mutex_lock(&s_sync_mutex);
+      pthread_cond_broadcast(&s_sync_cond);
+      pthread_mutex_unlock(&s_sync_mutex);
+    }
+    return -1;
+  }
 
   if (s_test_sync_pause_hook) {
     s_test_sync_pause_hook(s_test_sync_pause_user_data);
@@ -1577,8 +1703,9 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
 int mf_kfd_bridge_sync(void) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
-    return __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ? -1 : 0;
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+      s_signal_pool_count == 0) {
+    return -1;
   }
   const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
   if (target == 0) {
