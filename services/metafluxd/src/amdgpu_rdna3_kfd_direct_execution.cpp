@@ -197,7 +197,59 @@ std::uint32_t AmdgpuRdna3KfdDirectKernelModule::kernel_operation() const noexcep
   return state_ != nullptr ? state_->kernel_operation : 0U;
 }
 
+namespace {
+std::mutex g_deferred_mutex;
+std::vector<std::unique_ptr<AmdgpuRdna3KfdDirectExecutionRoute::State>> g_deferred_states;
+}
+
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() noexcept {
+  std::lock_guard<std::mutex> lock(g_deferred_mutex);
+  return g_deferred_states.size();
+}
+
+bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept {
+  std::lock_guard<std::mutex> lock(g_deferred_mutex);
+  for (auto it = g_deferred_states.begin(); it != g_deferred_states.end();) {
+    auto& def_state = *it;
+    bool all_drained = true;
+    for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+      if (def_state->queues[i].launch_fence) {
+        if (def_state->queues[i].launch_fence->read_value() != 0) {
+          all_drained = false;
+          break;
+        }
+      }
+    }
+    if (all_drained) {
+      for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+        if (def_state->queues[i].queue) {
+          def_state->queues[i].queue->shutdown();
+        }
+        drain_pending_timeout_pins_locked(def_state.get(), def_state->queues[i], false);
+        def_state->queues[i].launch_fence.reset();
+        def_state->queues[i].staging_buffers.clear();
+      }
+      std::lock_guard<std::mutex> pin_lock(def_state->pinned_cache_mutex);
+      for (auto& [ptr, entry] : def_state->pinned_cache) {
+        if (entry.host_ptr != nullptr) {
+          hsa_amd_memory_unlock(entry.host_ptr);
+        }
+      }
+      def_state->pinned_cache.clear();
+      if (def_state->pool) {
+        def_state->pool->shutdown();
+      }
+      def_state->device.shutdown();
+      it = g_deferred_states.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return g_deferred_states.empty();
+}
+
 AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state_(std::make_unique<State>()) {
+  drain_deferred_reclamation();
   if (state_->device.initialize() != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
     return;
   }
@@ -214,49 +266,60 @@ AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state
     }
     state_->queues[i].launch_fence =
         std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
+    state_->queues[i].launch_fence->reset(0);
   }
   state_->initialized = true;
 }
 
 AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
   if (state_ != nullptr) {
-    bool all_queues_drained = true;
-    // 1. Drain in-flight work and shutdown queues first so GPU never accesses unmapped pages
+    bool has_inflight_work = false;
     for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
       std::lock_guard<std::mutex> q_lock(state_->queues[i].mutex);
-      bool queue_drained = true;
-      if (state_->queues[i].launch_fence) {
-        bool wait_ok = state_->queues[i].launch_fence->wait_equal(0, std::chrono::seconds(2));
-        if (!wait_ok || state_->queues[i].launch_fence->read_value() != 0) {
-          queue_drained = false;
-          all_queues_drained = false;
+      if (state_->queues[i].timed_out_in_flight ||
+          (state_->queues[i].launch_fence && state_->queues[i].launch_fence->read_value() != 0)) {
+        if (state_->queues[i].launch_fence) {
+          (void)state_->queues[i].launch_fence->wait_equal(0, std::chrono::milliseconds(20));
+        }
+        if (state_->queues[i].launch_fence && state_->queues[i].launch_fence->read_value() != 0) {
+          has_inflight_work = true;
+          break;
         }
       }
+    }
+
+    if (has_inflight_work) {
+      std::fprintf(stderr,
+          "AmdgpuRdna3KfdDirectExecutionRoute destructor: active GPU gate / non-zero fence detected; "
+          "deferring destruction of route state to prevent premature reclamation\n");
+      std::lock_guard<std::mutex> def_lock(g_deferred_mutex);
+      g_deferred_states.push_back(std::move(state_));
+      return;
+    }
+
+    // Quiescent teardown: shutdown queues and reclaim memory safely
+    for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
+      std::lock_guard<std::mutex> q_lock(state_->queues[i].mutex);
       if (state_->queues[i].queue) {
         state_->queues[i].queue->shutdown();
       }
-      if (queue_drained) {
-        drain_pending_timeout_pins_locked(state_.get(), state_->queues[i], false);
-        state_->queues[i].launch_fence.reset();
-        state_->queues[i].staging_buffers.clear();
-      }
+      drain_pending_timeout_pins_locked(state_.get(), state_->queues[i], false);
+      state_->queues[i].launch_fence.reset();
+      state_->queues[i].staging_buffers.clear();
     }
 
-    // 2. Unlock cached pinned host memory safely only when all queues are verifiably quiescent
-    if (all_queues_drained) {
-      std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
-      for (auto& [ptr, entry] : state_->pinned_cache) {
-        if (entry.host_ptr != nullptr) {
-          hsa_amd_memory_unlock(entry.host_ptr);
-        }
+    std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+    for (auto& [ptr, entry] : state_->pinned_cache) {
+      if (entry.host_ptr != nullptr) {
+        hsa_amd_memory_unlock(entry.host_ptr);
       }
-      state_->pinned_cache.clear();
-
-      if (state_->pool) {
-        state_->pool->shutdown();
-      }
-      state_->device.shutdown();
     }
+    state_->pinned_cache.clear();
+
+    if (state_->pool) {
+      state_->pool->shutdown();
+    }
+    state_->device.shutdown();
   }
 }
 
@@ -2094,6 +2157,8 @@ std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pending_timeout_pins_count(
 bool AmdgpuRdna3KfdDirectExecutionRoute::test_queue_timed_out_in_flight(std::size_t) const noexcept { return false; }
 backend::amdgpu_rdna3_kfd_direct::KfdFence* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_launch_fence(std::size_t) noexcept { return nullptr; }
 void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(std::size_t, std::size_t) noexcept { return nullptr; }
+std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() noexcept { return 0; }
+bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept { return true; }
 
 std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route() { return nullptr; }
 

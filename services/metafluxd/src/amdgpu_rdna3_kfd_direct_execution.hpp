@@ -97,6 +97,10 @@ public:
   [[nodiscard]] backend::amdgpu_rdna3_kfd_direct::KfdFence* test_queue_launch_fence(std::size_t queue_idx) noexcept;
   [[nodiscard]] void* test_queue_staging_ptr(std::size_t queue_idx, std::size_t buffer_idx) noexcept;
 
+  // Deferred reclamation inspection and manual drain
+  [[nodiscard]] static std::size_t test_deferred_route_count() noexcept;
+  static bool drain_deferred_reclamation() noexcept;
+
   struct State;
 
 private:

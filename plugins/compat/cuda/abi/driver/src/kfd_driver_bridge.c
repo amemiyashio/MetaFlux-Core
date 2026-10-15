@@ -3,6 +3,7 @@
 #include "kfd_driver_bridge.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -174,6 +175,15 @@ static mf_kfd_slot_wait_hook_t s_test_slot_wait_hook = NULL;
 static void* s_test_slot_wait_user_data = NULL;
 static mf_kfd_post_queue_reserve_hook_t s_test_post_queue_reserve_hook = NULL;
 static void* s_test_post_queue_reserve_user_data = NULL;
+static mf_kfd_producer_pause_hook_t s_test_producer_pause_hook = NULL;
+static void* s_test_producer_pause_user_data = NULL;
+static int s_inject_queue_destroy_failure = 0;
+static int s_inject_sync_failure = 0;
+static int s_inject_producer_drain_timeout = 0;
+
+static pthread_mutex_t s_producer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_producer_cond = PTHREAD_COND_INITIALIZER;
+
 static uint64_t s_kernarg_total_allocated_bytes = 0;
 static uint64_t s_kernarg_wrap_events = 0;
 static uint64_t s_total_completed_dispatches = 0;
@@ -181,6 +191,23 @@ static uint64_t s_total_completed_dispatches = 0;
 void mf_kfd_bridge_set_test_post_queue_reserve_hook(mf_kfd_post_queue_reserve_hook_t hook, void* user_data) {
   s_test_post_queue_reserve_hook = hook;
   s_test_post_queue_reserve_user_data = user_data;
+}
+
+void mf_kfd_bridge_set_test_producer_pause_hook(mf_kfd_producer_pause_hook_t hook, void* user_data) {
+  s_test_producer_pause_hook = hook;
+  s_test_producer_pause_user_data = user_data;
+}
+
+void mf_kfd_bridge_inject_queue_destroy_failure(int enable) {
+  s_inject_queue_destroy_failure = enable;
+}
+
+void mf_kfd_bridge_inject_sync_failure(int enable) {
+  s_inject_sync_failure = enable;
+}
+
+void mf_kfd_bridge_inject_producer_drain_timeout(int enable) {
+  s_inject_producer_drain_timeout = enable;
 }
 
 int mf_kfd_bridge_test_has_reclaimed_resources(void) {
@@ -211,6 +238,7 @@ const void* mf_kfd_bridge_embedded_kernel_blob(size_t* out_size) {
 }
 
 static hsa_executable_t s_executable = {0};
+static hsa_executable_t s_extra_executable = {0};
 static hsa_code_object_reader_t s_reader = {0};
 
 #define MAX_CACHED_KERNELS 48
@@ -251,7 +279,22 @@ int mf_kfd_bridge_is_active(void) {
 }
 
 int mf_kfd_bridge_init(void) {
-  if (s_kfd_active) return 0;
+  if (s_kfd_active && !s_queue_wedged && s_hsa_queue != NULL) return 0;
+
+  /* Handle ownership of residual resources from prior failed teardown */
+  if (s_hsa_queue != NULL || s_executable.handle != 0 || s_extra_executable.handle != 0 ||
+      s_reader.handle != 0 || s_kernarg_cpu != NULL) {
+    if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+      fprintf(stderr, "mf_kfd_bridge_init: cannot reinitialize while prior producers still active\n");
+      return -1;
+    }
+    s_kfd_active = 1;
+    s_queue_wedged = 0;
+    if (mf_kfd_bridge_shutdown() != 0) {
+      fprintf(stderr, "mf_kfd_bridge_init: cannot reinitialize while prior resources cannot be drained\n");
+      return -1;
+    }
+  }
 
   /* Check device permissions before loading library */
   int kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
@@ -440,8 +483,6 @@ int mf_kfd_bridge_init(void) {
 
 /* Additional code objects supplied at runtime, kept separate from the embedded
  * blob so a caller can exercise kernels that are not part of it. */
-static hsa_executable_t s_extra_executable = {0};
-
 int mf_kfd_bridge_load_extra_code_object(const char* path) {
   if (!s_kfd_active || path == NULL) {
     return -1;
@@ -499,36 +540,52 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
 
 static void release_host_ranges(void);
 
-void mf_kfd_bridge_shutdown(void) {
-  if (!s_kfd_active) return;
+int mf_kfd_bridge_shutdown(void) {
+  if (!s_kfd_active) return 0;
   s_kfd_shutting_down = 1;
 
   /* Drain any in-flight producers currently in launch_kernel */
-  uint32_t drain_producers = 0;
+  int producers_drained = 1;
+  pthread_mutex_lock(&s_producer_mutex);
   while (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
-    if (++drain_producers > 10000000) {
+    if (s_inject_producer_drain_timeout) {
+      producers_drained = 0;
       break;
     }
-    if ((drain_producers & 0x7F) == 0) {
-      sched_yield();
-    } else {
-      __builtin_ia32_pause();
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 2;
+    int rc = pthread_cond_timedwait(&s_producer_cond, &s_producer_mutex, &ts);
+    if (rc == ETIMEDOUT && __atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+      producers_drained = 0;
+      break;
     }
+  }
+  pthread_mutex_unlock(&s_producer_mutex);
+
+  if (!producers_drained) {
+    fprintf(stderr, "mf_kfd_bridge_shutdown: in-flight producers failed to drain, retaining all resources\n");
+    s_queue_wedged = 1;
+    s_test_resources_reclaimed = 0;
+    return -1;
   }
 
   /* Drain any in-flight dispatch before destroying queue or freeing resources.
-   * Note: s_kfd_active is STILL 1 here so mf_kfd_bridge_sync() actually waits for in-flight work.
    * Explicitly check the return value; do not discard! */
-  int sync_rc = mf_kfd_bridge_sync();
-
-  s_kfd_active = 0;
-  s_kfd_shutting_down = 0;
+  int sync_rc = 0;
+  if (s_inject_sync_failure) {
+    sync_rc = -1;
+  } else {
+    sync_rc = mf_kfd_bridge_sync();
+  }
 
   const int gpu_drained = (sync_rc == 0 && !s_queue_wedged);
 
   /* Retire the queue before releasing code, arguments or completion signals. */
   int queue_destroy_ok = 1;
-  if (s_hsa_queue != NULL && s_fn.queue_destroy) {
+  if (s_inject_queue_destroy_failure) {
+    queue_destroy_ok = 0;
+  } else if (s_hsa_queue != NULL && s_fn.queue_destroy) {
     hsa_status_t qst = s_fn.queue_destroy(s_hsa_queue);
     if (qst != HSA_STATUS_SUCCESS) {
       queue_destroy_ok = 0;
@@ -538,24 +595,25 @@ void mf_kfd_bridge_shutdown(void) {
       s_ring_packets = NULL;
     }
   }
-  s_ring_packet_count = 0;
 
-  if (s_executable.handle != 0 && s_fn.executable_destroy) {
-    s_fn.executable_destroy(s_executable);
-    s_executable.handle = 0;
-  }
-  if (s_extra_executable.handle != 0 && s_fn.executable_destroy) {
-    s_fn.executable_destroy(s_extra_executable);
-    s_extra_executable.handle = 0;
-  }
-  if (s_reader.handle != 0 && s_fn.code_object_reader_destroy) {
-    s_fn.code_object_reader_destroy(s_reader);
-    s_reader.handle = 0;
-  }
+  /* ONLY reclaim executables, readers, memory, signals, and host pin mappings if
+   * producers drained, GPU completed, and queue was successfully destroyed */
+  if (producers_drained && gpu_drained && queue_destroy_ok) {
+    s_ring_packet_count = 0;
 
-  /* Only reclaim memory, signals, and host pin mappings if GPU has completed
-   * and queue was successfully destroyed without sync failure or wedged queue */
-  if (gpu_drained && queue_destroy_ok) {
+    if (s_executable.handle != 0 && s_fn.executable_destroy) {
+      s_fn.executable_destroy(s_executable);
+      s_executable.handle = 0;
+    }
+    if (s_extra_executable.handle != 0 && s_fn.executable_destroy) {
+      s_fn.executable_destroy(s_extra_executable);
+      s_extra_executable.handle = 0;
+    }
+    if (s_reader.handle != 0 && s_fn.code_object_reader_destroy) {
+      s_fn.code_object_reader_destroy(s_reader);
+      s_reader.handle = 0;
+    }
+
     if (s_kernarg_cpu != NULL && s_fn.memory_free) {
       s_fn.memory_free(s_kernarg_cpu);
       s_kernarg_cpu = NULL;
@@ -579,20 +637,26 @@ void mf_kfd_bridge_shutdown(void) {
     release_host_ranges();
     s_test_resources_reclaimed = 1;
     s_queue_wedged = 0;
+    s_kfd_active = 0;
+    s_kfd_shutting_down = 0;
+
+    s_kernel_cache_count = 0;
+    s_kernarg_offset = 0;
+    __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
+    s_host_region.handle = 0;
+    s_kernarg_region.handle = 0;
+    return 0;
   } else {
-    /* Retain memory and signals so active GPU tasks do not cause use-after-free or reset */
+    /* Retain memory, queue, executables, and signals so active GPU tasks do not cause use-after-free or reset */
+    fprintf(stderr, "mf_kfd_bridge_shutdown: teardown failed (producers_drained=%d, gpu_drained=%d, queue_destroy_ok=%d); retaining resources\n",
+            producers_drained, gpu_drained, queue_destroy_ok);
     s_queue_wedged = 1;
     s_test_resources_reclaimed = 0;
+    return -1;
   }
-
-  s_kernel_cache_count = 0;
-  s_kernarg_offset = 0;
-  __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
-  __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
-  __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
-  __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
-  s_host_region.handle = 0;
-  s_kernarg_region.handle = 0;
 }
 
 typedef struct OwnedAllocation {
@@ -964,21 +1028,39 @@ uint64_t mf_kfd_bridge_launch_kernel(
     uint16_t block_x, uint16_t block_y, uint16_t block_z,
     uint32_t group_segment_size,
     int wait_completion) {
+  /* Atomically enter admission window for active producers at entrance */
+  __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
+
+  if (s_test_producer_pause_hook) {
+    s_test_producer_pause_hook(s_test_producer_pause_user_data);
+  }
+
+#define LAUNCH_RETURN(ret_val) do { \
+  if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) { \
+    if (s_kfd_shutting_down) { \
+      pthread_mutex_lock(&s_producer_mutex); \
+      pthread_cond_broadcast(&s_producer_cond); \
+      pthread_mutex_unlock(&s_producer_mutex); \
+    } \
+  } \
+  return (ret_val); \
+} while (0)
+
   /* Fast boundary and state checks before mutating ring or taking locks */
   if (!s_kfd_active || s_kfd_shutting_down || s_queue_wedged || kernel_object == 0 ||
       s_hsa_queue == NULL || s_queue_hw == NULL) {
-    return 0;
+    LAUNCH_RETURN(0);
   }
 
   /* Inconsistent pointer / size validation: reject NULL with size>0 or non-NULL with size==0 */
   if ((kernarg_data == NULL && kernarg_size > 0) ||
       (kernarg_data != NULL && kernarg_size == 0)) {
-    return 0;
+    LAUNCH_RETURN(0);
   }
 
   /* Check addition overflow: kernarg_size > SIZE_MAX - 15U */
   if (kernarg_size > SIZE_MAX - 15U) {
-    return 0;
+    LAUNCH_RETURN(0);
   }
 
   /* Usable kernarg capacity limit: KFD_KERNARG_RING_SIZE - 4096U */
@@ -987,14 +1069,11 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   /* Check capacity bounds: aligned_karg or kernarg_size cannot exceed max usable capacity */
   if (kernarg_size > max_usable_karg || aligned_karg > max_usable_karg) {
-    return 0;
+    LAUNCH_RETURN(0);
   }
 
-  /* Atomically enter admission gate for active producers */
-  __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
   if (!s_kfd_active || s_kfd_shutting_down || s_queue_wedged) {
-    __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-    return 0;
+    LAUNCH_RETURN(0);
   }
 
   /* Step 1: Allocate slot in kernarg ring BEFORE reserving queue slot.
@@ -1016,8 +1095,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
         if (++drain_spins > 50000000) {
           s_queue_wedged = 1;
           pthread_mutex_unlock(&s_kernarg_mutex);
-          __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-          return 0;
+          LAUNCH_RETURN(0);
         }
         if ((drain_spins & 0x7F) == 0) {
           sched_yield();
@@ -1028,8 +1106,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
       if (mf_kfd_bridge_sync() != 0) {
         s_queue_wedged = 1;
         pthread_mutex_unlock(&s_kernarg_mutex);
-        __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-        return 0;
+        LAUNCH_RETURN(0);
       }
       s_kernarg_offset = 0;
       __atomic_fetch_add(&s_kernarg_wrap_events, 1U, __ATOMIC_RELEASE);
@@ -1055,8 +1132,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
         if (has_kernarg) {
           __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
         }
-        __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-        return 0;
+        LAUNCH_RETURN(0);
       }
       if ((ring_spins & 0x7F) == 0) {
         sched_yield();
@@ -1146,8 +1222,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
         if (has_kernarg) {
           __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
         }
-        __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-        return 0;
+        LAUNCH_RETURN(0);
       }
       if ((assign_spins & 0x7F) == 0) {
         sched_yield();
@@ -1175,8 +1250,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
           if (has_kernarg) {
             __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
           }
-          __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-          return 0;
+          LAUNCH_RETURN(0);
         }
         uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
         while (prev_ticket > cur_c &&
@@ -1226,13 +1300,12 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   if (wait_completion) {
     if (mf_kfd_bridge_sync_ticket(my_ticket) != 0) {
-      __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-      return 0;
+      LAUNCH_RETURN(0);
     }
   }
 
-  __atomic_fetch_sub(&s_active_producers, 1U, __ATOMIC_RELEASE);
-  return index + 1U;
+  LAUNCH_RETURN(index + 1U);
+#undef LAUNCH_RETURN
 }
 
 /* Synchronizes all submitted dispatches across all threads up to target ticket.
