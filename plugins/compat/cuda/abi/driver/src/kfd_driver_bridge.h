@@ -120,12 +120,17 @@ void mf_kfd_bridge_set_test_launch_pre_admission_pause_hook(mf_kfd_pre_admission
 void mf_kfd_bridge_set_test_sync_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
 void mf_kfd_bridge_set_test_sync_outer_pre_admission_pause_hook(mf_kfd_pre_admission_pause_hook_t hook, void* user_data);
 
-/* Real hardware AQL device barrier gate helpers */
-int mf_kfd_bridge_create_signal(uint32_t initial_value, uint64_t* out_signal_handle);
-void mf_kfd_bridge_set_signal(uint64_t signal_handle, int64_t value);
-int64_t mf_kfd_bridge_load_signal(uint64_t signal_handle);
-void mf_kfd_bridge_destroy_signal(uint64_t signal_handle);
-int mf_kfd_bridge_submit_barrier_gate(uint64_t gate_signal_handle);
+/* Real hardware AQL device barrier gate test control helpers */
+int mf_kfd_bridge_test_create_signal(uint32_t initial_value, uint64_t* out_signal_handle);
+void mf_kfd_bridge_test_set_signal(uint64_t signal_handle, int64_t value);
+int64_t mf_kfd_bridge_test_load_signal(uint64_t signal_handle);
+void mf_kfd_bridge_test_destroy_signal(uint64_t signal_handle);
+int mf_kfd_bridge_test_submit_barrier_gate(uint64_t gate_signal_handle);
+
+/* Test synchronization state notification: sync entering device wait on signal */
+typedef void (*mf_kfd_test_sync_device_wait_hook_t)(uint64_t ticket, void* user_data);
+void mf_kfd_bridge_set_test_sync_device_wait_hook(mf_kfd_test_sync_device_wait_hook_t hook, void* user_data);
+int mf_kfd_bridge_test_sync_at_device_wait(void);
 
 /* Controlled GPU gate hook: returns 0 if task completed, !=0 if task is held incomplete */
 typedef int (*mf_kfd_gpu_gate_hook_t)(uint64_t ticket, void* user_data);

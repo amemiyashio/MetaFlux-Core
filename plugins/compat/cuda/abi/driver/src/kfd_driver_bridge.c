@@ -219,7 +219,12 @@ static int internal_sync_ticket_locked(uint64_t target);
 
 static pthread_mutex_t s_producer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_producer_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t s_sync_drain_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_sync_cond = PTHREAD_COND_INITIALIZER;
+
+static mf_kfd_test_sync_device_wait_hook_t s_test_sync_device_wait_hook = NULL;
+static void* s_test_sync_device_wait_user_data = NULL;
+static volatile int s_sync_at_device_wait = 0;
 
 static uint64_t s_kernarg_total_allocated_bytes = 0;
 static uint64_t s_kernarg_wrap_events = 0;
@@ -240,7 +245,16 @@ void mf_kfd_bridge_set_test_sync_outer_pre_admission_pause_hook(mf_kfd_pre_admis
   s_test_sync_outer_pre_admission_user_data = user_data;
 }
 
-int mf_kfd_bridge_create_signal(uint32_t initial_value, uint64_t* out_signal_handle) {
+void mf_kfd_bridge_set_test_sync_device_wait_hook(mf_kfd_test_sync_device_wait_hook_t hook, void* user_data) {
+  s_test_sync_device_wait_hook = hook;
+  s_test_sync_device_wait_user_data = user_data;
+}
+
+int mf_kfd_bridge_test_sync_at_device_wait(void) {
+  return __atomic_load_n(&s_sync_at_device_wait, __ATOMIC_ACQUIRE);
+}
+
+int mf_kfd_bridge_test_create_signal(uint32_t initial_value, uint64_t* out_signal_handle) {
   if (!s_fn.signal_create || !out_signal_handle) return -1;
   hsa_signal_t sig = {0};
   if (s_fn.signal_create((hsa_signal_value_t)initial_value, 0, NULL, &sig) != HSA_STATUS_SUCCESS) {
@@ -250,31 +264,63 @@ int mf_kfd_bridge_create_signal(uint32_t initial_value, uint64_t* out_signal_han
   return 0;
 }
 
-void mf_kfd_bridge_set_signal(uint64_t signal_handle, int64_t value) {
+void mf_kfd_bridge_test_set_signal(uint64_t signal_handle, int64_t value) {
   if (!s_fn.signal_store_screlease || signal_handle == 0) return;
   hsa_signal_t sig = {signal_handle};
   s_fn.signal_store_screlease(sig, (hsa_signal_value_t)value);
 }
 
-int64_t mf_kfd_bridge_load_signal(uint64_t signal_handle) {
+int64_t mf_kfd_bridge_test_load_signal(uint64_t signal_handle) {
   if (!s_fn.signal_load_scacquire || signal_handle == 0) return -1;
   hsa_signal_t sig = {signal_handle};
   return (int64_t)s_fn.signal_load_scacquire(sig);
 }
 
-void mf_kfd_bridge_destroy_signal(uint64_t signal_handle) {
+void mf_kfd_bridge_test_destroy_signal(uint64_t signal_handle) {
   if (!s_fn.signal_destroy || signal_handle == 0) return;
   hsa_signal_t sig = {signal_handle};
   s_fn.signal_destroy(sig);
 }
 
-int mf_kfd_bridge_submit_barrier_gate(uint64_t gate_signal_handle) {
-  if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+int mf_kfd_bridge_test_submit_barrier_gate(uint64_t gate_signal_handle) {
+  if (gate_signal_handle == 0) {
+    return -1;
+  }
+
+  uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
+  if (my_session == 0 ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
       s_hsa_queue == NULL || s_queue_hw == NULL || s_ring_packets == NULL) {
     return -1;
   }
+
+  __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
+
+  if (__atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE) != my_session ||
+      !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
+      s_hsa_queue == NULL || s_queue_hw == NULL || s_ring_packets == NULL) {
+    if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) {
+      pthread_mutex_lock(&s_producer_mutex);
+      pthread_cond_broadcast(&s_producer_cond);
+      pthread_mutex_unlock(&s_producer_mutex);
+    }
+    return -1;
+  }
+
+#define BARRIER_RETURN(ret_val) do { \
+  int _b_ret = (ret_val); \
+  if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) { \
+    pthread_mutex_lock(&s_producer_mutex); \
+    pthread_cond_broadcast(&s_producer_cond); \
+    pthread_mutex_unlock(&s_producer_mutex); \
+  } \
+  return _b_ret; \
+} while (0)
+
   uint64_t current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
   uint32_t ring_spins = 0;
   uint64_t index = 0;
@@ -283,7 +329,7 @@ int mf_kfd_bridge_submit_barrier_gate(uint64_t gate_signal_handle) {
     if (current_write - current_read >= (uint64_t)s_ring_packet_count) {
       if (++ring_spins > 20000000) {
         __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
-        return -1;
+        BARRIER_RETURN(-1);
       }
       if ((ring_spins & 0x7F) == 0) {
         sched_yield();
@@ -332,7 +378,8 @@ int mf_kfd_bridge_submit_barrier_gate(uint64_t gate_signal_handle) {
   uint64_t cur_low = barrier_ticket;
   __atomic_compare_exchange_n(&s_lowest_uncompleted_ticket, &cur_low, barrier_ticket + 1U,
                               0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
-  return 0;
+  BARRIER_RETURN(0);
+#undef BARRIER_RETURN
 }
 
 void mf_kfd_bridge_set_test_gpu_gate_hook(mf_kfd_gpu_gate_hook_t hook, void* user_data) {
@@ -868,29 +915,9 @@ static int internal_shutdown_locked(void) {
     return -1;
   }
 
-  /* Drain any in-flight dispatch before destroying queue or freeing resources.
-   * Explicitly check the return value; do not discard! */
-  int sync_rc = 0;
-  if (s_inject_sync_failure) {
-    sync_rc = -1;
-  } else {
-    const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
-    sync_rc = internal_sync_ticket_locked(target);
-  }
-
-  const int gpu_drained = (sync_rc == 0 && !__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE));
-  if (!gpu_drained) {
-    fprintf(stderr, "mf_kfd_bridge_shutdown: teardown failed (producers_drained=%d, gpu_drained=%d, queue_destroy_ok=1); retaining resources\n",
-            producers_drained, gpu_drained);
-    __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
-    s_test_resources_reclaimed = 0;
-    __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
-    return -1;
-  }
-
   /* Drain in-flight external sync callers before destroying queue or freeing signals */
   int syncs_drained = 1;
-  pthread_mutex_lock(&s_sync_mutex);
+  pthread_mutex_lock(&s_sync_drain_mutex);
   if (__atomic_load_n(&s_active_syncs, __ATOMIC_ACQUIRE) > 0) {
     __atomic_store_n(&s_shutdown_at_drain_wait, 1, __ATOMIC_RELEASE);
     if (s_test_shutdown_wait_hook) {
@@ -906,7 +933,7 @@ static int internal_shutdown_locked(void) {
       ts.tv_nsec -= 1000000000L;
     }
     while (__atomic_load_n(&s_active_syncs, __ATOMIC_ACQUIRE) > 0) {
-      int rc = pthread_cond_timedwait(&s_sync_cond, &s_sync_mutex, &ts);
+      int rc = pthread_cond_timedwait(&s_sync_cond, &s_sync_drain_mutex, &ts);
       if (rc == ETIMEDOUT && __atomic_load_n(&s_active_syncs, __ATOMIC_ACQUIRE) > 0) {
         syncs_drained = 0;
         break;
@@ -914,10 +941,30 @@ static int internal_shutdown_locked(void) {
     }
     __atomic_store_n(&s_shutdown_at_drain_wait, 0, __ATOMIC_RELEASE);
   }
-  pthread_mutex_unlock(&s_sync_mutex);
+  pthread_mutex_unlock(&s_sync_drain_mutex);
 
   if (!syncs_drained) {
     fprintf(stderr, "mf_kfd_bridge_shutdown: in-flight syncs failed to drain, retaining all resources\n");
+    __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
+    s_test_resources_reclaimed = 0;
+    __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
+    return -1;
+  }
+
+  /* Drain any remaining in-flight dispatch before destroying queue or freeing resources.
+   * Explicitly check the return value; do not discard! */
+  int sync_rc = 0;
+  if (s_inject_sync_failure) {
+    sync_rc = -1;
+  } else {
+    const uint64_t target = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+    sync_rc = internal_sync_ticket_locked(target);
+  }
+
+  const int gpu_drained = (sync_rc == 0 && !__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE));
+  if (!gpu_drained) {
+    fprintf(stderr, "mf_kfd_bridge_shutdown: teardown failed (producers_drained=%d, gpu_drained=%d, queue_destroy_ok=1); retaining resources\n",
+            producers_drained, gpu_drained);
     __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
     s_test_resources_reclaimed = 0;
     __atomic_store_n(&s_kfd_shutting_down, 0, __ATOMIC_RELEASE);
@@ -1738,8 +1785,13 @@ static int internal_sync_ticket_locked(uint64_t target) {
     if (s_fn.signal_load_scacquire(sig) >= 1) {
       uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
       if (wait_timeout == 0) wait_timeout = 5000000000ULL;
+      __atomic_store_n(&s_sync_at_device_wait, 1, __ATOMIC_RELEASE);
+      if (s_test_sync_device_wait_hook) {
+        s_test_sync_device_wait_hook(t, s_test_sync_device_wait_user_data);
+      }
       hsa_signal_value_t val = s_fn.signal_wait_scacquire(
           sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, HSA_WAIT_STATE_ACTIVE);
+      __atomic_store_n(&s_sync_at_device_wait, 0, __ATOMIC_RELEASE);
       if (val >= 1) {
         __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s_sync_mutex);
@@ -1796,9 +1848,9 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
       s_signal_pool_count == 0) {
     if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
-      pthread_mutex_lock(&s_sync_mutex);
+      pthread_mutex_lock(&s_sync_drain_mutex);
       pthread_cond_broadcast(&s_sync_cond);
-      pthread_mutex_unlock(&s_sync_mutex);
+      pthread_mutex_unlock(&s_sync_drain_mutex);
     }
     return -1;
   }
@@ -1810,9 +1862,9 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
   int rc = internal_sync_ticket_locked(target);
 
   if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
-    pthread_mutex_lock(&s_sync_mutex);
+    pthread_mutex_lock(&s_sync_drain_mutex);
     pthread_cond_broadcast(&s_sync_cond);
-    pthread_mutex_unlock(&s_sync_mutex);
+    pthread_mutex_unlock(&s_sync_drain_mutex);
   }
 
   return rc;
@@ -1850,9 +1902,9 @@ int mf_kfd_bridge_sync(void) {
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
       s_signal_pool_count == 0) {
     if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
-      pthread_mutex_lock(&s_sync_mutex);
+      pthread_mutex_lock(&s_sync_drain_mutex);
       pthread_cond_broadcast(&s_sync_cond);
-      pthread_mutex_unlock(&s_sync_mutex);
+      pthread_mutex_unlock(&s_sync_drain_mutex);
     }
     return -1;
   }
@@ -1864,9 +1916,9 @@ int mf_kfd_bridge_sync(void) {
   int rc = internal_sync_ticket_locked(target);
 
   if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
-    pthread_mutex_lock(&s_sync_mutex);
+    pthread_mutex_lock(&s_sync_drain_mutex);
     pthread_cond_broadcast(&s_sync_cond);
-    pthread_mutex_unlock(&s_sync_mutex);
+    pthread_mutex_unlock(&s_sync_drain_mutex);
   }
 
   return rc;
