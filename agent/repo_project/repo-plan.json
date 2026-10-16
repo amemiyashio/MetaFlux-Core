@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 457,
+  "repo_plan_revision": 458,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -157,7 +157,7 @@
         "tests/architecture/registration.cmake"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving on a repaired KFD path with verified minimal submission overhead",
       "repo_validation_revision": 3
@@ -591,39 +591,6 @@
       "repo_checks": [
         {
           "repo_argv": [
-            "cmake",
-            "--preset",
-            "release"
-          ],
-          "repo_id": "kfd-repair-release-configure",
-          "repo_optional": false,
-          "repo_timeout_seconds": 1800
-        },
-        {
-          "repo_argv": [
-            "cmake",
-            "--build",
-            "--preset",
-            "release"
-          ],
-          "repo_id": "kfd-repair-release-build",
-          "repo_optional": false,
-          "repo_timeout_seconds": 3600
-        },
-        {
-          "repo_argv": [
-            "ctest",
-            "--preset",
-            "release",
-            "--tests-regex",
-            "kfd-driver-repair"
-          ],
-          "repo_id": "kfd-repair-release-test",
-          "repo_optional": false,
-          "repo_timeout_seconds": 1800
-        },
-        {
-          "repo_argv": [
             "python3",
             "-B",
             "agent/repo_entry/repo_checkctl.py",
@@ -638,7 +605,7 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Harden KFD driver bridge and daemon resource lifecycle against remaining audit gaps: (1) Complete thread-safe atomic access for s_queue_wedged across launch, sync, shutdown, init, and error paths. (2) Fix init/shutdown race: reject init while shutdown is in progress, producers active, or resources undrained; serialize lifecycle transitions. (3) Correct Part G recovery test: use real 50ms producer drain timeout in production code without injection bypass; test true timeout failure, resource retention, admission rejection, re-init refusal, and safe recovery after producer exit; re-acquire fresh kernel object in new session; verify real compute across repeated iterations. (4) Full Dev/Release dual-preset evidence binding: separate run IDs, record bridge/native test executables, backend runtime, kernel bytes, raw measurements, and stdout/stderr/JUnit/CTest logs. (5) Fix outer check duration in repo_executor.py using monotonic clock with repo_duration_ms > 0 for build, Release CTest, and Dev check.",
+      "repo_description": "Harden KFD driver bridge and daemon resource lifecycle against 2 audit gaps: (1) Barrier true completion semantics: assign genuine completion signal from s_signal_slots to AqlBarrierPacket::completion_signal; record submission without premature completion watermark advance; wait for device completion before advancing lowest uncompleted ticket; ensure slot reuse waits on prior generation; destroy dependent signal only after verified device completion or safe shutdown; add deterministic regressions for unreleased barrier sync wait/timeout, post-release completion, mixed barrier+kernel dispatches, and signal slot wraparound. (2) Full Dev/Release dual-preset evidence binding: execute both Dev and Release via checkctl with distinct run IDs, binding bridge/native binaries, runtime, kernels, raw measurements, and logs; shared validation in repo_measurements.py and negative rejection tests.",
       "repo_id": "task-kfd-driver-repair",
       "repo_outcome": "KFD bridge and daemon pass deterministic reservation-order, failed-teardown and kernarg-boundary regressions in Dev and Release, with evidence bound to the executed binaries and kernels.",
       "repo_owner": "backend",
@@ -672,10 +639,10 @@
         "agent/repo_project/repo-risk-profiles.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "delivered",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Repair KFD reservation ordering, failed teardown and kernarg bounds with verified binaries",
-      "repo_validation_revision": 18
+      "repo_validation_revision": 19
     },
     {
       "repo_acceptance": [
