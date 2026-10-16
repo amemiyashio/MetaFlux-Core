@@ -263,7 +263,14 @@
       "repo_check_id": "kfd-driver-repair",
       "repo_contract_version": 1,
       "repo_required_roles": [
-        "backend"
+        "backend",
+        "bridge-test",
+        "native-test",
+        "kernel"
+      ],
+      "repo_required_presets": [
+        "dev",
+        "release"
       ],
       "repo_required_tests": [
         "metaflux.kfd-driver-repair.native",

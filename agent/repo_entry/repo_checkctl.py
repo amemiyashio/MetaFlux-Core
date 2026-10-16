@@ -77,7 +77,8 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                 environment_digest = resolve_repo_environment(root, {"repo_shell_profile": "rocm"}).repo_environment_digest
             execution_env.update(METAFLUX_REPO_RUN_ID=run_id, METAFLUX_REPO_CHECK_ID=check_id,
                                  METAFLUX_REPO_HEAD_REVISION=head, METAFLUX_REPO_ENVIRONMENT_DIGEST=environment_digest,
-                                 METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy))
+                                 METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy),
+                                 METAFLUX_REPO_PRESET=preset)
         configure = ["cmake", "--preset", preset]
         if policy and ("backend" in policy["repo_required_roles"] or check_id == "memory-bandwidth"):
             if check_id not in {"serving-baseline", "kfd-driver-repair"}:
@@ -129,6 +130,15 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             backends = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "backend"]
             if "backend" in policy["repo_required_roles"] and (not backends or any((root / artifact["repo_path"]).resolve() != expected_backend for artifact in backends)):
                 raise ValueError("acceptance backend differs from this check's build artifact")
+            if check_id == "kfd-driver-repair":
+                expected_bridge = (build / "plugins/compat/cuda/abi/driver/tests/metaflux_kfd_driver_repair_bridge_test").resolve()
+                bridges = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "bridge-test"]
+                if not bridges or any((root / artifact["repo_path"]).resolve() != expected_bridge for artifact in bridges):
+                    raise ValueError("kfd bridge-test differs from this check's build artifact")
+                expected_native = (build / "plugins/backend/amd/direct/rdna3/tests/metaflux_amdgpu_rdna3_kfd_direct_execution_test").resolve()
+                natives = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "native-test"]
+                if not natives or any((root / artifact["repo_path"]).resolve() != expected_native for artifact in natives):
+                    raise ValueError("kfd native-test differs from this check's build artifact")
             if check_id == "memory-bandwidth":
                 expected_inputs = {
                     "benchmark": build / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark",
@@ -142,7 +152,8 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                         for artifact in bound):
                         raise ValueError("bandwidth input differs from this check's build artifact: " + role)
             computed = repo_validate_measurements(root, check_id, report["repo_artifacts"], report["repo_measurements"],
-                                                 expected_head=head, expected_environment=environment_digest, expected_run=run_id)
+                                                 expected_head=head, expected_environment=environment_digest, expected_run=run_id,
+                                                 expected_preset=preset)
             if check_id == "serving-baseline":
                 from agent.repo_engine.repo_baseline import repo_accept_serving_baseline
                 repo_accept_serving_baseline(root, report["repo_artifacts"], report["repo_measurements"], run_id)

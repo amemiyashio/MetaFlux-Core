@@ -849,7 +849,8 @@ def _validate_kfd_submit_overhead(kinds: Mapping[str, Any], policy: Mapping[str,
 
 def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Mapping], measurements: Sequence[Mapping],
                                *, expected_head: str | None = None, expected_environment: str | None = None,
-                               policy_root: Path | None = None, expected_run: str | None = None) -> dict:
+                               policy_root: Path | None = None, expected_run: str | None = None,
+                               expected_preset: str | None = None) -> dict:
     policy = load_repo_acceptance_policy(check_id, policy_root or root)
     if policy is None:
         return {}
@@ -883,8 +884,23 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
     for run_id, run_measurements in by_run.items():
         computed = _validate_single_run(
             root, check_id, policy, run_id, run_measurements,
-            records, paths, expected_head, expected_environment, policy_root
+            records, paths, expected_head, expected_environment, policy_root,
+            expected_preset=expected_preset if expected_run == run_id else None
         )
+
+    required_presets = policy.get("repo_required_presets")
+    if required_presets:
+        if expected_run is None:
+            observed_presets: dict[str, str] = {}
+            for r_id, r_measurements in by_run.items():
+                p = r_measurements[0].get("repo_preset")
+                _require(isinstance(p, str) and p in required_presets, f"invalid or missing preset in measurement: {p}")
+                _require(p not in observed_presets, f"duplicate run for preset {p}")
+                observed_presets[p] = r_id
+            missing = set(required_presets) - set(observed_presets.keys())
+            _require(not missing, f"missing required presets: {sorted(missing)}")
+            _require(len(set(observed_presets.values())) == len(required_presets), "presets must use distinct run IDs")
+
     return computed
 
 
@@ -892,15 +908,30 @@ def _validate_single_run(
     root: Path, check_id: str, policy: Mapping, run_id: str,
     run_measurements: Sequence[Mapping], records: dict, paths: dict,
     expected_head: str | None, expected_environment: str | None,
-    policy_root: Path | None
+    policy_root: Path | None, *, expected_preset: str | None = None
 ) -> dict:
     kinds = {}
     run_ids = {run_id}
     computed = {"repo_check_id": check_id, "repo_policy_digest": repo_policy_digest(policy)}
+    run_preset = None
     for measurement in run_measurements:
         raw_id = measurement.get("repo_raw_artifact_id")
         _require(raw_id in records and records[raw_id].get("repo_role") == "raw-result", "raw measurement artifact is missing")
         raw = json.loads(paths[raw_id].read_text())
+
+        meas_preset = measurement.get("repo_preset")
+        raw_preset = raw.get("repo_preset")
+        if meas_preset is not None or raw_preset is not None or policy.get("repo_required_presets"):
+            _require(meas_preset == raw_preset, f"measurement preset differs from raw result: {meas_preset} != {raw_preset}")
+            _require(isinstance(raw_preset, str) and bool(raw_preset), "missing preset in measurement")
+            if expected_preset is not None:
+                _require(raw_preset == expected_preset, f"expected preset {expected_preset}, observed {raw_preset}")
+            if policy.get("repo_required_presets"):
+                _require(raw_preset in policy["repo_required_presets"], f"preset {raw_preset} not in required presets {policy['repo_required_presets']}")
+            if run_preset is not None:
+                _require(raw_preset == run_preset, f"run {run_id} contains conflicting presets: {run_preset} and {raw_preset}")
+            run_preset = raw_preset
+
         for field, expected in (("repo_run_id", run_id), ("repo_check_id", check_id),
                                 ("repo_policy_digest", repo_policy_digest(policy))):
             _require(measurement.get(field) == expected and raw.get(field) == expected,
@@ -917,6 +948,10 @@ def _validate_single_run(
             _require(artifact_id in records and records[artifact_id].get("repo_role") == role,
                      f"required input artifact missing: {role}")
             _require(records[artifact_id].get("repo_run_id") == run_id, f"stale input binding: {role}")
+            if run_preset and role in {"backend", "bridge-test", "native-test"}:
+                art_path = records[artifact_id].get("repo_path", "")
+                _require(f"tmp/build/{run_preset}/" in art_path,
+                         f"artifact {artifact_id} path {art_path} does not match preset {run_preset}")
         for kind, result in raw.get("repo_observations", {}).items():
             _require(kind not in kinds, f"duplicate observation kind: {kind}")
             kinds[kind] = result

@@ -508,6 +508,7 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
             "repo_check_id": "kfd-driver-repair",
             "repo_contract_version": 1,
             "repo_required_roles": ["backend"],
+            "repo_required_presets": ["dev", "release"],
             "repo_required_tests": ["metaflux.kfd-driver-repair.native"],
             "repo_required_kinds": ["kfd-driver-repair"],
         }
@@ -516,12 +517,13 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
         self.binding = {
             "repo_check_id": "kfd-driver-repair",
+            "repo_preset": "dev",
             "repo_run_id": "kfd-run-1",
             "repo_head_revision": head,
             "repo_environment_digest": "fixture-environment",
             "repo_policy_digest": repo_policy_digest(self.policy),
         }
-        backend_file = self.root / "tmp/libggml-metaflux.so"
+        backend_file = self.root / "tmp/build/dev/libggml-metaflux.so"
         backend_file.parent.mkdir(parents=True, exist_ok=True)
         backend_file.write_text("backend binary")
         self.backend_artifact = repo_artifact_record(self.root, backend_file, "backend", "kfd-repair-backend",
@@ -560,6 +562,7 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
             expected_head=self.binding["repo_head_revision"],
             expected_environment=self.binding["repo_environment_digest"],
             expected_run=self.binding["repo_run_id"],
+            expected_preset="dev",
         )
 
     def test_valid_kfd_measurement_passes(self):
@@ -677,47 +680,135 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "expected a positive integer"):
             self._validate(obs_sig)
 
-    def test_dual_run_dev_and_release_coexistence(self):
-        backend_dev = self.root / "tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so"
+    def _create_dual_run(self, *, dev_run_id="kfd-run-dev", rel_run_id="kfd-run-rel",
+                         dev_preset="dev", rel_preset="release",
+                         dev_meas_preset=None, rel_meas_preset=None,
+                         dev_backend_path=None, rel_backend_path=None,
+                         dev_head=None, rel_head=None,
+                         dev_env=None, rel_env=None,
+                         omit_dev=False, omit_rel=False):
+        backend_dev = self.root / (dev_backend_path or "tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so")
         backend_dev.parent.mkdir(parents=True, exist_ok=True)
         backend_dev.write_text("backend binary dev")
-        backend_rel = self.root / "tmp/build/release/plugins/compat/llama_cpp/libggml-metaflux.so"
+        backend_rel = self.root / (rel_backend_path or "tmp/build/release/plugins/compat/llama_cpp/libggml-metaflux.so")
         backend_rel.parent.mkdir(parents=True, exist_ok=True)
         backend_rel.write_text("backend binary release")
 
         art_backend_dev = repo_artifact_record(self.root, backend_dev, "backend", "kfd-repair-backend-dev",
-                                               check_id="kfd-driver-repair", run_id="kfd-run-dev")
+                                               check_id="kfd-driver-repair", run_id=dev_run_id)
         art_backend_rel = repo_artifact_record(self.root, backend_rel, "backend", "kfd-repair-backend-rel",
-                                               check_id="kfd-driver-repair", run_id="kfd-run-rel")
+                                               check_id="kfd-driver-repair", run_id=rel_run_id)
 
         raw_dev_path = self.root / "measurements-dev.json"
         raw_dev_path.write_text(json.dumps({
-            **self.binding, "repo_run_id": "kfd-run-dev",
+            **self.binding, "repo_run_id": dev_run_id, "repo_preset": dev_preset,
+            "repo_head_revision": dev_head or self.binding["repo_head_revision"],
+            "repo_environment_digest": dev_env or self.binding["repo_environment_digest"],
             "repo_inputs": {"backend": "kfd-repair-backend-dev"},
             "repo_observations": {"kfd-driver-repair": self.valid_observation},
         }))
         art_raw_dev = repo_artifact_record(self.root, raw_dev_path, "raw-result", "kfd-repair-raw-dev",
-                                           check_id="kfd-driver-repair", run_id="kfd-run-dev")
+                                           check_id="kfd-driver-repair", run_id=dev_run_id)
 
         raw_rel_path = self.root / "measurements-rel.json"
         raw_rel_path.write_text(json.dumps({
-            **self.binding, "repo_run_id": "kfd-run-rel",
+            **self.binding, "repo_run_id": rel_run_id, "repo_preset": rel_preset,
+            "repo_head_revision": rel_head or self.binding["repo_head_revision"],
+            "repo_environment_digest": rel_env or self.binding["repo_environment_digest"],
             "repo_inputs": {"backend": "kfd-repair-backend-rel"},
             "repo_observations": {"kfd-driver-repair": self.valid_observation},
         }))
         art_raw_rel = repo_artifact_record(self.root, raw_rel_path, "raw-result", "kfd-repair-raw-rel",
-                                           check_id="kfd-driver-repair", run_id="kfd-run-rel")
+                                           check_id="kfd-driver-repair", run_id=rel_run_id)
 
-        artifacts = [art_backend_dev, art_backend_rel, art_raw_dev, art_raw_rel]
-        measurements = [
-            {**self.binding, "repo_run_id": "kfd-run-dev", "repo_raw_artifact_id": "kfd-repair-raw-dev"},
-            {**self.binding, "repo_run_id": "kfd-run-rel", "repo_raw_artifact_id": "kfd-repair-raw-rel"},
-        ]
+        artifacts = []
+        measurements = []
+        if not omit_dev:
+            artifacts.extend([art_backend_dev, art_raw_dev])
+            measurements.append({
+                **self.binding, "repo_run_id": dev_run_id,
+                "repo_preset": dev_meas_preset if dev_meas_preset is not None else dev_preset,
+                "repo_head_revision": dev_head or self.binding["repo_head_revision"],
+                "repo_environment_digest": dev_env or self.binding["repo_environment_digest"],
+                "repo_raw_artifact_id": "kfd-repair-raw-dev",
+            })
+        if not omit_rel:
+            artifacts.extend([art_backend_rel, art_raw_rel])
+            measurements.append({
+                **self.binding, "repo_run_id": rel_run_id,
+                "repo_preset": rel_meas_preset if rel_meas_preset is not None else rel_preset,
+                "repo_head_revision": rel_head or self.binding["repo_head_revision"],
+                "repo_environment_digest": rel_env or self.binding["repo_environment_digest"],
+                "repo_raw_artifact_id": "kfd-repair-raw-rel",
+            })
+        return artifacts, measurements
+
+    def test_dual_run_dev_and_release_coexistence(self):
+        artifacts, measurements = self._create_dual_run()
         result = repo_validate_measurements(
             self.root, "kfd-driver-repair", artifacts, measurements,
             expected_head=self.binding["repo_head_revision"],
         )
         self.assertEqual(result.get("repo_kfd_status"), "passed")
+
+    def test_missing_dev_preset_rejected(self):
+        artifacts, measurements = self._create_dual_run(omit_dev=True)
+        with self.assertRaisesRegex(RepoMeasurementError, "missing required presets"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_missing_release_preset_rejected(self):
+        artifacts, measurements = self._create_dual_run(omit_rel=True)
+        with self.assertRaisesRegex(RepoMeasurementError, "missing required presets"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_shared_run_id_across_presets_rejected(self):
+        artifacts, measurements = self._create_dual_run(rel_run_id="kfd-run-dev")
+        with self.assertRaisesRegex(RepoMeasurementError, "conflicting presets|duplicate run for preset|must use distinct run IDs"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_cross_preset_artifact_path_rejected(self):
+        artifacts, measurements = self._create_dual_run(
+            rel_backend_path="tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so"
+        )
+        with self.assertRaisesRegex(RepoMeasurementError, "does not match preset"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_tampered_preset_in_measurement_rejected(self):
+        artifacts, measurements = self._create_dual_run(dev_meas_preset="release")
+        with self.assertRaisesRegex(RepoMeasurementError, "measurement preset differs from raw result"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_mismatched_head_revision_rejected(self):
+        artifacts, measurements = self._create_dual_run(rel_head="invalid-head-sha")
+        with self.assertRaisesRegex(RepoMeasurementError, "stale measurement binding: repo_head_revision"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+            )
+
+    def test_mismatched_environment_digest_rejected(self):
+        artifacts, measurements = self._create_dual_run(rel_env="invalid-env-digest")
+        with self.assertRaisesRegex(RepoMeasurementError, "stale measurement binding: repo_environment_digest"):
+            repo_validate_measurements(
+                self.root, "kfd-driver-repair", artifacts, measurements,
+                expected_head=self.binding["repo_head_revision"],
+                expected_environment=self.binding["repo_environment_digest"],
+            )
 
 
 class RepoKfdSubmitOverheadMeasurementTests(unittest.TestCase):

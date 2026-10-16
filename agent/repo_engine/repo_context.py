@@ -73,20 +73,34 @@ def resolve_repo_task_checks(task: Mapping[str, Any]) -> tuple[RepoCheckSpec, ..
         policy = load_repo_acceptance_policy(check_id)
         measured = policy and set(policy.get("repo_required_kinds", [])) & {"performance", "memory-matrix", "configuration-selection"}
         check_preset = "release" if measured else preset
-        matches = [check for check in checks if check.repo_id == check_id]
-        if matches:
-            # An acceptance obligation is always required, even if its command
-            # was mistakenly declared optional.
-            checks = [RepoCheckSpec(check.repo_id, check.repo_argv, check.repo_timeout_seconds, False)
-                      if check.repo_id == check_id else check for check in checks]
+        required_presets = policy.get("repo_required_presets") if policy else None
+        if required_presets:
+            for req_preset in required_presets:
+                cid = check_id if req_preset == "dev" else f"{check_id}-{req_preset}"
+                matches = [check for check in checks if check.repo_id == cid]
+                if matches:
+                    checks = [RepoCheckSpec(check.repo_id, check.repo_argv, check.repo_timeout_seconds, False)
+                              if check.repo_id == cid else check for check in checks]
+                else:
+                    checks.append(RepoCheckSpec(cid, (
+                        "python3", "-B", "agent/repo_entry/repo_checkctl.py",
+                        "--repo-check-id", check_id, "--repo-preset", req_preset,
+                    ), automatic_timeouts.get(cid, automatic_timeouts.get(check_id, 7200))))
         else:
-            checks.append(RepoCheckSpec(check_id, (
-                "python3", "-B", "agent/repo_entry/repo_checkctl.py",
-                "--repo-check-id", check_id, "--repo-preset", check_preset,
-            ), automatic_timeouts.get(check_id, 14400 if check_id in {
-                "serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain",
-                "serving-qualification", "memory-bandwidth",
-            } else 1800)))
+            matches = [check for check in checks if check.repo_id == check_id]
+            if matches:
+                # An acceptance obligation is always required, even if its command
+                # was mistakenly declared optional.
+                checks = [RepoCheckSpec(check.repo_id, check.repo_argv, check.repo_timeout_seconds, False)
+                          if check.repo_id == check_id else check for check in checks]
+            else:
+                checks.append(RepoCheckSpec(check_id, (
+                    "python3", "-B", "agent/repo_entry/repo_checkctl.py",
+                    "--repo-check-id", check_id, "--repo-preset", check_preset,
+                ), automatic_timeouts.get(check_id, 14400 if check_id in {
+                    "serving-baseline", "w4a16-route", "swiglu-fusion", "aql-chain",
+                    "serving-qualification", "memory-bandwidth",
+                } else 1800)))
     return tuple(checks)
 
 
