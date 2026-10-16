@@ -2,6 +2,7 @@
 
 #include "kfd_driver_bridge.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -1203,6 +1204,60 @@ static void test_shutdown_wait_cb(void* user_data) {
   pthread_mutex_unlock(&hs->mutex);
 }
 
+struct SyncDeviceWaitHandshake {
+  atomic_int entered;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+};
+
+static void test_sync_device_wait_cb(uint64_t ticket, void* user_data) {
+  (void)ticket;
+  struct SyncDeviceWaitHandshake* hs = (struct SyncDeviceWaitHandshake*)user_data;
+  if (!hs) return;
+  pthread_mutex_lock(&hs->mutex);
+  atomic_store_explicit(&hs->entered, 1, memory_order_release);
+  pthread_cond_broadcast(&hs->cond);
+  pthread_mutex_unlock(&hs->mutex);
+}
+
+static void init_monotonic_handshake(pthread_mutex_t* mutex, pthread_cond_t* cond, atomic_int* entered) {
+  atomic_init(entered, 0);
+  pthread_mutex_init(mutex, NULL);
+  pthread_condattr_t cattr;
+  pthread_condattr_init(&cattr);
+  pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+  pthread_cond_init(cond, &cattr);
+  pthread_condattr_destroy(&cattr);
+}
+
+static void destroy_monotonic_handshake(pthread_mutex_t* mutex, pthread_cond_t* cond) {
+  pthread_mutex_destroy(mutex);
+  pthread_cond_destroy(cond);
+}
+
+static int wait_for_handshake_monotonic(pthread_mutex_t* mutex, pthread_cond_t* cond,
+                                       atomic_int* entered, uint32_t timeout_ms, const char* label) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(mutex);
+  while (!atomic_load_explicit(entered, memory_order_acquire)) {
+    int rc = pthread_cond_timedwait(cond, mutex, &ts);
+    if (rc == ETIMEDOUT && !atomic_load_explicit(entered, memory_order_acquire)) {
+      pthread_mutex_unlock(mutex);
+      fprintf(stderr, "wait_for_handshake_monotonic TIMEOUT (%u ms) for %s\n", timeout_ms, label ? label : "unnamed");
+      return -1;
+    }
+  }
+  pthread_mutex_unlock(mutex);
+  return 0;
+}
+
 struct SyncPauseArgs {
   atomic_int pause_active;
   atomic_int entered;
@@ -2131,11 +2186,11 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_lock_fresh(l_cpu, 4096, &l_va) == 0 && l_va != 0);
 
     uint64_t gate_sig = 0;
-    MF_CHECK(mf_kfd_bridge_create_signal(1, &gate_sig) == 0 && gate_sig != 0);
-    MF_CHECK(mf_kfd_bridge_load_signal(gate_sig) == 1);
+    MF_CHECK(mf_kfd_bridge_test_create_signal(1, &gate_sig) == 0 && gate_sig != 0);
+    MF_CHECK(mf_kfd_bridge_test_load_signal(gate_sig) == 1);
 
     /* Submit hardware barrier gate packet waiting on gate_sig */
-    MF_CHECK(mf_kfd_bridge_submit_barrier_gate(gate_sig) == 0);
+    MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(gate_sig) == 0);
 
     /* Submit compute kernel dispatch into the queue behind the barrier gate */
     struct {
@@ -2150,18 +2205,28 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     /* Verify device task is genuinely in-flight:
      * gate signal is 1, buffer is still unwritten 0, lowest uncompleted ticket is l_id */
-    MF_CHECK(mf_kfd_bridge_load_signal(gate_sig) == 1);
+    MF_CHECK(mf_kfd_bridge_test_load_signal(gate_sig) == 1);
     volatile uint32_t* lp = (volatile uint32_t*)l_cpu;
     MF_CHECK(lp[0] == 0);
     MF_CHECK(mf_kfd_bridge_lowest_uncompleted_ticket() == l_id);
+
+    /* Setup deterministic monotonic condition variable handshakes */
+    struct SyncDeviceWaitHandshake l_sync_hs;
+    init_monotonic_handshake(&l_sync_hs.mutex, &l_sync_hs.cond, &l_sync_hs.entered);
+    mf_kfd_bridge_set_test_sync_device_wait_hook(test_sync_device_wait_cb, &l_sync_hs);
+
+    struct ShutdownWaitHandshake l_shut_hs;
+    init_monotonic_handshake(&l_shut_hs.mutex, &l_shut_hs.cond, &l_shut_hs.entered);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(test_shutdown_wait_cb, &l_shut_hs);
 
     /* Concurrently launch sync */
     int l_sync_rc = -999;
     pthread_t th_l_sync;
     MF_CHECK(pthread_create(&th_l_sync, NULL, sync_runner_thread, &l_sync_rc) == 0);
 
-    /* Small sleep to let sync thread enter wait on device completion signal */
-    usleep(5000);
+    /* Deterministically wait for sync thread to enter device completion signal wait with CLOCK_MONOTONIC */
+    MF_CHECK(wait_for_handshake_monotonic(&l_sync_hs.mutex, &l_sync_hs.cond, &l_sync_hs.entered, 2000, "sync device wait") == 0);
+    MF_CHECK(mf_kfd_bridge_test_sync_at_device_wait() == 1);
 
     /* Verify sync is waiting: has NOT prematurely reported success */
     MF_CHECK(l_sync_rc == -999);
@@ -2172,8 +2237,9 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     pthread_t th_l_shut;
     MF_CHECK(pthread_create(&th_l_shut, NULL, shutdown_runner_thread, &l_shut_rc) == 0);
 
-    /* Small sleep to let shutdown thread reach drain wait */
-    usleep(5000);
+    /* Deterministically wait for shutdown thread to reach drain wait with CLOCK_MONOTONIC */
+    MF_CHECK(wait_for_handshake_monotonic(&l_shut_hs.mutex, &l_shut_hs.cond, &l_shut_hs.entered, 2000, "shutdown drain wait") == 0);
+    MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 1);
 
     /* Verify while hardware gate is held, neither sync nor shutdown has finished */
     MF_CHECK(l_sync_rc == -999);
@@ -2183,7 +2249,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     /* Now release hardware barrier gate by setting gate signal to 0.
      * GPU CP hardware executes barrier release, then kernel dispatch executes and signals completion. */
-    mf_kfd_bridge_set_signal(gate_sig, 0);
+    mf_kfd_bridge_test_set_signal(gate_sig, 0);
 
     pthread_join(th_l_sync, NULL);
     MF_CHECK(l_sync_rc == 0);
@@ -2196,7 +2262,12 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
     MF_CHECK(mf_kfd_bridge_is_active() == 0);
 
-    mf_kfd_bridge_destroy_signal(gate_sig);
+    mf_kfd_bridge_set_test_sync_device_wait_hook(NULL, NULL);
+    mf_kfd_bridge_set_test_shutdown_wait_hook(NULL, NULL);
+    destroy_monotonic_handshake(&l_sync_hs.mutex, &l_sync_hs.cond);
+    destroy_monotonic_handshake(&l_shut_hs.mutex, &l_shut_hs.cond);
+
+    mf_kfd_bridge_test_destroy_signal(gate_sig);
     free(l_cpu);
 
     /* Case L2: Real hardware device barrier gate timeout -> wedged & resource retention */
@@ -2216,8 +2287,8 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     mf_kfd_bridge_set_sync_timeout_ms(50);
 
     uint64_t gate_sig2 = 0;
-    MF_CHECK(mf_kfd_bridge_create_signal(1, &gate_sig2) == 0 && gate_sig2 != 0);
-    MF_CHECK(mf_kfd_bridge_submit_barrier_gate(gate_sig2) == 0);
+    MF_CHECK(mf_kfd_bridge_test_create_signal(1, &gate_sig2) == 0 && gate_sig2 != 0);
+    MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(gate_sig2) == 0);
 
     struct {
       uint64_t dst;
@@ -2242,11 +2313,11 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     /* Release hardware gate and unwedge queue so GPU CP retires cleanly */
     mf_kfd_bridge_set_sync_timeout_ms(2000);
     mf_kfd_bridge_reset_wedged();
-    mf_kfd_bridge_set_signal(gate_sig2, 0);
+    mf_kfd_bridge_test_set_signal(gate_sig2, 0);
 
     /* Drain the retired work to ensure GPU is idle before signal destruction and shutdown */
     MF_CHECK(mf_kfd_bridge_sync() == 0);
-    mf_kfd_bridge_destroy_signal(gate_sig2);
+    mf_kfd_bridge_test_destroy_signal(gate_sig2);
 
     /* Clean shutdown and fresh session compute check */
     MF_CHECK(mf_kfd_bridge_shutdown() == 0);
@@ -2339,6 +2410,89 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     mf_kfd_bridge_reset_wedged();
     MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+
+    /* Case L4: Independent boundary regression for barrier gate */
+    /* 1. Null/0 signal rejected */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+    MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(0) == -1);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    /* 2. Uninitialized bridge rejected */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 0);
+    uint64_t dummy_sig = 0x1234;
+    MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(dummy_sig) == -1);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+
+    /* 3. Re-init bridge */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    /* 4. Wedged queue rejected */
+    uint64_t l4_sig = 0;
+    MF_CHECK(mf_kfd_bridge_test_create_signal(0, &l4_sig) == 0 && l4_sig != 0);
+    mf_kfd_bridge_inject_wedged_for_test();
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+    MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(l4_sig) == -1);
+    MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+    mf_kfd_bridge_reset_wedged();
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 0);
+
+    /* 5. Repeated sequential barrier gate submissions */
+    uint64_t prev_h = mf_kfd_bridge_highest_submitted_ticket();
+    for (int rep = 0; rep < 5; ++rep) {
+      uint64_t rep_sig = 0;
+      MF_CHECK(mf_kfd_bridge_test_create_signal(0, &rep_sig) == 0 && rep_sig != 0);
+      MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(rep_sig) == 0);
+      MF_CHECK(mf_kfd_bridge_active_producers() == 0);
+      mf_kfd_bridge_test_destroy_signal(rep_sig);
+    }
+    MF_CHECK(mf_kfd_bridge_highest_submitted_ticket() == prev_h + 5);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+
+    /* 6. Queue destroy failure injection preserves wedged state and resource retention */
+    mf_kfd_bridge_inject_queue_destroy_failure(1);
+    MF_CHECK(mf_kfd_bridge_shutdown() == -1);
+    MF_CHECK(mf_kfd_bridge_is_wedged() == 1);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
+    mf_kfd_bridge_inject_queue_destroy_failure(0);
+    mf_kfd_bridge_reset_wedged();
+
+    /* Clean recovery shutdown */
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
+    mf_kfd_bridge_test_destroy_signal(l4_sig);
+
+    /* 7. Verify compute works in fresh session after boundary testing */
+    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_kfd_bridge_is_active() == 1);
+    mf_kfd_bridge_reset_wedged();
+
+    uint64_t l4_kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
+    if (l4_kernel == 0) l4_kernel = mf_kfd_bridge_get_kernel_object("fill_i32");
+    MF_CHECK(l4_kernel != 0);
+
+    void* l4_cpu = NULL;
+    uint64_t l4_va = 0;
+    MF_CHECK(mf_kfd_bridge_alloc(4096, &l4_cpu, &l4_va) == 0);
+    struct {
+      uint64_t dst;
+      uint32_t val;
+      uint32_t count;
+    } l4_kargs = {l4_va, 0x12345678U, 1U};
+    uint64_t l4_id = mf_kfd_bridge_launch_kernel(
+        l4_kernel, &l4_kargs, sizeof(l4_kargs),
+        1, 1, 1, 1, 1, 1, 0, 1 /* sync */);
+    MF_CHECK(l4_id > 0);
+    MF_CHECK(mf_kfd_bridge_sync() == 0);
+    volatile uint32_t* l4_p = (volatile uint32_t*)l4_cpu;
+    MF_CHECK(l4_p[0] == 0x12345678U);
+    MF_CHECK(mf_kfd_bridge_free(l4_cpu, 4096) == 0);
+    MF_CHECK(mf_kfd_bridge_shutdown() == 0);
+    MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
   }
 
   /* Part M: Public mf_kfd_bridge_sync() outer admission race:
