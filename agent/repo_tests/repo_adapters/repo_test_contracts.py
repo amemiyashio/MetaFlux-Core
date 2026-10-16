@@ -66,6 +66,7 @@ class AdapterContractTests(unittest.TestCase):
         hooks = {
             ".codex/hooks.json": "codex",
             ".claude/settings.json": "claude",
+            ".zcode/config.json": "zcode",
         }
         for relative, adapter_id in hooks.items():
             text = (ROOT.parent / relative).read_text(encoding="utf-8")

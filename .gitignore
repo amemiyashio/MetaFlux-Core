@@ -24,7 +24,8 @@ __pycache__/
 /build/
 /outputs/
 /result
-/.zcode/
+/.zcode/*
+!/.zcode/config.json
 /.metaflux-build/
 /.metaflux-evidence/
 /linux-*/

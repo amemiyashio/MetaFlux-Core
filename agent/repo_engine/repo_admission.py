@@ -32,7 +32,7 @@ def repo_harness_digest(root: Path) -> str:
             for name in files:
                 if name != "repo-plan.json":
                     paths.add(Path(directory_path) / name)
-    for name in ("AGENTS.md", "flake.nix", "flake.lock", ".codex/config.toml", ".codex/hooks.json", ".claude/settings.json", "tests/architecture/registration.cmake"):
+    for name in ("AGENTS.md", "flake.nix", "flake.lock", ".codex/config.toml", ".codex/hooks.json", ".claude/settings.json", ".zcode/config.json", ".githooks/pre-commit", "tests/architecture/registration.cmake"):
         if (root / name).exists():
             paths.add(root / name)
     digest = hashlib.sha256()

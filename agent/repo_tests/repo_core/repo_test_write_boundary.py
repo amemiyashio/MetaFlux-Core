@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import redirect_stdout
+import io
 import os
 import select
 import shutil
@@ -14,11 +16,12 @@ import tempfile
 import tomllib
 import unittest
 import uuid
+from unittest.mock import patch
 
 from agent.repo_engine.repo_scheduler import RepoScheduler, repo_scheduler_database_path
 from agent.repo_engine.repo_scheduler_support import RepoSchedulerError, _assert_agent_tmp_path
-from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command, repo_writable_path
-from agent.repo_entry.repo_write_hook import repo_check_tool
+from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command, repo_hook_applies, repo_writable_path
+from agent.repo_entry.repo_write_hook import repo_check_tool, repo_main
 
 
 class RepoWriteBoundaryTests(unittest.TestCase):
@@ -208,12 +211,99 @@ class RepoWriteBoundaryTests(unittest.TestCase):
         self.assertNotIn("sandbox_workspace_write", config)
 
     def test_both_tracked_hosts_install_the_same_pre_tool_guard(self):
-        for name in (".codex/hooks.json", ".claude/settings.json"):
+        for name in (".codex/hooks.json", ".claude/settings.json", ".zcode/config.json"):
             config = json.loads((REPO_WORKSPACE / name).read_text())
-            hook = config["hooks"]["PreToolUse"][0]
-            expected = "Bash|apply_patch|Edit|Write|Read|Glob|Grep" if name.startswith(".codex") else "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Glob|Grep"
+            events = config["hooks"].get("events", config["hooks"])
+            hook = events["PreToolUse"][0]
+            expected = "Bash|exec_command|shell_command|apply_patch|Edit|Write|Read|Glob|Grep" if name.startswith(".codex") else "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Glob|Grep"
             self.assertEqual(hook["matcher"], expected)
             self.assertIn("repo_write_hook.py", hook["hooks"][0]["command"])
+
+
+class RepoHookScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=REPO_WORKSPACE / "agent/agent_tmp/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.root = self.base / "project"
+        self.other = self.base / "other-project"
+        for directory in (self.root, self.other):
+            directory.mkdir()
+            subprocess.run(["git", "init", "-q", str(directory)], check=True, capture_output=True)
+
+    def test_scope_uses_directory_and_git_ownership(self):
+        child = self.root / "src"
+        child.mkdir()
+        self.assertTrue(repo_hook_applies(child, root=self.root))
+        self.assertFalse(repo_hook_applies(self.other, root=self.root))
+        self.assertFalse(repo_hook_applies(self.root / "missing", root=self.root))
+        nested = self.root / "independent"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True, capture_output=True)
+        self.assertFalse(repo_hook_applies(nested, root=self.root))
+        link = self.root / "external-link"
+        link.symlink_to(self.other, target_is_directory=True)
+        self.assertFalse(repo_hook_applies(link, root=self.root))
+
+    def test_git_environment_does_not_change_project_ownership(self):
+        with patch.dict(os.environ, {"GIT_DIR": str(self.other / ".git"), "GIT_WORK_TREE": str(self.other)}):
+            self.assertTrue(repo_hook_applies(self.root, root=self.root))
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / ".git"), "GIT_WORK_TREE": str(self.root)}):
+            self.assertFalse(repo_hook_applies(self.other, root=self.root))
+
+    def test_only_internal_worktrees_share_hook_scope(self):
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Scope Fixture", "-c",
+                        "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
+                        "commit", "--allow-empty", "-qm", "fixture"], check=True, capture_output=True)
+        for directory, expected in ((self.root / "agent/agent_tmp/worktrees/internal", True),
+                                    (self.base / "external-worktree", False)):
+            subprocess.run(["git", "-C", str(self.root), "worktree", "add", "--detach", str(directory)], check=True, capture_output=True)
+            self.assertEqual(repo_hook_applies(directory, root=self.root), expected)
+
+    def test_foreign_tool_event_is_ignored_even_with_project_launch_directory(self):
+        document = {"hook_event_name": "PreToolUse", "cwd": str(self.other),
+                    "tool_name": "Write", "tool_input": {"file_path": str(self.other / "untouched")}}
+        self.assertEqual(repo_check_tool(document), {})
+        with patch("sys.stdin", io.StringIO(json.dumps(document))), redirect_stdout(io.StringIO()) as output:
+            with patch("agent.repo_engine.repo_write_boundary._runtime_environment") as prepare:
+                self.assertEqual(repo_main([]), 0)
+                prepare.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+        self.assertFalse((self.other / "untouched").exists())
+
+    def test_foreign_lifecycle_event_stops_before_nix_and_runtime_writes(self):
+        document = {"hook_event_name": "SessionStart", "cwd": str(self.other)}
+        with patch("sys.stdin", io.StringIO(json.dumps(document))), redirect_stdout(io.StringIO()) as output:
+            with patch("agent.repo_entry.repo_write_hook.repo_boundary_command") as launch:
+                self.assertEqual(repo_main(["--repo-lifecycle"]), 0)
+                launch.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+        hook = REPO_WORKSPACE / "agent/repo_entry/repo-hook.sh"
+        for raw in (json.dumps(document), ""):
+            result = subprocess.run(["bash", str(hook)], cwd=self.other, input=raw, text=True, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.other / "agent").exists())
+
+    def test_project_host_registrations_are_silent_in_other_projects(self):
+        environment = {**os.environ, "CLAUDE_PROJECT_DIR": str(REPO_WORKSPACE),
+                       "ZCODE_PROJECT_DIR": str(REPO_WORKSPACE)}
+        for name in (".codex/hooks.json", ".claude/settings.json", ".zcode/config.json"):
+            config = json.loads((REPO_WORKSPACE / name).read_text())
+            events = config["hooks"].get("events", config["hooks"])
+            for event, definitions in events.items():
+                for definition in definitions:
+                    for hook in definition["hooks"]:
+                        with self.subTest(host=name, event=event):
+                            document = {"hook_event_name": event, "cwd": str(self.other)}
+                            result = subprocess.run(["bash", "-c", hook["command"]], cwd=self.other,
+                                                    env=environment, input=json.dumps(document), text=True, capture_output=True)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.other / "agent").exists())
+
+    def test_reused_git_hook_does_not_run_checks_in_other_projects(self):
+        result = subprocess.run(["bash", str(REPO_WORKSPACE / ".githooks/pre-commit")], cwd=self.other,
+                                env={**os.environ, "GIT_DIR": str(self.other / ".git")}, text=True, capture_output=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.other / "agent").exists())
 
 
 if __name__ == "__main__":

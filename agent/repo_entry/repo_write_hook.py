@@ -8,12 +8,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command
+from agent.repo_engine.repo_write_boundary import REPO_WORKSPACE, RepoWriteBoundaryError, repo_boundary_command, repo_hook_applies
 from agent.repo_engine.repo_access import repo_access_path, repo_tool_path
 from agent.repo_engine.repo_command_paths import repo_check_command_paths
 
@@ -21,7 +22,10 @@ from agent.repo_engine.repo_command_paths import repo_check_command_paths
 def repo_check_tool(document: dict) -> dict:
     if document.get("hook_event_name") != "PreToolUse":
         raise RepoWriteBoundaryError("expected PreToolUse hook input")
-    cwd = repo_access_path(document.get("cwd") or REPO_WORKSPACE)
+    cwd = Path(document.get("cwd") or Path.cwd()).resolve()
+    if not repo_hook_applies(cwd):
+        return {}
+    cwd = repo_access_path(cwd)
     tool = document.get("tool_name")
     payload = document.get("tool_input")
     if not isinstance(payload, dict):
@@ -78,6 +82,7 @@ def repo_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Repository path policy and direct command launcher")
     parser.add_argument("--cwd", default=str(REPO_WORKSPACE))
     parser.add_argument("--shell")
+    parser.add_argument("--repo-lifecycle", action="store_true", help="dispatch an in-project host lifecycle event")
     parser.add_argument("--repo-read-path", action="append", default=[])
     parser.add_argument("--repo-write-path", action="append", default=[])
     parser.add_argument("repo_command", nargs=argparse.REMAINDER)
@@ -93,10 +98,23 @@ def repo_main(argv: list[str] | None = None) -> int:
                 repo_tool_path(Path(args.cwd) / target, repo_access="write")
             bounded = repo_boundary_command(command, cwd=args.cwd)
             os.execv(bounded[0], bounded)
-        document = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        document = json.loads(raw) if raw.strip() else {}
         if not isinstance(document, dict):
             raise RepoWriteBoundaryError("hook input must be an object")
-        print(json.dumps(repo_check_tool(document)))
+        if not repo_hook_applies(document.get("cwd") or Path.cwd()):
+            return 0
+        if args.repo_lifecycle:
+            command = [
+                "nix", "develop", ".", "--ignore-environment", "--keep", "HOME", "--keep", "USER",
+                "--keep", "TMPDIR", "--keep", "TMP", "--keep", "TEMP", "--keep", "XDG_CACHE_HOME",
+                "--command", "python3", "-B", "agent/repo_entry/repo_adapterctl.py",
+                "--adapter", os.environ.get("AGENT_HARNESS_ADAPTER", "generic"), "--root", str(REPO_WORKSPACE),
+            ]
+            return subprocess.run(repo_boundary_command(command, cwd=REPO_WORKSPACE), input=raw, text=True, check=False).returncode
+        result = repo_check_tool(document)
+        if result:
+            print(json.dumps(result))
         return 0
     except (OSError, ValueError, TypeError) as error:
         reason = f"repository path policy: {error}"

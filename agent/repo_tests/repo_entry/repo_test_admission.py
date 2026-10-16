@@ -120,6 +120,16 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
         self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
         self.assertIsNone(inspect_repo_admission(self.root)["repo_review"])
 
+    def test_each_project_hook_change_invalidates_review(self):
+        for relative in (".codex/hooks.json", ".claude/settings.json", ".zcode/config.json", ".githooks/pre-commit"):
+            with self.subTest(hook=relative):
+                repo_fixture_self_check(self.root)
+                self.assertEqual(inspect_repo_admission(self.root)["repo_gate_status"], "approved")
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("changed project hook\n")
+                self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
+
     def test_public_self_check_records_gate_without_claiming_task(self):
         def execute(root, *, full):
             self.assertEqual(root, self.root)

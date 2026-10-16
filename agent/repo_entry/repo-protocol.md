@@ -105,7 +105,14 @@ and retargeting a symlink does not move a grant. Agents do not approve themselve
 or edit this record to manufacture permissions. Harness worktrees, caches and
 result files continue to use repository-local paths.
 
-Codex and Claude hook registrations are tracked in their project configuration.
+Codex, Claude and ZCode hook registrations are tracked in their project configuration.
+Automatic host hooks check the event's `cwd` (falling back to the invoking
+directory) before running any project checks or preparing runtime directories.
+They apply only inside this workspace with the same Git common directory.
+Other projects, nested independent repositories and external worktrees receive
+no output, command rewriting or runtime writes. External file grants do not
+expand hook scope. The Git pre-commit hook uses the same workspace/common-dir
+boundary and the hooksPath remains in the repository-local Git configuration.
 Changed Codex hook definitions require host trust review (`/hooks`). Repository
 configuration does not change an already-running host's permissions or protect
 tool paths that the host excludes from hooks. The Codex project configuration

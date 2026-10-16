@@ -12,7 +12,8 @@ from typing import Sequence
 def _workspace() -> Path:
     source = Path(__file__).resolve().parents[2]
     if (source / ".git").is_file():
-        result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=source, capture_output=True, text=True, check=True)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=source, env=environment, capture_output=True, text=True, check=True)
         common = Path(result.stdout.strip()).resolve(strict=True)
         # Internal worktrees share the containing repository's Git metadata.
         # An external sibling worktree never widens the allowed workspace.
@@ -27,6 +28,22 @@ REPO_WORKSPACE = _workspace()
 
 class RepoWriteBoundaryError(ValueError):
     """A write target or execution context escapes the project workspace."""
+
+
+def repo_hook_applies(cwd: str | Path, *, root: str | Path = REPO_WORKSPACE) -> bool:
+    """Host hooks apply only inside this workspace and its Git common directory."""
+    boundary = Path(root).resolve()
+    directory = Path(cwd).resolve()
+    if not directory.is_relative_to(boundary) or not directory.is_dir():
+        return False
+    # Git hooks inherit repository overrides. Discover ownership from the actual
+    # directory, not from another repository's GIT_DIR or GIT_WORK_TREE.
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        env=environment, capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == (boundary / ".git").resolve()
 
 
 def repo_writable_path(path: str | Path, *, root: str | Path = REPO_WORKSPACE) -> Path:
@@ -80,4 +97,4 @@ def repo_prepare_execution() -> None:
     os.environ.update(_runtime_environment())
 
 
-__all__ = ["REPO_WORKSPACE", "RepoWriteBoundaryError", "repo_writable_path", "repo_boundary_command", "repo_prepare_execution"]
+__all__ = ["REPO_WORKSPACE", "RepoWriteBoundaryError", "repo_hook_applies", "repo_writable_path", "repo_boundary_command", "repo_prepare_execution"]
