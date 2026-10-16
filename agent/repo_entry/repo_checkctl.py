@@ -135,7 +135,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                 bridges = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "bridge-test"]
                 if not bridges or any((root / artifact["repo_path"]).resolve() != expected_bridge for artifact in bridges):
                     raise ValueError("kfd bridge-test differs from this check's build artifact")
-                expected_native = (build / "plugins/backend/amd/direct/rdna3/tests/metaflux_amdgpu_rdna3_kfd_direct_execution_test").resolve()
+                expected_native = (build / "plugins/backend/amd/direct/rdna3/tests/metaflux_kfd_driver_repair_native_test").resolve()
                 natives = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "native-test"]
                 if not natives or any((root / artifact["repo_path"]).resolve() != expected_native for artifact in natives):
                     raise ValueError("kfd native-test differs from this check's build artifact")
