@@ -39,6 +39,14 @@ def _write_context(scheduler, workspace: Path, values: Mapping[str, Any]) -> Non
     context.write_text(json.dumps(dict(values), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _is_ancestor(commit_a: str, commit_b: str, *, cwd: Path) -> bool:
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit_a, commit_b],
+        cwd=cwd,
+        capture_output=True,
+    ).returncode == 0
+
+
 def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) -> list[str]:
     """Resolve verified upstream outputs before constructing the task baseline."""
     commits = []
@@ -140,19 +148,38 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest = ? AND repo_status = 'interrupted' ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"], contract_digest)).fetchone()
         if prior is not None:
             prior_workspace = Path(prior["repo_workspace_path"]) if prior["repo_workspace_path"] else None
+            prior_base = prior["repo_base_revision"]
             rebased = False
-            if prior_workspace and prior_workspace.exists():
-                rebased = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", base_revision, "HEAD"],
-                    cwd=prior_workspace,
-                    capture_output=True,
-                ).returncode == 0
-            if not rebased:
+            new_base = prior_base or base_revision
+            if (
+                prior_workspace
+                and prior_workspace.is_dir()
+                and prior_base
+                and base_revision != prior_base
+                and not _is_ancestor(base_revision, prior_base, cwd=prior_workspace)
+            ):
+                ws_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=prior_workspace, capture_output=True, text=True, check=True).stdout.strip()
+                if _is_ancestor(base_revision, ws_head, cwd=prior_workspace):
+                    dep_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision)
+                    if all(_is_ancestor(dep, ws_head, cwd=prior_workspace) for dep in dep_commits):
+                        if all(_is_ancestor(dep, base_revision, cwd=scheduler.root) for dep in dep_commits):
+                            new_base = base_revision
+                            rebased = True
+                        else:
+                            revs = subprocess.run(["git", "rev-list", "--reverse", f"{base_revision}..{ws_head}"], cwd=prior_workspace, capture_output=True, text=True, check=True).stdout.strip().split()
+                            for rev in revs:
+                                if all(_is_ancestor(dep, rev, cwd=prior_workspace) for dep in dep_commits) and _is_ancestor(base_revision, rev, cwd=prior_workspace):
+                                    new_base = rev
+                                    rebased = True
+                                    break
+            if rebased:
+                base_revision = new_base
+            else:
                 if prior["repo_shell_profile"] and prior["repo_flake_revision"] and prior["repo_environment_digest"]:
                     environment = RepoEnvironmentSpec(prior["repo_shell_profile"], prior["repo_flake_revision"], prior["repo_environment_digest"])
                 else:
                     environment = None
-                base_revision = prior["repo_base_revision"] or base_revision
+                base_revision = prior_base or base_revision
         attempt_id = _new_id("attempt")
         dependency_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision) if prior is None else []
         created_workspace = False
