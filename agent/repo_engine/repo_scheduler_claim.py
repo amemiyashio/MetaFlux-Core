@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import subprocess
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .repo_scheduler_support import repo_task_contract_digest, repo_contract_attempt_count
 from .repo_lifecycle import repo_transition_task
@@ -45,6 +45,30 @@ def _is_ancestor(commit_a: str, commit_b: str, *, cwd: Path) -> bool:
         cwd=cwd,
         capture_output=True,
     ).returncode == 0
+
+
+def _construct_baseline(root: Path, base_commit: str, dep_commits: Sequence[str]) -> str:
+    current = base_commit
+    for dep in dep_commits:
+        if _is_ancestor(dep, current, cwd=root):
+            continue
+        merge_res = subprocess.run(
+            ["git", "merge-tree", "--write-tree", current, dep],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if merge_res.returncode != 0:
+            raise RepoSchedulerError(f"dependency baseline conflict: cannot merge dependency {dep} onto {current}: {merge_res.stderr.strip() or merge_res.stdout.strip()}")
+        tree = merge_res.stdout.strip()
+        current = subprocess.run(
+            ["git", "commit-tree", tree, "-p", current, "-p", dep, "-m", f"harness: baseline integration {dep}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    return current
 
 
 def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) -> list[str]:
@@ -151,27 +175,36 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             prior_base = prior["repo_base_revision"]
             rebased = False
             new_base = prior_base or base_revision
-            if (
-                prior_workspace
-                and prior_workspace.is_dir()
-                and prior_base
-                and base_revision != prior_base
-                and not _is_ancestor(base_revision, prior_base, cwd=prior_workspace)
-            ):
+            if prior_workspace and prior_workspace.is_dir() and prior_base:
                 ws_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=prior_workspace, capture_output=True, text=True, check=True).stdout.strip()
-                if _is_ancestor(base_revision, ws_head, cwd=prior_workspace):
+                root_advanced = (base_revision != prior_base and not _is_ancestor(base_revision, prior_base, cwd=prior_workspace))
+                if root_advanced:
+                    if _is_ancestor(base_revision, ws_head, cwd=prior_workspace):
+                        dep_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision)
+                        missing = [dep for dep in dep_commits if not _is_ancestor(dep, ws_head, cwd=prior_workspace)]
+                        if missing:
+                            raise RepoSchedulerError(
+                                f"rebased or updated worktree has unverified dependency provenance: accepted dependencies {missing} are not ancestors of HEAD; "
+                                f"re-merge verified dependencies or rebase with verified provenance: {task['repo_id']}"
+                            )
+                        new_base = _construct_baseline(scheduler.root, base_revision, dep_commits)
+                        rebased = True
+                    else:
+                        if not _is_ancestor(prior_base, ws_head, cwd=prior_workspace):
+                            raise RepoSchedulerError(
+                                f"worktree HEAD is not derived from prior baseline {prior_base} nor current root {base_revision}: {task['repo_id']}"
+                            )
+                else:
+                    if not _is_ancestor(prior_base, ws_head, cwd=prior_workspace):
+                        raise RepoSchedulerError(
+                            f"worktree HEAD is not derived from prior baseline {prior_base}: {task['repo_id']}"
+                        )
                     dep_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision)
-                    if all(_is_ancestor(dep, ws_head, cwd=prior_workspace) for dep in dep_commits):
-                        if all(_is_ancestor(dep, base_revision, cwd=scheduler.root) for dep in dep_commits):
-                            new_base = base_revision
-                            rebased = True
-                        else:
-                            revs = subprocess.run(["git", "rev-list", "--reverse", f"{base_revision}..{ws_head}"], cwd=prior_workspace, capture_output=True, text=True, check=True).stdout.strip().split()
-                            for rev in revs:
-                                if all(_is_ancestor(dep, rev, cwd=prior_workspace) for dep in dep_commits) and _is_ancestor(base_revision, rev, cwd=prior_workspace):
-                                    new_base = rev
-                                    rebased = True
-                                    break
+                    missing = [dep for dep in dep_commits if not _is_ancestor(dep, ws_head, cwd=prior_workspace)]
+                    if missing:
+                        raise RepoSchedulerError(
+                            f"worktree has unverified dependency provenance: accepted dependencies {missing} are missing from HEAD: {task['repo_id']}"
+                        )
             if rebased:
                 base_revision = new_base
             else:

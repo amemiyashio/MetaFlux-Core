@@ -64,14 +64,27 @@ class SchedulerTests(unittest.TestCase):
 
     @staticmethod
     def write_evidence(workspace: str, check_id: str, repo_base_revision: str | None = None) -> str:
-        current = repo_snapshot(Path(workspace))
+        ws_path = Path(workspace)
+        context_file = ws_path / "agent" / "agent_tmp" / "harness" / "repo-scheduler.json"
+        shell_profile, flake_rev, env_digest = None, None, None
+        if context_file.is_file():
+            ctx = json.loads(context_file.read_text(encoding="utf-8"))
+            shell_profile = ctx.get("repo_shell_profile")
+            flake_rev = ctx.get("repo_flake_revision")
+            env_digest = ctx.get("repo_environment_digest")
+            if repo_base_revision is None:
+                repo_base_revision = ctx.get("repo_base_revision")
+        current = repo_snapshot(ws_path)
         bundle = aggregate_repo_evidence(
             (RepoCheckResult(check_id, ("python3", "-c", "pass"), "passed", 0),),
             repo_base_revision=repo_base_revision or str(current["repo_head_revision"]),
             repo_head_revision=str(current["repo_head_revision"]),
             repo_content_digest=str(current["repo_content_digest"]),
+            repo_shell_profile=shell_profile,
+            repo_flake_revision=flake_rev,
+            repo_environment_digest=env_digest,
         )
-        path = Path(workspace) / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
+        path = ws_path / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(bundle.to_dict(), sort_keys=True) + "\n", encoding="utf-8")
         return bundle.repo_digest
@@ -319,6 +332,10 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(second["repo_base_revision"], new_root_head)
 
     def _deliver_upstream_tasks_and_setup_child(self) -> tuple[dict[str, Any], str, str]:
+        (self.root / "flake.nix").write_text("{ }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "flake.nix"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: add flake.nix"], cwd=self.root, check=True)
+
         plan = load_repo_plan(self.root)
         plan["repo_tasks"].append({
             "repo_id": "child-c",
@@ -332,7 +349,7 @@ class SchedulerTests(unittest.TestCase):
             "repo_priority": 3,
             "repo_required_capabilities": ["gpu"],
             "repo_acceptance": ["check:check-c"],
-            "repo_scope": ["runtime/child_c.txt"],
+            "repo_scope": ["rocm/child_c.txt"],
         })
         save_repo_plan(self.root, plan)
 
@@ -370,6 +387,9 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(diff0, "")
         self.assertTrue((ws_c / "runtime" / "dep_a.txt").is_file())
         self.assertTrue((ws_c / "runtime" / "dep_b.txt").is_file())
+        self.assertEqual(first_c["repo_shell_profile"], "rocm")
+        self.assertTrue(first_c["repo_flake_revision"])
+        self.assertTrue(first_c["repo_environment_digest"])
 
         self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
         self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
@@ -379,6 +399,7 @@ class SchedulerTests(unittest.TestCase):
         diff1 = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
         self.assertEqual(diff1, "")
         self.assertEqual(second_c["repo_workspace_path"], first_c["repo_workspace_path"])
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
         self.assertEqual(second_c["repo_shell_profile"], first_c["repo_shell_profile"])
         self.assertEqual(second_c["repo_flake_revision"], first_c["repo_flake_revision"])
         self.assertEqual(second_c["repo_environment_digest"], first_c["repo_environment_digest"])
@@ -386,8 +407,9 @@ class SchedulerTests(unittest.TestCase):
     def test_handoff_reclaim_with_child_edits_preserves_only_own_diff(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
         ws_c = Path(first_c["repo_workspace_path"])
-        (ws_c / "runtime" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
-        subprocess.run(["git", "add", "runtime/child_c.txt"], cwd=ws_c, check=True)
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
         subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
 
         self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
@@ -396,16 +418,69 @@ class SchedulerTests(unittest.TestCase):
 
         self.assertEqual(second_c["repo_base_revision"], first_c["repo_base_revision"])
         diff = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
-        self.assertEqual(diff, "runtime/child_c.txt")
+        self.assertEqual(diff, "rocm/child_c.txt")
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
         self.assertEqual(second_c["repo_shell_profile"], first_c["repo_shell_profile"])
         self.assertEqual(second_c["repo_flake_revision"], first_c["repo_flake_revision"])
         self.assertEqual(second_c["repo_environment_digest"], first_c["repo_environment_digest"])
 
+    def test_merge_new_main_preserves_child_implementation_in_diff(self) -> None:
+        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
+        ws_c = Path(first_c["repo_workspace_path"])
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
+
+        probe = self.root / "probe.txt"
+        probe.write_text("advanced root\n", encoding="utf-8")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
+        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+
+        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=ws_c, check=True)
+
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
+        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+
+        diff = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
+        self.assertEqual(diff, ["rocm/child_c.txt"])
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
+        self.assertEqual(second_c["repo_flake_revision"], new_main)
+        self.assertTrue(second_c["repo_environment_digest"])
+
+    def test_rebase_without_dependency_provenance_explicitly_blocked(self) -> None:
+        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
+        ws_c = Path(first_c["repo_workspace_path"])
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
+
+        probe = self.root / "probe.txt"
+        probe.write_text("advanced root\n", encoding="utf-8")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
+        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+
+        subprocess.run(["git", "reset", "--hard", new_main], cwd=ws_c, check=True)
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c rebased without dep commits\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: child_c rebased"], cwd=ws_c, check=True)
+
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
+        with self.assertRaisesRegex(RepoSchedulerError, "unverified dependency provenance"):
+            self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+
     def test_rebase_after_main_update_refreshes_baseline_and_preserves_dependencies(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
         ws_c = Path(first_c["repo_workspace_path"])
-        (ws_c / "runtime" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
-        subprocess.run(["git", "add", "runtime/child_c.txt"], cwd=ws_c, check=True)
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
         subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
 
         probe = self.root / "probe.txt"
@@ -426,7 +501,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue((ws_c / "runtime" / "dep_a.txt").is_file())
         self.assertTrue((ws_c / "runtime" / "dep_b.txt").is_file())
         diff = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
-        self.assertEqual(diff, "runtime/child_c.txt")
+        self.assertEqual(diff, "rocm/child_c.txt")
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
+        self.assertEqual(second_c["repo_flake_revision"], new_main)
+        self.assertTrue(second_c["repo_environment_digest"])
+
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_out_of_scope_edit_intercepted_by_challenge(self, run_check) -> None:
+        run_check.return_value = subprocess.CompletedProcess(["python3"], 0, "ok\n", "")
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        workspace = Path(claim["repo_workspace_path"])
+        (workspace / "compiler").mkdir(parents=True, exist_ok=True)
+        (workspace / "compiler" / "out_of_scope.txt").write_text("out of scope\n", encoding="utf-8")
+        subprocess.run(["git", "add", "compiler/out_of_scope.txt"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: out of scope edit"], cwd=workspace, check=True)
+
+        execution = execute_repo_attempt(
+            self.scheduler,
+            claim,
+            repo_agent_id="agent-gpu",
+            checks=(RepoCheckSpec("check-a", ("python3", "-c", "pass")),),
+        )
+        self.assertNotEqual(execution.repo_challenge.repo_decision, "pass")
+        boundary_findings = [f for f in execution.repo_challenge.repo_findings if f.repo_id.startswith("MF-BOUNDARY")]
+        self.assertTrue(len(boundary_findings) > 0)
+        self.assertEqual(boundary_findings[0].repo_severity, "blocking")
+        self.assertNotEqual(execution.repo_status, "delivered")
 
     def test_candidate_convergence_keeps_loser_diagnostics(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
