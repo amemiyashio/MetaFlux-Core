@@ -301,6 +301,23 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(second["repo_workspace_path"], first["repo_workspace_path"])
         self.assertTrue(marker.exists())
 
+    def test_rebased_interrupted_attempt_updates_base_revision(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        old_base = first["repo_base_revision"]
+        handed = self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_reason="interrupted")
+        self.assertEqual(handed["repo_status"], "ready")
+        probe = self.root / "probe.txt"
+        probe.write_text("advanced root\n", encoding="utf-8")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
+        new_root_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertNotEqual(old_base, new_root_head)
+        subprocess.run(["git", "rebase", new_root_head], cwd=first["repo_workspace_path"], check=True)
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="zcode", repo_session_id="session-2", repo_capabilities=["gpu"])
+        second = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-a")
+        self.assertEqual(second["repo_workspace_path"], first["repo_workspace_path"])
+        self.assertEqual(second["repo_base_revision"], new_root_head)
+
     def test_candidate_convergence_keeps_loser_diagnostics(self) -> None:
         first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         second = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")

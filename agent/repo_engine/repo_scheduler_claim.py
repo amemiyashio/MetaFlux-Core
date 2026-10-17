@@ -139,12 +139,20 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             return {"repo_task_id": task["repo_id"], "repo_status": "blocked", "repo_next_action": "handoff"}
         prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest = ? AND repo_status = 'interrupted' ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"], contract_digest)).fetchone()
         if prior is not None:
-            if prior["repo_shell_profile"] and prior["repo_flake_revision"] and prior["repo_environment_digest"]:
-                from .repo_environment import RepoEnvironmentSpec
-                environment = RepoEnvironmentSpec(prior["repo_shell_profile"], prior["repo_flake_revision"], prior["repo_environment_digest"])
-            else:
-                environment = None
-            base_revision = prior["repo_base_revision"] or base_revision
+            prior_workspace = Path(prior["repo_workspace_path"]) if prior["repo_workspace_path"] else None
+            rebased = False
+            if prior_workspace and prior_workspace.exists():
+                rebased = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", base_revision, "HEAD"],
+                    cwd=prior_workspace,
+                    capture_output=True,
+                ).returncode == 0
+            if not rebased:
+                if prior["repo_shell_profile"] and prior["repo_flake_revision"] and prior["repo_environment_digest"]:
+                    environment = RepoEnvironmentSpec(prior["repo_shell_profile"], prior["repo_flake_revision"], prior["repo_environment_digest"])
+                else:
+                    environment = None
+                base_revision = prior["repo_base_revision"] or base_revision
         attempt_id = _new_id("attempt")
         dependency_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision) if prior is None else []
         created_workspace = False
