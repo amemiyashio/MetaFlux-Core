@@ -14,7 +14,7 @@ from .repo_locks import RepoFileLock
 from .repo_write_boundary import repo_writable_path
 
 REPO_CONFORMANCE_CHECKS = frozenset({
-    "project-inspect", "worktree-boundary", "contract-tests", "write-boundary-tests",
+    "project-inspect", "worktree-boundary",
     "compileall", "python-tests", "recursive-rehearsal", "project-mutation",
 })
 
@@ -89,18 +89,53 @@ def _validate_report(root: Path, report: Mapping[str, Any]) -> None:
 
 
 def record_repo_self_check(root: Path, report_path: Path) -> dict[str, Any]:
-    """Called by the conformance runner; a new run always clears prior review."""
+    """Update health; retain only an explicit review of this same content version."""
     root = root.resolve()
     path = repo_writable_path(report_path, root=root)
     if not path.is_relative_to(root / "agent/agent_tmp/skill-tests"):
         raise RepoAdmissionError("self-check reports belong under agent/agent_tmp/skill-tests")
-    gate = {"repo_schema_version": 1, "repo_report_path": str(path),
+    gate = {"repo_schema_version": 2, "repo_report_path": str(path),
             "repo_report_digest": hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None,
             "repo_review": None}
     target = _gate_path(root)
     with RepoFileLock(target.with_suffix(".lock")):
+        previous = _read(target)
+        review = previous.get("repo_review")
+        if previous.get("repo_schema_version") == 1:
+            archive = repo_writable_path(root / "agent/agent_tmp/diagnostics/repo-admission-v1.json", root=root)
+            if not archive.exists():
+                _write(archive, previous)
+        if review is not None:
+            try:
+                _validate_review(root, review)
+                gate["repo_review"] = review
+            except (OSError, ValueError, KeyError, TypeError):
+                gate["repo_review"] = None
         _write(target, gate)
     return inspect_repo_admission(root)
+
+
+def _validate_review(root: Path, review: Mapping[str, Any]) -> None:
+    if (not isinstance(review, dict) or review.get("repo_decision") != "approve"
+        or not isinstance(review.get("repo_reviewer"), str) or not review["repo_reviewer"].strip()
+        or not isinstance(review.get("repo_reviewed_at"), str) or not review["repo_reviewed_at"].strip()
+        or review.get("repo_harness_digest") != repo_harness_digest(root)):
+        raise RepoAdmissionError("human review is absent, rejected, or bound to different harness inputs")
+    approved = repo_writable_path(review["repo_report_path"], root=root)
+    if not approved.is_relative_to(root / "agent/agent_tmp/skill-tests"):
+        raise RepoAdmissionError("approved report is outside the self-check directory")
+    if hashlib.sha256(approved.read_bytes()).hexdigest() != review["repo_report_digest"]:
+        raise RepoAdmissionError("approved report changed after human review")
+    _validate_report(root, _read(approved))
+    grants = review.get("repo_path_grants", [])
+    if not isinstance(grants, list) or any(
+        not isinstance(grant, dict) or not isinstance(grant.get("repo_path"), str)
+        or not Path(grant["repo_path"]).is_absolute() or Path(grant["repo_path"]).is_relative_to(root)
+        or grant.get("repo_access") not in {"read", "write"}
+        or not isinstance(grant.get("repo_reason"), str) or not grant["repo_reason"].strip()
+        for grant in grants
+    ):
+        raise RepoAdmissionError("invalid reviewed path grants")
 
 
 def inspect_repo_admission(root: Path) -> dict[str, Any]:
@@ -112,6 +147,8 @@ def inspect_repo_admission(root: Path) -> dict[str, Any]:
         result["repo_reason"] = "No self-check has been recorded for this workspace."
         return result
     try:
+        if gate.get("repo_schema_version") != 2:
+            raise RepoAdmissionError("admission record requires a new self-check after schema migration")
         path = repo_writable_path(gate["repo_report_path"], root=root)
         if not path.is_relative_to(root / "agent/agent_tmp/skill-tests"):
             raise RepoAdmissionError("invalid self-check report location")
@@ -122,21 +159,9 @@ def inspect_repo_admission(root: Path) -> dict[str, Any]:
         _validate_report(root, _read(path))
         review = gate.get("repo_review")
         if review is not None:
-            if (not isinstance(review, dict) or review.get("repo_decision") != "approve"
-                or not isinstance(review.get("repo_reviewer"), str) or not review["repo_reviewer"].strip()
-                or not isinstance(review.get("repo_reviewed_at"), str) or not review["repo_reviewed_at"].strip()):
-                raise RepoAdmissionError("human review rejected this rehearsal")
-            grants = review.get("repo_path_grants", [])
-            if not isinstance(grants, list) or any(
-                not isinstance(grant, dict) or not isinstance(grant.get("repo_path"), str)
-                or not Path(grant["repo_path"]).is_absolute()
-                or Path(grant["repo_path"]).is_relative_to(root)
-                or grant.get("repo_access") not in {"read", "write"}
-                or not isinstance(grant.get("repo_reason"), str) or not grant["repo_reason"].strip()
-                for grant in grants
-            ):
-                raise RepoAdmissionError("invalid reviewed path grants")
+            _validate_review(root, review)
             result.update(repo_gate_status="approved", repo_next_action="run")
+            result["repo_approved_report_path"] = review["repo_report_path"]
         else:
             result.update(repo_gate_status="awaiting-human-review", repo_next_action="review")
     except (KeyError, OSError, ValueError, TypeError) as error:
@@ -179,7 +204,9 @@ def review_repo_self_check(root: Path, *, repo_report_path: Path, repo_decision:
             grants = [grant for grant in grants if grant["repo_path"] != str(directory)]
             grants.append({"repo_path": str(directory), "repo_access": repo_access, "repo_reason": repo_reason.strip()})
         gate["repo_review"] = {"repo_decision": repo_decision, "repo_reviewer": repo_reviewer,
-                               "repo_reviewed_at": datetime.now(timezone.utc).isoformat()}
+                               "repo_reviewed_at": datetime.now(timezone.utc).isoformat(),
+                               "repo_harness_digest": repo_harness_digest(root),
+                               "repo_report_path": str(path), "repo_report_digest": gate["repo_report_digest"]}
         if grants and repo_decision == "approve":
             gate["repo_review"]["repo_path_grants"] = grants
         _write(target, gate)

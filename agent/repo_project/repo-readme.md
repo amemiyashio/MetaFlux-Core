@@ -7,7 +7,8 @@ risk profiles select scope and checks; they do not create a second progress log.
 The project flow is:
 
 ```text
-inspect -> run -> settle -> deliver
+inspect -> run --repo-execute (leaf)
+        -> settle -> deliver (parent)
 ```
 
 `run` executes a claimable leaf in its worktree through the pinned Nix shell. `handoff` preserves
@@ -41,29 +42,10 @@ contract; parent integration and root acceptance remain separate results.
 Report the measured decode rate alongside the final 50 tokens/s target,
 without treating a relative non-regression pass as that target's completion.
 
-The execution order is:
-
-| Task | Concrete outcome | Acceptance |
-| --- | --- | --- |
-| `task-kfd-driver-repair` | Repair KFD allocation, queue, synchronization and teardown; preserve the recorded failure and verify bounded resource behavior. | `check:kfd-driver-repair` |
-| `task-aql-chain` | Verify minimal queue submission and completion overhead on the repaired KFD path, without added steady allocations, copies or waits. | `check:kfd-submit-overhead`, `check:kfd-driver-repair` |
-| `task-serving-baseline` | Freeze the Release W4 backend, client, model, corpus, tokens and repeated actual-device baseline. | `check:serving-baseline` |
-| `task-w4a16-route` | Verify packing, bounds, scaling, arithmetic, named route coverage and fixed-baseline non-regression. | `check:w4a16-route` |
-| `task-performance-contracts` | Implement the compute acceptance policy, runner/build registration, shared cache/contention evidence validation and negative tests before tuning. | `check:performance-contracts` |
-| `task-bandwidth-maximize` | Maximize useful CPU/GPU cache reuse and memory bandwidth within an independently confirmed configuration space. | `check:memory-bandwidth`, `check:w4a16-route` |
-| `task-compute-kernels` | Optimize useful GPU kernel throughput and measured CPU arithmetic assistance without changing W4 semantics or accepted memory placement. | `check:compute-throughput`, `check:w4a16-route`, `check:memory-bandwidth` |
-| `task-swiglu-fusion` | Integrate gate/up/SiLU/down whole-FFN fusion after kernel optimization, with independently measured critical-path and intermediate-traffic effects. | `check:swiglu-fusion` |
-| `task-compute-maximize` | Integrate both required compute children and revalidate their combined result before qualification. This is a coordination parent. | `check:compute-throughput`, `check:swiglu-fusion`, `check:memory-bandwidth`, `check:w4a16-route` |
-| `task-serving-qualification` | Qualify the exact integrated client tree, including useful memory/compute throughput, quality, routing and all twenty sustained decode samples above 50 tokens/s. | `check:serving-qualification`, `check:memory-bandwidth`, `check:compute-throughput`, `check:kfd-driver-repair`, `check:kfd-submit-overhead` |
-| `goal-serving` | Integrate all required child commits and repeat final acceptance on the exact resulting tree. | `check:serving-qualification`, `check:memory-bandwidth`, `check:compute-throughput`, `check:kfd-driver-repair`, `check:kfd-submit-overhead` |
-
-KFD repair is the first claimable leaf. AQL, baseline and W4 delivery precede
-the performance-contract task. Bandwidth optimization waits for that executable
-contract; compute children inherit the bandwidth prerequisite from their parent.
-SwiGLU follows kernel optimization, and qualification waits for verified compute
-parent integration. These tasks share product and registration paths, so their
-execution is serial. Parallelism requires a validated decomposition into disjoint
-paths or explicit alternative candidates.
+Read the versioned plan and `inspect` for current ordering and prerequisites;
+this document does not duplicate their task/status table. Shared source and
+registration paths are serialized. Parallel work requires disjoint paths or
+explicit alternative candidates.
 
 The new `performance-contracts` and `compute-throughput` checks are implementation
 requirements owned by `task-performance-contracts`; declaring them in the graph

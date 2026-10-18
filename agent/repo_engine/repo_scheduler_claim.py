@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
 import subprocess
 from typing import Any, Mapping, Sequence
 
-from .repo_scheduler_support import repo_task_contract_digest, repo_contract_attempt_count
+from .repo_scheduler_support import repo_task_contract_digest, repo_contract_attempt_count, repo_contract_failure_count
 from .repo_lifecycle import repo_transition_task
 from .repo_scheduler_support import RepoSchedulerError, _assert_agent_tmp_path, _integration_record, _iso, _json, _new_id, _plan_digest, _prune_empty_worktree_parents, _repo_product_dirty, _slug, _utc_now
 from .repo_environment import RepoEnvironmentError, RepoEnvironmentSpec, resolve_repo_environment
@@ -47,58 +48,30 @@ def _is_ancestor(commit_a: str, commit_b: str, *, cwd: Path) -> bool:
     ).returncode == 0
 
 
-def _is_worktree_derived_from_baseline(
-    root: Path,
-    prior_base: str,
-    ws_head: str,
-    base_revision: str,
-    dep_commits: Sequence[str],
-    *,
-    cwd: Path,
-) -> bool:
-    if _is_ancestor(prior_base, ws_head, cwd=cwd):
-        return True
-    mb_res = subprocess.run(
-        ["git", "merge-base", prior_base, base_revision],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
-    if mb_res.returncode != 0 or not mb_res.stdout.strip():
-        return False
-    prior_root = mb_res.stdout.strip()
-    if not _is_ancestor(prior_root, ws_head, cwd=cwd):
-        return False
-    if not _is_ancestor(prior_root, prior_base, cwd=root):
-        return False
-    for dep in dep_commits:
-        if not _is_ancestor(dep, ws_head, cwd=cwd):
-            return False
-        if not _is_ancestor(dep, prior_base, cwd=root):
-            return False
-    try:
-        prior_tree = subprocess.run(
-            ["git", "rev-parse", f"{prior_base}^{{tree}}"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        expected_commit = _construct_baseline(root, prior_root, dep_commits)
-        expected_tree = subprocess.run(
-            ["git", "rev-parse", f"{expected_commit}^{{tree}}"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        return prior_tree == expected_tree
-    except (subprocess.CalledProcessError, RepoSchedulerError):
-        return False
+def _validate_baseline(root: Path, workspace: Path, base: str, inputs: Mapping[str, Any]) -> None:
+    """Validate recorded construction inputs, never infer intent from Git history."""
+    source = inputs.get("repo_source_revision")
+    dependencies = inputs.get("repo_dependencies")
+    if not isinstance(source, str) or not isinstance(dependencies, list):
+        raise RepoSchedulerError("baseline construction inputs are missing; use run --repo-refresh-baseline")
+    if not all(isinstance(item, Mapping) and all(isinstance(item.get(key), str) and item[key]
+               for key in ("repo_task_id", "repo_commit", "repo_evidence_digest")) for item in dependencies):
+        raise RepoSchedulerError("invalid recorded dependency bindings")
+    commits = [item["repo_commit"] for item in dependencies]
+    if not all(_is_ancestor(commit, "HEAD", cwd=workspace) for commit in [source, *commits]):
+        raise RepoSchedulerError("unverified dependency provenance or source revision; use an explicit verified baseline refresh")
+    expected = _construct_baseline(root, source, commits)
+    trees = [subprocess.check_output(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=root, text=True).strip() for commit in (base, expected)]
+    if trees[0] != trees[1]:
+        raise RepoSchedulerError("recorded baseline differs from its verified construction inputs")
 
 
 def _construct_baseline(root: Path, base_commit: str, dep_commits: Sequence[str]) -> str:
     current = base_commit
+    date = subprocess.check_output(["git", "show", "-s", "--format=%cI", base_commit], cwd=root, text=True).strip()
+    environment = {**os.environ, "GIT_AUTHOR_NAME": "MetaFlux Harness", "GIT_COMMITTER_NAME": "MetaFlux Harness",
+                   "GIT_AUTHOR_EMAIL": "harness@metaflux.local", "GIT_COMMITTER_EMAIL": "harness@metaflux.local",
+                   "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
     for dep in dep_commits:
         if _is_ancestor(dep, current, cwd=root):
             continue
@@ -117,11 +90,13 @@ def _construct_baseline(root: Path, base_commit: str, dep_commits: Sequence[str]
             capture_output=True,
             text=True,
             check=True,
+            env=environment,
         ).stdout.strip()
+    subprocess.run(["git", "update-ref", f"refs/metaflux/baselines/{current}", current], cwd=root, check=True, capture_output=True)
     return current
 
 
-def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) -> list[str]:
+def _verified_dependencies(scheduler, connection, task, tasks, base_revision: str) -> list[dict[str, str]]:
     """Resolve verified upstream outputs before constructing the task baseline."""
     commits = []
     for task_id in sorted(_task_dependencies(tasks, task["repo_id"])):
@@ -159,11 +134,11 @@ def _dependency_commits(scheduler, connection, task, tasks, base_revision: str) 
                         raise RepoSchedulerError(f"dependency evidence {field} differs from the attempt: {task_id}")
         elif subprocess.run(["git", "merge-base", "--is-ancestor", commit, base_revision], cwd=scheduler.root, capture_output=True).returncode:
             raise RepoSchedulerError(f"dependency worktree is missing before project integration: {task_id}")
-        commits.append(commit)
-    return list(dict.fromkeys(commits))
+        commits.append({"repo_task_id": task_id, "repo_commit": commit, "repo_evidence_digest": digest})
+    return commits
 
 
-def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | None = None, repo_now: float | None = None) -> dict[str, Any]:
+def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | None = None, repo_now: float | None = None, repo_refresh_baseline: bool = False) -> dict[str, Any]:
     now = _utc_now() if repo_now is None else float(repo_now)
     with scheduler._transaction(repo_plan_mutation=True, repo_kind="claim") as connection:
         agent = scheduler._registered(connection, repo_agent_id)
@@ -214,69 +189,52 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
         attempt_plan_revision = int(plan.get("repo_plan_revision", 1))
         contract_digest = repo_task_contract_digest(scheduler.root, task)
         attempt_count = repo_contract_attempt_count(connection, task["repo_id"], contract_digest)
-        if attempt_count >= scheduler.max_attempts:
+        failures = repo_contract_failure_count(connection, task["repo_id"], contract_digest)
+        if failures >= scheduler.max_failed_attempts:
             repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
             save_repo_plan(scheduler.root, plan)
-            scheduler._event(connection, "attempt-limit", {"repo_max_attempts": scheduler.max_attempts}, task_id=task["repo_id"], agent_id=repo_agent_id, now=now)
-            return {"repo_task_id": task["repo_id"], "repo_status": "blocked", "repo_next_action": "handoff"}
-        prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest = ? AND repo_status = 'interrupted' ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"], contract_digest)).fetchone()
+            scheduler._event(connection, "failure-limit", {"repo_max_failed_attempts": scheduler.max_failed_attempts}, task_id=task["repo_id"], agent_id=repo_agent_id, now=now)
+            return {"repo_task_id": task["repo_id"], "repo_status": "blocked", "repo_next_action": "inspect"}
+        prior = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest = ? AND repo_status IN ('interrupted', 'failed') ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"], contract_digest)).fetchone()
+        workspace = _assert_agent_tmp_path(scheduler, Path(prior["repo_workspace_path"])) if prior is not None else None
+        if workspace is not None and not workspace.is_dir():
+            raise RepoSchedulerError("recoverable attempt worktree is missing; restore its preserved branch before claiming")
+        dependencies = _verified_dependencies(scheduler, connection, task, tasks, base_revision)
+        inputs = {"repo_source_revision": base_revision, "repo_dependencies": dependencies}
+        merge_error = None
         if prior is not None:
-            prior_workspace = Path(prior["repo_workspace_path"]) if prior["repo_workspace_path"] else None
-            prior_base = prior["repo_base_revision"]
-            rebased = False
-            new_base = prior_base or base_revision
-            if prior_workspace and prior_workspace.is_dir() and prior_base:
-                ws_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=prior_workspace, capture_output=True, text=True, check=True).stdout.strip()
-                dep_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision)
-                missing = [dep for dep in dep_commits if not _is_ancestor(dep, ws_head, cwd=prior_workspace)]
-                if missing:
-                    raise RepoSchedulerError(
-                        f"rebased or updated worktree has unverified dependency provenance: accepted dependencies {missing} are not ancestors of HEAD; "
-                        f"re-merge verified dependencies or rebase with verified provenance: {task['repo_id']}"
-                    )
-                root_advanced = (base_revision != prior_base and not _is_ancestor(base_revision, prior_base, cwd=prior_workspace))
-                if root_advanced and _is_ancestor(base_revision, ws_head, cwd=prior_workspace):
-                    new_base = _construct_baseline(scheduler.root, base_revision, dep_commits)
-                    rebased = True
-                else:
-                    if not _is_worktree_derived_from_baseline(scheduler.root, prior_base, ws_head, base_revision, dep_commits, cwd=prior_workspace):
-                        raise RepoSchedulerError(
-                            f"worktree HEAD is not derived from prior baseline {prior_base}: {task['repo_id']}"
-                        )
-            if rebased:
-                base_revision = new_base
-            else:
+            if not repo_refresh_baseline:
+                inputs = json.loads(prior["repo_baseline_inputs_json"] or "null")
+                if not isinstance(inputs, dict):
+                    raise RepoSchedulerError("historical attempt has no baseline inputs; use run --repo-refresh-baseline")
+                if inputs.get("repo_dependencies") != dependencies:
+                    raise RepoSchedulerError("accepted dependencies changed; use an explicit verified baseline refresh")
+                base_revision = prior["repo_base_revision"]
                 if prior["repo_shell_profile"] and prior["repo_flake_revision"] and prior["repo_environment_digest"]:
                     environment = RepoEnvironmentSpec(prior["repo_shell_profile"], prior["repo_flake_revision"], prior["repo_environment_digest"])
                 else:
                     environment = None
-                base_revision = prior_base or base_revision
+        if prior is None or repo_refresh_baseline:
+            try:
+                base_revision = _construct_baseline(scheduler.root, base_revision, [item["repo_commit"] for item in dependencies])
+            except RepoSchedulerError as error:
+                merge_error = str(error)
+        if workspace is not None and workspace.is_dir() and merge_error is None:
+            _validate_baseline(scheduler.root, workspace, base_revision, inputs)
         attempt_id = _new_id("attempt")
-        dependency_commits = _dependency_commits(scheduler, connection, task, tasks, base_revision) if prior is None else []
         created_workspace = False
-        if prior is None:
+        if workspace is None or not workspace.exists():
             workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
             created_workspace = True
         else:
-            workspace, branch = _assert_agent_tmp_path(scheduler, Path(prior["repo_workspace_path"])), prior["repo_branch"]
-            if not workspace.exists():
-                workspace, branch = scheduler._create_worktree(task["repo_id"], attempt_id, base_revision=base_revision)
-                created_workspace = True
-        merge_error = None
-        for commit in dependency_commits:
-            merged = subprocess.run(["git", "merge", "--no-ff", "--no-edit", commit], cwd=workspace, capture_output=True, text=True, check=False)
-            if merged.returncode:
-                subprocess.run(["git", "merge", "--abort"], cwd=workspace, capture_output=True, check=False)
-                merge_error = merged.stderr.strip() or merged.stdout.strip()
-                break
-        if dependency_commits:
-            base_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, check=True).stdout.strip()
+            branch = prior["repo_branch"]
         lease_id = _new_id("lease")
         expires = now + scheduler.lease_seconds
         try:
             environment_values = environment.to_dict() if environment is not None else {"repo_shell_profile": None, "repo_flake_revision": None, "repo_environment_digest": None}
-            scheduler._write_context(workspace, {"repo_scheduler_root": str(scheduler.root), "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_task_id": task["repo_id"], **environment_values, "repo_base_revision": base_revision, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest})
+            scheduler._write_context(workspace, {"repo_scheduler_root": str(scheduler.root), "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_task_id": task["repo_id"], **environment_values, "repo_base_revision": base_revision, "repo_baseline_inputs": inputs, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest})
             connection.execute("INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, repo_branch, repo_commit, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, repo_started_at, repo_updated_at, repo_base_revision, repo_plan_revision, repo_plan_digest, repo_shell_profile, repo_flake_revision, repo_environment_digest, repo_contract_digest) VALUES (?, ?, ?, ?, ?, NULL, ?, 'running', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (attempt_id, task["repo_id"], repo_agent_id, str(workspace), branch, _json({}), attempt_count + 1, now, now, base_revision, attempt_plan_revision, plan_digest, environment_values["repo_shell_profile"], environment_values["repo_flake_revision"], environment_values["repo_environment_digest"], contract_digest))
+            connection.execute("UPDATE repo_attempts SET repo_baseline_inputs_json = ? WHERE repo_attempt_id = ?", (_json(inputs), attempt_id))
             connection.execute("INSERT INTO repo_leases (repo_lease_id, repo_task_id, repo_attempt_id, repo_agent_id, repo_status, repo_created_at, repo_heartbeat_at, repo_expires_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)", (lease_id, task["repo_id"], attempt_id, repo_agent_id, now, now, expires))
             connection.execute("UPDATE repo_agents SET repo_status = 'leased', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
             scheduler._event(connection, "claim", {"repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_attempt_number": attempt_count + 1, "repo_contract_digest": contract_digest}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id, now=now)
@@ -286,7 +244,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
                 connection.execute("UPDATE repo_agents SET repo_status = 'idle' WHERE repo_agent_id = ?", (repo_agent_id,))
                 repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
                 save_repo_plan(scheduler.root, plan)
-                scheduler._event(connection, "dependency-integration-blocked", {"repo_error": merge_error, "repo_workspace_path": str(workspace), "repo_dependency_commits": dependency_commits}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id)
+                scheduler._event(connection, "dependency-integration-blocked", {"repo_error": merge_error, "repo_workspace_path": str(workspace), "repo_dependencies": dependencies}, task_id=task["repo_id"], attempt_id=attempt_id, agent_id=repo_agent_id)
                 return {"repo_status": "blocked", "repo_task_id": task["repo_id"], "repo_attempt_id": attempt_id, "repo_lease_id": lease_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_blocker": merge_error}
             repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="implementing")
             save_repo_plan(scheduler.root, plan)
@@ -295,7 +253,7 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
                 subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=scheduler.root, capture_output=True, check=False)
                 _prune_empty_worktree_parents(scheduler, workspace)
             raise
-        return {"repo_task": task, "repo_task_id": task["repo_id"], "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_expires_at": _iso(expires), "repo_attempt_number": attempt_count + 1, **environment_values, "repo_base_revision": base_revision, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest}
+        return {"repo_task": task, "repo_task_id": task["repo_id"], "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_expires_at": _iso(expires), "repo_attempt_number": attempt_count + 1, **environment_values, "repo_base_revision": base_revision, "repo_baseline_inputs": inputs, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest}
 
 
 def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) -> dict[str, Any]:
@@ -323,6 +281,10 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
         task = next((item for item in plan["repo_tasks"] if item["repo_id"] == lease["repo_task_id"]), None)
         if task is None:
             raise RepoSchedulerError(f"task disappeared from plan: {lease['repo_task_id']}")
+        inputs = json.loads(attempt["repo_baseline_inputs_json"] or "null")
+        if not isinstance(inputs, dict):
+            raise RepoSchedulerError("historical lease needs handoff and an explicit baseline refresh")
+        _validate_baseline(scheduler.root, workspace, attempt["repo_base_revision"], inputs)
         expires = now + scheduler.lease_seconds
         connection.execute(
             "UPDATE repo_leases SET repo_heartbeat_at = ?, repo_expires_at = ? WHERE repo_lease_id = ?",
@@ -355,6 +317,7 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
             "repo_flake_revision": attempt["repo_flake_revision"],
             "repo_environment_digest": attempt["repo_environment_digest"],
             "repo_base_revision": attempt["repo_base_revision"],
+            "repo_baseline_inputs": json.loads(attempt["repo_baseline_inputs_json"] or "null"),
             "repo_plan_revision": attempt["repo_plan_revision"],
             "repo_plan_digest": attempt["repo_plan_digest"],
         }

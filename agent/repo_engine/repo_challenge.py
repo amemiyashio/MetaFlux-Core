@@ -176,20 +176,13 @@ def _metadata(input_data: RepoChallengeInput) -> dict[str, Any]:
     return merged
 
 
-def _section(repo_metadata: Mapping[str, Any], *names: str) -> Any:
-    for name in names:
-        value = repo_metadata.get(name)
-        if value is not None:
-            return value
-    return None
-
-
-def _section_mapping(value: Any) -> Mapping[str, Any] | None:
-    if isinstance(value, Mapping):
-        return value
-    if isinstance(value, list) and value and all(isinstance(item, Mapping) for item in value):
-        return {"items": value}
-    return None
+def _check_sections(repo_metadata: Mapping[str, Any], name: str) -> list[Mapping[str, Any]]:
+    """Each executed check owns its diagnostics; presets never overwrite each other."""
+    records = repo_metadata.get("repo_check_metadata", {})
+    if not isinstance(records, Mapping):
+        return []
+    return [record[name] for record in records.values()
+            if isinstance(record, Mapping) and isinstance(record.get(name), Mapping)]
 
 
 def _result_ref(result_id: str) -> str:
@@ -219,6 +212,15 @@ def _check_evidence(input_data: RepoChallengeInput, repo_metadata: Mapping[str, 
         ))
         repo_blockers.append("required check repo_evidence is missing")
         return findings, repo_blockers
+
+    if repo_evidence.repo_metadata.get("repo_collection_errors"):
+        findings.append(_finding(
+            "MF-EVIDENCE-COLLECTION", "blocking", "evidence",
+            "; ".join(repo_evidence.repo_metadata["repo_collection_errors"]),
+            repo_evidence=(_metadata_ref("repo_collection_errors"),),
+            repo_remediation="Repair check output collection; rerun with separate check and run identities.",
+        ))
+        repo_blockers.append("check output collection failed")
 
     identity = {
         "repo_base_revision": repo_evidence.repo_base_revision,
@@ -331,7 +333,7 @@ def _check_boundary(input_data: RepoChallengeInput) -> list[RepoFinding]:
 
 
 def _check_architecture(repo_metadata: Mapping[str, Any]) -> list[RepoFinding]:
-    raw = _section(repo_metadata, "architecture_violations", "architecture_findings")
+    raw = repo_metadata.get("architecture_violations")
     if raw is None:
         return []
     values = raw if isinstance(raw, list) else [raw]
@@ -361,29 +363,26 @@ def _check_architecture(repo_metadata: Mapping[str, Any]) -> list[RepoFinding]:
 def _check_performance(repo_metadata: Mapping[str, Any]) -> tuple[list[RepoFinding], list[str]]:
     findings: list[RepoFinding] = []
     repo_blockers: list[str] = []
-    benchmark = _section_mapping(_section(repo_metadata, "benchmark", "benchmark_results"))
-    if benchmark is None:
+    benchmarks = _check_sections(repo_metadata, "benchmark")
+    if not benchmarks:
         findings.append(_finding(
             "MF-PERFORMANCE-001",
             "blocking",
             "performance",
             "Performance challenge has no benchmark repo_evidence.",
-            repo_evidence=(_metadata_ref("benchmark"),),
+            repo_evidence=(_metadata_ref("repo_check_metadata"),),
             repo_remediation="Run the declared benchmark and record its result and comparison repo_metadata.",
         ))
         repo_blockers.append("benchmark repo_evidence is missing")
         return findings, repo_blockers
-    repo_status = benchmark.get("repo_status")
-    repo_passed = benchmark.get("repo_passed")
-    regression = benchmark.get("repo_regression")
-    if repo_status in {"failed", "error", "timeout"} or repo_passed is False or regression is True:
-        detail = "regression" if regression is True else f"repo_status {repo_status}" if repo_status else "repo_failed result"
+    if any(item.get("repo_status") in {"failed", "error", "timeout"}
+           or item.get("repo_passed") is False or item.get("repo_regression") is True for item in benchmarks):
         findings.append(_finding(
             "MF-PERFORMANCE-002",
             "blocking",
             "performance",
-            f"Benchmark repo_evidence reports a performance problem ({detail}).",
-            repo_evidence=(_metadata_ref("benchmark"),),
+            "An executed check reports a benchmark regression or failure.",
+            repo_evidence=(_metadata_ref("repo_check_metadata"),),
             repo_remediation="Investigate the benchmark result, correct the regression, and rerun the benchmark.",
         ))
     return findings, repo_blockers
@@ -392,28 +391,26 @@ def _check_performance(repo_metadata: Mapping[str, Any]) -> tuple[list[RepoFindi
 def _check_release_qualification(repo_metadata: Mapping[str, Any]) -> tuple[list[RepoFinding], list[str]]:
     """Require an explicit release qualification result for release repo_risk."""
 
-    qualification = _section_mapping(_section(repo_metadata, "qualification", "qualification_results"))
-    if qualification is None:
+    qualifications = _check_sections(repo_metadata, "qualification")
+    if not qualifications:
         return [
             _finding(
                 "MF-RELEASE-QUALIFICATION-001",
                 "blocking",
                 "evidence",
                 "Release challenge has no qualification repo_evidence.",
-                repo_evidence=(_metadata_ref("qualification"),),
+                repo_evidence=(_metadata_ref("repo_check_metadata"),),
                 repo_remediation="Run the declared release qualification and record its repo_status in challenge repo_metadata.",
             )
         ], ["release qualification repo_evidence is missing"]
-    repo_status = qualification.get("repo_status")
-    repo_passed = qualification.get("repo_passed")
-    if repo_status not in {"passed", "complete"} and repo_passed is not True:
+    if any(item.get("repo_status") not in {"passed", "complete"} and item.get("repo_passed") is not True for item in qualifications):
         return [
             _finding(
                 "MF-RELEASE-QUALIFICATION-002",
                 "blocking",
                 "evidence",
                 "Release qualification repo_evidence is not marked repo_passed.",
-                repo_evidence=(_metadata_ref("qualification"),),
+                repo_evidence=(_metadata_ref("repo_check_metadata"),),
                 repo_remediation="Resolve the release qualification failure and capture a fresh passing result.",
             )
         ], []
@@ -477,30 +474,26 @@ def _check_roast(input_data: RepoChallengeInput, repo_metadata: Mapping[str, Any
             repo_remediation=repo_remediation,
         ))
 
-    benchmark = _section_mapping(_section(repo_metadata, "benchmark", "benchmark_results"))
-    if benchmark is not None and benchmark.get("repo_regression") is True:
+    if any(item.get("repo_regression") is True for item in _check_sections(repo_metadata, "benchmark")):
         findings.append(_finding(
             "MF-ROAST-BENCHMARK-REGRESSION",
             "blocking",
             "performance",
             "roast detected a benchmark regression in the supplied performance repo_metadata.",
-            repo_evidence=(_metadata_ref("benchmark", ".regression"),),
+            repo_evidence=(_metadata_ref("repo_check_metadata"),),
             repo_remediation="Compare the regression against the accepted budget, fix the cause, and rerun the benchmark.",
         ))
 
-    hardware = _section_mapping(_section(repo_metadata, "hardware", "hardware_metadata", "hardware_evidence"))
-    if hardware is not None:
-        repo_status = hardware.get("repo_status")
-        available = hardware.get("repo_available")
-        if repo_status in {"failed", "error", "timeout"} or available is False:
-            findings.append(_finding(
-                "MF-ROAST-HARDWARE-EVIDENCE",
-                "blocking",
-                "performance",
+    if any(item.get("repo_status") in {"failed", "error", "timeout"} or item.get("repo_available") is False
+           for item in _check_sections(repo_metadata, "hardware")):
+        findings.append(_finding(
+            "MF-ROAST-HARDWARE-EVIDENCE",
+            "blocking",
+            "performance",
             "roast detected repo_failed or unavailable hardware repo_evidence.",
-                repo_evidence=(_metadata_ref("hardware"),),
-                repo_remediation="Resolve the hardware qualification failure and capture a fresh hardware result.",
-            ))
+            repo_evidence=(_metadata_ref("repo_check_metadata"),),
+            repo_remediation="Resolve the hardware qualification failure and capture a fresh hardware result.",
+        ))
     return findings
 
 

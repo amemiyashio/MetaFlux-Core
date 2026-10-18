@@ -151,15 +151,34 @@ class RepoAutomaticCheckTests(unittest.TestCase):
 
     def test_measurement_output_cannot_replace_execution_identity(self):
         from agent.repo_engine.repo_evidence import repo_collect_check_metadata
-        self.assertEqual(repo_collect_check_metadata([json.dumps({"repo_metadata": {
+        output = json.dumps({"repo_metadata": {
             "repo_commit": "self-reported", "repo_changed_paths": [], "benchmark": {"repo_status": "passed"}
-        }})]), {"benchmark": {"repo_status": "passed"}})
+        }})
+        self.assertEqual(repo_collect_check_metadata([output]), {"benchmark": {"repo_status": "passed"}})
         self.assertEqual(repo_collect_check_metadata(["ok"]), {})
         with self.assertRaisesRegex(ValueError, "conflicting"):
             repo_collect_check_metadata([
                 json.dumps({"repo_metadata": {"benchmark": {"repo_status": "passed"}}}),
                 json.dumps({"repo_metadata": {"benchmark": {"repo_status": "failed"}}}),
             ])
+
+    def test_dual_preset_metadata_is_scoped_to_each_check(self):
+        from agent.repo_engine.repo_executor import run_repo_checks
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for command in (["git", "init", "-q"], ["git", "config", "user.name", "Fixture"],
+                            ["git", "config", "user.email", "fixture@example.invalid"],
+                            ["git", "commit", "--allow-empty", "-qm", "fixture"]):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+            checks = [RepoCheckSpec(preset, (os.sys.executable, "-c", "print(" + repr(json.dumps({
+                "repo_metadata": {"benchmark": {"repo_status": "passed", "repo_elapsed_ns": elapsed}}
+            })) + ")")) for preset, elapsed in (("dev", 123), ("release", 456))]
+            execution = run_repo_checks(root, {"repo_id": "fixture", "repo_acceptance": ["check:dev", "check:release"]}, checks)
+            self.assertTrue(execution.repo_evidence.repo_passed)
+            metadata = execution.repo_evidence.repo_metadata["repo_check_metadata"]
+            self.assertEqual(metadata["dev"]["benchmark"]["repo_elapsed_ns"], 123)
+            self.assertEqual(metadata["release"]["benchmark"]["repo_elapsed_ns"], 456)
 
     def test_failed_command_does_not_supply_performance_evidence(self):
         from agent.repo_engine.repo_executor import run_repo_checks
@@ -175,6 +194,24 @@ class RepoAutomaticCheckTests(unittest.TestCase):
             result = run_repo_checks(root, {"repo_id": "fixture", "repo_acceptance": ["check:benchmark"]}, [check])
             self.assertFalse(result.repo_evidence.repo_passed)
             self.assertNotIn("benchmark", result.repo_evidence.repo_metadata)
+
+    def test_conflicting_summary_retains_raw_output_as_failed_evidence(self):
+        from agent.repo_engine.repo_executor import run_repo_checks
+        from agent.repo_engine.repo_context import RepoCheckSpec
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for command in (["git", "init", "-q"], ["git", "config", "user.name", "Fixture"],
+                            ["git", "config", "user.email", "fixture@example.invalid"],
+                            ["git", "commit", "--allow-empty", "-qm", "fixture"]):
+                subprocess.run(command, cwd=root, check=True, capture_output=True)
+            output = "\n".join(json.dumps({"repo_metadata": {"benchmark": {"repo_value": value}}}) for value in (1, 2))
+            check = RepoCheckSpec("fixture", (os.sys.executable, "-c", "print(" + repr(output) + ")"))
+            result = run_repo_checks(root, {"repo_id": "fixture", "repo_acceptance": ["check:fixture"]}, [check])
+            bundle = result.repo_evidence
+            self.assertFalse(bundle.repo_passed)
+            self.assertIn("conflicting", bundle.repo_metadata["repo_collection_errors"][0])
+            saved = json.loads(root.joinpath("agent/agent_tmp/harness/repo-evidence.json").read_text())
+            self.assertEqual(saved["repo_results"][0]["repo_stdout"].strip(), output)
 
     def test_missing_acceptance_does_not_build_or_pass(self):
         report = self.run_fixture(name="metaflux.fixture.unrelated")

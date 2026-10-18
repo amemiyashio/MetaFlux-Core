@@ -139,9 +139,7 @@ def _run_conformance(root: Path, *, full: bool) -> dict[str, Any]:
 
     checks: list[tuple[str, Sequence[str], int]] = [
         ("project-inspect", ("python3", "-B", "agent/repo_entry/repo_agentctl.py", "--json", "inspect"), 120),
-        ("contract-tests", ("python3", "-B", "-m", "unittest", "agent.repo_tests.repo_project.repo_test_contracts", "agent.repo_tests.repo_adapters.repo_test_contracts"), 180),
-        ("write-boundary-tests", ("python3", "-B", "-m", "unittest", "agent.repo_tests.repo_core.repo_test_write_boundary"), 180),
-        ("compileall", ("python3", "-B", "-m", "compileall", "-q", "agent"), 180),
+        ("compileall", ("python3", "-B", "-m", "compileall", "-q", "-x", "/(agent_tmp|__pycache__)/", "agent"), 180),
         ("python-tests", ("python3", "-B", "-m", "unittest", "discover", "-s", "agent/repo_tests", "-p", "repo_test_*.py"), 600),
         ("recursive-rehearsal", ("python3", "-B", "-m", "agent.repo_engine.repo_rehearsal"), 900),
     ]
@@ -179,6 +177,11 @@ def _run_conformance(root: Path, *, full: bool) -> dict[str, Any]:
     report_path = report_dir / "repo-report.json"
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     gate = record_repo_self_check(root, report_path)
+    if report["repo_gate_status"] != gate["repo_gate_status"] or report["repo_next_action"] != gate["repo_next_action"]:
+        report["repo_gate_status"] = gate["repo_gate_status"]
+        report["repo_next_action"] = gate["repo_next_action"]
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        gate = record_repo_self_check(root, report_path)
     report["repo_gate_status"] = gate["repo_gate_status"]
     report["repo_next_action"] = gate["repo_next_action"]
     return report

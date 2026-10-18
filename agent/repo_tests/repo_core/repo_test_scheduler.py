@@ -55,7 +55,7 @@ class SchedulerTests(unittest.TestCase):
         (self.root / ".gitignore").write_text("agent/agent_tmp/\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=self.root, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=self.root, check=True)
-        self.scheduler = RepoScheduler(self.root, lease_seconds=120, max_attempts=3)
+        self.scheduler = RepoScheduler(self.root, lease_seconds=120, max_failed_attempts=3)
         self.scheduler.register(repo_agent_id="agent-gpu", repo_adapter="codex", repo_session_id="session-gpu", repo_capabilities=["gpu"])
         self.scheduler.register(repo_agent_id="agent-cpu", repo_adapter="claude", repo_session_id="session-cpu", repo_capabilities=["cpu"])
 
@@ -66,12 +66,13 @@ class SchedulerTests(unittest.TestCase):
     def write_evidence(workspace: str, check_id: str, repo_base_revision: str | None = None) -> str:
         ws_path = Path(workspace)
         context_file = ws_path / "agent" / "agent_tmp" / "harness" / "repo-scheduler.json"
-        shell_profile, flake_rev, env_digest = None, None, None
+        shell_profile, flake_rev, env_digest, baseline_inputs = None, None, None, None
         if context_file.is_file():
             ctx = json.loads(context_file.read_text(encoding="utf-8"))
             shell_profile = ctx.get("repo_shell_profile")
             flake_rev = ctx.get("repo_flake_revision")
             env_digest = ctx.get("repo_environment_digest")
+            baseline_inputs = ctx.get("repo_baseline_inputs")
             if repo_base_revision is None:
                 repo_base_revision = ctx.get("repo_base_revision")
         current = repo_snapshot(ws_path)
@@ -83,6 +84,7 @@ class SchedulerTests(unittest.TestCase):
             repo_shell_profile=shell_profile,
             repo_flake_revision=flake_rev,
             repo_environment_digest=env_digest,
+            repo_baseline_inputs=baseline_inputs,
         )
         path = ws_path / "agent" / "agent_tmp" / "harness" / "repo-evidence.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,9 +329,10 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotEqual(old_base, new_root_head)
         subprocess.run(["git", "rebase", new_root_head], cwd=first["repo_workspace_path"], check=True)
         self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="zcode", repo_session_id="session-2", repo_capabilities=["gpu"])
-        second = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-a")
+        second = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-a", repo_refresh_baseline=True)
         self.assertEqual(second["repo_workspace_path"], first["repo_workspace_path"])
         self.assertEqual(second["repo_base_revision"], new_root_head)
+
 
     def _deliver_upstream_tasks_and_setup_child(self) -> tuple[dict[str, Any], str, str]:
         (self.root / "flake.nix").write_text("{ }\n", encoding="utf-8")
@@ -353,32 +356,26 @@ class SchedulerTests(unittest.TestCase):
         })
         save_repo_plan(self.root, plan)
 
-        cl_a = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
-        ws_a = Path(cl_a["repo_workspace_path"])
-        (ws_a / "runtime").mkdir(parents=True, exist_ok=True)
-        (ws_a / "runtime" / "dep_a.txt").write_text("dep_a\n", encoding="utf-8")
-        subprocess.run(["git", "add", "runtime/dep_a.txt"], cwd=ws_a, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: dep-a"], cwd=ws_a, check=True)
-        commit_a = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ws_a, text=True).strip()
-        dig_a = self.write_evidence(str(ws_a), "check-a", repo_base_revision=cl_a["repo_base_revision"])
-        self.scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=cl_a["repo_lease_id"], repo_commit=commit_a, repo_acceptance_passed=True, repo_evidence_digest=dig_a, repo_evidence_completeness=1)
-        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=cl_a["repo_lease_id"], repo_task_id="child-a", repo_status="checking")
-        self.scheduler.sync_lifecycle(repo_agent_id="agent-gpu", repo_lease_id=cl_a["repo_lease_id"], repo_task_id="child-a", repo_status="delivered", repo_commit=commit_a)
-
-        cl_b = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
-        ws_b = Path(cl_b["repo_workspace_path"])
-        (ws_b / "runtime").mkdir(parents=True, exist_ok=True)
-        (ws_b / "runtime" / "dep_b.txt").write_text("dep_b\n", encoding="utf-8")
-        subprocess.run(["git", "add", "runtime/dep_b.txt"], cwd=ws_b, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: dep-b"], cwd=ws_b, check=True)
-        commit_b = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ws_b, text=True).strip()
-        dig_b = self.write_evidence(str(ws_b), "check-b", repo_base_revision=cl_b["repo_base_revision"])
-        self.scheduler.progress(repo_agent_id="agent-cpu", repo_lease_id=cl_b["repo_lease_id"], repo_commit=commit_b, repo_acceptance_passed=True, repo_evidence_digest=dig_b, repo_evidence_completeness=1)
-        self.scheduler.sync_lifecycle(repo_agent_id="agent-cpu", repo_lease_id=cl_b["repo_lease_id"], repo_task_id="child-b", repo_status="checking")
-        self.scheduler.sync_lifecycle(repo_agent_id="agent-cpu", repo_lease_id=cl_b["repo_lease_id"], repo_task_id="child-b", repo_status="delivered", repo_commit=commit_b)
-
+        commits = []
+        for task_id, agent_id, suffix in (("child-a", "agent-gpu", "a"), ("child-b", "agent-cpu", "b")):
+            claim = self.scheduler.claim(repo_agent_id=agent_id, repo_task_id=task_id)
+            workspace = Path(claim["repo_workspace_path"])
+            relative = f"runtime/dep_{suffix}.txt"
+            workspace.joinpath("runtime").mkdir(parents=True, exist_ok=True)
+            workspace.joinpath(relative).write_text(f"dep_{suffix}\n", encoding="utf-8")
+            subprocess.run(["git", "add", relative], cwd=workspace, check=True)
+            subprocess.run(["git", "commit", "-qm", f"dependency {suffix}"], cwd=workspace, check=True)
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip()
+            digest = self.write_evidence(str(workspace), f"check-{suffix}", repo_base_revision=claim["repo_base_revision"])
+            self.scheduler.progress(repo_agent_id=agent_id, repo_lease_id=claim["repo_lease_id"],
+                                    repo_commit=commit, repo_acceptance_passed=True, repo_evidence_digest=digest)
+            self.scheduler.sync_lifecycle(repo_agent_id=agent_id, repo_lease_id=claim["repo_lease_id"],
+                                          repo_task_id=task_id, repo_status="checking")
+            self.scheduler.sync_lifecycle(repo_agent_id=agent_id, repo_lease_id=claim["repo_lease_id"],
+                                          repo_task_id=task_id, repo_status="delivered", repo_commit=commit)
+            commits.append(commit)
         first_c = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-c")
-        return first_c, commit_a, commit_b
+        return first_c, *commits
 
     def test_handoff_reclaim_preserves_dependency_baseline_and_empty_diff(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
@@ -442,7 +439,7 @@ class SchedulerTests(unittest.TestCase):
 
         self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
         self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
-        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c", repo_refresh_baseline=True)
 
         diff = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
         self.assertEqual(diff, ["rocm/child_c.txt"])
@@ -450,106 +447,54 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(second_c["repo_flake_revision"], new_main)
         self.assertTrue(second_c["repo_environment_digest"])
 
+
+    def _exercise_consecutive_reclaim(self, *, child_edits: bool):
+        claim, _, _ = self._deliver_upstream_tasks_and_setup_child()
+        workspace = Path(claim["repo_workspace_path"])
+        if child_edits:
+            workspace.joinpath("rocm").mkdir(parents=True)
+            workspace.joinpath("rocm/child_c.txt").write_text("implementation\n")
+            subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=workspace, check=True)
+            subprocess.run(["git", "commit", "-qm", "child implementation"], cwd=workspace, check=True)
+        self.root.joinpath("probe.txt").write_text("main advances\n")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "main update"], cwd=self.root, check=True)
+        main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        subprocess.run(["git", "merge", "--no-ff", "--no-edit", main], cwd=workspace, check=True, capture_output=True)
+        refreshed = None
+        for number in (2, 3):
+            self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=claim["repo_lease_id"], repo_reason="handoff")
+            claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-c",
+                                         repo_refresh_baseline=number == 2)
+            self.assertEqual(claim["repo_attempt_number"], number)
+            self.assertEqual(claim["repo_shell_profile"], "rocm")
+            self.assertEqual(claim["repo_flake_revision"], main)
+            self.assertTrue(claim["repo_environment_digest"])
+            if refreshed is not None:
+                for key in ("repo_base_revision", "repo_baseline_inputs", "repo_environment_digest"):
+                    self.assertEqual(claim[key], refreshed[key])
+            refreshed = claim
+            changed = subprocess.check_output(["git", "diff", "--name-only", claim["repo_base_revision"], "HEAD"],
+                                              cwd=workspace, text=True).splitlines()
+            self.assertEqual(changed, ["rocm/child_c.txt"] if child_edits else [])
+        return claim, workspace
+
     @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
     def test_consecutive_reclaim_with_child_edits_preserves_reconstructed_baseline_and_diff(self, run_check) -> None:
         run_check.return_value = subprocess.CompletedProcess(["python3"], 0, "ok\n", "")
-        # Initial claim -> merges 2 accepted dependencies
-        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
-        ws_c = Path(first_c["repo_workspace_path"])
-        # Commit own implementation
-        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
-        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
-        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
-
-        # Main advances, downstream merges new main
-        probe = self.root / "probe.txt"
-        probe.write_text("advanced root\n", encoding="utf-8")
-        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
-        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
-        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
-        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=ws_c, check=True)
-
-        # 1st handoff/reclaim -> reconstructs baseline
-        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
-        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
-        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
-        self.assertEqual(second_c["repo_attempt_number"], 2)
-        self.assertEqual(second_c["repo_shell_profile"], "rocm")
-        self.assertEqual(second_c["repo_flake_revision"], new_main)
-        self.assertTrue(second_c["repo_environment_digest"])
-        diff1 = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
-        self.assertEqual(diff1, ["rocm/child_c.txt"])
-
-        # 2nd ordinary handoff/reclaim
-        self.scheduler.handoff(repo_agent_id="agent-gpu-2", repo_lease_id=second_c["repo_lease_id"], repo_reason="interrupted")
-        self.scheduler.register(repo_agent_id="agent-gpu-3", repo_adapter="codex", repo_session_id="session-gpu-3", repo_capabilities=["gpu"])
-        third_c = self.scheduler.claim(repo_agent_id="agent-gpu-3", repo_task_id="child-c")
-        self.assertEqual(third_c["repo_attempt_number"], 3)
-        task_state = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-c")
-        self.assertEqual(task_state["repo_status"], "implementing")
-        self.assertEqual(third_c["repo_base_revision"], second_c["repo_base_revision"])
-        self.assertEqual(third_c["repo_shell_profile"], "rocm")
-        self.assertEqual(third_c["repo_flake_revision"], second_c["repo_flake_revision"])
-        self.assertEqual(third_c["repo_environment_digest"], second_c["repo_environment_digest"])
-        diff2 = subprocess.check_output(["git", "diff", "--name-only", third_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
-        self.assertEqual(diff2, ["rocm/child_c.txt"])
-
-        # Out-of-scope edit after 2nd reclaim intercepted by challenge
-        (ws_c / "compiler").mkdir(parents=True, exist_ok=True)
-        (ws_c / "compiler" / "out_of_scope.txt").write_text("out of scope\n", encoding="utf-8")
-        subprocess.run(["git", "add", "compiler/out_of_scope.txt"], cwd=ws_c, check=True)
-        subprocess.run(["git", "commit", "-m", "chore: out of scope edit"], cwd=ws_c, check=True)
-
-        execution = execute_repo_attempt(
-            self.scheduler,
-            third_c,
-            repo_agent_id="agent-gpu-3",
-            checks=(RepoCheckSpec("check-c", ("python3", "-c", "pass")),),
-        )
-        self.assertNotEqual(execution.repo_challenge.repo_decision, "pass")
-        boundary_findings = [f for f in execution.repo_challenge.repo_findings if f.repo_id.startswith("MF-BOUNDARY")]
-        self.assertTrue(len(boundary_findings) > 0)
-        self.assertEqual(boundary_findings[0].repo_severity, "blocking")
+        claim, workspace = self._exercise_consecutive_reclaim(child_edits=True)
+        workspace.joinpath("compiler").mkdir()
+        workspace.joinpath("compiler/out_of_scope.txt").write_text("out of scope\n")
+        subprocess.run(["git", "add", "compiler/out_of_scope.txt"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-qm", "out of scope"], cwd=workspace, check=True)
+        execution = execute_repo_attempt(self.scheduler, claim, repo_agent_id="agent-gpu",
+                                        checks=(RepoCheckSpec("check-c", ("python3", "-c", "pass")),))
         self.assertNotEqual(execution.repo_status, "delivered")
+        self.assertTrue(any(f.repo_id.startswith("MF-BOUNDARY") and f.repo_severity == "blocking"
+                            for f in execution.repo_challenge.repo_findings))
 
     def test_consecutive_reclaim_without_child_edits_preserves_reconstructed_baseline_and_empty_diff(self) -> None:
-        # Initial claim -> merges 2 accepted dependencies, no child edits
-        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
-        ws_c = Path(first_c["repo_workspace_path"])
-
-        # Main advances, downstream merges new main
-        probe = self.root / "probe.txt"
-        probe.write_text("advanced root\n", encoding="utf-8")
-        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
-        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
-        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
-        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=ws_c, check=True)
-
-        # 1st handoff/reclaim -> reconstructs baseline
-        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
-        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
-        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
-        self.assertEqual(second_c["repo_attempt_number"], 2)
-        self.assertEqual(second_c["repo_shell_profile"], "rocm")
-        self.assertEqual(second_c["repo_flake_revision"], new_main)
-        self.assertTrue(second_c["repo_environment_digest"])
-        diff1 = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
-        self.assertEqual(diff1, "")
-
-        # 2nd ordinary handoff/reclaim
-        self.scheduler.handoff(repo_agent_id="agent-gpu-2", repo_lease_id=second_c["repo_lease_id"], repo_reason="interrupted")
-        self.scheduler.register(repo_agent_id="agent-gpu-3", repo_adapter="codex", repo_session_id="session-gpu-3", repo_capabilities=["gpu"])
-        third_c = self.scheduler.claim(repo_agent_id="agent-gpu-3", repo_task_id="child-c")
-        self.assertEqual(third_c["repo_attempt_number"], 3)
-        task_state = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-c")
-        self.assertEqual(task_state["repo_status"], "implementing")
-        self.assertEqual(third_c["repo_base_revision"], second_c["repo_base_revision"])
-        self.assertEqual(third_c["repo_shell_profile"], "rocm")
-        self.assertEqual(third_c["repo_flake_revision"], second_c["repo_flake_revision"])
-        self.assertEqual(third_c["repo_environment_digest"], second_c["repo_environment_digest"])
-        diff2 = subprocess.check_output(["git", "diff", "--name-only", third_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
-        self.assertEqual(diff2, "")
+        self._exercise_consecutive_reclaim(child_edits=False)
 
     def test_rebase_without_dependency_provenance_explicitly_blocked(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
@@ -565,16 +510,18 @@ class SchedulerTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
         new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
 
-        subprocess.run(["git", "reset", "--hard", new_main], cwd=ws_c, check=True)
-        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
-        (ws_c / "rocm" / "child_c.txt").write_text("child_c rebased without dep commits\n", encoding="utf-8")
-        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
-        subprocess.run(["git", "commit", "-m", "feat: child_c rebased"], cwd=ws_c, check=True)
+        # A real rebase rewrites the dependency commits, preserving their files
+        # but losing the exact accepted ancestry.
+        subprocess.run(["git", "rebase", new_main], cwd=ws_c, check=True, capture_output=True)
+        self.assertTrue((ws_c / "runtime/dep_a.txt").is_file())
+        self.assertTrue((ws_c / "runtime/dep_b.txt").is_file())
+        self.assertNotEqual(subprocess.run(["git", "merge-base", "--is-ancestor", commit_a, "HEAD"], cwd=ws_c).returncode, 0)
 
         self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
         self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
         with self.assertRaisesRegex(RepoSchedulerError, "unverified dependency provenance"):
-            self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+            self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c", repo_refresh_baseline=True)
+
 
     def test_rebase_after_main_update_refreshes_baseline_and_preserves_dependencies(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
@@ -596,7 +543,7 @@ class SchedulerTests(unittest.TestCase):
 
         self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
         self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
-        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c", repo_refresh_baseline=True)
 
         self.assertEqual(second_c["repo_base_revision"], new_main)
         self.assertTrue((ws_c / "runtime" / "dep_a.txt").is_file())
@@ -606,6 +553,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(second_c["repo_shell_profile"], "rocm")
         self.assertEqual(second_c["repo_flake_revision"], new_main)
         self.assertTrue(second_c["repo_environment_digest"])
+
 
     @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
     def test_out_of_scope_edit_intercepted_by_challenge(self, run_check) -> None:
@@ -694,7 +642,7 @@ class SchedulerTests(unittest.TestCase):
             self.scheduler.propose(repo_parent_task_id="parent", repo_candidate_group_id="group-b", repo_title="Invalid", repo_description="bad", repo_depends_on=["missing"])
 
     def test_expired_lease_requeues_task(self) -> None:
-        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=3)
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_failed_attempts=3)
         first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
         self.assertTrue(first["repo_lease_id"])
         scheduler.heartbeat(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_now=105.0)
@@ -759,12 +707,12 @@ class SchedulerTests(unittest.TestCase):
         result = _select_candidates(self.scheduler, repo_candidate_group_id="group-a", repo_winner_task_id="child-a")
         self.assertEqual(result["repo_winner_task_id"], "child-a")
 
-    def test_max_attempts_blocks_after_expiry(self) -> None:
-        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=1)
+    def test_expiry_does_not_consume_failed_execution_budget(self) -> None:
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_failed_attempts=1)
         scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
         scheduler.inspect()
         task = next(item for item in scheduler.inspect()["repo_plan"]["repo_tasks"] if item["repo_id"] == "child-a")
-        self.assertEqual(task["repo_status"], "blocked")
+        self.assertEqual(task["repo_status"], "ready")
 
     def test_claim_context_failure_preserves_plan_and_removes_new_worktree(self) -> None:
         with patch.object(self.scheduler, "_write_context", side_effect=OSError("context write failed")):
@@ -778,21 +726,67 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(worktrees.count("worktree "), 1)
 
     def test_attempt_budget_changes_only_with_task_contract(self) -> None:
-        scheduler = RepoScheduler(self.root, lease_seconds=10, max_attempts=1)
-        first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_now=100.0)
-        scheduler.inspect()
+        scheduler = RepoScheduler(self.root, lease_seconds=10, max_failed_attempts=1)
+        first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        execution = execute_repo_attempt(scheduler, first, repo_agent_id="agent-gpu",
+            checks=(RepoCheckSpec("check-a", (sys.executable, "-c", "raise SystemExit(1)")),))
+        self.assertEqual(execution.repo_status, "blocked")
         before = scheduler.inspect()["repo_plan"]["repo_plan_revision"]
         unrelated = scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-b", "repo_priority": 9},)))
         self.assertEqual(unrelated["repo_plan_revision"], before + 1)
         with self.assertRaises(RepoSchedulerError):
             scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
-        scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_validation_revision": 1},)))
+        scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_outcome": "A revised product outcome"},)))
         second = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         self.assertNotEqual(first["repo_attempt_id"], second["repo_attempt_id"])
         attempts = scheduler.inspect()["repo_attempts"]
         self.assertEqual(len([item for item in attempts if item["repo_task_id"] == "child-a"]), 2)
         self.assertEqual(next(item for item in attempts if item["repo_attempt_id"] == second["repo_attempt_id"])["repo_attempt_number"], 1)
         self.assertTrue(Path(first["repo_workspace_path"]).is_dir())
+
+    def test_ten_handoffs_preserve_baseline_without_consuming_failure_budget(self) -> None:
+        scheduler = RepoScheduler(self.root, max_failed_attempts=1)
+        first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        claim = first
+        marker = Path(first["repo_workspace_path"]) / "unfinished.txt"
+        marker.write_text("preserved dirty work\n")
+        for number in range(10):
+            scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=claim["repo_lease_id"], repo_reason="switch worker")
+            claim = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+            self.assertEqual(claim["repo_base_revision"], first["repo_base_revision"])
+            self.assertEqual(claim["repo_baseline_inputs"], first["repo_baseline_inputs"])
+        self.assertEqual(claim["repo_attempt_number"], 11)
+        self.assertEqual(marker.read_text(), "preserved dirty work\n")
+
+    def test_expiry_after_recorded_failure_still_consumes_failure_budget(self) -> None:
+        scheduler = RepoScheduler(self.root, max_failed_attempts=1)
+        claim = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        workspace = Path(claim["repo_workspace_path"])
+        bundle = aggregate_repo_evidence([RepoCheckResult("check-a", ("false",), "failed", 1)],
+                                         repo_base_revision=claim["repo_base_revision"])
+        path = workspace.joinpath("agent/agent_tmp/harness/repo-evidence.json")
+        path.write_text(json.dumps(bundle.to_dict()))
+        scheduler.progress(repo_agent_id="agent-gpu", repo_lease_id=claim["repo_lease_id"],
+                           repo_acceptance_passed=False, repo_evidence_digest=bundle.repo_digest)
+        with closing(scheduler._connect()) as connection:
+            connection.execute("UPDATE repo_leases SET repo_expires_at = 0")
+        state = scheduler.inspect()
+        self.assertEqual(state["repo_attempts"][0]["repo_status"], "failed")
+        self.assertEqual(next(task["repo_status"] for task in state["repo_plan"]["repo_tasks"] if task["repo_id"] == "child-a"), "blocked")
+
+    def test_normal_reclaim_keeps_baseline_until_explicit_refresh(self) -> None:
+        first = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first["repo_lease_id"], repo_reason="pause")
+        (self.root / "probe.txt").write_text("new main\n")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "main advances"], cwd=self.root, check=True)
+        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=first["repo_workspace_path"], check=True, capture_output=True)
+        second = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.assertEqual(second["repo_base_revision"], first["repo_base_revision"])
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=second["repo_lease_id"], repo_reason="refresh requested")
+        third = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a", repo_refresh_baseline=True)
+        self.assertEqual(third["repo_base_revision"], new_main)
 
     def test_replan_rejects_active_edits_and_reopens_delivered_evidence(self) -> None:
         claimed = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
@@ -820,17 +814,51 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(attempt["repo_evidence_digest"])
         self.assertTrue(any(event["repo_event_type"] == "evidence-invalidated" for event in self.scheduler.inspect()["repo_events"]))
 
-    def test_scheduler_schema_v1_migrates_to_current_schema(self) -> None:
+    def test_v3_migration_preserves_history_and_recounts_only_product_failures(self) -> None:
+        for task_id, agent_id, count in (("child-a", "agent-gpu", 2), ("child-b", "agent-cpu", 3)):
+            for _ in range(count):
+                claim = self.scheduler.claim(repo_agent_id=agent_id, repo_task_id=task_id)
+                with patch("agent.repo_engine.repo_executor.run_repo_in_environment", return_value=subprocess.CompletedProcess(["false"], 1, "failed\n", "")):
+                    execute_repo_attempt(self.scheduler, claim, repo_agent_id=agent_id,
+                                         checks=(RepoCheckSpec("check-a" if task_id == "child-a" else "check-b", ("false",)),))
+        interrupted = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=interrupted["repo_lease_id"],
+                               repo_reason="execution-error: conflicting check measurement: benchmark")
+        plan = load_repo_plan(self.root)
+        for task in plan["repo_tasks"][1:]:
+            task["repo_status"] = "blocked"
+        save_repo_plan(self.root, plan)
         with closing(sqlite3.connect(self.scheduler.database_path)) as connection:
             with connection:
-                connection.execute("ALTER TABLE repo_attempts DROP COLUMN repo_evidence_digest")
-                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '1' WHERE repo_key = 'repo_schema_version'")
+                connection.execute("UPDATE repo_attempts SET repo_status = 'interrupted' WHERE repo_status = 'failed'")
+                self.scheduler._event(connection, "attempt-limit", {"repo_limit": 3}, task_id="child-a")
+                self.scheduler._event(connection, "attempt-limit", {"repo_limit": 3}, task_id="child-b")
+                connection.execute("ALTER TABLE repo_attempts DROP COLUMN repo_baseline_inputs_json")
+                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '3' WHERE repo_key = 'repo_schema_version'")
+                events_before = connection.execute("SELECT COUNT(*) FROM repo_events").fetchone()[0]
         migrated = RepoScheduler(self.root)
+        repairs = migrated.reconcile()["repo_repairs"]
+        state = migrated.inspect()
+        self.assertEqual(len(state["repo_attempts"]), 6)
+        self.assertEqual(sum(item["repo_status"] == "failed" for item in state["repo_attempts"]), 5)
+        self.assertEqual(next(item["repo_status"] for item in state["repo_attempts"] if item["repo_attempt_id"] == interrupted["repo_attempt_id"]), "interrupted")
+        self.assertEqual({task["repo_id"]: task["repo_status"] for task in state["repo_plan"]["repo_tasks"][1:]}, {"child-a": "ready", "child-b": "blocked"})
+        self.assertIn({"repo_task_id": "child-a", "repo_action": "resource-budget-to-ready"}, repairs)
+        self.assertGreaterEqual(len(state["repo_events"]), events_before)
+        self.assertTrue(Path(interrupted["repo_workspace_path"]).is_dir())
         with closing(sqlite3.connect(migrated.database_path)) as connection:
             version = connection.execute("SELECT repo_value FROM repo_scheduler_meta WHERE repo_key = 'repo_schema_version'").fetchone()[0]
             columns = {row[1] for row in connection.execute("PRAGMA table_info(repo_attempts)")}
-        self.assertEqual(version, "3")
-        self.assertIn("repo_evidence_digest", columns)
+        self.assertEqual(version, "4")
+        self.assertIn("repo_baseline_inputs_json", columns)
+        self.assertEqual(migrated.reconcile()["repo_repairs"], [])
+
+    def test_unsupported_scheduler_schema_is_rejected(self) -> None:
+        with closing(sqlite3.connect(self.scheduler.database_path)) as connection:
+            with connection:
+                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '1' WHERE repo_key = 'repo_schema_version'")
+        with self.assertRaisesRegex(RepoSchedulerError, "unsupported scheduler schema version: 1"):
+            RepoScheduler(self.root)
 
     def test_invalid_replan_preserves_delivered_task_and_evidence(self) -> None:
         claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")

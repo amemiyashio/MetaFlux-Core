@@ -111,14 +111,43 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
         (self.root / "flake.lock").write_text("changed environment")
         self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
 
-    def test_changed_report_and_new_check_revoke_existing_review(self):
+    def test_changed_report_blocks_work_and_pending_health_keeps_review_anchor(self):
         report = repo_fixture_self_check(self.root)
         report.write_text(report.read_text() + " ")
         self.assertEqual(self.invoke("run")[0], 2)
         report = repo_fixture_self_check(self.root)
         record_repo_self_check(self.root, report.parent / "pending-report.json")
         self.assertEqual(inspect_repo_admission(self.root)["repo_next_action"], "self-check")
-        self.assertIsNone(inspect_repo_admission(self.root)["repo_review"])
+        self.assertEqual(inspect_repo_admission(self.root)["repo_review"]["repo_report_path"], str(report))
+
+    def test_same_version_recheck_preserves_exact_approved_report(self):
+        approved = repo_fixture_self_check(self.root)
+        original_review = inspect_repo_admission(self.root)["repo_review"]
+        latest = repo_fixture_self_check(self.root, approve=False)
+        gate = inspect_repo_admission(self.root)
+        self.assertNotEqual(approved, latest)
+        self.assertEqual(gate["repo_gate_status"], "approved")
+        self.assertEqual(gate["repo_report_path"], str(latest))
+        self.assertEqual(gate["repo_approved_report_path"], str(approved))
+        self.assertEqual(gate["repo_review"], original_review)
+
+    def test_failed_health_blocks_then_same_version_recovery_uses_original_review(self):
+        approved = repo_fixture_self_check(self.root)
+        repo_fixture_self_check(self.root, approve=False, status="failed")
+        self.assertEqual(self.invoke("run")[0], 2)
+        latest = repo_fixture_self_check(self.root, approve=False)
+        gate = inspect_repo_admission(self.root)
+        self.assertEqual(gate["repo_gate_status"], "approved")
+        self.assertEqual(gate["repo_report_path"], str(latest))
+        self.assertEqual(gate["repo_approved_report_path"], str(approved))
+
+    def test_changed_harness_recheck_requires_new_human_review(self):
+        repo_fixture_self_check(self.root)
+        (self.root / "AGENTS.md").write_text("new trust inputs")
+        repo_fixture_self_check(self.root, approve=False)
+        gate = inspect_repo_admission(self.root)
+        self.assertEqual(gate["repo_gate_status"], "awaiting-human-review")
+        self.assertIsNone(gate["repo_review"])
 
     def test_each_project_hook_change_invalidates_review(self):
         for relative in (".codex/hooks.json", ".claude/settings.json", ".zcode/config.json", ".githooks/pre-commit"):

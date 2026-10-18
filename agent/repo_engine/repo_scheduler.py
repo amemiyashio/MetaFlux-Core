@@ -28,13 +28,15 @@ from .repo_scheduler_support import (
     _plan_digest,
     _prune_empty_worktree_parents,
     _utc_now,
+    repo_contract_failure_count,
+    repo_task_contract_digest,
     RepoSchedulerError,
 )
 
-REPO_SCHEDULER_SCHEMA_VERSION = 3
+REPO_SCHEDULER_SCHEMA_VERSION = 4
 REPO_DEFAULT_HEARTBEAT_SECONDS = 30
 REPO_DEFAULT_LEASE_SECONDS = 120
-REPO_DEFAULT_MAX_ATTEMPTS = 3
+REPO_DEFAULT_MAX_FAILED_ATTEMPTS = 3
 REPO_AGENT_STATUSES = frozenset({"registered", "idle", "leased", "draining", "offline"})
 REPO_LEASE_STATUSES = frozenset({"active", "released", "expired", "revoked"})
 REPO_ATTEMPT_STATUSES = frozenset({"running", "interrupted", "completed", "failed", "abandoned"})
@@ -111,18 +113,19 @@ class RepoScheduler:
         *,
         heartbeat_seconds: int = REPO_DEFAULT_HEARTBEAT_SECONDS,
         lease_seconds: int = REPO_DEFAULT_LEASE_SECONDS,
-        max_attempts: int = REPO_DEFAULT_MAX_ATTEMPTS,
+        max_failed_attempts: int = REPO_DEFAULT_MAX_FAILED_ATTEMPTS,
     ) -> None:
         self.root = repo_writable_path(root)
-        if heartbeat_seconds <= 0 or lease_seconds <= 0 or max_attempts <= 0:
-            raise ValueError("scheduler timing and max_attempts must be positive")
+        if heartbeat_seconds <= 0 or lease_seconds <= 0 or max_failed_attempts <= 0:
+            raise ValueError("scheduler timing and max_failed_attempts must be positive")
         self.heartbeat_seconds = int(heartbeat_seconds)
         self.lease_seconds = int(lease_seconds)
-        self.max_attempts = int(max_attempts)
+        self.max_failed_attempts = int(max_failed_attempts)
         self.database_path = repo_scheduler_database_path(self.root)
         self.lock_path = self.database_path.with_suffix(".lock")
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        with repo_scheduler_lock(self.lock_path):
+            self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path, timeout=30, isolation_level=None)
@@ -176,6 +179,7 @@ class RepoScheduler:
                     ,repo_flake_revision TEXT
                     ,repo_environment_digest TEXT
                     ,repo_contract_digest TEXT
+                    ,repo_baseline_inputs_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS repo_leases (
                     repo_lease_id TEXT PRIMARY KEY,
@@ -220,32 +224,21 @@ class RepoScheduler:
                     repo_completed_at REAL
                 );
                 INSERT OR IGNORE INTO repo_scheduler_meta(repo_key, repo_value)
-                    VALUES ('repo_schema_version', '3');
+                    VALUES ('repo_schema_version', '4');
                 """
             )
             version = int(connection.execute("SELECT repo_value FROM repo_scheduler_meta WHERE repo_key = 'repo_schema_version'").fetchone()[0])
-            if version in {1, 2}:
-                attempt_columns = {row[1] for row in connection.execute("PRAGMA table_info(repo_attempts)").fetchall()}
-                if "repo_evidence_digest" not in attempt_columns:
-                    connection.execute("ALTER TABLE repo_attempts ADD COLUMN repo_evidence_digest TEXT")
-                for name, definition in (
-                    ("repo_base_revision", "TEXT"), ("repo_plan_revision", "INTEGER"),
-                    ("repo_plan_digest", "TEXT"), ("repo_shell_profile", "TEXT"),
-                    ("repo_flake_revision", "TEXT"), ("repo_environment_digest", "TEXT"), ("repo_contract_digest", "TEXT"),
-                ):
-                    if name not in attempt_columns:
-                        connection.execute(f"ALTER TABLE repo_attempts ADD COLUMN {name} {definition}")
-                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '3' WHERE repo_key = 'repo_schema_version'")
-            elif version == REPO_SCHEDULER_SCHEMA_VERSION:
-                attempt_columns = {row[1] for row in connection.execute("PRAGMA table_info(repo_attempts)").fetchall()}
-                for name, definition in (
-                    ("repo_evidence_digest", "TEXT"), ("repo_base_revision", "TEXT"),
-                    ("repo_plan_revision", "INTEGER"), ("repo_plan_digest", "TEXT"),
-                    ("repo_shell_profile", "TEXT"), ("repo_flake_revision", "TEXT"),
-                    ("repo_environment_digest", "TEXT"), ("repo_contract_digest", "TEXT"),
-                ):
-                    if name not in attempt_columns:
-                        connection.execute(f"ALTER TABLE repo_attempts ADD COLUMN {name} {definition}")
+            if version == 3:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("ALTER TABLE repo_attempts ADD COLUMN repo_baseline_inputs_json TEXT")
+                connection.execute(
+                    "UPDATE repo_attempts SET repo_status = 'failed' WHERE repo_status = 'interrupted' "
+                    "AND repo_evidence_digest IS NOT NULL AND repo_interruption_reason IN "
+                    "('execution-checks-failed', 'execution-repair', 'execution-blocked')"
+                )
+                connection.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_failure_budget_reconcile', '1')")
+                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '4' WHERE repo_key = 'repo_schema_version'")
+                connection.execute("COMMIT")
             elif version != REPO_SCHEDULER_SCHEMA_VERSION:
                 raise RepoSchedulerError(f"unsupported scheduler schema version: {version}")
         finally:
@@ -342,6 +335,21 @@ class RepoScheduler:
                 if task and task.get("repo_status") in {"implementing", "checking"}:
                     repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
             tasks = {item["repo_id"]: item for item in repo_plan_view(plan)["repo_tasks"]}
+            budget_migration = connection.execute("SELECT 1 FROM repo_scheduler_meta WHERE repo_key = 'repo_failure_budget_reconcile'").fetchone()
+            if budget_migration:
+                for task_id, task in tasks.items():
+                    if task["repo_task_kind"] != "execution" or task["repo_status"] != "blocked":
+                        continue
+                    event = connection.execute("SELECT repo_event_type, repo_payload_json FROM repo_events WHERE repo_task_id = ? ORDER BY repo_event_id DESC LIMIT 1", (task_id,)).fetchone()
+                    if event is None or event["repo_event_type"] not in {"handoff", "lease-expired", "attempt-limit"}:
+                        continue
+                    payload = json.loads(event["repo_payload_json"])
+                    if event["repo_event_type"] != "attempt-limit" and payload.get("repo_next_status") != "blocked":
+                        continue
+                    if repo_contract_failure_count(connection, task_id, repo_task_contract_digest(self.root, task)) < self.max_failed_attempts:
+                        repo_transition_task(plan, repo_task_id=task_id, repo_status="ready")
+                        repaired.append({"repo_task_id": task_id, "repo_action": "resource-budget-to-ready"})
+                connection.execute("DELETE FROM repo_scheduler_meta WHERE repo_key = 'repo_failure_budget_reconcile'")
             active = connection.execute("SELECT * FROM repo_leases WHERE repo_status = 'active'").fetchall()
             active_tasks = {row["repo_task_id"] for row in active}
             for row in active:
@@ -427,6 +435,7 @@ class RepoScheduler:
             attempts = [dict(row) for row in connection.execute("SELECT * FROM repo_attempts ORDER BY repo_updated_at DESC").fetchall()]
             for row in attempts:
                 row["repo_snapshot"] = json.loads(row.pop("repo_snapshot_json"))
+                row["repo_baseline_inputs"] = json.loads(row.pop("repo_baseline_inputs_json") or "null")
                 row["repo_acceptance_passed"] = bool(row["repo_acceptance_passed"])
             events = [dict(row) for row in connection.execute("SELECT * FROM repo_events ORDER BY repo_event_id DESC LIMIT 100").fetchall()]
             for row in events:
@@ -438,13 +447,13 @@ class RepoScheduler:
             for row in mutations:
                 row["repo_payload"] = json.loads(row.pop("repo_payload_json"))
             plan = repo_plan_view(load_repo_plan(self.root))
-        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_attempts": self.max_attempts}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": plan}
+        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_failed_attempts": self.max_failed_attempts}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": plan}
 
 
 __all__ = [
     "REPO_DEFAULT_HEARTBEAT_SECONDS",
     "REPO_DEFAULT_LEASE_SECONDS",
-    "REPO_DEFAULT_MAX_ATTEMPTS",
+    "REPO_DEFAULT_MAX_FAILED_ATTEMPTS",
     "REPO_SCHEDULER_SCHEMA_VERSION",
     "RepoScheduler",
     "RepoSchedulerError",

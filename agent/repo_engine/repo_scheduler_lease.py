@@ -12,7 +12,7 @@ import subprocess
 import sqlite3
 from typing import Any, Iterable, Mapping
 
-from .repo_scheduler_support import repo_contract_attempt_count
+from .repo_scheduler_support import repo_contract_failure_count
 from .repo_lifecycle import repo_transition_task
 from .repo_scheduler_support import RepoSchedulerError, _iso, _json, _required_check_ids, _utc_now
 from .repo_diagnostics import repo_blocking_findings, repo_findings_from_dicts
@@ -51,22 +51,39 @@ def repo_scheduler_register(scheduler, *, repo_agent_id: str, repo_adapter: str,
     return {"repo_agent_id": repo_agent_id, "repo_adapter": repo_adapter, "repo_session_id": repo_session_id, "repo_capabilities": capabilities, "repo_status": "registered"}
 
 
+def _failed_result(attempt: Mapping[str, Any]) -> tuple[bool, str | None]:
+    if not attempt["repo_evidence_digest"]:
+        return False, None
+    path = Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json"
+    try:
+        evidence = repo_evidence_from_dict(json.loads(path.read_text()))
+        if evidence.repo_digest != attempt["repo_evidence_digest"]:
+            return False, "evidence differs from the recorded attempt"
+        if evidence.repo_metadata.get("repo_collection_errors"):
+            return False, None
+        return not evidence.repo_passed or bool(attempt["repo_blocking_findings"]), None
+    except (OSError, ValueError, TypeError) as error:
+        # Damaged evidence must not prevent recovery or claim a verified failure.
+        return False, str(error)
+
+
 def _reap_expired(scheduler, connection: sqlite3.Connection, now: float) -> list[str]:
     rows = connection.execute(
         "SELECT * FROM repo_leases WHERE repo_status = 'active' AND repo_expires_at <= ?", (now,)
     ).fetchall()
     expired: list[str] = []
     for lease in rows:
-        contract = connection.execute("SELECT repo_contract_digest FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()[0]
-        attempt_count = repo_contract_attempt_count(connection, lease["repo_task_id"], contract)
-        target = "blocked" if attempt_count >= scheduler.max_attempts else "ready"
+        attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()
+        failed, evidence_error = _failed_result(attempt)
+        connection.execute("UPDATE repo_attempts SET repo_status = ?, repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("failed" if failed else "interrupted", "lease-expired", now, lease["repo_attempt_id"]))
+        failures = repo_contract_failure_count(connection, lease["repo_task_id"], attempt["repo_contract_digest"])
+        target = "blocked" if failures >= scheduler.max_failed_attempts else "ready"
         plan = load_repo_plan(scheduler.root)
         repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
         save_repo_plan(scheduler.root, plan)
         connection.execute("UPDATE repo_leases SET repo_status = 'expired' WHERE repo_lease_id = ?", (lease["repo_lease_id"],))
-        connection.execute("UPDATE repo_attempts SET repo_status = 'interrupted', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("lease-expired", now, lease["repo_attempt_id"]))
         connection.execute("UPDATE repo_agents SET repo_status = 'idle', repo_updated_at = ? WHERE repo_agent_id = ?", (now, lease["repo_agent_id"]))
-        scheduler._event(connection, "lease-expired", {"repo_lease_id": lease["repo_lease_id"], "repo_next_status": target}, task_id=lease["repo_task_id"], attempt_id=lease["repo_attempt_id"], agent_id=lease["repo_agent_id"], now=now)
+        scheduler._event(connection, "lease-expired", {"repo_lease_id": lease["repo_lease_id"], "repo_next_status": target, "repo_evidence_error": evidence_error}, task_id=lease["repo_task_id"], attempt_id=lease["repo_attempt_id"], agent_id=lease["repo_agent_id"], now=now)
         if target == "ready":
             scheduler._event(connection, "task-ready", {"repo_reason": "lease-expired"}, task_id=lease["repo_task_id"], now=now)
         expired.append(lease["repo_lease_id"])
@@ -163,18 +180,19 @@ def repo_scheduler_handoff(scheduler, *, repo_agent_id: str, repo_lease_id: str,
     with scheduler._transaction(repo_plan_mutation=True, repo_kind="handoff") as connection:
         lease = scheduler._lease(connection, repo_agent_id, repo_lease_id)
         attempt = connection.execute("SELECT * FROM repo_attempts WHERE repo_attempt_id = ?", (lease["repo_attempt_id"],)).fetchone()
-        count = repo_contract_attempt_count(connection, lease["repo_task_id"], attempt["repo_contract_digest"])
+        failed, evidence_error = _failed_result(attempt)
         connection.execute("UPDATE repo_leases SET repo_status = 'released', repo_expires_at = ? WHERE repo_lease_id = ?", (now, repo_lease_id))
-        connection.execute("UPDATE repo_attempts SET repo_status = 'interrupted', repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", (repo_reason, now, lease["repo_attempt_id"]))
+        connection.execute("UPDATE repo_attempts SET repo_status = ?, repo_interruption_reason = ?, repo_updated_at = ? WHERE repo_attempt_id = ?", ("failed" if failed else "interrupted", repo_reason, now, lease["repo_attempt_id"]))
         connection.execute("UPDATE repo_agents SET repo_status = 'idle', repo_last_seen = ?, repo_updated_at = ? WHERE repo_agent_id = ?", (now, now, repo_agent_id))
         plan = load_repo_plan(scheduler.root)
-        target = "blocked" if count >= scheduler.max_attempts else "ready"
+        failures = repo_contract_failure_count(connection, lease["repo_task_id"], attempt["repo_contract_digest"])
+        target = "blocked" if failures >= scheduler.max_failed_attempts else "ready"
         repo_transition_task(plan, repo_task_id=lease["repo_task_id"], repo_status=target)
         save_repo_plan(scheduler.root, plan)
-        scheduler._event(connection, "handoff", {"repo_lease_id": repo_lease_id, "repo_reason": repo_reason, "repo_next_status": target, "repo_workspace_path": attempt["repo_workspace_path"]}, task_id=lease["repo_task_id"], attempt_id=lease["repo_attempt_id"], agent_id=repo_agent_id, now=now)
+        scheduler._event(connection, "handoff", {"repo_lease_id": repo_lease_id, "repo_reason": repo_reason, "repo_next_status": target, "repo_workspace_path": attempt["repo_workspace_path"], "repo_failure_count": failures, "repo_evidence_error": evidence_error}, task_id=lease["repo_task_id"], attempt_id=lease["repo_attempt_id"], agent_id=repo_agent_id, now=now)
         if target == "ready":
             scheduler._event(connection, "task-ready", {"repo_reason": "handoff"}, task_id=lease["repo_task_id"], now=now)
-        return {"repo_task_id": lease["repo_task_id"], "repo_attempt_id": lease["repo_attempt_id"], "repo_workspace_path": attempt["repo_workspace_path"], "repo_status": target, "repo_next_action": "run" if target == "ready" else "handoff"}
+        return {"repo_task_id": lease["repo_task_id"], "repo_attempt_id": lease["repo_attempt_id"], "repo_workspace_path": attempt["repo_workspace_path"], "repo_status": target, "repo_next_action": "run" if target == "ready" else "inspect"}
 
 
 def repo_scheduler_release(scheduler, *, repo_agent_id: str, repo_lease_id: str, repo_outcome: str = "completed") -> dict[str, Any]:
@@ -218,6 +236,9 @@ def repo_scheduler_sync_lifecycle(scheduler, *, repo_agent_id: str, repo_lease_i
             task = next(task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == repo_task_id)
             digest = attempt["repo_evidence_digest"] if attempt is not None else None
             scheduler._verified_evidence(Path(attempt["repo_workspace_path"]), digest or "", task.get("repo_acceptance", []))
+            evidence = repo_evidence_from_dict(json.loads((Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json").read_text()))
+            if evidence.repo_baseline_inputs != json.loads(attempt["repo_baseline_inputs_json"] or "null"):
+                raise RepoSchedulerError("accepted evidence differs from the attempt's baseline inputs")
         repo_transition_task(plan, repo_task_id=repo_task_id, repo_status=repo_status)
         save_repo_plan(scheduler.root, plan)
         connection.execute("UPDATE repo_attempts SET repo_commit = COALESCE(?, repo_commit), repo_updated_at = ?, repo_status = ? WHERE repo_attempt_id = ?", (repo_commit, now, "completed" if repo_status == "delivered" else "running", lease["repo_attempt_id"]))

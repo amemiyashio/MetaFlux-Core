@@ -45,6 +45,8 @@ def require_repo_execution_context(workspace: Path, *, repo_check_id: str | None
                 for field in ("repo_base_revision", "repo_environment_digest", "repo_shell_profile", "repo_flake_revision"):
                     if context.get(field) != row[field]:
                         raise ValueError("execution context differs from the attempt: " + field)
+                if context.get("repo_baseline_inputs") != json.loads(row["repo_baseline_inputs_json"] or "null"):
+                    raise ValueError("execution context differs from the attempt: repo_baseline_inputs")
             else:
                 event = connection.execute(
                     "SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'parent-integration-started' "

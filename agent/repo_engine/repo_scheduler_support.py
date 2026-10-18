@@ -169,3 +169,12 @@ def repo_task_contract_digest(root: Path, task: Mapping[str, Any]) -> str:
 def repo_contract_attempt_count(connection, task_id: str, digest: str | None) -> int:
     return int(connection.execute("SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ? AND repo_contract_digest IS ?",
                                   (task_id, digest)).fetchone()[0])
+
+
+def repo_contract_failure_count(connection, task_id: str, digest: str | None) -> int:
+    """Resource handoffs do not consume the task's failed-execution budget."""
+    return int(connection.execute(
+        "SELECT COUNT(*) FROM repo_attempts WHERE repo_task_id = ? "
+        "AND repo_contract_digest IS ? AND repo_status = 'failed' AND repo_evidence_digest IS NOT NULL",
+        (task_id, digest),
+    ).fetchone()[0])

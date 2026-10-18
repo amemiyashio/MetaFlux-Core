@@ -98,6 +98,7 @@ def run_repo_checks(
     *,
     success_conditions: Sequence[str] | None = None,
     repo_base_revision: str | None = None,
+    repo_baseline_inputs: Mapping[str, Any] | None = None,
     repo_environment: RepoEnvironmentSpec | None = None,
     repo_metadata: Mapping[str, Any] | None = None,
 ) -> RepoExecutionResult:
@@ -145,14 +146,21 @@ def run_repo_checks(
                 repo_returncode=None, repo_stdout="",
                 repo_stderr=str(exc), repo_duration_ms=duration_ms, repo_optional=check.repo_optional,
             ))
-    artifacts, measurements = repo_collect_check_records(result.repo_stdout for result in results if result.repo_status == "passed")
     after = repo_snapshot(root_path)
     metadata = dict(repo_metadata or {})
-    metadata.update(repo_collect_check_metadata(result.repo_stdout for result in results if result.repo_status == "passed"))
+    try:
+        artifacts, measurements = repo_collect_check_records(result.repo_stdout for result in results if result.repo_status == "passed")
+        sections = {result.repo_id: repo_collect_check_metadata([result.repo_stdout])
+                    for result in results if result.repo_status == "passed"}
+        metadata["repo_check_metadata"] = {check: values for check, values in sections.items() if values}
+    except ValueError as error:
+        artifacts, measurements = [], []
+        metadata["repo_collection_errors"] = [str(error)]
     metadata["repo_changed_paths"] = repo_task_changed_paths(root_path, repo_base_revision or str(before["repo_head_revision"]))
     bundle = aggregate_repo_evidence(
         results,
         repo_base_revision=repo_base_revision or str(before.get("repo_head_revision")),
+        repo_baseline_inputs=repo_baseline_inputs,
         repo_head_revision=str(after.get("repo_head_revision")),
         repo_content_digest=str(after.get("repo_content_digest")),
         repo_metadata=metadata,
@@ -175,6 +183,7 @@ def execute_repo_leaf(
     *,
     success_conditions: Sequence[str] | None = None,
     repo_base_revision: str | None = None,
+    repo_baseline_inputs: Mapping[str, Any] | None = None,
     repo_environment: RepoEnvironmentSpec | None = None,
 ) -> RepoExecutionResult:
     """Run the shared check/evidence pipeline for an execution leaf."""
@@ -187,6 +196,7 @@ def execute_repo_leaf(
         checks,
         success_conditions=success_conditions,
         repo_base_revision=repo_base_revision,
+        repo_baseline_inputs=repo_baseline_inputs,
         repo_environment=environment,
     )
 
@@ -214,6 +224,7 @@ def execute_repo_attempt(
             claim["repo_task"],
             checks,
             repo_base_revision=claim.get("repo_base_revision"),
+            repo_baseline_inputs=claim.get("repo_baseline_inputs"),
             repo_environment=RepoEnvironmentSpec(claim["repo_shell_profile"], claim["repo_flake_revision"], claim["repo_environment_digest"])
             if all(claim.get(key) for key in ("repo_shell_profile", "repo_flake_revision", "repo_environment_digest")) else None,
         )

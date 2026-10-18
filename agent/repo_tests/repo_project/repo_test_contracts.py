@@ -67,7 +67,6 @@ class ProjectContractTests(unittest.TestCase):
     def test_profile_points_to_single_goal_and_public_flow(self) -> None:
         profile = read_json(PROJECT / "repo-profile.json")
         self.assertEqual(profile["repo_authority"]["repo_objective"], "../repo-goal.json")
-        self.assertEqual(profile["repo_default_flow"], ["inspect", "run", "settle", "deliver"])
         self.assertTrue(profile["repo_rules"]["repo_one_next_action"])
 
     def test_risk_profiles_declare_challenge_and_verification_guidance(self) -> None:

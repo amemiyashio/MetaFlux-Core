@@ -59,6 +59,18 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertIn("repo_project_view", document)
         self.assertEqual(document["repo_next_action"], "run")
         self.assertEqual(document["repo_project_view"]["repo_active_product_tasks"], [])
+        self.assertNotIn("repo_plan", document)
+        self.assertNotIn("repo_scheduler", document)
+        self.assertEqual(document["repo_next_action_args"], document["repo_project_view"]["repo_next_action_args"])
+        self.assertIn("--repo-task-id", document["repo_next_action_args"])
+
+    def test_active_leaf_reports_diagnostics_instead_of_claiming_again(self) -> None:
+        self.configure_delivery()
+        code, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        self.assertEqual(code, 0, claimed)
+        code, view = self.invoke("inspect")
+        self.assertEqual(view["repo_next_action_args"], ["inspect", "--detail"])
+        self.assertEqual(view["repo_project_view"]["repo_active_product_tasks"], ["parent", "leaf"])
 
     def test_failed_acceptance_stays_visible_after_requeue_and_clears_after_recheck(self) -> None:
         self.configure_delivery()
@@ -103,7 +115,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         persisted = load_repo_plan(self.root)["repo_tasks"][0]
         self.assertEqual(persisted["repo_status"], "blocked")
         self.assertIn("JSON", persisted["repo_decomposition_error"])
-        self.assertEqual(self.invoke("inspect")[1]["repo_next_action"], "replan")
+        self.assertEqual(self.invoke("inspect", "--detail")[1]["repo_next_action"], "replan")
         run_planner.return_value = subprocess.CompletedProcess(["planner"], 0, json.dumps({
             "repo_add_tasks": [{"repo_id": "leaf", "repo_title": "Leaf", "repo_parent_task_id": "parent",
                                 "repo_scope": ["runtime/"], "repo_outcome": "checked result", "repo_acceptance": ["check:integrated"]}],
@@ -116,6 +128,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         state = RepoScheduler(self.root).inspect()
         self.assertEqual(state["repo_plan"]["repo_ready_tasks"], ["leaf"])
         self.assertTrue(any(event["repo_event_type"] == "replan-blocked" for event in state["repo_events"]))
+
 
     def test_run_claims_a_leaf_without_legacy_lifecycle_steps(self) -> None:
         code, document = self.invoke(
@@ -146,6 +159,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         task = next(item for item in state["repo_plan"]["repo_tasks"] if item["repo_id"] == "task-w4a16-route")
         self.assertEqual(task["repo_status"], "ready")
         self.assertFalse(any(item["repo_status"] == "active" for item in state["repo_leases"]))
+
 
     @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
     def test_run_resumes_claim_for_execution(self, run_check) -> None:
@@ -350,7 +364,8 @@ class AgentCtlIntegrationTests(unittest.TestCase):
             connection.execute("UPDATE repo_leases SET repo_expires_at = 0")
         code, view = self.invoke("inspect")
         self.assertEqual(code, 0, view)
-        self.assertEqual(next(task["repo_status"] for task in view["repo_plan"]["repo_tasks"] if task["repo_id"] == "task-w4a16-route"), "ready")
+        self.assertNotIn("repo_plan", view)
+        self.assertEqual(next(task["repo_status"] for task in view["repo_project_view"]["repo_leaf_tasks"] if task["repo_task_id"] == "task-w4a16-route"), "ready")
         code, detailed = self.invoke("inspect", "--detail")
         self.assertEqual(code, 0, detailed)
         self.assertEqual(detailed["repo_plan"], detailed["repo_scheduler"]["repo_plan"])
@@ -387,6 +402,7 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         self.assertEqual(parent["repo_acceptance"], ["check:revised"])
         diagnostic = next(event for event in state["repo_events"] if event["repo_event_type"] == "parent-integration-blocked")
         self.assertTrue(Path(diagnostic["repo_payload"]["repo_integration_path"]).is_dir())
+
 
     def test_committed_out_of_scope_changes_fail_challenge(self) -> None:
         self.configure_delivery()

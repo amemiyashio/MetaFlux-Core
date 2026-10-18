@@ -3,22 +3,25 @@
 `repo_agentctl.py` is the single project entrypoint. It owns rehearsal, human admission, and project operations:
 
 ```text
-inspect -> self-check -> human review -> run -> settle -> deliver
-                                           \-> handoff
-                                           \-> replan
+inspect -> admission if needed -> run --repo-execute (leaf)
+                              -> settle -> deliver (parent)
+                              -> handoff / replan (when needed)
 ```
 
 `inspect` reports the project objective, acceptance progress, delivered blocks,
 active or blocked product tasks, and one next project action. `--detail` adds
-scheduler diagnostics. Before admission, the next action is `self-check` or
+scheduler diagnostics and the full plan. Default output includes compact leaf
+summaries and `repo_next_action_args`. Before admission, the next action is `self-check` or
 `review`, while the product task graph and acceptance progress remain visible.
 Each task exposes derived `repo_claimable` and `repo_waiting_on`; a stored
 `ready` task with unfinished dependencies is waiting and cannot be claimed.
 
 `self-check` runs the Nix-bound conformance suite and a recursive fixture
-rehearsal, records the exact report, and stops at `awaiting-human-review`.
-`--full` adds architecture CTest. A new check clears the earlier review before
-execution; failed or changed reports require another check.
+rehearsal and records the exact report. A new Harness version stops at
+`awaiting-human-review`. `--full` adds the independent architecture CTests;
+Python contract, adapter and boundary tests run once in the full Python suite.
+Pending or failed checks block product work. A healthy recheck of identical
+approved Harness/Nix content retains the original exact-report approval.
 
 `review --repo-report PATH --repo-decision approve|reject --repo-reviewer NAME`
 records the explicit human decision for the current passed report. It does not
@@ -46,6 +49,15 @@ not imply that the main branch contains it or that the root goal is accepted.
 
 `handoff` releases an interrupted lease while preserving the worktree, branch,
 attempt, evidence, and event history for the next agent.
+
+The default repair budget is three verified failures per task contract. Ordinary
+handoff, lease expiry and infrastructure interruption do not spend it. Contract
+changes start a new budget; unrelated plan revisions do not.
+Ordinary reclaim preserves the recorded source/dependency baseline and Nix
+environment. After deliberately incorporating a new main or dependencies,
+claim with `run --repo-refresh-baseline`. The baseline is constructed explicitly
+from main and verified dependency commits, excluding the task's own edits.
+Missing dependency provenance blocks recovery instead of hiding differences.
 
 `settle` selects and challenges a candidate group or integrates ordinary child
 tasks into a parent worktree. Parent acceptance checks run in that integration
@@ -99,7 +111,8 @@ existing `review --repo-report EXACT_REPORT --repo-decision approve
 ABS_DIRECTORY --repo-reason PURPOSE` to revoke it. A directory decision can
 extend an already approved current report. The single ignored
 `agent/agent_tmp/harness/repo-admission.json` contains these grants in its
-review; a stale report, changed harness or a new self-check invalidates them.
+review; changed Harness/Nix content invalidates them. Pending or failed health
+checks suspend access; a healthy unchanged recheck retains the original grants.
 Read permission never permits writes,
 and retargeting a symlink does not move a grant. Agents do not approve themselves
 or edit this record to manufacture permissions. Harness worktrees, caches and
@@ -143,8 +156,10 @@ contexts before running commands. Invoke acceptance through `run` or `settle`.
 Successful acceptance tests may emit a JSON object with `repo_metadata` on a
 standalone stdout line. The existing measurement sections `benchmark`,
 `hardware` and `qualification` are collected from selected CTest JUnit output
-and captured command output into the evidence bundle used by leaf and parent
-challenge. A section must be an object; conflicting summaries fail validation.
+and captured command output into `repo_metadata.repo_check_metadata[check_id]`
+in the evidence bundle used by leaf and parent challenge. A section must be an
+object; conflicting summaries within one check fail validation. Dev and Release
+checks retain distinct summaries and raw artifacts.
 Emit one canonical summary per section, with detailed samples nested inside it.
 Failed commands and skipped tests supply no successful measurements. Execution
 identity, changed paths and accepted progress always come from the harness.

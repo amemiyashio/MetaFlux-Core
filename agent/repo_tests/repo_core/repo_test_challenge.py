@@ -28,12 +28,16 @@ def context(*, repo_risk: str = "component", repo_scope: tuple[str, ...] = ("run
 
 
 def repo_evidence(*, repo_status: str = "passed", repo_metadata: dict | None = None, identity: bool = True):
+    metadata = dict(repo_metadata or {})
+    sections = {key: metadata.pop(key) for key in ("benchmark", "hardware", "qualification") if key in metadata}
+    if sections:
+        metadata["repo_check_metadata"] = {"focused": sections}
     return aggregate_repo_evidence(
         (RepoCheckResult("focused", ("python3", "-c", "pass"), repo_status, repo_returncode=0 if repo_status == "passed" else 1),),
         repo_base_revision="base" if identity else None,
         repo_head_revision="head" if identity else None,
         repo_content_digest="repo_digest" if identity else None,
-        repo_metadata=repo_metadata,
+        repo_metadata=metadata,
     )
 
 
@@ -112,10 +116,10 @@ class BoundaryAndRoastTests(unittest.TestCase):
     def test_roast_reads_benchmark_and_hardware_metadata(self) -> None:
         findings = run_repo_roast(
             repo_changed_paths=("runtime/foo.cpp",),
-            repo_metadata={
+            repo_metadata={"repo_check_metadata": {"focused": {
                 "benchmark": {"repo_regression": True},
                 "hardware": {"repo_status": "failed"},
-            },
+            }}},
         )
         self.assertEqual(
             {item.repo_id for item in findings},

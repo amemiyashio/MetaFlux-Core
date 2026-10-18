@@ -36,11 +36,11 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       agent.repo_tests.repo_entry.repo_test_admission)
     string(REPLACE "." "-" test_slug "${test_name}")
     add_test(
-      NAME "metaflux.architecture.${test_slug}"
+      NAME "metaflux.harness.${test_slug}"
       COMMAND "${Python3_EXECUTABLE}" -B -m unittest "${test_name}"
     )
-    set_tests_properties("metaflux.architecture.${test_slug}"
-      PROPERTIES LABELS "architecture" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    set_tests_properties("metaflux.harness.${test_slug}"
+      PROPERTIES LABELS "harness" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   endforeach()
 
   if(NOT EXISTS "${CMAKE_BINARY_DIR}/metaflux-component-graph.json")

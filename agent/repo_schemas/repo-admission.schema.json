@@ -11,7 +11,7 @@
   ],
   "properties": {
     "repo_schema_version": {
-      "const": 1
+      "const": 2
     },
     "repo_report_path": {
       "type": "string",
@@ -34,7 +34,10 @@
           "required": [
             "repo_decision",
             "repo_reviewer",
-            "repo_reviewed_at"
+            "repo_reviewed_at",
+            "repo_harness_digest",
+            "repo_report_path",
+            "repo_report_digest"
           ],
           "properties": {
             "repo_decision": {
@@ -56,13 +59,40 @@
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["repo_path", "repo_access", "repo_reason"],
+                "required": [
+                  "repo_path",
+                  "repo_access",
+                  "repo_reason"
+                ],
                 "properties": {
-                  "repo_path": {"type": "string", "minLength": 1},
-                  "repo_access": {"enum": ["read", "write"]},
-                  "repo_reason": {"type": "string", "minLength": 1}
+                  "repo_path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "repo_access": {
+                    "enum": [
+                      "read",
+                      "write"
+                    ]
+                  },
+                  "repo_reason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
                 }
               }
+            },
+            "repo_harness_digest": {
+              "type": "string",
+              "minLength": 1
+            },
+            "repo_report_path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "repo_report_digest": {
+              "type": "string",
+              "minLength": 1
             }
           }
         }

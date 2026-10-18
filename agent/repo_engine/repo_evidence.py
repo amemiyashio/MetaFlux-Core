@@ -202,6 +202,7 @@ class RepoEvidenceBundle:
     repo_shell_profile: str | None = None
     repo_flake_revision: str | None = None
     repo_environment_digest: str | None = None
+    repo_baseline_inputs: Mapping[str, Any] | None = None
     repo_metadata: Mapping[str, Any] = field(default_factory=dict)
     repo_artifacts: tuple[Mapping[str, Any], ...] = ()
     repo_measurements: tuple[Mapping[str, Any], ...] = ()
@@ -213,7 +214,7 @@ class RepoEvidenceBundle:
             for result in self.repo_results
         )
         bound = self.repo_metadata.get("repo_success_conditions_satisfied")
-        return checks_passed and bound is not False
+        return checks_passed and bound is not False and not self.repo_metadata.get("repo_collection_errors")
 
     @property
     def repo_failed(self) -> bool:
@@ -243,7 +244,7 @@ class RepoEvidenceBundle:
         return replace(self, repo_metadata=repo_metadata)
 
     def _document(self) -> dict[str, Any]:
-        return {
+        document = {
             "repo_results": [result.to_dict() for result in self.repo_results],
             "repo_base_revision": self.repo_base_revision,
             "repo_head_revision": self.repo_head_revision,
@@ -256,6 +257,9 @@ class RepoEvidenceBundle:
             "repo_artifacts": [dict(item) for item in self.repo_artifacts],
             "repo_measurements": [dict(item) for item in self.repo_measurements],
         }
+        if self.repo_baseline_inputs is not None:
+            document["repo_baseline_inputs"] = dict(self.repo_baseline_inputs)
+        return document
 
     def to_dict(self) -> dict[str, Any]:
         document = self._document()
@@ -320,6 +324,7 @@ def aggregate_repo_evidence(
     repo_shell_profile: str | None = None,
     repo_flake_revision: str | None = None,
     repo_environment_digest: str | None = None,
+    repo_baseline_inputs: Mapping[str, Any] | None = None,
     repo_metadata: Mapping[str, Any] | None = None,
     cwd: str | Path | None = None,
     repo_artifacts: Iterable[Mapping[str, Any]] = (),
@@ -340,6 +345,7 @@ def aggregate_repo_evidence(
         repo_shell_profile=repo_shell_profile,
         repo_flake_revision=repo_flake_revision,
         repo_environment_digest=repo_environment_digest,
+        repo_baseline_inputs=repo_baseline_inputs,
         repo_metadata=dict(repo_metadata or {}),
         repo_artifacts=tuple(repo_artifacts),
         repo_measurements=tuple(repo_measurements),
@@ -360,6 +366,7 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         "repo_shell_profile",
         "repo_flake_revision",
         "repo_environment_digest",
+        "repo_baseline_inputs",
         "repo_metadata",
         "repo_digest",
         "repo_passed",
@@ -368,7 +375,7 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise ValueError("persisted repo_evidence contains unknown fields: " + ", ".join(str(item) for item in unknown))
-    missing = sorted((allowed - {"repo_digest"}) - set(value))
+    missing = sorted((allowed - {"repo_digest", "repo_baseline_inputs"}) - set(value))
     if missing:
         raise ValueError("persisted repo_evidence is missing fields: " + ", ".join(missing))
     raw_results = value.get("repo_results")
@@ -441,6 +448,7 @@ def repo_evidence_from_dict(value: Mapping[str, Any]) -> RepoEvidenceBundle:
         repo_shell_profile=value.get("repo_shell_profile"),
         repo_flake_revision=value.get("repo_flake_revision"),
         repo_environment_digest=value.get("repo_environment_digest"),
+        repo_baseline_inputs=value.get("repo_baseline_inputs"),
         repo_metadata=repo_metadata,
         repo_artifacts=value["repo_artifacts"],
         repo_measurements=value["repo_measurements"],

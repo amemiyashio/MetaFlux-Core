@@ -60,6 +60,8 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
     print(f"repo_status: {document.get('repo_status', 'unknown')}")
     if document.get("repo_next_action"):
         print(f"next: {document['repo_next_action']}")
+    if document.get("repo_next_action_args"):
+        print("command: " + shlex.join(document["repo_next_action_args"]))
     if document.get("repo_message"):
         print(document["repo_message"])
     for item in document.get("repo_blockers", []):
@@ -88,14 +90,19 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
     latest_checked = {}
     for attempt in scheduler_view["repo_attempts"]:
-        if attempt.get("repo_evidence_digest"):
-            latest_checked.setdefault(attempt["repo_task_id"], attempt)
+        latest_checked.setdefault(attempt["repo_task_id"], attempt)
     blockers = []
     for task in tasks:
         attempt = latest_checked.get(task["repo_id"])
         if (not attempt or task.get("repo_candidate_group_id") or task.get("repo_status") == "delivered"
-                or attempt.get("repo_acceptance_passed") or not attempt.get("repo_blocking_findings")
+                or attempt.get("repo_acceptance_passed")
                 or attempt.get("repo_contract_digest") != repo_task_contract_digest(root, task)):
+            continue
+        if not attempt.get("repo_evidence_digest"):
+            if attempt.get("repo_interruption_reason"):
+                blockers.append(f"{task['repo_id']}: {attempt['repo_interruption_reason']}")
+            continue
+        if not attempt.get("repo_blocking_findings"):
             continue
         try:
             evidence_path = (Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json").resolve().relative_to(root.resolve())
@@ -116,9 +123,9 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     elif awaiting_delivery:
         next_action = "deliver"
     elif blocked:
-        next_action = "handoff"
+        next_action = "inspect"
     elif active:
-        next_action = "run"
+        next_action = "inspect"
     else:
         next_action = "inspect"
     objective = load_repo_goal_objective(root)
@@ -140,7 +147,6 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
             "repo_blockers": blockers,
             "repo_next_project_action": next_action,
         },
-        "repo_plan": plan_view,
         "repo_message": "Project view.",
     }
     admission = inspect_repo_admission(root)
@@ -149,7 +155,40 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         result["repo_next_action"] = admission["repo_next_action"]
         result["repo_project_view"]["repo_next_project_action"] = admission["repo_next_action"]
     if detail:
+        result["repo_plan"] = plan_view
         result["repo_scheduler"] = scheduler_view
+    action_args = [result["repo_next_action"]]
+    if next_action == "run" and ready:
+        action_args += ["--repo-task-id", ready[0]]
+        selected = next(task for task in tasks if task["repo_id"] == ready[0])
+        for capability in selected.get("repo_required_capabilities", []):
+            action_args += ["--repo-capability", capability]
+        prior = latest_checked.get(ready[0])
+        if prior and prior.get("repo_status") in {"failed", "interrupted"} and not prior.get("repo_baseline_inputs"):
+            action_args += ["--repo-refresh-baseline"]
+    elif next_action == "replan":
+        action_args += ["--repo-parent-task-id", decomposition_required[0]]
+        result["repo_message"] = "Decomposition requires --repo-patch or --repo-decompose-command."
+    elif next_action == "settle":
+        parent = next(task for task in tasks if task["repo_task_kind"] == "coordination" and task["repo_status"] == "checking")
+        action_args += ["--repo-parent-task-id", parent["repo_id"]]
+    elif next_action == "deliver":
+        parent = next(task for task in roots if task["repo_status"] == "delivered" and task["repo_id"] not in delivered)
+        action_args += ["--repo-parent-task-id", parent["repo_id"]]
+    elif next_action == "inspect" and (blocked or active):
+        action_args += ["--detail"]
+    if admission["repo_gate_status"] != "approved":
+        action_args = [admission["repo_next_action"]]
+        if admission["repo_next_action"] == "review":
+            action_args += ["--repo-report", admission["repo_report_path"]]
+    result["repo_next_action_args"] = action_args
+    result["repo_project_view"]["repo_next_action_args"] = action_args
+    result["repo_project_view"]["repo_leaf_tasks"] = [
+        {"repo_task_id": task["repo_id"], "repo_status": task["repo_status"],
+         "repo_validation_revision": task.get("repo_validation_revision"),
+         "repo_commit": latest_checked.get(task["repo_id"], {}).get("repo_commit")}
+        for task in tasks if task["repo_task_kind"] == "execution"
+    ]
     return result
 
 
@@ -160,12 +199,14 @@ def _cmd_run(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     adapter = args.repo_adapter or "generic"
     session = args.repo_session_id or agent_id
     if args.repo_lease_id:
+        if args.repo_refresh_baseline:
+            raise RepoHarnessError("handoff the active lease before requesting a baseline refresh")
         claim = scheduler.resume(repo_agent_id=agent_id, repo_lease_id=args.repo_lease_id)
     else:
         scheduler.register(repo_agent_id=agent_id, repo_adapter=adapter, repo_session_id=session, repo_capabilities=args.repo_capability)
-        claim = scheduler.claim(repo_agent_id=agent_id, repo_task_id=args.repo_task_id)
+        claim = scheduler.claim(repo_agent_id=agent_id, repo_task_id=args.repo_task_id, repo_refresh_baseline=args.repo_refresh_baseline)
     if claim.get("repo_status") == "blocked":
-        return {"repo_status": "blocked", "repo_project_action": "run", "repo_scheduler": claim, "repo_blockers": [claim.get("repo_blocker", "attempt limit reached")]}
+        return {"repo_status": "blocked", "repo_project_action": "run", "repo_scheduler": claim, "repo_blockers": [claim.get("repo_blocker", "failed-execution budget reached")]}
     result: dict[str, Any] = {"repo_status": "implementing", "repo_project_action": "run", "repo_scheduler": claim}
     if not args.repo_execute:
         return result
@@ -349,6 +390,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--repo-session-id")
     run.add_argument("--repo-task-id")
     run.add_argument("--repo-lease-id", help="resume an existing claim for this agent")
+    run.add_argument("--repo-refresh-baseline", action="store_true", help="explicitly rebuild a handed-off task baseline from current main and verified dependencies")
     run.add_argument("--repo-capability", action="append", default=[])
     run.add_argument("--repo-execute", action="store_true", help="execute the task's Nix-bound repo_checks after claiming it")
     run.add_argument("--repo-check", action="append", default=[], help="override task checks with ID:command or JSON check object")
@@ -412,14 +454,17 @@ def repo_main(argv: list[str] | None = None) -> int:
         with repo_task_lock(root) if mutating and args.command == "deliver" else nullcontext():
             document = commands[args.command]()
             if mutating and args.command != "self-check":
-                document["repo_next_action"] = _cmd_inspect(root)["repo_next_action"]
+                view = _cmd_inspect(root)
+                document["repo_next_action"] = view["repo_next_action"]
+                document["repo_next_action_args"] = view["repo_next_action_args"]
+                document["repo_project_view"] = view["repo_project_view"]
     except RepoAdmissionError as error:
         gate = inspect_repo_admission(root)
         _emit({"repo_status": "blocked", "repo_next_action": gate["repo_next_action"],
                "repo_admission": gate, "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     except (RepoHarnessError, RepoPlanError, RepoSchedulerError, RepoEnvironmentError, RepoLockError, OSError, ValueError, json.JSONDecodeError) as error:
-        _emit({"repo_status": "blocked", "repo_next_action": "self-check" if args.command == "self-check" else "handoff", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
+        _emit({"repo_status": "blocked", "repo_next_action": "self-check" if args.command == "self-check" else "inspect", "repo_blockers": [str(error)], "repo_findings": []}, args.json_mode)
         return 2
     _emit(document, args.json_mode)
     return 2 if args.command == "self-check" and document["repo_status"] != "passed" else 0
