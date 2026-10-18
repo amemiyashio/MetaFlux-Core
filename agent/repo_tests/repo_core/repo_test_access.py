@@ -150,8 +150,15 @@ class RepoAccessTests(unittest.TestCase):
                     repo_reviewer="fixture human", repo_paths=(str(self.external),), repo_reason=reason)
         self.approve("read")
         record_repo_self_check(self.root, self.report)
+        self.assertEqual(repo_access_path(self.external), self.external)
+        record_repo_self_check(self.root, self.report.parent / "pending-report.json")
         with self.assertRaises(RepoWriteBoundaryError):
             repo_access_path(self.external)
+        repo_fixture_self_check(self.root, approve=False, status="failed")
+        with self.assertRaises(RepoWriteBoundaryError):
+            repo_access_path(self.external)
+        repo_fixture_self_check(self.root, approve=False)
+        self.assertEqual(repo_access_path(self.external), self.external)
 
     def test_harness_change_revokes_directory_access(self):
         self.approve("write")
