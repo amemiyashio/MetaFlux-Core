@@ -450,6 +450,107 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(second_c["repo_flake_revision"], new_main)
         self.assertTrue(second_c["repo_environment_digest"])
 
+    @patch("agent.repo_engine.repo_executor.run_repo_in_environment")
+    def test_consecutive_reclaim_with_child_edits_preserves_reconstructed_baseline_and_diff(self, run_check) -> None:
+        run_check.return_value = subprocess.CompletedProcess(["python3"], 0, "ok\n", "")
+        # Initial claim -> merges 2 accepted dependencies
+        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
+        ws_c = Path(first_c["repo_workspace_path"])
+        # Commit own implementation
+        (ws_c / "rocm").mkdir(parents=True, exist_ok=True)
+        (ws_c / "rocm" / "child_c.txt").write_text("child_c implementation\n", encoding="utf-8")
+        subprocess.run(["git", "add", "rocm/child_c.txt"], cwd=ws_c, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: child_c"], cwd=ws_c, check=True)
+
+        # Main advances, downstream merges new main
+        probe = self.root / "probe.txt"
+        probe.write_text("advanced root\n", encoding="utf-8")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
+        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=ws_c, check=True)
+
+        # 1st handoff/reclaim -> reconstructs baseline
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
+        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+        self.assertEqual(second_c["repo_attempt_number"], 2)
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
+        self.assertEqual(second_c["repo_flake_revision"], new_main)
+        self.assertTrue(second_c["repo_environment_digest"])
+        diff1 = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
+        self.assertEqual(diff1, ["rocm/child_c.txt"])
+
+        # 2nd ordinary handoff/reclaim
+        self.scheduler.handoff(repo_agent_id="agent-gpu-2", repo_lease_id=second_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-3", repo_adapter="codex", repo_session_id="session-gpu-3", repo_capabilities=["gpu"])
+        third_c = self.scheduler.claim(repo_agent_id="agent-gpu-3", repo_task_id="child-c")
+        self.assertEqual(third_c["repo_attempt_number"], 3)
+        task_state = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-c")
+        self.assertEqual(task_state["repo_status"], "implementing")
+        self.assertEqual(third_c["repo_base_revision"], second_c["repo_base_revision"])
+        self.assertEqual(third_c["repo_shell_profile"], "rocm")
+        self.assertEqual(third_c["repo_flake_revision"], second_c["repo_flake_revision"])
+        self.assertEqual(third_c["repo_environment_digest"], second_c["repo_environment_digest"])
+        diff2 = subprocess.check_output(["git", "diff", "--name-only", third_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip().splitlines()
+        self.assertEqual(diff2, ["rocm/child_c.txt"])
+
+        # Out-of-scope edit after 2nd reclaim intercepted by challenge
+        (ws_c / "compiler").mkdir(parents=True, exist_ok=True)
+        (ws_c / "compiler" / "out_of_scope.txt").write_text("out of scope\n", encoding="utf-8")
+        subprocess.run(["git", "add", "compiler/out_of_scope.txt"], cwd=ws_c, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: out of scope edit"], cwd=ws_c, check=True)
+
+        execution = execute_repo_attempt(
+            self.scheduler,
+            third_c,
+            repo_agent_id="agent-gpu-3",
+            checks=(RepoCheckSpec("check-c", ("python3", "-c", "pass")),),
+        )
+        self.assertNotEqual(execution.repo_challenge.repo_decision, "pass")
+        boundary_findings = [f for f in execution.repo_challenge.repo_findings if f.repo_id.startswith("MF-BOUNDARY")]
+        self.assertTrue(len(boundary_findings) > 0)
+        self.assertEqual(boundary_findings[0].repo_severity, "blocking")
+        self.assertNotEqual(execution.repo_status, "delivered")
+
+    def test_consecutive_reclaim_without_child_edits_preserves_reconstructed_baseline_and_empty_diff(self) -> None:
+        # Initial claim -> merges 2 accepted dependencies, no child edits
+        first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
+        ws_c = Path(first_c["repo_workspace_path"])
+
+        # Main advances, downstream merges new main
+        probe = self.root / "probe.txt"
+        probe.write_text("advanced root\n", encoding="utf-8")
+        subprocess.run(["git", "add", "probe.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: advance root"], cwd=self.root, check=True)
+        new_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        subprocess.run(["git", "merge", "--no-ff", "--no-edit", new_main], cwd=ws_c, check=True)
+
+        # 1st handoff/reclaim -> reconstructs baseline
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=first_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-2", repo_adapter="codex", repo_session_id="session-gpu-2", repo_capabilities=["gpu"])
+        second_c = self.scheduler.claim(repo_agent_id="agent-gpu-2", repo_task_id="child-c")
+        self.assertEqual(second_c["repo_attempt_number"], 2)
+        self.assertEqual(second_c["repo_shell_profile"], "rocm")
+        self.assertEqual(second_c["repo_flake_revision"], new_main)
+        self.assertTrue(second_c["repo_environment_digest"])
+        diff1 = subprocess.check_output(["git", "diff", "--name-only", second_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
+        self.assertEqual(diff1, "")
+
+        # 2nd ordinary handoff/reclaim
+        self.scheduler.handoff(repo_agent_id="agent-gpu-2", repo_lease_id=second_c["repo_lease_id"], repo_reason="interrupted")
+        self.scheduler.register(repo_agent_id="agent-gpu-3", repo_adapter="codex", repo_session_id="session-gpu-3", repo_capabilities=["gpu"])
+        third_c = self.scheduler.claim(repo_agent_id="agent-gpu-3", repo_task_id="child-c")
+        self.assertEqual(third_c["repo_attempt_number"], 3)
+        task_state = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-c")
+        self.assertEqual(task_state["repo_status"], "implementing")
+        self.assertEqual(third_c["repo_base_revision"], second_c["repo_base_revision"])
+        self.assertEqual(third_c["repo_shell_profile"], "rocm")
+        self.assertEqual(third_c["repo_flake_revision"], second_c["repo_flake_revision"])
+        self.assertEqual(third_c["repo_environment_digest"], second_c["repo_environment_digest"])
+        diff2 = subprocess.check_output(["git", "diff", "--name-only", third_c["repo_base_revision"], "HEAD"], cwd=ws_c, text=True).strip()
+        self.assertEqual(diff2, "")
+
     def test_rebase_without_dependency_provenance_explicitly_blocked(self) -> None:
         first_c, commit_a, commit_b = self._deliver_upstream_tasks_and_setup_child()
         ws_c = Path(first_c["repo_workspace_path"])
