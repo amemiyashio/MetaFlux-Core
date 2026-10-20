@@ -342,7 +342,70 @@ class RepoServingMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "old contract"):
             self.validate()
 
+    def test_boundary_production_lds_validation(self):
+        self.policy["repo_required_kinds"] = ["quality", "performance", "boundary"]
+        self.policy["repo_require_production_lds_regression"] = True
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding["repo_policy_digest"] = repo_policy_digest(self.policy)
+        self.raw.update(self.binding)
+        self.measurement.update(self.binding)
+        for identity in [r["repo_id"] for r in self.artifacts if r["repo_role"] == "performance-log"]:
+            self.change_log(identity, **self.binding)
+
+
+        base_boundary = [
+            {"repo_case": "unaligned-k", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "bad k", "repo_actual_reason": "bad k"},
+            {"repo_case": "unaligned-n", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "bad n", "repo_actual_reason": "bad n"},
+            {"repo_case": "batch-3d", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "batch", "repo_actual_reason": "batch"},
+            {"repo_case": "batch-4d", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "batch", "repo_actual_reason": "batch"},
+            {"repo_case": "activation-type", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "type", "repo_actual_reason": "type"},
+            {"repo_case": "activation-stride", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "stride", "repo_actual_reason": "stride"},
+            {"repo_case": "output-stride", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "stride", "repo_actual_reason": "stride"},
+            {"repo_case": "zero-rows", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "zero", "repo_actual_reason": "zero"},
+        ]
+
+        # 1. Missing production-lds-zero case when required
+        self.raw["repo_observations"]["boundary"] = copy.deepcopy(base_boundary)
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary coverage is incomplete"):
+            self.validate()
+
+        # 2. Failed legal control (repo_control_accepted = False)
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": False, "repo_rejected": True, "repo_expected_reason": "zero-lds", "repo_actual_reason": "zero-lds"}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary test lacks an accepted legal control"):
+            self.validate()
+
+        # 3. Fabricated assertion / did not reject (repo_rejected = False)
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": True, "repo_rejected": False, "repo_expected_reason": "zero-lds", "repo_actual_reason": "zero-lds"}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary test lacks an accepted legal control"):
+            self.validate()
+
+        # 4. Wrong rejection branch (repo_expected_reason != repo_actual_reason)
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "zero-lds", "repo_actual_reason": "unaligned-k"}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary rejection hit the wrong branch"):
+            self.validate()
+
+        # 4b. Both reasons equal but wrong branch for production-lds-zero (e.g. unaligned-k)
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "unaligned-k", "repo_actual_reason": "unaligned-k"}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary rejection hit the wrong branch"):
+            self.validate()
+
+        # 5. Missing or empty expected reason
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "", "repo_actual_reason": ""}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        with self.assertRaisesRegex(RepoMeasurementError, "boundary rejection hit the wrong branch"):
+            self.validate()
+
+        # 6. Valid production-lds-zero passes validation
+        lds_row = {"repo_case": "production-lds-zero", "repo_control_accepted": True, "repo_rejected": True, "repo_expected_reason": "zero-lds", "repo_actual_reason": "zero-lds"}
+        self.raw["repo_observations"]["boundary"] = base_boundary + [lds_row]
+        self.assertIsNotNone(self.validate())
+
     def test_inherited_baseline_survives_source_worktree_cleanup(self):
+
         self.validate()
         repo_accept_serving_baseline(self.root, self.artifacts, [self.measurement], "fixture-run")
         consumer = self.root / "consumer"

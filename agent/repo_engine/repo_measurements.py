@@ -960,12 +960,17 @@ def _validate_single_run(
     if "boundary" in kinds:
         rows = kinds["boundary"]
         required = {"unaligned-k", "unaligned-n", "batch-3d", "batch-4d", "activation-type", "activation-stride", "output-stride", "zero-rows"}
+        if policy.get("repo_require_production_lds_regression"):
+            required.add("production-lds-zero")
         _require(required <= {row.get("repo_case") for row in rows}, "boundary coverage is incomplete")
         for row in rows:
             _require(row.get("repo_control_accepted") is True and row.get("repo_rejected") is True,
                      "boundary test lacks an accepted legal control")
             _require(bool(row.get("repo_expected_reason")) and row["repo_expected_reason"] == row.get("repo_actual_reason"),
                      "boundary rejection hit the wrong branch")
+            if row.get("repo_case") == "production-lds-zero":
+                _require(row.get("repo_expected_reason") == "zero-lds",
+                         "boundary rejection hit the wrong branch")
     if "scaling" in kinds:
         rows = kinds["scaling"]
         _require({"zero", "tiny", "half-max", "huge", "nan", "inf"} <= {row.get("repo_case") for row in rows}, "scaling coverage is incomplete")

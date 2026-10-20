@@ -107,7 +107,7 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         old_revision = int(plan.get("repo_plan_revision", 1))
         affected = {
             item.get("repo_id") for item in patch.repo_update_tasks
-            if any(key in item for key in ("repo_validation_revision", "repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id"))
+            if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id"))
         }
         tasks = {task["repo_id"]: task for task in plan["repo_tasks"]}
         # Checked downstream outputs embed the old prerequisite commits.
@@ -140,7 +140,7 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         for task_id in affected:
             if not task_id:
                 continue
-            connection.execute("UPDATE repo_attempts SET repo_evidence_digest = NULL, repo_acceptance_passed = 0, repo_candidate_status = CASE WHEN repo_candidate_status = 'selected' THEN 'discarded' ELSE repo_candidate_status END, repo_status = CASE WHEN repo_status = 'interrupted' THEN 'abandoned' ELSE repo_status END WHERE repo_task_id = ?", (task_id,))
+            connection.execute("UPDATE repo_attempts SET repo_evidence_digest = NULL, repo_acceptance_passed = 0, repo_candidate_status = CASE WHEN repo_candidate_status = 'selected' THEN 'discarded' ELSE repo_candidate_status END, repo_status = CASE WHEN repo_status = 'interrupted' THEN 'abandoned' ELSE repo_status END WHERE repo_task_id = ? AND repo_status != 'failed'", (task_id,))
             scheduler._event(connection, "evidence-invalidated", {"repo_reason": "replan", "repo_plan_revision": plan.get("repo_plan_revision")}, task_id=str(task_id))
         save_repo_plan(scheduler.root, plan)
         # The validated edit cannot change a leased task's contract. Rebind

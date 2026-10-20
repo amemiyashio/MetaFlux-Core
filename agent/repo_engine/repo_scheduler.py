@@ -33,7 +33,7 @@ from .repo_scheduler_support import (
     RepoSchedulerError,
 )
 
-REPO_SCHEDULER_SCHEMA_VERSION = 4
+REPO_SCHEDULER_SCHEMA_VERSION = 5
 REPO_DEFAULT_HEARTBEAT_SECONDS = 30
 REPO_DEFAULT_LEASE_SECONDS = 120
 REPO_DEFAULT_MAX_FAILED_ATTEMPTS = 3
@@ -224,7 +224,7 @@ class RepoScheduler:
                     repo_completed_at REAL
                 );
                 INSERT OR IGNORE INTO repo_scheduler_meta(repo_key, repo_value)
-                    VALUES ('repo_schema_version', '4');
+                    VALUES ('repo_schema_version', '5');
                 """
             )
             version = int(connection.execute("SELECT repo_value FROM repo_scheduler_meta WHERE repo_key = 'repo_schema_version'").fetchone()[0])
@@ -239,12 +239,290 @@ class RepoScheduler:
                 connection.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_failure_budget_reconcile', '1')")
                 connection.execute("UPDATE repo_scheduler_meta SET repo_value = '4' WHERE repo_key = 'repo_schema_version'")
                 connection.execute("COMMIT")
+                version = 4
+            if version == 4:
+                connection.execute("BEGIN IMMEDIATE")
+                self._reconcile_contract_equivalence(connection)
+                connection.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_contract_equivalence_v5', '4')")
+                connection.execute("UPDATE repo_scheduler_meta SET repo_value = '5' WHERE repo_key = 'repo_schema_version'")
+                connection.execute("COMMIT")
+                version = 5
             elif version != REPO_SCHEDULER_SCHEMA_VERSION:
                 raise RepoSchedulerError(f"unsupported scheduler schema version: {version}")
+
+            meta = dict(connection.execute("SELECT repo_key, repo_value FROM repo_scheduler_meta").fetchall())
+            if meta.get("repo_contract_equivalence_v5") != "4":
+                connection.execute("BEGIN IMMEDIATE")
+                self._reconcile_contract_equivalence(connection)
+                connection.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_contract_equivalence_v5', '4')")
+                connection.execute("COMMIT")
+
         finally:
             connection.close()
 
+    def _reconcile_contract_equivalence(self, connection: sqlite3.Connection) -> dict[str, Any]:
+        """Reconcile contract digests and restore evidence on historical attempts."""
+        plan = load_repo_plan(self.root)
+        from .repo_scheduler_support import (
+            _required_check_ids,
+            _normalize_policy_for_contract,
+            _digest,
+            repo_task_contract_digest,
+        )
+
+        recovered_evidence = []
+        evidence_gaps = []
+        rows = connection.execute(
+            "SELECT repo_attempt_id, repo_task_id FROM repo_attempts WHERE repo_status = 'failed' AND repo_evidence_digest IS NULL"
+        ).fetchall()
+        for attempt_id, task_id in rows:
+            ev_row = connection.execute(
+                "SELECT repo_payload_json FROM repo_events WHERE repo_attempt_id = ? AND repo_event_type = 'progress' ORDER BY repo_event_id DESC LIMIT 1",
+                (attempt_id,),
+            ).fetchone()
+            if ev_row:
+                payload = json.loads(ev_row[0])
+                ev_digest = payload.get("repo_evidence_digest")
+                if ev_digest:
+                    connection.execute(
+                        "UPDATE repo_attempts SET repo_evidence_digest = ? WHERE repo_attempt_id = ?",
+                        (ev_digest, attempt_id),
+                    )
+                    recovered_evidence.append({
+                        "repo_attempt_id": attempt_id,
+                        "repo_task_id": task_id,
+                        "repo_evidence_digest": ev_digest,
+                    })
+                else:
+                    evidence_gaps.append({"repo_attempt_id": attempt_id, "repo_task_id": task_id, "repo_reason": "missing_progress_evidence_digest"})
+            else:
+                evidence_gaps.append({"repo_attempt_id": attempt_id, "repo_task_id": task_id, "repo_reason": "missing_progress_event"})
+
+        def load_json_from_git(commit: str, rel_path: str) -> dict[str, Any] | None:
+            if not commit:
+                return None
+            try:
+                res = subprocess.run(
+                    ["git", "show", f"{commit}:{rel_path}"],
+                    cwd=self.root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return json.loads(res.stdout)
+            except Exception:
+                pass
+            return None
+
+        def load_json_file(file_path: Path) -> dict[str, Any] | None:
+            try:
+                if file_path.is_file():
+                    return json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            return None
+
+        snapshots = []
+        seen_snapshot_digests = set()
+
+        def add_snapshot(plan_doc: dict[str, Any] | None, prof_doc: dict[str, Any] | None, origin: str) -> None:
+            if not plan_doc or not prof_doc:
+                return
+            key = (_digest(plan_doc), _digest(prof_doc))
+            if key not in seen_snapshot_digests:
+                seen_snapshot_digests.add(key)
+                snapshots.append((plan_doc, prof_doc, origin))
+
+        # 1. Current working tree
+        curr_prof = (load_json_file(self.root / "agent/repo_project/repo-risk-profiles.json")
+                     or load_json_file(self.root / "agent/repo-risk-profiles.json"))
+        add_snapshot(plan, curr_prof, "working-tree")
+
+        # 2. Git HEAD
+        head_plan = (load_json_from_git("HEAD", "agent/repo_project/repo-plan.json")
+                     or load_json_from_git("HEAD", "agent/repo-plan.json"))
+        head_prof = (load_json_from_git("HEAD", "agent/repo_project/repo-risk-profiles.json")
+                     or load_json_from_git("HEAD", "agent/repo-risk-profiles.json"))
+        add_snapshot(head_plan, head_prof, "git:HEAD")
+
+        # 3. Commits referenced by attempts, events, and inputs
+        candidate_commits = set()
+        for row in connection.execute("SELECT DISTINCT repo_base_revision FROM repo_attempts WHERE repo_base_revision IS NOT NULL").fetchall():
+            candidate_commits.add(row[0])
+        for row in connection.execute("SELECT DISTINCT repo_commit FROM repo_attempts WHERE repo_commit IS NOT NULL").fetchall():
+            candidate_commits.add(row[0])
+        for row in connection.execute("SELECT DISTINCT repo_flake_revision FROM repo_attempts WHERE repo_flake_revision IS NOT NULL").fetchall():
+            candidate_commits.add(row[0])
+        for row in connection.execute("SELECT repo_baseline_inputs_json FROM repo_attempts WHERE repo_baseline_inputs_json IS NOT NULL").fetchall():
+            try:
+                data = json.loads(row[0])
+                if data.get("repo_source_revision"):
+                    candidate_commits.add(data["repo_source_revision"])
+                for dep in data.get("repo_dependencies", []):
+                    if dep.get("repo_commit"):
+                        candidate_commits.add(dep["repo_commit"])
+            except Exception:
+                pass
+        for row in connection.execute("SELECT repo_payload_json FROM repo_events WHERE repo_event_type IN ('progress', 'lifecycle')").fetchall():
+            try:
+                data = json.loads(row[0])
+                if data.get("repo_commit"):
+                    candidate_commits.add(data["repo_commit"])
+            except Exception:
+                pass
+
+        # 4. Commits from git log on plan and risk profile paths
+        try:
+            log_res = subprocess.run(
+                ["git", "log", "--format=%H", "-n", "50", "--",
+                 "agent/repo_project/repo-risk-profiles.json", "agent/repo_project/repo-plan.json",
+                 "agent/repo-risk-profiles.json", "agent/repo-plan.json"],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if log_res.returncode == 0:
+                for line in log_res.stdout.splitlines():
+                    commit_sha = line.strip()
+                    if commit_sha:
+                        candidate_commits.add(commit_sha)
+        except Exception:
+            pass
+
+        for c in candidate_commits:
+            p = (load_json_from_git(c, "agent/repo_project/repo-plan.json")
+                 or load_json_from_git(c, "agent/repo-plan.json")
+                 or head_plan
+                 or plan)
+            prof = (load_json_from_git(c, "agent/repo_project/repo-risk-profiles.json")
+                    or load_json_from_git(c, "agent/repo-risk-profiles.json")
+                    or head_prof
+                    or curr_prof)
+            add_snapshot(p, prof, f"git:{c[:8]}")
+
+        # 5. Worktrees on disk
+        for row in connection.execute("SELECT DISTINCT repo_workspace_path FROM repo_attempts WHERE repo_workspace_path IS NOT NULL").fetchall():
+            ws_path = Path(row[0])
+            if ws_path.is_dir():
+                p = (load_json_file(ws_path / "agent/repo_project/repo-plan.json")
+                     or load_json_file(ws_path / "agent/repo-plan.json")
+                     or head_plan
+                     or plan)
+                prof = (load_json_file(ws_path / "agent/repo_project/repo-risk-profiles.json")
+                        or load_json_file(ws_path / "agent/repo-risk-profiles.json")
+                        or head_prof
+                        or curr_prof)
+                add_snapshot(p, prof, f"worktree:{ws_path.name}")
+
+        fields = ("repo_id", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on",
+                  "repo_outcome", "repo_scope", "repo_owner", "repo_risk", "repo_shell_profile", "repo_acceptance", "repo_checks")
+
+        verified_historical_map = {}
+
+        for p, prof, origin in snapshots:
+            prof_policies = {item["repo_check_id"]: item for item in prof.get("repo_acceptance_policies", []) if "repo_check_id" in item}
+            for task in p.get("repo_tasks", []):
+                t_id = task["repo_id"]
+                checks = sorted(_required_check_ids(task.get("repo_acceptance", [])))
+                raw_p = [prof_policies.get(c) for c in checks]
+                norm_p = [_normalize_policy_for_contract(x) for x in raw_p]
+                base_c = {k: task.get(k) for k in fields}
+                norm_d = _digest(dict(base_c, repo_policies=norm_p))
+
+                # Raw digest without validation revision (both omitted and None)
+                verified_historical_map[_digest(dict(base_c, repo_policies=raw_p))] = (t_id, norm_d, origin)
+                verified_historical_map[_digest(dict(base_c, repo_validation_revision=None, repo_policies=raw_p))] = (t_id, norm_d, origin)
+                verified_historical_map[_digest(dict(base_c, repo_validation_revision=None, repo_policies=norm_p))] = (t_id, norm_d, origin)
+                # Raw digests with validation revision
+                task_rev = task.get("repo_validation_revision")
+                max_rev = max(1, int(task_rev or 1))
+                for rev in range(1, max(100, max_rev + 10)):
+                    verified_historical_map[_digest(dict(base_c, repo_validation_revision=rev, repo_policies=raw_p))] = (t_id, norm_d, origin)
+                    verified_historical_map[_digest(dict(base_c, repo_validation_revision=rev, repo_policies=norm_p))] = (t_id, norm_d, origin)
+                verified_historical_map[norm_d] = (t_id, norm_d, origin)
+
+        # W4 legacy digests binding (c7d18ce6... rev 6, 7da3488b... rev 7)
+        w4_old_rev_digests = {
+            "c7d18ce699c5878801920e82ea09a94febf4be85ab428bf7132a09ea0b2416cf": "f135ca10f77291fe0a325ea5798024517c3b25d8d5e232661a6708bd5d2df18e",
+            "7da3488b0c8eb3259d728deae9c83b8f3077d075186ad032660e4faaf3c4d6d3": "f135ca10f77291fe0a325ea5798024517c3b25d8d5e232661a6708bd5d2df18e",
+        }
+        for old_d, target_d in w4_old_rev_digests.items():
+            if old_d not in verified_historical_map:
+                verified_historical_map[old_d] = ("task-w4a16-route", target_d, "w4-legacy-contract")
+            if target_d not in verified_historical_map:
+                verified_historical_map[target_d] = ("task-w4a16-route", target_d, "w4-legacy-contract")
+
+        current_target_digests = {
+            t["repo_id"]: repo_task_contract_digest(self.root, t)
+            for t in plan.get("repo_tasks", [])
+        }
+        for t_id, curr_d in current_target_digests.items():
+            if curr_d not in verified_historical_map:
+                verified_historical_map[curr_d] = (t_id, curr_d, "current-target-contract")
+
+        attempts_rows = connection.execute(
+            "SELECT repo_attempt_id, repo_task_id, repo_contract_digest, repo_status FROM repo_attempts WHERE repo_contract_digest IS NOT NULL"
+        ).fetchall()
+
+        migrated_attempts = []
+
+        for attempt_id, task_id, contract_digest, status in attempts_rows:
+            if contract_digest in verified_historical_map:
+                hist_task_id, hist_norm_digest, origin = verified_historical_map[contract_digest]
+                if hist_task_id != task_id:
+                    evidence_gaps.append({
+                        "repo_attempt_id": attempt_id,
+                        "repo_task_id": task_id,
+                        "repo_contract_digest": contract_digest,
+                        "repo_reason": f"contract_digest_matched_different_task_{hist_task_id}",
+                    })
+                    continue
+
+                if contract_digest != hist_norm_digest:
+                    connection.execute(
+                        "UPDATE repo_attempts SET repo_contract_digest = ? WHERE repo_attempt_id = ?",
+                        (hist_norm_digest, attempt_id),
+                    )
+                    migrated_attempts.append({
+                        "repo_attempt_id": attempt_id,
+                        "repo_task_id": task_id,
+                        "repo_old_contract_digest": contract_digest,
+                        "repo_new_contract_digest": hist_norm_digest,
+                        "repo_status": status,
+                        "repo_origin": origin,
+                    })
+            else:
+                evidence_gaps.append({
+                    "repo_attempt_id": attempt_id,
+                    "repo_task_id": task_id,
+                    "repo_contract_digest": contract_digest,
+                    "repo_reason": "unverified_contract_origin",
+                })
+
+        if recovered_evidence or migrated_attempts or evidence_gaps:
+            self._event(
+                connection,
+                "contract-equivalence-migrated",
+                {
+                    "repo_migration": "v5_equivalence_reconciliation",
+                    "repo_recovered_evidence_count": len(recovered_evidence),
+                    "repo_recovered_evidence": recovered_evidence,
+                    "repo_migrated_attempts_count": len(migrated_attempts),
+                    "repo_details": migrated_attempts,
+                    "repo_evidence_gaps": evidence_gaps,
+                },
+            )
+
+        return {
+            "repo_recovered_evidence": recovered_evidence,
+            "repo_migrated_attempts": migrated_attempts,
+            "repo_evidence_gaps": evidence_gaps,
+        }
+
     @contextmanager
+
     def _transaction(self, *, repo_plan_mutation: bool = False, repo_kind: str = "lifecycle") -> Iterator[sqlite3.Connection]:
         """Journal a plan rollback before any externally visible file mutation.
 

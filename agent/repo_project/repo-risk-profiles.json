@@ -162,9 +162,10 @@
       "repo_min_throughput_ratio": 0.99,
       "repo_gemv_tolerance": 0.0001,
       "repo_wmma_tolerance": 0.005,
-      "repo_contract_version": 5,
+      "repo_contract_version": 6,
       "repo_check_id": "w4a16-route",
       "repo_require_named_route_trace": true,
+      "repo_require_production_lds_regression": true,
       "repo_required_kinds": [
         "boundary",
         "scaling",
@@ -177,6 +178,7 @@
       "repo_required_tests": [
         "metaflux.bld",
         "metaflux.scratch_pad",
+        "metaflux.prefill_map",
         "metaflux.w4a16-route.parity",
         "metaflux.w4a16-route.direct_route"
       ],

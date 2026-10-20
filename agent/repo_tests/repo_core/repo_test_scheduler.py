@@ -20,7 +20,7 @@ from agent.repo_engine.repo_diagnostics import RepoFinding
 from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_git_guard import repo_snapshot
 from agent.repo_engine.repo_scheduler import RepoScheduler, RepoSchedulerError
-from agent.repo_engine.repo_scheduler_support import _assert_agent_tmp_path
+from agent.repo_engine.repo_scheduler_support import _assert_agent_tmp_path, repo_task_contract_digest
 from agent.repo_engine.repo_integration import _select_candidates
 from agent.repo_engine.repo_context import RepoCheckSpec
 from agent.repo_engine.repo_executor import execute_repo_attempt
@@ -736,6 +736,15 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(unrelated["repo_plan_revision"], before + 1)
         with self.assertRaises(RepoSchedulerError):
             scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        # Bumping validation revision alone, updating description, or changing priority must NOT change contract digest or reset budget
+        task_a_before = next(t for t in scheduler.inspect()["repo_plan"]["repo_tasks"] if t["repo_id"] == "child-a")
+        digest_before = repo_task_contract_digest(self.root, task_a_before)
+        scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_validation_revision": 2, "repo_priority": 10, "repo_description": "Updated description"},)))
+        task_a_after = next(t for t in scheduler.inspect()["repo_plan"]["repo_tasks"] if t["repo_id"] == "child-a")
+        digest_after = repo_task_contract_digest(self.root, task_a_after)
+        self.assertEqual(digest_before, digest_after)
+        with self.assertRaises(RepoSchedulerError):
+            scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_outcome": "A revised product outcome"},)))
         second = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
         self.assertNotEqual(first["repo_attempt_id"], second["repo_attempt_id"])
@@ -849,7 +858,7 @@ class SchedulerTests(unittest.TestCase):
         with closing(sqlite3.connect(migrated.database_path)) as connection:
             version = connection.execute("SELECT repo_value FROM repo_scheduler_meta WHERE repo_key = 'repo_schema_version'").fetchone()[0]
             columns = {row[1] for row in connection.execute("PRAGMA table_info(repo_attempts)")}
-        self.assertEqual(version, "4")
+        self.assertEqual(version, "5")
         self.assertIn("repo_baseline_inputs_json", columns)
         self.assertEqual(migrated.reconcile()["repo_repairs"], [])
 
@@ -963,6 +972,437 @@ with scheduler._transaction(repo_plan_mutation=True, repo_kind='crash-test') as 
         self.assertTrue(all(agent["repo_status"] == "registered" for agent in state["repo_agents"]))
         self.assertTrue(any(event["repo_event_type"] == "mutation-recovered" for event in state["repo_events"]))
         self.assertTrue(all(item["repo_status"] != "started" and "repo_plan_before" not in item["repo_payload"] for item in state["repo_mutations"]))
+
+    def test_schema_migration_v4_to_v5_consolidates_equivalent_contracts(self) -> None:
+        db_path = self.scheduler.database_path
+        # Setup real plan and risk profiles in self.root for W4 migration testing
+        real_root = Path(__file__).resolve().parents[3]
+        real_plan = load_repo_plan(real_root)
+        save_repo_plan(self.root, real_plan)
+
+        target_risk_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        target_risk_path.write_bytes((real_root / "agent/repo_project/repo-risk-profiles.json").read_bytes())
+
+
+        old_rev6_digest = "c7d18ce699c5878801920e82ea09a94febf4be85ab428bf7132a09ea0b2416cf"
+        old_rev7_digest = "7da3488b0c8eb3259d728deae9c83b8f3077d075186ad032660e4faaf3c4d6d3"
+        old_consolidated_digest = "f135ca10f77291fe0a325ea5798024517c3b25d8d5e232661a6708bd5d2df18e"
+        ev_digest_6 = "f562177086c55703c7d48d0fb7d7ba8324395e3cbe45c29dd001252b50e27889"
+        ev_digest_7 = "af1defe53625d4f106fa4fee699bcf72c24d9e8e31a4910e6ba91f7bef4e1f7a"
+        ev_digest_pass = "af2fac273465522060a31190fe06647fb842c43b24f3d84b562fb4c3bae990c9"
+
+        with sqlite3.connect(db_path) as conn:
+            # Simulate database already at v5 with equivalence reconciliation unperformed
+            conn.execute("UPDATE repo_scheduler_meta SET repo_value = '5' WHERE repo_key = 'repo_schema_version'")
+            conn.execute("DELETE FROM repo_scheduler_meta WHERE repo_key = 'repo_contract_equivalence_v5'")
+            # Attempt 1: Rev 6 failure with NULL evidence digest in repo_attempts
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                ("attempt-test-rev6-fail", "task-w4a16-route", "agent-gpu", str(self.root), "b6", "{}", "failed", "pending", 1, 0.0, 0.0, old_rev6_digest)
+            )
+            # Record progress event in repo_events containing the true evidence digest
+            conn.execute(
+                "INSERT INTO repo_events (repo_event_type, repo_task_id, repo_attempt_id, repo_agent_id, repo_payload_json, repo_payload_digest, repo_created_at) "
+                "VALUES ('progress', 'task-w4a16-route', 'attempt-test-rev6-fail', 'agent-gpu', ?, 'digest', 0.0)",
+                (json.dumps({"repo_evidence_digest": ev_digest_6}),)
+            )
+            # Attempt 2: Rev 7 failure with evidence digest present
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-test-rev7-fail", "task-w4a16-route", "agent-gpu", str(self.root), "b7", "{}", "failed", "pending", 2, 0.0, 0.0, old_rev7_digest, ev_digest_7)
+            )
+            # Attempt 3: Rev 7 completed pass with evidence digest
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-test-rev7-pass", "task-w4a16-route", "agent-gpu", str(self.root), "b7-pass", "{}", "completed", "selected", 3, 0.0, 0.0, old_rev7_digest, ev_digest_pass)
+            )
+            conn.commit()
+
+        # Step 1: Reinitialize scheduler on existing v5 database triggers reconciliation
+        scheduler = RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            meta = dict(conn.execute("SELECT repo_key, repo_value FROM repo_scheduler_meta").fetchall())
+            self.assertEqual(meta["repo_schema_version"], "5")
+            self.assertEqual(meta["repo_contract_equivalence_v5"], "4")
+
+            # Verify missing evidence digest was restored from repo_events progress record
+            row6 = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-test-rev6-fail'").fetchone()
+            self.assertEqual(row6[0], old_consolidated_digest)
+            self.assertEqual(row6[1], ev_digest_6)
+
+            # Verify rev 7 failure consolidated into old semantic contract
+            row7 = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-test-rev7-fail'").fetchone()
+            self.assertEqual(row7[0], old_consolidated_digest)
+            self.assertEqual(row7[1], ev_digest_7)
+
+            # Verify rev 7 pass consolidated into old semantic contract
+            row_pass = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-test-rev7-pass'").fetchone()
+            self.assertEqual(row_pass[0], old_consolidated_digest)
+            self.assertEqual(row_pass[1], ev_digest_pass)
+
+            # Verify migration event was emitted
+            event = conn.execute("SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated' ORDER BY repo_event_id DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(event)
+            payload = json.loads(event[0])
+            self.assertGreaterEqual(payload.get("repo_recovered_evidence_count", 0), 1)
+
+            # Step 2: Double-run idempotence check
+            # Reinitializing scheduler again does not change records or emit duplicate events
+            events_count_before = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+
+        RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            events_count_after = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+            self.assertEqual(events_count_before, events_count_after)
+
+            # Step 3: Upgraded LDS contract has distinct digest and rejects old pass
+            task_w4 = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "task-w4a16-route")
+            new_lds_digest = repo_task_contract_digest(self.root, task_w4)
+            self.assertNotEqual(new_lds_digest, old_consolidated_digest)
+
+            # The new contract has 0 prior attempts and 0 prior failures
+            from agent.repo_engine.repo_scheduler_support import repo_contract_attempt_count, repo_contract_failure_count
+            self.assertEqual(repo_contract_attempt_count(conn, "task-w4a16-route", new_lds_digest), 0)
+            self.assertEqual(repo_contract_failure_count(conn, "task-w4a16-route", new_lds_digest), 0)
+
+            # The old pass is tied strictly to the old contract and cannot satisfy the new contract
+            self.assertNotEqual(row_pass[0], new_lds_digest)
+
+    def test_policy_version_bump_does_not_grant_new_budget(self) -> None:
+        target_risk_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        doc = {
+            "repo_schema_version": 1,
+            "repo_profiles": {},
+            "repo_acceptance_policies": [
+                {
+                    "repo_check_id": "check-a",
+                    "repo_contract_version": 1,
+                    "repo_required_kinds": ["test-kind"],
+                }
+            ],
+        }
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        task_a = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-a")
+        digest_1 = repo_task_contract_digest(self.root, task_a)
+
+        # Modifying only repo_contract_version in risk profiles must NOT alter contract digest
+        doc["repo_acceptance_policies"][0]["repo_contract_version"] = 2
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        digest_2 = repo_task_contract_digest(self.root, task_a)
+        self.assertEqual(digest_1, digest_2)
+
+        # Substantive change (e.g. adding a required kind) MUST produce a new contract digest
+        doc["repo_acceptance_policies"][0]["repo_required_kinds"].append("new-kind")
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        digest_3 = repo_task_contract_digest(self.root, task_a)
+        self.assertNotEqual(digest_1, digest_3)
+
+    def test_historical_policy_version_bump_shares_failure_budget_across_migration(self) -> None:
+        target_risk_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        doc = {
+            "repo_schema_version": 1,
+            "repo_profiles": {},
+            "repo_acceptance_policies": [
+                {
+                    "repo_check_id": "check-a",
+                    "repo_contract_version": 1,
+                    "repo_required_kinds": ["test-kind"],
+                },
+                {
+                    "repo_check_id": "check-b",
+                    "repo_contract_version": 1,
+                    "repo_required_kinds": ["test-kind"],
+                },
+            ],
+        }
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        # Add a task with multiple policy checks (check-a and check-b)
+        plan = load_repo_plan(self.root)
+        plan["repo_tasks"].append({
+            "repo_id": "child-multi",
+            "repo_title": "Multi Policy Task",
+            "repo_description": "",
+            "repo_depends_on": [],
+            "repo_status": "ready",
+            "repo_task_kind": "execution",
+            "repo_parent_task_id": "parent",
+            "repo_candidate_group_id": "group-a",
+            "repo_priority": 1,
+            "repo_required_capabilities": ["cpu"],
+            "repo_acceptance": ["check:check-a", "check:check-b"],
+            "repo_scope": ["runtime/"],
+        })
+        save_repo_plan(self.root, plan)
+
+        # Commit initial version 1 state to Git
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: initial policies v1 and child-multi"], cwd=self.root, check=True)
+        rev_v1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+
+        from agent.repo_engine.repo_scheduler_support import _digest, repo_contract_failure_count
+        task_a = next(t for t in plan["repo_tasks"] if t["repo_id"] == "child-a")
+        task_multi = next(t for t in plan["repo_tasks"] if t["repo_id"] == "child-multi")
+
+        fields = ("repo_id", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on",
+                  "repo_outcome", "repo_scope", "repo_owner", "repo_risk", "repo_shell_profile", "repo_acceptance", "repo_checks")
+
+        # 1. Historical multi-policy contract: both policies at version 1
+        old_contract_multi = {k: task_multi.get(k) for k in fields}
+        old_contract_multi["repo_validation_revision"] = 1
+        old_contract_multi["repo_policies"] = [doc["repo_acceptance_policies"][0], doc["repo_acceptance_policies"][1]]
+        old_digest_multi_v1 = _digest(old_contract_multi)
+
+        # 2. Historical high-version contract: check-a at version 16 (> 15)
+        doc["repo_acceptance_policies"][0]["repo_contract_version"] = 16
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: policy check-a to version 16"], cwd=self.root, check=True)
+        rev_v16 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+
+        old_contract_a_v16 = {k: task_a.get(k) for k in fields}
+        old_contract_a_v16["repo_validation_revision"] = 1
+        old_contract_a_v16["repo_policies"] = [doc["repo_acceptance_policies"][0]]
+        old_digest_a_v16 = _digest(old_contract_a_v16)
+
+        # 3. Current target state:
+        # - check-a bumped from 16 to 17 (Case 2: single policy version > 15)
+        # - check-b bumped from 1 to 2 (Case 1: combined with check-a bump from 1 to 17, both policies bumped simultaneously)
+        doc["repo_acceptance_policies"][0]["repo_contract_version"] = 17
+        doc["repo_acceptance_policies"][1]["repo_contract_version"] = 2
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: current target policies v17 and v2"], cwd=self.root, check=True)
+
+        target_digest_a = repo_task_contract_digest(self.root, task_a)
+        target_digest_multi = repo_task_contract_digest(self.root, task_multi)
+
+        db_path = self.scheduler.database_path
+        with sqlite3.connect(db_path) as conn:
+            # Simulate database already at v5 with old migration marker '2'
+            conn.execute("UPDATE repo_scheduler_meta SET repo_value = '5' WHERE repo_key = 'repo_schema_version'")
+            conn.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_contract_equivalence_v5', '2')")
+
+            # Insert Case 1 failed attempt: multi-policy simultaneous bump
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-multi-v1-fail", "child-multi", "agent-cpu", str(self.root), "b-multi", "{}", "failed", "pending", 1, 0.0, 0.0, old_digest_multi_v1, "ev-multi-digest", rev_v1)
+            )
+
+            # Insert Case 2 failed attempt: single policy version > 15 bump (v16 -> v17)
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-a-v16-fail", "child-a", "agent-gpu", str(self.root), "b-a", "{}", "failed", "pending", 1, 0.0, 0.0, old_digest_a_v16, "ev-v16-digest", rev_v16)
+            )
+
+            # Insert unverified origin attempt (must NOT be migrated, must be reported in gaps)
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-unverified-fail", "child-a", "agent-gpu", str(self.root), "b-unverified", "{}", "failed", "pending", 2, 0.0, 0.0, "unverified_contract_digest_xyz", "ev-unverified", rev_v16)
+            )
+            conn.commit()
+
+        # Step 1: Initializing scheduler on existing v5 (marker '2') triggers reconciliation and upgrades marker to '4'
+        RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            meta = dict(conn.execute("SELECT repo_key, repo_value FROM repo_scheduler_meta").fetchall())
+            self.assertEqual(meta["repo_contract_equivalence_v5"], "4")
+
+            # Case 1: Multi-policy attempt migrated to target_digest_multi
+            row_multi = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-multi-v1-fail'").fetchone()
+            self.assertEqual(row_multi[0], target_digest_multi)
+            self.assertEqual(row_multi[1], "ev-multi-digest")
+            self.assertEqual(repo_contract_failure_count(conn, "child-multi", target_digest_multi), 1)
+
+            # Case 2: Policy version > 15 attempt migrated to target_digest_a
+            row_a = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-a-v16-fail'").fetchone()
+            self.assertEqual(row_a[0], target_digest_a)
+            self.assertEqual(row_a[1], "ev-v16-digest")
+            self.assertEqual(repo_contract_failure_count(conn, "child-a", target_digest_a), 1)
+
+            # Unverified origin attempt is NOT migrated to target_digest_a
+            row_unverified = conn.execute("SELECT repo_contract_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-unverified-fail'").fetchone()
+            self.assertEqual(row_unverified[0], "unverified_contract_digest_xyz")
+
+            # Evidence gaps reported in migration event
+            ev_row = conn.execute("SELECT repo_payload_json FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated' ORDER BY repo_event_id DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(ev_row)
+            ev_data = json.loads(ev_row[0])
+            gap_ids = [g["repo_attempt_id"] for g in ev_data.get("repo_evidence_gaps", [])]
+            self.assertIn("attempt-unverified-fail", gap_ids)
+
+            # Step 2: Double-run idempotence check
+            events_count_before = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+
+        RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            events_count_after = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+            self.assertEqual(events_count_before, events_count_after)
+
+            # Step 3: Substantive policy change creates independent contract and does NOT inherit old failure
+            doc["repo_acceptance_policies"][0]["repo_required_kinds"].append("substantive-kind")
+            target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+            substantive_digest = repo_task_contract_digest(self.root, task_a)
+            self.assertNotEqual(substantive_digest, target_digest_a)
+
+            # The substantive contract has a fresh 0-failure budget
+            self.assertEqual(repo_contract_failure_count(conn, "child-a", substantive_digest), 0)
+
+    def test_historical_equivalent_contracts_consolidated_when_current_is_substantively_different(self) -> None:
+        target_risk_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        doc = {
+            "repo_schema_version": 1,
+            "repo_profiles": {},
+            "repo_acceptance_policies": [
+                {
+                    "repo_check_id": "check-a",
+                    "repo_contract_version": 1,
+                    "repo_required_kinds": ["kind-x"],
+                }
+            ],
+        }
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: check-a policy v1"], cwd=self.root, check=True)
+        rev_v1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+
+        from agent.repo_engine.repo_scheduler_support import _digest, repo_contract_failure_count, repo_contract_attempt_count
+        task_a = next(t for t in load_repo_plan(self.root)["repo_tasks"] if t["repo_id"] == "child-a")
+        fields = ("repo_id", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id", "repo_depends_on",
+                  "repo_outcome", "repo_scope", "repo_owner", "repo_risk", "repo_shell_profile", "repo_acceptance", "repo_checks")
+
+        # Historical raw digest for v1
+        old_contract_v1 = {k: task_a.get(k) for k in fields}
+        old_contract_v1["repo_validation_revision"] = 1
+        old_contract_v1["repo_policies"] = [doc["repo_acceptance_policies"][0]]
+        old_digest_v1 = _digest(old_contract_v1)
+
+        # Policy v2 (pure version bump, same semantics)
+        doc["repo_acceptance_policies"][0]["repo_contract_version"] = 2
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: check-a policy v2"], cwd=self.root, check=True)
+        rev_v2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+
+        old_contract_v2 = {k: task_a.get(k) for k in fields}
+        old_contract_v2["repo_validation_revision"] = 1
+        old_contract_v2["repo_policies"] = [doc["repo_acceptance_policies"][0]]
+        old_digest_v2 = _digest(old_contract_v2)
+
+        norm_digest_v1_v2 = repo_task_contract_digest(self.root, task_a)
+
+        # Current target policy v3: substantive change (adds new required kind)
+        doc["repo_acceptance_policies"][0]["repo_contract_version"] = 3
+        doc["repo_acceptance_policies"][0]["repo_required_kinds"].append("kind-substantive-new")
+        target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "feat: check-a policy v3 substantive change"], cwd=self.root, check=True)
+
+        target_digest_v3 = repo_task_contract_digest(self.root, task_a)
+        self.assertNotEqual(norm_digest_v1_v2, target_digest_v3)
+
+        db_path = self.scheduler.database_path
+        with sqlite3.connect(db_path) as conn:
+            # Simulate database already at v5 with migration marker '3'
+            conn.execute("UPDATE repo_scheduler_meta SET repo_value = '5' WHERE repo_key = 'repo_schema_version'")
+            conn.execute("INSERT OR REPLACE INTO repo_scheduler_meta VALUES ('repo_contract_equivalence_v5', '3')")
+
+            # Attempt 1: Failed under v1
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-subst-v1-fail", "child-a", "agent-gpu", str(self.root), "b-v1", "{}", "failed", "pending", 1, 0.0, 0.0, old_digest_v1, "ev-v1-digest", rev_v1)
+            )
+
+            # Attempt 2: Failed under v2
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-subst-v2-fail", "child-a", "agent-gpu", str(self.root), "b-v2", "{}", "failed", "pending", 2, 0.0, 0.0, old_digest_v2, "ev-v2-digest", rev_v2)
+            )
+
+            # Attempt 3: Historical PASS completed under v2
+            conn.execute(
+                "INSERT INTO repo_attempts (repo_attempt_id, repo_task_id, repo_agent_id, repo_workspace_path, "
+                "repo_branch, repo_snapshot_json, repo_status, repo_candidate_status, repo_attempt_number, "
+                "repo_started_at, repo_updated_at, repo_contract_digest, repo_evidence_digest, repo_base_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("attempt-subst-v2-pass", "child-a", "agent-gpu", str(self.root), "b-v2-pass", "{}", "completed", "selected", 3, 0.0, 0.0, old_digest_v2, "ev-v2-pass", rev_v2)
+            )
+            conn.commit()
+
+        # Step 1: Initializing scheduler on existing v5 with marker '3' triggers reconciliation and upgrades marker to '4'
+        RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            meta = dict(conn.execute("SELECT repo_key, repo_value FROM repo_scheduler_meta").fetchall())
+            self.assertEqual(meta["repo_contract_equivalence_v5"], "4")
+
+            # Both v1 and v2 failures migrated into the old equivalent contract digest norm_digest_v1_v2
+            row_v1 = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-subst-v1-fail'").fetchone()
+            self.assertEqual(row_v1[0], norm_digest_v1_v2)
+            self.assertEqual(row_v1[1], "ev-v1-digest")
+
+            row_v2 = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-subst-v2-fail'").fetchone()
+            self.assertEqual(row_v2[0], norm_digest_v1_v2)
+            self.assertEqual(row_v2[1], "ev-v2-digest")
+
+            # Historical pass migrated into the old equivalent contract
+            row_pass = conn.execute("SELECT repo_contract_digest, repo_evidence_digest FROM repo_attempts WHERE repo_attempt_id = 'attempt-subst-v2-pass'").fetchone()
+            self.assertEqual(row_pass[0], norm_digest_v1_v2)
+            self.assertEqual(row_pass[1], "ev-v2-pass")
+
+            # Old semantic group correctly tallies both failures (= 2)
+            self.assertEqual(repo_contract_failure_count(conn, "child-a", norm_digest_v1_v2), 2)
+
+            # Current substantive target contract v3 has fresh 0 failures and 0 prior attempts
+            self.assertEqual(repo_contract_failure_count(conn, "child-a", target_digest_v3), 0)
+            self.assertEqual(repo_contract_attempt_count(conn, "child-a", target_digest_v3), 0)
+
+            # Historical pass stays tied to old contract and does NOT satisfy current substantive v3 contract
+            self.assertNotEqual(row_pass[0], target_digest_v3)
+
+            # Step 2: Restoring the old contract recovers original failure budget
+            doc["repo_acceptance_policies"][0]["repo_required_kinds"].remove("kind-substantive-new")
+            target_risk_path.write_text(json.dumps(doc), encoding="utf-8")
+            restored_digest = repo_task_contract_digest(self.root, task_a)
+            self.assertEqual(restored_digest, norm_digest_v1_v2)
+            self.assertEqual(repo_contract_failure_count(conn, "child-a", restored_digest), 2)
+
+            # Step 3: Double-run idempotence check (re-initialization does not alter records or duplicate events)
+            events_count_before = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+
+        RepoScheduler(self.root)
+        with sqlite3.connect(db_path) as conn:
+            events_count_after = conn.execute("SELECT COUNT(*) FROM repo_events WHERE repo_event_type = 'contract-equivalence-migrated'").fetchone()[0]
+            self.assertEqual(events_count_before, events_count_after)
+
+
+
 
 
 if __name__ == "__main__":

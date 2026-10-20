@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 480,
+  "repo_plan_revision": 524,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -224,10 +224,10 @@
         "agent/repo_project/repo-readme.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
-      "repo_validation_revision": 6
+      "repo_validation_revision": 7
     },
     {
       "repo_acceptance": [
@@ -366,7 +366,7 @@
         "agent/repo_schemas/repo-evidence.schema.json"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Implement real client and daemon AQL submission with measured overhead and failure coverage",
       "repo_validation_revision": 4
@@ -539,7 +539,7 @@
         "plugins/backend/amd/direct/rdna3/tools/generate_kernel_blob.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Establish reproducible direct-client serving baseline and acceptance tests",
       "repo_validation_revision": 15

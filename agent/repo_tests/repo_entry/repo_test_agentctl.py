@@ -100,6 +100,10 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         patch_value = {"repo_parent_task_id": "parent", "repo_update_tasks": [{"repo_id": "leaf", "repo_validation_revision": 2}]}
         code, replanned = self.invoke("replan", "--repo-patch", json.dumps(patch_value))
         self.assertEqual(code, 0, replanned)
+        self.assertTrue(self.invoke("inspect")[1]["repo_blockers"])
+        substantive_patch = {"repo_parent_task_id": "parent", "repo_update_tasks": [{"repo_id": "leaf", "repo_outcome": "Revised leaf contract"}]}
+        code, replanned = self.invoke("replan", "--repo-patch", json.dumps(substantive_patch))
+        self.assertEqual(code, 0, replanned)
         self.assertEqual(self.invoke("inspect")[1]["repo_blockers"], [])
 
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
