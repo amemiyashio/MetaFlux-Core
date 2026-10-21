@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 545,
+  "repo_plan_revision": 550,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -755,7 +755,7 @@
         "agent/repo_project/repo-readme.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Close executable bandwidth and compute acceptance gaps",
       "repo_validation_revision": 1
