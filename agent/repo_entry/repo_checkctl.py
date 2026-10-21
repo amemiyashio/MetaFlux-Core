@@ -80,7 +80,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                  METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy),
                                  METAFLUX_REPO_PRESET=preset)
         configure = ["cmake", "--preset", preset]
-        if policy and ("backend" in policy["repo_required_roles"] or check_id == "memory-bandwidth"):
+        if policy and ("backend" in policy["repo_required_roles"] or check_id in {"memory-bandwidth", "compute-throughput"}):
             if check_id not in {"serving-baseline", "kfd-driver-repair"}:
                 from agent.repo_engine.repo_baseline import repo_inherit_serving_baseline
                 repo_inherit_serving_baseline(root)
@@ -88,7 +88,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
                               "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
                               "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
-        if check_id == "memory-bandwidth":
+        if check_id in {"memory-bandwidth", "compute-throughput"}:
             configure.append("-DMETAFLUX_BUILD_BENCHMARKS=ON")
         command(configure)
         build = repo_writable_path(root / "tmp/build" / preset, root=root)
@@ -151,6 +151,17 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                     if not bound or any((root / artifact["repo_path"]).resolve() != expected_input.resolve()
                                         for artifact in bound):
                         raise ValueError("bandwidth input differs from this check's build artifact: " + role)
+            if check_id == "compute-throughput":
+                expected_inputs = {
+                    "backend": expected_backend,
+                    "benchmark": build / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_gemm_benchmark",
+                    "selection-driver": build / "plugins/compat/llama_cpp/metaflux_serving_selection",
+                }
+                for role, expected_input in expected_inputs.items():
+                    bound = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == role]
+                    if not bound or any((root / artifact["repo_path"]).resolve() != expected_input.resolve()
+                                        for artifact in bound):
+                        raise ValueError(f"compute-throughput input differs from this check's build artifact: {role}")
             computed = repo_validate_measurements(root, check_id, report["repo_artifacts"], report["repo_measurements"],
                                                  expected_head=head, expected_environment=environment_digest, expected_run=run_id,
                                                  expected_preset=preset)

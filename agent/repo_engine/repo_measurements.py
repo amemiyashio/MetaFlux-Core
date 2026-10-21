@@ -227,6 +227,13 @@ def _bandwidth_samples(ids, paths, records, binding, seen, policy, *, case_id=No
             _require(sample.get(target) == expected, f"bandwidth sample contradicts original execution: {field}")
         for field, expected in value.items():
             _require(sample.get(field) == expected, f"bandwidth sample contradicts original output: {field}")
+        if sample.get("repo_contention_omitted") is True or value.get("repo_contention_omitted") is True:
+            raise RepoMeasurementError("CPU/GPU contention observation is omitted")
+        if sample.get("repo_cache_attribution") is not None or sample.get("repo_cache_hit") is not None or value.get("repo_cache_hit") is not None:
+            _require_counter_support(records, paths, binding,
+                                     device=case_id.split(":")[0] if case_id else None,
+                                     workload=sample.get("repo_workload_id"), phase=sample.get("repo_phase"),
+                                     attribution=sample.get("repo_cache_attribution"), hit=sample.get("repo_cache_hit"))
         if case_id is not None:
             _require(sample.get("repo_actual") == sample.get("repo_reference")
                      and isinstance(sample.get("repo_actual"), list) and bool(sample["repo_actual"]),
@@ -252,6 +259,324 @@ def _selection_rounds(samples, phase):
                      f"{phase} samples lack complete ordered configuration rounds")
     return [[samples[configuration][round_id]["repo_elapsed_ns"] for configuration in sorted(samples)]
             for round_id in range(count)]
+
+
+# Attribution classes mapped to the counter names that can currently support
+# them. No collection tool emits parseable hardware counters yet, so every
+# class stays unsupported and logical-bandwidth remains the only accepted
+# metric. Extend a set only together with a real collector and its
+# recomputation, never to reward the mere presence of a counter file.
+REPO_COUNTER_SUPPORTED_ATTRIBUTIONS: dict[str, frozenset[str]] = {}
+
+
+def _counter_claim_class(*, metric=None, attribution=None, hit=None, exclusive=None) -> str:
+    if metric in {"physical-dram", "exclusive-cache", "cache-hit"}:
+        return metric
+    if exclusive is not None:
+        return "exclusive-cache"
+    if hit is not None:
+        return "cache-hit"
+    if isinstance(attribution, str) and "dram" in attribution.lower():
+        return "physical-dram"
+    return "cache-attribution"
+
+
+def _require_counter_support(records, paths, binding, *, device=None, workload=None, phase=None,
+                             metric=None, attribution=None, hit=None, exclusive=None) -> None:
+    """A cache/DRAM attribution demands real, parseable, run-bound counters."""
+    counter_records = [record for record in records.values() if record.get("repo_role") in {"hardware-counter", "counter-log"}]
+    if not counter_records:
+        raise RepoMeasurementError("cache attribution claimed without hardware counter artifacts")
+    claim_class = _counter_claim_class(metric=metric, attribution=attribution, hit=hit, exclusive=exclusive)
+    matched = False
+    for record in counter_records:
+        artifact_id = record.get("repo_id")
+        try:
+            document = json.loads(paths[artifact_id].read_text())
+        except (OSError, ValueError) as error:
+            raise RepoMeasurementError(f"hardware counter artifact is not parseable counter data: {artifact_id}") from error
+        _require(isinstance(document, dict), f"hardware counter artifact must be an object: {artifact_id}")
+        _require(record.get("repo_run_id") == binding["repo_run_id"], f"stale hardware counter artifact: {artifact_id}")
+        for field in ("repo_run_id", "repo_head_revision", "repo_environment_digest", "repo_policy_digest"):
+            _require(document.get(field) == binding[field], f"stale hardware counter artifact {artifact_id}: {field}")
+        counter_device = document.get("repo_device")
+        _require(isinstance(counter_device, str) and bool(counter_device),
+                 f"hardware counter artifact lacks a device binding: {artifact_id}")
+        _require(isinstance(document.get("repo_source"), str) and bool(document["repo_source"]),
+                 f"hardware counter artifact lacks a collection source: {artifact_id}")
+        _require(isinstance(document.get("repo_workload_id"), str) and bool(document["repo_workload_id"]),
+                 f"hardware counter artifact lacks a workload binding: {artifact_id}")
+        _require(isinstance(document.get("repo_phase"), str) and bool(document["repo_phase"]),
+                 f"hardware counter artifact lacks a phase binding: {artifact_id}")
+        counters = document.get("repo_counters")
+        _require(isinstance(counters, dict) and bool(counters),
+                 f"hardware counter artifact carries no counters: {artifact_id}")
+        for name, value in counters.items():
+            _require(isinstance(name, str) and bool(name), f"hardware counter artifact has an unnamed counter: {artifact_id}")
+            _require(_number(value, f"hardware counter {name}") >= 0, f"hardware counter {name} is negative: {artifact_id}")
+        if device == "gpu":
+            _require(re.fullmatch(r"/dev/dri/renderD[0-9]+", counter_device) is not None,
+                     f"hardware counter artifact {artifact_id} does not cover the claimed GPU device")
+        elif device == "cpu":
+            _require(counter_device == "cpu", f"hardware counter artifact {artifact_id} does not cover the claimed CPU device")
+        if workload is not None:
+            _require(document["repo_workload_id"] == workload, f"hardware counter artifact {artifact_id} covers another workload")
+        if phase is not None:
+            _require(document["repo_phase"] == phase, f"hardware counter artifact {artifact_id} covers another phase")
+        required = REPO_COUNTER_SUPPORTED_ATTRIBUTIONS.get(claim_class, frozenset())
+        if required and required <= counters.keys():
+            matched = True
+    required = REPO_COUNTER_SUPPORTED_ATTRIBUTIONS.get(claim_class, frozenset())
+    if required:
+        _require(matched, f"{claim_class} attribution is not supported by the collected hardware counters")
+    else:
+        raise RepoMeasurementError(
+            f"{claim_class} attribution has no supported hardware counter basis; "
+            "keep the logical-bandwidth scope with verifiable working set and cold/warm preparation")
+
+
+def _compute_execution(artifact_id, paths, records, binding, policy, *, gpu=True):
+    """Read one original compute execution bound to this run and its inputs."""
+    _require(isinstance(artifact_id, str) and artifact_id in paths and records[artifact_id].get("repo_role") == "compute-log",
+             "compute original execution log is missing")
+    _require(records[artifact_id].get("repo_run_id") == binding["repo_run_id"], "stale compute execution artifact")
+    lines = paths[artifact_id].read_text(errors="replace").splitlines()
+    executions = [json.loads(line[len("MF_REPO_EXECUTION "):]) for line in lines if line.startswith("MF_REPO_EXECUTION ")]
+    _require(len(executions) == 1, "compute log has no unique execution diagnostics")
+    execution = executions[0]
+    _require(isinstance(execution, dict), "compute execution diagnostics must be an object")
+    for field in ("repo_run_id", "repo_head_revision", "repo_environment_digest", "repo_policy_digest"):
+        _require(execution.get(field) == binding[field], f"stale compute execution: {field}")
+    _require(isinstance(execution.get("repo_workload"), str) and bool(execution["repo_workload"]),
+             "compute original execution lacks a workload identity")
+    _require(type(execution.get("repo_exit_code")) is int and execution["repo_exit_code"] == 0
+             and execution.get("repo_timeout") is False and execution.get("repo_gpu_reset") is False,
+             "compute original execution failed, timed out or reset")
+    _number(execution.get("repo_elapsed_ns"), "compute process duration", positive=True)
+    _require(type(execution.get("repo_started_ns")) is int and execution["repo_started_ns"] > 0,
+             "compute original execution has no monotonic start identity")
+    command = execution.get("repo_command")
+    _require(isinstance(command, list) and bool(command) and all(isinstance(arg, str) and bool(arg) for arg in command),
+             "compute original execution lacks a real command")
+    _require_selection_invocation(command, execution, records, paths, policy)
+    backend_records = [record for record in records.values() if record.get("repo_role") == "backend"]
+    _require(len(backend_records) == 1, "compute execution backend identity is missing or ambiguous")
+    _require(execution.get("repo_backend_digest") == backend_records[0]["repo_digest"],
+             "compute execution backend digest contradicts the bound backend artifact")
+    if gpu:
+        _validate_gpu_health(execution)
+    return lines, execution
+
+
+def _compute_output_values(lines, artifact_id=None):
+    """Recognize replay measurement rows by shape, not by field order or indentation."""
+    values = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("MF_REPO_SELECTION "):
+            continue  # Plain diagnostics and the execution record are not measurement rows.
+        try:
+            value = json.loads(stripped[len("MF_REPO_SELECTION "):])
+        except ValueError as error:
+            raise RepoMeasurementError(f"malformed compute measurement row in {artifact_id}") from error
+        _require(isinstance(value, dict), f"compute measurement row must be an object: {artifact_id}")
+        values.append(value)
+    return values
+
+
+def _require_selection_invocation(command, execution, records, paths, policy):
+    """Bind the real fixed-token replay executor's exact invocation."""
+    _require(len(command) == 7,
+             "serving_selection requires exactly MODEL TOKENS WORKLOAD UBATCH DECODE_TOKENS CONFIGURATION")
+    model_value, tokens_value, workload, ubatch, decode_tokens, configuration = command[1:]
+    driver_paths = {path.resolve() for identity, path in paths.items()
+                    if records[identity].get("repo_role") == "selection-driver"}
+    _require(bool(driver_paths) and Path(command[0]).resolve() in driver_paths,
+             "compute execution program is not the bound fixed-token replay executor")
+    model_paths = {path.resolve() for identity, path in paths.items()
+                   if records[identity].get("repo_role") == "model"}
+    _require(bool(model_paths) and Path(model_value).resolve() in model_paths,
+             "serving_selection MODEL input is not the bound model artifact")
+    tokens_paths = {path.resolve() for identity, path in paths.items()
+                    if records[identity].get("repo_role") == "tokens"}
+    resolved_tokens = Path(tokens_value).resolve()
+    _require(bool(tokens_paths) and resolved_tokens in tokens_paths,
+             "serving_selection TOKENS input is not the bound token-sequence artifact")
+    _require(workload == execution.get("repo_workload"),
+             "serving_selection WORKLOAD parameter contradicts the measured workload")
+    _require(re.fullmatch(r"[0-9]+", ubatch) is not None and int(ubatch) in policy["repo_selection_microbatches"],
+             "serving_selection UBATCH parameter is outside the bounded microbatch sweep")
+    _require(re.fullmatch(r"[0-9]+", decode_tokens) is not None
+             and int(decode_tokens) == policy["repo_selection_decode_tokens"],
+             "serving_selection DECODE_TOKENS parameter differs from the fixed workload")
+    _require(configuration == "ubatch-" + ubatch,
+             "serving_selection CONFIGURATION parameter contradicts its microbatch")
+    # The replay reads whitespace-separated token IDs and consumes a fixed range:
+    # prefill decodes tokens[0:512]; decode warms 128 then replays [128:128+256).
+    try:
+        token_ids = [int(item) for item in resolved_tokens.read_text(errors="replace").split()]
+    except ValueError as error:
+        raise RepoMeasurementError("bound token-sequence file is not token-ID formatted") from error
+    _require(len(token_ids) >= 512, "bound token-sequence file cannot supply the replay's 512-token gate")
+    consumed = 512 if workload == "client-prefill" else 128 + int(decode_tokens)
+    _require(len(token_ids) >= consumed,
+             "bound token-sequence file cannot supply the consumed replay range")
+
+
+def _require_row_invocation(value, command, label):
+    """A replay measurement row must agree with the invocation that produced it."""
+    _require(value.get("repo_workload_id") == command[3], f"{label} workload differs from its invocation")
+    _require(value.get("repo_microbatch") is not None and str(value["repo_microbatch"]) == command[4],
+             f"{label} microbatch differs from its invocation")
+    _require(value.get("repo_configuration_id") == command[6],
+             f"{label} configuration differs from its invocation")
+    _require(value.get("repo_timing_scope") == "metaflux-buffer-copy-and-synchronous-queue",
+             f"{label} lacks the replay timing scope")
+
+
+def _require_selection_timing(value, label):
+    """Raw ns components: elapsed > 0, transfer >= 0, fence > 0, elapsed covers both."""
+    elapsed = _number(value.get("repo_elapsed_ns"), f"{label} elapsed ns", positive=True)
+    transfer = _number(value.get("repo_transfer_ns"), f"{label} transfer ns")
+    _require(transfer >= 0, f"{label} transfer ns must be non-negative")
+    fence = _number(value.get("repo_submit_to_fence_ns"), f"{label} submit-to-fence ns", positive=True)
+    _require(elapsed >= transfer + fence,
+             f"{label} elapsed ns is below its transfer and submit-to-fence components")
+
+
+def _validate_contention(contention, records, paths, binding, policy):
+    """Recompute the CPU/GPU contention impact from bound original executions."""
+    _require(isinstance(contention, dict) and bool(contention),
+             "CPU/GPU contention observation is empty or not an object")
+    solo_id, concurrent_id = contention.get("repo_solo_execution"), contention.get("repo_concurrent_execution")
+    _require(isinstance(solo_id, str) and bool(solo_id) and isinstance(concurrent_id, str) and bool(concurrent_id),
+             "contention observation lacks solo/concurrent original executions")
+    _require(solo_id != concurrent_id, "contention observation reuses one execution for both sides")
+
+    def side(artifact_id, label):
+        lines, execution = _compute_execution(artifact_id, paths, records, binding, policy)
+        values = _compute_output_values(lines, artifact_id)
+        _require(bool(values), f"{label} contention execution lacks an original output")
+        value = values[0]
+        tokens = _integer(value.get("repo_workload_tokens"), f"{label} contention tokens", positive=True)
+        latency = _number(value.get("repo_elapsed_ns"), f"{label} contention latency", positive=True)
+        _require(value.get("repo_workload_id") == execution["repo_workload"],
+                 f"{label} contention row workload differs from its execution")
+        _require_row_invocation(value, execution["repo_command"], label)
+        _require_selection_timing(value, label)
+        _require(latency <= execution["repo_elapsed_ns"],
+                 f"{label} contention latency exceeds its original execution window")
+        return execution, tokens, latency, len(values)
+
+    solo, solo_tokens, solo_latency, solo_rows = side(solo_id, "solo")
+    concurrent, concurrent_tokens, concurrent_latency, concurrent_rows = side(concurrent_id, "concurrent")
+    for field in ("repo_command", "repo_workload", "repo_phase"):
+        _require(solo.get(field) == concurrent.get(field) and isinstance(solo.get(field), (str, list)) and bool(solo.get(field)),
+                 f"solo and concurrent contention executions are not comparable: {field}")
+    declared_workloads = set(policy.get("repo_required_selection_workloads", ()))
+    _require(solo.get("repo_workload") in declared_workloads,
+             "contention observation runs outside the contract's declared workloads")
+    solo_concurrency = _integer(solo.get("repo_concurrency"), "solo contention concurrency", positive=True)
+    concurrent_concurrency = _integer(concurrent.get("repo_concurrency"), "concurrent contention concurrency", positive=True)
+    _require(solo_concurrency == 1, "solo contention execution is not an isolated run")
+    _require(concurrent_concurrency >= 2, "concurrent contention execution has no competing workload")
+    _require(solo_tokens == concurrent_tokens, "solo and concurrent contention work differs in size")
+    fixed_scale = policy["repo_selection_prefill_tokens"] if solo.get("repo_workload") == "client-prefill" else policy["repo_selection_decode_tokens"]
+    _require(solo_tokens == fixed_scale, "contention work differs from the fixed workload scale")
+    recomputed = concurrent_latency / solo_latency
+    declared = contention.get("repo_impact")
+    _require(declared is not None, "contention observation lacks a declared impact")
+    _require(math.isclose(_number(declared, "contention impact"), recomputed, rel_tol=1e-4),
+             "declared contention impact contradicts the original executions")
+    return solo_id, concurrent_id, {solo_id: solo_rows, concurrent_id: concurrent_rows}
+
+
+def _validate_configuration_selection(kinds, policy, records, paths, binding, seen):
+    """The one complete configuration-selection acceptance shared by every check."""
+    selections = kinds.get("configuration-selection")
+    _require(isinstance(selections, list) and bool(selections), "configuration selection must be a non-empty array")
+    inputs = kinds.get("configuration-inputs")
+    _require(isinstance(inputs, dict) and bool(inputs), "configuration inputs must be a non-empty object")
+
+    def bound(field, role):
+        identity = inputs.get(field)
+        _require(identity in paths and records[identity].get("repo_role") == role,
+                 "configuration input artifact missing: " + role)
+        _require(records[identity].get("repo_run_id") == binding["repo_run_id"], "stale configuration input: " + role)
+        return identity
+
+    client_id, backend_id, driver_id, tokens_id, manifest_id = [bound(field, role) for field, role in
+        (("repo_client", "client"), ("repo_backend", "backend"), ("repo_driver", "selection-driver"),
+         ("repo_tokens", "tokens"), ("repo_baseline_manifest", "baseline-manifest"))]
+    model_ids, library_ids = inputs.get("repo_models"), inputs.get("repo_client_libraries")
+    _require(isinstance(model_ids, list) and bool(model_ids) and len(model_ids) == len(set(model_ids)), "configuration model shards missing or duplicated")
+    _require(isinstance(library_ids, list) and bool(library_ids) and len(library_ids) == len(set(library_ids)), "configuration fixed client libraries missing or duplicated")
+    for identity in model_ids + library_ids:
+        _require(identity in paths and records[identity].get("repo_role") == ("model" if identity in model_ids else "client-library")
+                 and records[identity].get("repo_run_id") == binding["repo_run_id"], "configuration input role or run differs")
+    manifest = json.loads(paths[manifest_id].read_text())
+    _require(isinstance(manifest, dict), "configuration baseline manifest must be an object")
+    _require(manifest.get("repo_format") == 2 and manifest.get("repo_weights_mode") == "w4", "configuration baseline is not fixed W4")
+    frozen = manifest.get("repo_input_identity", {})
+    _require(frozen.get("repo_client_digest") == records[client_id]["repo_digest"]
+             and frozen.get("repo_tokens_digest") == records[tokens_id]["repo_digest"]
+             and frozen.get("repo_model_digests") == [records[identity]["repo_digest"] for identity in model_ids],
+             "configuration client/model/token identity differs from the fixed baseline")
+    _require(manifest.get("repo_client_files") == {paths[identity].name: records[identity]["repo_digest"] for identity in [client_id] + library_ids},
+             "configuration client package differs from fixed baseline")
+    ratios = {}
+    intervals = {}
+    winners = {}
+    for row in selections:
+        _require(isinstance(row, dict), "configuration selection must be an object")
+        workload = row.get("repo_workload_id")
+        _require(isinstance(workload, str) and bool(workload) and workload not in ratios, "duplicate or missing selection workload")
+        search, confirmation = row.get("repo_search"), row.get("repo_confirmation")
+        _require(isinstance(search, dict) and isinstance(confirmation, dict) and len(search) >= 2
+                 and set(search) == set(confirmation), "all valid search configurations require independent confirmation")
+        _require(set(search) == {f"ubatch-{size}" for size in policy["repo_selection_microbatches"]},
+                 "configuration search differs from the bounded client microbatch sweep")
+        rates = {}
+        discovery = {}
+        search_samples, confirmation_samples = {}, {}
+        for configuration in search:
+            _require(isinstance(configuration, str) and bool(configuration), "configuration identity is missing")
+            search_samples[configuration] = _bandwidth_samples(search[configuration], paths, records, binding, seen, policy,
+                                                               configuration=configuration, workload=workload, phase="search")
+            confirmation_samples[configuration] = _bandwidth_samples(confirmation[configuration], paths, records, binding, seen, policy,
+                                                                     configuration=configuration, workload=workload, phase="confirmation")
+            microbatch = int(configuration.split("-")[1])
+            command = [str(paths[driver_id]), str(paths[model_ids[0]]), str(paths[tokens_id]), workload,
+                       str(microbatch), str(policy["repo_selection_decode_tokens"]), configuration]
+            tokens = policy["repo_selection_prefill_tokens"] if workload == "client-prefill" else policy["repo_selection_decode_tokens"]
+            for sample in search_samples[configuration] + confirmation_samples[configuration]:
+                _require(sample.get("repo_command") == command and sample.get("repo_weights_mode") == "w4"
+                         and sample.get("repo_backend_digest") == records[backend_id]["repo_digest"],
+                         "configuration command/backend or W4 mode differs")
+                _require(sample.get("repo_microbatch") == microbatch and sample.get("repo_workload_tokens") == tokens
+                         and sample.get("repo_timing_scope") == "metaflux-buffer-copy-and-synchronous-queue",
+                         "configuration changed input work or lacks actual buffer/completion timings")
+            discovery[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in search_samples[configuration])
+            rates[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in confirmation_samples[configuration])
+        for value in list(discovery.values()) + list(rates.values()):
+            _number(value, "configuration bandwidth", positive=True)
+        selected = row.get("repo_selected_id")
+        _require(selected in rates, "selected configuration was not independently measured")
+        _require(discovery[selected] == max(discovery.values()), "selected configuration was not the best discovery result")
+        ratio = rates[selected] / max(rates.values())
+        _selection_rounds(search_samples, "search")
+        rounds = _selection_rounds(confirmation_samples, "confirmation")
+        selected_index = sorted(confirmation_samples).index(selected)
+
+        def statistic(resampled):
+            medians = [statistics.median(row[i] for row in resampled) for i in range(len(rates))]
+            return min(medians) / medians[selected_index]
+        interval = _interval(rounds, statistic)
+        _accept_ratio(ratio, interval, 1 - policy["repo_max_selection_gap"], f"configuration selection {workload}")
+        intervals[workload] = interval
+        ratios[workload], winners[workload] = ratio, selected
+    _require(set(policy["repo_required_selection_workloads"]) <= ratios.keys(), "client prefill/decode confirmation is incomplete")
+    return ratios, intervals, winners
 
 
 def _validate_performance_baseline(root, perf, paths, records, policy, policy_root, head, environment):
@@ -348,6 +673,38 @@ def _validate_bandwidth(kinds, policy, records, paths, binding):
         _require(actual == reference, "memory matrix output differs from reference")
         _require(row.get("repo_actual_pool") == pool, "memory placement silently fell back")
         _require(row.get("repo_metric") == "logical-bandwidth", "unsupported physical DRAM or exclusive cache assertion")
+        has_cache_claim = (
+            row.get("repo_cache_attribution") is not None
+            or row.get("repo_cache_hit") is not None
+            or row.get("repo_exclusive_cache") is not None
+        )
+        if has_cache_claim:
+            _require_counter_support(records, paths, binding, device=row.get("repo_device"),
+                                     attribution=row.get("repo_cache_attribution"), hit=row.get("repo_cache_hit"),
+                                     exclusive=row.get("repo_exclusive_cache"))
+
+        if row.get("repo_contention_omitted") is True:
+            raise RepoMeasurementError("CPU/GPU contention observation is omitted")
+        if (device == "cpu" or pool == "shared-host") and policy.get("repo_require_contention", False):
+            _require("repo_contention" in row, "CPU/GPU contention observation is omitted")
+
+        if "repo_cpu_cache_locality" in row:
+            _require(isinstance(row["repo_cpu_cache_locality"], str) and bool(row["repo_cpu_cache_locality"]), "invalid cpu cache locality")
+        if "repo_gpu_cache_regime" in row:
+            _require(isinstance(row["repo_gpu_cache_regime"], str) and bool(row["repo_gpu_cache_regime"]), "invalid gpu cache regime")
+        if "repo_preparation" in row:
+            _require(row["repo_preparation"] in {"cold", "warm"}, "preparation must be cold or warm")
+        if "repo_working_set_bytes" in row:
+            _integer(row["repo_working_set_bytes"], "working set bytes", positive=True)
+        if "repo_thread_affinity" in row:
+            _require(isinstance(row["repo_thread_affinity"], (str, dict, list)), "invalid thread affinity configuration")
+        if "repo_phase_latency_ns" in row:
+            _number(row["repo_phase_latency_ns"], "phase latency ns", positive=True)
+        if "repo_power_thermal" in row:
+            _require(isinstance(row["repo_power_thermal"], dict), "power/thermal reporting must be an object")
+            if row["repo_power_thermal"].get("repo_available") is False:
+                _require("repo_unavailable_reason" in row["repo_power_thermal"], "unavailable power/thermal state requires reason")
+
         factor = {"read": 1, "write": 1, "copy": 2, "triad": 3}[operation]
         _require(row.get("repo_resident_bytes") == size * factor, "multi-buffer residency is incorrect")
         transferred = size * factor * repeats
@@ -380,86 +737,7 @@ def _validate_bandwidth(kinds, policy, records, paths, binding):
     required.update(f"gpu:{pool}:{operation}:{size}" for pool in ("shared-host", "coarse")
                     for operation in ("read", "write", "copy", "triad") for size in policy["repo_gpu_buffer_sizes"])
     _require(required <= medians.keys(), "CPU/GPU memory matrix coverage is incomplete")
-    selections = kinds["configuration-selection"]
-    _require(isinstance(selections, list), "configuration selection must be an array")
-    inputs = kinds["configuration-inputs"]
-    _require(isinstance(inputs, dict), "configuration inputs must be an object")
-    def bound(field, role):
-        identity = inputs.get(field)
-        _require(identity in paths and records[identity].get("repo_role") == role,
-                 "configuration input artifact missing: " + role)
-        _require(records[identity].get("repo_run_id") == binding["repo_run_id"], "stale configuration input: " + role)
-        return identity
-    client_id, backend_id, driver_id, tokens_id, manifest_id = [bound(field, role) for field, role in
-        (("repo_client", "client"), ("repo_backend", "backend"), ("repo_driver", "selection-driver"),
-         ("repo_tokens", "tokens"), ("repo_baseline_manifest", "baseline-manifest"))]
-    model_ids, library_ids = inputs.get("repo_models"), inputs.get("repo_client_libraries")
-    _require(isinstance(model_ids, list) and bool(model_ids) and len(model_ids) == len(set(model_ids)), "configuration model shards missing or duplicated")
-    _require(isinstance(library_ids, list) and bool(library_ids) and len(library_ids) == len(set(library_ids)), "configuration fixed client libraries missing or duplicated")
-    for identity in model_ids + library_ids:
-        _require(identity in paths and records[identity].get("repo_role") == ("model" if identity in model_ids else "client-library")
-                 and records[identity].get("repo_run_id") == binding["repo_run_id"], "configuration input role or run differs")
-    manifest = json.loads(paths[manifest_id].read_text())
-    _require(isinstance(manifest, dict), "configuration baseline manifest must be an object")
-    _require(manifest.get("repo_format") == 2 and manifest.get("repo_weights_mode") == "w4", "configuration baseline is not fixed W4")
-    frozen = manifest.get("repo_input_identity", {})
-    _require(frozen.get("repo_client_digest") == records[client_id]["repo_digest"]
-             and frozen.get("repo_tokens_digest") == records[tokens_id]["repo_digest"]
-             and frozen.get("repo_model_digests") == [records[identity]["repo_digest"] for identity in model_ids],
-             "configuration client/model/token identity differs from the fixed baseline")
-    _require(manifest.get("repo_client_files") == {paths[identity].name: records[identity]["repo_digest"] for identity in [client_id] + library_ids},
-             "configuration client package differs from fixed baseline")
-    ratios = {}
-    intervals = {}
-    winners = {}
-    for row in selections:
-        _require(isinstance(row, dict), "configuration selection must be an object")
-        workload = row.get("repo_workload_id")
-        _require(isinstance(workload, str) and bool(workload) and workload not in ratios, "duplicate or missing selection workload")
-        search, confirmation = row.get("repo_search"), row.get("repo_confirmation")
-        _require(isinstance(search, dict) and isinstance(confirmation, dict) and len(search) >= 2
-                 and set(search) == set(confirmation), "all valid search configurations require independent confirmation")
-        _require(set(search) == {f"ubatch-{size}" for size in policy["repo_selection_microbatches"]},
-                 "configuration search differs from the bounded client microbatch sweep")
-        rates = {}
-        discovery = {}
-        search_samples, confirmation_samples = {}, {}
-        for configuration in search:
-            _require(isinstance(configuration, str) and bool(configuration), "configuration identity is missing")
-            search_samples[configuration] = _bandwidth_samples(search[configuration], paths, records, binding, seen, policy,
-                                                               configuration=configuration, workload=workload, phase="search")
-            confirmation_samples[configuration] = _bandwidth_samples(confirmation[configuration], paths, records, binding, seen, policy,
-                                                                     configuration=configuration, workload=workload, phase="confirmation")
-            microbatch = int(configuration.split("-")[1])
-            command = [str(paths[driver_id]), str(paths[model_ids[0]]), str(paths[tokens_id]), workload,
-                       str(microbatch), str(policy["repo_selection_decode_tokens"]), configuration]
-            tokens = policy["repo_selection_prefill_tokens"] if workload == "client-prefill" else policy["repo_selection_decode_tokens"]
-            for sample in search_samples[configuration] + confirmation_samples[configuration]:
-                _require(sample.get("repo_command") == command and sample.get("repo_weights_mode") == "w4"
-                         and sample.get("repo_backend_digest") == records[backend_id]["repo_digest"],
-                         "configuration command/backend or W4 mode differs")
-                _require(sample.get("repo_microbatch") == microbatch and sample.get("repo_workload_tokens") == tokens
-                         and sample.get("repo_timing_scope") == "metaflux-buffer-copy-and-synchronous-queue",
-                         "configuration changed input work or lacks actual buffer/completion timings")
-            discovery[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in search_samples[configuration])
-            rates[configuration] = 1 / statistics.median(s["repo_elapsed_ns"] for s in confirmation_samples[configuration])
-        for value in list(discovery.values()) + list(rates.values()):
-            _number(value, "configuration bandwidth", positive=True)
-        selected = row.get("repo_selected_id")
-        _require(selected in rates, "selected configuration was not independently measured")
-        _require(discovery[selected] == max(discovery.values()), "selected configuration was not the best discovery result")
-        ratio = rates[selected] / max(rates.values())
-        _selection_rounds(search_samples, "search")
-        rounds = _selection_rounds(confirmation_samples, "confirmation")
-        selected_index = sorted(confirmation_samples).index(selected)
-        def statistic(resampled):
-            medians = [statistics.median(row[i] for row in resampled) for i in range(len(rates))]
-            return min(medians) / medians[selected_index]
-        interval = _interval(rounds, statistic)
-        _accept_ratio(ratio, interval, 1 - policy["repo_max_selection_gap"], f"configuration selection {workload}")
-        intervals[workload] = interval
-        ratios[workload], winners[workload] = ratio, selected
-    _require(set(policy["repo_required_selection_workloads"]) <= ratios.keys(), "client prefill/decode confirmation is incomplete")
+    ratios, intervals, winners = _validate_configuration_selection(kinds, policy, records, paths, binding, seen)
     all_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "sample-log"}
     _require(all_logs == {identity for kind, identity in seen if kind == "artifact"},
              "sample logs were omitted from acceptance; retries or slow/failing runs must remain visible")
@@ -484,6 +762,116 @@ def _validate_bandwidth(kinds, policy, records, paths, binding):
     return {"repo_metric": "logical-bandwidth", "repo_bandwidth_case_count": len(medians),
             "repo_bandwidth_medians_gb_s": medians, "repo_selected_configurations": winners,
             "repo_selection_ratios": ratios, "repo_selection_intervals": intervals}
+
+
+def _validate_compute_throughput(kinds: Mapping[str, Any], policy: Mapping[str, Any],
+                                  records: Mapping[str, Mapping[str, Any]], paths: Mapping[str, Path],
+                                  binding: Mapping[str, Any]) -> dict[str, Any]:
+    kt = kinds["kernel-throughput"]
+    _require(isinstance(kt, dict) and bool(kt), "kernel-throughput observation must be a non-empty object")
+    _require(kt.get("repo_status") != "passed" or "repo_phases" in kt or "repo_configurations" in kt,
+             "fixed PASS assertion is not measurement evidence")
+
+    has_cache_claim = (
+        kt.get("repo_cache_attribution") is not None
+        or kt.get("repo_cache_hit") is not None
+        or kt.get("repo_exclusive_cache") is not None
+        or kt.get("repo_metric") in {"physical-dram", "exclusive-cache", "cache-hit"}
+    )
+    if has_cache_claim:
+        _require_counter_support(records, paths, binding, metric=kt.get("repo_metric"),
+                                 attribution=kt.get("repo_cache_attribution"),
+                                 hit=kt.get("repo_cache_hit"), exclusive=kt.get("repo_exclusive_cache"))
+
+    if kt.get("repo_contention_omitted") is True or (kt.get("repo_cpu_assistance") and "repo_contention" not in kt):
+        raise RepoMeasurementError("CPU/GPU contention observation is omitted")
+
+    computed_throughputs = {}
+    phase_latencies = {}
+    used_compute_logs: set[str] = set()
+    seen_outputs: set[tuple[str, int]] = set()
+    referenced_outputs: dict[str, set[int]] = {}
+    measured_rows: dict[str, int] = {}
+    phases = kt.get("repo_phases", {})
+    _require(isinstance(phases, dict) and bool(phases), "kernel-throughput requires non-empty phase measurements")
+    for phase_name, pdata in phases.items():
+        _require(isinstance(pdata, dict), f"phase {phase_name} must be an object")
+        declared_tokens = _integer(pdata.get("repo_tokens"), f"phase {phase_name} tokens", positive=True)
+        declared_latency = _number(pdata.get("repo_phase_latency_ns"), f"phase {phase_name} latency ns", positive=True)
+        artifact_id = pdata.get("repo_execution_artifact_id")
+        output_index = pdata.get("repo_output_index")
+        _require(isinstance(artifact_id, str) and bool(artifact_id), f"phase {phase_name} lacks an original execution artifact")
+        _require(type(output_index) is int and output_index >= 0, f"phase {phase_name} lacks an original output index")
+        lines, execution = _compute_execution(artifact_id, paths, records, binding, policy)
+        output = (artifact_id, output_index)
+        _require(output not in seen_outputs, f"phase {phase_name} reuses another phase's original output")
+        seen_outputs.add(output)
+        used_compute_logs.add(artifact_id)
+        values = _compute_output_values(lines, artifact_id)
+        measured_rows[artifact_id] = len(values)
+        referenced_outputs.setdefault(artifact_id, set()).add(output_index)
+        _require(output_index < len(values), f"phase {phase_name} original output is missing")
+        value = values[output_index]
+        row_workload = value.get("repo_workload_id")
+        _require(isinstance(row_workload, str) and row_workload in policy["repo_required_selection_workloads"],
+                 f"phase {phase_name} original output belongs to an unbound workload")
+        _require(phase_name == row_workload[len("client-"):],
+                 f"phase {phase_name} contradicts its original execution output: repo_workload_id")
+        _require(pdata.get("repo_workload_id") == row_workload,
+                 f"phase {phase_name} declared workload differs from its original execution output")
+        tokens = _integer(value.get("repo_workload_tokens"), f"phase {phase_name} tokens", positive=True)
+        latency_ns = _number(value.get("repo_elapsed_ns"), f"phase {phase_name} latency ns", positive=True)
+        _require(declared_tokens == tokens, f"phase {phase_name} contradicts its original execution output: repo_tokens")
+        _require(declared_latency == latency_ns, f"phase {phase_name} contradicts its original execution output: repo_phase_latency_ns")
+        _require_row_invocation(value, execution["repo_command"], f"phase {phase_name}")
+        _require_selection_timing(value, f"phase {phase_name}")
+        fixed_scale = policy["repo_selection_prefill_tokens"] if row_workload == "client-prefill" else policy["repo_selection_decode_tokens"]
+        _require(tokens == fixed_scale,
+                 f"phase {phase_name} input scale differs from the fixed {row_workload} workload")
+        _require(latency_ns <= execution["repo_elapsed_ns"],
+                 f"phase {phase_name} latency exceeds its original execution window")
+        useful_tp = _number(tokens * 1e9 / latency_ns, f"useful throughput {phase_name}", positive=True)
+        claimed = pdata.get("repo_useful_throughput")
+        if claimed is not None:
+            _number(claimed, "claimed useful throughput")
+            _require(math.isclose(claimed, useful_tp, rel_tol=1e-4), "claimed useful throughput contradicts raw phase latency")
+        computed_throughputs[phase_name] = useful_tp
+        phase_latencies[phase_name] = latency_ns
+
+    if policy.get("repo_require_contention", False) and "repo_contention" not in kt:
+        raise RepoMeasurementError("CPU/GPU contention observation is omitted")
+    if "repo_contention" in kt:
+        solo_id, concurrent_id, contention_rows = _validate_contention(kt["repo_contention"], records, paths, binding, policy)
+        for identity in (solo_id, concurrent_id):
+            _require((identity, 0) not in seen_outputs,
+                     "contention observation reuses an already consumed measurement output")
+            seen_outputs.add((identity, 0))
+            referenced_outputs.setdefault(identity, set()).add(0)
+        used_compute_logs.update((solo_id, concurrent_id))
+        measured_rows.update(contention_rows)
+
+    seen = set()
+    ratios, intervals, winners = _validate_configuration_selection(kinds, policy, records, paths, binding, seen)
+
+    all_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "sample-log"}
+    if seen:
+        _require(all_logs == {identity for kind, identity in seen if kind == "artifact"},
+                 "sample logs were omitted from acceptance; retries or slow/failing runs must remain visible")
+    compute_logs = {artifact_id for artifact_id, record in records.items() if record.get("repo_role") == "compute-log"}
+    _require(compute_logs == used_compute_logs,
+             "compute execution logs were omitted from acceptance; retries or slow/failing runs must remain visible")
+    for artifact_id, row_count in measured_rows.items():
+        _require(referenced_outputs.get(artifact_id) == set(range(row_count)),
+                 f"compute log {artifact_id} contains unreferenced or duplicated measurement outputs")
+
+    return {
+        "repo_metric": "compute-throughput",
+        "repo_useful_throughputs": computed_throughputs,
+        "repo_phase_latencies_ns": phase_latencies,
+        "repo_selected_configurations": winners,
+        "repo_selection_ratios": ratios,
+        "repo_selection_intervals": intervals,
+    }
 
 
 def _validate_kfd_submit_overhead(kinds: Mapping[str, Any], policy: Mapping[str, Any],
@@ -868,7 +1256,7 @@ def repo_validate_measurements(root: Path, check_id: str, artifacts: Sequence[Ma
         _require(path.is_relative_to(root.resolve()) and path.is_file(), f"artifact missing or outside workspace: {artifact_id}")
         _require(repo_file_digest(path) == artifact.get("repo_digest"), f"artifact digest mismatch: {artifact_id}")
         _require(path.stat().st_size == artifact.get("repo_size"), f"artifact size mismatch: {artifact_id}")
-        if artifact.get("repo_role") in {"sample-log", "bandwidth-log"}:
+        if artifact.get("repo_role") in {"sample-log", "bandwidth-log", "compute-log"}:
             _require(path not in sample_paths, "bandwidth source/sample file was reused under another artifact ID")
             sample_paths.add(path)
         records[artifact_id], paths[artifact_id] = artifact, path
@@ -1224,6 +1612,8 @@ def _validate_single_run(
         computed.update(_validate_kfd_submit_overhead(kinds, policy, records, paths, run_measurements[0], root=root))
     if check_id == "memory-bandwidth":
         computed.update(_validate_bandwidth(kinds, policy, records, paths, run_measurements[0]))
+    if check_id == "compute-throughput":
+        computed.update(_validate_compute_throughput(kinds, policy, records, paths, run_measurements[0]))
     for measurement in run_measurements:
         for key, value in measurement.get("repo_claimed_results", {}).items():
             _require(key in computed, f"unverifiable result declaration: {key}")

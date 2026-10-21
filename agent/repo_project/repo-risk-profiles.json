@@ -360,6 +360,45 @@
       "repo_selection_microbatches": [64, 128],
       "repo_selection_prefill_tokens": 512,
       "repo_selection_decode_tokens": 256
+    },
+    {
+      "repo_check_id": "compute-throughput",
+      "repo_contract_version": 2,
+      "repo_required_roles": [
+        "backend",
+        "client",
+        "model",
+        "corpus",
+        "tokens",
+        "benchmark"
+      ],
+      "repo_required_tests": [],
+      "repo_required_kinds": [
+        "performance",
+        "quality",
+        "kernel-throughput",
+        "configuration-selection",
+        "configuration-inputs",
+        "teardown"
+      ],
+      "repo_min_quality_tokens": 8192,
+      "repo_max_quality_ratio": 1.01,
+      "repo_min_performance_pairs": 20,
+      "repo_min_throughput_ratio": 0.99,
+      "repo_require_contention": true,
+      "repo_search_samples": 10,
+      "repo_confirmation_samples": 20,
+      "repo_max_selection_gap": 0.01,
+      "repo_selection_microbatches": [64, 128],
+      "repo_selection_prefill_tokens": 512,
+      "repo_selection_decode_tokens": 256,
+      "repo_required_selection_workloads": [
+        "client-prefill",
+        "client-decode"
+      ],
+      "repo_gemv_tolerance": 0.0001,
+      "repo_wmma_tolerance": 0.005,
+      "repo_decode_tokens": 256
     }
   ]
 }

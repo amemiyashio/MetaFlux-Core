@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 from agent.repo_engine.repo_baseline import repo_accept_serving_baseline, repo_inherit_serving_baseline
 from agent.repo_engine.repo_measurements import (
-    RepoMeasurementError, _percentile, repo_artifact_record, repo_command_digest, repo_policy_digest, repo_validate_measurements
+    RepoMeasurementError, _compute_output_values, _percentile, repo_artifact_record,
+    repo_command_digest, repo_configuration_order, repo_file_digest, repo_policy_digest,
+    repo_validate_measurements
 )
 
 
@@ -1576,6 +1578,865 @@ class RepoKfdSubmitOverheadMeasurementTests(unittest.TestCase):
             obs = dict(self.valid_observation, **{route: False})
             with self.subTest(route=route), self.assertRaisesRegex(RepoMeasurementError, "must be verified"):
                 self._validate(obs)
+
+
+class RepoPerformanceContractsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "-qm", "fixture"], cwd=self.root, check=True)
+        self.head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        source = Path(__file__).resolve().parents[3]
+        self.policy = next(p for p in json.loads((source / "agent/repo_project/repo-risk-profiles.json").read_text())["repo_acceptance_policies"]
+                           if p["repo_check_id"] == "compute-throughput")
+        self.policy_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        self.policy_path.parent.mkdir(parents=True)
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.policy]}))
+        self.binding = {"repo_check_id": "compute-throughput", "repo_run_id": "contract-run",
+                        "repo_head_revision": self.head, "repo_environment_digest": "contract-env",
+                        "repo_policy_digest": repo_policy_digest(self.policy)}
+        self.artifacts = []
+
+    def artifact(self, path, role, identity):
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != identity]
+        self.artifacts.append(repo_artifact_record(self.root, path, role, identity,
+                                                   check_id="compute-throughput", run_id="contract-run"))
+        return identity
+
+    def test_compute_throughput_policy_exists_and_valid(self):
+        source = Path(__file__).resolve().parents[3]
+        policy = next(p for p in json.loads((source / "agent/repo_project/repo-risk-profiles.json").read_text())["repo_acceptance_policies"]
+                      if p["repo_check_id"] == "compute-throughput")
+        self.assertEqual(policy["repo_contract_version"], 2)
+        self.assertTrue(policy["repo_require_contention"])
+        self.assertEqual(policy["repo_min_throughput_ratio"], 0.99)
+        self.assertEqual(policy["repo_max_selection_gap"], 0.01)
+        self.assertEqual(policy["repo_search_samples"], 10)
+        self.assertEqual(policy["repo_confirmation_samples"], 20)
+        self.assertEqual(policy["repo_min_performance_pairs"], 20)
+        self.assertEqual(policy["repo_min_quality_tokens"], 8192)
+        self.assertEqual(policy["repo_max_quality_ratio"], 1.01)
+        self.assertIn("benchmark", policy["repo_required_roles"])
+        self.assertIn("backend", policy["repo_required_roles"])
+        self.assertIn("kernel-throughput", policy["repo_required_kinds"])
+        self.assertIn("configuration-selection", policy["repo_required_kinds"])
+
+    def test_threshold_0991_accepted_0989_rejected(self):
+        from agent.repo_engine.repo_measurements import _accept_ratio
+        valid_interval = {"repo_lower": 0.991, "repo_upper": 0.998}
+        _accept_ratio(0.991, valid_interval, 0.99, "throughput threshold test")
+
+        with self.assertRaisesRegex(RepoMeasurementError, "is below policy minimum 0.99"):
+            low_interval = {"repo_lower": 0.989, "repo_upper": 0.995}
+            _accept_ratio(0.989, low_interval, 0.99, "throughput threshold test")
+
+    def test_confidence_interval_crossing_099_rejected(self):
+        from agent.repo_engine.repo_measurements import _accept_ratio
+        crossing_interval = {"repo_lower": 0.988, "repo_upper": 1.002}
+        with self.assertRaisesRegex(RepoMeasurementError, "crosses policy minimum 0.99"):
+            _accept_ratio(0.995, crossing_interval, 0.99, "bootstrap crossing test")
+
+    def test_cache_attribution_without_counters_rejected(self):
+        from agent.repo_engine.repo_measurements import _validate_compute_throughput
+        records = {}
+        paths = {}
+        kinds = {
+            "kernel-throughput": {
+                "repo_cache_attribution": "l2-hit",
+                "repo_phases": {"prefill": {"repo_tokens": 512, "repo_phase_latency_ns": 1000000}},
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "cache attribution claimed without hardware counter artifacts"):
+            _validate_compute_throughput(kinds, self.policy, records, paths, self.binding)
+
+        kinds_exclusive = {
+            "kernel-throughput": {
+                "repo_exclusive_cache": True,
+                "repo_phases": {"prefill": {"repo_tokens": 512, "repo_phase_latency_ns": 1000000}},
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "cache attribution claimed without hardware counter artifacts"):
+            _validate_compute_throughput(kinds_exclusive, self.policy, records, paths, self.binding)
+
+    def test_contention_omission_rejected(self):
+        from agent.repo_engine.repo_measurements import _validate_compute_throughput
+        records = {}
+        paths = {}
+        kinds_omitted = {
+            "kernel-throughput": {
+                "repo_contention_omitted": True,
+                "repo_phases": {"prefill": {"repo_tokens": 512, "repo_phase_latency_ns": 1000000}},
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "CPU/GPU contention observation is omitted"):
+            _validate_compute_throughput(kinds_omitted, self.policy, records, paths, self.binding)
+
+        kinds_missing = {
+            "kernel-throughput": {
+                "repo_cpu_assistance": True,
+                "repo_phases": {"prefill": {"repo_tokens": 512, "repo_phase_latency_ns": 1000000}},
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "CPU/GPU contention observation is omitted"):
+            _validate_compute_throughput(kinds_missing, self.policy, records, paths, self.binding)
+
+    def test_fixed_pass_and_nan_rejected(self):
+        from agent.repo_engine.repo_measurements import _validate_compute_throughput
+        records = {}
+        paths = {}
+        kinds_fixed = {
+            "kernel-throughput": {
+                "repo_status": "passed",
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "fixed PASS assertion is not measurement evidence"):
+            _validate_compute_throughput(kinds_fixed, self.policy, records, paths, self.binding)
+
+        kinds_nan = {
+            "kernel-throughput": {
+                "repo_phases": {"prefill": {"repo_tokens": 512, "repo_phase_latency_ns": float("nan")}},
+            }
+        }
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a finite number"):
+            _validate_compute_throughput(kinds_nan, self.policy, records, paths, self.binding)
+
+    def test_stale_evidence_rejected(self):
+        from agent.repo_engine.repo_measurements import _validate_single_run
+        raw_path = self.root / "raw.json"
+        raw_doc = {
+            **self.binding,
+            "repo_inputs": {},
+            "repo_observations": {},
+        }
+        raw_path.write_text(json.dumps(raw_doc))
+        raw_id = self.artifact(raw_path, "raw-result", "raw-id")
+        records = {r["repo_id"]: r for r in self.artifacts}
+        paths = {raw_id: raw_path}
+
+        stale_meas = {**self.binding, "repo_raw_artifact_id": raw_id, "repo_run_id": "old-run"}
+        with self.assertRaisesRegex(RepoMeasurementError, "raw measurement binding differs: repo_run_id"):
+            _validate_single_run(self.root, "compute-throughput", self.policy, "contract-run",
+                                 [stale_meas], records, paths, self.head, "contract-env", self.root)
+
+        stale_meas = {**self.binding, "repo_raw_artifact_id": raw_id}
+        with self.assertRaisesRegex(RepoMeasurementError, "stale measurement binding: repo_head_revision"):
+            _validate_single_run(self.root, "compute-throughput", self.policy, "contract-run",
+                                 [stale_meas], records, paths, "different-head", "contract-env", self.root)
+
+        with self.assertRaisesRegex(RepoMeasurementError, "stale measurement binding: repo_environment_digest"):
+            _validate_single_run(self.root, "compute-throughput", self.policy, "contract-run",
+                                 [stale_meas], records, paths, self.head, "different-env", self.root)
+
+    def test_wrong_backend_rejected(self):
+        from agent.repo_engine.repo_measurements import _validate_single_run
+        raw_path = self.root / "raw.json"
+        raw_doc = {
+            **self.binding,
+            "repo_inputs": {role: role for role in self.policy["repo_required_roles"]},
+            "repo_observations": {},
+        }
+        raw_path.write_text(json.dumps(raw_doc))
+        raw_id = self.artifact(raw_path, "raw-result", "raw-id")
+        measurement = {**self.binding, "repo_raw_artifact_id": raw_id}
+        records = {r["repo_id"]: r for r in self.artifacts}
+        paths = {raw_id: raw_path}
+        with self.assertRaisesRegex(RepoMeasurementError, "required input artifact missing: backend"):
+            _validate_single_run(self.root, "compute-throughput", self.policy, "contract-run",
+                                 [measurement], records, paths, self.head, "contract-env", self.root)
+
+    def test_dependency_and_readiness_rules(self):
+        from agent.repo_engine.repo_plan import load_repo_plan, repo_plan_view
+        plan = load_repo_plan(Path(__file__).resolve().parents[3])
+        view = repo_plan_view(plan)
+        tasks = {t["repo_id"]: t for t in view["repo_tasks"]}
+
+        # Final qualification stays unclaimable until compute-parent integration passes
+        self.assertFalse(tasks["task-serving-qualification"]["repo_claimable"])
+        self.assertIn("task-compute-maximize", tasks["task-serving-qualification"]["repo_waiting_on"])
+
+        # Default adapter workers stay eligible without invented mandatory capability tags
+        for t in plan["repo_tasks"]:
+            if t["repo_id"] in {"task-performance-contracts", "task-bandwidth-maximize", "task-compute-kernels"}:
+                self.assertEqual(t.get("repo_required_capabilities", []), [], f"{t['repo_id']} has invented capability tags")
+
+        # Ready tasks in repo_plan_view must be sorted by priority descending
+        ready_tasks = view["repo_ready_tasks"]
+        priorities = [tasks[tid]["repo_priority"] for tid in ready_tasks]
+        self.assertEqual(priorities, sorted(priorities, reverse=True))
+
+
+class RepoComputeThroughputAcceptanceTests(unittest.TestCase):
+    """Complete compute-throughput acceptance runs through the shared public entry."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--allow-empty", "-qm", "fixture"], cwd=self.root, check=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        source = Path(__file__).resolve().parents[3]
+        profiles = json.loads((source / "agent/repo_project/repo-risk-profiles.json").read_text())
+        self.serving_policy = copy.deepcopy(next(p for p in profiles["repo_acceptance_policies"]
+                                                 if p["repo_check_id"] == "serving-baseline"))
+        self.serving_policy["repo_required_kinds"] = ["quality", "performance"]
+        self.policy = copy.deepcopy(next(p for p in profiles["repo_acceptance_policies"]
+                                         if p["repo_check_id"] == "compute-throughput"))
+        self.policy_path = self.root / "agent/repo_project/repo-risk-profiles.json"
+        self.policy_path.parent.mkdir(parents=True)
+        self.policy_path.write_text(json.dumps({"repo_acceptance_policies": [self.serving_policy, self.policy]}))
+        self.binding = {"repo_check_id": "serving-baseline", "repo_run_id": "fixture-run",
+                        "repo_head_revision": head, "repo_environment_digest": "fixture-environment",
+                        "repo_policy_digest": repo_policy_digest(self.serving_policy)}
+        self.artifacts = []
+        self.counter = 0
+        self.inputs = {}
+        for role in ("backend", "client", "model", "corpus", "tokens"):
+            path = self.root / "tmp" / role
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(" ".join(str(i) for i in range(17 * 512)) if role == "tokens" else "fixture " + role)
+            self.inputs[role] = self.artifact(path, role, role)
+        library = self.root / "tmp/libllama.so"
+        library.write_text("fixture client library")
+        self.artifact(library, "client-library", "libllama")
+        self.capsule = self.root / "agent/agent_tmp/serving-baseline/fixture-run"
+        self.capsule.mkdir(parents=True)
+        backend_file = self.capsule / "libggml-metaflux.so"
+        backend_file.write_text("fixture backend")
+        self.artifact(backend_file, "baseline-backend", "baseline-backend")
+        identity = {"repo_" + role + "_digest": self.record(role)["repo_digest"] for role in ("client", "corpus", "tokens")}
+        identity["repo_model_digests"] = [self.record("model")["repo_digest"]]
+        self.manifest = {"repo_format": 2, "repo_weights_mode": "w4", "repo_source_head": head,
+                         "repo_directory": str(self.capsule.relative_to(self.root)), "repo_input_identity": identity,
+                         "repo_backend_digest": self.record("baseline-backend")["repo_digest"],
+                         "repo_client_files": {"client": self.record("client")["repo_digest"],
+                                               "libllama.so": self.record("libllama")["repo_digest"]},
+                         "repo_workload": ["<client>", "-m", "<model>", "-n", "256", "--ignore-eos"]}
+        self.manifest_path = self.capsule / "repo-baseline.json"
+        token_ids = list(range(17 * 512))
+        tokens = [token_ids[start + i + 1] for start in range(0, len(token_ids) - 511, 512) for i in range(511)]
+        for name in ("reference", "candidate"):
+            path = self.root / (name + ".json")
+            path.write_text(json.dumps({"repo_nll": [3.0] * len(tokens), "repo_predicted_tokens": tokens}))
+            self.artifact(path, "quality-" + name, name)
+        self.manifest["repo_reference_digest"] = self.record("reference")["repo_digest"]
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        (self.capsule.parent / "repo-baseline.json").write_text(json.dumps(self.manifest))
+        self.artifact(self.manifest_path, "baseline-manifest", "baseline-manifest")
+        self.perf = {"repo_pairs": [], "repo_warmup_logs": [], "repo_baseline_backend": "baseline-backend",
+                     "repo_baseline_manifest": "baseline-manifest", "repo_baseline_acceptance": "baseline-acceptance",
+                     "repo_argv": ["fixture-llama", "-m", "fixture-model", "-n", "256", "--ignore-eos"],
+                     "repo_model_artifacts": ["model"]}
+        for round_id in range(-1, self.policy["repo_min_performance_pairs"]):
+            order = ["baseline", "candidate"] if round_id == -1 or round_id % 2 == 0 else ["candidate", "baseline"]
+            pair = {"repo_round_id": round_id, "repo_execution_order": order}
+            for position, role in enumerate(order):
+                ident = role + "-" + str(round_id)
+                execution = {**self.binding, "repo_command": self.perf["repo_argv"], "repo_exit_code": 0,
+                             "repo_timeout": False, "repo_gpu_reset": False, "repo_elapsed_ns": 10000000000,
+                             "repo_weights_mode": "w4", "repo_backend_digest": self.record("backend")["repo_digest"],
+                             "repo_gpu_health": _health(), "repo_round_id": str(round_id), "repo_order": str(position)}
+                path = self.root / (ident + ".log")
+                path.write_text("Generation: 999.9\nMF_REPO_TIMING " + json.dumps({"repo_generated_tokens": 256, "repo_decode_elapsed_ms": 25600.0})
+                                + "\nMF_REPO_EXECUTION " + json.dumps(execution) + "\n")
+                self.artifact(path, "performance-log", ident)
+                if round_id == -1:
+                    self.perf["repo_warmup_logs"].append(ident)
+                else:
+                    pair["repo_" + role + "_log"] = ident
+            if round_id >= 0:
+                self.perf["repo_pairs"].append(pair)
+        self.raw = {**self.binding, "repo_inputs": self.inputs, "repo_observations": {
+            "quality": {"repo_reference_artifact": "reference", "repo_candidate_artifact": "candidate"},
+            "performance": self.perf}}
+        self.raw_path = self.root / "raw.json"
+        self.measurement = {**self.binding, "repo_raw_artifact_id": "raw"}
+        # Accept the serving baseline once; the compute contract then inherits
+        # exactly this fixed client/model/token evidence.
+        self._validate()
+        repo_accept_serving_baseline(self.root, self.artifacts, [self.measurement], "fixture-run")
+        self.artifact(self.capsule / "repo-baseline-acceptance.json", "baseline-acceptance", "baseline-acceptance")
+        self._flip_to_compute()
+
+    def record(self, identity):
+        return next(r for r in self.artifacts if r["repo_id"] == identity)
+
+    def artifact(self, path, role, identity):
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != identity]
+        self.artifacts.append(repo_artifact_record(self.root, path, role, identity,
+                                                   check_id=self.binding["repo_check_id"], run_id="fixture-run"))
+        return identity
+
+    def change_log(self, identity, **diagnostics):
+        record = self.record(identity)
+        path = self.root / record["repo_path"]
+        lines = path.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("MF_REPO_EXECUTION "):
+                document = json.loads(line[len("MF_REPO_EXECUTION "):])
+                document.update(diagnostics)
+                lines[i] = "MF_REPO_EXECUTION " + json.dumps(document)
+        path.write_text("\n".join(lines) + "\n")
+        self.artifact(path, record["repo_role"], identity)
+
+    def change_sample(self, artifact_id, **values):
+        record = self.record(artifact_id)
+        path = self.root / record["repo_path"]
+        document = json.loads(path.read_text())
+        document.update(values)
+        path.write_text(json.dumps(document))
+        self.artifact(path, record["repo_role"], artifact_id)
+
+    def _compute_log(self, identity, workload, phase, concurrency, tokens, latency, elapsed, *, ubatch=128, rows=None):
+        self.counter += 1
+        command = [str(self.root / "tmp/selection-driver"), str(self.root / "tmp/model"),
+                   str(self.root / "tmp/tokens"), workload, str(ubatch), "256", f"ubatch-{ubatch}"]
+        row = {"repo_elapsed_ns": latency, "repo_transfer_ns": 10, "repo_submit_to_fence_ns": 800,
+               "repo_configuration_id": f"ubatch-{ubatch}", "repo_workload_id": workload,
+               "repo_microbatch": ubatch, "repo_workload_tokens": tokens,
+               "repo_timing_scope": "metaflux-buffer-copy-and-synchronous-queue"}
+        execution = {**self.binding, "repo_command": command, "repo_exit_code": 0,
+                     "repo_timeout": False, "repo_gpu_reset": False, "repo_elapsed_ns": elapsed,
+                     "repo_started_ns": 3000000 + self.counter, "repo_workload": workload,
+                     "repo_phase": phase, "repo_concurrency": concurrency,
+                     "repo_backend_digest": self.record("backend")["repo_digest"],
+                     "repo_gpu_health": _health()}
+        path = self.root / (identity + ".log")
+        body = "".join("MF_REPO_SELECTION " + json.dumps(item) + "\n" for item in ([row] if rows is None else rows))
+        path.write_text(body + "MF_REPO_EXECUTION " + json.dumps(execution) + "\n")
+        return self.artifact(path, "compute-log", identity)
+
+    def _selection_invocation(self, workload, ubatch=128):
+        return [str(self.root / "tmp/selection-driver"), str(self.root / "tmp/model"),
+                str(self.root / "tmp/tokens"), workload, str(ubatch), "256", f"ubatch-{ubatch}"]
+
+    def rewrite_compute_rows(self, identity, mutate):
+        record = self.record(identity)
+        path = self.root / record["repo_path"]
+        lines = path.read_text().splitlines()
+        rows = _compute_output_values(lines, identity)
+        execution_line = next(line for line in lines if line.startswith("MF_REPO_EXECUTION "))
+        mutate(rows)
+        path.write_text("".join("MF_REPO_SELECTION " + json.dumps(row) + "\n" for row in rows) + execution_line + "\n")
+        self.artifact(path, record["repo_role"], identity)
+
+    def _selection_samples(self, workload, configuration, phase, duration):
+        count = self.policy["repo_" + phase + "_samples"]
+        microbatch = int(configuration.split("-")[1])
+        command = [str(self.root / "tmp/selection-driver"), str(self.root / "tmp/model"),
+                   str(self.root / "tmp/tokens"), workload, str(microbatch),
+                   str(self.policy["repo_selection_decode_tokens"]), configuration]
+        tokens = self.policy["repo_selection_prefill_tokens"] if workload == "client-prefill" else self.policy["repo_selection_decode_tokens"]
+        result = []
+        for round_id in range(count):
+            self.counter += 1
+            sample_id = f"sel-{self.counter}"
+            order = repo_configuration_order(("ubatch-64", "ubatch-128"), round_id).index(configuration)
+            execution = {**self.binding, "repo_command": command, "repo_elapsed_ns": 1000000,
+                         "repo_started_ns": 4000000 + self.counter, "repo_weights_mode": "w4",
+                         "repo_backend_digest": self.record("backend")["repo_digest"], "repo_exit_code": 0,
+                         "repo_timeout": False, "repo_gpu_reset": False, "repo_gpu_health": _health(),
+                         "repo_phase": phase, "repo_round_id": str(round_id), "repo_order": str(order),
+                         "repo_configuration_id": configuration, "repo_workload_id": workload}
+            value = {"repo_elapsed_ns": duration, "repo_transfer_ns": 10, "repo_submit_to_fence_ns": 800,
+                     "repo_configuration_id": configuration, "repo_workload_id": workload,
+                     "repo_microbatch": microbatch, "repo_workload_tokens": tokens,
+                     "repo_timing_scope": "metaflux-buffer-copy-and-synchronous-queue"}
+            source_id = sample_id + "-source"
+            (self.root / (source_id + ".log")).write_text(
+                "MF_REPO_SELECTION " + json.dumps(value) + "\nMF_REPO_EXECUTION " + json.dumps(execution) + "\n")
+            self.artifact(self.root / (source_id + ".log"), "bandwidth-log", source_id)
+            sample_path = self.root / (sample_id + ".json")
+            sample_path.write_text(json.dumps({**execution, **value, "repo_sample_id": sample_id,
+                                               "repo_execution_artifact_id": source_id, "repo_output_index": 0,
+                                               "repo_process_elapsed_ns": execution["repo_elapsed_ns"],
+                                               "repo_round_id": round_id, "repo_order": order}))
+            result.append(self.artifact(sample_path, "sample-log", sample_id))
+        return result
+
+    def _flip_to_compute(self):
+        self.binding.update(repo_check_id="compute-throughput",
+                            repo_policy_digest=repo_policy_digest(self.policy))
+        self.raw.update(self.binding)
+        self.measurement.update(self.binding)
+        for record in self.artifacts:
+            record["repo_check_id"] = "compute-throughput"
+        for record in [r for r in self.artifacts if r["repo_role"] == "performance-log"]:
+            self.change_log(record["repo_id"], **self.binding)
+        benchmark = self.root / "tmp/build/release/gemm-benchmark"
+        benchmark.parent.mkdir(parents=True, exist_ok=True)
+        benchmark.write_text("fixture benchmark")
+        self.inputs["benchmark"] = self.artifact(benchmark, "benchmark", "benchmark")
+        quality_log = self.root / "quality-execution.log"
+        quality_log.write_text("MF_REPO_EXECUTION " + json.dumps({
+            **self.binding, "repo_command": ["fixture-llama", "--quality"], "repo_exit_code": 0,
+            "repo_timeout": False, "repo_gpu_reset": False, "repo_elapsed_ns": 5000000,
+            "repo_weights_mode": "w4", "repo_backend_digest": self.record("backend")["repo_digest"],
+            "repo_gpu_health": _health()}) + "\n")
+        self.artifact(quality_log, "quality-log", "quality-log")
+        probe = self.root / "lock-probe.json"
+        probe.write_text(json.dumps({"repo_exit_code": 17, "repo_owner_exit_code": 23, "repo_reacquired": True}))
+        self.artifact(probe, "lock-probe", "lock-probe")
+        driver = self.root / "tmp/selection-driver"
+        driver.write_text("fixture selection driver")
+        self.artifact(driver, "selection-driver", "selection-driver")
+        selection_manifest = self.root / "tmp/selection-baseline.json"
+        selection_manifest.write_text(json.dumps({
+            "repo_format": 2, "repo_weights_mode": "w4",
+            "repo_input_identity": {"repo_client_digest": self.record("client")["repo_digest"],
+                                    "repo_tokens_digest": self.record("tokens")["repo_digest"],
+                                    "repo_model_digests": [self.record("model")["repo_digest"]]},
+            "repo_client_files": {"client": self.record("client")["repo_digest"],
+                                  "libllama.so": self.record("libllama")["repo_digest"]}}))
+        self.artifact(selection_manifest, "baseline-manifest", "selection-baseline-manifest")
+        self.config_inputs = {"repo_client": "client", "repo_backend": "backend",
+                              "repo_driver": "selection-driver", "repo_tokens": "tokens",
+                              "repo_models": ["model"], "repo_client_libraries": ["libllama"],
+                              "repo_baseline_manifest": "selection-baseline-manifest"}
+        self.selection_rows = []
+        for workload in self.policy["repo_required_selection_workloads"]:
+            search, confirmation = {}, {}
+            for configuration in ("ubatch-64", "ubatch-128"):
+                search[configuration] = self._selection_samples(workload, configuration, "search",
+                                                                900 if configuration == "ubatch-128" else 1100)
+                confirmation[configuration] = self._selection_samples(workload, configuration, "confirmation",
+                                                                       1005 if configuration == "ubatch-128" else 1000)
+            self.selection_rows.append({"repo_workload_id": workload, "repo_search": search,
+                                        "repo_confirmation": confirmation, "repo_selected_id": "ubatch-128"})
+        # Independent replay executions: one serving_selection run per phase and
+        # per contention side, each emitting one MF_REPO_SELECTION record.
+        self._compute_log("prefill-log", "client-prefill", "prefill", 1, 512, 43400000.0, 200000000)
+        self._compute_log("decode-log", "client-decode", "decode", 1, 256, 135700000.0, 200000000)
+        self._compute_log("solo-log", "client-decode", "decode", 1, 256, 1000000.0, 2000000)
+        self._compute_log("concurrent-log", "client-decode", "decode", 4, 256, 1250000.0, 2500000)
+        self.kt = {"repo_phases": {
+                       "prefill": {"repo_tokens": 512, "repo_phase_latency_ns": 43400000.0,
+                                   "repo_workload_id": "client-prefill",
+                                   "repo_execution_artifact_id": "prefill-log", "repo_output_index": 0},
+                       "decode": {"repo_tokens": 256, "repo_phase_latency_ns": 135700000.0,
+                                  "repo_workload_id": "client-decode",
+                                  "repo_execution_artifact_id": "decode-log", "repo_output_index": 0}},
+                   "repo_contention": {"repo_solo_execution": "solo-log",
+                                       "repo_concurrent_execution": "concurrent-log", "repo_impact": 1.25}}
+        teardown_logs = list(self.perf["repo_warmup_logs"])
+        for pair in self.perf["repo_pairs"]:
+            teardown_logs += [pair["repo_baseline_log"], pair["repo_candidate_log"]]
+        teardown_logs.append("quality-log")
+        self.raw.update(repo_inputs=self.inputs, repo_observations={
+            "quality": {"repo_reference_artifact": "reference", "repo_candidate_artifact": "candidate"},
+            "performance": self.perf,
+            "kernel-throughput": self.kt,
+            "configuration-selection": self.selection_rows,
+            "configuration-inputs": self.config_inputs,
+            "teardown": {"repo_lock_probe": "lock-probe", "repo_execution_logs": teardown_logs}})
+
+    def _validate(self):
+        self.raw_path.write_text(json.dumps(self.raw))
+        self.artifact(self.raw_path, "raw-result", "raw")
+        return repo_validate_measurements(self.root, self.binding["repo_check_id"], self.artifacts,
+                                          [self.measurement], expected_head=self.binding["repo_head_revision"],
+                                          expected_environment=self.binding["repo_environment_digest"])
+
+    def test_complete_bundle_recomputes_every_result(self):
+        result = self._validate()
+        self.assertEqual(result["repo_metric"], "compute-throughput")
+        self.assertAlmostEqual(result["repo_useful_throughputs"]["prefill"], 512e9 / 43400000.0, places=3)
+        self.assertAlmostEqual(result["repo_useful_throughputs"]["decode"], 256e9 / 135700000.0, places=3)
+        self.assertEqual(result["repo_selected_configurations"],
+                         {"client-prefill": "ubatch-128", "client-decode": "ubatch-128"})
+        self.assertAlmostEqual(result["repo_selection_ratios"]["client-prefill"], 1000 / 1005, places=6)
+        self.assertGreaterEqual(result["repo_selection_intervals"]["client-decode"]["repo_lower"], 0.99)
+        self.assertEqual(result["repo_throughput_ratio"], 1.0)
+        self.assertEqual(result["repo_quality_ratio"], 1.0)
+
+    def test_empty_or_missing_configuration_evidence_is_rejected(self):
+        observations = self.raw["repo_observations"]
+        saved_rows = observations["configuration-selection"]
+        observations["configuration-selection"] = []
+        with self.assertRaisesRegex(RepoMeasurementError, "non-empty array"):
+            self._validate()
+        observations["configuration-selection"] = saved_rows
+        saved_inputs = dict(observations["configuration-inputs"])
+        observations["configuration-inputs"] = {}
+        with self.assertRaisesRegex(RepoMeasurementError, "non-empty object"):
+            self._validate()
+        observations["configuration-inputs"] = dict(saved_inputs)
+        observations["configuration-inputs"].pop("repo_driver")
+        with self.assertRaisesRegex(RepoMeasurementError, "configuration input artifact missing"):
+            self._validate()
+        observations["configuration-inputs"] = saved_inputs
+        observations["configuration-selection"] = [row for row in saved_rows if row["repo_workload_id"] == "client-prefill"]
+        with self.assertRaisesRegex(RepoMeasurementError, "prefill/decode confirmation is incomplete"):
+            self._validate()
+        observations["configuration-selection"] = saved_rows
+
+    def test_short_search_confirmation_reuse_and_wrong_rounds_are_rejected(self):
+        row = self.raw["repo_observations"]["configuration-selection"][0]
+        saved_search = row["repo_search"]["ubatch-64"][:]
+        row["repo_search"]["ubatch-64"] = saved_search[:9]
+        with self.assertRaisesRegex(RepoMeasurementError, "10 complete"):
+            self._validate()
+        row["repo_search"]["ubatch-64"] = saved_search
+        saved_confirmation = row["repo_confirmation"]["ubatch-64"][:]
+        row["repo_confirmation"]["ubatch-64"] = saved_confirmation[:19]
+        with self.assertRaisesRegex(RepoMeasurementError, "20 complete"):
+            self._validate()
+        row["repo_confirmation"]["ubatch-64"] = saved_confirmation
+        self.change_sample(saved_confirmation[0], repo_order=1)
+        with self.assertRaisesRegex(RepoMeasurementError, "complete ordered"):
+            self._validate()
+        self.change_sample(saved_confirmation[0], repo_order=0)
+        row["repo_confirmation"]["ubatch-64"][1] = saved_confirmation[0]
+        with self.assertRaisesRegex(RepoMeasurementError, "reused"):
+            self._validate()
+        row["repo_confirmation"]["ubatch-64"] = saved_confirmation
+
+    def test_hidden_sample_and_compute_logs_are_rejected(self):
+        self._compute_log("orphan-log", "client-decode", "decode", 1, 256, 100.0, 1000)
+        with self.assertRaisesRegex(RepoMeasurementError, "compute execution logs were omitted"):
+            self._validate()
+        self._selection_samples("client-prefill", "ubatch-64", "search", 900)
+        with self.assertRaisesRegex(RepoMeasurementError, "sample logs were omitted"):
+            self._validate()
+
+    def test_compute_execution_provenance_is_enforced(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+        llama_cli_shape = [str(self.root / "tmp/client"), "-m", str(self.root / "tmp/model"),
+                           "-f", str(self.root / "tmp/tokens"), "-n", "256"]
+        self.change_log("prefill-log", repo_command=llama_cli_shape)
+        with self.assertRaisesRegex(RepoMeasurementError, "not the bound fixed-token replay executor"):
+            self._validate()
+        self.change_log("prefill-log", repo_command=self._selection_invocation("client-prefill"))
+        self.change_log("prefill-log", repo_backend_digest="deadbeef")
+        with self.assertRaisesRegex(RepoMeasurementError, "contradicts the bound backend artifact"):
+            self._validate()
+        self.change_log("prefill-log", repo_backend_digest=self.record("backend")["repo_digest"])
+        kt["repo_phases"]["prefill"]["repo_workload_id"] = "client-decode"
+        with self.assertRaisesRegex(RepoMeasurementError, "declared workload differs from its original execution output"):
+            self._validate()
+        kt["repo_phases"] = copy.deepcopy(saved)
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(repo_configuration_id="ubatch-64"))
+        with self.assertRaisesRegex(RepoMeasurementError, "configuration differs from its invocation"):
+            self._validate()
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(repo_configuration_id="ubatch-128"))
+        kt["repo_phases"] = saved
+
+    def test_contention_must_run_a_declared_workload(self):
+        def invocation(workload):
+            return [str(self.root / "tmp/selection-driver"), str(self.root / "tmp/model"),
+                    str(self.root / "tmp/tokens"), workload, "128", "256", "ubatch-128"]
+        for workload in ("unrelated-workload", "client-decode"):
+            for identity in ("solo-log", "concurrent-log"):
+                self.change_log(identity, repo_workload=workload, repo_command=invocation(workload))
+                self.rewrite_compute_rows(identity, lambda rows, w=workload: rows[0].update(repo_workload_id=w))
+            if workload == "unrelated-workload":
+                with self.assertRaisesRegex(RepoMeasurementError, "outside the contract's declared workloads"):
+                    self._validate()
+
+    def test_process_window_must_cover_phase_and_contention_latencies(self):
+        self.change_log("prefill-log", repo_elapsed_ns=1000000)
+        with self.assertRaisesRegex(RepoMeasurementError, "latency exceeds its original execution window"):
+            self._validate()
+        self.change_log("prefill-log", repo_elapsed_ns=200000000)
+        self.change_log("solo-log", repo_elapsed_ns=500000)
+        with self.assertRaisesRegex(RepoMeasurementError, "latency exceeds its original execution window"):
+            self._validate()
+        self.change_log("solo-log", repo_elapsed_ns=2000000)
+
+    def test_unreferenced_skipped_and_malformed_measurements_are_rejected(self):
+        slow_row = {"repo_elapsed_ns": 150000000.0, "repo_transfer_ns": 10, "repo_submit_to_fence_ns": 800,
+                    "repo_configuration_id": "ubatch-128", "repo_workload_id": "client-decode",
+                    "repo_microbatch": 128, "repo_workload_tokens": 256,
+                    "repo_timing_scope": "metaflux-buffer-copy-and-synchronous-queue"}
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+        self.rewrite_compute_rows("decode-log", lambda rows: rows.append(dict(slow_row)))
+        with self.assertRaisesRegex(RepoMeasurementError, "unreferenced or duplicated measurement outputs"):
+            self._validate()
+        # Pointing the declaration at the appended row only skips the real
+        # measurement; the skipped row stays unreferenced.
+        kt["repo_phases"]["decode"]["repo_output_index"] = 1
+        kt["repo_phases"]["decode"].update(repo_tokens=256, repo_phase_latency_ns=150000000.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "unreferenced or duplicated measurement outputs"):
+            self._validate()
+        self.rewrite_compute_rows("decode-log", lambda rows: rows.pop())
+        kt["repo_phases"] = copy.deepcopy(saved)
+        kt["repo_phases"]["decode"]["repo_output_index"] = 5
+        with self.assertRaisesRegex(RepoMeasurementError, "original output is missing"):
+            self._validate()
+        kt["repo_phases"] = copy.deepcopy(saved)
+        record = self.record("decode-log")
+        path = self.root / record["repo_path"]
+        path.write_text(path.read_text() + "MF_REPO_SELECTION {broken\n")
+        self.artifact(path, "compute-log", "decode-log")
+        with self.assertRaisesRegex(RepoMeasurementError, "malformed compute measurement row"):
+            self._validate()
+
+    def test_replay_invocation_is_bound_to_real_parameters_and_inputs(self):
+        def invocation(model=None, tokens=None, workload="client-decode", ubatch="128",
+                       decode="256", configuration=None):
+            return [str(self.root / "tmp/selection-driver"),
+                    model or str(self.root / "tmp/model"),
+                    tokens or str(self.root / "tmp/tokens"),
+                    workload, ubatch, decode, configuration or f"ubatch-{ubatch}"]
+        # Wrong arity (a dropped parameter) is rejected.
+        self.change_log("solo-log", repo_command=invocation()[:6])
+        with self.assertRaisesRegex(RepoMeasurementError, "requires exactly MODEL TOKENS WORKLOAD UBATCH DECODE_TOKENS CONFIGURATION"):
+            self._validate()
+        # A llama-cli shaped command is not the replay executor.
+        self.change_log("solo-log", repo_command=[str(self.root / "tmp/client"), "-m", str(self.root / "tmp/model"),
+                                                  "-f", str(self.root / "tmp/tokens"), "-n", "256"])
+        with self.assertRaisesRegex(RepoMeasurementError, "not the bound fixed-token replay executor"):
+            self._validate()
+        # A corpus prefix, a single-character prompt and a foreign file cannot
+        # impersonate the bound token sequence.
+        for tokens_argument in ("fixture corpus", "x", str(self.root / "tmp/corpus"),
+                                str(self.root / "tmp/foreign-tokens.txt")):
+            if tokens_argument.endswith("foreign-tokens.txt"):
+                foreign = self.root / "tmp/foreign-tokens.txt"
+                foreign.write_text("1 2 3")
+            self.change_log("solo-log", repo_command=invocation(tokens=tokens_argument))
+            with self.assertRaisesRegex(RepoMeasurementError, "TOKENS input is not the bound token-sequence artifact"):
+                self._validate()
+        # A replaced model artifact is rejected.
+        other_model = self.root / "tmp/other-model.gguf"
+        other_model.write_text("another model")
+        self.change_log("solo-log", repo_command=invocation(model=str(other_model)))
+        with self.assertRaisesRegex(RepoMeasurementError, "MODEL input is not the bound model artifact"):
+            self._validate()
+        # The WORKLOAD parameter must match the measured workload.
+        self.change_log("solo-log", repo_command=invocation(workload="client-prefill"))
+        with self.assertRaisesRegex(RepoMeasurementError, "WORKLOAD parameter contradicts the measured workload"):
+            self._validate()
+        # UBATCH, DECODE_TOKENS and CONFIGURATION follow the fixed replay contract.
+        self.change_log("solo-log", repo_command=invocation(ubatch="256"))
+        with self.assertRaisesRegex(RepoMeasurementError, "UBATCH parameter is outside the bounded microbatch sweep"):
+            self._validate()
+        self.change_log("solo-log", repo_command=invocation(decode="128"))
+        with self.assertRaisesRegex(RepoMeasurementError, "DECODE_TOKENS parameter differs from the fixed workload"):
+            self._validate()
+        self.change_log("solo-log", repo_command=invocation(configuration="ubatch-64"))
+        with self.assertRaisesRegex(RepoMeasurementError, "CONFIGURATION parameter contradicts its microbatch"):
+            self._validate()
+        self.change_log("solo-log", repo_command=self._selection_invocation("client-decode"))
+        # A corrupted pinned token file cannot pass anywhere in the bundle.
+        record = self.record("tokens")
+        tokens_path = self.root / record["repo_path"]
+        saved_tokens = tokens_path.read_text()
+        tokens_path.write_text("not token ids")
+        self.artifact(tokens_path, "tokens", "tokens")
+        with self.assertRaisesRegex(RepoMeasurementError, "malformed"):
+            self._validate()
+        tokens_path.write_text(saved_tokens)
+        self.artifact(tokens_path, "tokens", "tokens")
+
+    def test_prefill_contention_binds_fixed_input_and_survives(self):
+        saved_contention = copy.deepcopy(self.raw["repo_observations"]["kernel-throughput"]["repo_contention"])
+        saved_artifacts = [record for record in self.artifacts
+                           if record["repo_id"] in ("solo-log", "concurrent-log")]
+        self.artifacts[:] = [record for record in self.artifacts
+                             if record["repo_id"] not in ("solo-log", "concurrent-log")]
+        # A legal prefill contention pair on the real replay path.
+        self._compute_log("solo-prefill-log", "client-prefill", "prefill", 1, 512, 2000000.0, 3000000)
+        self._compute_log("concurrent-prefill-log", "client-prefill", "prefill", 4, 512, 2500000.0, 3500000)
+        self.raw["repo_observations"]["kernel-throughput"]["repo_contention"] = {
+            "repo_solo_execution": "solo-prefill-log",
+            "repo_concurrent_execution": "concurrent-prefill-log",
+            "repo_impact": 2500000.0 / 2000000.0}
+        self._validate()
+        # A tampered prefill input (wrong input role) on the solo side is rejected.
+        tampered = self._selection_invocation("client-prefill")
+        tampered[2] = str(self.root / "tmp/corpus")
+        self.change_log("solo-prefill-log", repo_command=tampered)
+        with self.assertRaisesRegex(RepoMeasurementError, "TOKENS input is not the bound token-sequence artifact"):
+            self._validate()
+        self.raw["repo_observations"]["kernel-throughput"]["repo_contention"] = saved_contention
+        self.artifacts.extend(saved_artifacts)
+
+    def test_phase_input_scale_is_bound_to_the_fixed_workloads(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+        kt["repo_phases"]["prefill"].update(repo_tokens=511)
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(repo_workload_tokens=511))
+        with self.assertRaisesRegex(RepoMeasurementError, "input scale differs from the fixed client-prefill workload"):
+            self._validate()
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(repo_workload_tokens=512))
+        kt["repo_phases"] = copy.deepcopy(saved)
+        kt["repo_phases"]["decode"].update(repo_tokens=255)
+        self.rewrite_compute_rows("decode-log", lambda rows: rows[0].update(repo_workload_tokens=255))
+        with self.assertRaisesRegex(RepoMeasurementError, "input scale differs from the fixed client-decode workload"):
+            self._validate()
+        self.rewrite_compute_rows("decode-log", lambda rows: rows[0].update(repo_workload_tokens=256))
+        kt["repo_phases"] = saved
+        result = self._validate()
+        self.assertAlmostEqual(result["repo_useful_throughputs"]["prefill"], 512e9 / 43400000.0, places=3)
+        self.assertAlmostEqual(result["repo_useful_throughputs"]["decode"], 256e9 / 135700000.0, places=3)
+
+    def test_measurement_rows_survive_field_order_and_whitespace(self):
+        record = self.record("prefill-log")
+        path = self.root / record["repo_path"]
+        original = path.read_text()
+        execution_line = next(line for line in original.splitlines() if line.startswith("MF_REPO_EXECUTION "))
+        reordered = 'MF_REPO_SELECTION {"repo_workload_tokens": 512, "repo_elapsed_ns": 43400000.0, "repo_workload_id": "client-prefill", "repo_microbatch": 128, "repo_configuration_id": "ubatch-128", "repo_timing_scope": "metaflux-buffer-copy-and-synchronous-queue", "repo_transfer_ns": 10, "repo_submit_to_fence_ns": 800}'
+        indented = '   MF_REPO_SELECTION {"repo_timing_scope": "metaflux-buffer-copy-and-synchronous-queue", "repo_submit_to_fence_ns": 800, "repo_transfer_ns": 10, "repo_configuration_id": "ubatch-128", "repo_microbatch": 128, "repo_workload_id": "client-prefill", "repo_elapsed_ns": 43400000.0, "repo_workload_tokens": 512}'
+        path.write_text(reordered + "\n" + indented + "\n" + '{"level": "info"}\n' + execution_line + "\n")
+        self.artifact(path, "compute-log", "prefill-log")
+        with self.assertRaisesRegex(RepoMeasurementError, "unreferenced or duplicated measurement outputs"):
+            self._validate()
+        path.write_text(reordered + "\n" + '{"level": "info"}\n' + execution_line + "\n")
+        self.artifact(path, "compute-log", "prefill-log")
+        result = self._validate()
+        self.assertAlmostEqual(result["repo_useful_throughputs"]["prefill"], 512e9 / 43400000.0, places=3)
+        path.write_text(original)
+        self.artifact(path, "compute-log", "prefill-log")
+
+    def test_timing_components_must_be_self_consistent(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+
+        def set_prefill_row(elapsed, transfer, fence):
+            # The observation and the raw row move together; only the raw
+            # component constraint can reject the contradiction.
+            self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(
+                repo_elapsed_ns=elapsed, repo_transfer_ns=transfer, repo_submit_to_fence_ns=fence))
+            kt["repo_phases"]["prefill"].update(repo_phase_latency_ns=elapsed)
+
+        set_prefill_row(1.0, 10.0, 800.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "below its transfer and submit-to-fence components"):
+            self._validate()
+        set_prefill_row(500.0, 10.0, 800.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "below its transfer and submit-to-fence components"):
+            self._validate()
+        set_prefill_row(810.0, 10.0, 800.0)
+        self._validate()
+        set_prefill_row(1000.0, 0.0, 800.0)
+        self._validate()
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].pop("repo_transfer_ns"))
+        kt["repo_phases"]["prefill"].update(repo_phase_latency_ns=1000.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "finite number"):
+            self._validate()
+        set_prefill_row(1000.0, -1.0, 800.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "must be non-negative"):
+            self._validate()
+        set_prefill_row(1000.0, 10.0, 0.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "expected a positive number"):
+            self._validate()
+        for bad in (float("nan"), float("inf")):
+            set_prefill_row(1000.0, bad, 800.0)
+            with self.assertRaisesRegex(RepoMeasurementError, "finite number"):
+                self._validate()
+        self.rewrite_compute_rows("prefill-log", lambda rows: rows[0].update(
+            repo_elapsed_ns=43400000.0, repo_transfer_ns=10.0, repo_submit_to_fence_ns=800.0))
+        kt["repo_phases"] = saved
+
+        def set_solo_row(elapsed, transfer, fence):
+            self.rewrite_compute_rows("solo-log", lambda rows: rows[0].update(
+                repo_elapsed_ns=elapsed, repo_transfer_ns=transfer, repo_submit_to_fence_ns=fence))
+
+        set_solo_row(1.0, 10.0, 800.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "below its transfer and submit-to-fence components"):
+            self._validate()
+        # Zero copy time stays legal on the contention side with the elapsed
+        # total (and therefore the recomputed impact) unchanged.
+        set_solo_row(1000000.0, 0.0, 800.0)
+        self._validate()
+        set_solo_row(1000000.0, 10.0, 800.0)
+
+    def test_cross_observation_duplicate_reference_is_rejected(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+        kt["repo_phases"]["decode"].update(repo_execution_artifact_id="solo-log", repo_output_index=0,
+                                           repo_tokens=256, repo_phase_latency_ns=1000000.0)
+        with self.assertRaisesRegex(RepoMeasurementError, "reuses an already consumed measurement output"):
+            self._validate()
+        kt["repo_phases"] = saved
+
+    def test_phase_evidence_must_come_from_original_executions(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_phases"])
+        kt["repo_phases"]["decode"]["repo_phase_latency_ns"] = 135700001.0
+        with self.assertRaisesRegex(RepoMeasurementError, "contradicts its original execution output"):
+            self._validate()
+        kt["repo_phases"] = copy.deepcopy(saved)
+        kt["repo_phases"]["decode"]["repo_execution_artifact_id"] = "prefill-log"
+        with self.assertRaisesRegex(RepoMeasurementError, "reuses another phase's original output"):
+            self._validate()
+        kt["repo_phases"] = copy.deepcopy(saved)
+        kt["repo_phases"]["decode"].pop("repo_execution_artifact_id")
+        with self.assertRaisesRegex(RepoMeasurementError, "lacks an original execution artifact"):
+            self._validate()
+        kt["repo_phases"] = saved
+
+    def test_contention_gaps_are_rejected(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        saved = copy.deepcopy(kt["repo_contention"])
+        kt.pop("repo_contention")
+        with self.assertRaisesRegex(RepoMeasurementError, "contention observation is omitted"):
+            self._validate()
+        kt["repo_contention"] = {}
+        kt["repo_cpu_assistance"] = True
+        with self.assertRaisesRegex(RepoMeasurementError, "is empty or not an object"):
+            self._validate()
+        kt.pop("repo_cpu_assistance")
+        kt["repo_contention"] = copy.deepcopy(saved)
+        kt["repo_contention"]["repo_impact"] = float("nan")
+        with self.assertRaisesRegex(RepoMeasurementError, "finite number"):
+            self._validate()
+        kt["repo_contention"]["repo_impact"] = 1.5
+        with self.assertRaisesRegex(RepoMeasurementError, "contradicts the original executions"):
+            self._validate()
+        kt["repo_contention"] = copy.deepcopy(saved)
+        kt["repo_contention"]["repo_solo_execution"] = "concurrent-log"
+        with self.assertRaisesRegex(RepoMeasurementError, "reuses one execution"):
+            self._validate()
+        kt["repo_contention"] = copy.deepcopy(saved)
+        self.change_log("solo-log", repo_concurrency=2)
+        with self.assertRaisesRegex(RepoMeasurementError, "not an isolated run"):
+            self._validate()
+        self.change_log("solo-log", repo_concurrency=1)
+
+    def test_fake_stale_or_unsupported_counters_are_rejected(self):
+        kt = self.raw["repo_observations"]["kernel-throughput"]
+        plain = self.root / "counter-plain.txt"
+        plain.write_text("l2 hit rate 94 percent (plain text)")
+        self.artifact(plain, "hardware-counter", "counter-plain")
+        kt["repo_cache_attribution"] = "l2-hit"
+        with self.assertRaisesRegex(RepoMeasurementError, "not parseable counter data"):
+            self._validate()
+        valid = self.root / "counter-valid.json"
+        valid.write_text(json.dumps({**self.binding, "repo_device": "/dev/dri/renderD128",
+                                     "repo_source": "fixture-profiler", "repo_workload_id": "gemm-benchmark",
+                                     "repo_phase": "prefill", "repo_counters": {"SQ_WAVES": 1024.0}}))
+        self.artifact(valid, "hardware-counter", "counter-valid")
+        with self.assertRaisesRegex(RepoMeasurementError, "not parseable counter data"):
+            self._validate()
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != "counter-plain"]
+        with self.assertRaisesRegex(RepoMeasurementError, "no supported hardware counter basis"):
+            self._validate()
+        stale = self.root / "counter-stale.json"
+        stale.write_text(json.dumps({**self.binding, "repo_run_id": "older-run", "repo_device": "/dev/dri/renderD128",
+                                     "repo_source": "fixture-profiler", "repo_workload_id": "gemm-benchmark",
+                                     "repo_phase": "prefill", "repo_counters": {"SQ_WAVES": 1.0}}))
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != "counter-valid"]
+        self.artifact(stale, "hardware-counter", "counter-stale")
+        with self.assertRaisesRegex(RepoMeasurementError, "stale hardware counter artifact"):
+            self._validate()
+
+    def test_counter_workload_mismatch_on_selection_sample_is_rejected(self):
+        counter = self.root / "counter-other.json"
+        counter.write_text(json.dumps({**self.binding, "repo_device": "/dev/dri/renderD128",
+                                       "repo_source": "fixture-profiler", "repo_workload_id": "another-workload",
+                                       "repo_phase": "search", "repo_counters": {"SQ_WAVES": 1.0}}))
+        self.artifact(counter, "counter-log", "counter-other")
+        row = self.raw["repo_observations"]["configuration-selection"][0]
+        self.change_sample(row["repo_search"]["ubatch-64"][0], repo_cache_attribution="l2-hit")
+        with self.assertRaisesRegex(RepoMeasurementError, "covers another workload"):
+            self._validate()
 
 
 if __name__ == "__main__":

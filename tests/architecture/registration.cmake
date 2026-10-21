@@ -43,6 +43,15 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       PROPERTIES LABELS "harness" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   endforeach()
 
+  add_test(
+    NAME metaflux.performance-contracts
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+      agent.repo_tests.repo_core.repo_test_measurements.RepoPerformanceContractsTests
+      agent.repo_tests.repo_core.repo_test_measurements.RepoComputeThroughputAcceptanceTests
+  )
+  set_tests_properties(metaflux.performance-contracts
+    PROPERTIES LABELS "harness;check:performance-contracts" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
   if(NOT EXISTS "${CMAKE_BINARY_DIR}/metaflux-component-graph.json")
     message(FATAL_ERROR "MetaFlux component graph is missing from the build tree")
   endif()

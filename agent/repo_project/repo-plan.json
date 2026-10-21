@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 524,
+  "repo_plan_revision": 545,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -200,9 +200,9 @@
       "repo_depends_on": [
         "task-serving-baseline"
       ],
-      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline. Contract revision 5 requires independently replayed quality/inference route traces with target and dispatch weight identities and complete, paired projections in every graph. For the pinned single-sequence workload, the first GPU query defines the graph phase: multiple input rows are prefill and one input row is decode. Final-layer output-row selection does not change the phase of that graph; small client warmup graphs remain prefill computations. Reject incomplete or duplicate graph projections and cross-graph compensation. Per-scope phase totals must reconcile without mixing quality and generation. Layer/projection coverage comes only from named raw events, with explicit CPU retention and no hardcoded coverage assertion. Distinguish input tokens from scored prediction tokens and report only dependency-satisfied tasks as claimable. Inherit the requalified baseline containing the accepted KFD repair and steady-submit path; retain the named graph trace and CPU retention fixes.",
+      "repo_description": "Audit existing W4 packing and route before modifying it. Verify legal boundary controls and each rejection branch, finite scaling, GEMV/Split-K mixed error <=1e-4 and WMMA <=5e-3, fixed-token CPU quality, actual prefill/decode dispatch and zero undeclared fallback. Verify production LDS metadata and dispatch consistency, rejecting unaligned-k and zero-lds injections on the live WMMA path. Use fixed W4 client/model/token identities, CPU-reference PPL ratio <=1.01, and 20 alternating paired 256-token generations after one warmup per backend. Both the throughput point estimate and 95% paired-bootstrap lower bound must reach 0.99; preserve every original output and failure. Old contract evidence is invalid. Require Release for both the fixed optimization-before W4 backend and the candidate; verify their CMake build provenance before any GPU measurement. Debug evidence remains historical. Preserve the previous client package, models, corpus and pinned token sequence when establishing the Release baseline. Contract revision 6 requires independently replayed quality/inference route traces with target and dispatch weight identities and complete, paired projections in every graph. For the pinned single-sequence workload, the first GPU query defines the graph phase: multiple input rows are prefill and one input row is decode. Final-layer output-row selection does not change the phase of that graph; small client warmup graphs remain prefill computations. Reject incomplete or duplicate graph projections and cross-graph compensation. Per-scope phase totals must reconcile without mixing quality and generation. Layer/projection coverage comes only from named raw events, with explicit CPU retention and no hardcoded coverage assertion. Distinguish input tokens from scored prediction tokens and report only dependency-satisfied tasks as claimable. Inherit the requalified baseline containing the accepted KFD repair and steady-submit path; retain the named graph trace and CPU retention fixes.",
       "repo_id": "task-w4a16-route",
-      "repo_outcome": "The real stock-client W4 route is correct, demonstrably exercised and measured against the baseline.",
+      "repo_outcome": "The real stock-client W4 route with production LDS verification is correct, demonstrably exercised and measured against the baseline.",
       "repo_owner": "compatibility",
       "repo_parent_task_id": "goal-serving",
       "repo_priority": 90,
@@ -227,7 +227,7 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Verify and close W4A16 gaps in the actual llama.cpp route",
-      "repo_validation_revision": 7
+      "repo_validation_revision": 8
     },
     {
       "repo_acceptance": [

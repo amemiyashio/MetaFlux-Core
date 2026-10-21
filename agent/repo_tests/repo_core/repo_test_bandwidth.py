@@ -386,6 +386,28 @@ class RepoBandwidthMeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(RepoMeasurementError, "independent confirmation"):
             self.validate()
 
+    def test_cache_claims_require_real_run_bound_counters(self):
+        row = self.observations["memory-matrix"][-1]
+        row["repo_cache_attribution"] = "l2-hit"
+        plain = self.root / "counter-plain.txt"
+        plain.write_text("mostly resident in L2 (plain text)")
+        self.artifact(plain, "hardware-counter", "counter-plain")
+        with self.assertRaisesRegex(RepoMeasurementError, "not parseable counter data"):
+            self.validate()
+        valid = self.root / "counter-valid.json"
+        valid.write_text(json.dumps({**self.binding, "repo_device": "cpu", "repo_source": "fixture-profiler",
+                                     "repo_workload_id": "memory-matrix", "repo_phase": "stream",
+                                     "repo_counters": {"L2_HITS": 10.0}}))
+        self.artifact(valid, "hardware-counter", "counter-valid")
+        with self.assertRaisesRegex(RepoMeasurementError, "not parseable counter data"):
+            self.validate()
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != "counter-plain"]
+        with self.assertRaisesRegex(RepoMeasurementError, "does not cover the claimed GPU device"):
+            self.validate()
+        self.artifacts[:] = [r for r in self.artifacts if r["repo_id"] != "counter-valid"]
+        with self.assertRaisesRegex(RepoMeasurementError, "cache attribution claimed without hardware counter artifacts"):
+            self.validate()
+
 
 if __name__ == "__main__":
     unittest.main()

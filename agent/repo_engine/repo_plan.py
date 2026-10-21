@@ -203,6 +203,7 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         and tasks[task_id].get("repo_status", "ready") == "ready"
         and all(tasks[dependency].get("repo_status", "ready") == "delivered" for dependency in _task_dependencies(tasks, task_id))
     ]
+    ready.sort(key=lambda tid: (-int(tasks[tid].get("repo_priority", 0)), tid))
     decomposition_required = [
         task_id for task_id in chain
         if tasks[task_id].get("repo_task_kind") == "coordination"
