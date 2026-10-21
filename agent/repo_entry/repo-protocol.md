@@ -32,7 +32,16 @@ gate, not an authenticated reviewer identity service.
 The CLI rejects `run`, `replan`, `settle`, and `deliver` until admission is
 approved. `inspect` and recovery `handoff` stay available. Approval is bound to
 the report digest, workspace, harness policy, and Nix inputs. Changed inputs
-require another self-check and review; normal plan advancement does not.
+require another self-check and review when they affect execution, policy,
+formal acceptance, normative instructions, hooks or Nix. Product Goal/plan
+records, explanatory `repo-readme.md` files and development-only regression
+modules are excluded from the approval digest. Modules used for formal
+acceptance, test helpers and package entry files remain included. Every
+self-check still runs the complete Python suite. A pending or failed health
+check blocks product work; recovery of the same reviewed version retains its
+original approval. Batch related Harness fixes before the final full self-check
+and submit one report for review, then continue product tasks without per-task
+confirmation.
 The single admission record lives under `agent/agent_tmp/harness/` and never
 contributes to product progress or adds a project task state.
 

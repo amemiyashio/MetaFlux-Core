@@ -131,6 +131,76 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
         self.assertEqual(gate["repo_approved_report_path"], str(approved))
         self.assertEqual(gate["repo_review"], original_review)
 
+    def test_product_records_readmes_and_development_tests_retain_review(self):
+        paths = ("agent/repo-goal.json", "agent/repo_project/repo-plan.json",
+                 "agent/repo-readme.md", "agent/repo_project/repo-readme.md",
+                 "agent/repo_tests/repo_core/repo_test_scheduler.py")
+        for relative in paths:
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text("initial development content\n")
+        approved = repo_fixture_self_check(self.root)
+        original_review = inspect_repo_admission(self.root)["repo_review"]
+        before = repo_harness_digest(self.root)
+        for relative in paths:
+            with self.subTest(path=relative):
+                path = self.root / relative
+                path.write_text(path.read_text() + "\n")
+                self.assertEqual(repo_harness_digest(self.root), before)
+                self.assertEqual(inspect_repo_admission(self.root)["repo_gate_status"], "approved")
+        # New development tests also retain the reviewed execution version.
+        (self.root / "agent/repo_tests/repo_core/repo_test_new.py").write_text("# regression\n")
+        self.assertEqual(repo_harness_digest(self.root), before)
+        latest = repo_fixture_self_check(self.root, approve=False)
+        gate = inspect_repo_admission(self.root)
+        self.assertNotEqual(approved, latest)
+        self.assertEqual(gate["repo_gate_status"], "approved")
+        self.assertEqual(gate["repo_review"], original_review)
+
+    def test_development_test_health_failure_blocks_until_recovery_without_new_review(self):
+        approved = repo_fixture_self_check(self.root)
+        path = self.root / "agent/repo_tests/repo_core/repo_test_new.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# changed regression\n")
+        record_repo_self_check(self.root, approved.parent / "pending-report.json")
+        self.assertEqual(inspect_repo_admission(self.root)["repo_gate_status"], "self-check-required")
+        repo_fixture_self_check(self.root, approve=False, status="failed")
+        self.assertEqual(self.invoke("run")[0], 2)
+        repo_fixture_self_check(self.root, approve=False)
+        gate = inspect_repo_admission(self.root)
+        self.assertEqual(gate["repo_gate_status"], "approved")
+        self.assertEqual(gate["repo_approved_report_path"], str(approved))
+
+    def test_execution_policy_and_acceptance_inputs_still_require_new_review(self):
+        for relative in (
+            "agent/repo_engine/repo_executor.py",
+            "agent/repo_engine/repo_measurements.py",
+            "agent/repo_engine/new_runtime.py",
+            "agent/repo_engine/repo-plan.json",  # Only the actual product plan is exempt.
+            "agent/repo_entry/repo-protocol.md",
+            "agent/repo_project/repo-profile.json",
+            "agent/repo_project/repo-risk-profiles.json",
+            "agent/repo_schemas/repo-task.schema.json",
+            "agent/repo_tests/repo_core/repo_test_measurements.py",
+            "agent/repo_tests/repo_core/repo_test_route.py",
+            "agent/repo_tests/repo_fixtures.py",
+            "agent/repo_tests/repo_core/__init__.py",
+            ".agents/skills/repo-agent-conformance/SKILL.md",
+            "nix/runtime.nix", "flake.lock",
+            "tests/architecture/registration.cmake",
+        ):
+            with self.subTest(path=relative):
+                repo_fixture_self_check(self.root)
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text((path.read_text() if path.exists() else "") + "\n")
+                self.assertEqual(inspect_repo_admission(self.root)["repo_gate_status"], "self-check-required")
+                repo_fixture_self_check(self.root, approve=False)
+                gate = inspect_repo_admission(self.root)
+                self.assertEqual(gate["repo_gate_status"], "awaiting-human-review")
+                self.assertIsNone(gate["repo_review"])
+
     def test_failed_health_blocks_then_same_version_recovery_uses_original_review(self):
         approved = repo_fixture_self_check(self.root)
         repo_fixture_self_check(self.root, approve=False, status="failed")

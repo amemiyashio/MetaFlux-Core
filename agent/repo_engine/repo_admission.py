@@ -18,20 +18,35 @@ REPO_CONFORMANCE_CHECKS = frozenset({
     "compileall", "python-tests", "recursive-rehearsal", "project-mutation",
 })
 
+# Formal acceptance and its existing shared test helpers remain execution inputs.
+# Keep this set in step with the reviewed CTest registration and module imports.
+REPO_ACCEPTANCE_TEST_FILES = frozenset({
+    "agent/repo_tests/repo_core/repo_test_measurements.py",
+    "agent/repo_tests/repo_core/repo_test_route.py",
+})
+
 
 class RepoAdmissionError(ValueError):
     """Project work needs a current passed rehearsal and explicit human review."""
 
 
 def repo_harness_digest(root: Path) -> str:
-    """Bind review to harness policy and Nix inputs, excluding product progress."""
+    """Bind review to execution and policy inputs, including acceptance tests."""
     paths = set()
     for directory in ("agent", ".agents/skills/repo-agent-conformance", "nix"):
         for directory_path, directories, files in os.walk(root / directory, followlinks=False):
             directories[:] = [name for name in directories if name not in {"agent_tmp", "__pycache__"}]
             for name in files:
-                if name != "repo-plan.json":
-                    paths.add(Path(directory_path) / name)
+                path = Path(directory_path) / name
+                relative = path.relative_to(root).as_posix()
+                if relative in {"agent/repo-goal.json", "agent/repo_project/repo-plan.json"}:
+                    continue
+                if name == "repo-readme.md":
+                    continue  # Explanatory READMEs; protocol/constraints/Skill remain reviewed.
+                if (relative.startswith("agent/repo_tests/") and name.startswith("repo_test_")
+                    and name.endswith(".py") and relative not in REPO_ACCEPTANCE_TEST_FILES):
+                    continue  # Development regressions still run in every self-check.
+                paths.add(path)
     for name in ("AGENTS.md", "flake.nix", "flake.lock", ".codex/config.toml", ".codex/hooks.json", ".claude/settings.json", ".zcode/config.json", ".githooks/pre-commit", "tests/architecture/registration.cmake"):
         if (root / name).exists():
             paths.add(root / name)
