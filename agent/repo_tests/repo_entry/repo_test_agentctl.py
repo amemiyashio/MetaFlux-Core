@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 from agent.repo_tests.repo_fixtures import repo_fixture_plan, repo_fixture_self_check
 
-from agent.repo_entry.repo_agentctl import _parser, repo_main
+from agent.repo_entry.repo_agentctl import _parser, _emit, _finding_groups, _checked_diagnostics, repo_main
+from agent.repo_engine.repo_evidence import RepoCheckResult, aggregate_repo_evidence
 from agent.repo_engine.repo_scheduler import RepoScheduler
 from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_scheduler import RepoSchedulerError
@@ -105,6 +106,177 @@ class AgentCtlIntegrationTests(unittest.TestCase):
         code, replanned = self.invoke("replan", "--repo-patch", json.dumps(substantive_patch))
         self.assertEqual(code, 0, replanned)
         self.assertEqual(self.invoke("inspect")[1]["repo_blockers"], [])
+
+    def test_handoff_does_not_hide_the_latest_checked_failure(self) -> None:
+        self.configure_delivery()
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            code, failed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf",
+                                       "--repo-execute", "--repo-check", "leaf:python3 -c 'raise SystemExit(1)'")
+        self.assertEqual(code, 0, failed)
+        checked = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+        code, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        self.assertEqual(code, 0, claimed)
+        self.invoke("handoff", "--repo-agent-id", "worker", "--repo-lease-id",
+                    claimed["repo_scheduler"]["repo_lease_id"], "--repo-reason", "resource interruption")
+        _, document = self.invoke("inspect")
+        summary = document["repo_project_view"]["repo_failure_summary"][0]
+        self.assertEqual(summary["repo_attempt_id"], checked["repo_attempt_id"])
+        self.assertEqual(summary["repo_verified_failed_executions"], 1)
+        self.assertEqual(summary["repo_infrastructure_interruptions"], 1)
+        self.assertEqual(summary["repo_blocking_diagnostic_count"], checked["repo_blocking_diagnostic_count"])
+        self.assertEqual(summary["repo_failed_check_count"], 1)
+        self.assertIn("leaf: acceptance failed", document["repo_blockers"][0])
+
+    def test_unchecked_interruption_is_not_a_verified_failure(self) -> None:
+        self.configure_delivery()
+        _, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        self.invoke("handoff", "--repo-agent-id", "worker", "--repo-lease-id",
+                    claimed["repo_scheduler"]["repo_lease_id"], "--repo-reason", "resource interruption")
+        summary = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+        self.assertEqual(summary["repo_verified_failed_executions"], 0)
+        self.assertEqual(summary["repo_infrastructure_interruptions"], 1)
+        self.assertEqual(summary["repo_blocking_diagnostic_count"], 0)
+
+    def test_zero_diagnostic_failed_execution_remains_visible(self) -> None:
+        self.configure_delivery()
+        _, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        claim = claimed["repo_scheduler"]
+        bundle = aggregate_repo_evidence([RepoCheckResult("leaf", ("false",), "failed", 1)])
+        path = Path(claim["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(bundle.to_dict()))
+        path.with_name("repo-findings.json").write_text("[]")
+        scheduler = RepoScheduler(self.root)
+        scheduler.progress(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"],
+                           repo_evidence_digest=bundle.repo_digest, repo_blocking_findings=0)
+        scheduler.handoff(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"], repo_reason="checked failure")
+        _, document = self.invoke("inspect")
+        summary = document["repo_project_view"]["repo_failure_summary"][0]
+        self.assertEqual(summary["repo_verified_failed_executions"], 1)
+        self.assertEqual(summary["repo_blocking_diagnostic_count"], 0)
+        self.assertEqual(summary["repo_failed_check_count"], 1)
+        self.assertIn("leaf: acceptance failed", document["repo_blockers"][0])
+
+    def test_retained_digest_interruptions_do_not_hide_checked_failure(self) -> None:
+        self.configure_delivery()
+        with patch("agent.repo_engine.repo_executor.run_repo_in_environment", side_effect=lambda root, spec, command, **kwargs: subprocess.run(command, cwd=root, capture_output=True, text=True, **kwargs)):
+            self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf",
+                        "--repo-execute", "--repo-check", "leaf:python3 -c 'raise SystemExit(1)'")
+        checked = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+        for index, kind in enumerate(("collection error", "digest mismatch", "invalid JSON"), 1):
+            with self.subTest(kind=kind):
+                _, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+                claim = claimed["repo_scheduler"]
+                bundle = aggregate_repo_evidence([RepoCheckResult("leaf", ("false",), "failed", 1)],
+                    repo_metadata={"repo_collection_errors": ["interrupted collector"]} if index == 1 else {})
+                path = Path(claim["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json"
+                path.write_text("invalid JSON" if index == 3 else json.dumps(bundle.to_dict()))
+                scheduler = RepoScheduler(self.root)
+                recorded_digest = "mismatched digest" if index == 2 else bundle.repo_digest
+                scheduler.progress(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"],
+                                   repo_evidence_digest=recorded_digest, repo_blocking_findings=3)
+                running = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+                self.assertEqual(running["repo_attempt_id"], checked["repo_attempt_id"])
+                self.assertEqual(running["repo_verified_failed_executions"], 1)
+                scheduler.handoff(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"], repo_reason=kind)
+                state = scheduler.inspect()
+                attempt = next(item for item in state["repo_attempts"] if item["repo_attempt_id"] == claim["repo_attempt_id"])
+                self.assertEqual(attempt["repo_status"], "interrupted")
+                self.assertEqual(attempt["repo_evidence_digest"], recorded_digest)
+                summary = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+                self.assertEqual(summary["repo_attempt_id"], checked["repo_attempt_id"])
+                self.assertEqual(summary["repo_verified_failed_executions"], 1)
+                self.assertEqual(summary["repo_infrastructure_interruptions"], index)
+                self.assertEqual(summary["repo_blocking_diagnostic_count"], checked["repo_blocking_diagnostic_count"])
+
+    def test_collection_error_with_digest_is_only_an_interruption(self) -> None:
+        self.configure_delivery()
+        _, claimed = self.invoke("run", "--repo-agent-id", "worker", "--repo-task-id", "leaf")
+        claim = claimed["repo_scheduler"]
+        bundle = aggregate_repo_evidence([RepoCheckResult("leaf", ("false",), "failed", 1)],
+                                         repo_metadata={"repo_collection_errors": ["interrupted collector"]})
+        path = Path(claim["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(bundle.to_dict()))
+        scheduler = RepoScheduler(self.root)
+        scheduler.progress(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"],
+                           repo_evidence_digest=bundle.repo_digest, repo_blocking_findings=3)
+        scheduler.handoff(repo_agent_id="worker", repo_lease_id=claim["repo_lease_id"], repo_reason="collection error")
+        summary = self.invoke("inspect")[1]["repo_project_view"]["repo_failure_summary"][0]
+        self.assertEqual(summary["repo_verified_failed_executions"], 0)
+        self.assertEqual(summary["repo_infrastructure_interruptions"], 1)
+        self.assertEqual(summary["repo_blocking_diagnostic_count"], 0)
+        self.assertIsNone(summary["repo_attempt_id"])
+
+    def test_check_grouping_preserves_three_canonical_findings(self) -> None:
+        findings = [{"repo_id": name, "repo_severity": "blocking", "repo_status": "open",
+                     "repo_claim": name, "repo_evidence": [f"repo_evidence.{field}[memory-bandwidth]"]}
+                    for name, field in (("MF-CHECK-memory-bandwidth", "repo_results"),
+                                        ("MF-MEASUREMENT-memory-bandwidth", "repo_measurements"),
+                                        ("MF-CORRECTNESS-memory-bandwidth", "repo_results"))]
+        results = [RepoCheckResult("memory-bandwidth", ("false",), "failed", 1).to_dict()]
+        original = json.loads(json.dumps(findings))
+        groups = _finding_groups(findings, results)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["repo_check_id"], "memory-bandwidth")
+        self.assertEqual(groups[0]["repo_findings"], original)
+        document = {"repo_status": "ready", "repo_challenge": {"repo_findings": findings},
+                    "repo_execution": {"repo_evidence": {"repo_results": results}}}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _emit(document, False)
+        self.assertEqual(output.getvalue().count("check: memory-bandwidth"), 1)
+        self.assertIn("3 diagnostics", output.getvalue())
+        self.assertEqual(findings, original)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _emit(document, True)
+        self.assertEqual(json.loads(output.getvalue())["repo_challenge"]["repo_findings"], original)
+
+    def test_unknown_check_references_remain_unassociated(self) -> None:
+        results = [RepoCheckResult("memory-bandwidth", ("false",), "failed", 1).to_dict(),
+                   RepoCheckResult("serving-baseline", ("true",), "passed", 0).to_dict()]
+        findings = [{"repo_id": "unknown", "repo_evidence": ["repo_evidence.repo_results[w4a16-route]"]},
+                    {"repo_id": "known", "repo_evidence": ["repo_evidence.repo_measurements[serving-baseline]"]}]
+        groups = _finding_groups(findings, results)
+        self.assertEqual([item["repo_check_id"] for item in groups], ["memory-bandwidth", None, "serving-baseline"])
+        self.assertEqual(groups[1]["repo_findings"], [findings[0]])
+        self.assertEqual(groups[2]["repo_status"], "passed")
+        self.assertEqual(groups[2]["repo_findings"], [findings[1]])
+
+    def test_mismatched_or_invalid_evidence_keeps_cached_failure_visible(self) -> None:
+        workspace = self.root / "agent/agent_tmp/worktrees/evidence"
+        path = workspace / "agent/agent_tmp/harness/repo-evidence.json"
+        path.parent.mkdir(parents=True)
+        bundle = aggregate_repo_evidence([RepoCheckResult("one", ("false",), "failed", 1)])
+        path.write_text(json.dumps(bundle.to_dict()))
+        attempt = {"repo_attempt_id": "checked", "repo_workspace_path": str(workspace),
+                   "repo_evidence_digest": "different-recorded-digest", "repo_blocking_findings": 3}
+        for contents in (path.read_text(), "invalid JSON"):
+            path.write_text(contents)
+            summary = _checked_diagnostics(self.root, attempt)
+            self.assertFalse(summary["repo_details_available"])
+            self.assertEqual(summary["repo_blocking_diagnostic_count"], 3)
+            self.assertIsNone(summary["repo_failed_check_count"])
+            self.assertEqual(summary["repo_finding_groups"], [])
+
+    def test_invalid_findings_do_not_replace_the_checked_failure(self) -> None:
+        workspace = self.root / "agent/agent_tmp/worktrees/evidence"
+        path = workspace / "agent/agent_tmp/harness/repo-evidence.json"
+        path.parent.mkdir(parents=True)
+        bundle = aggregate_repo_evidence([RepoCheckResult("one", ("false",), "failed", 1)])
+        path.write_text(json.dumps(bundle.to_dict()))
+        raw = json.dumps([{"repo_severity": [], "repo_evidence": [5]}])
+        path.with_name("repo-findings.json").write_text(raw)
+        attempt = {"repo_attempt_id": "checked", "repo_workspace_path": str(workspace),
+                   "repo_evidence_digest": bundle.repo_digest, "repo_blocking_findings": 3}
+        summary = _checked_diagnostics(self.root, attempt)
+        self.assertTrue(summary["repo_details_available"])
+        self.assertFalse(summary["repo_findings_available"])
+        self.assertEqual(summary["repo_blocking_diagnostic_count"], 3)
+        self.assertEqual(summary["repo_failed_check_count"], 1)
+        self.assertEqual(summary["repo_finding_groups"][0]["repo_check_id"], "one")
+        self.assertEqual(path.with_name("repo-findings.json").read_text(), raw)
 
     @patch("agent.repo_engine.repo_decompose.run_repo_in_environment")
     def test_planner_failure_is_persisted_and_recoverable(self, run_planner) -> None:

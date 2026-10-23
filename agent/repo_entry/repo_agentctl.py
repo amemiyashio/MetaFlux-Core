@@ -7,6 +7,7 @@ import argparse
 from contextlib import nullcontext
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -29,6 +30,8 @@ from agent.repo_engine.repo_decompose import RepoPlanPatch
 from agent.repo_engine.repo_scheduler_plan import repo_scheduler_decompose
 from agent.repo_engine.repo_scheduler_support import repo_task_contract_digest
 from agent.repo_engine.repo_executor import execute_repo_attempt
+from agent.repo_engine.repo_diagnostics import repo_findings_from_dicts
+from agent.repo_engine.repo_evidence import repo_evidence_from_dict
 from agent.repo_engine.repo_integrator import RepoIntegrator
 from agent.repo_engine.repo_project_view import load_repo_goal_objective, repo_accepted_root_tasks
 from agent.repo_engine.repo_plan import (
@@ -52,8 +55,75 @@ def _root(args: argparse.Namespace) -> Path:
     return repo_writable_path(args.root) if args.root else Path(__file__).resolve().parents[2]
 
 
+def _finding_groups(findings: list[dict], results: list[dict]) -> list[dict]:
+    """Project diagnostics by check without replacing their canonical records."""
+    statuses = {item["repo_id"]: item["repo_status"] for item in results}
+    groups = {item["repo_id"]: {"repo_check_id": item["repo_id"],
+              "repo_status": item["repo_status"], "repo_findings": []}
+              for item in results if item["repo_status"] != "passed"
+              and not (item["repo_status"] == "skipped" and item.get("repo_optional"))}
+    for finding in findings:
+        check_ids = {match.group(1) for ref in finding.get("repo_evidence", [])
+                     if (match := re.fullmatch(r"repo_evidence\.(?:repo_results|repo_measurements)\[([^\]]+)\]", ref))
+                     and match.group(1) in statuses}
+        for check_id in sorted(check_ids) if check_ids else [None]:
+            group = groups.setdefault(check_id, {"repo_check_id": check_id, "repo_status": statuses.get(check_id), "repo_findings": []})
+            group["repo_findings"].append(finding)
+    return list(groups.values())
+
+
+def _checked_diagnostics(root: Path, attempt: dict) -> dict:
+    summary = {"repo_attempt_id": attempt["repo_attempt_id"],
+               "repo_blocking_diagnostic_count": attempt.get("repo_blocking_findings", 0),
+               "repo_failed_check_count": None, "repo_finding_groups": [], "repo_findings": [],
+               "repo_details_available": False, "repo_findings_available": False}
+    path = (Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json").resolve()
+    if not path.is_relative_to(root.resolve()):
+        summary["repo_evidence_path"] = "invalid repository worktree; inspect scheduler diagnostics"
+        return summary
+    summary["repo_evidence_path"] = str(path.relative_to(root.resolve()))
+    try:
+        evidence = repo_evidence_from_dict(_read_json(path))
+        if evidence.repo_digest != attempt["repo_evidence_digest"]:
+            return summary
+    except (ValueError, TypeError):
+        return summary
+    findings_path = path.with_name("repo-findings.json").resolve()
+    findings = _read_json(findings_path) if findings_path.is_relative_to(root.resolve()) else None
+    valid_findings = True
+    try:
+        if not isinstance(findings, list):
+            raise ValueError("findings must be an array")
+        repo_findings_from_dicts(findings)
+    except (TypeError, ValueError):
+        findings = []
+        valid_findings = False
+    blocking = sum(item.get("repo_status") == "open" and item.get("repo_severity") in {"blocking", "fatal"} for item in findings)
+    # Reused worktrees may already contain a later claim's findings file.
+    if not valid_findings or blocking != summary["repo_blocking_diagnostic_count"]:
+        findings = []
+    else:
+        summary["repo_findings_available"] = True
+    results = [item.to_dict() for item in evidence.repo_results]
+    summary.update(repo_details_available=True, repo_findings=findings,
+                   repo_failed_check_count=sum(item["repo_status"] != "passed" and not (item["repo_status"] == "skipped" and item.get("repo_optional")) for item in results),
+                   repo_finding_groups=_finding_groups(findings, results))
+    return summary
+
+
+def _print_finding_groups(groups: list[dict]) -> None:
+    for group in groups:
+        print(f"check: {group['repo_check_id'] or 'unassociated diagnostics'} ({len(group['repo_findings'])} diagnostics)")
+        for finding in group["repo_findings"]:
+            print(f"  {finding.get('repo_severity', 'unknown')} {finding.get('repo_id', '')}: {finding.get('repo_claim', '')}")
+
+
 
 def _emit(document: dict[str, Any], json_mode: bool) -> None:
+    findings = document.get("repo_findings", document.get("repo_challenge", {}).get("repo_findings", []))
+    if findings:
+        results = document.get("repo_execution", {}).get("repo_evidence", {}).get("repo_results", [])
+        document = {**document, "repo_finding_groups": _finding_groups(findings, results)}
     if json_mode:
         print(json.dumps(document, indent=2, sort_keys=True))
         return
@@ -66,9 +136,13 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
         print(document["repo_message"])
     for item in document.get("repo_blockers", []):
         print(f"blocker: {item}")
-    for finding in document.get("repo_findings", []):
-        print(f"finding: {finding.get('repo_severity', 'unknown')} {finding.get('repo_id', '')}: {finding.get('repo_claim', '')}")
+    _print_finding_groups(document.get("repo_finding_groups", []))
     view = document.get("repo_project_view", {})
+    for summary in view.get("repo_failure_summary", []):
+        print(f"history: {summary['repo_task_id']}: {summary['repo_verified_failed_executions']} verified failed executions; "
+              f"{summary['repo_infrastructure_interruptions']} infrastructure interruptions; "
+              f"{summary['repo_blocking_diagnostic_count']} blocking diagnostics")
+        _print_finding_groups(summary["repo_finding_groups"])
     for task_id in view.get("repo_claimable_tasks", []):
         print(f"claimable: {task_id}")
     for task in view.get("repo_waiting_tasks", []):
@@ -88,28 +162,47 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         and (task.get("repo_task_kind") == "coordination" or not task.get("repo_candidate_group_id"))
     ]
     active = [task["repo_id"] for task in tasks if task.get("repo_status") in {"implementing", "checking"}]
+    latest_attempts = {}
     latest_checked = {}
     for attempt in scheduler_view["repo_attempts"]:
-        latest_checked.setdefault(attempt["repo_task_id"], attempt)
+        task_id = attempt["repo_task_id"]
+        latest_attempts.setdefault(task_id, attempt)
+        if attempt.get("repo_evidence_digest") and attempt.get("repo_status") in {"failed", "completed"}:
+            latest_checked.setdefault((task_id, attempt.get("repo_contract_digest")), attempt)
     blockers = []
+    failure_summaries = []
     for task in tasks:
-        attempt = latest_checked.get(task["repo_id"])
-        if (not attempt or task.get("repo_candidate_group_id") or task.get("repo_status") == "delivered"
-                or attempt.get("repo_acceptance_passed")
-                or attempt.get("repo_contract_digest") != repo_task_contract_digest(root, task)):
+        digest = repo_task_contract_digest(root, task)
+        attempt = latest_checked.get((task["repo_id"], digest))
+        history = [item for item in scheduler_view["repo_attempts"]
+                   if item["repo_task_id"] == task["repo_id"] and item.get("repo_contract_digest") == digest]
+        interrupted = sum(item.get("repo_status") == "interrupted" or (
+            item.get("repo_status") == "failed" and not item.get("repo_evidence_digest")
+            and bool(item.get("repo_interruption_reason"))) for item in history)
+        if task.get("repo_candidate_group_id") or task.get("repo_status") == "delivered":
             continue
-        if not attempt.get("repo_evidence_digest"):
-            if attempt.get("repo_interruption_reason"):
-                blockers.append(f"{task['repo_id']}: {attempt['repo_interruption_reason']}")
+        if not attempt:
+            if interrupted:
+                failure_summaries.append({"repo_task_id": task["repo_id"], "repo_attempt_id": None,
+                    "repo_verified_failed_executions": 0, "repo_infrastructure_interruptions": interrupted,
+                    "repo_blocking_diagnostic_count": 0, "repo_failed_check_count": None,
+                    "repo_findings": [], "repo_finding_groups": [], "repo_details_available": False,
+                    "repo_findings_available": False})
+                blockers.append(f"{task['repo_id']}: {history[0].get('repo_interruption_reason') or 'infrastructure interruption'}; "
+                                f"0 verified failed executions; {interrupted} infrastructure interruptions; 0 blocking diagnostics")
             continue
-        if not attempt.get("repo_blocking_findings"):
+        if attempt.get("repo_acceptance_passed"):
             continue
-        try:
-            evidence_path = (Path(attempt["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json").resolve().relative_to(root.resolve())
-            location = str(evidence_path)
-        except ValueError:
-            location = "invalid repository worktree; inspect scheduler diagnostics"
-        blockers.append(f"{task['repo_id']}: acceptance failed with {attempt['repo_blocking_findings']} blocking findings; evidence: {location}")
+        summary = {"repo_task_id": task["repo_id"], **_checked_diagnostics(root, attempt),
+                   "repo_verified_failed_executions": sum(item.get("repo_status") == "failed" and bool(item.get("repo_evidence_digest")) for item in history),
+                   "repo_infrastructure_interruptions": interrupted}
+        failure_summaries.append(summary)
+        checks = summary["repo_failed_check_count"]
+        check_text = f"{checks} failed checks" if checks is not None else "check details unavailable"
+        blockers.append(f"{task['repo_id']}: acceptance failed: {check_text}; "
+                        f"{summary['repo_blocking_diagnostic_count']} blocking diagnostics; "
+                        f"{summary['repo_verified_failed_executions']} verified failed executions; "
+                        f"{interrupted} infrastructure interruptions; evidence: {summary['repo_evidence_path']}")
     ready = list(plan_view.get("repo_ready_tasks", []))
     decomposition_required = list(plan_view.get("repo_decomposition_required", []))
     integration_ready = any(task.get("repo_status") == "checking" and task.get("repo_task_kind") == "coordination" for task in tasks)
@@ -145,6 +238,7 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
             "repo_waiting_tasks": [{"repo_id": task["repo_id"], "repo_waiting_on": task["repo_waiting_on"]}
                                    for task in tasks if task.get("repo_waiting_on")],
             "repo_blockers": blockers,
+            "repo_failure_summary": failure_summaries,
             "repo_next_project_action": next_action,
         },
         "repo_message": "Project view.",
@@ -163,7 +257,7 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         selected = next(task for task in tasks if task["repo_id"] == ready[0])
         for capability in selected.get("repo_required_capabilities", []):
             action_args += ["--repo-capability", capability]
-        prior = latest_checked.get(ready[0])
+        prior = latest_attempts.get(ready[0])
         if prior and prior.get("repo_status") in {"failed", "interrupted"} and not prior.get("repo_baseline_inputs"):
             action_args += ["--repo-refresh-baseline"]
     elif next_action == "replan":
@@ -186,7 +280,7 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     result["repo_project_view"]["repo_leaf_tasks"] = [
         {"repo_task_id": task["repo_id"], "repo_status": task["repo_status"],
          "repo_validation_revision": task.get("repo_validation_revision"),
-         "repo_commit": latest_checked.get(task["repo_id"], {}).get("repo_commit")}
+         "repo_commit": latest_attempts.get(task["repo_id"], {}).get("repo_commit")}
         for task in tasks if task["repo_task_kind"] == "execution"
     ]
     return result
