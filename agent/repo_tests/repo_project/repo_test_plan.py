@@ -63,7 +63,8 @@ class RepoPlanTests(unittest.TestCase):
         self.assertEqual(tasks["task-serving-qualification"]["repo_depends_on"], ["task-compute-maximize"])
         self.assertLess(bandwidth["repo_priority"], tasks["task-serving-baseline"]["repo_priority"])
         self.assertEqual(bandwidth["repo_shell_profile"], "rocm")
-        self.assertEqual(bandwidth["repo_acceptance"], ["check:memory-bandwidth", "check:w4a16-route"])
+        self.assertEqual(bandwidth["repo_acceptance"],
+                         ["check:serving-baseline", "check:memory-bandwidth", "check:w4a16-route"])
         self.assertIn("check:memory-bandwidth", tasks["task-serving-qualification"]["repo_acceptance"])
         # W4 unlocks the contract task; tuning remains gated by its delivery.
         progressed = copy.deepcopy(self.plan)
