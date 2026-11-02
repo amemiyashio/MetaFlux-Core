@@ -33,10 +33,18 @@ class RepoPlanTests(unittest.TestCase):
             "task-w4a16-route",
             "task-performance-contracts",
             "task-bandwidth-maximize",
-            "task-compute-kernels",
-            "task-swiglu-fusion",
+            "task-driver-coherence",
+            "task-driver-replay",
+            "task-driver-residency",
         ]
         for task_id in sequence:
+            with self.subTest(task_id=task_id):
+                self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], [task_id])
+                tasks[task_id]["repo_status"] = "delivered"
+        # Driver children still require their parent's checked integration.
+        self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], [])
+        tasks["task-driver-decode"]["repo_status"] = "delivered"
+        for task_id in ("task-compute-kernels", "task-swiglu-fusion"):
             with self.subTest(task_id=task_id):
                 self.assertEqual(repo_plan_view(self.plan)["repo_ready_tasks"], [task_id])
                 tasks[task_id]["repo_status"] = "delivered"
@@ -56,7 +64,16 @@ class RepoPlanTests(unittest.TestCase):
         self.assertEqual(bandwidth["repo_depends_on"], ["task-w4a16-route", "task-performance-contracts"])
         self.assertEqual(tasks["task-performance-contracts"]["repo_depends_on"], ["task-w4a16-route"])
         self.assertEqual(tasks["task-compute-maximize"]["repo_task_kind"], "coordination")
-        self.assertEqual(tasks["task-compute-maximize"]["repo_depends_on"], ["task-bandwidth-maximize"])
+        self.assertEqual(tasks["task-compute-maximize"]["repo_depends_on"], ["task-driver-decode"])
+        self.assertEqual(tasks["task-driver-decode"]["repo_depends_on"], ["task-bandwidth-maximize"])
+        self.assertEqual(tasks["task-driver-decode"]["repo_task_kind"], "coordination")
+        for task_id, dependencies in (
+            ("task-driver-coherence", []),
+            ("task-driver-replay", ["task-driver-coherence"]),
+            ("task-driver-residency", ["task-driver-replay"]),
+        ):
+            self.assertEqual(tasks[task_id]["repo_parent_task_id"], "task-driver-decode")
+            self.assertEqual(tasks[task_id]["repo_depends_on"], dependencies)
         self.assertEqual(tasks["task-compute-kernels"]["repo_parent_task_id"], "task-compute-maximize")
         self.assertEqual(tasks["task-swiglu-fusion"]["repo_parent_task_id"], "task-compute-maximize")
         self.assertEqual(tasks["task-swiglu-fusion"]["repo_depends_on"], ["task-compute-kernels"])
@@ -75,7 +92,7 @@ class RepoPlanTests(unittest.TestCase):
         progressed_tasks["task-performance-contracts"]["repo_status"] = "delivered"
         self.assertEqual(set(repo_plan_view(progressed)["repo_ready_tasks"]),
                          {"task-kfd-driver-repair", "task-bandwidth-maximize"})
-        self.assertIn("task-bandwidth-maximize", next(item for item in repo_plan_view(self.plan)["repo_tasks"]
+        self.assertIn("task-driver-decode", next(item for item in repo_plan_view(self.plan)["repo_tasks"]
                       if item["repo_id"] == "task-compute-kernels")["repo_waiting_on"])
         for task_id in ("task-bandwidth-maximize", "task-compute-kernels", "task-swiglu-fusion"):
             self.assertFalse(any(path.startswith("agent/") for path in tasks[task_id]["repo_scope"]))
@@ -85,7 +102,9 @@ class RepoPlanTests(unittest.TestCase):
         self.assertIn("services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp", queue_paths)
         for item in tasks.values():
             for path in item["repo_scope"]:
-                self.assertTrue((root / path).exists(), path)
+                # New product paths can exist only on an unintegrated task branch.
+                # Their owning repository root must already exist on main.
+                self.assertTrue((root / Path(path).parts[0]).exists(), path)
         for item in tasks.values():
             self.assertTrue(set(item["repo_scope"]) <= set(tasks["goal-serving"]["repo_scope"]))
         # Exercise normal replan checks: shared files need ordering, not waived conflicts.
