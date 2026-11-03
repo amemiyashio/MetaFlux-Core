@@ -59,6 +59,18 @@ not imply that the main branch contains it or that the root goal is accepted.
 `handoff` releases an interrupted lease while preserving the worktree, branch,
 attempt, evidence, and event history for the next agent.
 
+The scheduler retains at most three attempt branches per task when creating a
+new worktree, counted from Git refs across all contracts, including branches
+whose worktrees have been removed. Same-contract recovery reuses its branch
+and worktree and remains available at or above this limit. Existing excess
+branches are preserved, but no additional branch is created for that task.
+Changing the contract does not free a branch slot. This storage limit is
+independent of the repair budget: refusal to create a branch adds no attempt
+or verified failure. Retiring a historical branch requires reviewing its unique
+commits, dirty work, dependency use and retained evidence; the scheduler does
+not automatically delete them. A failed claim removes its newly created
+worktree and unchanged branch, without deleting a branch that has advanced.
+
 The default repair budget is three verified failures per task contract. Ordinary
 handoff, lease expiry and infrastructure interruption do not spend it. Contract
 changes start a new budget; unrelated plan revisions do not.

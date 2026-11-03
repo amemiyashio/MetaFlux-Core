@@ -20,11 +20,25 @@ from .repo_evidence import repo_evidence_from_dict
 from .repo_git_guard import repo_snapshot
 from .repo_plan import _task_dependencies, load_repo_plan, repo_plan_view, save_repo_plan
 
+# Storage bound across contracts, independent of the verified-failure budget.
+REPO_MAX_ATTEMPT_BRANCHES_PER_TASK = 3
+
+
 def _worktree_path(scheduler, task_id: str, attempt_id: str) -> Path:
     return _assert_agent_tmp_path(scheduler, scheduler.root / "agent" / "agent_tmp" / "worktrees" / _slug(task_id) / attempt_id)
 
 
 def _create_worktree(scheduler, task_id: str, attempt_id: str, *, base_revision: str = "HEAD") -> tuple[Path, str]:
+    prefix = f"refs/heads/agent/{_slug(task_id)}/"
+    refs = subprocess.run(["git", "for-each-ref", "--format=%(refname)", prefix],
+                          cwd=scheduler.root, capture_output=True, text=True, check=True).stdout.splitlines()
+    if len(refs) >= REPO_MAX_ATTEMPT_BRANCHES_PER_TASK:
+        raise RepoSchedulerError(
+            f"task {task_id} retains {len(refs)} attempt branches; limit is "
+            f"{REPO_MAX_ATTEMPT_BRANCHES_PER_TASK} across all contracts. "
+            "Reuse a recoverable worktree or review retained branches before creating another; "
+            "preserve unique commits, dirty work, evidence and failure history."
+        )
     path = scheduler._worktree_path(task_id, attempt_id)
     branch = f"agent/{_slug(task_id)}/{attempt_id}"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -250,7 +264,12 @@ def repo_scheduler_claim(scheduler, *, repo_agent_id: str, repo_task_id: str | N
             save_repo_plan(scheduler.root, plan)
         except BaseException:
             if created_workspace:
-                subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=scheduler.root, capture_output=True, check=False)
+                removed = subprocess.run(["git", "worktree", "remove", "--force", str(workspace)], cwd=scheduler.root, capture_output=True, check=False)
+                if removed.returncode == 0:
+                    # Only undo this claim's unchanged branch. Keep a ref that
+                    # moved since creation, even when the claim itself failed.
+                    subprocess.run(["git", "update-ref", "-d", f"refs/heads/{branch}", base_revision],
+                                   cwd=scheduler.root, capture_output=True, check=False)
                 _prune_empty_worktree_parents(scheduler, workspace)
             raise
         return {"repo_task": task, "repo_task_id": task["repo_id"], "repo_agent_id": repo_agent_id, "repo_lease_id": lease_id, "repo_attempt_id": attempt_id, "repo_workspace_path": str(workspace), "repo_branch": branch, "repo_expires_at": _iso(expires), "repo_attempt_number": attempt_count + 1, **environment_values, "repo_base_revision": base_revision, "repo_baseline_inputs": inputs, "repo_plan_revision": attempt_plan_revision, "repo_plan_digest": plan_digest}

@@ -64,6 +64,7 @@ def repo_scheduler_database_path(root: str | Path) -> Path:
 
 
 from .repo_scheduler_claim import (
+    REPO_MAX_ATTEMPT_BRANCHES_PER_TASK,
     _cleanup_attempt,
     _create_worktree as _claim_create_worktree,
     _worktree_path as _claim_worktree_path,
@@ -725,7 +726,7 @@ class RepoScheduler:
             for row in mutations:
                 row["repo_payload"] = json.loads(row.pop("repo_payload_json"))
             plan = repo_plan_view(load_repo_plan(self.root))
-        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_failed_attempts": self.max_failed_attempts}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": plan}
+        return {"repo_scheduler_schema_version": REPO_SCHEDULER_SCHEMA_VERSION, "repo_database_path": str(self.database_path), "repo_defaults": {"repo_heartbeat_seconds": self.heartbeat_seconds, "repo_lease_seconds": self.lease_seconds, "repo_max_failed_attempts": self.max_failed_attempts, "repo_max_attempt_branches_per_task": REPO_MAX_ATTEMPT_BRANCHES_PER_TASK}, "repo_agents": agents, "repo_leases": leases, "repo_attempts": attempts, "repo_events": events, "repo_proposals": proposals, "repo_mutations": mutations, "repo_plan": plan}
 
 
 __all__ = [

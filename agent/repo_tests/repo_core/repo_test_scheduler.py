@@ -724,6 +724,66 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(state["repo_attempts"], [])
         worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=self.root, text=True)
         self.assertEqual(worktrees.count("worktree "), 1)
+        refs = subprocess.check_output(["git", "for-each-ref", "refs/heads/agent/child-a/"], cwd=self.root, text=True)
+        self.assertEqual(refs, "")
+
+    def test_failed_claim_keeps_branch_that_advanced(self) -> None:
+        advanced = {}
+
+        def fail_after_commit(workspace, values):
+            commit = subprocess.check_output(
+                ["git", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "preserved work"],
+                cwd=workspace, text=True).strip()
+            branch = subprocess.check_output(["git", "symbolic-ref", "HEAD"], cwd=workspace, text=True).strip()
+            subprocess.run(["git", "update-ref", branch, commit], cwd=workspace, check=True)
+            advanced.update(branch=branch, commit=commit)
+            raise OSError("context write failed")
+
+        with patch.object(self.scheduler, "_write_context", side_effect=fail_after_commit):
+            with self.assertRaisesRegex(OSError, "context write failed"):
+                self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", advanced["branch"]],
+                                                cwd=self.root, text=True).strip(), advanced["commit"])
+        self.assertEqual(self.scheduler.inspect()["repo_attempts"], [])
+
+    def test_branch_limit_counts_orphan_refs_without_spending_attempts(self) -> None:
+        for index in range(3):
+            subprocess.run(["git", "branch", f"agent/child-a/attempt-retained-{index}"], cwd=self.root, check=True)
+        before = self.scheduler.inspect()
+        with self.assertRaisesRegex(RepoSchedulerError, "retains 3 attempt branches; limit is 3"):
+            self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        after = self.scheduler.inspect()
+        self.assertEqual(after["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(after["repo_leases"], before["repo_leases"])
+        self.assertEqual(after["repo_plan"], before["repo_plan"])
+        self.assertFalse((self.root / "agent/agent_tmp/worktrees/child-a").exists())
+        self.assertEqual(after["repo_defaults"]["repo_max_attempt_branches_per_task"], 3)
+        other = self.scheduler.claim(repo_agent_id="agent-cpu", repo_task_id="child-b")
+        self.assertEqual(other["repo_task_id"], "child-b")
+
+    def test_branch_limit_spans_contracts_preserving_failed_evidence(self) -> None:
+        scheduler = RepoScheduler(self.root, max_failed_attempts=1)
+        evidence_files = {}
+        for index in range(3):
+            claim = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+            execution = execute_repo_attempt(scheduler, claim, repo_agent_id="agent-gpu",
+                checks=(RepoCheckSpec("check-a", (sys.executable, "-c", "raise SystemExit(1)")),))
+            self.assertEqual(execution.repo_status, "blocked")
+            evidence = Path(claim["repo_workspace_path"]) / "agent/agent_tmp/harness/repo-evidence.json"
+            evidence_files[evidence] = evidence.read_bytes()
+            scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=(
+                {"repo_id": "child-a", "repo_outcome": f"Fixture outcome {index + 1}"},)))
+        before = scheduler.inspect()
+        self.assertEqual(len(before["repo_attempts"]), 3)
+        self.assertEqual(len({row["repo_branch"] for row in before["repo_attempts"]}), 3)
+        self.assertTrue(all(row["repo_status"] == "failed" for row in before["repo_attempts"]))
+        with self.assertRaisesRegex(RepoSchedulerError, "limit is 3 across all contracts"):
+            scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        after = scheduler.inspect()
+        self.assertEqual(after["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(after["repo_plan"], before["repo_plan"])
+        for path, raw in evidence_files.items():
+            self.assertEqual(path.read_bytes(), raw)
 
     def test_attempt_budget_changes_only_with_task_contract(self) -> None:
         scheduler = RepoScheduler(self.root, lease_seconds=10, max_failed_attempts=1)
@@ -756,6 +816,9 @@ class SchedulerTests(unittest.TestCase):
     def test_ten_handoffs_preserve_baseline_without_consuming_failure_budget(self) -> None:
         scheduler = RepoScheduler(self.root, max_failed_attempts=1)
         first = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        # Legacy excess refs must not block reuse, or permit more branches.
+        for index in range(3):
+            subprocess.run(["git", "branch", f"agent/child-a/attempt-retained-{index}"], cwd=self.root, check=True)
         claim = first
         marker = Path(first["repo_workspace_path"]) / "unfinished.txt"
         marker.write_text("preserved dirty work\n")
@@ -764,8 +827,13 @@ class SchedulerTests(unittest.TestCase):
             claim = scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
             self.assertEqual(claim["repo_base_revision"], first["repo_base_revision"])
             self.assertEqual(claim["repo_baseline_inputs"], first["repo_baseline_inputs"])
+            self.assertEqual(claim["repo_workspace_path"], first["repo_workspace_path"])
+            self.assertEqual(claim["repo_branch"], first["repo_branch"])
         self.assertEqual(claim["repo_attempt_number"], 11)
         self.assertEqual(marker.read_text(), "preserved dirty work\n")
+        refs = subprocess.check_output(["git", "for-each-ref", "--format=%(refname)", "refs/heads/agent/child-a/"],
+                                       cwd=self.root, text=True).splitlines()
+        self.assertEqual(len(refs), 4)
 
     def test_expiry_after_recorded_failure_still_consumes_failure_budget(self) -> None:
         scheduler = RepoScheduler(self.root, max_failed_attempts=1)
