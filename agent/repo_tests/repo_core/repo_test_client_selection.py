@@ -15,13 +15,17 @@ class RepoClientSelectionProbeTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         adapter = root / ("adapters/ggml" if (root / "adapters/ggml/src/metaflux_matmul.h").is_file() else "plugins/compat/llama_cpp")
         bridge = root / ("execution/amd/kfd/bridge/include" if (root / "execution/amd/kfd/bridge/include/kfd_driver_bridge.h").is_file() else "plugins/compat/cuda/abi/driver/src")
-        queue = root / "execution/amd/kfd/bridge/src/dispatch_queue.c"
+        queue = root / "runtime/execution/src/dispatch_queue.c"
+        runtime_queue = queue.is_file()
+        if not runtime_queue:
+            queue = root / "execution/amd/kfd/bridge/src/dispatch_queue.c"
         if not queue.is_file():
             queue = adapter / "src/metaflux_queue.c"
-        queue_include = bridge if (bridge / "metaflux_queue.h").is_file() else adapter / "src"
+        queue_include = (root / "runtime/execution/include" if runtime_queue else
+                         bridge if (bridge / "metaflux_queue.h").is_file() else adapter / "src")
         directory = Path(cls.directory.name)
         source = directory / "probe.c"
-        source.write_text(r'''
+        probe = r'''
 #define _POSIX_C_SOURCE 200809L
 #include "metaflux_queue.h"
 #include "kfd_driver_bridge.h"
@@ -47,11 +51,42 @@ int main(void) {
         (unsigned long long)(after[0]-before[0]), (unsigned long long)(after[1]-before[1]));
     return 0;
 }
-''')
+'''
+        extra_sources = []
+        extra_includes = []
+        if runtime_queue:
+            # Exercise the production neutral coordinator with a real backend
+            # binding. Completion time is measured in wait, after submission.
+            start = probe.index('#include "kfd_driver_bridge.h"')
+            end = probe.index('int main(void)', start)
+            probe = probe[:start] + r'''
+#include "metaflux/runtime/execution.h"
+#include <stdio.h>
+#include <time.h>
+static uint64_t generation(mf_backend_instance_v1 owner) { return owner; }
+static mf_backend_status_v1 submit(mf_backend_instance_v1 owner,mf_backend_queue_v1 queue,
+    const mf_backend_launch_v1* request,mf_backend_event_v1 event) {
+    return owner==1 && queue==1 && request->kernel_id==1 && event==1
+        ? MF_BACKEND_SUCCESS : MF_BACKEND_INVALID_ARGUMENT;
+}
+static mf_backend_status_v1 wait(mf_backend_instance_v1 owner,mf_backend_event_v1 event,uint64_t timeout) {
+    (void)owner;(void)event;(void)timeout;
+    struct timespec delay={0,3000000};nanosleep(&delay,NULL);return MF_BACKEND_SUCCESS;
+}
+static const mf_backend_api_v1 api={
+    .header={MF_BACKEND_ABI_VERSION_1,sizeof(mf_backend_api_v1),MF_BACKEND_CAP_LAUNCH|MF_BACKEND_CAP_EVENTS,0},
+    .submit=submit,.wait_event=wait};
+''' + probe[end:]
+            probe = probe.replace('int main(void) {', '''int main(void) {
+    const mf_backend_binding_v1 binding={sizeof(binding),MF_BACKEND_TARGET_AMD_RDNA3,&api,1,1,1,1,generation};
+    if (!mf_queue_bind(&binding,1024)) return 2;''')
+            extra_sources = [str(root / "runtime/execution/src/execution.c")]
+            extra_includes = ["-I" + str(root / "contracts/plugin/backend/v1/include")]
+        source.write_text(probe)
         cls.binary = directory / "probe"
         result = subprocess.run(["cc", "-std=c17", "-I" + str(queue_include),
             "-I" + str(bridge), str(source),
-            str(queue), "-o", str(cls.binary)],
+            str(queue), *extra_sources, *extra_includes, "-o", str(cls.binary)],
             capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)

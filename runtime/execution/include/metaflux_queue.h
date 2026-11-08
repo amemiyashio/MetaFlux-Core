@@ -1,4 +1,4 @@
-/* Dispatch queueing for the MetaFlux ggml backend.
+/* Dispatch coordination over the neutral execution contract.
  *
  * A dispatch is worth more than the wait that used to follow it: the backend's
  * per-dispatch cost was dominated by synchronizing after every node, so a whole
@@ -7,13 +7,13 @@
  * earlier one finished, and a node's result is written by its kernel straight
  * into the tensor the client reads, with no host round trip in between.
  *
- * The bridge hands out one completion signal per dispatch from a pool; this
- * module never queues more than half the pool before draining, so a signal is
- * never reused while its dispatch is still in flight.
+ * The execution owner supplies the binding and queue capacity. This module
+ * drains before half that capacity is occupied and validates generation before
+ * every submission and wait. An unbound coordinator with no work is idle.
  */
 
-#ifndef METAFLUX_EXECUTION_KFD_QUEUE_H
-#define METAFLUX_EXECUTION_KFD_QUEUE_H
+#ifndef METAFLUX_RUNTIME_EXECUTION_QUEUE_H
+#define METAFLUX_RUNTIME_EXECUTION_QUEUE_H
 
 #include "metaflux/backend/execution.h"
 #include <stdbool.h>
@@ -42,4 +42,4 @@ uint64_t mf_repo_measurement_start(void);
 void mf_repo_measurement_transfer(uint64_t started);
 void mf_repo_measurement_snapshot(uint64_t counters[2]);
 
-#endif /* METAFLUX_EXECUTION_KFD_QUEUE_H */
+#endif /* METAFLUX_RUNTIME_EXECUTION_QUEUE_H */

@@ -1,4 +1,4 @@
-/* Dispatch queueing for the MetaFlux ggml backend; see the header for why. */
+/* Queue submission and completion coordination over a borrowed backend binding. */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -81,7 +81,7 @@ double mf_queue_now(void) {
 
 bool mf_queue_flush(void) {
     if (g_queued == 0) {
-        return bound_context()!=NULL;
+        return !execution_context.binding.generation || bound_context()!=NULL;
     }
     const double started = mf_queue_now();
     mf_runtime_execution* context=bound_context();

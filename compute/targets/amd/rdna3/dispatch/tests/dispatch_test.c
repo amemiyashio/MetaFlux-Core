@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "metaflux/compute/amd/rdna3/dispatch.h"
+#include "metaflux/backend/execution.h"
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
@@ -13,9 +14,6 @@
 static unsigned launches,fail_launch;
 static bool fail_wait;
 static bool missing_kernel;
-static uint64_t native_ticket=9;
-static uint32_t native_grid_x,native_grid_y;
-static unsigned char native_arguments[64];
 static uint64_t generation=1;
 uint64_t mf_kfd_bridge_generation(void) { return generation; }
 int mf_kfd_bridge_alloc(size_t bytes,void **cpu,uint64_t *address) {
@@ -31,12 +29,18 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char *name) {
   return 5;
 }
 uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char *name) { (void)name;return 0; }
-uint64_t mf_kfd_bridge_launch_kernel(uint64_t kernel,const void *args,size_t size,
-    uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds,int wait) {
-  assert(kernel && size<=sizeof(native_arguments));
-  assert(gz==1 && bx==256 && by==1 && bz==1 && !lds && !wait);
-  memcpy(native_arguments,args,size);native_grid_x=gx;native_grid_y=gy;
-  return native_ticket;
+int mf_kfd_bridge_begin_operation(uint64_t expected) { return expected==generation ? 0 : -1; }
+void mf_kfd_bridge_end_operation(void) {}
+uint32_t mf_kfd_bridge_queue_depth(void) { return 1024; }
+mf_backend_status_v1 mf_kfd_bridge_binding(mf_backend_binding_v1* out) {
+  *out=(mf_backend_binding_v1){.struct_size=sizeof(*out),.generation=generation};
+  return MF_BACKEND_SUCCESS;
+}
+bool mf_queue_bind(const mf_backend_binding_v1* binding,uint32_t depth) {
+  assert(depth==1024 && binding->generation==generation);return true;
+}
+int mf_kfd_bridge_resolve_host(uint64_t owner,uint64_t address,size_t bytes,void** host) {
+  (void)owner;(void)address;(void)bytes;(void)host;return -1;
 }
 double mf_queue_now(void) { return 0.0; }
 bool mf_queue_flush(void) { return !fail_wait; }
@@ -93,6 +97,11 @@ bool mf_queue_launch(uint64_t kernel,const void *data,size_t size,uint32_t gx,ui
 static void decode_float_row(const void *source,float *output,int64_t count) {
   memcpy(output,source,(size_t)count*sizeof(float));
 }
+static bool invoke_matmul(const mf_compute_matmul_request* request,mf_compute_matmul_result* result) {
+  mf_compute_context context=mf_compute_amd_context();
+  return mf_compute_invoke(&context,MF_COMPUTE_PACKED_MATMUL,request,sizeof(*request),
+                           result,sizeof(*result))==MF_BACKEND_SUCCESS;
+}
 static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
   const uint32_t k=weight->k,n=weight->n;
   float *input=malloc((size_t)m*k*sizeof(float)),*output=malloc((size_t)m*n*sizeof(float));
@@ -101,7 +110,7 @@ static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
   memset(output,0,(size_t)m*n*sizeof(float));
   mf_compute_matmul_request request={weight,m,(uint64_t)(uintptr_t)input,(uint64_t)(uintptr_t)output,output,(size_t)n*sizeof(float)};
   mf_compute_matmul_result result;
-  assert(mf_compute_matmul(&request,&result));assert(result.batched==(m>=16));
+  assert(invoke_matmul(&request,&result));assert(result.batched==(m>=16));
   const float weight_sum=(weight->w4 ? -28.0f : -988.0f)*(float)(k/8U);
   for (uint32_t row=0;row<m;++row) for (uint32_t col=0;col<n;++col)
     assert(output[(size_t)row*n+col]==weight_sum*(float)(row%4U+1U)*0.25f);
@@ -110,36 +119,13 @@ static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
     assert(capacity>=(size_t)128*k*2U);
     for (size_t i=(size_t)m*k;i<(size_t)128*k;++i) assert(scratch[i]==0);
   }
-  request.m=0;assert(!mf_compute_matmul(&request,&result));request.m=m;
-  fail_launch=launches+1U;assert(!mf_compute_matmul(&request,&result));fail_launch=0;
-  fail_wait=true;assert(!mf_compute_matmul(&request,&result));fail_wait=false;
+  request.m=0;assert(!invoke_matmul(&request,&result));request.m=m;
+  fail_launch=launches+1U;assert(!invoke_matmul(&request,&result));fail_launch=0;
+  missing_kernel=true;assert(!invoke_matmul(&request,&result));missing_kernel=false;
+  fail_wait=true;assert(!invoke_matmul(&request,&result));fail_wait=false;
   free(input);free(output);
 }
-static void native_submission(void) {
-  mf_compute_native_request request={.kind=MF_COMPUTE_NATIVE_GEMM,.symbol="gemm",
-      .c=11,.a=22,.b=33,.m=129,.n=256,.k=64};
-  assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMITTED);
-  assert(native_grid_x==512 && native_grid_y==2);
-  const struct {uint64_t c,a,b;uint32_t m,n,k;} expected={11,22,33,129,256,64};
-  assert(!memcmp(native_arguments,&expected,36));
-  request.m=1;assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMITTED);
-  assert(native_grid_x==256 && native_grid_y==1);
-  const struct {uint64_t c,a,b;uint32_t n,k,split;} gemv={11,22,33,256,64,1};
-  assert(!memcmp(native_arguments,&gemv,36));
-  native_ticket=0;assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMIT_FAILED);native_ticket=9;
-  missing_kernel=true;assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMIT_UNSUPPORTED);missing_kernel=false;
-  request.kind=MF_COMPUTE_NATIVE_NORM;request.rows=3;request.hidden=64;request.eps=1e-5f;
-  assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMITTED);
-  assert(native_grid_x==768 && native_grid_y==1);
-  request.kind=MF_COMPUTE_NATIVE_BINARY;request.elements=2048;
-  assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMITTED);
-  assert(native_grid_x==512 && native_grid_y==1);
-  request.kind=MF_COMPUTE_NATIVE_NONE;
-  assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMIT_UNSUPPORTED);
-  request.a=0;assert(mf_compute_submit_native(&request)==MF_COMPUTE_SUBMIT_FAILED);
-}
 int main(void) {
-  native_submission();
   enum { K=256,N=128 };
   float *weights=malloc((size_t)K*N*sizeof(float));assert(weights);
   const bool w4=mf_compute_weights_are_w4();
@@ -153,12 +139,17 @@ int main(void) {
     assert(((uint16_t *)weight.scales_host)[col]==UINT16_C(0x3c00));
   }
   run_matmul(&weight,1);run_matmul(&weight,128);run_matmul(&weight,40);
+  mf_compute_context stale_context=mf_compute_amd_context();
   const uint64_t previous_generation=weight.generation;
   ++generation;
   float input=1,output=0;
   mf_compute_matmul_request stale={&weight,1,(uint64_t)(uintptr_t)&input,(uint64_t)(uintptr_t)&output,&output,N*sizeof(float)};
   mf_compute_matmul_result result;
   assert(!mf_compute_matmul(&stale,&result));
+  const unsigned before=launches;
+  assert(mf_compute_invoke(&stale_context,MF_COMPUTE_PACKED_MATMUL,&stale,sizeof(stale),
+                           &result,sizeof(result))==MF_BACKEND_DEVICE_LOST);
+  assert(launches==before);
   generation=previous_generation;
   mf_compute_release_weight(&weight);assert(!weight.packed_va && !weight.scales_va);
   weights[0]=NAN;

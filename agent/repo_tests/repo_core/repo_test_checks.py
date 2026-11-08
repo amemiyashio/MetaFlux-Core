@@ -19,6 +19,19 @@ from agent.repo_entry.repo_checkctl import (
 
 
 class RepoAutomaticCheckTests(unittest.TestCase):
+    def test_architecture_requires_numeric_semantics_and_lifetime_regressions(self):
+        expected = {
+            "execution-sharing": {"metaflux.execution-sharing.modules",
+                                  "metaflux.execution-sharing.worker"},
+            "compute-routing": {"metaflux.compute-routing.registered",
+                                "metaflux.compute-routing.compiler-native",
+                                "metaflux.compute-routing.ggml-w4"},
+            "architecture-integration": {"metaflux.architecture-integration.runtime-binding",
+                                         "metaflux.architecture-integration.compiler-semantics"},
+        }
+        for check_id, names in expected.items():
+            self.assertLessEqual(names, REPO_LAYERED_REQUIRED_TESTS[check_id])
+
     def test_layered_checks_require_every_route_even_without_labels(self):
         for check_id, required in REPO_LAYERED_REQUIRED_TESTS.items():
             catalog = {"tests": [{"name": name} for name in sorted(required)]}

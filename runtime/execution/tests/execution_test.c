@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "metaflux/runtime/execution.h"
+#include "metaflux_queue.h"
 #include <assert.h>
 #include <string.h>
 
@@ -32,6 +33,7 @@ static mf_backend_status_v1 wait_event(mf_backend_instance_v1 instance,mf_backen
   return MF_BACKEND_SUCCESS;
 }
 int main(void) {
+  assert(mf_queue_flush()); /* A graph containing only CPU/view nodes has no work. */
   mf_backend_api_v1 api={0};
   api.header=(mf_backend_api_header_v1){MF_BACKEND_ABI_VERSION_1,sizeof(api),
       MF_BACKEND_CAP_LAUNCH|MF_BACKEND_CAP_EVENTS,0};
@@ -78,6 +80,10 @@ int main(void) {
   assert(mf_runtime_execution_bind(&context,&binding)==MF_BACKEND_SUCCESS);
   mf_runtime_execution_invalidate(&context);
   assert(mf_runtime_submit(&context,&launch,7)==MF_BACKEND_DEVICE_LOST);
+  assert(mf_queue_bind(&binding,1024));
+  ++generation;
+  assert(!mf_queue_flush());
+  assert(!mf_queue_bind(&binding,1024));
   binding.target=0;
   assert(mf_runtime_execution_bind(&context,&binding)==MF_BACKEND_INVALID_ARGUMENT);
   assert(waits==4);
