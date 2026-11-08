@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-layered-architecture",
   "repo_initiative": "initiative-layered-architecture",
   "repo_plan_id": "plan-layered-architecture",
-  "repo_plan_revision": 632,
+  "repo_plan_revision": 642,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1553,10 +1553,12 @@
         "adapters/cuda/cublas/",
         "contracts/operator/",
         "agent/repo_entry/repo_checkctl.py",
-        "agent/repo_engine/repo_admission.py"
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_project/repo-readme.md",
+        "tools/check-component-graph.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "coordination",
       "repo_title": "Restore named responsibility layers"
     },
@@ -1624,13 +1626,15 @@
         "agent/repo_engine/repo_admission.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Relocate source modules and unify build identities"
     },
     {
       "repo_acceptance": [
-        "check:execution-sharing"
+        "check:execution-sharing",
+        "check:compute-routing",
+        "check:architecture-integration"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -1647,41 +1651,7 @@
           "repo_id": "execution-sharing",
           "repo_optional": false,
           "repo_timeout_seconds": 1800
-        }
-      ],
-      "repo_depends_on": [
-        "task-architecture-layout"
-      ],
-      "repo_description": "Read both real C bridge and C++ callers after relocation. Extract and reuse verified device/memory/queue/signal/code-object mechanisms under execution, preserve caller-specific state and the C17 application closure, and remove superseded duplicates. Reuse the existing backend contracts. Check actual direct-client and daemon callers, reservation ordering, completion, timeout, mapping lifetime, reset and teardown; no successful no-op dispatch. Implement and register check:execution-sharing with real output and failure regressions. Preserve existing arithmetic and all legacy performance failures.",
-      "repo_id": "task-architecture-execution",
-      "repo_outcome": "Share AMD execution mechanisms across direct and worker hosts",
-      "repo_owner": "project",
-      "repo_parent_task_id": "goal-layered-architecture",
-      "repo_priority": 100,
-      "repo_required_capabilities": [],
-      "repo_risk": "cross-component",
-      "repo_scope": [
-        "execution/amd/kfd/",
-        "compute/targets/amd/rdna3/",
-        "adapters/ggml/",
-        "adapters/cuda/driver/",
-        "services/metafluxd/",
-        "contracts/plugin/backend/v1/",
-        "cmake/",
-        "tests/",
-        "benchmark/amdgpu_rdna3_kfd_direct/"
-      ],
-      "repo_shell_profile": "rocm",
-      "repo_status": "ready",
-      "repo_task_kind": "execution",
-      "repo_title": "Share AMD execution mechanisms across direct and worker hosts"
-    },
-    {
-      "repo_acceptance": [
-        "check:compute-routing"
-      ],
-      "repo_candidate_group_id": null,
-      "repo_checks": [
+        },
         {
           "repo_argv": [
             "python3",
@@ -1695,42 +1665,7 @@
           "repo_id": "compute-routing",
           "repo_optional": false,
           "repo_timeout_seconds": 1800
-        }
-      ],
-      "repo_depends_on": [
-        "task-architecture-execution"
-      ],
-      "repo_description": "Move existing ggml-independent packing, supported W4 GEMM/GEMV/Split-K and existing norm/rope/attention math ownership into compute. The adapter supplies neutral tensor semantics; compute chooses and dispatches its implementation using execution contracts. Connect the production path rather than adding another registry facade. Planning and parameter validation cannot claim completed computation; unimplemented modes report unsupported. Preserve the existing quantization, arithmetic, supported shapes, masks, aliases and route behavior; add no new performance algorithm. Implement check:compute-routing using independent numerical outputs and actual caller dispatch, including rejection and boundary cases.",
-      "repo_id": "task-architecture-compute",
-      "repo_outcome": "Route supported math through actual compute implementations",
-      "repo_owner": "project",
-      "repo_parent_task_id": "goal-layered-architecture",
-      "repo_priority": 100,
-      "repo_required_capabilities": [],
-      "repo_risk": "cross-component",
-      "repo_scope": [
-        "compute/",
-        "adapters/ggml/",
-        "adapters/cuda/cublas/",
-        "compiler/",
-        "execution/",
-        "contracts/operator/",
-        "services/metafluxd/",
-        "tests/",
-        "benchmark/",
-        "cmake/"
-      ],
-      "repo_shell_profile": "rocm",
-      "repo_status": "ready",
-      "repo_task_kind": "execution",
-      "repo_title": "Route supported math through actual compute implementations"
-    },
-    {
-      "repo_acceptance": [
-        "check:architecture-integration"
-      ],
-      "repo_candidate_group_id": null,
-      "repo_checks": [
+        },
         {
           "repo_argv": [
             "python3",
@@ -1747,35 +1682,42 @@
         }
       ],
       "repo_depends_on": [
-        "task-architecture-compute"
+        "task-architecture-layout"
       ],
-      "repo_description": "Reduce service adapters to session/resource/execution coordination and consume the shared compute/execution boundaries. Verify current supported CPU interpreter/JIT/AOT behavior, provider exports, C17 closure, compiler isolation, transport and generation lifecycle, and native ggml/worker routes with actual outputs. Implement and register check:architecture-integration; absent or skipped required routes fail. Bind final binaries and code objects, distinguish directory relocation from completed functional sharing, and make no throughput or old serving-acceptance claim.",
-      "repo_id": "task-architecture-integration",
-      "repo_outcome": "Verify both deployment routes on the integrated module tree",
+      "repo_description": "Read both real C bridge and C++ callers after relocation. Extract and reuse verified device/memory/queue/signal/code-object mechanisms under execution, preserve caller-specific state and the C17 application closure, and remove superseded duplicates. Reuse the existing backend contracts. Check actual direct-client and daemon callers, reservation ordering, completion, timeout, mapping lifetime, reset and teardown; no successful no-op dispatch. Implement and register check:execution-sharing with real output and failure regressions. Preserve existing arithmetic and all legacy performance failures. Move existing ggml-independent packing, supported W4 GEMM/GEMV/Split-K and existing norm/rope/attention math ownership into compute. The adapter supplies neutral tensor semantics; compute chooses and dispatches its implementation using execution contracts. Connect the production path rather than adding another registry facade. Planning and parameter validation cannot claim completed computation; unimplemented modes report unsupported. Preserve the existing quantization, arithmetic, supported shapes, masks, aliases and route behavior; add no new performance algorithm. Implement check:compute-routing using independent numerical outputs and actual caller dispatch, including rejection and boundary cases. Reduce service adapters to session/resource/execution coordination and consume the shared compute/execution boundaries. Verify current supported CPU interpreter/JIT/AOT behavior, provider exports, C17 closure, compiler isolation, transport and generation lifecycle, and native ggml/worker routes with actual outputs. Implement and register check:architecture-integration; absent or skipped required routes fail. Bind final binaries and code objects, distinguish directory relocation from completed functional sharing, and make no throughput or old serving-acceptance claim.",
+      "repo_id": "task-architecture-execution",
+      "repo_outcome": "Shared C17 execution mechanisms and real neutral compute serve adapters and worker hosts with verified lifecycle and numerical outputs.",
       "repo_owner": "project",
       "repo_parent_task_id": "goal-layered-architecture",
       "repo_priority": 100,
       "repo_required_capabilities": [],
       "repo_risk": "cross-component",
       "repo_scope": [
+        "CMakeLists.txt",
+        "CMakePresets.json",
         "adapters/",
-        "runtime/",
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_project/repo-readme.md",
+        "agent/repo_tests/",
+        "benchmark/",
+        "cmake/",
         "compiler/",
         "compute/",
-        "execution/",
-        "services/",
-        "transports/",
         "contracts/",
-        "tests/",
-        "cmake/",
-        "CMakePresets.json",
+        "docs/",
+        "execution/",
         "packaging/",
-        "docs/"
+        "runtime/",
+        "services/",
+        "tests/",
+        "tools/check-component-graph.py",
+        "transports/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "implementing",
       "repo_task_kind": "execution",
-      "repo_title": "Verify both deployment routes on the integrated module tree"
+      "repo_title": "Complete shared execution, compute routing and host boundaries"
     }
   ],
   "repo_work_item": "work-item-layered-architecture-0001"
