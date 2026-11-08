@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Deliver the v0.1.8 high-throughput serving and macro-fusion execution pipeline: vectorized RDNA3 bit-unpacking, SwiGLU DRAM-eliminating macro-fusion, chained AQL queue submission, and decode throughput scaling towards DDR5 bus saturation (>50 tokens/s).",
+  "repo_objective": "Restore MetaFlux responsibility layers and module names: adapters, runtime, compiler, compute, execution, transports, services and contracts. Relocate the current main implementation, share real hardware execution mechanisms, route supported math through actual compute implementations, and preserve public APIs, numerical behavior and lifecycle guarantees. Retain the earlier serving tasks and all failed performance evidence without retrying or resetting those contracts.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,29 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-high-throughput-serving",
-    "repo_label": "High-throughput serving and macro-fusion",
-    "repo_status": "planned",
-    "repo_objective": "Deliver the high-throughput serving and macro-fusion execution pipeline as a product initiative.",
+    "repo_id": "initiative-layered-architecture",
+    "repo_label": "Responsibility layers and named modules",
+    "repo_status": "active",
+    "repo_objective": "Restore MetaFlux responsibility layers and module names: adapters, runtime, compiler, compute, execution, transports, services and contracts. Relocate the current main implementation, share real hardware execution mechanisms, route supported math through actual compute implementations, and preserve public APIs, numerical behavior and lifecycle guarantees. Retain the earlier serving tasks and all failed performance evidence without retrying or resetting those contracts.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-high-throughput-serving-0001"
+      "work-item-layered-architecture-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-layered-architecture-0001",
+      "repo_initiative": "initiative-layered-architecture",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "The current implementation uses named responsibility modules with real compute dispatch, shared execution mechanisms, and verified in-process and worker routes.",
+      "repo_acceptance": [
+        "Current source, CMake, component IDs, Nix, packaging and owned tests agree with the named module layout.",
+        "Application adapters translate ecosystem semantics; compute owns real supported math and packing; execution owns hardware resources and submission.",
+        "The in-process C17 and worker closures preserve supported ABI, numerical and lifecycle behavior with actual route evidence.",
+        "Earlier serving task contracts, statuses, failure counts, worktrees and raw evidence remain retained; no architecture result claims their performance acceptance."
+      ]
+    },
     {
       "repo_id": "work-item-high-throughput-serving-0001",
       "repo_initiative": "initiative-high-throughput-serving",
