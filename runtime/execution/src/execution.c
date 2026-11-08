@@ -57,7 +57,11 @@ mf_backend_status_v1 mf_runtime_wait(mf_runtime_execution* context,mf_backend_ev
   status=context->binding.api->wait_event(context->binding.instance,event,timeout_ns);
   if (status==MF_BACKEND_SUCCESS) {
     status=mf_runtime_execution_validate(context,0);
-    if (status==MF_BACKEND_SUCCESS) __atomic_store_n(&context->completed,submitted,__ATOMIC_RELEASE);
+    if (status==MF_BACKEND_SUCCESS) {
+      uint64_t completed=__atomic_load_n(&context->completed,__ATOMIC_ACQUIRE);
+      while (completed<submitted &&
+          !__atomic_compare_exchange_n(&context->completed,&completed,submitted,0,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {}
+    }
   }
   return status;
 }
