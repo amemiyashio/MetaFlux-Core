@@ -10,8 +10,11 @@ target_include_directories(metaflux_execution_amd_kfd_bridge
 )
 target_link_libraries(metaflux_execution_amd_kfd_bridge
   PUBLIC MetaFlux::ComputeAmdRdna3Kernels
-  PRIVATE Threads::Threads ${CMAKE_DL_LIBS}
+  PRIVATE Threads::Threads
 )
+if(CMAKE_SYSROOT)
+  target_link_libraries(metaflux_execution_amd_kfd_bridge PRIVATE ${CMAKE_DL_LIBS})
+endif()
 metaflux_configure_target(metaflux_execution_amd_kfd_bridge C)
 metaflux_register_component_graph_entry(
   metaflux_execution_amd_kfd_bridge execution.amd.kfd.bridge execution-host C
