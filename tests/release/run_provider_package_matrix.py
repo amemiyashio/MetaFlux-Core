@@ -461,7 +461,7 @@ verify_vendor_sentinels() {
 verify_removed() {
   for path in \
     /usr/include/metaflux \
-    /usr/lib/libmetaflux_cuda_passthrough.a \
+    /usr/lib/libmetaflux_adapter_cuda_passthrough.a \
     /usr/lib/metaflux \
     /usr/share/metaflux; do
     test ! -e "$path"
@@ -553,7 +553,7 @@ cp -a /artifacts/tar-root/. /
 verify_payload
 verify_vendor_sentinels
 rm -rf /usr/lib/metaflux /usr/include/metaflux /usr/share/metaflux
-rm -f /usr/lib/libmetaflux_cuda_passthrough.a
+rm -f /usr/lib/libmetaflux_adapter_cuda_passthrough.a
 verify_removed
 verify_vendor_sentinels
 
@@ -566,7 +566,7 @@ test "$(head -c 4 /usr/lib/metaflux/providers/libcuda.so.1.0.0)" = "$(printf '\1
 verify_payload
 verify_vendor_sentinels
 rm -rf /usr/lib/metaflux /usr/include/metaflux /usr/share/metaflux
-rm -f /usr/lib/libmetaflux_cuda_passthrough.a
+rm -f /usr/lib/libmetaflux_adapter_cuda_passthrough.a
 verify_removed
 verify_vendor_sentinels
 """

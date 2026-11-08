@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
 
   std::vector<std::pair<std::string, std::string>> fixtures;
   const std::filesystem::path profile_dir =
-      "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1";
+      "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1";
 
   if (std::filesystem::exists(profile_dir)) {
     for (const auto& entry : std::filesystem::directory_iterator(profile_dir)) {

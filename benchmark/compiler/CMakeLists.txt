@@ -14,7 +14,7 @@ target_link_libraries(
   bench_compiler_ptx_parse_throughput
   PRIVATE
     MetaFlux::CompilerCore
-    MetaFlux::CudaPtxFrontend
+    MetaFlux::CompilerPtx
 )
 metaflux_configure_target(bench_compiler_ptx_parse_throughput CXX)
 
@@ -39,7 +39,7 @@ target_link_libraries(
   bench_compiler_kernel_ir_emit_latency
   PRIVATE
     MetaFlux::CompilerCore
-    MetaFlux::CudaPtxFrontend
+    MetaFlux::CompilerPtx
 )
 metaflux_configure_target(bench_compiler_kernel_ir_emit_latency CXX)
 
@@ -65,8 +65,8 @@ if(METAFLUX_BUILD_CPU_BACKEND_COMPILER)
     bench_compiler_jit_compile_latency
     PRIVATE
       MetaFlux::CompilerCore
-      MetaFlux::CudaPtxFrontend
-      MetaFlux::CpuBackendCompiler
+      MetaFlux::CompilerPtx
+      MetaFlux::CompilerCpu
   )
   metaflux_configure_target(bench_compiler_jit_compile_latency CXX)
 

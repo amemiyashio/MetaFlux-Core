@@ -1132,10 +1132,10 @@ def check_variant_compile_commands(path: Path, optimization: str) -> dict[str, A
     for entry in entries:
         source = str(entry.get("file", ""))
         if not (
-            source.endswith("/plugins/compat/cuda/abi/driver/src/provider.c")
-            or source.endswith("/plugins/compat/cuda/management/nvml/src/provider.c")
-            or source.endswith("/plugins/compat/cuda/abi/driver/src/dispatch.c")
-            or source.endswith("/plugins/compat/cuda/management/nvml/src/dispatch.c")
+            source.endswith("/adapters/cuda/driver/src/provider.c")
+            or source.endswith("/adapters/cuda/nvml/src/provider.c")
+            or source.endswith("/adapters/cuda/driver/src/dispatch.c")
+            or source.endswith("/adapters/cuda/nvml/src/dispatch.c")
         ):
             continue
         command = entry.get("command")
@@ -1211,8 +1211,8 @@ def dynamic_symbols(
 
 def provider_binary_paths(build_dir: Path) -> dict[str, Path]:
     return {
-        "cuda": build_dir / "plugins/compat/cuda/abi/driver/libcuda.so.1.0.0",
-        "nvml": build_dir / "plugins/compat/cuda/management/nvml/libnvidia-ml.so.1.0.0",
+        "cuda": build_dir / "adapters/cuda/driver/libcuda.so.1.0.0",
+        "nvml": build_dir / "adapters/cuda/nvml/libnvidia-ml.so.1.0.0",
     }
 
 
@@ -1447,7 +1447,7 @@ def run_fuzz_gate(
     environment: dict[str, str],
     output_dir: Path,
 ) -> dict[str, Any]:
-    corpus_dir = args.repository / "plugins/compat/cuda/compiler/ptx/corpus/fixtures"
+    corpus_dir = args.repository / "compiler/frontends/ptx/corpus/fixtures"
     corpus = [(path.name, path.read_bytes()) for path in sorted(corpus_dir.glob("*.ptx"))]
     if not corpus:
         raise QualificationError(f"PTX fuzz corpus is empty: {corpus_dir}")
@@ -1570,7 +1570,7 @@ def run_hardening_stage(
     require_tests(inventory, args.soak_test, "ASan/UBSan soak build")
     fuzz_driver = (
         build_dir
-        / "plugins/compat/cuda/compiler/ptx/tests/metaflux_cuda_ptx_fuzz_driver"
+        / "compiler/frontends/ptx/tests/metaflux_cuda_ptx_fuzz_driver"
     )
     if not fuzz_driver.is_file():
         raise QualificationError(f"PTX fuzz driver is missing: {fuzz_driver}")

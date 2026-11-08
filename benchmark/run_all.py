@@ -110,7 +110,7 @@ def main() -> int:
     # The 8M x 8192 shape is the work-item-0.1.3.6 saturating configuration:
     # small shapes (1M x 64) only reach ~2.2 TFLOP/s because launch overhead
     # and the iGPU clock ramp dominate short bursts.
-    vulkan_profile_bin = args.build_dir / "plugins/backend/vulkan/runtime/metaflux_vulkan_fma_profile"
+    vulkan_profile_bin = args.build_dir / "execution/vulkan/metaflux_vulkan_fma_profile"
     vulkan_fixture = vulkan_profile_bin.parent / "metaflux-fma.spv"
     if vulkan_profile_bin.exists() and vulkan_fixture.exists():
         standard_harnesses.append(

@@ -1,8 +1,8 @@
 # Included from tests/CMakeLists.txt; paths retain the tests/ directory scope.
 
-if(TARGET metaflux_cpu_backend_runtime)
+if(TARGET metaflux_execution_cpu)
   add_executable(metaflux_backend_abi_smoke contract/backend_abi_smoke.cpp)
-  target_link_libraries(metaflux_backend_abi_smoke PRIVATE MetaFlux::CpuBackendRuntime)
+  target_link_libraries(metaflux_backend_abi_smoke PRIVATE MetaFlux::ExecutionCpu)
   metaflux_configure_target(metaflux_backend_abi_smoke CXX)
   add_test(NAME metaflux.abi.backend-cpu COMMAND metaflux_backend_abi_smoke)
   set_tests_properties(metaflux.abi.backend-cpu PROPERTIES LABELS "abi;unit")
@@ -103,7 +103,7 @@ if(
   if(METAFLUX_BUILD_CUDA_DRIVER_PROVIDER)
     metaflux_add_provider_abi_gate(
       cuda
-      metaflux_cuda_provider
+      metaflux_adapter_cuda_driver
       metaflux/cuda/provider.h
       mf_cuda_provider_bootstrap_abi_version
       libcuda.so.1
@@ -114,7 +114,7 @@ if(
   if(METAFLUX_BUILD_CUBLAS_PROVIDER)
     metaflux_add_provider_abi_gate(
       cublas
-      metaflux_cublas_provider
+      metaflux_adapter_cuda_cublas
       metaflux/cublas/provider.h
       mf_cublas_provider_bootstrap_abi_version
       libmetaflux-cublas-provider.so.1
@@ -125,7 +125,7 @@ if(
   if(METAFLUX_BUILD_NVML_PROVIDER)
     metaflux_add_provider_abi_gate(
       nvml
-      metaflux_nvml_provider
+      metaflux_adapter_cuda_nvml
       metaflux/nvml/provider.h
       mf_nvml_provider_bootstrap_abi_version
       libnvidia-ml.so.1

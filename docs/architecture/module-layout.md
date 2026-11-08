@@ -2,14 +2,14 @@
 
 | 字段 | 内容 |
 | --- | --- |
-| 状态 | Target design；目标目录和名称待源码迁移落实 |
+| 状态 | 职责设计；源码目录与构建名称已迁移，正式验收以 Goal 为准 |
 | 范围 | 职责边界、模块名称、依赖关系、部署方式和迁移映射 |
 | 产品状态来源 | `agent/repo-goal.json` 与现有任务生命周期 |
 
 本设计采用用户选择的职责命名：`adapters`、`compiler`、`compute`、
 `execution`、`transports`、`services`。`contracts` 与 `runtime` 保留各自的
-接口和协调职责。现有源码位置见[当前目录图](repo-layout.md)；源码迁移完成
-前，本文的目标名称不表示实现已搬迁或验收已通过。
+接口和协调职责。源码位置见[当前目录图](repo-layout.md)。下文的完整计算
+路径仍表达最终职责；目录搬迁与硬件复用、算子贯通分别验收。
 
 ## 模块边界
 
@@ -92,12 +92,12 @@ services/
 linux-kernel-drivers/         # Linux Kbuild 模块，保留独立构建边界
 ```
 
-这是目标树；实际迁移相应实现时才创建目标目录。新增编译目标、GPU 架构或
+这是源码职责树。新增编译目标、GPU 架构或
 算子实现按实际工作引入。`plugins` 的现有职责分别归入 `adapters` 和
 `execution`，编译器实现集中到 `compiler`。RDNA3 表示计算架构，KFD 表示
 硬件访问机制，分别归属 `compute/targets/amd/rdna3` 与 `execution/amd/kfd`。
 
-## 当前实现到目标模块的映射
+## 原路径到职责模块的迁移映射
 
 | 当前实现 | 目标归属 |
 | --- | --- |
@@ -121,10 +121,10 @@ linux-kernel-drivers/         # Linux Kbuild 模块，保留独立构建边界
 | daemon 中的算子识别、布局与 kernel 参数组装 | 按职责移交 `compiler` 或 `compute`；服务保留会话与调用协调 |
 
 目标位置依据源文件职责拆分，同一旧目录可以分流到多个模块。
-当前 [ggml 构建](../../plugins/compat/llama_cpp/CMakeLists.txt)直接编入 KFD
+当前 [ggml 构建](../../adapters/ggml/CMakeLists.txt)链接 execution 的独立 C17
 bridge，[服务适配器](../../services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp)
-直接引用 KFD C++ 类。[AMD 算子执行器](../../operators/targets/amd_rdna3/src/gemm_wmma.cpp)
-和[注册测试](../../operators/core/tests/operator_core_test.cpp)中的规划和占位
+仍直接引用 KFD C++ 类。[AMD 算子执行器](../../compute/targets/amd/rdna3/src/gemm_wmma.cpp)
+和[注册测试](../../compute/core/tests/operator_core_test.cpp)中的规划和占位
 成功行为需要单独处理。接口存在不能作为实际设备计算完成的证据。
 
 ## 组件与构建命名
@@ -145,7 +145,7 @@ bridge，[服务适配器](../../services/metafluxd/src/amdgpu_rdna3_kfd_direct_
 | CPU 执行 | `execution.cpu` | `MetaFlux::ExecutionCpu` |
 | cdev 传输客户端 | `transports.cdev.client` | `MetaFlux::TransportCdevClient` |
 
-这些是迁移时采用的名称，当前生成图仍使用既有 ID。对外 CUDA、NVML、
+这些名称用于当前构建目标与生成图。对外 CUDA、NVML、
 cuBLAS、ggml 符号、SONAME、版本化 ABI 与协议字段保持各自兼容合同。
 内部目录、组件和目标更名使用显式映射；公开 C ABI 的修改需要独立的
 兼容决策。WGP、LDS、SLC 等调优参数属于目标实现配置，中立请求保留

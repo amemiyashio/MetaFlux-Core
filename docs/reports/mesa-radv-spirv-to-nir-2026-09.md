@@ -44,7 +44,7 @@ k-loops measures 4.5+ TFLOP/s).
 ## Reproducer
 
 Source: the probe program below (tmp/probe/mlir_dump_probe.cpp in our
-repository). Build it against libmetaflux_vulkan_compiler/libmetaflux_vulkan_backend
+repository). Build it against libmetaflux_compiler_vulkan/libmetaflux_execution_vulkan
 plus the MLIR/LLVM 22 archives, or against any MLIR build; the essential
 part is `loop_gemm_ir()` (a k-looped GEMM Kernel IR) fed to the general
 lowering. `--pipeline` lowers in-process and creates the pipeline (crashes);

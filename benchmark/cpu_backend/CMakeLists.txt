@@ -12,7 +12,7 @@ target_include_directories(
 )
 target_link_libraries(
   bench_cpu_executor_dispatch_latency
-  PRIVATE MetaFlux::CpuBackendRuntime
+  PRIVATE MetaFlux::ExecutionCpu
 )
 metaflux_configure_target(bench_cpu_executor_dispatch_latency CXX)
 
@@ -37,10 +37,10 @@ if(METAFLUX_BUILD_COMPILER AND METAFLUX_BUILD_CPU_BACKEND_COMPILER AND METAFLUX_
   target_link_libraries(
     bench_cpu_elementwise_throughput
     PRIVATE
-      MetaFlux::CpuBackendRuntime
+      MetaFlux::ExecutionCpu
       MetaFlux::CompilerCore
-      MetaFlux::CudaPtxFrontend
-      MetaFlux::CpuBackendCompiler
+      MetaFlux::CompilerPtx
+      MetaFlux::CompilerCpu
   )
   metaflux_configure_target(bench_cpu_elementwise_throughput CXX)
 
@@ -64,10 +64,10 @@ if(METAFLUX_BUILD_COMPILER AND METAFLUX_BUILD_CPU_BACKEND_COMPILER AND METAFLUX_
   target_link_libraries(
     bench_cpu_layernorm_throughput
     PRIVATE
-      MetaFlux::CpuBackendRuntime
+      MetaFlux::ExecutionCpu
       MetaFlux::CompilerCore
-      MetaFlux::CudaPtxFrontend
-      MetaFlux::CpuBackendCompiler
+      MetaFlux::CompilerPtx
+      MetaFlux::CompilerCpu
   )
   metaflux_configure_target(bench_cpu_layernorm_throughput CXX)
 

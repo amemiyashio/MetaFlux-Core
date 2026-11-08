@@ -164,9 +164,9 @@ nix develop . --ignore-environment --keep HOME --keep USER --command python3 -B 
   --cuda-benchmark tmp/build/milestone-0.1.0.0-integration/tests/metaflux_milestone_0_1_0_0_cuda_managed_benchmark \
   --nvml-benchmark tmp/build/milestone-0.1.0.0-integration/tests/metaflux_milestone_0_1_0_0_nvml_benchmark \
   --daemon tmp/build/milestone-0.1.0.0-integration/services/metafluxd/metafluxd \
-  --provider-dir tmp/build/milestone-0.1.0.0-integration/plugins/compat/cuda/abi/driver \
-  --cuda-provider tmp/build/milestone-0.1.0.0-integration/plugins/compat/cuda/abi/driver/libcuda.so.1 \
-  --nvml-provider tmp/build/milestone-0.1.0.0-integration/plugins/compat/cuda/management/nvml/libnvidia-ml.so.1 \
+  --provider-dir tmp/build/milestone-0.1.0.0-integration/adapters/cuda/driver \
+  --cuda-provider tmp/build/milestone-0.1.0.0-integration/adapters/cuda/driver/libcuda.so.1 \
+  --nvml-provider tmp/build/milestone-0.1.0.0-integration/adapters/cuda/nvml/libnvidia-ml.so.1 \
   --compiler-epoch toolchains/compiler-epoch-1.json \
   --build-manifest tmp/build/milestone-0.1.0.0-integration/metaflux-build-manifest.json \
   --execution-mode warm-jit \

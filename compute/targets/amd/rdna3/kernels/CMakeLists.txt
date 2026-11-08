@@ -1,0 +1,10 @@
+add_library(metaflux_compute_amd_rdna3_kernels INTERFACE)
+add_library(MetaFlux::ComputeAmdRdna3Kernels ALIAS metaflux_compute_amd_rdna3_kernels)
+target_include_directories(metaflux_compute_amd_rdna3_kernels INTERFACE
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+metaflux_register_component_graph_entry(
+  metaflux_compute_amd_rdna3_kernels compute.targets.amd.rdna3.kernels compute-kernels C
+)
+install(TARGETS metaflux_compute_amd_rdna3_kernels EXPORT MetaFluxRuntimeTargets COMPONENT Runtime)
