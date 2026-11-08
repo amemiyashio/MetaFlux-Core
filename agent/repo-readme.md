@@ -56,6 +56,12 @@ The Skill at `.agents/skills/repo-agent-conformance/SKILL.md` guides the same CL
 `repo_project/repo-plan.json` is the recursive orchestration graph. Git history
 retains prior states; the working harness contains one current operating model.
 
+A user-requested objective change can activate a new coordination root through
+`replan`, retaining earlier task contracts, failure budgets and evidence in the
+same plan and scheduler. Retained roots stay read-only and do not contribute
+to active scheduling or acceptance. See the root-activation fields and boundary
+in `repo_entry/repo-protocol.md`.
+
 ## Automatic acceptance checks
 
 Tasks declare `repo_acceptance` as `check:<id>`. The harness automatically binds

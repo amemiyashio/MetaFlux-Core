@@ -32,6 +32,11 @@
       "type": "string",
       "minLength": 1
     },
+    "repo_active_root_task_id": {
+      "description": "Current coordination root; other roots retain their task contracts and history without being scheduled.",
+      "type": "string",
+      "minLength": 1
+    },
     "repo_tasks": {
       "type": "array",
       "items": {

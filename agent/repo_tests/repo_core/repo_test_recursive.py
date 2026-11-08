@@ -29,6 +29,77 @@ def task(task_id: str, *, parent: str | None = None, kind: str = "execution", sc
 
 
 class RecursiveHarnessTests(unittest.TestCase):
+    @staticmethod
+    def activation_patch(**changes) -> RepoPlanPatch:
+        root = task("architecture", kind="coordination", acceptance=["check:new"])
+        leaf = task("relocate", parent="architecture", scope=["runtime/"], acceptance=["check:new"])
+        values = {"repo_add_tasks": (root, leaf), "repo_activate_root_task_id": "architecture",
+                  "repo_plan_context": {"repo_plan_id": "architecture-plan", "repo_initiative": "architecture",
+                                        "repo_work_item": "architecture-work"}}
+        values.update(changes)
+        return RepoPlanPatch("root", **values)
+
+    def test_new_active_root_retains_frozen_contracts_and_reuses_scope(self) -> None:
+        root = task("root", kind="coordination", acceptance=["check:old"])
+        old = task("old", parent="root", scope=["runtime/"], acceptance=["check:old"])
+        root["repo_status"] = old["repo_status"] = "blocked"
+        plan = {"repo_plan_revision": 7, "repo_tasks": [root, old]}
+        before = repo_plan_view(plan)
+        patch = self.activation_patch()
+        self.assertEqual(RepoPlanPatch.from_dict(patch.to_dict()), patch)
+        apply_repo_plan_patch(plan, patch)
+        view = repo_plan_view(plan)
+        self.assertEqual(view["repo_ready_tasks"], ["relocate"])
+        self.assertEqual(view["repo_decomposition_required"], [])
+        self.assertEqual(view["repo_retained_root_task_ids"], ["root"])
+        self.assertEqual(plan["repo_plan_id"], "architecture-plan")
+        self.assertEqual(plan["repo_plan_revision"], 8)
+        for previous in before["repo_tasks"]:
+            retained = next(item for item in view["repo_tasks"] if item["repo_id"] == previous["repo_id"])
+            self.assertTrue(retained["repo_retained"])
+            self.assertEqual({key: value for key, value in retained.items() if key != "repo_retained"},
+                             {key: value for key, value in previous.items() if key != "repo_retained"})
+
+    def test_activation_cannot_change_existing_tasks_or_import_retained_results(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination"),
+                               task("old", parent="root", scope=["runtime/"], acceptance=["check:old"])]}
+        invalid = [self.activation_patch(repo_update_tasks=({"repo_id": "old", "repo_outcome": "changed"},)),
+                   self.activation_patch(repo_remove_task_ids=("old",)),
+                   self.activation_patch(repo_activate_root_task_id="root")]
+        linked = self.activation_patch()
+        linked.repo_add_tasks[1]["repo_depends_on"] = ["old"]
+        invalid.append(linked)
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                original = deepcopy(plan)
+                with self.assertRaises(RepoPlanError):
+                    apply_repo_plan_patch(plan, candidate)
+                self.assertEqual(plan, original)
+
+    def test_activation_keeps_active_scope_checks_and_retained_tasks_read_only(self) -> None:
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        valid = self.activation_patch()
+        overlap = task("overlap", parent="architecture", scope=["runtime/nested/"], acceptance=["check:new"])
+        with self.assertRaisesRegex(RepoPlanError, "overlap"):
+            apply_repo_plan_patch(plan, self.activation_patch(repo_add_tasks=(*valid.repo_add_tasks, overlap)))
+        apply_repo_plan_patch(plan, valid)
+        original = deepcopy(plan)
+        with self.assertRaisesRegex(RepoPlanError, "retained tasks are read-only"):
+            apply_repo_plan_patch(plan, RepoPlanPatch("root", repo_update_tasks=({"repo_id": "root", "repo_title": "changed"},)))
+        self.assertEqual(plan, original)
+        with self.assertRaisesRegex(RepoPlanError, "coordination root"):
+            repo_plan_view({**plan, "repo_active_root_task_id": "relocate"})
+
+    def test_activation_context_and_new_root_must_be_explicit(self) -> None:
+        for value in ({"repo_activate_root_task_id": "architecture"},
+                      {"repo_plan_context": {"repo_plan_id": "new"}},
+                      {"repo_activate_root_task_id": "architecture", "repo_plan_context": {"repo_tasks": []}}):
+            with self.subTest(value=value), self.assertRaises(RepoPlanError):
+                RepoPlanPatch.from_dict({"repo_parent_task_id": "root", **value})
+        plan = {"repo_tasks": [task("root", kind="coordination")]}
+        with self.assertRaises(RepoPlanError):
+            apply_repo_plan_patch(plan, RepoPlanPatch("root", self.activation_patch().repo_add_tasks))
+
     def test_replan_accepts_long_inline_json_and_repository_file(self) -> None:
         document = {"repo_parent_task_id": "root", "repo_reason": "correction " * 100}
         inline = json.dumps(document)

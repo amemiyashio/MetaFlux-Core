@@ -300,6 +300,8 @@ def repo_scheduler_resume(scheduler, *, repo_agent_id: str, repo_lease_id: str) 
         task = next((item for item in plan["repo_tasks"] if item["repo_id"] == lease["repo_task_id"]), None)
         if task is None:
             raise RepoSchedulerError(f"task disappeared from plan: {lease['repo_task_id']}")
+        if task.get("repo_retained"):
+            raise RepoSchedulerError("retained tasks cannot resume execution")
         inputs = json.loads(attempt["repo_baseline_inputs_json"] or "null")
         if not isinstance(inputs, dict):
             raise RepoSchedulerError("historical lease needs handoff and an explicit baseline refresh")

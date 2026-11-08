@@ -138,6 +138,8 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
         print(f"blocker: {item}")
     _print_finding_groups(document.get("repo_finding_groups", []))
     view = document.get("repo_project_view", {})
+    for retained in view.get("repo_retained_roots", []):
+        print(f"retained: {retained['repo_id']} ({retained['repo_status']})")
     for summary in view.get("repo_failure_summary", []):
         print(f"history: {summary['repo_task_id']}: {summary['repo_verified_failed_executions']} verified failed executions; "
               f"{summary['repo_infrastructure_interruptions']} infrastructure interruptions; "
@@ -153,7 +155,10 @@ def _emit(document: dict[str, Any], json_mode: bool) -> None:
 def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
     scheduler_view = RepoScheduler(root).inspect()
     plan_view = scheduler_view["repo_plan"]
-    tasks = plan_view["repo_tasks"]
+    tasks = [task for task in plan_view["repo_tasks"] if not task.get("repo_retained")]
+    retained_roots = [{"repo_id": task["repo_id"], "repo_status": task["repo_status"]}
+                      for task in plan_view["repo_tasks"]
+                      if task.get("repo_retained") and task.get("repo_parent_task_id") is None]
     roots = [task for task in tasks if not task.get("repo_parent_task_id")]
     delivered = repo_accepted_root_tasks(root, roots)
     blocked = [
@@ -230,6 +235,8 @@ def _cmd_inspect(root: Path, *, detail: bool = False) -> dict[str, Any]:
         "repo_blockers": blockers,
         "repo_project_view": {
             "repo_goal": objective,
+            "repo_active_root_task_id": plan_view.get("repo_active_root_task_id"),
+            "repo_retained_roots": retained_roots,
             "repo_acceptance_progress": {"repo_required": len(conditions), "repo_passed": sum(item["repo_status"] == "passed" for item in conditions), "repo_conditions": conditions},
             "repo_delivered_blocks": delivered,
             "repo_active_product_tasks": active,
@@ -433,7 +440,8 @@ def _cmd_deliver(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     parent_id = args.repo_parent_task_id
     if not parent_id:
         plan = repo_plan_view(load_repo_plan(root))
-        roots = [task for task in plan["repo_tasks"] if task.get("repo_task_kind") == "coordination" and task.get("repo_parent_task_id") is None]
+        roots = [task for task in plan["repo_tasks"] if task.get("repo_task_kind") == "coordination"
+                 and task.get("repo_parent_task_id") is None and not task.get("repo_retained")]
         if len(roots) != 1:
             raise RepoHarnessError("deliver requires --repo-parent-task-id when the plan has multiple root tasks")
         parent_id = roots[0]["repo_id"]

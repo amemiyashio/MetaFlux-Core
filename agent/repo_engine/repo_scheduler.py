@@ -613,7 +613,7 @@ class RepoScheduler:
                 task = next((task for task in plan["repo_tasks"] if task["repo_id"] == repair["repo_task_id"]), None)
                 if task and task.get("repo_status") in {"implementing", "checking"}:
                     repo_transition_task(plan, repo_task_id=task["repo_id"], repo_status="blocked")
-            tasks = {item["repo_id"]: item for item in repo_plan_view(plan)["repo_tasks"]}
+            tasks = {item["repo_id"]: item for item in repo_plan_view(plan)["repo_tasks"] if not item.get("repo_retained")}
             budget_migration = connection.execute("SELECT 1 FROM repo_scheduler_meta WHERE repo_key = 'repo_failure_budget_reconcile'").fetchone()
             if budget_migration:
                 for task_id, task in tasks.items():

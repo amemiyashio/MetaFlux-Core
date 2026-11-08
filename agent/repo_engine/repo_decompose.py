@@ -12,7 +12,7 @@ from typing import Any, Mapping
 from .repo_lifecycle import repo_transition_task
 from .repo_context import RepoContextError, _validate_path
 from .repo_environment import RepoEnvironmentError, repo_select_shell_profile, resolve_repo_environment, run_repo_in_environment
-from .repo_plan import RepoPlanError, _scheduling_dependencies, _topological_order, _task_map
+from .repo_plan import RepoPlanError, _active_task_ids, _scheduling_dependencies, _topological_order, _task_map
 
 
 class RepoDecompositionError(RepoPlanError):
@@ -26,6 +26,8 @@ class RepoPlanPatch:
     repo_update_tasks: tuple[Mapping[str, Any], ...] = ()
     repo_remove_task_ids: tuple[str, ...] = ()
     repo_reason: str = "automatic decomposition"
+    repo_activate_root_task_id: str | None = None
+    repo_plan_context: Mapping[str, str] | None = None
 
     @classmethod
     def from_dict(cls, document: Mapping[str, Any], *, repo_parent_task_id: str | None = None) -> "RepoPlanPatch":
@@ -45,17 +47,34 @@ class RepoPlanPatch:
         reason = document.get("repo_reason", "automatic decomposition")
         if not isinstance(reason, str):
             raise RepoDecompositionError("patch repo_reason must be a string")
+        activation = document.get("repo_activate_root_task_id")
+        if activation is not None and (not isinstance(activation, str) or not activation.strip()):
+            raise RepoDecompositionError("repo_activate_root_task_id must be a non-empty string")
+        context = document.get("repo_plan_context")
+        if activation is not None and context is None:
+            raise RepoDecompositionError("root activation needs a new plan context")
+        if context is not None and (
+            activation is None or not isinstance(context, Mapping)
+            or set(context) != {"repo_plan_id", "repo_initiative", "repo_work_item"}
+            or any(not isinstance(value, str) or not value.strip() for value in context.values())
+        ):
+            raise RepoDecompositionError("root activation context needs plan, initiative and work-item identities")
         return cls(parent_id, tuple(document.get("repo_add_tasks", [])), tuple(document.get("repo_update_tasks", [])),
-                   tuple(document.get("repo_remove_task_ids", [])), reason)
+                   tuple(document.get("repo_remove_task_ids", [])), reason, activation, context)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "repo_parent_task_id": self.repo_parent_task_id,
             "repo_add_tasks": [dict(item) for item in self.repo_add_tasks],
             "repo_update_tasks": [dict(item) for item in self.repo_update_tasks],
             "repo_remove_task_ids": list(self.repo_remove_task_ids),
             "repo_reason": self.repo_reason,
         }
+        if self.repo_activate_root_task_id is not None:
+            result["repo_activate_root_task_id"] = self.repo_activate_root_task_id
+        if self.repo_plan_context is not None:
+            result["repo_plan_context"] = dict(self.repo_plan_context)
+        return result
 
 
 def _scope_conflicts(tasks: Mapping[str, Mapping[str, Any]], changed_ids: set[str]) -> list[str]:
@@ -88,11 +107,20 @@ def _scope_conflicts(tasks: Mapping[str, Mapping[str, Any]], changed_ids: set[st
 
 
 def _patched_tasks(plan: Mapping[str, Any], patch: RepoPlanPatch) -> dict[str, dict[str, Any]]:
+    patch = RepoPlanPatch.from_dict(patch.to_dict())
     tasks = _task_map(plan)
     parent = tasks.get(patch.repo_parent_task_id)
     if parent is None or parent["repo_task_kind"] != "coordination":
         raise RepoDecompositionError("decomposition parent must be an existing coordination task")
-    if ((patch.repo_add_tasks or patch.repo_remove_task_ids) and parent["repo_status"] in {"checking", "delivered"}
+    activation = patch.repo_activate_root_task_id
+    if activation is not None:
+        if (activation in tasks or parent["repo_parent_task_id"] is not None
+            or patch.repo_parent_task_id not in _active_task_ids(plan, tasks)
+            or patch.repo_update_tasks or patch.repo_remove_task_ids):
+            raise RepoDecompositionError("root activation must add a new root while retaining every existing task")
+    elif patch.repo_parent_task_id not in _active_task_ids(plan, tasks):
+        raise RepoDecompositionError("retained tasks are read-only; replan the active root")
+    if activation is None and ((patch.repo_add_tasks or patch.repo_remove_task_ids) and parent["repo_status"] in {"checking", "delivered"}
             or parent["repo_status"] == "blocked" and not parent.get("repo_decomposition_error")):
         raise RepoDecompositionError("decomposition parent is not open for expansion")
     remove_ids = set(patch.repo_remove_task_ids)
@@ -116,7 +144,9 @@ def _patched_tasks(plan: Mapping[str, Any], patch: RepoPlanPatch) -> dict[str, d
         item["repo_status"] = "ready"
         if item.get("repo_task_kind", "execution") == "execution" and any(not item.get(key) for key in ("repo_scope", "repo_outcome", "repo_acceptance")):
             raise RepoDecompositionError(f"leaf task {task_id} lacks scope, outcome or acceptance")
-        if not item.get("repo_parent_task_id"):
+        if not item.get("repo_parent_task_id") and not (
+            task_id == activation and item.get("repo_task_kind") == "coordination"
+        ):
             raise RepoDecompositionError(f"decomposed task {task_id} needs a parent")
         candidate[task_id] = item
         changed_ids.add(task_id)
@@ -136,14 +166,18 @@ def _patched_tasks(plan: Mapping[str, Any], patch: RepoPlanPatch) -> dict[str, d
         if any(key in raw for key in ("repo_scope", "repo_depends_on", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id")):
             changed_ids.add(task_id)
     try:
-        candidate = _task_map({"repo_tasks": list(candidate.values())})
+        candidate_plan = {**plan, "repo_tasks": list(candidate.values())}
+        if activation is not None:
+            candidate_plan["repo_active_root_task_id"] = activation
+        candidate = _task_map(candidate_plan)
         _topological_order(candidate)
     except RepoPlanError as error:
         raise RepoDecompositionError(str(error)) from error
     for task_id in changed_ids | updated_ids | remove_ids:
         cursor = task_id
         subtree = tasks if task_id in remove_ids else candidate
-        while cursor is not None and cursor != patch.repo_parent_task_id:
+        expected_parent = activation or patch.repo_parent_task_id
+        while cursor is not None and cursor != expected_parent:
             cursor = subtree[cursor].get("repo_parent_task_id")
         if cursor is None:
             raise RepoDecompositionError(f"patch task is outside its parent subtree: {task_id}")
@@ -157,21 +191,23 @@ def _patched_tasks(plan: Mapping[str, Any], patch: RepoPlanPatch) -> dict[str, d
             repo_select_shell_profile(item)
         except (RepoContextError, RepoEnvironmentError) as error:
             raise RepoDecompositionError(str(error)) from error
-    conflicts = _scope_conflicts(candidate, changed_ids)
+    active_ids = _active_task_ids(candidate_plan, candidate)
+    conflicts = _scope_conflicts({task_id: item for task_id, item in candidate.items() if task_id in active_ids}, changed_ids)
     if conflicts:
         raise RepoDecompositionError("; ".join(conflicts))
     # Coverage belongs to the resulting subtree, including retained children.
     if patch.repo_add_tasks or patch.repo_remove_task_ids:
+        coverage_parent = activation or patch.repo_parent_task_id
         descendants = []
         for item in candidate.values():
             cursor = item.get("repo_parent_task_id")
             while cursor is not None:
-                if cursor == patch.repo_parent_task_id:
+                if cursor == coverage_parent:
                     descendants.append(item)
                     break
                 cursor = candidate[cursor].get("repo_parent_task_id")
         coverage = {condition for item in descendants for condition in item["repo_acceptance"]}
-        missing = set(candidate[patch.repo_parent_task_id]["repo_acceptance"]) - coverage
+        missing = set(candidate[coverage_parent]["repo_acceptance"]) - coverage
         if missing and descendants:
             raise RepoDecompositionError("child acceptance does not cover parent conditions: " + ", ".join(sorted(missing)))
     return candidate
@@ -185,7 +221,11 @@ def apply_repo_plan_patch(plan: dict[str, Any], patch: RepoPlanPatch) -> dict[st
     candidate = _patched_tasks(plan, patch)
     result = deepcopy(plan)
     result["repo_tasks"] = list(candidate.values())
-    parent = candidate[patch.repo_parent_task_id]
+    if patch.repo_activate_root_task_id is not None:
+        result["repo_active_root_task_id"] = patch.repo_activate_root_task_id
+    if patch.repo_plan_context is not None:
+        result.update(patch.repo_plan_context)
+    parent = candidate[patch.repo_activate_root_task_id or patch.repo_parent_task_id]
     parent.pop("repo_decomposition_error", None)
     parent.pop("repo_next_action", None)
     if parent["repo_status"] == "blocked":

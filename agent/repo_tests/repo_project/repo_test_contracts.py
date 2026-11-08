@@ -40,21 +40,25 @@ class ProjectContractTests(unittest.TestCase):
         self.assertEqual(release["repo_milestone"], "milestone-0.1.8.0")
         self.assertEqual(release["repo_status"], "deferred")
         initiative = goal["repo_initiative"]
-        self.assertEqual(initiative["repo_status"], "planned")
         work_items = goal["repo_work_items"]
-        self.assertEqual(len(work_items), 1)
-        work_item = work_items[0]
-        self.assertEqual(work_item["repo_initiative"], initiative["repo_id"])
-        self.assertEqual(work_item["repo_status"], "planned")
-        self.assertNotIn("repo_progress", work_item)
+        from jsonschema import Draft202012Validator
+        Draft202012Validator(goal_schema).validate(goal)
+        active_items = {item["repo_id"]: item for item in work_items
+                        if item["repo_id"] in initiative["repo_work_items"]}
+        self.assertEqual(set(active_items), set(initiative["repo_work_items"]))
+        for work_item in active_items.values():
+            self.assertEqual(work_item["repo_initiative"], initiative["repo_id"])
+        for work_item in work_items:
+            self.assertNotIn("repo_progress", work_item)
         self.assertNotIn("repo_execution", goal)
 
     def test_executable_plan_has_schema_and_goal_identity(self) -> None:
         plan = read_json(PROJECT / "repo-plan.json")
         schema = read_json(ROOT / "repo_schemas" / "repo-plan.schema.json")
         self.assertEqual(plan["repo_schema_version"], schema["properties"]["repo_schema_version"]["const"])
-        self.assertEqual(plan["repo_initiative"], "initiative-high-throughput-serving")
-        self.assertEqual(plan["repo_work_item"], "work-item-high-throughput-serving-0001")
+        goal = read_json(ROOT / "repo-goal.json")
+        self.assertEqual(plan["repo_initiative"], goal["repo_initiative"]["repo_id"])
+        self.assertIn(plan["repo_work_item"], goal["repo_initiative"]["repo_work_items"])
         from jsonschema import Draft202012Validator
         from agent.repo_engine.repo_plan import repo_plan_view
         Draft202012Validator(schema).validate(plan)

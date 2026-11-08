@@ -70,6 +70,8 @@ def repo_scheduler_propose(scheduler, *, repo_parent_task_id: str, repo_candidat
         parent = next((task for task in view["repo_tasks"] if task["repo_id"] == repo_parent_task_id), None)
         if parent is None or parent.get("repo_task_kind") != "coordination":
             raise RepoSchedulerError("proposal parent must be an existing coordination task")
+        if parent.get("repo_retained"):
+            raise RepoSchedulerError("retained tasks are read-only; use the active root")
         if parent.get("repo_status") in {"blocked", "checking", "delivered"}:
             raise RepoSchedulerError("proposal parent is not open for expansion")
         duplicate = next((task for task in view["repo_tasks"] if task.get("repo_parent_task_id") == repo_parent_task_id and task.get("repo_candidate_group_id") == repo_candidate_group_id and task.get("repo_title") == repo_title and task.get("repo_description") == repo_description), None)
@@ -105,6 +107,10 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
                 raise RepoSchedulerError(f"cannot structurally edit active task: {task_id}")
         plan = load_repo_plan(scheduler.root)
         old_revision = int(plan.get("repo_plan_revision", 1))
+        if patch.repo_activate_root_task_id is not None:
+            if active_ids or any(task.get("repo_task_kind") == "coordination" and task.get("repo_status") == "checking"
+                                 for task in plan["repo_tasks"]):
+                raise RepoSchedulerError("root activation requires handoff of active leases and completion of pending integration")
         affected = {
             item.get("repo_id") for item in patch.repo_update_tasks
             if any(key in item for key in ("repo_depends_on", "repo_acceptance", "repo_shell_profile", "repo_scope", "repo_outcome", "repo_checks", "repo_risk", "repo_owner", "repo_task_kind", "repo_parent_task_id", "repo_candidate_group_id"))
@@ -132,6 +138,8 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         try:
             apply_repo_plan_patch(candidate_plan, patch)
         except RepoPlanError as error:
+            if patch.repo_activate_root_task_id is not None:
+                raise
             parent = next((item for item in repo_plan_view(plan)["repo_tasks"] if item["repo_id"] == patch.repo_parent_task_id), None)
             if parent is not None and parent.get("repo_task_kind") == "coordination" and parent.get("repo_status") == "ready":
                 return _block_decomposition(scheduler, connection, plan, patch.repo_parent_task_id, str(error))
@@ -147,5 +155,11 @@ def repo_scheduler_replan(scheduler, patch: RepoPlanPatch) -> dict[str, Any]:
         # unaffected running attempts to the accepted graph so an unrelated
         # subtree edit does not revoke their lease during reconciliation.
         _rebind_running_attempts(scheduler, connection, plan)
+        if patch.repo_activate_root_task_id is not None:
+            scheduler._event(connection, "root-activated", {
+                "repo_active_root_task_id": patch.repo_activate_root_task_id,
+                "repo_retained_root_task_ids": repo_plan_view(plan)["repo_retained_root_task_ids"],
+                "repo_reason": patch.repo_reason,
+            })
         scheduler._event(connection, "replan", {"repo_reason": patch.repo_reason, "repo_old_revision": old_revision, "repo_new_revision": plan.get("repo_plan_revision")})
         return {"repo_status": "replanned", "repo_plan_revision": plan.get("repo_plan_revision"), "repo_plan": repo_plan_view(plan)}

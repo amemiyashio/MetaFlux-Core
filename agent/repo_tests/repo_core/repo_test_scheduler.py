@@ -62,6 +62,102 @@ class SchedulerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tempdir.cleanup()
 
+    def architecture_activation(self) -> RepoPlanPatch:
+        root = {"repo_id": "architecture", "repo_title": "Architecture", "repo_task_kind": "coordination",
+                "repo_parent_task_id": None, "repo_scope": ["runtime/"], "repo_outcome": "Separate modules",
+                "repo_acceptance": ["check:architecture"], "repo_risk": "maintenance"}
+        leaf = {"repo_id": "relocate", "repo_title": "Relocate sources", "repo_task_kind": "execution",
+                "repo_parent_task_id": "architecture", "repo_scope": ["runtime/"], "repo_outcome": "Named source modules",
+                "repo_acceptance": ["check:architecture"], "repo_risk": "maintenance"}
+        return RepoPlanPatch("parent", (root, leaf), repo_activate_root_task_id="architecture",
+                             repo_plan_context={"repo_plan_id": "architecture-plan", "repo_initiative": "architecture",
+                                                "repo_work_item": "architecture-work"})
+
+    def test_root_activation_preserves_failed_attempts_evidence_and_contracts(self) -> None:
+        from agent.repo_entry.repo_agentctl import _cmd_inspect
+        from agent.repo_engine.repo_integrator import RepoIntegrator
+        from agent.repo_engine.repo_scheduler_support import repo_contract_failure_count
+        plan = load_repo_plan(self.root)
+        plan["repo_tasks"][1]["repo_candidate_group_id"] = None
+        save_repo_plan(self.root, plan)
+        workspace = None
+        for _ in range(3):
+            claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+            workspace = Path(claim["repo_workspace_path"])
+            execute_repo_attempt(self.scheduler, claim, repo_agent_id="agent-gpu",
+                                 checks=(RepoCheckSpec("check-a", (sys.executable, "-c", "raise SystemExit(1)")),))
+        before = self.scheduler.inspect()
+        before_tasks = {item["repo_id"]: item for item in load_repo_plan(self.root)["repo_tasks"]}
+        contract = repo_task_contract_digest(self.root, before_tasks["child-a"])
+        evidence = workspace / "agent/agent_tmp/harness/repo-evidence.json"
+        evidence_bytes = evidence.read_bytes()
+        result = self.scheduler.replan(self.architecture_activation())
+        self.assertEqual(result["repo_plan"]["repo_ready_tasks"], ["relocate"])
+        after = self.scheduler.inspect()
+        after_tasks = {item["repo_id"]: item for item in load_repo_plan(self.root)["repo_tasks"]}
+        for task_id, previous in before_tasks.items():
+            self.assertEqual(after_tasks[task_id], previous)
+        self.assertEqual(after["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(after["repo_leases"], before["repo_leases"])
+        self.assertEqual(evidence.read_bytes(), evidence_bytes)
+        self.assertTrue(workspace.exists())
+        self.assertEqual(repo_task_contract_digest(self.root, after_tasks["child-a"]), contract)
+        with closing(self.scheduler._connect()) as connection:
+            self.assertEqual(repo_contract_failure_count(connection, "child-a", contract), 3)
+        with patch("agent.repo_entry.repo_agentctl.inspect_repo_admission", return_value={"repo_gate_status": "approved"}):
+            view = _cmd_inspect(self.root, detail=True)
+        self.assertEqual(view["repo_status"], "ready")
+        self.assertEqual(view["repo_project_view"]["repo_claimable_tasks"], ["relocate"])
+        self.assertEqual(view["repo_project_view"]["repo_retained_roots"], [{"repo_id": "parent", "repo_status": "blocked"}])
+        self.assertEqual(view["repo_project_view"]["repo_failure_summary"], [])
+        self.assertEqual(view["repo_scheduler"]["repo_attempts"], before["repo_attempts"])
+        with self.assertRaisesRegex(RepoSchedulerError, "no ready task"):
+            self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        with self.assertRaisesRegex(RepoSchedulerError, "retained tasks"):
+            RepoIntegrator(self.scheduler).integrate_parent(repo_parent_task_id="parent")
+        with self.assertRaisesRegex(ValueError, "retained tasks"):
+            RepoIntegrator(self.scheduler).deliver_parent(repo_parent_task_id="parent")
+        with self.assertRaisesRegex(RepoPlanError, "retained tasks"):
+            self.scheduler.replan(RepoPlanPatch("parent", repo_update_tasks=({"repo_id": "child-a", "repo_outcome": "reset"},)))
+        self.assertEqual(evidence.read_bytes(), evidence_bytes)
+        self.assertEqual(load_repo_plan(self.root)["repo_tasks"][1], before_tasks["child-a"])
+        restarted = RepoScheduler(self.root)
+        self.assertEqual(restarted.inspect()["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(restarted.claim(repo_agent_id="agent-gpu")["repo_task_id"], "relocate")
+
+    def test_root_activation_requires_handoff_and_preserves_live_lease(self) -> None:
+        claim = self.scheduler.claim(repo_agent_id="agent-gpu", repo_task_id="child-a")
+        before = self.scheduler.inspect()
+        with self.assertRaisesRegex(RepoSchedulerError, "handoff"):
+            self.scheduler.replan(self.architecture_activation())
+        after = self.scheduler.inspect()
+        self.assertEqual(after["repo_plan"], before["repo_plan"])
+        self.assertEqual(after["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(after["repo_leases"], before["repo_leases"])
+        self.scheduler.handoff(repo_agent_id="agent-gpu", repo_lease_id=claim["repo_lease_id"], repo_reason="switch objective")
+        self.scheduler.replan(self.architecture_activation())
+        self.assertTrue(Path(claim["repo_workspace_path"]).exists())
+
+    def test_root_activation_rejects_pending_parent_integration(self) -> None:
+        plan = load_repo_plan(self.root)
+        plan["repo_tasks"][0]["repo_status"] = "checking"
+        save_repo_plan(self.root, plan)
+        before = load_repo_plan(self.root)
+        with self.assertRaisesRegex(RepoSchedulerError, "pending integration"):
+            self.scheduler.replan(self.architecture_activation())
+        self.assertEqual(load_repo_plan(self.root), before)
+
+    def test_invalid_root_activation_preserves_the_previous_plan_and_history(self) -> None:
+        before = self.scheduler.inspect()
+        document = self.architecture_activation().to_dict()
+        document["repo_update_tasks"] = [{"repo_id": "child-a", "repo_outcome": "changed old contract"}]
+        with self.assertRaisesRegex(RepoPlanError, "retaining every existing task"):
+            self.scheduler.replan(RepoPlanPatch.from_dict(document))
+        after = self.scheduler.inspect()
+        self.assertEqual(after["repo_plan"], before["repo_plan"])
+        self.assertEqual(after["repo_attempts"], before["repo_attempts"])
+        self.assertEqual(after["repo_leases"], before["repo_leases"])
+
     @staticmethod
     def write_evidence(workspace: str, check_id: str, repo_base_revision: str | None = None) -> str:
         ws_path = Path(workspace)

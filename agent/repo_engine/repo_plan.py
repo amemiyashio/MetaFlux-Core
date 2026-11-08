@@ -147,6 +147,14 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 raise RepoPlanError(f"repo plan parent cycle: {task_id}")
             seen.add(cursor)
             cursor = tasks[cursor].get("repo_parent_task_id")
+    active_root = repo_plan.get("repo_active_root_task_id")
+    if active_root is not None and (
+        not isinstance(active_root, str)
+        or active_root not in tasks
+        or tasks[active_root]["repo_task_kind"] != "coordination"
+        or tasks[active_root]["repo_parent_task_id"] is not None
+    ):
+        raise RepoPlanError("repo_active_root_task_id must identify a coordination root")
     candidate_parents: dict[str, str | None] = {}
     for task in tasks.values():
         group_id = task.get("repo_candidate_group_id")
@@ -174,7 +182,27 @@ def _task_map(repo_plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             task["repo_checks"] = [check.to_dict() for check in resolve_repo_task_checks(task)]
         except RepoContextError as error:
             raise RepoPlanError(f"repo plan task {task_id} has invalid acceptance checks: {error}") from error
+    active_ids = _active_task_ids(repo_plan, tasks)
+    if any(dependency not in active_ids for task_id in active_ids
+           for dependency in _scheduling_dependencies(tasks, task_id)):
+        raise RepoPlanError("active tasks cannot depend on retained task results")
     return tasks
+
+
+def _active_task_ids(repo_plan: Mapping[str, Any], tasks: Mapping[str, Mapping[str, Any]]) -> set[str]:
+    """Select the current objective while retaining earlier contracts verbatim."""
+    active_root = repo_plan.get("repo_active_root_task_id")
+    if active_root is None:
+        return set(tasks)
+    active = set()
+    for task_id in tasks:
+        cursor: str | None = task_id
+        while cursor is not None:
+            if cursor == active_root:
+                active.add(task_id)
+                break
+            cursor = tasks[cursor].get("repo_parent_task_id")
+    return active
 
 
 def _topological_order(tasks: Mapping[str, Mapping[str, Any]]) -> list[str]:
@@ -195,18 +223,20 @@ def _topological_order(tasks: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
     tasks = _task_map(repo_plan)
+    active_ids = _active_task_ids(repo_plan, tasks)
     chain = _topological_order(tasks)
     ready = [
         task_id
         for task_id in chain
         if tasks[task_id].get("repo_task_kind") == "execution"
+        and task_id in active_ids
         and tasks[task_id].get("repo_status", "ready") == "ready"
         and all(tasks[dependency].get("repo_status", "ready") == "delivered" for dependency in _task_dependencies(tasks, task_id))
     ]
     ready.sort(key=lambda tid: (-int(tasks[tid].get("repo_priority", 0)), tid))
     decomposition_required = [
         task_id for task_id in chain
-        if tasks[task_id].get("repo_task_kind") == "coordination"
+        if task_id in active_ids and tasks[task_id].get("repo_task_kind") == "coordination"
         and ((tasks[task_id].get("repo_status") == "ready"
               and not any(item.get("repo_parent_task_id") == task_id for item in tasks.values()))
              or bool(tasks[task_id].get("repo_decomposition_error")))
@@ -216,11 +246,14 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         "repo_plan_revision": repo_plan.get("repo_plan_revision", 1),
         "repo_initiative": repo_plan.get("repo_initiative"),
         "repo_work_item": repo_plan.get("repo_work_item"),
+        "repo_active_root_task_id": repo_plan.get("repo_active_root_task_id"),
+        "repo_retained_root_task_ids": [task_id for task_id in chain
+                                        if task_id not in active_ids and tasks[task_id]["repo_parent_task_id"] is None],
         "repo_tasks": [
-            dict(tasks[task_id], repo_claimable=task_id in ready,
+            dict(tasks[task_id], repo_claimable=task_id in ready, repo_retained=task_id not in active_ids,
                  repo_waiting_on=sorted(dependency for dependency in _task_dependencies(tasks, task_id)
                                         if tasks[dependency].get("repo_status") != "delivered")
-                 if tasks[task_id].get("repo_task_kind") == "execution" and tasks[task_id].get("repo_status") == "ready" else [])
+                 if task_id in active_ids and tasks[task_id].get("repo_task_kind") == "execution" and tasks[task_id].get("repo_status") == "ready" else [])
             for task_id in chain
         ],
         "repo_chain": chain,
@@ -229,12 +262,13 @@ def repo_plan_view(repo_plan: Mapping[str, Any]) -> dict[str, Any]:
         "repo_planned_tasks": [
             task_id for task_id in chain
             if tasks[task_id].get("repo_task_kind") == "execution"
+            and task_id in active_ids
             and tasks[task_id].get("repo_status") == "ready"
             and task_id not in ready
         ],
         "repo_active_product_tasks": [
-            tasks[task_id] for task_id in chain
-            if tasks[task_id].get("repo_status") in {"implementing", "checking"}
+            tasks[task_id] for task_id in chain if task_id in active_ids
+            and tasks[task_id].get("repo_status") in {"implementing", "checking"}
         ],
     }
 

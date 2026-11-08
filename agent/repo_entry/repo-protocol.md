@@ -87,6 +87,26 @@ worktree. Only a successful parent integration advances the project graph.
 `replan` applies a validated recursive patch or deterministic decomposer output.
 It updates the task graph revision and invalidates affected execution facts.
 
+For an explicitly requested new objective, the same patch may add a new
+coordination root and set `repo_activate_root_task_id`. `repo_plan_context`
+supplies the new `repo_plan_id`, `repo_initiative`, and `repo_work_item`.
+The patch's `repo_parent_task_id` identifies the previous active root. This
+operation requires all leases to be handed off and pending parent integrations
+to finish. It adds only the new root and its descendants; it cannot edit or
+remove any existing task or import retained task results as new dependencies.
+Shared source scopes are checked within the new active graph.
+
+The plan records `repo_active_root_task_id` and retains the previous roots and
+task contracts verbatim, including their five-state lifecycle values. Retained
+roots are read-only execution context: claim, resume, selection, integration,
+and publication use the active graph. Retention does not change failure budgets,
+attempts, evidence, branches, or worktrees. `inspect` reports the active objective
+and labels retained roots; `inspect --detail` still exposes the complete plan
+and scheduler history. A switch is not a new attempt at any retained contract.
+The parent updates the canonical Goal to the requested objective and commits
+the coherent Goal/plan before claiming new product work. Git retains the prior
+Goal; no parallel progress ledger is created.
+
 `deliver` fast-forwards the verified parent integration into the clean project
 root and writes the delivery identity. Publication can remain local, create a
 commit, or invoke the configured canonical transport.

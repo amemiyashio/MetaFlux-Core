@@ -123,6 +123,8 @@ def _select_candidates(scheduler, *, repo_candidate_group_id: str, repo_winner_t
         candidates = [task for task in view["repo_tasks"] if task.get("repo_candidate_group_id") == repo_candidate_group_id]
         if not candidates:
             raise RepoSchedulerError(f"candidate group is empty: {repo_candidate_group_id}")
+        if any(task.get("repo_retained") for task in candidates):
+            raise RepoSchedulerError("retained candidates cannot be selected")
         rows = []
         for task in candidates:
             row = connection.execute("SELECT * FROM repo_attempts WHERE repo_task_id = ? ORDER BY repo_updated_at DESC LIMIT 1", (task["repo_id"],)).fetchone()
@@ -174,6 +176,8 @@ def _integrate_children_unlocked(scheduler, parent_id: str, commands) -> dict[st
         parent = next((task for task in tasks if task["repo_id"] == parent_id), None)
         if parent is None or parent.get("repo_task_kind") != "coordination":
             raise RepoSchedulerError("integration parent must be a coordination task")
+        if parent.get("repo_retained"):
+            raise RepoSchedulerError("retained tasks cannot be integrated")
         children = [task for task in tasks if task.get("repo_parent_task_id") == parent_id]
         if not children:
             raise RepoSchedulerError("integration parent has no children")

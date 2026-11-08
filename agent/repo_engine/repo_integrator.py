@@ -65,6 +65,8 @@ class RepoIntegrator:
         parent = next((task for task in repo_plan_view(plan)["repo_tasks"] if task["repo_id"] == repo_parent_task_id), None)
         if parent is None or parent.get("repo_task_kind") != "coordination":
             raise ValueError("delivery parent must be a coordination task")
+        if parent.get("repo_retained"):
+            raise ValueError("retained tasks cannot be published")
         if parent.get("repo_status") != "delivered":
             raise ValueError("parent must be delivered by settle before project delivery")
 
