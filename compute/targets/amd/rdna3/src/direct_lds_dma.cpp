@@ -14,7 +14,7 @@ OperatorStatus Rdna3DirectLdsDmaExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DirectLdsDmaExecutor::get_direct_lds_dma_kernel_source() {

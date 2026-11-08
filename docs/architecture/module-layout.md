@@ -121,11 +121,35 @@ linux-kernel-drivers/         # Linux Kbuild 模块，保留独立构建边界
 | daemon 中的算子识别、布局与 kernel 参数组装 | 按职责移交 `compiler` 或 `compute`；服务保留会话与调用协调 |
 
 目标位置依据源文件职责拆分，同一旧目录可以分流到多个模块。
-当前 [ggml 构建](../../adapters/ggml/CMakeLists.txt)链接 execution 的独立 C17
-bridge，[服务适配器](../../services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp)
-仍直接引用 KFD C++ 类。[AMD 算子执行器](../../compute/targets/amd/rdna3/src/gemm_wmma.cpp)
-和[注册测试](../../compute/core/tests/operator_core_test.cpp)中的规划和占位
-成功行为需要单独处理。接口存在不能作为实际设备计算完成的证据。
+当前 [ggml 构建](../../adapters/ggml/CMakeLists.txt)将打包、W4/W8
+GEMM/GEMV/Split-K、norm、RoPE 和 attention 参数交给
+[C17 compute dispatch](../../compute/targets/amd/rdna3/dispatch/CMakeLists.txt)；
+CUDA 已有原生数学快速路径调用同一计算目录中的 native 组件。两者经
+execution bridge 提交，bridge 与 C++ KFD 包装复用
+[C17 执行核心](../../execution/amd/kfd/core/CMakeLists.txt)的设备发现、分配、
+代码对象、AQL 预留及 signal 等待机制，各调用方保留自己的资源所有权。
+
+服务通过 [RDNA3 worker](../../compute/targets/amd/rdna3/worker/CMakeLists.txt)
+执行现有目标算子，通过 [Vulkan worker](../../execution/vulkan/worker/CMakeLists.txt)
+消费编译器产生的中立 VulkanProgram。服务只做请求、会话和模块协调。
+既有 C++ 算子注册器中的规划入口继续可用，尚无计算实现的 execute 返回
+Unsupported；CPU 解释器、JIT 和 AOT 仍由各自真实执行路径承担。
+这些是源码边界，正式通过记录仍由 Goal 的验收结果决定。
+
+```mermaid
+flowchart LR
+    GG[adapters/ggml] --> CD[compute RDNA3 dispatch：C17]
+    CU[adapters/cuda] --> CN[compute RDNA3 native：C17]
+    CD --> BR[execution KFD bridge：C17]
+    CN --> BR
+    SV[services/metafluxd] --> CW[compute RDNA3 worker：C++]
+    CW --> KW[execution KFD 包装：C++]
+    BR --> KC[execution KFD core：C17]
+    KW --> KC
+    SV --> CV[compiler Vulkan]
+    CV --> VP[contracts VulkanProgram]
+    VP --> VW[execution Vulkan worker]
+```
 
 ## 组件与构建命名
 
@@ -141,6 +165,9 @@ bridge，[服务适配器](../../services/metafluxd/src/amdgpu_rdna3_kfd_direct_
 | CPU 编译目标 | `compiler.targets.cpu` | `MetaFlux::CompilerCpu` |
 | 通用算子机制 | `compute.core` | `MetaFlux::ComputeCore` |
 | RDNA3 计算实现 | `compute.targets.amd.rdna3` | `MetaFlux::ComputeAmdRdna3` |
+| 应用侧 RDNA3 分派 | `compute.targets.amd.rdna3.dispatch` | `MetaFlux::ComputeAmdRdna3Dispatch` |
+| RDNA3 worker 计算 | `compute.targets.amd.rdna3.worker` | `MetaFlux::ComputeAmdRdna3Worker` |
+| 共享 KFD 执行核心 | `execution.amd.kfd.core` | `MetaFlux::ExecutionAmdKfdCore` |
 | AMD KFD 执行 | `execution.amd.kfd` | `MetaFlux::ExecutionAmdKfd` |
 | CPU 执行 | `execution.cpu` | `MetaFlux::ExecutionCpu` |
 | cdev 传输客户端 | `transports.cdev.client` | `MetaFlux::TransportCdevClient` |

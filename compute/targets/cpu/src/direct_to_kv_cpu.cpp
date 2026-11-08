@@ -24,7 +24,7 @@ OperatorStatus CpuDirectToKvExecutor::execute(
 
   [[maybe_unused]] auto plan = DirectToKvPipeline::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

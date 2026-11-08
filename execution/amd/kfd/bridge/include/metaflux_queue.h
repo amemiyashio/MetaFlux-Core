@@ -12,8 +12,8 @@
  * never reused while its dispatch is still in flight.
  */
 
-#ifndef METAFLUX_LLAMA_QUEUE_H
-#define METAFLUX_LLAMA_QUEUE_H
+#ifndef METAFLUX_EXECUTION_KFD_QUEUE_H
+#define METAFLUX_EXECUTION_KFD_QUEUE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -25,7 +25,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
                      uint32_t group_segment_size);
 
 /* Waits for everything queued so far. Called once at the end of a graph. */
-void mf_queue_flush(void);
+bool mf_queue_flush(void);
 
 /* Monotonic seconds, shared so every timing in this module uses one clock. */
 double mf_queue_now(void);
@@ -40,4 +40,4 @@ uint64_t mf_repo_measurement_start(void);
 void mf_repo_measurement_transfer(uint64_t started);
 void mf_repo_measurement_snapshot(uint64_t counters[2]);
 
-#endif /* METAFLUX_LLAMA_QUEUE_H */
+#endif /* METAFLUX_EXECUTION_KFD_QUEUE_H */

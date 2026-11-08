@@ -1,5 +1,5 @@
-#ifndef METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
-#define METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
+#ifndef METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
+#define METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -7,6 +7,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Resource generation; zero means the bridge has no active resource owner. */
+uint64_t mf_kfd_bridge_generation(void);
 
 /* Checks whether KFD direct hardware execution is currently initialized and active */
 int mf_kfd_bridge_is_active(void);

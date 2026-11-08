@@ -64,7 +64,6 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     src/ggml_metaflux_backend.c
     src/metaflux_matmul.c
     src/metaflux_ops.c
-    src/metaflux_queue.c
   )
   add_library(MetaFlux::AdapterGgml ALIAS metaflux_adapter_ggml)
   # The bridge loads the runtime with dlopen, so the module carries the search
@@ -85,6 +84,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   # client's own library rather than carrying a second copy.
   target_link_libraries(metaflux_adapter_ggml PRIVATE
     "${METAFLUX_LLAMA_CPP_LIBRARY}"
+    MetaFlux::ComputeAmdRdna3Dispatch
     MetaFlux::ExecutionAmdKfdBridge
   )
   set_target_properties(metaflux_adapter_ggml PROPERTIES
@@ -109,6 +109,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
   add_executable(metaflux_ggml_w4a16_parity tests/test_w4a16_route.c)
   target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
+    "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
   )
@@ -225,4 +226,21 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
       RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 7200
     )
   endif()
+endif()
+
+if(TARGET metaflux_kfd_bridge_regression)
+  target_link_libraries(metaflux_kfd_bridge_regression PRIVATE MetaFlux::ExecutionAmdKfdCore)
+endif()
+
+if(TARGET metaflux_prefill_mapping_regression)
+  target_link_libraries(metaflux_prefill_mapping_regression PRIVATE MetaFlux::ExecutionAmdKfdCore)
+endif()
+
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND TARGET metaflux_adapter_ggml)
+  add_test(NAME metaflux.compute-routing.ggml-ops
+    COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
+  add_test(NAME metaflux.compute-routing.ggml-w4
+    COMMAND metaflux_ggml_w4a16_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
+  set_tests_properties(metaflux.compute-routing.ggml-ops metaflux.compute-routing.ggml-w4
+    PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
 endif()

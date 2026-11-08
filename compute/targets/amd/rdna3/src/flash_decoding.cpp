@@ -42,7 +42,7 @@ OperatorStatus Rdna3FlashDecodingExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3FlashDecodingExecutor::get_flash_decoding_stage1_kernel_source() {

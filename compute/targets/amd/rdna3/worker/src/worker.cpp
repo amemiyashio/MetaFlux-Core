@@ -1,4 +1,4 @@
-#include "amdgpu_rdna3_kfd_direct_execution.hpp"
+#include "metaflux/compute/amd/rdna3/worker.hpp"
 
 #include <array>
 #include <atomic>
@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+#if METAFLUX_COMPUTE_AMD_KFD_WORKER
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -24,7 +24,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/client/protocol.h"
 
-namespace metaflux::service {
+namespace metaflux::compute::amd_rdna3 {
 
 namespace {
 
@@ -54,7 +54,7 @@ inline float f16_to_float(uint16_t h) noexcept {
 
 } // namespace
 
-struct AmdgpuRdna3KfdDirectKernelModule::State final {
+struct KernelModule::State final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel_128;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdKernel> kernel_gemv;
@@ -116,7 +116,7 @@ struct QueueSlot final {
   std::mutex mutex;
 };
 
-struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
+struct ExecutionRoute::State final {
   static constexpr std::size_t QUEUE_POOL_SIZE = 4;
   static constexpr std::size_t MAX_PINNED_CACHE_ENTRIES = 64;
 
@@ -139,7 +139,7 @@ struct AmdgpuRdna3KfdDirectExecutionRoute::State final {
 };
 
 static void drain_pending_timeout_pins_locked(
-    AmdgpuRdna3KfdDirectExecutionRoute::State* state, QueueSlot& slot, bool force) {
+    ExecutionRoute::State* state, QueueSlot& slot, bool force) {
   if (slot.pending_timeout_pins.empty()) {
     return;
   }
@@ -161,7 +161,7 @@ static void drain_pending_timeout_pins_locked(
 }
 
 struct PinScopeGuard final {
-  AmdgpuRdna3KfdDirectExecutionRoute::State* state = nullptr;
+  ExecutionRoute::State* state = nullptr;
   std::vector<void*> pinned_ptrs;
   bool active = true;
 
@@ -180,34 +180,34 @@ struct PinScopeGuard final {
   }
 };
 
-AmdgpuRdna3KfdDirectKernelModule::AmdgpuRdna3KfdDirectKernelModule() : state_(std::make_unique<State>()) {}
-AmdgpuRdna3KfdDirectKernelModule::~AmdgpuRdna3KfdDirectKernelModule() = default;
-AmdgpuRdna3KfdDirectKernelModule::AmdgpuRdna3KfdDirectKernelModule(AmdgpuRdna3KfdDirectKernelModule&&) noexcept = default;
-AmdgpuRdna3KfdDirectKernelModule& AmdgpuRdna3KfdDirectKernelModule::operator=(AmdgpuRdna3KfdDirectKernelModule&&) noexcept = default;
+KernelModule::KernelModule() : state_(std::make_unique<State>()) {}
+KernelModule::~KernelModule() = default;
+KernelModule::KernelModule(KernelModule&&) noexcept = default;
+KernelModule& KernelModule::operator=(KernelModule&&) noexcept = default;
 
-bool AmdgpuRdna3KfdDirectKernelModule::dispatchable() const noexcept {
+bool KernelModule::dispatchable() const noexcept {
   return state_ != nullptr && state_->kernel != nullptr && state_->kernel->is_valid();
 }
 
-std::string_view AmdgpuRdna3KfdDirectKernelModule::entry_point() const noexcept {
+std::string_view KernelModule::entry_point() const noexcept {
   return state_ != nullptr ? state_->entry_point : std::string_view{};
 }
 
-std::uint32_t AmdgpuRdna3KfdDirectKernelModule::kernel_operation() const noexcept {
+std::uint32_t KernelModule::kernel_operation() const noexcept {
   return state_ != nullptr ? state_->kernel_operation : 0U;
 }
 
 namespace {
 std::mutex g_deferred_mutex;
-std::vector<std::unique_ptr<AmdgpuRdna3KfdDirectExecutionRoute::State>> g_deferred_states;
+std::vector<std::unique_ptr<ExecutionRoute::State>> g_deferred_states;
 }
 
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() noexcept {
+std::size_t ExecutionRoute::test_deferred_route_count() noexcept {
   std::lock_guard<std::mutex> lock(g_deferred_mutex);
   return g_deferred_states.size();
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept {
+bool ExecutionRoute::drain_deferred_reclamation() noexcept {
   std::lock_guard<std::mutex> lock(g_deferred_mutex);
   for (auto it = g_deferred_states.begin(); it != g_deferred_states.end();) {
     auto& def_state = *it;
@@ -252,7 +252,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept {
   return g_deferred_states.empty();
 }
 
-AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state_(std::make_unique<State>()) {
+ExecutionRoute::ExecutionRoute() : state_(std::make_unique<State>()) {
   drain_deferred_reclamation();
   if (state_->device.initialize() != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
     return;
@@ -275,7 +275,7 @@ AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() : state
   state_->initialized = true;
 }
 
-AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
+ExecutionRoute::~ExecutionRoute() {
   if (state_ != nullptr) {
     bool has_inflight_work = false;
     for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
@@ -294,7 +294,7 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
 
     if (has_inflight_work) {
       std::fprintf(stderr,
-          "AmdgpuRdna3KfdDirectExecutionRoute destructor: active GPU gate / non-zero fence detected; "
+          "ExecutionRoute destructor: active GPU gate / non-zero fence detected; "
           "deferring destruction of route state to prevent premature reclamation\n");
       std::lock_guard<std::mutex> def_lock(g_deferred_mutex);
       g_deferred_states.push_back(std::move(state_));
@@ -327,76 +327,76 @@ AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() {
   }
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::ready() const noexcept {
+bool ExecutionRoute::ready() const noexcept {
   return state_ != nullptr && state_->initialized && state_->device.is_valid() &&
          state_->queues[0].queue != nullptr && state_->queues[0].queue->is_valid();
 }
 
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_pre_launch_hook(PreLaunchHook hook, void* user_data) noexcept {
+void ExecutionRoute::set_test_pre_launch_hook(PreLaunchHook hook, void* user_data) noexcept {
   if (state_) {
     state_->pre_launch_hook = hook;
     state_->pre_launch_hook_user_data = user_data;
   }
 }
 
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_fence_timeout_override(
+void ExecutionRoute::set_test_fence_timeout_override(
     std::optional<std::chrono::milliseconds> timeout) noexcept {
   if (state_) {
     state_->test_fence_timeout_override = timeout;
   }
 }
 
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_forced_queue_idx(
+void ExecutionRoute::set_test_forced_queue_idx(
     std::optional<std::size_t> queue_idx) noexcept {
   if (state_) {
     state_->test_forced_queue_idx = queue_idx;
   }
 }
 
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_gate_fence(
+void ExecutionRoute::set_test_gate_fence(
     backend::amdgpu_rdna3_kfd_direct::KfdFence* fence) noexcept {
   if (state_) {
     state_->test_gate_fence = fence;
   }
 }
 
-backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool& AmdgpuRdna3KfdDirectExecutionRoute::test_pool() noexcept {
+backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool& ExecutionRoute::test_pool() noexcept {
   return *state_->pool;
 }
 
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pinned_cache_size() const noexcept {
+std::size_t ExecutionRoute::test_pinned_cache_size() const noexcept {
   if (!state_) return 0;
   std::lock_guard<std::mutex> lock(state_->pinned_cache_mutex);
   return state_->pinned_cache.size();
 }
 
-std::uint32_t AmdgpuRdna3KfdDirectExecutionRoute::test_pin_count(void* host_ptr) const noexcept {
+std::uint32_t ExecutionRoute::test_pin_count(void* host_ptr) const noexcept {
   if (!state_) return 0;
   std::lock_guard<std::mutex> lock(state_->pinned_cache_mutex);
   auto it = state_->pinned_cache.find(host_ptr);
   return it != state_->pinned_cache.end() ? it->second.pin_count : 0U;
 }
 
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pending_timeout_pins_count(std::size_t queue_idx) const noexcept {
+std::size_t ExecutionRoute::test_pending_timeout_pins_count(std::size_t queue_idx) const noexcept {
   if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return 0;
   std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
   return state_->queues[queue_idx].pending_timeout_pins.size();
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::test_queue_timed_out_in_flight(std::size_t queue_idx) const noexcept {
+bool ExecutionRoute::test_queue_timed_out_in_flight(std::size_t queue_idx) const noexcept {
   if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return false;
   std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
   return state_->queues[queue_idx].timed_out_in_flight;
 }
 
 backend::amdgpu_rdna3_kfd_direct::KfdFence*
-AmdgpuRdna3KfdDirectExecutionRoute::test_queue_launch_fence(std::size_t queue_idx) noexcept {
+ExecutionRoute::test_queue_launch_fence(std::size_t queue_idx) noexcept {
   if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return nullptr;
   std::lock_guard<std::mutex> lock(state_->queues[queue_idx].mutex);
   return state_->queues[queue_idx].launch_fence.get();
 }
 
-void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(
+void* ExecutionRoute::test_queue_staging_ptr(
     std::size_t queue_idx, std::size_t buffer_idx) noexcept {
   if (!state_ || queue_idx >= State::QUEUE_POOL_SIZE) return nullptr;
   auto& slot = state_->queues[queue_idx];
@@ -415,8 +415,8 @@ void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(
       : nullptr;
 }
 
-std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule>
-AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
+std::unique_ptr<KernelModule>
+ExecutionRoute::prepare(std::string_view entry_point,
                                     std::uint32_t kernel_operation,
                                     std::string& diagnostic) {
   if (!ready()) {
@@ -424,160 +424,160 @@ AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
     return nullptr;
   }
 
-  AmdgpuRdna3KfdDirectKernelModule::State::OperationKind kind =
-      AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::Unknown;
+  KernelModule::State::OperationKind kind =
+      KernelModule::State::OperationKind::Unknown;
   const char* symbol = nullptr;
   const char* symbol_128 = nullptr;
 
-  if (kernel.name.find("bias_silu") != std::string::npos ||
-      (kernel.name.find("silu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu;
+  if (entry_point.find("bias_silu") != std::string::npos ||
+      (entry_point.find("silu") != std::string::npos && entry_point.find("bias") != std::string::npos)) {
+    kind = KernelModule::State::OperationKind::GemmWmmaBiasSilu;
     symbol = "gemm_wmma_bias_silu.kd";
     symbol_128 = "gemm_wmma_128_bias_silu.kd";
-  } else if (kernel.name.find("bias_relu") != std::string::npos ||
-             (kernel.name.find("relu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu;
+  } else if (entry_point.find("bias_relu") != std::string::npos ||
+             (entry_point.find("relu") != std::string::npos && entry_point.find("bias") != std::string::npos)) {
+    kind = KernelModule::State::OperationKind::GemmWmmaBiasRelu;
     symbol = "gemm_wmma_bias_relu.kd";
     symbol_128 = "gemm_wmma_128_bias_relu.kd";
-  } else if (kernel.name.find("bias_gelu") != std::string::npos ||
-             (kernel.name.find("gelu") != std::string::npos && kernel.name.find("bias") != std::string::npos)) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu;
+  } else if (entry_point.find("bias_gelu") != std::string::npos ||
+             (entry_point.find("gelu") != std::string::npos && entry_point.find("bias") != std::string::npos)) {
+    kind = KernelModule::State::OperationKind::GemmWmmaBiasGelu;
     symbol = "gemm_wmma_bias_gelu.kd";
     symbol_128 = "gemm_wmma_128_bias_gelu.kd";
-  } else if (kernel.name.find("bias") != std::string::npos ||
-             kernel.name == "linear-bias-f16" || kernel.name == "linear-bias-bf16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias;
+  } else if (entry_point.find("bias") != std::string::npos ||
+             entry_point == "linear-bias-f16" || entry_point == "linear-bias-bf16") {
+    kind = KernelModule::State::OperationKind::GemmWmmaBias;
     symbol = "gemm_wmma_bias.kd";
     symbol_128 = "gemm_wmma_128_bias.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
              kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 ||
              kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
-             kernel.name.find("gemm_wmma") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma;
+             entry_point.find("gemm_wmma") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemmWmma;
     symbol = "gemm_wmma.kd";
     symbol_128 = "gemm_wmma_128.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1 ||
-             kernel.name == "rmsnorm_f32") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF32;
+             entry_point == "rmsnorm_f32") {
+    kind = KernelModule::State::OperationKind::RmsNormF32;
     symbol = "rmsnorm_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F16_V1 ||
-             kernel.name == "rmsnorm_f16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF16;
+             entry_point == "rmsnorm_f16") {
+    kind = KernelModule::State::OperationKind::RmsNormF16;
     symbol = "rmsnorm_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_BF16_V1 ||
-             kernel.name == "rmsnorm_bf16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormBf16;
+             entry_point == "rmsnorm_bf16") {
+    kind = KernelModule::State::OperationKind::RmsNormBf16;
     symbol = "rmsnorm_bf16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F32_V1 ||
-             kernel.name == "rope_f32" || kernel.name == "rope") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeF32;
+             entry_point == "rope_f32" || entry_point == "rope") {
+    kind = KernelModule::State::OperationKind::RopeF32;
     symbol = "rope_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_F16_V1 ||
-             kernel.name == "rope_f16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeF16;
+             entry_point == "rope_f16") {
+    kind = KernelModule::State::OperationKind::RopeF16;
     symbol = "rope_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ROPE_BF16_V1 ||
-             kernel.name == "rope_bf16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeBf16;
+             entry_point == "rope_bf16") {
+    kind = KernelModule::State::OperationKind::RopeBf16;
     symbol = "rope_bf16.kd";
-  } else if (kernel.name.find("gemv_w4a16") != std::string::npos ||
-             kernel.name.find("gemv_int4") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvW4A16SplitK;
+  } else if (entry_point.find("gemv_w4a16") != std::string::npos ||
+             entry_point.find("gemv_int4") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemvW4A16SplitK;
     symbol = "gemv_w4a16_split_k.kd";
-  } else if (kernel.name.find("gemv_w8a16") != std::string::npos ||
-             kernel.name.find("gemv_int8") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvW8A16SplitK;
+  } else if (entry_point.find("gemv_w8a16") != std::string::npos ||
+             entry_point.find("gemv_int8") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemvW8A16SplitK;
     symbol = "gemv_w8a16_split_k.kd";
-  } else if (kernel.name.find("gemm_wmma_w4a16") != std::string::npos ||
-             kernel.name.find("gemm_w4a16") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaW4A16;
+  } else if (entry_point.find("gemm_wmma_w4a16") != std::string::npos ||
+             entry_point.find("gemm_w4a16") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemmWmmaW4A16;
     symbol = "gemm_wmma_w4a16.kd";
-  } else if (kernel.name.find("gemm_wmma_w8a16") != std::string::npos ||
-             kernel.name.find("gemm_w8a16") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaW8A16;
+  } else if (entry_point.find("gemm_wmma_w8a16") != std::string::npos ||
+             entry_point.find("gemm_w8a16") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemmWmmaW8A16;
     symbol = "gemm_wmma_w8a16.kd";
-  } else if (kernel.name.find("gemv_split_k") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvSplitK;
+  } else if (entry_point.find("gemv_split_k") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemvSplitK;
     symbol = "gemv_split_k.kd";
-  } else if (kernel.name.find("gemm_wmma_128_split_k") != std::string::npos ||
-             kernel.name.find("gemm_split_k") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaSplitK;
+  } else if (entry_point.find("gemm_wmma_128_split_k") != std::string::npos ||
+             entry_point.find("gemm_split_k") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemmWmmaSplitK;
     symbol = "gemm_wmma_128_split_k.kd";
-  } else if (kernel.name.find("split_k_reduce") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SplitKReduce;
+  } else if (entry_point.find("split_k_reduce") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::SplitKReduce;
     symbol = "split_k_reduce.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_I32_V1 ||
-             kernel.name == "elementwise_add_i32" ||
-             kernel.name.find("positive_add_copy") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddI32;
+             entry_point == "elementwise_add_i32" ||
+             entry_point.find("positive_add_copy") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::ElementwiseAddI32;
     symbol = "elementwise_add_i32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1 ||
-             kernel.name == "elementwise_add_f32") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddF32;
+             entry_point == "elementwise_add_f32") {
+    kind = KernelModule::State::OperationKind::ElementwiseAddF32;
     symbol = "elementwise_add_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1 ||
-             kernel.name == "elementwise_add_f16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddF16;
+             entry_point == "elementwise_add_f16") {
+    kind = KernelModule::State::OperationKind::ElementwiseAddF16;
     symbol = "elementwise_add_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1 ||
-             kernel.name == "elementwise_add_bf16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddBf16;
+             entry_point == "elementwise_add_bf16") {
+    kind = KernelModule::State::OperationKind::ElementwiseAddBf16;
     symbol = "elementwise_add_bf16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F32_V1 ||
-             kernel.name == "elementwise_mul_f32") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseMulF32;
+             entry_point == "elementwise_mul_f32") {
+    kind = KernelModule::State::OperationKind::ElementwiseMulF32;
     symbol = "elementwise_mul_f32.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F16_V1 ||
-             kernel.name == "elementwise_mul_f16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseMulF16;
+             entry_point == "elementwise_mul_f16") {
+    kind = KernelModule::State::OperationKind::ElementwiseMulF16;
     symbol = "elementwise_mul_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_BF16_V1 ||
-             kernel.name == "elementwise_mul_bf16") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseMulBf16;
+             entry_point == "elementwise_mul_bf16") {
+    kind = KernelModule::State::OperationKind::ElementwiseMulBf16;
     symbol = "elementwise_mul_bf16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_SDPA_F16_V1 ||
-             kernel.name.find("flash_attention") != std::string::npos ||
-             kernel.name.find("sdpa") != std::string::npos) {
-    if (kernel.name.find("128") != std::string::npos) {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FlashAttention2F16Hd128;
+             entry_point.find("flash_attention") != std::string::npos ||
+             entry_point.find("sdpa") != std::string::npos) {
+    if (entry_point.find("128") != std::string::npos) {
+      kind = KernelModule::State::OperationKind::FlashAttention2F16Hd128;
       symbol = "flash_attention_2_f16_hd128.kd";
     } else {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FlashAttention2F16;
+      kind = KernelModule::State::OperationKind::FlashAttention2F16;
       symbol = "flash_attention_2_f16.kd";
     }
-  } else if (kernel.name.find("paged_attention") != std::string::npos) {
-    if (kernel.name.find("128") != std::string::npos) {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128;
+  } else if (entry_point.find("paged_attention") != std::string::npos) {
+    if (entry_point.find("128") != std::string::npos) {
+      kind = KernelModule::State::OperationKind::PagedAttentionGqaF16Hd128;
       symbol = "paged_attention_gqa_f16_hd128.kd";
     } else {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::PagedAttentionGqaF16;
+      kind = KernelModule::State::OperationKind::PagedAttentionGqaF16;
       symbol = "paged_attention_gqa_f16.kd";
     }
-  } else if (kernel.name.find("swiglu") != std::string::npos) {
-    if (kernel.name.find("bf16") != std::string::npos) {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUGemvBf16;
+  } else if (entry_point.find("swiglu") != std::string::npos) {
+    if (entry_point.find("bf16") != std::string::npos) {
+      kind = KernelModule::State::OperationKind::SwiGLUGemvBf16;
       symbol = "swiglu_gemv_bf16.kd";
-    } else if (kernel.name.find("ffn") != std::string::npos ||
-               kernel.name.find("macro") != std::string::npos) {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUFfnMacroF16;
+    } else if (entry_point.find("ffn") != std::string::npos ||
+               entry_point.find("macro") != std::string::npos) {
+      kind = KernelModule::State::OperationKind::SwiGLUFfnMacroF16;
       symbol = "swiglu_ffn_macro_f16.kd";
     } else {
-      kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUGemvF16;
+      kind = KernelModule::State::OperationKind::SwiGLUGemvF16;
       symbol = "swiglu_gemv_f16.kd";
     }
-  } else if (kernel.name.find("gemv_rope") != std::string::npos) {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvRopeF16;
+  } else if (entry_point.find("gemv_rope") != std::string::npos) {
+    kind = KernelModule::State::OperationKind::GemvRopeF16;
     symbol = "gemv_rope_f16.kd";
   } else if (kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_FILL_I32_V1 ||
-             kernel.name == "fill_u32") {
-    kind = AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FillU32;
+             entry_point == "fill_u32") {
+    kind = KernelModule::State::OperationKind::FillU32;
     symbol = "fill_u32.kd";
   } else {
     diagnostic = "amdgpu_rdna3_kfd_direct: unsupported kernel operation " + std::to_string(kernel_operation);
     return nullptr;
   }
 
-  auto module = std::make_unique<AmdgpuRdna3KfdDirectKernelModule>();
+  auto module = std::make_unique<KernelModule>();
   module->state()->kernel = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdKernel>();
   const auto status = module->state()->kernel->load_from_memory(
       state_->device,
@@ -601,11 +601,11 @@ AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
     }
   }
 
-  if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
-      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
-      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
-      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
-      kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu) {
+  if (kind == KernelModule::State::OperationKind::GemmWmma ||
+      kind == KernelModule::State::OperationKind::GemmWmmaBias ||
+      kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+      kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+      kind == KernelModule::State::OperationKind::GemmWmmaBiasGelu) {
     module->state()->kernel_gemv = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdKernel>();
     const auto status_gemv = module->state()->kernel_gemv->load_from_memory(
         state_->device,
@@ -623,8 +623,8 @@ AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
   return module;
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule& module,
-                                        std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+bool ExecutionRoute::launch(KernelModule& module,
+                                        std::span<const LaunchBuffer> buffers,
                                         std::uint32_t element_count,
                                         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
                                         std::uint32_t block_x, std::uint32_t block_y, std::uint32_t block_z,
@@ -640,12 +640,12 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
 
   // 1. Check GEMM operations for dimensions and micro-matrix fastpath
   const auto kind = module.state()->kind;
-  const bool is_gemm = (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
-                         kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu);
-  const bool is_fused_gemm = is_gemm && (kind != AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma);
+  const bool is_gemm = (kind == KernelModule::State::OperationKind::GemmWmma ||
+                         kind == KernelModule::State::OperationKind::GemmWmmaBias ||
+                         kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+                         kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+                         kind == KernelModule::State::OperationKind::GemmWmmaBiasGelu);
+  const bool is_fused_gemm = is_gemm && (kind != KernelModule::State::OperationKind::GemmWmma);
 
   std::uint32_t gemm_M = 0;
   std::uint32_t gemm_N = 0;
@@ -714,9 +714,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
             if (bias_ptr != nullptr) {
               sum += bias_ptr[j];
             }
-            if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu) {
+            if (kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu) {
               sum = std::max(0.0f, sum);
-            } else if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu) {
+            } else if (kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu) {
               sum = sum / (1.0f + std::exp(-sum));
             }
             c_ptr[i + j * ldc] = float_to_f16(sum);
@@ -737,9 +737,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
             if (bias_ptr != nullptr) {
               sum += bias_ptr[j];
             }
-            if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu) {
+            if (kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu) {
               sum = std::max(0.0f, sum);
-            } else if (kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu) {
+            } else if (kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu) {
               sum = sum / (1.0f + std::exp(-sum));
             }
             c_ptr[i + j * ldc] = sum;
@@ -891,12 +891,12 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   // launch, so client-side mutation between launches stays correct.
   const auto launch_kind = module.state()->kind;
   const bool reuse_operand_ops =
-      (launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmma ||
-       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBias ||
-       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasRelu ||
-       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasSilu ||
-       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaBiasGelu ||
-       launch_kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUFfnMacroF16);
+      (launch_kind == KernelModule::State::OperationKind::GemmWmma ||
+       launch_kind == KernelModule::State::OperationKind::GemmWmmaBias ||
+       launch_kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu ||
+       launch_kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu ||
+       launch_kind == KernelModule::State::OperationKind::GemmWmmaBiasGelu ||
+       launch_kind == KernelModule::State::OperationKind::SwiGLUFfnMacroF16);
   static const bool operand_placement_enabled = [] {
     const char* e = std::getenv("MF_AMD_OPERAND_PLACEMENT");
     return e == nullptr || std::string_view(e) != "host";
@@ -1086,9 +1086,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       return false;
     }
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF32 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormF16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RmsNormBf16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::RmsNormF32 ||
+             module.state()->kind == KernelModule::State::OperationKind::RmsNormF16 ||
+             module.state()->kind == KernelModule::State::OperationKind::RmsNormBf16) {
     if (buffers.size() < 2) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: RMSNorm requires at least 2 buffer arguments";
       return false;
@@ -1134,7 +1134,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: RMSNorm queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvSplitK) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemvSplitK) {
     if (buffers.size() < 3) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV Split-K requires at least 3 buffers";
       return false;
@@ -1178,7 +1178,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV Split-K queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvW4A16SplitK) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemvW4A16SplitK) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV W4A16 Split-K requires at least 4 buffers (c_partial, a, b_packed, scales)";
       return false;
@@ -1229,7 +1229,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV W4A16 Split-K queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvW8A16SplitK) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemvW8A16SplitK) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV W8A16 Split-K requires at least 4 buffers (c_partial, a, b_packed, scales)";
       return false;
@@ -1278,8 +1278,8 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMV W8A16 Split-K queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaW4A16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaW8A16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemmWmmaW4A16 ||
+             module.state()->kind == KernelModule::State::OperationKind::GemmWmmaW8A16) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: WMMA Quantized GEMM requires at least 4 buffers (c, a, b_packed, scales)";
       return false;
@@ -1331,7 +1331,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: WMMA Quantized GEMM queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemmWmmaSplitK) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemmWmmaSplitK) {
     if (buffers.size() < 3) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMM Split-K requires at least 3 buffers";
       return false;
@@ -1381,7 +1381,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: GEMM Split-K queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SplitKReduce) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::SplitKReduce) {
     if (buffers.size() < 2) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: Split-K Reduce requires at least 2 buffers";
       return false;
@@ -1431,8 +1431,8 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: Split-K Reduce queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FlashAttention2F16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FlashAttention2F16Hd128) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::FlashAttention2F16 ||
+             module.state()->kind == KernelModule::State::OperationKind::FlashAttention2F16Hd128) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: FlashAttention-2 requires at least 4 buffer arguments";
       return false;
@@ -1486,8 +1486,8 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: FlashAttention-2 queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::PagedAttentionGqaF16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::PagedAttentionGqaF16 ||
+             module.state()->kind == KernelModule::State::OperationKind::PagedAttentionGqaF16Hd128) {
     if (buffers.size() < 6) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: PagedAttention requires at least 6 buffer arguments (out, q, k_cache, v_cache, block_tables, seq_lens)";
       return false;
@@ -1520,7 +1520,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
     const std::uint32_t gqa_ratio = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1U;
     const std::uint32_t block_size = (element_count >> 16) > 0 ? (element_count >> 16) : 16U;
     const std::uint32_t max_blocks = (element_count & 0xFFFFU) > 0 ? (element_count & 0xFFFFU) : 64U;
-    const bool is_hd128 = (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::PagedAttentionGqaF16Hd128);
+    const bool is_hd128 = (module.state()->kind == KernelModule::State::OperationKind::PagedAttentionGqaF16Hd128);
     const float scale = is_hd128 ? 0.0883883476f : 0.125f;
 
     auto* kargs = static_cast<PagedAttentionArgs*>(kernarg_alloc.cpu_ptr);
@@ -1553,9 +1553,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: PagedAttention queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeF32 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeF16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::RopeBf16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::RopeF32 ||
+             module.state()->kind == KernelModule::State::OperationKind::RopeF16 ||
+             module.state()->kind == KernelModule::State::OperationKind::RopeBf16) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: RoPE requires at least 4 buffer arguments";
       return false;
@@ -1599,8 +1599,8 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: RoPE queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUGemvF16 ||
-             module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUGemvBf16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::SwiGLUGemvF16 ||
+             module.state()->kind == KernelModule::State::OperationKind::SwiGLUGemvBf16) {
     if (buffers.size() < 4) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: SwiGLU requires 4 buffer arguments (out, a, w_gate, w_up)";
       return false;
@@ -1644,7 +1644,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: SwiGLU GEMV queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::SwiGLUFfnMacroF16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::SwiGLUFfnMacroF16) {
     if (buffers.size() < 5) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: SwiGLU FFN Macro requires 5 buffer arguments (y, x, w_gate, w_up, w_down)";
       return false;
@@ -1690,7 +1690,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: SwiGLU FFN Macro queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::GemvRopeF16) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::GemvRopeF16) {
     if (buffers.size() < 5) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: Fused GEMV+RoPE requires 5 buffer arguments (out, a, w, cos_table, sin_table)";
       return false;
@@ -1743,7 +1743,7 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       diagnostic = "amdgpu_rdna3_kfd_direct launch: Fused GEMV+RoPE queue submission failed";
       return false;
     }
-  } else if (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::FillU32) {
+  } else if (module.state()->kind == KernelModule::State::OperationKind::FillU32) {
     if (buffers.empty()) {
       diagnostic = "amdgpu_rdna3_kfd_direct launch: fill requires at least 1 buffer argument";
       return false;
@@ -1802,10 +1802,10 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
       return false;
     }
     std::memset(kernarg_alloc.cpu_ptr, 0, kernarg_size);
-    const bool is_half = (module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddF16 ||
-                          module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseAddBf16 ||
-                          module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseMulF16 ||
-                          module.state()->kind == AmdgpuRdna3KfdDirectKernelModule::State::OperationKind::ElementwiseMulBf16);
+    const bool is_half = (module.state()->kind == KernelModule::State::OperationKind::ElementwiseAddF16 ||
+                          module.state()->kind == KernelModule::State::OperationKind::ElementwiseAddBf16 ||
+                          module.state()->kind == KernelModule::State::OperationKind::ElementwiseMulF16 ||
+                          module.state()->kind == KernelModule::State::OperationKind::ElementwiseMulBf16);
     const auto elem_size = is_half ? sizeof(std::uint16_t) : sizeof(float);
     const auto count = element_count > 0 ? element_count : static_cast<std::uint32_t>(buffers[0].size_bytes / elem_size);
     auto* kargs = static_cast<ElemArgs*>(kernarg_alloc.cpu_ptr);
@@ -1867,9 +1867,9 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
 
 }
 
-std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route() {
+std::shared_ptr<ExecutionRoute> global_execution_route() {
   static std::mutex mutex;
-  static std::weak_ptr<AmdgpuRdna3KfdDirectExecutionRoute> route;
+  static std::weak_ptr<ExecutionRoute> route;
   std::lock_guard<std::mutex> lock(mutex);
   if (auto existing = route.lock()) {
     return existing;
@@ -1880,7 +1880,7 @@ std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_dire
     return nullptr;
   }
 
-  auto candidate = std::make_shared<AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto candidate = std::make_shared<ExecutionRoute>();
   if (!candidate->ready()) {
     return nullptr;
   }
@@ -1889,10 +1889,10 @@ std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_dire
   return candidate;
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
-    AmdgpuRdna3KfdDirectKernelModule& swiglu_module,
-    AmdgpuRdna3KfdDirectKernelModule& down_module,
-    std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+bool ExecutionRoute::launch_swiglu_pipeline(
+    KernelModule& swiglu_module,
+    KernelModule& down_module,
+    std::span<const LaunchBuffer> buffers,
     std::uint32_t n, std::uint32_t k,
     std::string& diagnostic) {
   if (!ready()) {
@@ -2089,37 +2089,37 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
   return true;
 }
 
-} // namespace metaflux::service
+} // namespace metaflux::compute::amd_rdna3
 
-#else // !METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+#else // !METAFLUX_COMPUTE_AMD_KFD_WORKER
 
-namespace metaflux::service {
+namespace metaflux::compute::amd_rdna3 {
 
-struct AmdgpuRdna3KfdDirectKernelModule::State final {};
-AmdgpuRdna3KfdDirectKernelModule::AmdgpuRdna3KfdDirectKernelModule() : state_(std::make_unique<State>()) {}
-AmdgpuRdna3KfdDirectKernelModule::~AmdgpuRdna3KfdDirectKernelModule() = default;
-AmdgpuRdna3KfdDirectKernelModule::AmdgpuRdna3KfdDirectKernelModule(AmdgpuRdna3KfdDirectKernelModule&&) noexcept = default;
-AmdgpuRdna3KfdDirectKernelModule& AmdgpuRdna3KfdDirectKernelModule::operator=(AmdgpuRdna3KfdDirectKernelModule&&) noexcept = default;
-bool AmdgpuRdna3KfdDirectKernelModule::dispatchable() const noexcept { return false; }
-std::string_view AmdgpuRdna3KfdDirectKernelModule::entry_point() const noexcept { return {}; }
-std::uint32_t AmdgpuRdna3KfdDirectKernelModule::kernel_operation() const noexcept { return 0U; }
+struct KernelModule::State final {};
+KernelModule::KernelModule() : state_(std::make_unique<State>()) {}
+KernelModule::~KernelModule() = default;
+KernelModule::KernelModule(KernelModule&&) noexcept = default;
+KernelModule& KernelModule::operator=(KernelModule&&) noexcept = default;
+bool KernelModule::dispatchable() const noexcept { return false; }
+std::string_view KernelModule::entry_point() const noexcept { return {}; }
+std::uint32_t KernelModule::kernel_operation() const noexcept { return 0U; }
 
-struct AmdgpuRdna3KfdDirectExecutionRoute::State final {};
-AmdgpuRdna3KfdDirectExecutionRoute::AmdgpuRdna3KfdDirectExecutionRoute() = default;
-AmdgpuRdna3KfdDirectExecutionRoute::~AmdgpuRdna3KfdDirectExecutionRoute() = default;
-bool AmdgpuRdna3KfdDirectExecutionRoute::ready() const noexcept { return false; }
-std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule>
-AmdgpuRdna3KfdDirectExecutionRoute::prepare(const compiler::Kernel& kernel,
+struct ExecutionRoute::State final {};
+ExecutionRoute::ExecutionRoute() = default;
+ExecutionRoute::~ExecutionRoute() = default;
+bool ExecutionRoute::ready() const noexcept { return false; }
+std::unique_ptr<KernelModule>
+ExecutionRoute::prepare(std::string_view entry_point,
                                     std::uint32_t kernel_operation,
                                     std::string& diagnostic) {
-  static_cast<void>(kernel);
+  static_cast<void>(entry_point);
   static_cast<void>(kernel_operation);
   diagnostic = "amdgpu_rdna3_kfd_direct execution route is not built into this daemon";
   return nullptr;
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule& module,
-                                        std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+bool ExecutionRoute::launch(KernelModule& module,
+                                        std::span<const LaunchBuffer> buffers,
                                         std::uint32_t element_count,
                                         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
                                         std::uint32_t block_x, std::uint32_t block_y, std::uint32_t block_z,
@@ -2137,10 +2137,10 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch(AmdgpuRdna3KfdDirectKernelModule
   return false;
 }
 
-bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
-    AmdgpuRdna3KfdDirectKernelModule& swiglu_module,
-    AmdgpuRdna3KfdDirectKernelModule& down_module,
-    std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+bool ExecutionRoute::launch_swiglu_pipeline(
+    KernelModule& swiglu_module,
+    KernelModule& down_module,
+    std::span<const LaunchBuffer> buffers,
     std::uint32_t n, std::uint32_t k,
     std::string& diagnostic) {
   static_cast<void>(swiglu_module);
@@ -2152,20 +2152,20 @@ bool AmdgpuRdna3KfdDirectExecutionRoute::launch_swiglu_pipeline(
   return false;
 }
 
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_pre_launch_hook(PreLaunchHook, void*) noexcept {}
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_fence_timeout_override(std::optional<std::chrono::milliseconds>) noexcept {}
-void AmdgpuRdna3KfdDirectExecutionRoute::set_test_forced_queue_idx(std::optional<std::size_t>) noexcept {}
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pinned_cache_size() const noexcept { return 0; }
-std::uint32_t AmdgpuRdna3KfdDirectExecutionRoute::test_pin_count(void*) const noexcept { return 0; }
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_pending_timeout_pins_count(std::size_t) const noexcept { return 0; }
-bool AmdgpuRdna3KfdDirectExecutionRoute::test_queue_timed_out_in_flight(std::size_t) const noexcept { return false; }
-backend::amdgpu_rdna3_kfd_direct::KfdFence* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_launch_fence(std::size_t) noexcept { return nullptr; }
-void* AmdgpuRdna3KfdDirectExecutionRoute::test_queue_staging_ptr(std::size_t, std::size_t) noexcept { return nullptr; }
-std::size_t AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() noexcept { return 0; }
-bool AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation() noexcept { return true; }
+void ExecutionRoute::set_test_pre_launch_hook(PreLaunchHook, void*) noexcept {}
+void ExecutionRoute::set_test_fence_timeout_override(std::optional<std::chrono::milliseconds>) noexcept {}
+void ExecutionRoute::set_test_forced_queue_idx(std::optional<std::size_t>) noexcept {}
+std::size_t ExecutionRoute::test_pinned_cache_size() const noexcept { return 0; }
+std::uint32_t ExecutionRoute::test_pin_count(void*) const noexcept { return 0; }
+std::size_t ExecutionRoute::test_pending_timeout_pins_count(std::size_t) const noexcept { return 0; }
+bool ExecutionRoute::test_queue_timed_out_in_flight(std::size_t) const noexcept { return false; }
+backend::amdgpu_rdna3_kfd_direct::KfdFence* ExecutionRoute::test_queue_launch_fence(std::size_t) noexcept { return nullptr; }
+void* ExecutionRoute::test_queue_staging_ptr(std::size_t, std::size_t) noexcept { return nullptr; }
+std::size_t ExecutionRoute::test_deferred_route_count() noexcept { return 0; }
+bool ExecutionRoute::drain_deferred_reclamation() noexcept { return true; }
 
-std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route() { return nullptr; }
+std::shared_ptr<ExecutionRoute> global_execution_route() { return nullptr; }
 
-} // namespace metaflux::service
+} // namespace metaflux::compute::amd_rdna3
 
 #endif

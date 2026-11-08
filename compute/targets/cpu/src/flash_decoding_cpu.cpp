@@ -31,7 +31,7 @@ OperatorStatus CpuFlashDecodingExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

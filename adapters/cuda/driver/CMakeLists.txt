@@ -182,7 +182,7 @@ target_include_directories(
 )
 target_link_libraries(
   metaflux_adapter_cuda_driver
-  PRIVATE MetaFlux::ExecutionAmdKfdBridge MetaFlux::ClientFastpath MetaFlux::AdapterCudaPassthrough Threads::Threads
+  PRIVATE MetaFlux::ComputeAmdRdna3Native MetaFlux::ExecutionAmdKfdBridge MetaFlux::ClientFastpath MetaFlux::AdapterCudaPassthrough Threads::Threads
 )
 if(CMAKE_SYSROOT)
   target_link_libraries(metaflux_adapter_cuda_driver PRIVATE ${CMAKE_DL_LIBS})

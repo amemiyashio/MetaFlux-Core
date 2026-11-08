@@ -48,9 +48,9 @@ double mf_queue_now(void) {
     return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
 }
 
-void mf_queue_flush(void) {
+bool mf_queue_flush(void) {
     if (g_queued == 0) {
-        return;
+        return !mf_kfd_bridge_is_wedged();
     }
     const double started = mf_queue_now();
     const int sync_failed = mf_kfd_bridge_sync();
@@ -61,6 +61,7 @@ void mf_queue_flush(void) {
         fprintf(stderr, "MetaFlux backend: a dispatch did not complete; the queue is wedged and no "
                         "further dispatch will be sent\n");
     }
+    return sync_failed == 0;
 }
 
 bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t grid_x, uint32_t grid_y,
@@ -78,7 +79,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
         async_mode = (value != NULL && strcmp(value, "1") == 0) ? 1 : 0;
     }
     if (!async_mode) {
-        mf_queue_flush();
+        if (!mf_queue_flush()) return false;
         const uint64_t started = mf_repo_measurement_start();
         const bool result = mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
                                                       block_z, group_segment_size, 1) != 0;
@@ -87,7 +88,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
     }
     const uint32_t depth = mf_kfd_bridge_queue_depth();
     if (depth > 1U && g_queued + 1U >= depth / 2U) {
-        mf_queue_flush();
+        if (!mf_queue_flush()) return false;
     }
     if (mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y, block_z,
                                     group_segment_size, 0) == 0) {

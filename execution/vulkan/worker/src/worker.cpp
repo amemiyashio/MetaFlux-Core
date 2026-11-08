@@ -1,12 +1,12 @@
-#include "vulkan_execution.hpp"
+#include "metaflux/backend/vulkan_worker.hpp"
 
 #include <mutex>
 #include <new>
 #include <vector>
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_EXECUTION_VULKAN_WORKER
 
-#include "metaflux/backend/vulkan_lowering.hpp"
+
 #include "metaflux/backend/vulkan_capability.hpp"
 #include "vulkan_device.hpp"
 #include "vulkan_pipeline.hpp"
@@ -20,7 +20,7 @@
 #include <chrono>
 #include <thread>
 
-namespace metaflux::service {
+namespace metaflux::backend::vulkan {
 namespace {
 
 constexpr std::uint32_t kWorkgroupSizeX = 128U;
@@ -30,7 +30,7 @@ constexpr std::uint64_t kLaunchTimeoutNs = UINT64_C(10000000000);
 
 struct VulkanKernelModule::State final {
   backend::vulkan::VulkanDeviceContext* context = nullptr;
-  backend::vulkan::SpirvLoweredModule lowered{};
+  backend::vulkan::VulkanProgram lowered{};
   std::unique_ptr<backend::vulkan::VulkanComputePipeline> pipeline;
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -55,23 +55,15 @@ VulkanExecutionRoute::~VulkanExecutionRoute() {
   }
 }
 
+const mf_vulkan_capability_profile_v1& VulkanExecutionRoute::profile() const noexcept { return state_->profile; }
+
 bool VulkanExecutionRoute::ready() const noexcept { return state_->context.ready(); }
 
-std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const compiler::Kernel& kernel,
+std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanProgram& program,
                                                                   std::string& diagnostic) {
   auto module = std::make_unique<VulkanKernelModule>();
   VulkanKernelModule::State& state = *module->state();
-  const auto lowered = backend::vulkan::lower_kernel(kernel, state_->profile,
-                                                     {kWorkgroupSizeX, 1U, 1U},
-                                                     &state.lowered);
-  if (lowered.status != backend::vulkan::LoweringStatus::success) {
-    diagnostic = std::string("vulkan lowering: ") +
-                 backend::vulkan::lowering_status_string(lowered.status);
-    if (!lowered.diagnostic.empty()) {
-      diagnostic += ": " + lowered.diagnostic;
-    }
-    return nullptr;
-  }
+  state.lowered = program;
   state.argument_count = state.lowered.reflection.argument_count;
   if (state.argument_count == 0U || state.argument_count > backend::vulkan::kMaxBindingArguments) {
     diagnostic = "vulkan lowering: unsupported argument count";
@@ -330,7 +322,7 @@ VulkanKernelModule::~VulkanKernelModule() {
 }
 
 bool VulkanKernelModule::dispatchable() const noexcept {
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_EXECUTION_VULKAN_WORKER
   return state_ != nullptr && state_->pipeline != nullptr;
 #else
   return false;
@@ -341,7 +333,7 @@ std::string_view VulkanKernelModule::entry_point() const noexcept {
   if (state_ == nullptr) {
     return {};
   }
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_EXECUTION_VULKAN_WORKER
   return state_->lowered.entry_point;
 #else
   return {};
@@ -374,18 +366,18 @@ std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route() {
   return candidate;
 }
 
-} // namespace metaflux::service
+} // namespace metaflux::backend::vulkan
 
-#else // !METAFLUX_DAEMON_VULKAN_EXECUTION
+#else // !METAFLUX_EXECUTION_VULKAN_WORKER
 
-namespace metaflux::service {
+namespace metaflux::backend::vulkan {
 
 struct VulkanKernelModule::State final {};
 VulkanKernelModule::VulkanKernelModule() : state_(std::make_unique<State>()) {}
 VulkanKernelModule::~VulkanKernelModule() = default;
 
 bool VulkanKernelModule::dispatchable() const noexcept {
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_EXECUTION_VULKAN_WORKER
   return state_ != nullptr && state_->pipeline != nullptr;
 #else
   return false;
@@ -396,7 +388,7 @@ std::string_view VulkanKernelModule::entry_point() const noexcept {
   if (state_ == nullptr) {
     return {};
   }
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_EXECUTION_VULKAN_WORKER
   return state_->lowered.entry_point;
 #else
   return {};
@@ -406,10 +398,14 @@ std::string_view VulkanKernelModule::entry_point() const noexcept {
 struct VulkanExecutionRoute::State final {};
 VulkanExecutionRoute::VulkanExecutionRoute() = default;
 VulkanExecutionRoute::~VulkanExecutionRoute() = default;
+const mf_vulkan_capability_profile_v1& VulkanExecutionRoute::profile() const noexcept {
+  static const mf_vulkan_capability_profile_v1 empty{}; return empty;
+}
+
 bool VulkanExecutionRoute::ready() const noexcept { return false; }
 std::unique_ptr<VulkanKernelModule>
-VulkanExecutionRoute::prepare(const compiler::Kernel& kernel, std::string& diagnostic) {
-  static_cast<void>(kernel);
+VulkanExecutionRoute::prepare(const VulkanProgram& program, std::string& diagnostic) {
+  static_cast<void>(program);
   diagnostic = "vulkan execution route is not built into this daemon";
   return nullptr;
 }
@@ -425,6 +421,6 @@ bool VulkanExecutionRoute::launch(VulkanKernelModule& module,
 
 std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route() { return nullptr; }
 
-} // namespace metaflux::service
+} // namespace metaflux::backend::vulkan
 
 #endif

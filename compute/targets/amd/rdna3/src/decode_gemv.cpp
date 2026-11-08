@@ -17,7 +17,7 @@ OperatorStatus Rdna3DecodeGemvExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DecodeGemvExecutor::get_decode_gemv_kernel_source() {

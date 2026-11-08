@@ -17,7 +17,7 @@ OperatorStatus Rdna3AttentionExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3AttentionExecutor::get_attention_kernel_source() {

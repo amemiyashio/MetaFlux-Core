@@ -18,7 +18,7 @@ OperatorStatus Rdna3DequantExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DequantExecutor::get_dequant_kernel_source() {

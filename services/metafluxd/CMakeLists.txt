@@ -20,8 +20,6 @@ add_executable(
   src/execution.cpp
   src/main.cpp
   src/server.cpp
-  src/vulkan_execution.cpp
-  src/amdgpu_rdna3_kfd_direct_execution.cpp
 )
 target_compile_definitions(
   metafluxd
@@ -40,7 +38,7 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
         "METAFLUX_DAEMON_VULKAN_EXECUTION requires METAFLUX_BUILD_VULKAN_BACKEND and METAFLUX_VULKAN_SDK_DIR"
     )
   endif()
-  target_link_libraries(metafluxd PRIVATE MetaFlux::CompilerVulkan MetaFlux::ExecutionVulkan)
+  target_link_libraries(metafluxd PRIVATE MetaFlux::CompilerVulkan)
   target_include_directories(
     metafluxd
     PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src"
@@ -56,7 +54,7 @@ option(
 )
 if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION)
   if(TARGET MetaFlux::ExecutionAmdKfd)
-    target_link_libraries(metafluxd PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels)
+    target_link_libraries(metafluxd PRIVATE MetaFlux::ComputeAmdRdna3Worker)
     target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION=1)
   endif()
 endif()
@@ -64,6 +62,8 @@ endif()
 target_link_libraries(
   metafluxd
   PRIVATE
+    MetaFlux::ComputeAmdRdna3Worker
+    MetaFlux::ExecutionVulkanWorker
     MetaFlux::RuntimeCore
     MetaFlux::CompilerCore
     MetaFlux::ClientFastpath

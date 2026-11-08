@@ -1,3 +1,4 @@
+#include "hsa_api.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
 
 #include <hsa/hsa.h>
@@ -74,33 +75,10 @@ std::uint64_t KfdFence::elapsed_nanoseconds() const noexcept {
 bool KfdFence::wait_equal(std::int64_t expected_value, std::chrono::nanoseconds timeout) noexcept {
   if (!signal_ptr_) return false;
 
-  // Fast-path 1: Immediate lock-free atomic acquire check directly on signal value
-  if (__atomic_load_n(&signal_ptr_->value, __ATOMIC_ACQUIRE) == expected_value) {
-    auto end = std::chrono::steady_clock::now();
-    elapsed_ns_ = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
-    return true;
-  }
-
-  // Fast-path 2: Active spin window using CPU pause for sub-microsecond latency (zero PLT overhead)
-  constexpr int MAX_SPIN_ITERS = 4000;
-  for (int spin = 0; spin < MAX_SPIN_ITERS; ++spin) {
-#if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
-#endif
-    if (__atomic_load_n(&signal_ptr_->value, __ATOMIC_ACQUIRE) == expected_value) {
-      auto end = std::chrono::steady_clock::now();
-      elapsed_ns_ = static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
-      return true;
-    }
-  }
-
-  // Slow-path fallback: Sleep on kernel interrupt for long-running compute
-  hsa_signal_t sig{reinterpret_cast<std::uint64_t>(signal_ptr_)};
-  auto timeout_count = static_cast<std::uint64_t>(timeout.count());
-  hsa_signal_value_t val = hsa_signal_wait_scacquire(
-      sig, HSA_SIGNAL_CONDITION_EQ, expected_value, timeout_count, HSA_WAIT_STATE_BLOCKED);
+  hsa_signal_t signal{reinterpret_cast<std::uint64_t>(signal_ptr_)};
+  hsa_signal_value_t val = mf_kfd_signal_wait(&kNativeHsaApi, signal,
+      HSA_SIGNAL_CONDITION_EQ, expected_value, 4000,
+      static_cast<std::uint64_t>(timeout.count()), HSA_WAIT_STATE_BLOCKED);
 
   if (val == expected_value) {
     auto end = std::chrono::steady_clock::now();

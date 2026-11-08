@@ -188,7 +188,9 @@ request, cache hit/miss, and loaded-module counters for qualification evidence.
 
 ## Optional Vulkan adapter
 
-The daemon contains an experimental adapter in `src/vulkan_execution.cpp`.
+The daemon coordinates an experimental route through
+`MetaFlux::ExecutionVulkanWorker` in `execution/vulkan/worker`. The compiler
+produces a `VulkanProgram` record; execution owns pipelines, buffers and submission.
 It requires `METAFLUX_DAEMON_VULKAN_EXECUTION=ON` at build time and
 `METAFLUX_VULKAN_EXECUTION=1` at runtime. Enabling the Vulkan backend component
 or using the Vulkan preset alone does not enable this daemon route.

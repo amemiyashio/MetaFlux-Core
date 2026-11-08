@@ -40,7 +40,7 @@ OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* 
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 void register_cpu_operators() {
