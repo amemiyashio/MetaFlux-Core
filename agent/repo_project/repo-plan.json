@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-layered-architecture",
   "repo_initiative": "initiative-layered-architecture",
   "repo_plan_id": "plan-layered-architecture",
-  "repo_plan_revision": 611,
+  "repo_plan_revision": 632,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1551,7 +1551,9 @@
         "contracts/plugin/backend/v1/",
         "benchmark/amdgpu_rdna3_kfd_direct/",
         "adapters/cuda/cublas/",
-        "contracts/operator/"
+        "contracts/operator/",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_engine/repo_admission.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -1617,7 +1619,9 @@
         "agent/repo_engine/repo_environment.py",
         "agent/repo_engine/repo_measurements.py",
         "agent/repo_engine/repo_policy.py",
-        "agent/repo_tests/"
+        "agent/repo_tests/",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_engine/repo_admission.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
