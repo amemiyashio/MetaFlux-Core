@@ -22,7 +22,7 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_vfio_user_server CXX)
 metaflux_register_component_graph_entry(
   metaflux_transport_vfio_user_server
-  transport.vfio-user.server
+  transports.vfio-user.server
   transport-worker
   CXX
 )

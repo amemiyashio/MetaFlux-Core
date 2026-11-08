@@ -2,12 +2,14 @@ set(METAFLUX_SOURCE_ROOTS
     contracts
     runtime
     compiler
-    plugins
+    adapters
+    compute
+    execution
     services
     tests
     tools
     transports
-    kernel
+    linux-kernel-drivers
 )
 
 set(METAFLUX_FORBIDDEN_LANGUAGE_SOURCES)

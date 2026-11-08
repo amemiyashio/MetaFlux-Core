@@ -2,9 +2,9 @@ find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 
 if(
-  NOT TARGET metaflux_cuda_ptx_frontend
-  OR NOT TARGET metaflux_cpu_backend_compiler
-  OR NOT TARGET metaflux_cpu_backend_runtime
+  NOT TARGET metaflux_compiler_ptx
+  OR NOT TARGET metaflux_compiler_cpu
+  OR NOT TARGET metaflux_execution_cpu
 )
   message(
     FATAL_ERROR
@@ -40,10 +40,10 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
         "METAFLUX_DAEMON_VULKAN_EXECUTION requires METAFLUX_BUILD_VULKAN_BACKEND and METAFLUX_VULKAN_SDK_DIR"
     )
   endif()
-  target_link_libraries(metafluxd PRIVATE MetaFlux::VulkanCompiler MetaFlux::VulkanBackend)
+  target_link_libraries(metafluxd PRIVATE MetaFlux::CompilerVulkan MetaFlux::ExecutionVulkan)
   target_include_directories(
     metafluxd
-    PRIVATE "${PROJECT_SOURCE_DIR}/plugins/backend/vulkan/runtime/src"
+    PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src"
             "${METAFLUX_VULKAN_SDK_DIR}/include"
   )
   target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=1)
@@ -55,8 +55,8 @@ option(
   ON
 )
 if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION)
-  if(TARGET MetaFlux::AmdgpuRdna3KfdDirectBackend)
-    target_link_libraries(metafluxd PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend)
+  if(TARGET MetaFlux::ExecutionAmdKfd)
+    target_link_libraries(metafluxd PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels)
     target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION=1)
   endif()
 endif()
@@ -67,9 +67,9 @@ target_link_libraries(
     MetaFlux::RuntimeCore
     MetaFlux::CompilerCore
     MetaFlux::ClientFastpath
-    MetaFlux::CudaPtxFrontend
-    MetaFlux::CpuBackendCompiler
-    MetaFlux::CpuBackendRuntime
+    MetaFlux::CompilerPtx
+    MetaFlux::CompilerCpu
+    MetaFlux::ExecutionCpu
     Threads::Threads
     ZLIB::ZLIB
 )

@@ -30,8 +30,8 @@ stock PyTorch 2.11.0+cu126 normal torch.cuda path
   -> versioned ecosystem-neutral client request
   -> services/metafluxd private compiler-worker mode
   -> compiler/core canonical Kernel IR
-       |-> plugins/backend/cpu/compiler MLIR -> LLVM -> PIC ELF
-       `-> plugins/backend/vulkan/compiler MLIR -> SPIR-V
+       |-> compiler/targets/cpu MLIR -> LLVM -> PIC ELF
+       `-> compiler/targets/vulkan MLIR -> SPIR-V
 ```
 
 The first lane must correlate eager add with daemon submission and CPU-backend

@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "plugins/compat/llama_cpp/tests"))
+sys.path.insert(0, str(ROOT / "adapters/ggml/tests"))
 from serving_acceptance import _gpu_lock, _run
 from agent.repo_engine.repo_measurements import repo_artifact_record, repo_configuration_order, repo_policy_digest, repo_file_digest
 from agent.repo_engine.repo_policy import load_repo_acceptance_policy

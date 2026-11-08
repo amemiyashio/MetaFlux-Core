@@ -196,7 +196,7 @@ The shipped kernel: 128x128 output tile per workgroup, eight 16x16
 FP32 accumulators per lane), BK = 32 binary16 shared-memory staging (LDS
 18.9 KiB per workgroup) with uvec4 global staging loads, cooperative-matrix
 row-major fragment loads from shared memory, and cooperative stores straight
-to row-major global C. `VulkanDeviceContext` (plugins/backend/vulkan/runtime)
+to row-major global C. `VulkanDeviceContext` (execution/vulkan)
 now enables `VK_KHR_cooperative_matrix` and its feature when the adapter
 exposes both, so this kernel and future lowered cooperative-matrix kernels
 can create pipelines.

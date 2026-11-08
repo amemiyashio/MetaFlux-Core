@@ -745,7 +745,7 @@ verify_removed() {
   for path in \
     /usr/bin/metafluxd \
     /usr/include/metaflux \
-    /usr/lib/libmetaflux_cuda_passthrough.a \
+    /usr/lib/libmetaflux_adapter_cuda_passthrough.a \
     /usr/lib/metaflux \
     /usr/lib/systemd/system/metafluxd.service \
     /usr/lib/systemd/system/metafluxd.socket \
@@ -880,7 +880,7 @@ prepare_vendor_sentinels
 remove_tar_payload() {
   rm -rf /usr/lib/metaflux /usr/libexec/metaflux /usr/include/metaflux /usr/share/metaflux
   rm -rf /usr/share/doc/metaflux
-  rm -f /usr/bin/metafluxd /usr/lib/libmetaflux_cuda_passthrough.a
+  rm -f /usr/bin/metafluxd /usr/lib/libmetaflux_adapter_cuda_passthrough.a
   rm -f /usr/lib/systemd/system/metafluxd.service /usr/lib/systemd/system/metafluxd.socket
   rm -f /usr/lib/udev/rules.d/70-metaflux.rules
   rm -f /usr/lib/sysusers.d/metaflux.conf /usr/lib/tmpfiles.d/metaflux.conf

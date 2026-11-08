@@ -16,7 +16,7 @@ option(METAFLUX_BUILD_GPU_BACKEND_PASSTHROUGH "Build the GPU passthrough backend
 option(METAFLUX_BUILD_VULKAN_BACKEND "Build the Vulkan capability/backend fixture" OFF)
 option(
   METAFLUX_VULKAN_BACKEND_SHARED
-  "Build metaflux_vulkan_backend as the packaged shared backend library"
+  "Build metaflux_execution_vulkan as the packaged shared backend library"
   OFF
 )
 option(

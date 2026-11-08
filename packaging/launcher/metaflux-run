@@ -39,8 +39,8 @@ def find_default_provider_dir() -> Path | None:
     # Build tree fallback
     repo_root = Path(__file__).resolve().parent.parent.parent
     build_candidates = (
-        repo_root / "tmp/build/dev/plugins/compat/cuda/abi/driver",
-        repo_root / "tmp/build/release/plugins/compat/cuda/abi/driver",
+        repo_root / "tmp/build/dev/adapters/cuda/driver",
+        repo_root / "tmp/build/release/adapters/cuda/driver",
     )
     for candidate in build_candidates:
         if candidate.is_dir():

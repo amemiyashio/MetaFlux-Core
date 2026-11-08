@@ -17,9 +17,9 @@ in `tests/`. The private headers are not an installed or public include surface.
 | Negotiation/control bytes | `contracts/protocol/client/v1` | Exact 64-byte packets; reserved and status validation |
 | Registry/ring/argument mappings | `contracts/shared/device/v1` | Canonical offsets, lock-free atomics, sealed memfds |
 | Client queue implementation | `runtime/client/fastpath` | Reused directly; no daemon-private ring copy |
-| PTX translation | `MetaFlux::CudaPtxFrontend` | Parse and serialize once during module load |
-| CPU compilation | `MetaFlux::CpuBackendCompiler` | Publish UID-isolated PIC ELF or administrator AOT content |
-| CPU execution | `MetaFlux::CpuBackendRuntime` | Interpret canonical Kernel IR or call a validated, loaded PIC ELF entry |
+| PTX translation | `MetaFlux::CompilerPtx` | Parse and serialize once during module load |
+| CPU compilation | `MetaFlux::CompilerCpu` | Publish UID-isolated PIC ELF or administrator AOT content |
+| CPU execution | `MetaFlux::ExecutionCpu` | Interpret canonical Kernel IR or call a validated, loaded PIC ELF entry |
 
 One daemon incarnation publishes one canonical full registry view to every
 connection. The daemon retains its original read/write mapping and seals the
