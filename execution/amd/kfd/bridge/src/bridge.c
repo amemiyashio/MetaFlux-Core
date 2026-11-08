@@ -243,6 +243,7 @@ static pthread_mutex_t s_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int internal_shutdown_locked(void);
 static int internal_sync_ticket_locked(uint64_t target);
+static int internal_sync_ticket_with_timeout(uint64_t target, uint64_t timeout_ns);
 
 static pthread_mutex_t s_producer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_producer_cond = PTHREAD_COND_INITIALIZER;
@@ -1361,7 +1362,13 @@ uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name) {
   return st == HSA_STATUS_SUCCESS ? group_segment_size : 0;
 }
 
-uint64_t mf_kfd_bridge_launch_kernel(
+uint64_t mf_kfd_bridge_launch_kernel(uint64_t kernel,const void* args,size_t bytes,
+    uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,
+    uint32_t lds,int wait) {
+  return mf_kfd_bridge_launch_bound(0,kernel,args,bytes,gx,gy,gz,bx,by,bz,lds,wait);
+}
+
+uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
     uint64_t kernel_object,
     const void* kernarg_data, size_t kernarg_size,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
@@ -1385,7 +1392,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   /* Step 1: Initial admission check & capture session ID */
   uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
-  if (my_session == 0 ||
+  if ((expected_generation && expected_generation != my_session) || my_session == 0 ||
       !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
@@ -1625,6 +1632,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
 /* Internal ticket synchronization under s_sync_mutex.
  * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
 static int internal_sync_ticket_locked(uint64_t target) {
+  return internal_sync_ticket_with_timeout(target,UINT64_MAX);
+}
+static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_timeout_ns) {
   if (__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
     return -1;
   }
@@ -1691,6 +1701,7 @@ static int internal_sync_ticket_locked(uint64_t target) {
 
     if (s_fn.signal_load_scacquire(sig) >= 1) {
       uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
+      if (requested_timeout_ns<wait_timeout) wait_timeout=requested_timeout_ns;
       if (wait_timeout == 0) wait_timeout = 5000000000ULL;
       __atomic_store_n(&s_sync_at_device_wait, 1, __ATOMIC_RELEASE);
       if (s_test_sync_device_wait_hook) {
@@ -1779,10 +1790,11 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
 
 /* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
  * Covers the full calling convention without premature return from out-of-order completions. */
-int mf_kfd_bridge_sync(void) {
+int mf_kfd_bridge_sync(void) { return mf_kfd_bridge_sync_bound(0,UINT64_MAX); }
+int mf_kfd_bridge_sync_bound(uint64_t expected_generation,uint64_t timeout_ns) {
   /* Step 1: Pre-admission check and capture session ID & target ticket */
   uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
-  if (my_session == 0 ||
+  if ((expected_generation && expected_generation != my_session) || my_session == 0 ||
       !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
@@ -1820,7 +1832,7 @@ int mf_kfd_bridge_sync(void) {
     s_test_sync_pause_hook(s_test_sync_pause_user_data);
   }
 
-  int rc = internal_sync_ticket_locked(target);
+  int rc = internal_sync_ticket_with_timeout(target,timeout_ns);
 
   if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
     pthread_mutex_lock(&s_sync_drain_mutex);

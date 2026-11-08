@@ -1,6 +1,7 @@
 #ifndef METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
 #define METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
 
+#include "metaflux/backend/execution.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -10,6 +11,14 @@ extern "C" {
 
 /* Resource generation; zero means the bridge has no active resource owner. */
 uint64_t mf_kfd_bridge_generation(void);
+
+/* Borrow this execution owner's ABI only while the captured generation lives. */
+mf_backend_status_v1 mf_kfd_bridge_binding(mf_backend_binding_v1* out);
+uint64_t mf_kfd_bridge_launch_bound(uint64_t generation,
+    uint64_t kernel, const void* args, size_t bytes,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds, int wait);
+int mf_kfd_bridge_sync_bound(uint64_t generation, uint64_t timeout_ns);
 
 /* Checks whether KFD direct hardware execution is currently initialized and active */
 int mf_kfd_bridge_is_active(void);

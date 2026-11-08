@@ -18,6 +18,7 @@ find_package(Threads REQUIRED)
 
 add_library(
   metaflux_execution_amd_kfd STATIC
+  src/session.cpp
   src/device.cpp
   src/memory.cpp
   src/fence.cpp

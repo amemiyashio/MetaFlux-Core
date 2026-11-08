@@ -229,11 +229,11 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 endif()
 
 if(TARGET metaflux_kfd_bridge_regression)
-  target_link_libraries(metaflux_kfd_bridge_regression PRIVATE MetaFlux::ExecutionAmdKfdCore)
+  target_link_libraries(metaflux_kfd_bridge_regression PRIVATE MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi)
 endif()
 
 if(TARGET metaflux_prefill_mapping_regression)
-  target_link_libraries(metaflux_prefill_mapping_regression PRIVATE MetaFlux::ExecutionAmdKfdCore)
+  target_link_libraries(metaflux_prefill_mapping_regression PRIVATE MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi)
 endif()
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND TARGET metaflux_adapter_ggml)

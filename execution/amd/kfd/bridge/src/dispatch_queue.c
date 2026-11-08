@@ -5,6 +5,7 @@
 #include "metaflux_queue.h"
 
 #include "kfd_driver_bridge.h"
+#include "metaflux/runtime/execution.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,13 +14,40 @@
 #include <time.h>
 #include <stdatomic.h>
 
-static uint64_t g_queued;
+static _Thread_local uint64_t g_queued;
 static uint64_t g_queued_total;
 static uint64_t g_flushes;
 static double g_wait_seconds;
 static atomic_uint_fast64_t g_repo_transfer_ns;
 static atomic_uint_fast64_t g_repo_submit_ns;
 static atomic_int g_repo_measurement_enabled = -1;
+
+static _Thread_local mf_runtime_execution execution_context;
+static mf_runtime_execution* bound_context(void) {
+    const uint64_t generation=mf_kfd_bridge_generation();
+    if (!generation) return NULL;
+    if (execution_context.binding.generation!=generation) {
+        if (g_queued) return NULL;
+        mf_backend_binding_v1 binding;
+        if (mf_kfd_bridge_binding(&binding)!=MF_BACKEND_SUCCESS ||
+            mf_runtime_execution_bind(&execution_context,&binding)!=MF_BACKEND_SUCCESS) return NULL;
+        g_queued=0;
+    }
+    return &execution_context;
+}
+static bool submit_kernel(uint64_t kernel,const void* args,size_t size,
+    uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds,bool wait) {
+    mf_runtime_execution* context=bound_context();
+    if (!context) return false;
+    mf_backend_launch_v1 request={0};
+    request.struct_size=sizeof(request);request.module=1;request.kernel_id=kernel;
+    request.argument_bytes=args;request.argument_size=size;
+    request.grid[0]=gx;request.grid[1]=gy;request.grid[2]=gz;
+    request.block[0]=bx;request.block[1]=by;request.block[2]=bz;
+    request.dynamic_shared_bytes=lds;
+    if (mf_runtime_submit(context,&request,1)!=MF_BACKEND_SUCCESS) return false;
+    return !wait || mf_runtime_wait(context,1,UINT64_MAX)==MF_BACKEND_SUCCESS;
+}
 
 uint64_t mf_repo_measurement_start(void) {
     int enabled = atomic_load_explicit(&g_repo_measurement_enabled, memory_order_relaxed);
@@ -53,7 +81,8 @@ bool mf_queue_flush(void) {
         return !mf_kfd_bridge_is_wedged();
     }
     const double started = mf_queue_now();
-    const int sync_failed = mf_kfd_bridge_sync();
+    mf_runtime_execution* context=bound_context();
+    const int sync_failed = !context || mf_runtime_wait(context,1,UINT64_MAX)!=MF_BACKEND_SUCCESS;
     g_wait_seconds += mf_queue_now() - started;
     g_flushes++;
     g_queued = 0;
@@ -81,7 +110,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
     if (!async_mode) {
         if (!mf_queue_flush()) return false;
         const uint64_t started = mf_repo_measurement_start();
-        const bool result = mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
+        const bool result = submit_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y,
                                                       block_z, group_segment_size, 1) != 0;
         if (started) atomic_fetch_add_explicit(&g_repo_submit_ns, mf_repo_measurement_start() - started, memory_order_relaxed);
         return result;
@@ -90,7 +119,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
     if (depth > 1U && g_queued + 1U >= depth / 2U) {
         if (!mf_queue_flush()) return false;
     }
-    if (mf_kfd_bridge_launch_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+    if (submit_kernel(kernel, args, size, grid_x, grid_y, grid_z, block_x, block_y, block_z,
                                     group_segment_size, 0) == 0) {
         return false;
     }
