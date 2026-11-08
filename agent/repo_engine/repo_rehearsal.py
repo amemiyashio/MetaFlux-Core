@@ -117,7 +117,7 @@ print("verified " + mode + " inside Nix")
                   repo_scope=["smoke/"], repo_acceptance=["check:system"], repo_shell_profile="default",
                   repo_risk="component", repo_status="ready", repo_depends_on=[],
                   repo_checks=[{"repo_id": "system", "repo_argv": ["python3", "-B", "smoke/tools/check.py", "full"]}])
-    plan.update(repo_tasks=[parent], repo_plan_revision=1)
+    plan.update(repo_tasks=[parent], repo_plan_revision=1, repo_active_root_task_id="root")
     plan_path.write_text(json.dumps(plan, indent=2) + "\n")
     _command(["git", "add", "."])
     _command(["git", "commit", "-qm", "recursive planning fixture"])

@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-layered-architecture",
   "repo_initiative": "initiative-layered-architecture",
   "repo_plan_id": "plan-layered-architecture",
-  "repo_plan_revision": 630,
+  "repo_plan_revision": 632,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1556,7 +1556,7 @@
         "agent/repo_engine/repo_admission.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "coordination",
       "repo_title": "Restore named responsibility layers"
     },
@@ -1624,7 +1624,7 @@
         "agent/repo_engine/repo_admission.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Relocate source modules and unify build identities"
     },
