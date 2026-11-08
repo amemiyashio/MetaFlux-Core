@@ -36,7 +36,7 @@ target_include_directories(
 )
 target_link_libraries(
   metaflux_execution_amd_kfd
-  PUBLIC MetaFlux::BackendPluginApi
+  PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi
   PRIVATE ${CMAKE_DL_LIBS} Threads::Threads ${HSA_RUNTIME_LIB}
 )
 if(DEFINED ENV{ROCM_PATH})

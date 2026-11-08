@@ -16,7 +16,7 @@ OperatorStatus CpuPowerSteeringExecutor::execute(
 
   [[maybe_unused]] auto plan = PowerSteeringCoordinator::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

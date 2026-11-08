@@ -1,7 +1,7 @@
-#ifndef METAFLUX_SERVICE_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION_HPP
-#define METAFLUX_SERVICE_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION_HPP
+#ifndef METAFLUX_COMPUTE_AMD_RDNA3_WORKER_HPP
+#define METAFLUX_COMPUTE_AMD_RDNA3_WORKER_HPP
 
-#include "metaflux/compiler/kernel_ir.hpp"
+
 
 #include <chrono>
 #include <cstddef>
@@ -17,17 +17,17 @@ class KfdFence;
 class KfdMemoryPool;
 }
 
-namespace metaflux::service {
+namespace metaflux::compute::amd_rdna3 {
 
 // One routed native AMD GPU compute kernel module
-class AmdgpuRdna3KfdDirectKernelModule final {
+class KernelModule final {
 public:
-  AmdgpuRdna3KfdDirectKernelModule();
-  ~AmdgpuRdna3KfdDirectKernelModule();
-  AmdgpuRdna3KfdDirectKernelModule(AmdgpuRdna3KfdDirectKernelModule&&) noexcept;
-  AmdgpuRdna3KfdDirectKernelModule& operator=(AmdgpuRdna3KfdDirectKernelModule&&) noexcept;
-  AmdgpuRdna3KfdDirectKernelModule(const AmdgpuRdna3KfdDirectKernelModule&) = delete;
-  AmdgpuRdna3KfdDirectKernelModule& operator=(const AmdgpuRdna3KfdDirectKernelModule&) = delete;
+  KernelModule();
+  ~KernelModule();
+  KernelModule(KernelModule&&) noexcept;
+  KernelModule& operator=(KernelModule&&) noexcept;
+  KernelModule(const KernelModule&) = delete;
+  KernelModule& operator=(const KernelModule&) = delete;
 
   struct State;
 
@@ -42,7 +42,7 @@ private:
 };
 
 // One launch buffer view: host bytes and writability mark
-struct AmdgpuRdna3KfdDirectLaunchBuffer final {
+struct LaunchBuffer final {
   std::byte* bytes = nullptr;
   std::size_t size_bytes = 0;
   bool writable = false;
@@ -50,34 +50,34 @@ struct AmdgpuRdna3KfdDirectLaunchBuffer final {
 };
 
 // Process-wide single-adapter AMD GPU native compute route
-[[nodiscard]] std::shared_ptr<class AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route();
+[[nodiscard]] std::shared_ptr<class ExecutionRoute> global_execution_route();
 
-class AmdgpuRdna3KfdDirectExecutionRoute final {
+class ExecutionRoute final {
 public:
-  AmdgpuRdna3KfdDirectExecutionRoute();
-  ~AmdgpuRdna3KfdDirectExecutionRoute();
-  AmdgpuRdna3KfdDirectExecutionRoute(const AmdgpuRdna3KfdDirectExecutionRoute&) = delete;
-  AmdgpuRdna3KfdDirectExecutionRoute& operator=(const AmdgpuRdna3KfdDirectExecutionRoute&) = delete;
+  ExecutionRoute();
+  ~ExecutionRoute();
+  ExecutionRoute(const ExecutionRoute&) = delete;
+  ExecutionRoute& operator=(const ExecutionRoute&) = delete;
 
   [[nodiscard]] bool ready() const noexcept;
 
   // Prepares a kernel module from Kernel IR and operation opcode
-  [[nodiscard]] std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule> prepare(const compiler::Kernel& kernel,
+  [[nodiscard]] std::unique_ptr<KernelModule> prepare(std::string_view entry_point,
                                                                          std::uint32_t kernel_operation,
                                                                          std::string& diagnostic);
 
   // Launches kernel with zero syscalls on hot path
-  [[nodiscard]] bool launch(AmdgpuRdna3KfdDirectKernelModule& module,
-                            std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+  [[nodiscard]] bool launch(KernelModule& module,
+                            std::span<const LaunchBuffer> buffers,
                             std::uint32_t element_count,
                             std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
                             std::uint32_t block_x, std::uint32_t block_y, std::uint32_t block_z,
                             std::string& diagnostic);
 
   // Launches macro-pipelined SwiGLU FFN block (Gate+Up -> SiLU -> Down) with multi-packet doorbell coalescing
-  [[nodiscard]] bool launch_swiglu_pipeline(AmdgpuRdna3KfdDirectKernelModule& swiglu_module,
-                                            AmdgpuRdna3KfdDirectKernelModule& down_module,
-                                            std::span<const AmdgpuRdna3KfdDirectLaunchBuffer> buffers,
+  [[nodiscard]] bool launch_swiglu_pipeline(KernelModule& swiglu_module,
+                                            KernelModule& down_module,
+                                            std::span<const LaunchBuffer> buffers,
                                             std::uint32_t n, std::uint32_t k,
                                             std::string& diagnostic);
 
@@ -106,9 +106,9 @@ public:
 private:
   std::unique_ptr<State> state_;
 
-  friend std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> global_amdgpu_rdna3_kfd_direct_execution_route();
+  friend std::shared_ptr<ExecutionRoute> global_execution_route();
 };
 
-} // namespace metaflux::service
+} // namespace metaflux::compute::amd_rdna3
 
-#endif // METAFLUX_SERVICE_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION_HPP
+#endif // METAFLUX_COMPUTE_AMD_RDNA3_WORKER_HPP

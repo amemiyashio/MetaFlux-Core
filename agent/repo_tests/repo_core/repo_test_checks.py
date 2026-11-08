@@ -13,10 +13,30 @@ from unittest.mock import patch
 from agent.repo_engine.repo_context import resolve_repo_task_checks
 from agent.repo_engine.repo_decompose import RepoPlanPatch, apply_repo_plan_patch
 from agent.repo_engine.repo_plan import load_repo_plan
-from agent.repo_entry.repo_checkctl import run_repo_acceptance_check
+from agent.repo_entry.repo_checkctl import (
+    REPO_LAYERED_REQUIRED_TESTS, repo_select_acceptance_tests, run_repo_acceptance_check,
+)
 
 
 class RepoAutomaticCheckTests(unittest.TestCase):
+    def test_layered_checks_require_every_route_even_without_labels(self):
+        for check_id, required in REPO_LAYERED_REQUIRED_TESTS.items():
+            catalog = {"tests": [{"name": name} for name in sorted(required)]}
+            self.assertEqual(set(repo_select_acceptance_tests(catalog, check_id)), required)
+            catalog["tests"].pop()
+            with self.assertRaisesRegex(ValueError, "required architecture tests are missing"):
+                repo_select_acceptance_tests(catalog, check_id)
+
+    def test_layered_required_routes_do_not_select_old_performance_contracts(self):
+        required = REPO_LAYERED_REQUIRED_TESTS["compute-routing"]
+        catalog = {"tests": [{"name": name} for name in sorted(required)] + [
+            {"name": "metaflux.memory-bandwidth.confirmation"},
+            {"name": "metaflux.compute-routing.extra"},
+        ]}
+        selected = repo_select_acceptance_tests(catalog, "compute-routing")
+        self.assertNotIn("metaflux.memory-bandwidth.confirmation", selected)
+        self.assertIn("metaflux.compute-routing.extra", selected)
+
     def test_project_plan_binds_all_acceptance_ids(self):
         root = Path(__file__).resolve().parents[3]
         for task in load_repo_plan(root)["repo_tasks"]:

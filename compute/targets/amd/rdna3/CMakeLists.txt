@@ -61,3 +61,5 @@ install(
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
   COMPONENT Runtime
 )
+
+add_subdirectory(worker)

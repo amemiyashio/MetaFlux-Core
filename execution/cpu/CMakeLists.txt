@@ -18,7 +18,7 @@ target_include_directories(
 )
 target_link_libraries(
   metaflux_execution_cpu
-  PUBLIC MetaFlux::BackendPluginApi MetaFlux::ComputeCpu
+  PUBLIC MetaFlux::BackendPluginApi
   PRIVATE ${CMAKE_DL_LIBS} Threads::Threads
 )
 metaflux_configure_target(metaflux_execution_cpu CXX)

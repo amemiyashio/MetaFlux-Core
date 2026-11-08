@@ -27,7 +27,7 @@ OperatorStatus CpuSpeculativeVerifier::execute(
 
   [[maybe_unused]] auto plan = SpeculativeVerifier::plan(desc, 16);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

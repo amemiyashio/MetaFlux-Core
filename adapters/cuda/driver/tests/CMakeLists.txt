@@ -181,3 +181,18 @@ set_tests_properties(
     RESOURCE_LOCK "metaflux-gfx1103"
     TIMEOUT 600
 )
+
+if(TARGET metaflux_adapter_cuda_driver_mode_fixture)
+  target_link_libraries(metaflux_adapter_cuda_driver_mode_fixture PRIVATE MetaFlux::ExecutionAmdKfdCore)
+endif()
+
+if(TARGET metaflux_adapter_cuda_driver_semantics_test)
+  target_link_libraries(metaflux_adapter_cuda_driver_semantics_test PRIVATE MetaFlux::ExecutionAmdKfdCore)
+endif()
+
+if(TARGET metaflux_kfd_driver_repair_bridge_test)
+  target_link_libraries(metaflux_kfd_driver_repair_bridge_test PRIVATE MetaFlux::ExecutionAmdKfdCore)
+endif()
+
+target_link_libraries(metaflux_adapter_cuda_driver_mode_fixture PRIVATE MetaFlux::ComputeAmdRdna3Native)
+target_link_libraries(metaflux_adapter_cuda_driver_semantics_test PRIVATE MetaFlux::ComputeAmdRdna3Native)

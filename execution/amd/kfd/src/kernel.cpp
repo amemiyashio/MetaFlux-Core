@@ -1,3 +1,4 @@
+#include "hsa_api.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
 
 #include <hsa/hsa.h>
@@ -8,6 +9,7 @@
 namespace metaflux::backend::amdgpu_rdna3_kfd_direct {
 
 struct KfdKernel::Impl {
+  ~Impl() { cleanup(); }
   hsa_executable_t executable{0};
   hsa_code_object_reader_t reader{0};
   std::uint64_t kernel_object = 0;
@@ -18,14 +20,10 @@ struct KfdKernel::Impl {
   bool valid = false;
 
   void cleanup() noexcept {
-    if (executable.handle != 0) {
-      hsa_executable_destroy(executable);
-      executable = {0};
-    }
-    if (reader.handle != 0) {
-      hsa_code_object_reader_destroy(reader);
-      reader = {0};
-    }
+    mf_kfd_code_object object{reader, executable};
+    mf_kfd_code_close(&kNativeHsaApi, &object);
+    reader = object.reader;
+    executable = object.executable;
     kernel_object = 0;
     group_segment_size = 0;
     private_segment_size = 0;
@@ -56,32 +54,11 @@ AmdgpuStatus KfdKernel::load_from_memory(
 
   hsa_agent_t agent{device.agent_handle()};
 
-  hsa_status_t  status = hsa_code_object_reader_create_from_memory(
-      code_object_data, size, &impl_->reader);
-  if (status != HSA_STATUS_SUCCESS) {
-    impl_->cleanup();
-    return AmdgpuStatus::ErrorKernelLoad;
-  }
-
-  status = hsa_executable_create_alt(
-      HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, nullptr, &impl_->executable);
-  if (status != HSA_STATUS_SUCCESS) {
-    impl_->cleanup();
-    return AmdgpuStatus::ErrorKernelLoad;
-  }
-
-  status = hsa_executable_load_agent_code_object(
-      impl_->executable, agent, impl_->reader, nullptr, nullptr);
-  if (status != HSA_STATUS_SUCCESS) {
-    impl_->cleanup();
-    return AmdgpuStatus::ErrorKernelLoad;
-  }
-
-  status = hsa_executable_freeze(impl_->executable, nullptr);
-  if (status != HSA_STATUS_SUCCESS) {
-    impl_->cleanup();
-    return AmdgpuStatus::ErrorKernelLoad;
-  }
+  mf_kfd_code_object object{};
+  hsa_status_t status = mf_kfd_code_open(&kNativeHsaApi, agent, code_object_data, size, &object);
+  if (status != HSA_STATUS_SUCCESS) return AmdgpuStatus::ErrorKernelLoad;
+  impl_->reader = object.reader;
+  impl_->executable = object.executable;
 
   // Lookup kernel symbol: try ".kd" descriptor name first, then plain name
   hsa_executable_symbol_t symbol{0};

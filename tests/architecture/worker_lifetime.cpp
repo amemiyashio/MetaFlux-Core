@@ -1,3 +1,4 @@
+#include "metaflux/compiler/kernel_ir.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
@@ -5,7 +6,7 @@
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
-#include "amdgpu_rdna3_kfd_direct_execution.hpp"
+#include "metaflux/compute/amd/rdna3/worker.hpp"
 #include "test_kernel_fixture.hpp"
 
 #include <atomic>
@@ -286,7 +287,7 @@ static void test_memory_pool_registration_lifecycle(KfdDevice& dev, KfdMemoryPoo
 static void test_daemon_concurrent_eviction_deadlock_prevention() {
   std::printf("[TEST 6] Real daemon concurrent multi-queue eviction (>64 cache entries) stress test...\n");
 
-  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  auto route = metaflux::compute::amd_rdna3::global_execution_route();
   MF_CHECK(route != nullptr);
   if (!route->ready()) {
     std::printf("  [SKIP] Route not ready\n");
@@ -296,7 +297,7 @@ static void test_daemon_concurrent_eviction_deadlock_prevention() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module = route->prepare(kernel_desc, 0, diag);
+  auto module = route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module != nullptr);
 
   const std::size_t num_buffers = 80;
@@ -319,7 +320,7 @@ static void test_daemon_concurrent_eviction_deadlock_prevention() {
       for (int i = 0; i < dispatches_per_thread; ++i) {
         const std::size_t buf_idx = static_cast<std::size_t>(t * dispatches_per_thread + i);
         const std::uint32_t fill_val = static_cast<std::uint32_t>(0xABCD0000U + buf_idx);
-        metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+        metaflux::compute::amd_rdna3::LaunchBuffer launch_buf{};
         launch_buf.bytes = reinterpret_cast<std::byte*>(host_buffers[buf_idx].data());
         launch_buf.size_bytes = buffer_bytes;
         launch_buf.writable = true;
@@ -355,7 +356,7 @@ static void test_daemon_concurrent_eviction_deadlock_prevention() {
 static void test_daemon_mapping_eviction_window_prevention() {
   std::printf("[TEST 7] Daemon mapping lifetime guarantee: forced pause after preparation, concurrent eviction of >64 buffers...\n");
 
-  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  auto route = metaflux::compute::amd_rdna3::global_execution_route();
   MF_CHECK(route != nullptr);
   if (!route->ready()) {
     std::printf("  [SKIP] Route not ready\n");
@@ -365,7 +366,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module = route->prepare(kernel_desc, 0, diag);
+  auto module = route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module != nullptr);
 
   const std::size_t buffer_elements = 1024;
@@ -398,7 +399,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
 
   // Thread 1: launches buffer_a, will hit the pre-launch hook and pause
   std::thread th1([&]() {
-    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+    metaflux::compute::amd_rdna3::LaunchBuffer launch_buf{};
     launch_buf.bytes = reinterpret_cast<std::byte*>(buffer_a.data());
     launch_buf.size_bytes = buffer_bytes;
     launch_buf.writable = true;
@@ -419,7 +420,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
 
   // Thread 2 runs 80 distinct launches, overflowing the 64-entry cache and forcing evictions
   for (std::size_t i = 0; i < num_evict_buffers; ++i) {
-    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer evict_buf{};
+    metaflux::compute::amd_rdna3::LaunchBuffer evict_buf{};
     evict_buf.bytes = reinterpret_cast<std::byte*>(evict_buffers[i].data());
     evict_buf.size_bytes = buffer_bytes;
     evict_buf.writable = true;
@@ -445,7 +446,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
 static void test_daemon_timeout_mapping_lifecycle() {
   std::printf("[TEST 8] Daemon timeout mapping lifecycle: repeated timeout, in-flight protection, rejection, and recovery...\n");
 
-  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  auto route = metaflux::compute::amd_rdna3::global_execution_route();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
@@ -454,7 +455,7 @@ static void test_daemon_timeout_mapping_lifecycle() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module = route->prepare(kernel_desc, 0, diag);
+  auto module = route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module != nullptr);
 
   const std::size_t buffer_elements = 1024;
@@ -462,7 +463,7 @@ static void test_daemon_timeout_mapping_lifecycle() {
 
   for (std::uint32_t iter = 0; iter < 3U; ++iter) {
     std::vector<std::uint32_t> buf(buffer_elements, 0);
-    metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+    metaflux::compute::amd_rdna3::LaunchBuffer launch_buf{};
     launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
     launch_buf.size_bytes = buffer_bytes;
     launch_buf.writable = true;
@@ -545,7 +546,7 @@ static void test_daemon_timeout_mapping_lifecycle() {
 
 static void test_daemon_controlled_gate_and_concurrent_teardown() {
   std::printf("[TEST 9] Daemon teardown with in-flight controlled gate and verified completion...\n");
-  auto route = metaflux::service::global_amdgpu_rdna3_kfd_direct_execution_route();
+  auto route = metaflux::compute::amd_rdna3::global_execution_route();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
@@ -558,13 +559,13 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module = route->prepare(kernel_desc, 0, diag);
+  auto module = route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module != nullptr);
 
   const std::size_t buffer_elements = 1024;
   const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
   std::vector<std::uint32_t> buf(buffer_elements, 0);
-  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+  metaflux::compute::amd_rdna3::LaunchBuffer launch_buf{};
   launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
   launch_buf.size_bytes = buffer_bytes;
   launch_buf.writable = true;
@@ -605,7 +606,7 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
 static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   std::printf("[TEST 10] Daemon route destruction with gate blocked: verify deferred reclamation...\n");
 
-  auto route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
@@ -618,13 +619,13 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module = route->prepare(kernel_desc, 0, diag);
+  auto module = route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module != nullptr);
 
   const std::size_t buffer_elements = 1024;
   const std::size_t buffer_bytes = buffer_elements * sizeof(std::uint32_t);
   std::vector<std::uint32_t> buf(buffer_elements, 0);
-  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer launch_buf{};
+  metaflux::compute::amd_rdna3::LaunchBuffer launch_buf{};
   launch_buf.bytes = reinterpret_cast<std::byte*>(buf.data());
   launch_buf.size_bytes = buffer_bytes;
   launch_buf.writable = true;
@@ -648,7 +649,7 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   route.reset();
 
   // 4. Verify route was deferred and NOT prematurely reclaimed
-  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() >= 1);
+  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() >= 1);
 
   // 5. Release gate fence: GPU CP clears barrier and completes the kernel
   gate_fence.reset(0);
@@ -656,16 +657,16 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   MF_CHECK(launch_fence->read_value() == 0);
 
   // 6. Now that GPU is quiescent, drain deferred reclamation
-  bool drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  bool drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
   MF_CHECK(drained);
-  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 0);
+  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 0);
 
   // 7. Verify subsequent route creation and launch succeeds cleanly
-  auto next_route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto next_route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
   MF_CHECK(next_route != nullptr);
   MF_CHECK(next_route->ready());
 
-  auto next_module = next_route->prepare(kernel_desc, 0, diag);
+  auto next_module = next_route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(next_module != nullptr);
 
   std::string next_diag;
@@ -682,7 +683,7 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   std::printf("[TEST 11] Multi-state deferred route reclamation: partial completion, retention of in-flight states, and memory lifetime...\n");
 
   // Route A
-  auto route_a = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto route_a = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
   MF_CHECK(route_a != nullptr && route_a->ready());
   route_a->set_test_forced_queue_idx(0);
   metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_a(route_a->test_pool());
@@ -690,7 +691,7 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   route_a->set_test_gate_fence(&gate_fence_a);
 
   // Route B
-  auto route_b = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto route_b = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
   MF_CHECK(route_b != nullptr && route_b->ready());
   route_b->set_test_forced_queue_idx(0);
   metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_b(route_b->test_pool());
@@ -700,21 +701,21 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
   kernel_desc.name = "fill_u32";
-  auto module_a = route_a->prepare(kernel_desc, 0, diag);
-  auto module_b = route_b->prepare(kernel_desc, 0, diag);
+  auto module_a = route_a->prepare(kernel_desc.name, 0, diag);
+  auto module_b = route_b->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(module_a != nullptr && module_b != nullptr);
 
   const std::size_t n_elems = 1024;
   std::vector<std::uint32_t> buf_a(n_elems, 0);
   std::vector<std::uint32_t> buf_b(n_elems, 0);
 
-  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer lbuf_a{};
+  metaflux::compute::amd_rdna3::LaunchBuffer lbuf_a{};
   lbuf_a.bytes = reinterpret_cast<std::byte*>(buf_a.data());
   lbuf_a.size_bytes = n_elems * sizeof(std::uint32_t);
   lbuf_a.writable = true;
   lbuf_a.gpu_va = 0;
 
-  metaflux::service::AmdgpuRdna3KfdDirectLaunchBuffer lbuf_b{};
+  metaflux::compute::amd_rdna3::LaunchBuffer lbuf_b{};
   lbuf_b.bytes = reinterpret_cast<std::byte*>(buf_b.data());
   lbuf_b.size_bytes = n_elems * sizeof(std::uint32_t);
   lbuf_b.writable = true;
@@ -744,7 +745,7 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   route_b.reset();
 
   // Both should be deferred
-  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() >= 2);
+  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() >= 2);
 
   // Release gate fence A ONLY. Gate fence B remains blocked!
   gate_fence_a.reset(0);
@@ -753,9 +754,9 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   MF_CHECK(fence_b->read_value() != 0);
 
   // Drain deferred reclamation: Route A should drain and reclaim, Route B must remain retained!
-  bool all_drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  bool all_drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
   MF_CHECK(!all_drained); // Not all drained because Route B is in-flight
-  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 1);
+  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 1);
 
   // Route B resources and fence remain valid and non-zero
   MF_CHECK(fence_b->read_value() != 0);
@@ -766,14 +767,14 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   MF_CHECK(fence_b->read_value() == 0);
 
   // Drain again: now everything should drain cleanly
-  all_drained = metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::drain_deferred_reclamation();
+  all_drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
   MF_CHECK(all_drained);
-  MF_CHECK(metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute::test_deferred_route_count() == 0);
+  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 0);
 
   // Subsequent clean execution
-  auto next_route = std::make_unique<metaflux::service::AmdgpuRdna3KfdDirectExecutionRoute>();
+  auto next_route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
   MF_CHECK(next_route != nullptr && next_route->ready());
-  auto next_module = next_route->prepare(kernel_desc, 0, diag);
+  auto next_module = next_route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(next_module != nullptr);
   std::string next_diag;
   bool next_ok = next_route->launch(*next_module, std::span(&lbuf_a, 1), 0xFEEDFACEU,

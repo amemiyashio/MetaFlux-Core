@@ -1,3 +1,4 @@
+#include "hsa_api.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
 
 #include <hsa/hsa.h>
@@ -97,6 +98,7 @@ KfdBuffer& KfdBuffer::operator=(KfdBuffer&& other) noexcept {
 }
 
 struct KfdMemoryPool::Impl {
+  ~Impl() { if (kernarg_ring_base != nullptr) hsa_memory_free(kernarg_ring_base); }
   static constexpr std::size_t KERNARG_RING_SIZE = 1024 * 1024; // 1 MB ring buffer
   hsa_agent_t gpu_agent{0};
   hsa_region_t host_region{0};
@@ -124,32 +126,13 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
   impl_->gpu_id = device.info().gpu_id;
 
   // Discover host (fine-grained), gpu (coarse-grained), and kernarg memory regions
-  hsa_agent_iterate_regions(impl_->gpu_agent, [](hsa_region_t region, void* data) -> hsa_status_t {
-    auto* self = static_cast<KfdMemoryPool::Impl*>(data);
-    hsa_region_segment_t segment;
-    hsa_region_get_info(region, HSA_REGION_INFO_SEGMENT, &segment);
-    bool alloc_allowed = false;
-    hsa_region_get_info(region, HSA_REGION_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed);
-    uint32_t flags = 0;
-    hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &flags);
-
-    if (alloc_allowed && segment == HSA_REGION_SEGMENT_GLOBAL) {
-      if ((flags & HSA_REGION_GLOBAL_FLAG_KERNARG) && self->kernarg_region.handle == 0) {
-        self->kernarg_region = region;
-      }
-      if (flags & HSA_REGION_GLOBAL_FLAG_FINE_GRAINED) {
-        if (self->host_region.handle == 0) {
-          self->host_region = region;
-        }
-      }
-      if (flags & HSA_REGION_GLOBAL_FLAG_COARSE_GRAINED) {
-        if (self->gpu_region.handle == 0) {
-          self->gpu_region = region;
-        }
-      }
-    }
-    return HSA_STATUS_SUCCESS;
-  }, impl_.get());
+  mf_kfd_regions regions{};
+  if (mf_kfd_find_regions(&kNativeHsaApi, impl_->gpu_agent, &regions) != HSA_STATUS_SUCCESS) {
+    return AmdgpuStatus::ErrorAllocMemory;
+  }
+  impl_->host_region = regions.fine;
+  impl_->gpu_region = regions.coarse;
+  impl_->kernarg_region = regions.kernarg;
 
   if (impl_->gpu_region.handle == 0) {
     impl_->gpu_region = impl_->host_region;
@@ -166,7 +149,7 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
   hsa_region_t k_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
   if (k_region.handle != 0) {
     void* ring_ptr = nullptr;
-    if (hsa_memory_allocate(k_region, Impl::KERNARG_RING_SIZE, &ring_ptr) == HSA_STATUS_SUCCESS && ring_ptr) {
+    if (mf_kfd_allocate(&kNativeHsaApi, k_region, Impl::KERNARG_RING_SIZE, 0, &ring_ptr) == HSA_STATUS_SUCCESS && ring_ptr) {
       impl_->kernarg_ring_base = ring_ptr;
       impl_->kernarg_ring_gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ring_ptr));
       impl_->kernarg_ring_head.store(0, std::memory_order_relaxed);
@@ -208,7 +191,7 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
   }
 
   void* ptr = nullptr;
-  hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
+  hsa_status_t status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return nullptr;
   }
@@ -259,7 +242,7 @@ KernargAllocation KfdMemoryPool::allocate_kernarg_raw(std::size_t size) noexcept
   if (target_region.handle == 0) return {};
 
   void* ptr = nullptr;
-  hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
+  hsa_status_t status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return {};
   }
@@ -286,7 +269,7 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_kernarg(std::size_t size) {
   if (target_region.handle == 0) return nullptr;
 
   void* ptr = nullptr;
-  hsa_status_t status = hsa_memory_allocate(target_region, size, &ptr);
+  hsa_status_t status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return nullptr;
   }

@@ -28,7 +28,7 @@ OperatorStatus Rdna3SpeculativeVerifier::execute(
   // Plan verification dispatch
   [[maybe_unused]] auto plan = SpeculativeVerifier::plan(desc, 24);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3SpeculativeVerifier::get_speculative_verify_kernel_source() {

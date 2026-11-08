@@ -27,7 +27,7 @@ OperatorStatus Rdna3DirectToKvExecutor::execute(
 
   [[maybe_unused]] auto plan = DirectToKvPipeline::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DirectToKvExecutor::get_direct_to_kv_kernel_source() {

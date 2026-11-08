@@ -13,8 +13,12 @@ class RepoClientSelectionProbeTests(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(__file__).resolve().parents[3]
-        adapter = root / ("adapters/ggml" if (root / "adapters").is_dir() else "plugins/compat/llama_cpp")
-        bridge = root / ("execution/amd/kfd/bridge/include" if (root / "execution").is_dir() else "plugins/compat/cuda/abi/driver/src")
+        adapter = root / ("adapters/ggml" if (root / "adapters/ggml/src/metaflux_matmul.h").is_file() else "plugins/compat/llama_cpp")
+        bridge = root / ("execution/amd/kfd/bridge/include" if (root / "execution/amd/kfd/bridge/include/kfd_driver_bridge.h").is_file() else "plugins/compat/cuda/abi/driver/src")
+        queue = root / "execution/amd/kfd/bridge/src/dispatch_queue.c"
+        if not queue.is_file():
+            queue = adapter / "src/metaflux_queue.c"
+        queue_include = bridge if (bridge / "metaflux_queue.h").is_file() else adapter / "src"
         directory = Path(cls.directory.name)
         source = directory / "probe.c"
         source.write_text(r'''
@@ -45,9 +49,9 @@ int main(void) {
 }
 ''')
         cls.binary = directory / "probe"
-        result = subprocess.run(["cc", "-std=c17", "-I" + str(adapter / "src"),
+        result = subprocess.run(["cc", "-std=c17", "-I" + str(queue_include),
             "-I" + str(bridge), str(source),
-            str(adapter / "src/metaflux_queue.c"), "-o", str(cls.binary)],
+            str(queue), "-o", str(cls.binary)],
             capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)

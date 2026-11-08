@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "native_symbols.h"
+#include "metaflux/compute/amd/rdna3/dispatch.h"
+
 #include "managed-renames.h"
 
 #define METAFLUX_CUDA_ABI_INTERNAL 1
@@ -6720,142 +6723,42 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   if (result == CUDA_SUCCESS) {
     const char* k_name = mf_function_names[function_index];
     if (mf_kfd_bridge_is_active() && k_name != (const char*)0 && k_name[0] != '\0') {
-      /* 1. Specialized GEMM / GEMV Routing */
-      if ((strstr(k_name, "gemm") != (char*)0 || strstr(k_name, "matmul") != (char*)0 ||
-           strstr(k_name, "linear") != (char*)0 || strstr(k_name, "addmm") != (char*)0) &&
-          kernel_parameters != (void**)0 && kernel_parameters[0] != (void*)0 &&
-          kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t dest = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-        uint64_t left = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-        uint64_t right = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-        uint32_t m_val = kernel_parameters[6] != (void*)0 ? *(const uint32_t*)kernel_parameters[6] : (grid_y > 0 ? grid_y * 128U : 128U);
-        uint32_t n_val = kernel_parameters[7] != (void*)0 ? *(const uint32_t*)kernel_parameters[7] : (grid_x > 0 ? grid_x * 128U : 128U);
-        uint32_t k_val = kernel_parameters[8] != (void*)0 ? *(const uint32_t*)kernel_parameters[8] : n_val;
-
-        if (m_val <= 4U) {
-          uint64_t gemv_kobj = mf_kfd_bridge_get_kernel_object("gemv_split_k");
-          if (gemv_kobj != 0) {
-            struct {
-              uint64_t c;
-              uint64_t a;
-              uint64_t b;
-              uint32_t n;
-              uint32_t k;
-              uint32_t split_k;
-            } gemv_args;
-            gemv_args.c = dest;
-            gemv_args.a = left;
-            gemv_args.b = right;
-            gemv_args.n = n_val;
-            gemv_args.k = k_val;
-            gemv_args.split_k = 1U;
-            uint32_t gx = ((n_val + 255U) / 256U) * 256U;
-            (void)mf_kfd_bridge_launch_kernel(
-                gemv_kobj,
-                &gemv_args, sizeof(gemv_args),
-                gx, 1U, 1U,
-                256U, 1U, 1U,
-                mf_kfd_bridge_get_kernel_group_segment_size("gemv_split_k"), 0);
-            mf_cuda_queue_unlock();
-            return CUDA_SUCCESS;
-          }
-        } else {
-          uint64_t wmma_kobj = mf_kfd_bridge_get_kernel_object("gemm_wmma_128");
-          if (wmma_kobj != 0) {
-            struct {
-              uint64_t c;
-              uint64_t a;
-              uint64_t b;
-              uint32_t m;
-              uint32_t n;
-              uint32_t k;
-            } gemm_args;
-            gemm_args.c = dest;
-            gemm_args.a = left;
-            gemm_args.b = right;
-            gemm_args.m = m_val;
-            gemm_args.n = n_val;
-            gemm_args.k = k_val;
-            uint32_t gx = ((n_val + 127U) / 128U) * 256U;
-            uint32_t gy = (m_val + 127U) / 128U;
-            if (gy == 0) gy = 1U;
-            (void)mf_kfd_bridge_launch_kernel(
-                wmma_kobj,
-                &gemm_args, sizeof(gemm_args),
-                gx, gy, 1U,
-                256U, 1U, 1U,
-                mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_128"), 0);
-            mf_cuda_queue_unlock();
-            return CUDA_SUCCESS;
-          }
+      mf_compute_native_request native_request={0};
+      native_request.symbol=mf_cuda_native_symbol(k_name);
+      const int native_math = strstr(k_name,"gemm") || strstr(k_name,"matmul") ||
+          strstr(k_name,"linear") || strstr(k_name,"addmm") || strstr(k_name,"rmsnorm") ||
+          strstr(k_name,"elementwise") || !strcmp(k_name,"add_f32") || !strcmp(k_name,"mul_f32") ||
+          !strcmp(k_name,"add_f16") || !strcmp(k_name,"mul_f16");
+      if (native_math && kernel_parameters[0] && kernel_parameters[1] && kernel_parameters[2]) {
+        native_request.c=mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
+        native_request.a=mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
+        native_request.b=mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
+        if (strstr(k_name,"gemm") || strstr(k_name,"matmul") || strstr(k_name,"linear") || strstr(k_name,"addmm")) {
+          native_request.kind=MF_COMPUTE_NATIVE_GEMM;
+          native_request.m=kernel_parameters[6] ? *(const uint32_t*)kernel_parameters[6] : grid_y*128U;
+          native_request.n=kernel_parameters[7] ? *(const uint32_t*)kernel_parameters[7] : grid_x*128U;
+          native_request.k=kernel_parameters[8] ? *(const uint32_t*)kernel_parameters[8] : native_request.n;
+        } else if (strstr(k_name,"rmsnorm")) {
+          native_request.kind=MF_COMPUTE_NATIVE_NORM;
+          native_request.hidden=kernel_parameters[4] ? *(const uint32_t*)kernel_parameters[4] : 4096U;
+          native_request.eps=kernel_parameters[5] ? *(const float*)kernel_parameters[5] : 1e-5f;
+          native_request.rows=kernel_parameters[8] ? *(const uint32_t*)kernel_parameters[8] : 1U;
+        } else if (strstr(k_name,"elementwise") || !strcmp(k_name,"add_f32") || !strcmp(k_name,"mul_f32") ||
+                   !strcmp(k_name,"add_f16") || !strcmp(k_name,"mul_f16")) {
+          native_request.kind=MF_COMPUTE_NATIVE_BINARY;
+          native_request.elements=kernel_parameters[3] ? *(const uint32_t*)kernel_parameters[3] : grid_x*block_x;
         }
       }
-
-      /* 2. Specialized RMSNorm Routing */
-      if (strstr(k_name, "rmsnorm") != (char*)0 && kernel_parameters != (void**)0 &&
-          kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t rms_kobj = mf_kfd_bridge_get_kernel_object(k_name);
-        if (rms_kobj != 0) {
-          struct {
-            uint64_t y;
-            uint64_t x;
-            uint64_t gamma;
-            uint32_t rows;
-            uint32_t hidden;
-            float eps;
-          } rms_args;
-          rms_args.y = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-          rms_args.x = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-          rms_args.gamma = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-          rms_args.hidden = kernel_parameters[4] != (void*)0 ? *(const uint32_t*)kernel_parameters[4] : 4096U;
-          rms_args.eps = kernel_parameters[5] != (void*)0 ? *(const float*)kernel_parameters[5] : 1e-5f;
-          rms_args.rows = kernel_parameters[8] != (void*)0 ? *(const uint32_t*)kernel_parameters[8] : 1U;
-          uint32_t gx = rms_args.rows * 256U;
-          if (gx == 0) gx = 256U;
-          (void)mf_kfd_bridge_launch_kernel(
-              rms_kobj,
-              &rms_args, sizeof(rms_args),
-              gx, 1U, 1U,
-              256U, 1U, 1U,
-              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
+      if (native_request.kind!=MF_COMPUTE_NATIVE_NONE) {
+        const mf_compute_submission submitted=mf_compute_submit_native(&native_request);
+        if (submitted!=MF_COMPUTE_SUBMIT_UNSUPPORTED) {
           mf_cuda_queue_unlock();
-          return CUDA_SUCCESS;
-        }
-      }
-
-      /* 3. Specialized Elementwise Add / Mul Routing */
-      if ((strstr(k_name, "elementwise") != (char*)0 ||
-           strcmp(k_name, "add_f32") == 0 || strcmp(k_name, "mul_f32") == 0 ||
-           strcmp(k_name, "add_f16") == 0 || strcmp(k_name, "mul_f16") == 0) &&
-          kernel_parameters != (void**)0 && kernel_parameters[0] != (void*)0 &&
-          kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t elt_kobj = mf_kfd_bridge_get_kernel_object(k_name);
-        if (elt_kobj != 0) {
-          struct {
-            uint64_t c;
-            uint64_t a;
-            uint64_t b;
-            uint32_t n;
-          } elt_args;
-          elt_args.c = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-          elt_args.a = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-          elt_args.b = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-          elt_args.n = kernel_parameters[3] != (void*)0 ? *(const uint32_t*)kernel_parameters[3] : (grid_x * block_x);
-          uint32_t gx = ((elt_args.n / 4U + 255U) / 256U) * 256U;
-          if (gx == 0) gx = 256U;
-          (void)mf_kfd_bridge_launch_kernel(
-              elt_kobj,
-              &elt_args, sizeof(elt_args),
-              gx, 1U, 1U,
-              256U, 1U, 1U,
-              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
-          mf_cuda_queue_unlock();
-          return CUDA_SUCCESS;
+          return submitted==MF_COMPUTE_SUBMITTED ? CUDA_SUCCESS : CUDA_ERROR_LAUNCH_FAILED;
         }
       }
 
       /* 4. Generic Kernel Dispatch */
-      const uint64_t kfd_kobj = mf_kfd_bridge_get_kernel_object(k_name);
+      const uint64_t kfd_kobj = mf_kfd_bridge_get_kernel_object(mf_cuda_native_symbol(k_name));
       if (kfd_kobj != 0) {
         uint64_t karg_buf[64] = {0};
         size_t karg_pos = 0;
@@ -6871,7 +6774,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             karg_buf[karg_pos++] = scalar_val;
           }
         }
-        (void)mf_kfd_bridge_launch_kernel(
+        const uint64_t native_ticket=mf_kfd_bridge_launch_kernel(
             kfd_kobj,
             karg_buf, karg_pos * sizeof(uint64_t),
             grid_x, grid_y, grid_z,
@@ -6879,7 +6782,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             shared_memory_bytes,
             0);
         mf_cuda_queue_unlock();
-        return CUDA_SUCCESS;
+        return native_ticket ? CUDA_SUCCESS : CUDA_ERROR_LAUNCH_FAILED;
       }
     }
     if (mf_cuda_entry_trace_enabled() != 0 &&

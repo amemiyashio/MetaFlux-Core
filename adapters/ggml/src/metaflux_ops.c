@@ -1,3 +1,4 @@
+#include "metaflux/compute/amd/rdna3/dispatch.h"
 /* Rotation, gated-linear-unit and attention dispatch for the MetaFlux ggml
  * backend.
  *
@@ -116,22 +117,6 @@ static bool mf_rope_shape(const struct ggml_tensor * node, uint32_t * rows, uint
 
 /* The table the reference's own rotation uses: theta starts at the position and is
  * multiplied by freq_base^(-2/n_dims) after every pair. */
-static void mf_build_rope_table(float * table, uint32_t n_tokens, uint32_t n_dims,
-                                const int32_t * positions, float freq_base, float freq_scale,
-                                float attn_factor) {
-    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
-    const uint32_t pairs = n_dims / 2U;
-    for (uint32_t token = 0; token < n_tokens; ++token) {
-        float theta = (float) positions[token];
-        for (uint32_t j = 0; j < pairs; ++j) {
-            const float theta_interp = freq_scale * theta;
-            table[(size_t) token * n_dims + 2U * j] = cosf(theta_interp) * attn_factor;
-            table[(size_t) token * n_dims + 2U * j + 1U] = sinf(theta_interp) * attn_factor;
-            theta *= theta_scale;
-        }
-    }
-}
-
 static bool mf_rope_dispatch(struct ggml_tensor * node) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
@@ -149,57 +134,13 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
           (const char *) x->data + rotated_bytes <= (const char *) node->data)) {
         return false;
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("rope_neox_f32");
-    if (kernel == 0) {
-        return false;
-    }
-    static float * table_cpu;
-    static uint64_t table_va;
-    static size_t table_capacity;
-    const size_t needed = (size_t) n_tokens * n_dims * sizeof(float);
-    if (table_cpu == NULL || table_capacity < needed) {
-        if (table_cpu != NULL) {
-            mf_kfd_bridge_free(table_cpu, table_capacity);
-            table_cpu = NULL;
-            table_capacity = 0;
-        }
-        size_t alloc_needed = needed;
-        const size_t min_table = 512U * 128U * sizeof(float);
-        if (alloc_needed < min_table) {
-            alloc_needed = min_table;
-        }
-        if (mf_kfd_bridge_alloc(alloc_needed, (void **) &table_cpu, &table_va) != 0) {
-            return false;
-        }
-        table_capacity = alloc_needed;
-    }
-    mf_build_rope_table(table_cpu, n_tokens, n_dims, (const int32_t *) node->src[1]->data, freq_base,
-                        freq_scale, attn_factor);
-
-    uint64_t dst_va = 0, src_va = 0;
-    if (!mf_tensor_address(node, &dst_va) || !mf_tensor_address(node->src[0], &src_va)) {
-        return false;
-    }
-    struct {
-        uint64_t dst;
-        uint64_t src;
-        uint64_t table;
-        uint32_t rows;
-        uint32_t n_head;
-        uint32_t head_dim;
-        uint32_t n_dims;
-    } args;
-    memset(&args, 0, sizeof(args));
-    args.dst = dst_va;
-    args.src = src_va;
-    args.table = table_va;
-    args.rows = rows;
-    args.n_head = n_head;
-    args.head_dim = (uint32_t) node->ne[0];
-    args.n_dims = n_dims;
-    const uint32_t work = rows * (n_dims / 2U);
-    const uint32_t groups = (work + 255U) / 256U;
-    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
+    mf_compute_rope_request request={0};
+    request.rows=rows; request.n_head=n_head; request.head_dim=(uint32_t)node->ne[0];
+    request.n_dims=n_dims; request.n_tokens=n_tokens;
+    request.positions=(const int32_t *)node->src[1]->data;
+    request.freq_base=freq_base; request.freq_scale=freq_scale; request.attn_factor=attn_factor;
+    if (!mf_tensor_address(node,&request.dst) || !mf_tensor_address(x,&request.src)) return false;
+    return mf_compute_rope(&request);
 }
 
 /* ------------------------------------------------------- gated linear unit */
@@ -251,30 +192,11 @@ static bool mf_glu_dispatch(struct ggml_tensor * node) {
     if (!mf_glu_shape(node, &elements) || elements == 0 || !mf_glu_ranges_ok(node)) {
         return false;
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("glu_silu_mul_f32");
-    if (kernel == 0) {
-        return false;
-    }
-    uint64_t c = 0, a = 0, b = 0;
-    const size_t bytes = (size_t) elements * sizeof(float);
-    if (!mf_tensor_address(node, &c) || !mf_tensor_address(node->src[0], &a) ||
-        !mf_tensor_address(node->src[1], &b)) {
-        return false;
-    }
-    struct {
-        uint64_t c;
-        uint64_t a;
-        uint64_t b;
-        uint32_t n;
-        uint32_t pad;
-    } args;
-    memset(&args, 0, sizeof(args));
-    args.c = c;
-    args.a = a;
-    args.b = b;
-    args.n = elements;
-    const uint32_t groups = (elements + 255U) / 256U;
-    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
+    mf_compute_binary_request request={0};
+    request.n=elements;
+    if (!mf_tensor_address(node,&request.c) || !mf_tensor_address(node->src[0],&request.a) ||
+        !mf_tensor_address(node->src[1],&request.b)) return false;
+    return mf_compute_binary(MF_COMPUTE_GLU_F32,&request);
 }
 
 /* -------------------------------------------------------------- attention */
@@ -347,10 +269,6 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
         node->data == NULL || (node->src[3] != NULL && node->src[3]->data == NULL)) {
         return false;
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("flash_attn_f32");
-    if (kernel == 0) {
-        return false;
-    }
     const struct ggml_tensor * q = node->src[0];
     const struct ggml_tensor * k = node->src[1];
     const struct ggml_tensor * v = node->src[2];
@@ -363,27 +281,7 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
         (mask != NULL && !mf_tensor_address(mask, &mask_va))) {
         return false;
     }
-    struct {
-        uint64_t out;
-        uint64_t q;
-        uint64_t k;
-        uint64_t v;
-        uint64_t mask;
-        uint32_t dv;
-        uint32_t n_kv;
-        uint32_t n_head;
-        uint32_t n_head_kv;
-        uint32_t n_q;
-        float scale;
-        uint32_t q_st_t;
-        uint32_t q_st_h;
-        uint32_t kv_st_k;
-        uint32_t kv_st_g;
-        uint32_t mask_st_t;
-        uint32_t out_st_h;
-        uint32_t out_st_t;
-        uint32_t mask_pass;
-    } args;
+    mf_compute_attention_request args;
     memset(&args, 0, sizeof(args));
     args.out = out_va;
     args.q = q_va;
@@ -404,14 +302,11 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     args.out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args.out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
     args.mask_pass = mask_pass;
-    const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32");
     g_attn_hash_k_before = mf_hash_bytes(k->data, ggml_nbytes(k));
     g_attn_hash_v_before = mf_hash_bytes(v->data, ggml_nbytes(v));
     g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
-    const bool launched = mf_queue_launch(kernel, &args, sizeof(args), n_q * n_head * 256U, 1U, 1U, 256U,
-                                          1U, 1U, lds);
+    const bool launched = mf_compute_attention(&args);
     if (launched) {
-        mf_queue_flush();
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
     }
     return launched;

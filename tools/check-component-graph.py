@@ -33,10 +33,13 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     # Application-side plugins (C17 closure).
     "passthrough-helper": set(),
     "compute-kernels": set(),
-    "execution-host": {"compute-kernels"},
+    "execution-host": {"execution-host", "compute-kernels"},
+    "compute-dispatch": {"operator-contract", "execution-host"},
+    "compute-worker": {"client-protocol", "backend-runtime", "compute-kernels"},
+    "execution-worker": {"backend-plugin-api", "backend-runtime"},
     "application-host": {
         "client-protocol", "client-fastpath", "passthrough-helper",
-        "transport-client", "operator-contract", "execution-host",
+        "transport-client", "operator-contract", "execution-host", "compute-dispatch",
     },
     "compat-provider": {
         "client-protocol",
@@ -55,12 +58,14 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     # Worker-side plugins.
     "operator-target": {"operator-core", "backend-plugin-api", "compute-kernels"},
     "backend-compiler": {"compiler-core", "backend-runtime"},
-    "backend-runtime": {"backend-plugin-api", "operator-target"},
+    "backend-runtime": {"backend-plugin-api", "operator-target", "execution-host"},
     "pci-presentation": set(),
     # A v0.x daemon may embed the local worker. It consumes the canonical C17
     # queue implementation and enabled ecosystem frontends on the worker side;
     # neither dependency permits an application-side edge back to the daemon.
     "daemon": {
+        "compute-worker",
+        "execution-worker",
         "compute-kernels",
         "client-fastpath",
         "runtime-core",
@@ -82,6 +87,7 @@ CLIENT_SIDE_ROLES = {
     "compat-provider",
     "application-host",
     "execution-host",
+    "compute-dispatch",
     "management-provider",
     "passthrough-helper",
     "transport-client",

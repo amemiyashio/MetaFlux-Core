@@ -27,7 +27,7 @@ OperatorStatus Rdna3FlashAttentionExecutor::execute(
   [[maybe_unused]] uint32_t num_tiles_q = (desc.seq_len_q + kBr - 1) / kBr;
   [[maybe_unused]] uint32_t num_tiles_kv = (desc.seq_len_kv + kBc - 1) / kBc;
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3FlashAttentionExecutor::get_flash_attention_kernel_source() {

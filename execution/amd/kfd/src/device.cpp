@@ -1,3 +1,4 @@
+#include "hsa_api.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
 
 #include <hsa/hsa.h>
@@ -153,15 +154,7 @@ AmdgpuStatus KfdDevice::initialize(std::uint32_t target_gpu_id) {
 
   // 2. Discover GPU Agent
   hsa_agent_t found_agent{0};
-  hsa_iterate_agents([](hsa_agent_t agent, void* data) -> hsa_status_t {
-    hsa_device_type_t dev_type;
-    hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type);
-    if (dev_type == HSA_DEVICE_TYPE_GPU) {
-      *static_cast<hsa_agent_t*>(data) = agent;
-      return HSA_STATUS_INFO_BREAK;
-    }
-    return HSA_STATUS_SUCCESS;
-  }, &found_agent);
+  (void)mf_kfd_find_gpu(&kNativeHsaApi, &found_agent);
 
   if (found_agent.handle == 0) {
     shutdown();

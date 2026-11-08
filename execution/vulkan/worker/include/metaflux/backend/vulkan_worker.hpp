@@ -1,7 +1,7 @@
-#ifndef METAFLUX_SERVICE_VULKAN_EXECUTION_HPP
-#define METAFLUX_SERVICE_VULKAN_EXECUTION_HPP
+#ifndef METAFLUX_BACKEND_VULKAN_WORKER_HPP
+#define METAFLUX_BACKEND_VULKAN_WORKER_HPP
 
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/backend/vulkan_program.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-namespace metaflux::service {
+namespace metaflux::backend::vulkan {
 
 // One routed compute kernel: the lowered SPIR-V module plus its device-side
 // pipelines and per-launch scratch. The type stays Vulkan-opaque so session
@@ -56,11 +56,12 @@ public:
   VulkanExecutionRoute& operator=(const VulkanExecutionRoute&) = delete;
 
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] const mf_vulkan_capability_profile_v1& profile() const noexcept;
 
   // Lowers one daemon-owned Kernel IR and builds the device pipelines.
   // Returns an empty module when the kernel shape has no verified SPIR-V
   // route; the diagnostic then states why and the caller keeps the CPU path.
-  [[nodiscard]] std::unique_ptr<VulkanKernelModule> prepare(const compiler::Kernel& kernel,
+  [[nodiscard]] std::unique_ptr<VulkanKernelModule> prepare(const VulkanProgram& program,
                                                             std::string& diagnostic);
 
   // Uploads the launch buffers, dispatches the workgroups, and copies writable
@@ -76,6 +77,6 @@ private:
   friend std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route();
 };
 
-} // namespace metaflux::service
+} // namespace metaflux::backend::vulkan
 
 #endif

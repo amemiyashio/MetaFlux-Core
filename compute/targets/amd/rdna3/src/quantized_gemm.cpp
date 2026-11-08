@@ -28,7 +28,7 @@ OperatorStatus Rdna3QuantizedGemmExecutor::execute(
     }
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3QuantizedGemmExecutor::get_quantized_wmma_kernel_source() {

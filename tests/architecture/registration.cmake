@@ -100,3 +100,10 @@ foreach(layout_mode IN ITEMS graph provider vulkan)
   set_tests_properties("metaflux.module-layout.${layout_mode}"
     PROPERTIES LABELS "check:module-layout" TIMEOUT 1200 RUN_SERIAL TRUE)
 endforeach()
+
+add_test(NAME metaflux.architecture-integration.boundaries
+  COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/architecture/test_layer_boundaries.py"
+    --build "${CMAKE_BINARY_DIR}")
+set_tests_properties(metaflux.architecture-integration.boundaries PROPERTIES
+  LABELS "check:architecture-integration" TIMEOUT 1200 RUN_SERIAL TRUE)

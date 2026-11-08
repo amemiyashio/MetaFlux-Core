@@ -21,7 +21,7 @@ OperatorStatus Rdna3Fp8GemmExecutor::execute(
     return OperatorStatus::Unsupported;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3Fp8GemmExecutor::get_fp8_wmma_kernel_source() {

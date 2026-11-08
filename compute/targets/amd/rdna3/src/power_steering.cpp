@@ -16,7 +16,7 @@ OperatorStatus Rdna3PowerSteeringExecutor::execute(
 
   [[maybe_unused]] auto plan = PowerSteeringCoordinator::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::amd_rdna3
