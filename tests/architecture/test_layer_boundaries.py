@@ -60,6 +60,9 @@ def main() -> None:
     spec = RepoEnvironmentSpec("vulkan", context["repo_flake_revision"], "")
     run(repo_nix_command(ROOT, spec, [
         "cmake", "-S", str(ROOT), "-B", str(build), "-DMETAFLUX_BUILD_DAEMON=ON",
+        "-DMETAFLUX_BUILD_CUDA_PTX_FRONTEND=ON",
+        "-DMETAFLUX_BUILD_CPU_BACKEND_COMPILER=ON",
+        "-DMETAFLUX_BUILD_CPU_BACKEND_RUNTIME=ON",
         "-DMETAFLUX_DAEMON_VULKAN_EXECUTION=ON"]))
     run(repo_nix_command(ROOT, spec, [
         "cmake", "--build", str(build), "--parallel", "2", "--target", "metafluxd"]))
