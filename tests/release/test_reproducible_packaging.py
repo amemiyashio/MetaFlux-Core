@@ -83,7 +83,7 @@ class ReproduciblePackagingTest(unittest.TestCase):
                 self.assertNotIn(b"/nix/store/", content, f"Package {f1.name} embeds /nix/store/ marker")
 
     def test_backend_vulkan_packages_byte_for_byte_reproducible(self) -> None:
-        shared_lib = self.generic_tree / "plugins/backend/vulkan/libmetaflux_vulkan_backend.so"
+        shared_lib = self.generic_tree / "execution/vulkan/libmetaflux_vulkan_backend.so"
         if not shared_lib.is_file():
             shared_lib_matches = list(self.generic_tree.rglob("libmetaflux_vulkan_backend.so"))
             if not shared_lib_matches:

@@ -5,13 +5,14 @@
 | Status | Verified |
 | Scope | Directory taxonomy, dependency direction, navigation |
 
-The tree mixes three axes on purpose; the cost is navigation, which this
-document pays down. Do not flatten the axes into one.
+Source directories express responsibility. Process and package boundaries are
+separate from source ownership: an application or worker may assemble several
+modules while preserving the C17 application closure.
 
 ## The three axes
 
 - **By function**: what the code is. `contracts/`, `runtime/`, `compiler/`,
-  `operators/`, `transports/` are functional layers with one directory per boundary.
+  `compute/`, `execution/`, `adapters/`, `transports/` are functional layers.
 - **By deployment image**: what process or package the code ships in.
   `services/` (daemon and workers), `linux-kernel-drivers/` (Linux Kbuild modules),
   and the halves of each transport (`client/` into the application closure,
@@ -19,9 +20,9 @@ document pays down. Do not flatten the axes into one.
 - **By artifact**: `tests/` (cross-component qualification), `cmake/` `nix/`
   `toolchains/` (build), `packaging/` (release), `docs/` `agent/` (records).
 
-The plugin tree combines function and deployment: `plugins/compat/` presents
-an application ecosystem (application-side, C17), `plugins/backend/` executes
-(workers-side, C++20); they never link each other.
+`adapters/` presents application ecosystems. `execution/` owns hardware and OS
+mechanisms; its C17 KFD bridge can be linked into an application, while its C++
+wrappers remain worker-side. Target compilers live under `compiler/targets/`.
 
 ## Current execution paths and target layering
 
@@ -36,17 +37,19 @@ llama.cpp -> ggml MetaFlux module -> in-process C KFD bridge -> GPU kernels
 ```
 
 The compiler core does not depend on the operator registry. The ggml module
-compiles the KFD bridge directly; the daemon's native AMD adapter uses backend
+links the registered C17 KFD bridge from `execution/`; the daemon's native AMD adapter uses execution
 C++ classes. Selected AMD operator executors perform argument validation and
 planning without submitting device work. The directory names and registered
 interfaces therefore do not establish a mandatory compiler-to-operator chain
 or a completed common execution ABI.
 
-The user-selected target vocabulary and responsibility split are defined in
+The user-selected vocabulary and full responsibility split are defined in
 [`module-layout.md`](module-layout.md): `adapters`, `runtime`, `compiler`,
 `compute`, `execution`, `transports`, `services`, and `contracts`. Its target
-paths and component names become current only with their source migration.
-This file continues to describe the existing checkout.
+paths and component names describe this source layout. Sharing C/C++ execution
+mechanisms, moving remaining ggml math orchestration and reducing daemon target
+logic are separate implementation steps; the directory move does not imply
+those behavioral changes are complete.
 
 Dependency points from volatile to stable. Contracts have no implementation
 dependencies. The component graph checks registered direct link edges against
@@ -63,9 +66,11 @@ link graph alone does not prove all source boundaries are enforced.
 | Application-side fast path | `runtime/client/` (C17 enforced) |
 | Neutral registry/runtime mechanisms | `runtime/core/` |
 | Neutral compute-kernel IR, passes, cache keys | `compiler/` |
-| Multi-device operator acceleration engine, HAL, and targets | `operators/` |
-| Ecosystem ABI presentation (CUDA, NVML, PTX input) | `plugins/compat/<ecosystem>/...` |
-| Execution target | `plugins/backend/<target>/...` |
+| Multi-device operator acceleration engine, HAL, and targets | `compute/` |
+| Ecosystem ABI presentation (CUDA, NVML, ggml) | `adapters/<ecosystem>/...` |
+| PTX parsing | `compiler/frontends/ptx/` |
+| Target code generation | `compiler/targets/<target>/` |
+| Hardware execution and resources | `execution/<target>/...` |
 | Transport implementation | `transports/<name>/client/` and `transports/<name>/worker/` |
 | Long-lived process | `services/<name>/` |
 | Linux kernel driver | `linux-kernel-drivers/<name>/` (Kbuild; companion userspace models/tests may use CMake) |

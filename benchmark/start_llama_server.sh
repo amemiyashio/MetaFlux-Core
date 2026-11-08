@@ -12,14 +12,14 @@ CTX="${CTX:-4096}"
 LLAMA_SERVER="/nix/store/5m3hrzv6gsh3wijbrm0145s1rp8c38rh-llama-cpp-0.4.1/bin/llama-server"
 
 # Ensure direct native ABI provider libraries are linked without transitional hooks
-export LD_LIBRARY_PATH="$WORKSPACE_ROOT/tmp/build/dev/plugins/compat/cuda/abi/driver:$WORKSPACE_ROOT/tmp/build/dev/plugins/compat/cuda/libraries/cublas:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$WORKSPACE_ROOT/tmp/build/dev/adapters/cuda/driver:$WORKSPACE_ROOT/tmp/build/dev/adapters/cuda/cublas:${LD_LIBRARY_PATH:-}"
 
 echo "================================================================="
 echo "  Starting llama.cpp Server with Qwen2.5-7B-Instruct (4-bit)"
 echo "  Model: $MODEL_FILE"
 echo "  Listening: http://0.0.0.0:$PORT/"
 echo "  Context Size: $CTX | Threads: $THREADS (Zen 4 AVX-512)"
-echo "  Native CUDA/cuBLAS Provider: $WORKSPACE_ROOT/tmp/build/dev/plugins/compat/cuda"
+echo "  Native CUDA/cuBLAS Provider: $WORKSPACE_ROOT/tmp/build/dev/adapters/cuda"
 echo "================================================================="
 
 exec "$LLAMA_SERVER" \

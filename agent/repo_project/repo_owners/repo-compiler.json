@@ -1,10 +1,34 @@
 {
   "repo_id": "compiler",
   "repo_label": "Compiler and IR",
-  "repo_source_roots": ["compiler/", "operators/core/"],
-  "repo_owns": ["Kernel IR", "Graph IR", "legality", "repo_diagnostics", "compiler/cache identity"],
-  "repo_required_checks": ["IR verifier", "negative diagnostics", "compiler epoch or cache tests"],
-  "repo_must_not_own": ["provider ABI", "worker process isolation", "device lifecycle"],
-  "repo_escalate_to": ["compiler-worker", "artifact-cache", "backend"],
-  "repo_evidence": ["IR dump", "diagnostic output", "artifact identity"]
+  "repo_source_roots": [
+    "compiler/"
+  ],
+  "repo_owns": [
+    "Kernel IR",
+    "Graph IR",
+    "legality",
+    "repo_diagnostics",
+    "compiler/cache identity"
+  ],
+  "repo_required_checks": [
+    "IR verifier",
+    "negative diagnostics",
+    "compiler epoch or cache tests"
+  ],
+  "repo_must_not_own": [
+    "provider ABI",
+    "worker process isolation",
+    "device lifecycle"
+  ],
+  "repo_escalate_to": [
+    "compiler-worker",
+    "artifact-cache",
+    "backend"
+  ],
+  "repo_evidence": [
+    "IR dump",
+    "diagnostic output",
+    "artifact identity"
+  ]
 }

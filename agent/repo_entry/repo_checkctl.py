@@ -80,11 +80,11 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                  METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy),
                                  METAFLUX_REPO_PRESET=preset)
         configure = ["cmake", "--preset", preset]
-        if policy and ("backend" in policy["repo_required_roles"] or check_id in {"memory-bandwidth", "compute-throughput"}):
-            if check_id not in {"serving-baseline", "kfd-driver-repair"}:
+        if check_id == "module-layout" or (policy and ("backend" in policy["repo_required_roles"] or check_id in {"memory-bandwidth", "compute-throughput"})):
+            if check_id not in {"serving-baseline", "kfd-driver-repair", "module-layout"}:
                 from agent.repo_engine.repo_baseline import repo_inherit_serving_baseline
                 repo_inherit_serving_baseline(root)
-            command(["bash", "plugins/compat/llama_cpp/build.sh", "--client-only"])
+            command(["bash", "adapters/ggml/build.sh", "--client-only"])
             configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
                               "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
                               "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
@@ -126,16 +126,16 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
         report["repo_artifacts"], report["repo_measurements"] = repo_collect_check_records(
             output.text or "" for case in cases for output in case.findall("system-out"))
         if policy:
-            expected_backend = (build / "plugins/compat/llama_cpp/libggml-metaflux.so").resolve()
+            expected_backend = (build / "adapters/ggml/libggml-metaflux.so").resolve()
             backends = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "backend"]
             if "backend" in policy["repo_required_roles"] and (not backends or any((root / artifact["repo_path"]).resolve() != expected_backend for artifact in backends)):
                 raise ValueError("acceptance backend differs from this check's build artifact")
             if check_id == "kfd-driver-repair":
-                expected_bridge = (build / "plugins/compat/cuda/abi/driver/tests/metaflux_kfd_driver_repair_bridge_test").resolve()
+                expected_bridge = (build / "adapters/cuda/driver/tests/metaflux_kfd_driver_repair_bridge_test").resolve()
                 bridges = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "bridge-test"]
                 if not bridges or any((root / artifact["repo_path"]).resolve() != expected_bridge for artifact in bridges):
                     raise ValueError("kfd bridge-test differs from this check's build artifact")
-                expected_native = (build / "plugins/backend/amd/direct/rdna3/tests/metaflux_kfd_driver_repair_native_test").resolve()
+                expected_native = (build / "execution/amd/kfd/tests/metaflux_kfd_driver_repair_native_test").resolve()
                 natives = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == "native-test"]
                 if not natives or any((root / artifact["repo_path"]).resolve() != expected_native for artifact in natives):
                     raise ValueError("kfd native-test differs from this check's build artifact")
@@ -144,7 +144,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                     "benchmark": build / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark",
                     "kernel": build / "benchmark/amdgpu_rdna3_kfd_direct/mem_bw_direct_stream.hsaco",
                     "backend": expected_backend,
-                    "selection-driver": build / "plugins/compat/llama_cpp/metaflux_serving_selection",
+                    "selection-driver": build / "adapters/ggml/metaflux_serving_selection",
                 }
                 for role, expected_input in expected_inputs.items():
                     bound = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == role]
@@ -155,7 +155,7 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                 expected_inputs = {
                     "backend": expected_backend,
                     "benchmark": build / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_amdgpu_rdna3_kfd_direct_gemm_benchmark",
-                    "selection-driver": build / "plugins/compat/llama_cpp/metaflux_serving_selection",
+                    "selection-driver": build / "adapters/ggml/metaflux_serving_selection",
                 }
                 for role, expected_input in expected_inputs.items():
                     bound = [artifact for artifact in report["repo_artifacts"] if artifact.get("repo_role") == role]

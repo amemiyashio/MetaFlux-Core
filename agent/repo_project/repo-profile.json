@@ -15,13 +15,14 @@
     "contracts": "contracts/",
     "runtime": "runtime/",
     "compiler": "compiler/",
-    "compatibility": "plugins/compat/",
-    "backends": "plugins/backend/",
     "services": "services/",
     "transports": "transports/",
     "drivers": "linux-kernel-drivers/",
     "tests": "tests/",
-    "toolchains": "toolchains/"
+    "toolchains": "toolchains/",
+    "adapters": "adapters/",
+    "compute": "compute/",
+    "execution": "execution/"
   },
   "repo_rules": {
     "repo_one_next_action": true,

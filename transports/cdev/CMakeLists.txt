@@ -1,2 +1,4 @@
 add_subdirectory(client)
-add_subdirectory(worker)
+if(METAFLUX_BUILD_RUNTIME_CORE)
+  add_subdirectory(worker)
+endif()

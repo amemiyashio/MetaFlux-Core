@@ -1,10 +1,33 @@
 {
   "repo_id": "backend",
-  "repo_label": "Execution backends",
-  "repo_source_roots": ["plugins/backend/", "operators/targets/"],
-  "repo_owns": ["target compilation", "kernel launch", "memory/synchronization", "backend results"],
-  "repo_required_checks": ["reference correctness", "target execution", "no silent CPU fallback"],
-  "repo_must_not_own": ["ecosystem ABI", "global device identity", "provider loader policy"],
-  "repo_escalate_to": ["runtime", "compiler", "lifecycle"],
-  "repo_evidence": ["device trace", "reference comparison", "fallback report"]
+  "repo_label": "Hardware execution",
+  "repo_source_roots": [
+    "execution/"
+  ],
+  "repo_owns": [
+    "device resources",
+    "kernel launch",
+    "memory/synchronization",
+    "completion and resource teardown"
+  ],
+  "repo_required_checks": [
+    "reference correctness",
+    "target execution",
+    "no silent CPU fallback"
+  ],
+  "repo_must_not_own": [
+    "ecosystem ABI",
+    "global device identity",
+    "provider loader policy"
+  ],
+  "repo_escalate_to": [
+    "runtime",
+    "compiler",
+    "lifecycle"
+  ],
+  "repo_evidence": [
+    "device trace",
+    "reference comparison",
+    "fallback report"
+  ]
 }

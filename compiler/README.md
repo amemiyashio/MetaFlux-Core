@@ -16,10 +16,10 @@ The compiler core must remain independent of CUDA, ROCm, Vulkan, and concrete
 transport implementations.
 
 Frontend and target selection are independent build roles. For example,
-`plugins/compat/cuda/compiler/ptx` depends on compiler core to translate PTX into
-Kernel IR, while `plugins/backend/cpu/compiler` lowers that neutral IR to a
+`compiler/frontends/ptx` depends on compiler core to translate PTX into
+Kernel IR, while `compiler/targets/cpu` lowers that neutral IR to a
 validated x86-64 PIC ELF artifact. Future target-lowering paths such as
-`plugins/backend/vulkan/compiler` remain separate backend-owned components. A
+`compiler/targets/vulkan` remain separate backend-owned components. A
 daemon/compiler-worker package enables the frontends and backends it serves
 without enabling application-side provider DSOs.
 

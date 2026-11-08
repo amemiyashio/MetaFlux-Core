@@ -64,16 +64,16 @@ target_include_directories(
 target_compile_definitions(
   metafluxd_execution_mode_test
   PRIVATE
-    METAFLUX_DAEMON_ADD_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
+    METAFLUX_DAEMON_ADD_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
     METAFLUX_DAEMON_EXECUTABLE="$<TARGET_FILE:metafluxd>"
 )
 target_link_libraries(
   metafluxd_execution_mode_test
   PRIVATE
     MetaFlux::CompilerCore
-    MetaFlux::CudaPtxFrontend
-    MetaFlux::CpuBackendCompiler
-    MetaFlux::CpuBackendRuntime
+    MetaFlux::CompilerPtx
+    MetaFlux::CompilerCpu
+    MetaFlux::ExecutionCpu
 )
 metaflux_configure_target(metafluxd_execution_mode_test CXX)
 
@@ -100,18 +100,18 @@ target_include_directories(
 target_compile_definitions(
   metafluxd_compiler_worker_test
   PRIVATE
-    METAFLUX_DAEMON_ADD_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
-    METAFLUX_DAEMON_CAST_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/cast-i32-f32.ptx"
-    METAFLUX_DAEMON_EXP_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/exp-f32.ptx"
+    METAFLUX_DAEMON_ADD_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
+    METAFLUX_DAEMON_CAST_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/cast-i32-f32.ptx"
+    METAFLUX_DAEMON_EXP_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/exp-f32.ptx"
     METAFLUX_DAEMON_EXECUTABLE="$<TARGET_FILE:metafluxd>"
 )
 target_link_libraries(
   metafluxd_compiler_worker_test
   PRIVATE
     MetaFlux::CompilerCore
-    MetaFlux::CudaPtxFrontend
-    MetaFlux::CpuBackendCompiler
-    MetaFlux::CpuBackendRuntime
+    MetaFlux::CompilerPtx
+    MetaFlux::CompilerCpu
+    MetaFlux::ExecutionCpu
 )
 metaflux_configure_target(metafluxd_compiler_worker_test CXX)
 

@@ -21,7 +21,7 @@ the component they qualify.
 
 The CPU backend ABI fixture lives under `contract/`, and the PTX-to-CPU launch
 fixture lives under `compatibility/`. PTX frontend bootstrap qualification lives
-with the frontend under `plugins/compat/cuda/compiler/ptx/tests/`.
+with the frontend under `compiler/frontends/ptx/tests/`.
 
 The suite verifies consistent device identity across visible interfaces,
 provider-only and core-only build boundaries, deterministic AOT/JIT/interpreter
