@@ -23,47 +23,36 @@ The plugin tree combines function and deployment: `plugins/compat/` presents
 an application ecosystem (application-side, C17), `plugins/backend/` executes
 (workers-side, C++20); they never link each other.
 
-## Layering Architecture and Dependency Direction
+## Current execution paths and target layering
 
-Execution and lowering flow vertically through four decoupled layers:
+The current tree has two execution routes:
 
 ```text
-[Layer 1: Application / Compatibility Layer]
-  PyTorch / CUDA Driver ABI / cuBLAS / NVML (plugins/compat/cuda/)
-  - Exposes standard ecosystem C ABI
-  - Populates neutral operator descriptors (mf_gemm_descriptor_t, etc.)
-                   │
-                   ▼
-[Layer 2: Universal Compiler / MLIR Transformation Layer]
-  MLIR Passes / Dialect Lowering / Kernel IR (compiler/core/, plugins/backend/*/compiler/)
-  - Generality, graph transformations, and dynamic epilogue fusion
-  - Targets either generic JIT/AOT code generation or accelerated operator dispatch
-                   │
-                   ▼
-[Layer 3: Unified Multi-Device Operator Acceleration Engine]
-  Operator Engine (operators/core/, operators/hal/, operators/targets/)
-  - Abstract multi-device registry (OperatorRegistry: CPU, AMD RDNA3, Vulkan)
-  - Balanced Stripe tiling planner (e.g. [7,7,6,6,6] DDR5 conflict elimination)
-  - Bare-metal micro-kernels (WMMA GEMM, DPP GQA PagedAttention, W4A16/W8A16 Dequant)
-                   │
-                   ▼
-[Layer 4: Hardware Driver Substrate]
-  Low-Level Execution Substrate (plugins/backend/amd/direct/rdna3/, plugins/backend/cpu/runtime/)
-  - Pure low-level hardware communication: KFD direct IOCTL, AQL user queues, doorbells
-  - CPU worker thread pools, NUMA placement, memory mapping
-                   │
-                   ▼
-[Silicon Hardware]
-  AMD Radeon 780M (gfx1103) APU / Host x86_64 CPU / Vulkan Compute
+CUDA/cuBLAS provider -> client queue/transport -> metafluxd
+  -> PTX/Kernel IR -> CPU interpreter or target compilation
+  -> optional Vulkan / native AMD execution adapters
+
+llama.cpp -> ggml MetaFlux module -> in-process C KFD bridge -> GPU kernels
 ```
 
-Dependency points from volatile to stable. Contracts have no dependencies.
+The compiler core does not depend on the operator registry. The ggml module
+compiles the KFD bridge directly; the daemon's native AMD adapter uses backend
+C++ classes. Selected AMD operator executors perform argument validation and
+planning without submitting device work. The directory names and registered
+interfaces therefore do not establish a mandatory compiler-to-operator chain
+or a completed common execution ABI.
 
-Machine checks: every boundary target registers with the component graph
-(`cmake/MetaFluxComponentGraph.cmake`), and `tools/check-component-graph.py`
-fails the build on any edge outside the role whitelist, any C-to-CXX link, or
-any client-side link into the daemon. Provider ELF gates and cross-component
-qualification remain under `tests/`; Nix only provides their fixed tools.
+The user-selected target vocabulary and responsibility split are defined in
+[`module-layout.md`](module-layout.md): `adapters`, `runtime`, `compiler`,
+`compute`, `execution`, `transports`, `services`, and `contracts`. Its target
+paths and component names become current only with their source migration.
+This file continues to describe the existing checkout.
+
+Dependency points from volatile to stable. Contracts have no implementation
+dependencies. The component graph checks registered direct link edges against
+role and language rules. Source copied into another target, unregistered
+boundary targets and private C++ API calls require additional review; a passing
+link graph alone does not prove all source boundaries are enforced.
 
 ## Where to put things
 
