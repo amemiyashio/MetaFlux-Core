@@ -30,11 +30,14 @@ REPO_LAYERED_REQUIRED_TESTS = {
         "metaflux.execution-sharing.core",
         "metaflux.kfd-driver-repair.bridge",
         "metaflux.execution-sharing.worker",
+        "metaflux.execution-sharing.modules",
         "metaflux.kfd",
         "metaflux.prefill_map",
     }),
     "compute-routing": frozenset({
         "metaflux.compute-routing.w4",
+        "metaflux.compute-routing.registered",
+        "metaflux.compute-routing.compiler-native",
         "metaflux.compute-routing.w8",
         "metaflux.unit.operator-core",
         "metaflux.compute-routing.ggml-ops",
@@ -43,6 +46,8 @@ REPO_LAYERED_REQUIRED_TESTS = {
     }),
     "architecture-integration": frozenset({
         "metaflux.architecture-integration.boundaries",
+        "metaflux.architecture-integration.runtime-binding",
+        "metaflux.architecture-integration.compiler-semantics",
         "metaflux.integration.provider.co-load",
         "metaflux.integration.daemon-cross-process",
         "metaflux.integration.daemon-execution-modes",
