@@ -5,7 +5,6 @@ add_executable(
   ../src/provider_stubs.c
   ../src/provider_gap_stubs.c
   ../src/dispatch.c
-  ${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/src/bridge.c
   "${cuda_managed_renames}"
 )
 target_compile_definitions(
@@ -18,8 +17,6 @@ target_include_directories(
     ../include
     "${CMAKE_CURRENT_BINARY_DIR}/.."
     "${CMAKE_CURRENT_SOURCE_DIR}/../../passthrough/src"
-    ${HSA_HEADER_DIR}
-    "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include"
 )
 target_link_libraries(
   metaflux_adapter_cuda_driver_semantics_test
@@ -40,8 +37,7 @@ add_library(
     ../src/provider_stubs.c
     ../src/provider_gap_stubs.c
     ../src/dispatch.c
-    ${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/src/bridge.c
-    "${cuda_managed_renames}"
+      "${cuda_managed_renames}"
 )
 target_compile_definitions(
   metaflux_adapter_cuda_driver_mode_fixture
@@ -53,8 +49,6 @@ target_include_directories(
     ../include
     "${CMAKE_CURRENT_BINARY_DIR}/.."
       "${CMAKE_CURRENT_SOURCE_DIR}/../../passthrough/src"
-    ${HSA_HEADER_DIR}
-    "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include"
 )
 target_link_libraries(
   metaflux_adapter_cuda_driver_mode_fixture
@@ -144,7 +138,7 @@ if(METAFLUX_NVIDIA_HEADER_DIR)
     PROPERTIES LABELS "abi;provider"
   )
 endif()
-
+find_path(HSA_HEADER_DIR NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/rocm/include REQUIRED)
 include(MetaFluxKfdKernels)
 metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
 
@@ -182,17 +176,8 @@ set_tests_properties(
     TIMEOUT 600
 )
 
-if(TARGET metaflux_adapter_cuda_driver_mode_fixture)
-  target_link_libraries(metaflux_adapter_cuda_driver_mode_fixture PRIVATE MetaFlux::ExecutionAmdKfdCore)
-endif()
 
-if(TARGET metaflux_adapter_cuda_driver_semantics_test)
-  target_link_libraries(metaflux_adapter_cuda_driver_semantics_test PRIVATE MetaFlux::ExecutionAmdKfdCore)
-endif()
 
 if(TARGET metaflux_kfd_driver_repair_bridge_test)
-  target_link_libraries(metaflux_kfd_driver_repair_bridge_test PRIVATE MetaFlux::ExecutionAmdKfdCore)
+  target_link_libraries(metaflux_kfd_driver_repair_bridge_test PRIVATE MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi)
 endif()
-
-target_link_libraries(metaflux_adapter_cuda_driver_mode_fixture PRIVATE MetaFlux::ComputeAmdRdna3Native)
-target_link_libraries(metaflux_adapter_cuda_driver_semantics_test PRIVATE MetaFlux::ComputeAmdRdna3Native)

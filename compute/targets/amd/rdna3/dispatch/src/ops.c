@@ -5,9 +5,9 @@
 #include <string.h>
 
 static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
-    static uint64_t cached_va = 0;
-    static uint32_t cached_hidden = 0;
-    static uint64_t cached_generation;
+    static _Thread_local uint64_t cached_va = 0;
+    static _Thread_local uint32_t cached_hidden = 0;
+    static _Thread_local uint64_t cached_generation;
     const uint64_t generation=mf_kfd_bridge_generation();
     if (!generation) return false;
     if (cached_generation!=generation) { cached_va=0; cached_hidden=0; cached_generation=generation; }
@@ -75,10 +75,10 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
       !request->head_dim || request->n_dims>request->head_dim || !request->n_head) return false;
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rope_neox_f32");
   if (!kernel) return false;
-  static float *table_cpu;
-  static uint64_t table_va;
-  static size_t table_capacity;
-  static uint64_t table_generation;
+  static _Thread_local float *table_cpu;
+  static _Thread_local uint64_t table_va;
+  static _Thread_local size_t table_capacity;
+  static _Thread_local uint64_t table_generation;
   const uint64_t generation=mf_kfd_bridge_generation();
   if (!generation) return false;
   if (table_generation!=generation) { table_cpu=NULL; table_va=0; table_capacity=0; table_generation=generation; }

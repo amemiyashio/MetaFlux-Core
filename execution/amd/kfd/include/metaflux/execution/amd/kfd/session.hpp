@@ -52,7 +52,8 @@ public:
   Session& operator=(const Session&) = delete;
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] bool device_valid() const noexcept;
-  [[nodiscard]] native::AmdgpuStatus load(native::KfdKernel&, const void*, std::size_t, std::string_view);
+  [[nodiscard]] std::uint64_t generation() const noexcept;
+  [[nodiscard]] native::AmdgpuStatus load(std::shared_ptr<native::KfdKernel>&, const void*, std::size_t, std::string_view);
   [[nodiscard]] std::unique_ptr<Launch> begin(std::span<const Buffer>,
       std::span<const Placement>, std::string&);
   void set_test_pre_launch_hook(PreLaunchHook, void* = nullptr) noexcept;

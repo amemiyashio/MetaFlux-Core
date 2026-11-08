@@ -48,15 +48,4 @@ typedef struct mf_compute_attention_request {
   float scale;
   uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 } mf_compute_attention_request;
-typedef enum mf_compute_native_kind { MF_COMPUTE_NATIVE_NONE, MF_COMPUTE_NATIVE_GEMM,
-  MF_COMPUTE_NATIVE_NORM, MF_COMPUTE_NATIVE_BINARY } mf_compute_native_kind;
-typedef struct mf_compute_native_request {
-  mf_compute_native_kind kind;
-  const char *symbol;
-  uint64_t c,a,b;
-  uint32_t m,n,k,rows,hidden,elements;
-  float eps;
-} mf_compute_native_request;
-typedef enum mf_compute_submission { MF_COMPUTE_SUBMIT_FAILED=-1,
-  MF_COMPUTE_SUBMIT_UNSUPPORTED=0, MF_COMPUTE_SUBMITTED=1 } mf_compute_submission;
 #endif

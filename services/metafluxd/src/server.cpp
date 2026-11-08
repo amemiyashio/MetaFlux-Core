@@ -10,6 +10,7 @@
 #include "metaflux/backend/cpu.h"
 #include "metaflux/client/fastpath.h"
 #include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/compute.hpp"
 #include "metaflux/compiler/ptx_frontend.hpp"
 #include "metaflux/runtime/core.hpp"
 #include "metaflux/runtime/lifecycle_dispatch.hpp"
@@ -1390,6 +1391,7 @@ struct Object final {
   bool amdgpu_rdna3_kfd_direct_preparation_failed = false;
   std::string amdgpu_rdna3_kfd_direct_diagnostic;
   uint32_t kernel_operation = 0U;
+  std::optional<mf_compute_semantic_v1> recognized_compute;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   mf_backend_memory_v1 cdev_backend_memory = 0U;
   mf_backend_module_v1 cdev_backend_module = 0U;
@@ -3145,6 +3147,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       }
     }
+    const uint32_t compute_grid[3]={dimensions.grid_x,dimensions.grid_y,1};
+    const uint32_t compute_block[3]={dimensions.block_x,dimensions.block_y,1};
+    const bool compatible=!module->recognized_compute.has_value() ||
+        mf_compute_semantic_launch_compatible(&*module->recognized_compute,
+            launch_buffers.data(),launch_buffers.size(),compute_grid,compute_block);
+    if (compatible) {
     std::string native_diagnostic;
     if (amdgpu_rdna3_kfd_direct_route_->launch(*module->amdgpu_rdna3_kfd_direct_module, launch_buffers, element_count,
                                      dimensions.grid_x, dimensions.grid_y, 1U,
@@ -3165,6 +3173,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       return MF_SHARED_SUCCESS;
     }
     std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct launch failed diagnostic=" << native_diagnostic << '\n';
+    return MF_SHARED_DEVICE_LOST;
+    }
   }
 #endif
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
@@ -3348,8 +3358,16 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         module_object->amdgpu_rdna3_kfd_direct_module == nullptr &&
         !module_object->amdgpu_rdna3_kfd_direct_preparation_failed) {
       std::string native_diagnostic;
-      module_object->amdgpu_rdna3_kfd_direct_module =
-          amdgpu_rdna3_kfd_direct_route_->prepare(parsed.kernel->name, module_object->kernel_operation, native_diagnostic);
+      if (!module_object->kernel_operation) {
+        module_object->recognized_compute=compiler::recognize_compute(*parsed.kernel);
+        if (module_object->recognized_compute)
+          module_object->amdgpu_rdna3_kfd_direct_module =
+              amdgpu_rdna3_kfd_direct_route_->prepare(*module_object->recognized_compute,native_diagnostic);
+        else native_diagnostic="generic IR has no proven native compute equivalent";
+      } else {
+        module_object->amdgpu_rdna3_kfd_direct_module =
+            amdgpu_rdna3_kfd_direct_route_->prepare(parsed.kernel->name,module_object->kernel_operation,native_diagnostic);
+      }
       if (module_object->amdgpu_rdna3_kfd_direct_module != nullptr) {
         backend_kind_ = BackendKind::AmdgpuRdna3KfdDirect;
         std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct route prepared artifact entry="

@@ -5,7 +5,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3AttentionExecutor::Rdna3AttentionExecutor() = default;
 
 OperatorStatus Rdna3AttentionExecutor::execute(
-    const mf_paged_attention_descriptor_t& desc, void* /*stream*/) {
+    const mf_paged_attention_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_ATTENTION_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }

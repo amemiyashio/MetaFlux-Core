@@ -135,18 +135,6 @@ string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n")
 metaflux_write_if_different("${cuda_pytorch_cpu_kernels}" "${cuda_pytorch_cpu_kernels_content}")
 
-find_path(
-  HSA_HEADER_DIR
-  NAMES hsa/hsa.h
-  PATHS
-    $ENV{ROCM_PATH}/include
-    /opt/rocm/include
-)
-
-include(MetaFluxKfdKernels)
-set(kfd_kernels_c_header "${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
-metaflux_embed_kfd_kernels("${kfd_kernels_c_header}")
-
 add_library(
   metaflux_adapter_cuda_driver
   SHARED
@@ -157,7 +145,6 @@ add_library(
     "${cuda_symbol_manifest}"
     "${cuda_managed_renames}"
     "${cuda_pytorch_cpu_kernels}"
-    "${kfd_kernels_c_header}"
 )
 add_library(MetaFlux::AdapterCudaDriver ALIAS metaflux_adapter_cuda_driver)
 
@@ -178,11 +165,10 @@ target_include_directories(
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}"
-    ${HSA_HEADER_DIR}
 )
 target_link_libraries(
   metaflux_adapter_cuda_driver
-  PRIVATE MetaFlux::ComputeAmdRdna3Native MetaFlux::ExecutionAmdKfdBridge MetaFlux::ClientFastpath MetaFlux::AdapterCudaPassthrough Threads::Threads
+  PRIVATE MetaFlux::ClientFastpath MetaFlux::AdapterCudaPassthrough Threads::Threads
 )
 if(CMAKE_SYSROOT)
   target_link_libraries(metaflux_adapter_cuda_driver PRIVATE ${CMAKE_DL_LIBS})

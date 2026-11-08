@@ -6,7 +6,8 @@ namespace metaflux::operators::cpu {
 CpuPowerSteeringExecutor::CpuPowerSteeringExecutor() = default;
 
 OperatorStatus CpuPowerSteeringExecutor::execute(
-    const mf_power_steering_descriptor_t& desc, void* /*stream*/) {
+    const mf_power_steering_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_POWER_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.target_package_power_watts < 10.0f || desc.target_package_power_watts > 65.0f) {
     return OperatorStatus::InvalidArgs;
   }

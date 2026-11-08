@@ -4,7 +4,6 @@
 
 #include "metaflux_queue.h"
 
-#include "kfd_driver_bridge.h"
 #include "metaflux/runtime/execution.h"
 
 #include <stdio.h>
@@ -23,17 +22,21 @@ static atomic_uint_fast64_t g_repo_submit_ns;
 static atomic_int g_repo_measurement_enabled = -1;
 
 static _Thread_local mf_runtime_execution execution_context;
-static mf_runtime_execution* bound_context(void) {
-    const uint64_t generation=mf_kfd_bridge_generation();
-    if (!generation) return NULL;
-    if (execution_context.binding.generation!=generation) {
-        if (g_queued) return NULL;
-        mf_backend_binding_v1 binding;
-        if (mf_kfd_bridge_binding(&binding)!=MF_BACKEND_SUCCESS ||
-            mf_runtime_execution_bind(&execution_context,&binding)!=MF_BACKEND_SUCCESS) return NULL;
-        g_queued=0;
+static _Thread_local uint32_t queue_depth;
+bool mf_queue_bind(const mf_backend_binding_v1* binding,uint32_t depth) {
+    if (!binding || !depth) return false;
+    if (execution_context.binding.generation!=binding->generation ||
+        execution_context.binding.instance!=binding->instance ||
+        execution_context.binding.queue!=binding->queue) {
+        if (g_queued) { g_queued=0;return false; }
+        if (mf_runtime_execution_bind(&execution_context,binding)!=MF_BACKEND_SUCCESS) return false;
     }
-    return &execution_context;
+    queue_depth=depth;
+    return mf_runtime_execution_validate(&execution_context,MF_BACKEND_CAP_LAUNCH)==MF_BACKEND_SUCCESS;
+}
+static mf_runtime_execution* bound_context(void) {
+    return mf_runtime_execution_validate(&execution_context,MF_BACKEND_CAP_LAUNCH)==MF_BACKEND_SUCCESS
+        ? &execution_context : NULL;
 }
 static bool submit_kernel(uint64_t kernel,const void* args,size_t size,
     uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds,bool wait) {
@@ -78,7 +81,7 @@ double mf_queue_now(void) {
 
 bool mf_queue_flush(void) {
     if (g_queued == 0) {
-        return !mf_kfd_bridge_is_wedged();
+        return bound_context()!=NULL;
     }
     const double started = mf_queue_now();
     mf_runtime_execution* context=bound_context();
@@ -96,7 +99,7 @@ bool mf_queue_flush(void) {
 bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t grid_x, uint32_t grid_y,
                      uint32_t grid_z, uint16_t block_x, uint16_t block_y, uint16_t block_z,
                      uint32_t group_segment_size) {
-    if (mf_kfd_bridge_is_wedged()) {
+    if (!bound_context()) {
         return false;
     }
     /* Synchronous dispatch is the default. MF_METAFLUX_ASYNC=1 enables queued
@@ -115,7 +118,7 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gr
         if (started) atomic_fetch_add_explicit(&g_repo_submit_ns, mf_repo_measurement_start() - started, memory_order_relaxed);
         return result;
     }
-    const uint32_t depth = mf_kfd_bridge_queue_depth();
+    const uint32_t depth = queue_depth;
     if (depth > 1U && g_queued + 1U >= depth / 2U) {
         if (!mf_queue_flush()) return false;
     }

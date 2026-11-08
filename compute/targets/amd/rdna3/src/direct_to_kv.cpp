@@ -6,7 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3DirectToKvExecutor::Rdna3DirectToKvExecutor() = default;
 
 OperatorStatus Rdna3DirectToKvExecutor::execute(
-    const mf_direct_to_kv_descriptor_t& desc, void* /*stream*/) {
+    const mf_direct_to_kv_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_DIRECT_KV_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.seq_len == 0 ||
       desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;

@@ -6,7 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3FlashDecodingExecutor::Rdna3FlashDecodingExecutor() = default;
 
 OperatorStatus Rdna3FlashDecodingExecutor::execute(
-    const mf_flash_decoding_descriptor_t& desc, void* /*stream*/) {
+    const mf_flash_decoding_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_FLASH_DECODING_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }

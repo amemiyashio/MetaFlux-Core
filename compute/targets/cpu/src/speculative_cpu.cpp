@@ -6,7 +6,8 @@ namespace metaflux::operators::cpu {
 CpuSpeculativeVerifier::CpuSpeculativeVerifier() = default;
 
 OperatorStatus CpuSpeculativeVerifier::execute(
-    const mf_speculative_verify_descriptor_t& desc, void* /*stream*/) {
+    const mf_speculative_verify_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_SPECULATIVE_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_candidates == 0 || desc.vocab_size == 0) {
     return OperatorStatus::InvalidArgs;
   }

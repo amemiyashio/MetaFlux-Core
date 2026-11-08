@@ -5,7 +5,8 @@ namespace metaflux::operators::cpu {
 CpuFlashAttentionExecutor::CpuFlashAttentionExecutor() = default;
 
 OperatorStatus CpuFlashAttentionExecutor::execute(
-    const mf_flash_attention_descriptor_t& desc, void* /*stream*/) {
+    const mf_flash_attention_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_FLASH_ATTENTION_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }

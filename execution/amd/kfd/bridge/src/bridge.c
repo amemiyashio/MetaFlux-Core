@@ -239,7 +239,9 @@ static int s_shutdown_at_drain_wait = 0;
 static int s_inject_queue_destroy_failure = 0;
 static int s_inject_sync_failure = 0;
 static uint32_t s_producer_drain_timeout_ms = 2000;
-static pthread_mutex_t s_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* An operator borrows the one direct execution owner across nested allocation,
+ * submission and host access. Cold resource APIs may enter this same scope. */
+static pthread_mutex_t s_lifecycle_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 static int internal_shutdown_locked(void);
 static int internal_sync_ticket_locked(uint64_t target);
@@ -1063,7 +1065,7 @@ typedef struct OwnedAllocation {
 static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
 static size_t s_owned_count;
 
-int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
+static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || bytes == 0 || bytes > SIZE_MAX - 4095U ||
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
@@ -1170,7 +1172,7 @@ void mf_kfd_bridge_release_fresh(void) {
   s_fresh_lock_count = 0;
 }
 
-int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
+static int bridge_register_host_range_locked(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
@@ -1251,7 +1253,7 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   return 0;
 }
 
-int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
+static int bridge_free_locked(void* cpu_ptr, size_t bytes) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
     return -1;
   }
@@ -1264,6 +1266,12 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
     }
   }
   if (owner == s_owned_count) return -1;
+  /* Retire physical memory only after registered producers and submitted work
+   * have released it. On failure the execution owner retains the allocation. */
+  if (__atomic_load_n(&s_active_producers,__ATOMIC_ACQUIRE) ||
+      internal_sync_ticket_locked(__atomic_load_n(&s_highest_submitted_ticket,__ATOMIC_ACQUIRE)))
+    return -1;
+
 
   /* Drop every registration that points into the range being freed. The
    * allocator reuses a just-unmapped address immediately, so a stale entry would
@@ -1899,3 +1907,50 @@ void mf_kfd_bridge_reset_metrics(void) {
   __atomic_store_n(&s_kernarg_wrap_events, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&s_total_completed_dispatches, 0, __ATOMIC_RELEASE);
 }
+
+int mf_kfd_bridge_alloc(size_t bytes,void** cpu,uint64_t* gpu) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_alloc_locked(bytes,cpu,gpu);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_free(void* cpu,size_t bytes) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_free_locked(cpu,bytes);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_register_host_range(void* cpu,size_t bytes,uint64_t* gpu) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_register_host_range_locked(cpu,bytes,gpu);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** host) {
+  if (!host || !bytes) return -1;
+  int result=-1;
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  if (generation && generation==mf_kfd_bridge_generation()) {
+    for (size_t i=0;i<s_owned_count;++i) {
+      if (address>=s_owned[i].gpu && address-s_owned[i].gpu<s_owned[i].span) {
+        const size_t offset=(size_t)(address-s_owned[i].gpu);
+        if (bytes<=s_owned[i].span-offset) {
+          *host=(unsigned char*)s_owned[i].cpu+offset;result=0;
+        }
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return result;
+}
+int mf_kfd_bridge_begin_operation(uint64_t generation) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  if (!generation || generation!=mf_kfd_bridge_generation() ||
+      __atomic_load_n(&s_kfd_shutting_down,__ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged,__ATOMIC_ACQUIRE)) {
+    pthread_mutex_unlock(&s_lifecycle_mutex);return -1;
+  }
+  return 0;
+}
+void mf_kfd_bridge_end_operation(void) { pthread_mutex_unlock(&s_lifecycle_mutex); }

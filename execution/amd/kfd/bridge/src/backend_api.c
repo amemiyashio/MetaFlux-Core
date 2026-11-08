@@ -1,7 +1,7 @@
 #include "kfd_driver_bridge.h"
 
 static uint64_t current_generation(mf_backend_instance_v1 instance) {
-  (void)instance;return mf_kfd_bridge_generation();
+  (void)instance;return mf_kfd_bridge_is_wedged() ? 0 : mf_kfd_bridge_generation();
 }
 static mf_backend_status_v1 submit(mf_backend_instance_v1 instance,
     mf_backend_queue_v1 queue,const mf_backend_launch_v1* request,mf_backend_event_v1 event) {

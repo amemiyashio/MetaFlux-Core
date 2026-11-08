@@ -3,10 +3,12 @@ add_library(
   src/cache.cpp
   src/artifact_cache.cpp
   src/compiler.cpp
+  src/compute.cpp
   src/kernel_ir.cpp
   src/reference.cpp
 )
 add_library(MetaFlux::CompilerCore ALIAS metaflux_compiler_core)
+target_link_libraries(metaflux_compiler_core PUBLIC MetaFlux::OperatorContract)
 
 target_include_directories(
   metaflux_compiler_core

@@ -4,6 +4,7 @@
 
 
 #include "metaflux/compute/dispatch.h"
+#include "metaflux/contracts/operator/semantic.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -57,6 +58,7 @@ public:
 
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] mf_compute_context compute_context() noexcept;
+  [[nodiscard]] std::unique_ptr<KernelModule> prepare(const mf_compute_semantic_v1&,std::string&);
 
   // Prepares a kernel module from Kernel IR and operation opcode
   [[nodiscard]] std::unique_ptr<KernelModule> prepare(std::string_view entry_point,
@@ -101,7 +103,7 @@ public:
   struct State;
 
 private:
-  static mf_backend_status_v1 execute_request(void*,const mf_compute_call*);
+  static mf_backend_status_v1 execute_request(mf_compute_context*,const mf_compute_call*);
   [[nodiscard]] bool execute(KernelModule&,std::span<const LaunchBuffer>,std::uint32_t,
       std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::string&);
   [[nodiscard]] bool execute_pipeline(KernelModule&,KernelModule&,

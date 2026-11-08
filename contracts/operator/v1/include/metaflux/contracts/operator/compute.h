@@ -13,11 +13,12 @@ typedef unsigned char mf_compute_byte;
 typedef enum mf_compute_operation {
   MF_COMPUTE_PACKED_MATMUL=1, MF_COMPUTE_NORM=2, MF_COMPUTE_ADD=3,
   MF_COMPUTE_MUL=4, MF_COMPUTE_GLU=5, MF_COMPUTE_ROPE=6,
-  MF_COMPUTE_ATTENTION=7, MF_COMPUTE_NATIVE=8,
+  MF_COMPUTE_ATTENTION=7, MF_COMPUTE_RESERVED_8=8,
   MF_COMPUTE_WORKER=9, MF_COMPUTE_WORKER_PIPELINE=10,
   MF_COMPUTE_GEMM_DESCRIPTOR=11, MF_COMPUTE_ATTENTION_DESCRIPTOR=12,
   MF_COMPUTE_DEQUANT_DESCRIPTOR=13, MF_COMPUTE_FLASH_ATTENTION_DESCRIPTOR=14,
-  MF_COMPUTE_FLASH_DECODING_DESCRIPTOR=15
+  MF_COMPUTE_FLASH_DECODING_DESCRIPTOR=15, MF_COMPUTE_DIRECT_KV_DESCRIPTOR=16,
+  MF_COMPUTE_SPECULATIVE_DESCRIPTOR=17, MF_COMPUTE_POWER_DESCRIPTOR=18
 } mf_compute_operation;
 typedef struct mf_compute_call {
   uint32_t struct_size;
@@ -30,8 +31,9 @@ typedef struct mf_compute_call {
 typedef struct mf_compute_context {
   uint32_t struct_size;
   uint32_t target;
+  uint64_t generation;
   void* state;
-  mf_backend_status_v1 (*execute)(void*, const mf_compute_call*);
+  mf_backend_status_v1 (*execute)(struct mf_compute_context*, const mf_compute_call*);
 } mf_compute_context;
 typedef struct mf_compute_buffer {
 #ifdef __cplusplus

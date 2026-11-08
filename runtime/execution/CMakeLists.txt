@@ -1,4 +1,4 @@
-add_library(metaflux_runtime_execution STATIC src/execution.c)
+add_library(metaflux_runtime_execution STATIC src/execution.c src/dispatch_queue.c)
 add_library(MetaFlux::RuntimeExecution ALIAS metaflux_runtime_execution)
 target_include_directories(metaflux_runtime_execution PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"

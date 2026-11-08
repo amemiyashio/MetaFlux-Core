@@ -129,15 +129,15 @@ void mf_compute_release_weight(mf_compute_weight *weight) {
     }
     memset(weight,0,sizeof(*weight));
 }
-static void * g_a_cpu;
-static uint64_t g_a_va;
-static size_t g_a_capacity;
-static void * g_c_cpu;
-static uint64_t g_c_va;
-static size_t g_c_capacity;
-static void * g_partials_cpu;
-static uint64_t g_partials_va;
-static size_t g_partials_capacity;
+static _Thread_local void * g_a_cpu;
+static _Thread_local uint64_t g_a_va;
+static _Thread_local size_t g_a_capacity;
+static _Thread_local void * g_c_cpu;
+static _Thread_local uint64_t g_c_va;
+static _Thread_local size_t g_c_capacity;
+static _Thread_local void * g_partials_cpu;
+static _Thread_local uint64_t g_partials_va;
+static _Thread_local size_t g_partials_capacity;
 
 static bool mf_ensure_scratch(void ** cpu, uint64_t * va, size_t * capacity, size_t bytes) {
     if (*cpu != NULL && *capacity >= bytes) {
@@ -206,7 +206,7 @@ struct mf_reduce_args {
     uint32_t epilogue_mode;
 };
 
-static uint64_t scratch_generation;
+static _Thread_local uint64_t scratch_generation;
 static void bind_scratch_generation(uint64_t generation) {
     if (scratch_generation==generation) return;
     /* Execution retains ownership through timeout/drain and frees an old

@@ -1,4 +1,10 @@
 add_executable(metaflux_execution_amd_kfd_test test_amdgpu_rdna3_kfd_direct.cpp)
+add_executable(metaflux_execution_modules_test "${PROJECT_SOURCE_DIR}/tests/architecture/execution_modules.cpp")
+target_include_directories(metaflux_execution_modules_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(metaflux_execution_modules_test PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::RuntimeExecution)
+metaflux_configure_target(metaflux_execution_modules_test CXX)
+add_test(NAME metaflux.execution-sharing.modules COMMAND metaflux_execution_modules_test)
+set_tests_properties(metaflux.execution-sharing.modules PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
 target_link_libraries(
   metaflux_execution_amd_kfd_test
   PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels

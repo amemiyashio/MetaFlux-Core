@@ -23,6 +23,7 @@ struct QueueSlot final {
   std::vector<std::shared_ptr<backend::amdgpu_rdna3_kfd_direct::KfdBuffer>> staging_buffers;
   std::vector<bool> staging_local;  // staging_buffers[i] is carveout-backed
   std::vector<std::vector<void*>> pending_timeout_pins;
+  std::vector<std::shared_ptr<native::KfdKernel>> inflight_kernels;
   bool timed_out_in_flight = false;
   std::mutex mutex;
 };
@@ -31,7 +32,9 @@ struct Session::State final {
   static constexpr std::size_t QUEUE_POOL_SIZE = 4;
   static constexpr std::size_t MAX_PINNED_CACHE_ENTRIES = 64;
 
-  backend::amdgpu_rdna3_kfd_direct::KfdDevice device;
+  std::shared_ptr<native::KfdDevice> device=std::make_shared<native::KfdDevice>();
+  std::mutex module_mutex;
+  std::unordered_map<mf_backend_module_v1,std::weak_ptr<native::KfdKernel>> modules;
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool> pool;
   std::array<QueueSlot, QUEUE_POOL_SIZE> queues;
   std::atomic<std::size_t> round_robin_counter{0};
@@ -52,9 +55,6 @@ struct Session::State final {
 
 static void drain_pending_timeout_pins_locked(
     Session::State* state, QueueSlot& slot, bool force) {
-  if (slot.pending_timeout_pins.empty()) {
-    return;
-  }
   // Kernargs, staging, and pinned mappings remain valid until verified device completion.
   // Never unpin if launch fence is still non-zero.
   const bool fence_drained = (slot.launch_fence && slot.launch_fence->read_value() == 0);
@@ -69,6 +69,7 @@ static void drain_pending_timeout_pins_locked(
       }
     }
     slot.pending_timeout_pins.clear();
+    slot.inflight_kernels.clear();
   }
 }
 
@@ -139,7 +140,7 @@ bool Session::drain_deferred_reclamation() noexcept {
       if (state_to_drain->pool) {
         state_to_drain->pool->shutdown();
       }
-      state_to_drain->device.shutdown();
+
     } else {
       ++it;
     }
@@ -151,17 +152,17 @@ Session::Session() : state_(std::make_unique<State>()) {
   static std::atomic<std::uint64_t> next_generation{1};
   state_->generation=next_generation.fetch_add(1,std::memory_order_relaxed);
   (void)drain_deferred_reclamation();
-  if (state_->device.initialize() != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
+  if (state_->device->initialize() != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
     return;
   }
   state_->pool = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool>();
-  if (state_->pool->initialize(state_->device) != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
+  if (state_->pool->initialize(*state_->device) != backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
     return;
   }
 
   for (std::size_t i = 0; i < State::QUEUE_POOL_SIZE; ++i) {
     state_->queues[i].queue = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdQueue>();
-    if (state_->queues[i].queue->initialize(state_->device, *state_->pool) !=
+    if (state_->queues[i].queue->initialize(*state_->device, *state_->pool) !=
         backend::amdgpu_rdna3_kfd_direct::AmdgpuStatus::Success) {
       return;
     }
@@ -220,12 +221,12 @@ Session::~Session() {
     if (state_->pool) {
       state_->pool->shutdown();
     }
-    state_->device.shutdown();
+
   }
 }
 
 bool Session::ready() const noexcept {
-  return state_ != nullptr && state_->initialized && state_->device.is_valid() &&
+  return state_ != nullptr && state_->initialized && state_->device->is_valid() &&
          state_->queues[0].queue != nullptr && state_->queues[0].queue->is_valid();
 }
 
@@ -313,10 +314,25 @@ void* Session::test_queue_staging_ptr(
 }
 
 
-bool Session::device_valid() const noexcept { return state_ && state_->device.is_valid(); }
-native::AmdgpuStatus Session::load(native::KfdKernel& kernel, const void* bytes,
-    std::size_t size, std::string_view symbol) {
-  return kernel.load_from_memory(state_->device, bytes, size, symbol);
+bool Session::device_valid() const noexcept { return state_ && state_->device->is_valid(); }
+std::uint64_t Session::generation() const noexcept { return ready() ? state_->generation : 0; }
+native::AmdgpuStatus Session::load(std::shared_ptr<native::KfdKernel>& kernel,const void* bytes,
+    std::size_t size,std::string_view symbol) {
+  if (!ready()) return native::AmdgpuStatus::ErrorInvalidArg;
+  // The artifact retains HSA initialization even when its originating route
+  // has retired. Queue ownership below retains it through actual completion.
+  const auto device=state_->device;
+  auto loaded=std::shared_ptr<native::KfdKernel>(new native::KfdKernel(),
+      [device](native::KfdKernel* value) { delete value; });
+  const auto status=loaded->load_from_memory(*device,bytes,size,symbol);
+  if (status!=native::AmdgpuStatus::Success) return status;
+  std::lock_guard<std::mutex> lock(state_->module_mutex);
+  for (auto it=state_->modules.begin();it!=state_->modules.end();) {
+    if (it->second.expired()) it=state_->modules.erase(it);else ++it;
+  }
+  state_->modules[reinterpret_cast<std::uintptr_t>(loaded.get())]=loaded;
+  kernel=std::move(loaded);
+  return native::AmdgpuStatus::Success;
 }
 struct Launch::Impl {
   Session::State* owner;
@@ -329,6 +345,14 @@ struct Launch::Impl {
     auto* state=reinterpret_cast<Impl*>(instance);
     if (!state || !state->slot || queue!=1 || !request || event!=1)
       return MF_BACKEND_INVALID_ARGUMENT;
+    std::shared_ptr<native::KfdKernel> module;
+    {
+      std::lock_guard<std::mutex> lock(state->owner->module_mutex);
+      const auto found=state->owner->modules.find(request->module);
+      if (found==state->owner->modules.end()) return MF_BACKEND_INVALID_ARGUMENT;
+      module=found->second.lock();
+    }
+    if (!module || module->kernel_object()!=request->kernel_id) return MF_BACKEND_INVALID_ARGUMENT;
     const auto allocation=state->owner->pool->allocate_kernarg_raw(
         request->argument_size ? static_cast<std::size_t>(request->argument_size) : 16U);
     if (!allocation.is_valid()) return MF_BACKEND_OUT_OF_MEMORY;
@@ -343,6 +367,7 @@ struct Launch::Impl {
         (request->flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) ? native::AqlCoherenceScope::Agent : native::AqlCoherenceScope::System,
         (request->flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL)==0);
     if (!ticket) return MF_BACKEND_BUSY;
+    state->slot->inflight_kernels.push_back(std::move(module));
     state->submitted=true;state->completion_submitted|=completion;
     return MF_BACKEND_SUCCESS;
   }
@@ -403,6 +428,7 @@ bool Launch::complete(std::string& diagnostic) {
     diagnostic="kfd: output requested before verified completion";return false;
   }
   impl_->completed=true;
+  impl_->slot->inflight_kernels.clear();
   for (std::size_t i=0;i<impl_->buffers.size();++i) {
     const auto& buffer=impl_->buffers[i];
     const auto& staged=impl_->slot->staging_buffers[i];
@@ -468,7 +494,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
       }
 
       // Step C: Pin host memory into GPUVM page tables and persist in cache
-      hsa_agent_t agent{state_->device.agent_handle()};
+      hsa_agent_t agent{state_->device->agent_handle()};
       void* locked_gpu_ptr = nullptr;
       if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
           locked_gpu_ptr != nullptr) {

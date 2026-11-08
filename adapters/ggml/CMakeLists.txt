@@ -84,7 +84,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   # client's own library rather than carrying a second copy.
   target_link_libraries(metaflux_adapter_ggml PRIVATE
     "${METAFLUX_LLAMA_CPP_LIBRARY}"
-    MetaFlux::ComputeAmdRdna3Dispatch
+    MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeExecution
     MetaFlux::ExecutionAmdKfdBridge
   )
   set_target_properties(metaflux_adapter_ggml PROPERTIES

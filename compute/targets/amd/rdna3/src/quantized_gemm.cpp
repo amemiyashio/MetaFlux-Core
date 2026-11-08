@@ -6,7 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3QuantizedGemmExecutor::Rdna3QuantizedGemmExecutor() = default;
 
 OperatorStatus Rdna3QuantizedGemmExecutor::execute(
-    const mf_gemm_descriptor_t& desc, void* /*stream*/) {
+    const mf_gemm_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
