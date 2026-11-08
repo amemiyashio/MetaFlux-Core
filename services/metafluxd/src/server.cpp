@@ -1,3 +1,4 @@
+#include "metaflux/runtime/execution.h"
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
 #include "metaflux/backend/vulkan_lowering.hpp"
 #endif
@@ -3207,8 +3208,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
     }
     std::string vulkan_diagnostic;
-    if (vulkan_route_->launch(*module->vulkan_module, launch_buffers, element_count,
-                              vulkan_diagnostic)) {
+    auto frame = vulkan_route_->prepare_launch(*module->vulkan_module, launch_buffers,
+                                                element_count, vulkan_diagnostic);
+    mf_runtime_execution execution{};
+    const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
+    const auto request = frame ? frame->request() : mf_backend_launch_v1{};
+    if (frame && mf_runtime_execution_bind(&execution, &binding) == MF_BACKEND_SUCCESS &&
+        mf_runtime_submit(&execution, &request, frame->event()) == MF_BACKEND_SUCCESS &&
+        mf_runtime_wait(&execution, frame->event(), UINT64_C(10000000000)) == MF_BACKEND_SUCCESS &&
+        frame->complete(vulkan_diagnostic)) {
       memory_active = true;
       if (trace_execution_) {
         std::fprintf(stderr,

@@ -67,6 +67,7 @@ adapters/
 runtime/
   client/                     # 应用侧队列与控制接入
   core/                       # 中立注册、资源与生命周期机制
+  execution/                  # C17 backend binding、generation、提交与等待顺序
 compiler/
   core/                       # 规范 IR、验证、变换和产物身份
   frontends/ptx/              # PTX 到中立 IR
@@ -124,31 +125,51 @@ linux-kernel-drivers/         # Linux Kbuild 模块，保留独立构建边界
 当前 [ggml 构建](../../adapters/ggml/CMakeLists.txt)将打包、W4/W8
 GEMM/GEMV/Split-K、norm、RoPE 和 attention 参数交给
 [C17 compute dispatch](../../compute/targets/amd/rdna3/dispatch/CMakeLists.txt)；
-CUDA 已有原生数学快速路径调用同一计算目录中的 native 组件。两者经
-execution bridge 提交，bridge 与 C++ KFD 包装复用
+ggml 的进程内路线通过中立 compute 调用进入该实现。CUDA provider 通过
+客户端队列、transport 和 worker 执行，资源与复制也遵循同一条路径。
+provider 中原有的本地 KFD 内存副本和按符号名称选择数学 kernel 的旁路已移除，
+避免复制与执行使用不同的资源所有者。execution bridge 与 C++ KFD Session 复用
 [C17 执行核心](../../execution/amd/kfd/core/CMakeLists.txt)的设备发现、分配、
 代码对象、AQL 预留及 signal 等待机制，各调用方保留自己的资源所有权。
 
 服务通过 [RDNA3 worker](../../compute/targets/amd/rdna3/worker/CMakeLists.txt)
 执行现有目标算子，通过 [Vulkan worker](../../execution/vulkan/worker/CMakeLists.txt)
-消费编译器产生的中立 VulkanProgram。服务只做请求、会话和模块协调。
-既有 C++ 算子注册器中的规划入口继续可用，尚无计算实现的 execute 返回
-Unsupported；CPU 解释器、JIT 和 AOT 仍由各自真实执行路径承担。
+消费编译器产生的中立 VulkanProgram。服务只做请求、会话和模块协调。KFD Session 拥有 pin、暂存、队列、代码模块
+引用和超时后延迟回收；Vulkan launch 拥有对应的设备、模块和暂存资源。
+`runtime/execution` 校验借用 binding 的 generation，并负责提交、等待和完成记账。
+execution 通过 backend C ABI 提供设备机制，不反向链接 runtime。
+
+编译器对已验证 IR 的完整数据流识别 AddU32，输出中立语义记录；名称相似、
+不同运算、地址步长或分支条件均不作为替代依据。启动范围、别名或可写性不符合
+该计算实现时，保留通用 kernel 路径；已提交的原生执行失败直接上报。
+CPU 解释器、JIT 和 AOT 仍由各自真实执行路径承担。
+
+既有 C++ 注册器可接收相同的 compute context：已实现的 W4 描述符调用真实
+打包矩阵计算，成功对应数值输出与完成。当前支持范围是 F32 输入/输出、
+offset-binary I4 权重、group32、规定的紧凑行主序形状及对齐；其余模式返回
+Unsupported。规划接口保留独立语义，参数检查通过不计为计算完成。
 这些是源码边界，正式通过记录仍由 Goal 的验收结果决定。
 
 ```mermaid
 flowchart LR
-    GG[adapters/ggml] --> CD[compute RDNA3 dispatch：C17]
-    CU[adapters/cuda] --> CN[compute RDNA3 native：C17]
-    CD --> BR[execution KFD bridge：C17]
-    CN --> BR
-    SV[services/metafluxd] --> CW[compute RDNA3 worker：C++]
-    CW --> KW[execution KFD 包装：C++]
+    GG[adapters/ggml] --> CC[compute core：中立 C17 调用]
+    CU[adapters/cuda] --> CL[runtime client / transport]
+    CL --> SV[services/metafluxd：请求协调]
+    SV --> IR[compiler：验证 IR]
+    IR -->|语义证明| CC
+    SV -->|已知算子| CC
+    CC --> CD[compute RDNA3 dispatch：C17]
+    CC --> CW[compute RDNA3 worker：C++]
+    CD --> RT[runtime execution：generation / 提交 / 等待]
+    CW --> RT
+    RT -->|backend binding| BR[execution KFD bridge：C17]
+    RT -->|backend binding| KW[execution KFD Session：C++]
     BR --> KC[execution KFD core：C17]
     KW --> KC
-    SV --> CV[compiler Vulkan]
+    IR --> CV[compiler Vulkan]
     CV --> VP[contracts VulkanProgram]
     VP --> VW[execution Vulkan worker]
+    RT -->|backend binding| VW
 ```
 
 ## 组件与构建命名
@@ -163,6 +184,8 @@ flowchart LR
 | ggml 适配 | `adapters.ggml` | `MetaFlux::AdapterGgml` |
 | PTX 编译前端 | `compiler.frontends.ptx` | `MetaFlux::CompilerPtx` |
 | CPU 编译目标 | `compiler.targets.cpu` | `MetaFlux::CompilerCpu` |
+| 中立计算调用 | `compute.dispatch` | `MetaFlux::ComputeDispatch` |
+| 中立执行协调 | `runtime.execution` | `MetaFlux::RuntimeExecution` |
 | 通用算子机制 | `compute.core` | `MetaFlux::ComputeCore` |
 | RDNA3 计算实现 | `compute.targets.amd.rdna3` | `MetaFlux::ComputeAmdRdna3` |
 | 应用侧 RDNA3 分派 | `compute.targets.amd.rdna3.dispatch` | `MetaFlux::ComputeAmdRdna3Dispatch` |

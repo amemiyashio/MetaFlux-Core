@@ -7,6 +7,11 @@
 #ifdef METAFLUX_TEST_NATIVE_COMPUTE
 #include "metaflux/compute/amd/rdna3/worker.hpp"
 #endif
+#ifdef METAFLUX_TEST_VULKAN_COMPUTE
+#include "metaflux/backend/vulkan_lowering.hpp"
+#include "metaflux/backend/vulkan_worker.hpp"
+#include "metaflux/runtime/execution.h"
+#endif
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -83,6 +88,46 @@ int main(int argc,char** argv) {
   buffers[0].bytes=reinterpret_cast<mf_compute_byte*>(left.data()+1);
   assert(!mf_compute_semantic_launch_compatible(&*semantic,buffers,4,grid,block));
   buffers[0].bytes=reinterpret_cast<mf_compute_byte*>(out.data());
+  if (argc>1 && std::string_view(argv[1])=="--vulkan") {
+#ifdef METAFLUX_TEST_VULKAN_COMPUTE
+    namespace vk=metaflux::backend::vulkan;
+    auto route=vk::global_vulkan_execution_route();
+    assert(route && route->ready());
+    vk::SpirvLoweredModule lowered;
+    assert(vk::lower_kernel(*parsed.kernel,route->profile(),{128,1,1},&lowered).status==
+           vk::LoweringStatus::success);
+    vk::VulkanProgram program{lowered.entry_point,lowered.requirements,
+                             lowered.reflection,lowered.spirv_binary};
+    std::string diagnostic;
+    auto module=route->prepare(program,diagnostic);
+    assert(module && module->dispatchable());
+    std::array<vk::VulkanLaunchBuffer,4> views{};
+    for (std::size_t i=0;i<4;++i)
+      views[i]={reinterpret_cast<std::byte*>(buffers[i].bytes),buffers[i].size_bytes,
+                buffers[i].writable};
+    views[0].writable=false;
+    assert(!route->prepare_launch(*module,views,count,diagnostic));
+    views[0].writable=true;
+    auto frame=route->prepare_launch(*module,views,count,diagnostic);
+    assert(frame && !frame->complete(diagnostic));
+    mf_runtime_execution execution{};
+    const auto binding=frame->binding();
+    const auto request=frame->request();
+    assert(mf_runtime_execution_bind(&execution,&binding)==MF_BACKEND_SUCCESS);
+    auto stale=execution; ++stale.binding.generation;
+    assert(mf_runtime_submit(&stale,&request,frame->event())==MF_BACKEND_DEVICE_LOST);
+    assert(mf_runtime_submit(&execution,&request,frame->event())==MF_BACKEND_SUCCESS);
+    // In-flight work owns its module and device even after both callers drop them.
+    module.reset(); route.reset();
+    assert(mf_runtime_wait(&execution,frame->event(),UINT64_C(10000000000))==MF_BACKEND_SUCCESS);
+    assert(frame->complete(diagnostic));
+    for (std::uint32_t i=0;i<count;++i) assert(out[i]==5U*i+8U);
+    assert(out[63]==0);
+    frame.reset();
+#else
+    std::cerr<<"mandatory Vulkan compute component absent\n";return 1;
+#endif
+  }
   if (argc>1 && std::string_view(argv[1])=="--native") {
 #ifdef METAFLUX_TEST_NATIVE_COMPUTE
     using metaflux::compute::amd_rdna3::ExecutionRoute;

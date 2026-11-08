@@ -2,7 +2,8 @@ find_path(HSA_HEADER_DIR NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/ro
 add_library(metaflux_execution_amd_kfd_core STATIC src/core.c)
 add_library(MetaFlux::ExecutionAmdKfdCore ALIAS metaflux_execution_amd_kfd_core)
 target_include_directories(metaflux_execution_amd_kfd_core PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include" "${HSA_HEADER_DIR}")
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(metaflux_execution_amd_kfd_core SYSTEM PUBLIC "${HSA_HEADER_DIR}")
 metaflux_configure_target(metaflux_execution_amd_kfd_core C)
 metaflux_register_component_graph_entry(
   metaflux_execution_amd_kfd_core execution.amd.kfd.core execution-host C)

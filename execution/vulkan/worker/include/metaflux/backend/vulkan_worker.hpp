@@ -2,6 +2,7 @@
 #define METAFLUX_BACKEND_VULKAN_WORKER_HPP
 
 #include "metaflux/backend/vulkan_program.hpp"
+#include "metaflux/backend/execution.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +33,8 @@ public:
   [[nodiscard]] bool dispatchable() const noexcept;
 
 private:
-  std::unique_ptr<State> state_;
+  std::shared_ptr<State> state_;
+  friend class VulkanExecutionRoute;
 };
 
 // One launch buffer view: the daemon-owned host bytes plus the writability
@@ -41,6 +43,21 @@ struct VulkanLaunchBuffer final {
   std::byte* bytes = nullptr;
   std::size_t size_bytes = 0;
   bool writable = false;
+};
+
+// Owns prepared device work and borrows host views until completion. Runtime
+// submits and waits through the neutral backend ABI before requesting copy-back.
+class VulkanLaunch final {
+public:
+  struct State;
+  explicit VulkanLaunch(std::unique_ptr<State>);
+  ~VulkanLaunch();
+  [[nodiscard]] mf_backend_binding_v1 binding() noexcept;
+  [[nodiscard]] mf_backend_launch_v1 request() const noexcept;
+  [[nodiscard]] mf_backend_event_v1 event() const noexcept;
+  [[nodiscard]] bool complete(std::string& diagnostic);
+private:
+  std::unique_ptr<State> state_;
 };
 
 // Process-wide single-adapter compute route. Empty shared_ptr when the daemon
@@ -64,16 +81,16 @@ public:
   [[nodiscard]] std::unique_ptr<VulkanKernelModule> prepare(const VulkanProgram& program,
                                                             std::string& diagnostic);
 
-  // Uploads the launch buffers, dispatches the workgroups, and copies writable
-  // buffers back. The buffers stay daemon-owned host memory throughout.
-  [[nodiscard]] bool launch(VulkanKernelModule& module,
+  // Uploads buffers and records work; submission and waiting belong to runtime.
+  [[nodiscard]] std::unique_ptr<VulkanLaunch> prepare_launch(VulkanKernelModule& module,
                             std::span<const VulkanLaunchBuffer> buffers,
                             std::uint32_t element_count, std::string& diagnostic);
 
 private:
   struct State;
-  std::unique_ptr<State> state_;
+  std::shared_ptr<State> state_;
 
+  friend class VulkanLaunch;
   friend std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route();
 };
 

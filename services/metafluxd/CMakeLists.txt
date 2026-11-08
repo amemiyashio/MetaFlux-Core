@@ -39,11 +39,6 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
     )
   endif()
   target_link_libraries(metafluxd PRIVATE MetaFlux::CompilerVulkan)
-  target_include_directories(
-    metafluxd
-    PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src"
-            "${METAFLUX_VULKAN_SDK_DIR}/include"
-  )
   target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=1)
 endif()
 
@@ -64,6 +59,7 @@ target_link_libraries(
   PRIVATE
     MetaFlux::ComputeAmdRdna3Worker
     MetaFlux::ExecutionVulkanWorker
+    MetaFlux::RuntimeExecution
     MetaFlux::RuntimeCore
     MetaFlux::CompilerCore
     MetaFlux::ClientFastpath

@@ -11,3 +11,14 @@ else()
 endif()
 metaflux_configure_target(metaflux_execution_vulkan_worker CXX)
 metaflux_register_component_graph_entry(metaflux_execution_vulkan_worker execution.vulkan.worker execution-worker CXX)
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND METAFLUX_DAEMON_VULKAN_EXECUTION)
+  add_executable(metaflux_vulkan_worker_test "${PROJECT_SOURCE_DIR}/tests/architecture/compute_semantics.cpp")
+  target_compile_definitions(metaflux_vulkan_worker_test PRIVATE METAFLUX_TEST_VULKAN_COMPUTE=1)
+  target_link_libraries(metaflux_vulkan_worker_test PRIVATE MetaFlux::CompilerCore
+    MetaFlux::CompilerPtx MetaFlux::CompilerVulkan MetaFlux::ComputeDispatch
+    MetaFlux::RuntimeExecution MetaFlux::ExecutionVulkanWorker)
+  metaflux_configure_target(metaflux_vulkan_worker_test CXX)
+  add_test(NAME metaflux.architecture-integration.vulkan-worker COMMAND metaflux_vulkan_worker_test --vulkan)
+  set_tests_properties(metaflux.architecture-integration.vulkan-worker PROPERTIES
+    ENVIRONMENT "METAFLUX_VULKAN_EXECUTION=1" RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 90)
+endif()
