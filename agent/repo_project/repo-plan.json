@@ -1,7 +1,7 @@
 {
   "repo_initiative": "initiative-high-throughput-serving",
   "repo_plan_id": "plan-high-throughput-serving",
-  "repo_plan_revision": 580,
+  "repo_plan_revision": 610,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -169,10 +169,13 @@
         "agent/repo_tests/repo_core/repo_test_recursive.py",
         "agent/repo_tests/repo_project/repo_test_plan.py",
         "tests/architecture/registration.cmake",
-        "plugins/compat/llama_cpp/tools/"
+        "plugins/compat/llama_cpp/tools/",
+        "docs/architecture/module-layout.md",
+        "docs/architecture/repo-layout.md",
+        "docs/architecture/README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "blocked",
       "repo_task_kind": "coordination",
       "repo_title": "Deliver serving through driver, memory, compute and final qualification stages",
       "repo_validation_revision": 3
@@ -1359,6 +1362,80 @@
       "repo_task_kind": "execution",
       "repo_title": "Eliminate avoidable steady-state remapping and data movement",
       "repo_validation_revision": 1
+    },
+    {
+      "repo_acceptance": [
+        "check:focused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\"], check=True)\nfiles = [Path(\"docs/architecture/module-layout.md\"), Path(\"docs/architecture/repo-layout.md\"), Path(\"docs/architecture/README.md\")]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
+          ],
+          "repo_id": "focused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "User-requested architecture and responsibility naming. Publish a concrete target design using adapters, compiler, compute, execution, transports and services; retain runtime and contracts as explicit shared blocks. This documentation delivery does not move product sources, qualify GPU behavior, replace bandwidth acceptance, change its exhausted budget, or claim a completed source migration. Source relocation requires separately planned scope and lifecycle resolution for retained frozen paths.",
+      "repo_id": "task-module-architecture",
+      "repo_outcome": "A checked architecture design and mapping provides one consistent vocabulary for subsequent source migration.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-serving",
+      "repo_priority": 220,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/architecture/module-layout.md",
+        "docs/architecture/repo-layout.md",
+        "docs/architecture/README.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "delivered",
+      "repo_task_kind": "coordination",
+      "repo_title": "Define named architecture blocks and source migration boundaries"
+    },
+    {
+      "repo_acceptance": [
+        "check:focused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\"], check=True)\nfiles = [Path(\"docs/architecture/module-layout.md\"), Path(\"docs/architecture/repo-layout.md\"), Path(\"docs/architecture/README.md\")]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
+          ],
+          "repo_id": "focused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Read actual implementation and CMake links, replace the inaccurate mandatory four-stage account with an actual/current view and named target design. Define clear module responsibilities, current-to-target path mapping, consistent component and CMake naming, two deployment routes, dependency rules and migration verification. Mark target names and unimplemented parts explicitly.",
+      "repo_id": "task-module-naming",
+      "repo_outcome": "Architecture documentation names the modules and boundaries, distinguishes current code from the target, and supplies a reviewable migration map.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "task-module-architecture",
+      "repo_priority": 220,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/architecture/module-layout.md",
+        "docs/architecture/repo-layout.md",
+        "docs/architecture/README.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "delivered",
+      "repo_task_kind": "execution",
+      "repo_title": "Document responsibility layers, block names and migration mapping"
     }
   ],
   "repo_work_item": "work-item-high-throughput-serving-0001"
