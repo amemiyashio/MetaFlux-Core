@@ -1,5 +1,7 @@
 #include "metaflux/compute/amd/rdna3/worker.hpp"
 
+#include "metaflux/backend/execution.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -370,7 +372,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
   return module;
 }
 
-bool ExecutionRoute::launch(KernelModule& module,
+bool ExecutionRoute::execute(KernelModule& module,
                                         std::span<const LaunchBuffer> buffers,
                                         std::uint32_t element_count,
                                         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
@@ -1433,7 +1435,7 @@ std::shared_ptr<ExecutionRoute> global_execution_route() {
   return candidate;
 }
 
-bool ExecutionRoute::launch_swiglu_pipeline(
+bool ExecutionRoute::execute_pipeline(
     KernelModule& swiglu_module,
     KernelModule& down_module,
     std::span<const LaunchBuffer> buffers,
@@ -1579,7 +1581,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
   return nullptr;
 }
 
-bool ExecutionRoute::launch(KernelModule& module,
+bool ExecutionRoute::execute(KernelModule& module,
                                         std::span<const LaunchBuffer> buffers,
                                         std::uint32_t element_count,
                                         std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t grid_z,
@@ -1598,7 +1600,7 @@ bool ExecutionRoute::launch(KernelModule& module,
   return false;
 }
 
-bool ExecutionRoute::launch_swiglu_pipeline(
+bool ExecutionRoute::execute_pipeline(
     KernelModule& swiglu_module,
     KernelModule& down_module,
     std::span<const LaunchBuffer> buffers,
@@ -1630,3 +1632,63 @@ std::shared_ptr<ExecutionRoute> global_execution_route() { return nullptr; }
 } // namespace metaflux::compute::amd_rdna3
 
 #endif
+
+
+namespace metaflux::compute::amd_rdna3 {
+mf_compute_context ExecutionRoute::compute_context() noexcept {
+  return {sizeof(mf_compute_context),MF_BACKEND_TARGET_AMD_RDNA3,this,&ExecutionRoute::execute_request};
+}
+mf_backend_status_v1 ExecutionRoute::execute_request(void* owner,const mf_compute_call* call) {
+  if (call->operation!=MF_COMPUTE_WORKER && call->operation!=MF_COMPUTE_WORKER_PIPELINE)
+    return MF_BACKEND_UNSUPPORTED;
+  if (call->argument_size!=sizeof(mf_compute_worker_request)) return MF_BACKEND_INVALID_ARGUMENT;
+  const auto& request=*static_cast<const mf_compute_worker_request*>(call->arguments);
+  if (!owner || !request.module || (request.buffer_count && !request.buffers))
+    return MF_BACKEND_INVALID_ARGUMENT;
+  auto& route=*static_cast<ExecutionRoute*>(owner);
+  auto& module=*static_cast<KernelModule*>(request.module);
+  const std::span<const LaunchBuffer> buffers{request.buffers,request.buffer_count};
+  std::string diagnostic;
+  bool success=false;
+  if (call->operation==MF_COMPUTE_WORKER_PIPELINE) {
+    if (!request.auxiliary_module) return MF_BACKEND_INVALID_ARGUMENT;
+    success=route.execute_pipeline(module,*static_cast<KernelModule*>(request.auxiliary_module),
+        buffers,request.n,request.k,diagnostic);
+  } else {
+    success=route.execute(module,buffers,request.elements,
+        request.grid[0],request.grid[1],request.grid[2],
+        request.block[0],request.block[1],request.block[2],diagnostic);
+  }
+  if (request.diagnostic && request.diagnostic_capacity) {
+    const auto count=std::min(diagnostic.size(),request.diagnostic_capacity-1);
+    std::memcpy(request.diagnostic,diagnostic.data(),count);request.diagnostic[count]='\0';
+  }
+  return success ? MF_BACKEND_SUCCESS : MF_BACKEND_INTERNAL_ERROR;
+}
+bool ExecutionRoute::launch(KernelModule& module,std::span<const LaunchBuffer> buffers,
+    std::uint32_t elements,std::uint32_t gx,std::uint32_t gy,std::uint32_t gz,
+    std::uint32_t bx,std::uint32_t by,std::uint32_t bz,std::string& diagnostic) {
+  char message[1024]{};
+  mf_compute_worker_request request{};
+  request.module=&module;request.buffers=buffers.data();request.buffer_count=buffers.size();
+  request.elements=elements;request.grid[0]=gx;request.grid[1]=gy;request.grid[2]=gz;
+  request.block[0]=bx;request.block[1]=by;request.block[2]=bz;
+  request.diagnostic=message;request.diagnostic_capacity=sizeof(message);
+  auto context=compute_context();
+  const auto status=mf_compute_invoke(&context,MF_COMPUTE_WORKER,&request,sizeof(request),nullptr,0);
+  diagnostic=message;
+  return status==MF_BACKEND_SUCCESS;
+}
+bool ExecutionRoute::launch_swiglu_pipeline(KernelModule& module,KernelModule& down,
+    std::span<const LaunchBuffer> buffers,std::uint32_t n,std::uint32_t k,std::string& diagnostic) {
+  char message[1024]{};
+  mf_compute_worker_request request{};
+  request.module=&module;request.auxiliary_module=&down;
+  request.buffers=buffers.data();request.buffer_count=buffers.size();request.n=n;request.k=k;
+  request.diagnostic=message;request.diagnostic_capacity=sizeof(message);
+  auto context=compute_context();
+  const auto status=mf_compute_invoke(&context,MF_COMPUTE_WORKER_PIPELINE,&request,sizeof(request),nullptr,0);
+  diagnostic=message;
+  return status==MF_BACKEND_SUCCESS;
+}
+} // namespace metaflux::compute::amd_rdna3

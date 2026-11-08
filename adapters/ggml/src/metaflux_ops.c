@@ -1,4 +1,4 @@
-#include "metaflux/compute/amd/rdna3/dispatch.h"
+#include "metaflux_compute.h"
 /* Rotation, gated-linear-unit and attention dispatch for the MetaFlux ggml
  * backend.
  *
@@ -140,7 +140,7 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
     request.positions=(const int32_t *)node->src[1]->data;
     request.freq_base=freq_base; request.freq_scale=freq_scale; request.attn_factor=attn_factor;
     if (!mf_tensor_address(node,&request.dst) || !mf_tensor_address(x,&request.src)) return false;
-    return mf_compute_rope(&request);
+    return mf_adapter_compute(MF_COMPUTE_ROPE,&request,sizeof(request),NULL,0);
 }
 
 /* ------------------------------------------------------- gated linear unit */
@@ -196,7 +196,7 @@ static bool mf_glu_dispatch(struct ggml_tensor * node) {
     request.n=elements;
     if (!mf_tensor_address(node,&request.c) || !mf_tensor_address(node->src[0],&request.a) ||
         !mf_tensor_address(node->src[1],&request.b)) return false;
-    return mf_compute_binary(MF_COMPUTE_GLU_F32,&request);
+    return mf_adapter_compute(MF_COMPUTE_GLU,&request,sizeof(request),NULL,0);
 }
 
 /* -------------------------------------------------------------- attention */
@@ -305,7 +305,7 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     g_attn_hash_k_before = mf_hash_bytes(k->data, ggml_nbytes(k));
     g_attn_hash_v_before = mf_hash_bytes(v->data, ggml_nbytes(v));
     g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
-    const bool launched = mf_compute_attention(&args);
+    const bool launched = mf_adapter_compute(MF_COMPUTE_ATTENTION,&args,sizeof(args),NULL,0);
     if (launched) {
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
     }

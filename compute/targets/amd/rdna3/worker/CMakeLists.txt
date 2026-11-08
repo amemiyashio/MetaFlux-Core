@@ -1,7 +1,7 @@
 add_library(metaflux_compute_amd_rdna3_worker STATIC src/worker.cpp)
 add_library(MetaFlux::ComputeAmdRdna3Worker ALIAS metaflux_compute_amd_rdna3_worker)
 target_include_directories(metaflux_compute_amd_rdna3_worker PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(metaflux_compute_amd_rdna3_worker PRIVATE MetaFlux::ClientProtocol MetaFlux::RuntimeExecution)
+target_link_libraries(metaflux_compute_amd_rdna3_worker PUBLIC MetaFlux::ComputeDispatch PRIVATE MetaFlux::ClientProtocol MetaFlux::RuntimeExecution)
 if(METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
   target_compile_definitions(metaflux_compute_amd_rdna3_worker PRIVATE METAFLUX_COMPUTE_AMD_KFD_WORKER=1)
   target_link_libraries(metaflux_compute_amd_rdna3_worker PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels)

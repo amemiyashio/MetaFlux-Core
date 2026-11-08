@@ -3,6 +3,7 @@
 
 
 
+#include "metaflux/compute/dispatch.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,12 +43,7 @@ private:
 };
 
 // One launch buffer view: host bytes and writability mark
-struct LaunchBuffer final {
-  std::byte* bytes = nullptr;
-  std::size_t size_bytes = 0;
-  bool writable = false;
-  std::uint64_t gpu_va = 0;
-};
+using LaunchBuffer = mf_compute_buffer;
 
 // Process-wide single-adapter AMD GPU native compute route
 [[nodiscard]] std::shared_ptr<class ExecutionRoute> global_execution_route();
@@ -60,6 +56,7 @@ public:
   ExecutionRoute& operator=(const ExecutionRoute&) = delete;
 
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] mf_compute_context compute_context() noexcept;
 
   // Prepares a kernel module from Kernel IR and operation opcode
   [[nodiscard]] std::unique_ptr<KernelModule> prepare(std::string_view entry_point,
@@ -104,6 +101,12 @@ public:
   struct State;
 
 private:
+  static mf_backend_status_v1 execute_request(void*,const mf_compute_call*);
+  [[nodiscard]] bool execute(KernelModule&,std::span<const LaunchBuffer>,std::uint32_t,
+      std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,std::string&);
+  [[nodiscard]] bool execute_pipeline(KernelModule&,KernelModule&,
+      std::span<const LaunchBuffer>,std::uint32_t,std::uint32_t,std::string&);
+
   std::unique_ptr<State> state_;
 
   friend std::shared_ptr<ExecutionRoute> global_execution_route();

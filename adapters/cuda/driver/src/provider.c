@@ -6750,10 +6750,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         }
       }
       if (native_request.kind!=MF_COMPUTE_NATIVE_NONE) {
-        const mf_compute_submission submitted=mf_compute_submit_native(&native_request);
-        if (submitted!=MF_COMPUTE_SUBMIT_UNSUPPORTED) {
+        mf_compute_submission submitted=MF_COMPUTE_SUBMIT_FAILED;
+        mf_compute_context compute=mf_compute_amd_native_context();
+        const mf_backend_status_v1 status=mf_compute_invoke(&compute,MF_COMPUTE_NATIVE,
+            &native_request,sizeof(native_request),&submitted,sizeof(submitted));
+        if (status!=MF_BACKEND_UNSUPPORTED) {
           mf_cuda_queue_unlock();
-          return submitted==MF_COMPUTE_SUBMITTED ? CUDA_SUCCESS : CUDA_ERROR_LAUNCH_FAILED;
+          return status==MF_BACKEND_SUCCESS && submitted==MF_COMPUTE_SUBMITTED ? CUDA_SUCCESS : CUDA_ERROR_LAUNCH_FAILED;
         }
       }
 

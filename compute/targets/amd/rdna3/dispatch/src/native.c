@@ -2,6 +2,20 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux/runtime/execution.h"
 
+static mf_backend_status_v1 execute_native(void* state,const mf_compute_call* call) {
+  (void)state;
+  if (call->operation!=MF_COMPUTE_NATIVE) return MF_BACKEND_UNSUPPORTED;
+  if (call->argument_size!=sizeof(mf_compute_native_request) ||
+      call->result_size!=sizeof(mf_compute_submission)) return MF_BACKEND_INVALID_ARGUMENT;
+  const mf_compute_submission result=mf_compute_submit_native(call->arguments);
+  *(mf_compute_submission*)call->result=result;
+  return result==MF_COMPUTE_SUBMITTED ? MF_BACKEND_SUCCESS :
+      (result==MF_COMPUTE_SUBMIT_UNSUPPORTED ? MF_BACKEND_UNSUPPORTED : MF_BACKEND_INTERNAL_ERROR);
+}
+mf_compute_context mf_compute_amd_native_context(void) {
+  return (mf_compute_context){sizeof(mf_compute_context),MF_BACKEND_TARGET_AMD_RDNA3,0,execute_native};
+}
+
 static uint64_t submit_native(uint64_t kernel,const void* args,size_t bytes,
     uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds,int wait) {
   mf_backend_binding_v1 binding;mf_runtime_execution context;

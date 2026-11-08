@@ -1,3 +1,4 @@
+add_subdirectory(core/dispatch)
 add_subdirectory(targets/amd/rdna3/kernels)
 if(METAFLUX_BUILD_CUDA_DRIVER_PROVIDER OR METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
   add_subdirectory(targets/amd/rdna3/dispatch)

@@ -13,7 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "metaflux_matmul.h"
-#include "metaflux/compute/amd/rdna3/dispatch.h"
+#include "metaflux_compute.h"
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
@@ -373,7 +373,7 @@ bool mf_mul_mat_dispatch(struct ggml_tensor *node) {
     if (!mf_tensor_address(node->src[1],&request.activation_va) ||
         !mf_tensor_address(node,&request.output_va)) return false;
     mf_compute_matmul_result result;
-    if (!mf_compute_matmul(&request,&result)) return false;
+    if (!mf_adapter_compute(MF_COMPUTE_PACKED_MATMUL,&request,sizeof(request),&result,sizeof(result))) return false;
     mf_gemv_audit(node,weight,request.m);
     if (result.batched) ++g_prefill_dispatches; else ++g_decode_dispatches;
     g_gpu_seconds+=result.gpu_seconds;

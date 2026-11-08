@@ -1,14 +1,14 @@
-add_library(metaflux_compute_amd_rdna3_dispatch STATIC src/matmul.c src/ops.c)
+add_library(metaflux_compute_amd_rdna3_dispatch STATIC src/matmul.c src/ops.c src/target.c)
 add_library(MetaFlux::ComputeAmdRdna3Dispatch ALIAS metaflux_compute_amd_rdna3_dispatch)
 add_library(metaflux_compute_amd_rdna3_native STATIC src/native.c)
 add_library(MetaFlux::ComputeAmdRdna3Native ALIAS metaflux_compute_amd_rdna3_native)
 target_include_directories(metaflux_compute_amd_rdna3_native PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(metaflux_compute_amd_rdna3_native PUBLIC MetaFlux::OperatorContract PRIVATE MetaFlux::ExecutionAmdKfdBridge MetaFlux::RuntimeExecution)
+target_link_libraries(metaflux_compute_amd_rdna3_native PUBLIC MetaFlux::OperatorContract MetaFlux::ComputeDispatch PRIVATE MetaFlux::ExecutionAmdKfdBridge MetaFlux::RuntimeExecution)
 metaflux_configure_target(metaflux_compute_amd_rdna3_native C)
 metaflux_register_component_graph_entry(metaflux_compute_amd_rdna3_native compute.targets.amd.rdna3.native compute-dispatch C)
 target_include_directories(metaflux_compute_amd_rdna3_dispatch PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(metaflux_compute_amd_rdna3_dispatch
-  PUBLIC MetaFlux::OperatorContract PRIVATE MetaFlux::ExecutionAmdKfdBridge m)
+  PUBLIC MetaFlux::OperatorContract MetaFlux::ComputeDispatch PRIVATE MetaFlux::ExecutionAmdKfdBridge m)
 metaflux_configure_target(metaflux_compute_amd_rdna3_dispatch C)
 metaflux_register_component_graph_entry(
   metaflux_compute_amd_rdna3_dispatch compute.targets.amd.rdna3.dispatch compute-dispatch C)

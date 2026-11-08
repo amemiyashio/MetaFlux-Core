@@ -21,7 +21,7 @@
 /* posix_memalign is what gives a buffer its page alignment. */
 #define _POSIX_C_SOURCE 200809L
 
-#include "metaflux/compute/amd/rdna3/dispatch.h"
+#include "metaflux_compute.h"
 
 #include "ggml-backend-impl.h"
 
@@ -153,7 +153,7 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
     request.rows=rows; request.hidden=hidden; request.eps=eps;
     if (!mf_tensor_address(node,&request.y) || !mf_tensor_address(node->src[0],&request.x)) return false;
     if (node->src[1] && !mf_tensor_address(node->src[1],&request.gamma)) return false;
-    return mf_compute_norm(&request);
+    return mf_adapter_compute(MF_COMPUTE_NORM,&request,sizeof(request),NULL,0);
 }
 
 static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
@@ -166,7 +166,7 @@ static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
     request.n=elements;
     if (!mf_tensor_address(node,&request.c) || !mf_tensor_address(node->src[0],&request.a) ||
         !mf_tensor_address(node->src[1],&request.b)) return false;
-    return mf_compute_binary(node->op==GGML_OP_ADD ? MF_COMPUTE_ADD_F32 : MF_COMPUTE_MUL_F32,&request);
+    return mf_adapter_compute(node->op==GGML_OP_ADD ? MF_COMPUTE_ADD : MF_COMPUTE_MUL,&request,sizeof(request),NULL,0);
 }
 
 /* ------------------------------------------------------------------ device */
