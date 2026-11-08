@@ -14,7 +14,7 @@ class RepoGpuExecutionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[3]
-        source = root / ("adapters/ggml" if (root / "adapters").is_dir() else "plugins/compat/llama_cpp")
+        source = root / ("adapters/ggml" if (root / "adapters/ggml/tests/gpu_acceptance.py").is_file() else "plugins/compat/llama_cpp")
         path = source / "tests/gpu_acceptance.py"
         spec = importlib.util.spec_from_file_location("repo_gpu_execution_fixture", path)
         cls.module = importlib.util.module_from_spec(spec)

@@ -501,7 +501,7 @@ class RepoServingSamplerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[3]
-        adapter = root / ("adapters/ggml" if (root / "adapters").is_dir() else "plugins/compat/llama_cpp")
+        adapter = root / ("adapters/ggml" if (root / "adapters/ggml/tests/serving_acceptance.py").is_file() else "plugins/compat/llama_cpp")
         def module(name, path):
             spec = importlib.util.spec_from_file_location(name, path)
             loaded = importlib.util.module_from_spec(spec)

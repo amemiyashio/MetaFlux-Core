@@ -23,6 +23,73 @@ from agent.repo_engine.repo_write_boundary import repo_boundary_command, repo_pr
 from agent.repo_engine.repo_execution_context import require_repo_execution_context
 
 
+# Required routes are explicit so a missing build option or registration cannot
+# silently shrink architecture acceptance to whichever tests happen to exist.
+REPO_LAYERED_REQUIRED_TESTS = {
+    "execution-sharing": frozenset({
+        "metaflux.execution-sharing.core",
+        "metaflux.kfd-driver-repair.bridge",
+        "metaflux.execution-sharing.worker",
+        "metaflux.kfd",
+        "metaflux.prefill_map",
+    }),
+    "compute-routing": frozenset({
+        "metaflux.compute-routing.w4",
+        "metaflux.compute-routing.w8",
+        "metaflux.unit.operator-core",
+        "metaflux.compute-routing.ggml-ops",
+        "metaflux.compute-routing.ggml-w4",
+        "metaflux.scratch_pad",
+    }),
+    "architecture-integration": frozenset({
+        "metaflux.architecture-integration.boundaries",
+        "metaflux.integration.provider.co-load",
+        "metaflux.integration.daemon-cross-process",
+        "metaflux.integration.daemon-execution-modes",
+        "metaflux.integration.daemon-compiler-worker",
+        "metaflux.unit.runtime-lifecycle",
+        "metaflux.unit.runtime-lifecycle-normalizer",
+        "metaflux.unit.runtime-lifecycle-dispatch",
+        "metaflux.integration.runtime-registry-recovery",
+        "metaflux.transport.cdev-lifecycle-failure",
+        "metaflux.transport.vfio-user-lifecycle-failure",
+        "metaflux.abi.provider.cuda.bootstrap",
+        "metaflux.abi.provider.cuda.dynamic",
+        "metaflux.abi.provider.cuda.exports",
+        "metaflux.abi.provider.cublas.bootstrap",
+        "metaflux.abi.provider.cublas.dynamic",
+        "metaflux.abi.provider.cublas.exports",
+        "metaflux.abi.provider.nvml.bootstrap",
+        "metaflux.abi.provider.nvml.dynamic",
+        "metaflux.abi.provider.nvml.exports",
+        "metaflux.integration.cuda-add-copy-managed",
+        "metaflux.integration.cuda-add-copy-managed.cold-jit",
+        "metaflux.integration.cuda-add-copy-managed.warm-jit",
+        "metaflux.integration.cuda-add-copy-managed.aot",
+        "metaflux.integration.cuda-reduction-managed",
+        "metaflux.integration.cuda-reduction-managed.cold-jit",
+        "metaflux.integration.cuda-reduction-managed.warm-jit",
+        "metaflux.integration.cuda-reduction-managed.aot",
+    }),
+}
+
+
+def repo_select_acceptance_tests(catalog: dict, check_id: str) -> list[str]:
+    pattern = re.compile(r"(^|\.)" + re.escape(check_id) + r"($|\.)")
+    required = REPO_LAYERED_REQUIRED_TESTS.get(check_id, frozenset())
+    names = {test["name"] for test in catalog.get("tests", [])}
+    missing = required - names
+    if missing:
+        raise ValueError("required architecture tests are missing: " + ", ".join(sorted(missing)))
+    selected = []
+    for test in catalog.get("tests", []):
+        labels = next((prop["value"] for prop in test.get("properties", []) if prop["name"] == "LABELS"), [])
+        if test["name"] in required or pattern.search(test["name"]) or "check:" + check_id in labels:
+            selected.append(test["name"])
+    return selected
+
+
+
 def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") -> dict:
     root = repo_writable_path(root)
     try:
@@ -80,25 +147,30 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
                                  METAFLUX_REPO_POLICY_DIGEST=repo_policy_digest(policy),
                                  METAFLUX_REPO_PRESET=preset)
         configure = ["cmake", "--preset", preset]
-        if check_id == "module-layout" or (policy and ("backend" in policy["repo_required_roles"] or check_id in {"memory-bandwidth", "compute-throughput"})):
-            if check_id not in {"serving-baseline", "kfd-driver-repair", "module-layout"}:
+        if check_id == "module-layout" or check_id in REPO_LAYERED_REQUIRED_TESTS or (policy and ("backend" in policy["repo_required_roles"] or check_id in {"memory-bandwidth", "compute-throughput"})):
+            if check_id not in {"serving-baseline", "kfd-driver-repair", "module-layout"} and check_id not in REPO_LAYERED_REQUIRED_TESTS:
                 from agent.repo_engine.repo_baseline import repo_inherit_serving_baseline
                 repo_inherit_serving_baseline(root)
             command(["bash", "adapters/ggml/build.sh", "--client-only"])
             configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
                               "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
                               "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
+        if check_id == "architecture-integration":
+            from agent.repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
+            context = json.loads((root / "agent/agent_tmp/harness/repo-scheduler.json").read_text())
+            spec = RepoEnvironmentSpec("default", context["repo_flake_revision"], "")
+            headers = command(repo_nix_command(root, spec, [
+                "python3", "-B", "-c",
+                'import os; print(os.environ["METAFLUX_NVIDIA_HEADER_DIR"])'])).strip()
+            if not headers or not Path(headers).is_absolute():
+                raise ValueError("pinned default shell did not supply NVIDIA headers")
+            configure.append("-DMETAFLUX_NVIDIA_HEADER_DIR=" + headers)
         if check_id in {"memory-bandwidth", "compute-throughput"}:
             configure.append("-DMETAFLUX_BUILD_BENCHMARKS=ON")
         command(configure)
         build = repo_writable_path(root / "tmp/build" / preset, root=root)
         catalog = json.loads(command(["ctest", "--test-dir", str(build), "--show-only=json-v1"]))
-        pattern = re.compile(r"(^|\.)" + re.escape(check_id) + r"($|\.)")
-        selected = []
-        for test in catalog.get("tests", []):
-            labels = next((prop["value"] for prop in test.get("properties", []) if prop["name"] == "LABELS"), [])
-            if pattern.search(test["name"]) or "check:" + check_id in labels:
-                selected.append(test["name"])
+        selected = repo_select_acceptance_tests(catalog, check_id)
         report["repo_selected_tests"] = selected
         if not selected:
             raise ValueError(f"No CTest matches check:{check_id}. Implement and register a focused test with LABELS 'check:{check_id}' or a '.{check_id}' name segment.")

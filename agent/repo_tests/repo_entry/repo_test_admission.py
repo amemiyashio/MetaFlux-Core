@@ -190,6 +190,10 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
             "nix/runtime.nix", "flake.lock",
             "tests/architecture/registration.cmake",
             "tests/architecture/test_module_layout.py",
+            "tests/architecture/test_layer_boundaries.py",
+            "tests/architecture/worker_lifetime.cpp",
+            "execution/amd/kfd/core/tests/core_test.c",
+            "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
             "tools/check-component-graph.py",
             "cmake/MetaFluxComponentGraph.cmake",
         ):

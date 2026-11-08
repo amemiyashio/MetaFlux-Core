@@ -24,6 +24,10 @@ REPO_ACCEPTANCE_TEST_FILES = frozenset({
     "agent/repo_tests/repo_core/repo_test_measurements.py",
     "agent/repo_tests/repo_core/repo_test_route.py",
     "tests/architecture/test_module_layout.py",
+    "tests/architecture/test_layer_boundaries.py",
+    "tests/architecture/worker_lifetime.cpp",
+    "execution/amd/kfd/core/tests/core_test.c",
+    "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
     "tools/check-component-graph.py",
     "cmake/MetaFluxComponentGraph.cmake",
 })
