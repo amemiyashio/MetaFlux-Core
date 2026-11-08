@@ -23,6 +23,9 @@ REPO_CONFORMANCE_CHECKS = frozenset({
 REPO_ACCEPTANCE_TEST_FILES = frozenset({
     "agent/repo_tests/repo_core/repo_test_measurements.py",
     "agent/repo_tests/repo_core/repo_test_route.py",
+    "tests/architecture/test_module_layout.py",
+    "tools/check-component-graph.py",
+    "cmake/MetaFluxComponentGraph.cmake",
 })
 
 
@@ -50,6 +53,7 @@ def repo_harness_digest(root: Path) -> str:
     for name in ("AGENTS.md", "flake.nix", "flake.lock", ".codex/config.toml", ".codex/hooks.json", ".claude/settings.json", ".zcode/config.json", ".githooks/pre-commit", "tests/architecture/registration.cmake"):
         if (root / name).exists():
             paths.add(root / name)
+    paths.update(root / name for name in REPO_ACCEPTANCE_TEST_FILES if (root / name).exists())
     digest = hashlib.sha256()
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()

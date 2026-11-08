@@ -41,7 +41,7 @@ class RepoAutomaticCheckTests(unittest.TestCase):
 
     def test_profile_selects_existing_cmake_preset(self):
         for values, expected in (({"repo_owner": "provider"}, "provider"),
-                                 ({"repo_scope": ["plugins/backend/vulkan/"]}, "vulkan"),
+                                 ({"repo_scope": ["execution/vulkan/"]}, "vulkan"),
                                  ({"repo_shell_profile": "release"}, "release"),
                                  ({"repo_shell_profile": "rocm"}, "dev")):
             with self.subTest(values=values):
@@ -74,7 +74,7 @@ class RepoAutomaticCheckTests(unittest.TestCase):
     def test_baseline_replan_cannot_normalize_back_to_debug(self):
         parent = {"repo_id": "root", "repo_title": "Root", "repo_task_kind": "coordination", "repo_acceptance": ["check:serving-baseline"]}
         plan = {"repo_tasks": [parent], "repo_plan_revision": 1}
-        leaf = {"repo_id": "baseline", "repo_parent_task_id": "root", "repo_scope": ["plugins/compat/llama_cpp/"],
+        leaf = {"repo_id": "baseline", "repo_parent_task_id": "root", "repo_scope": ["adapters/ggml/"],
                 "repo_outcome": "verified W4 baseline", "repo_risk": "cross-component", "repo_shell_profile": "rocm",
                 "repo_acceptance": ["check:serving-baseline"]}
         apply_repo_plan_patch(plan, RepoPlanPatch("root", (leaf,)))
@@ -117,7 +117,7 @@ class RepoAutomaticCheckTests(unittest.TestCase):
                 policy_path.parent.mkdir(parents=True)
                 policy_path.write_text(json.dumps({"repo_acceptance_policies": [policy]}))
             if check_id == "memory-bandwidth":
-                script = root / "plugins/compat/llama_cpp/build.sh"
+                script = root / "adapters/ggml/build.sh"
                 script.parent.mkdir(parents=True)
                 script.write_text("#!/bin/sh\nexit 0\n")
             with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"), \

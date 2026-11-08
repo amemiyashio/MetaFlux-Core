@@ -13,6 +13,8 @@ class RepoClientSelectionProbeTests(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(__file__).resolve().parents[3]
+        adapter = root / ("adapters/ggml" if (root / "adapters").is_dir() else "plugins/compat/llama_cpp")
+        bridge = root / ("execution/amd/kfd/bridge/include" if (root / "execution").is_dir() else "plugins/compat/cuda/abi/driver/src")
         directory = Path(cls.directory.name)
         source = directory / "probe.c"
         source.write_text(r'''
@@ -43,9 +45,9 @@ int main(void) {
 }
 ''')
         cls.binary = directory / "probe"
-        result = subprocess.run(["cc", "-std=c17", "-I" + str(root / "plugins/compat/llama_cpp/src"),
-            "-I" + str(root / "plugins/compat/cuda/abi/driver/src"), str(source),
-            str(root / "plugins/compat/llama_cpp/src/metaflux_queue.c"), "-o", str(cls.binary)],
+        result = subprocess.run(["cc", "-std=c17", "-I" + str(adapter / "src"),
+            "-I" + str(bridge), str(source),
+            str(adapter / "src/metaflux_queue.c"), "-o", str(cls.binary)],
             capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)

@@ -189,6 +189,9 @@ class RepoAdmissionIntegrationTests(unittest.TestCase):
             ".agents/skills/repo-agent-conformance/SKILL.md",
             "nix/runtime.nix", "flake.lock",
             "tests/architecture/registration.cmake",
+            "tests/architecture/test_module_layout.py",
+            "tools/check-component-graph.py",
+            "cmake/MetaFluxComponentGraph.cmake",
         ):
             with self.subTest(path=relative):
                 repo_fixture_self_check(self.root)

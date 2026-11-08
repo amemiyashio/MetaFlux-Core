@@ -32,6 +32,12 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     "operator-core": {"operator-contract", "shared-device-layout"},
     # Application-side plugins (C17 closure).
     "passthrough-helper": set(),
+    "compute-kernels": set(),
+    "execution-host": {"compute-kernels"},
+    "application-host": {
+        "client-protocol", "client-fastpath", "passthrough-helper",
+        "transport-client", "operator-contract", "execution-host",
+    },
     "compat-provider": {
         "client-protocol",
         "client-fastpath",
@@ -47,7 +53,7 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     },
     "compiler-frontend": {"compiler-core"},
     # Worker-side plugins.
-    "operator-target": {"operator-core", "backend-plugin-api"},
+    "operator-target": {"operator-core", "backend-plugin-api", "compute-kernels"},
     "backend-compiler": {"compiler-core", "backend-runtime"},
     "backend-runtime": {"backend-plugin-api", "operator-target"},
     "pci-presentation": set(),
@@ -55,6 +61,7 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     # queue implementation and enabled ecosystem frontends on the worker side;
     # neither dependency permits an application-side edge back to the daemon.
     "daemon": {
+        "compute-kernels",
         "client-fastpath",
         "runtime-core",
         "compiler-core",
@@ -73,6 +80,8 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
 
 CLIENT_SIDE_ROLES = {
     "compat-provider",
+    "application-host",
+    "execution-host",
     "management-provider",
     "passthrough-helper",
     "transport-client",

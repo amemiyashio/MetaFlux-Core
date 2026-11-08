@@ -40,13 +40,15 @@ function(metaflux_write_component_graph output_path)
     list(GET fields 1 entry_role)
     list(GET fields 2 entry_target)
     list(GET fields 3 entry_language)
+    get_target_property(entry_source_dir "${entry_target}" SOURCE_DIR)
+    file(RELATIVE_PATH entry_source_dir "${PROJECT_SOURCE_DIR}" "${entry_source_dir}")
     if(entry_id IN_LIST component_ids)
       message(FATAL_ERROR "duplicate component graph id: ${entry_id}")
     endif()
     list(APPEND component_ids "${entry_id}")
     list(
       APPEND component_lines
-      "  {\"id\": \"${entry_id}\", \"role\": \"${entry_role}\", \"target\": \"${entry_target}\", \"language\": \"${entry_language}\"}"
+      "  {\"id\": \"${entry_id}\", \"role\": \"${entry_role}\", \"target\": \"${entry_target}\", \"language\": \"${entry_language}\", \"source_dir\": \"${entry_source_dir}\"}"
     )
   endforeach()
 

@@ -501,13 +501,14 @@ class RepoServingSamplerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[3]
+        adapter = root / ("adapters/ggml" if (root / "adapters").is_dir() else "plugins/compat/llama_cpp")
         def module(name, path):
             spec = importlib.util.spec_from_file_location(name, path)
             loaded = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(loaded)
             return loaded
-        cls.sampler = module("serving_sampler", root / "plugins/compat/llama_cpp/tests/serving_acceptance.py")
-        cls.materializer = module("client_materializer", root / "plugins/compat/llama_cpp/materialize_client_headers.py")
+        cls.sampler = module("serving_sampler", adapter / "tests/serving_acceptance.py")
+        cls.materializer = module("client_materializer", adapter / "materialize_client_headers.py")
 
     def test_first_failure_is_retained_and_never_retried_or_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -752,10 +753,10 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
                          dev_head=None, rel_head=None,
                          dev_env=None, rel_env=None,
                          omit_dev=False, omit_rel=False):
-        backend_dev = self.root / (dev_backend_path or "tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so")
+        backend_dev = self.root / (dev_backend_path or "tmp/build/dev/adapters/ggml/libggml-metaflux.so")
         backend_dev.parent.mkdir(parents=True, exist_ok=True)
         backend_dev.write_text("backend binary dev")
-        backend_rel = self.root / (rel_backend_path or "tmp/build/release/plugins/compat/llama_cpp/libggml-metaflux.so")
+        backend_rel = self.root / (rel_backend_path or "tmp/build/release/adapters/ggml/libggml-metaflux.so")
         backend_rel.parent.mkdir(parents=True, exist_ok=True)
         backend_rel.write_text("backend binary release")
 
@@ -842,7 +843,7 @@ class RepoKfdDriverRepairMeasurementTests(unittest.TestCase):
 
     def test_cross_preset_artifact_path_rejected(self):
         artifacts, measurements = self._create_dual_run(
-            rel_backend_path="tmp/build/dev/plugins/compat/llama_cpp/libggml-metaflux.so"
+            rel_backend_path="tmp/build/dev/adapters/ggml/libggml-metaflux.so"
         )
         with self.assertRaisesRegex(RepoMeasurementError, "does not match preset"):
             repo_validate_measurements(
@@ -1754,8 +1755,14 @@ class RepoPerformanceContractsTests(unittest.TestCase):
         tasks = {t["repo_id"]: t for t in view["repo_tasks"]}
 
         # Final qualification stays unclaimable until compute-parent integration passes
-        self.assertFalse(tasks["task-serving-qualification"]["repo_claimable"])
-        self.assertIn("task-compute-maximize", tasks["task-serving-qualification"]["repo_waiting_on"])
+        qualification = tasks["task-serving-qualification"]
+        self.assertFalse(qualification["repo_claimable"])
+        self.assertIn("task-compute-maximize", qualification["repo_depends_on"])
+        if qualification.get("repo_retained"):
+            self.assertEqual(qualification["repo_waiting_on"], [])
+            self.assertNotIn(qualification["repo_id"], view["repo_ready_tasks"])
+        else:
+            self.assertIn("task-compute-maximize", qualification["repo_waiting_on"])
 
         # Default adapter workers stay eligible without invented mandatory capability tags
         for t in plan["repo_tasks"]:
