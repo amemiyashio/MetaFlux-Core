@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-module-capability-documentation",
   "repo_initiative": "initiative-module-capability-documentation",
   "repo_plan_id": "plan-module-capability-documentation",
-  "repo_plan_revision": 713,
+  "repo_plan_revision": 718,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2132,7 +2132,7 @@
             "python3",
             "-B",
             "-c",
-            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\", \"HEAD^\", \"HEAD\"], check=True)\nfiles = [Path(p) for p in ['README.md', 'docs/architecture/README.md', 'docs/architecture/module-capabilities.md', 'adapters/README.md', 'adapters/cuda/README.md', 'adapters/ggml/README.md', 'runtime/README.md', 'runtime/session/README.md', 'runtime/assembly/README.md', 'compiler/README.md', 'compute/README.md', 'compute/targets/cpu/README.md', 'compute/targets/amd/rdna3/README.md', 'execution/README.md', 'execution/passthrough/README.md', 'execution/vulkan/README.md', 'transports/README.md', 'transports/memfd/README.md', 'transports/cdev/README.md', 'transports/vfio-user/README.md', 'services/README.md', 'services/metafluxd/README.md', 'services/metaflux-vfio-userd/README.md', 'linux-kernel-drivers/README.md']]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\", \"HEAD^\", \"HEAD\"], check=True)\nfiles = [Path(p) for p in ['README.md', 'docs/architecture/README.md', 'docs/architecture/module-capabilities.md', 'adapters/README.md', 'adapters/cuda/README.md', 'adapters/ggml/README.md', 'runtime/README.md', 'runtime/session/README.md', 'runtime/assembly/README.md', 'compiler/README.md', 'compute/README.md', 'compute/targets/cpu/README.md', 'compute/targets/amd/rdna3/README.md', 'execution/README.md', 'execution/passthrough/README.md', 'execution/vulkan/README.md', 'transports/README.md', 'transports/memfd/README.md', 'transports/cdev/README.md', 'transports/vfio-user/README.md', 'services/README.md', 'services/metafluxd/README.md', 'services/metaflux-vfio-userd/README.md', 'linux-kernel-drivers/README.md', 'compiler/frontends/ptx/README.md', 'contracts/README.md']]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
           ],
           "repo_id": "focused",
           "repo_optional": false,
@@ -2172,7 +2172,9 @@
         "services/README.md",
         "services/metafluxd/README.md",
         "services/metaflux-vfio-userd/README.md",
-        "linux-kernel-drivers/README.md"
+        "linux-kernel-drivers/README.md",
+        "compiler/frontends/ptx/README.md",
+        "contracts/README.md"
       ],
       "repo_shell_profile": "default",
       "repo_status": "ready",
@@ -2190,7 +2192,7 @@
             "python3",
             "-B",
             "-c",
-            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\", \"HEAD^\", \"HEAD\"], check=True)\nfiles = [Path(p) for p in ['README.md', 'docs/architecture/README.md', 'docs/architecture/module-capabilities.md', 'adapters/README.md', 'adapters/cuda/README.md', 'adapters/ggml/README.md', 'runtime/README.md', 'runtime/session/README.md', 'runtime/assembly/README.md', 'compiler/README.md', 'compute/README.md', 'compute/targets/cpu/README.md', 'compute/targets/amd/rdna3/README.md', 'execution/README.md', 'execution/passthrough/README.md', 'execution/vulkan/README.md', 'transports/README.md', 'transports/memfd/README.md', 'transports/cdev/README.md', 'transports/vfio-user/README.md', 'services/README.md', 'services/metafluxd/README.md', 'services/metaflux-vfio-userd/README.md', 'linux-kernel-drivers/README.md']]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run([\"git\", \"diff\", \"--check\", \"HEAD^\", \"HEAD\"], check=True)\nfiles = [Path(p) for p in ['README.md', 'docs/architecture/README.md', 'docs/architecture/module-capabilities.md', 'adapters/README.md', 'adapters/cuda/README.md', 'adapters/ggml/README.md', 'runtime/README.md', 'runtime/session/README.md', 'runtime/assembly/README.md', 'compiler/README.md', 'compute/README.md', 'compute/targets/cpu/README.md', 'compute/targets/amd/rdna3/README.md', 'execution/README.md', 'execution/passthrough/README.md', 'execution/vulkan/README.md', 'transports/README.md', 'transports/memfd/README.md', 'transports/cdev/README.md', 'transports/vfio-user/README.md', 'services/README.md', 'services/metafluxd/README.md', 'services/metaflux-vfio-userd/README.md', 'linux-kernel-drivers/README.md', 'compiler/frontends/ptx/README.md', 'contracts/README.md']]\nlinks = 0\nfor path in files:\n    content = path.read_text()\n    assert content.endswith(\"\\n\"), str(path)\n    assert all(line == line.rstrip() for line in content.splitlines()), str(path)\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, str(path)\n    for target in re.findall(r\"\\]\\(([^)]+)\\)\", content):\n        if \"://\" in target or target.startswith(\"#\"):\n            continue\n        assert (path.parent / target.split(\"#\")[0]).exists(), (str(path), target)\n        links += 1\nprint(f\"Checked {len(files)} documents and {links} local links; whitespace and fences valid.\")\n"
           ],
           "repo_id": "focused",
           "repo_optional": false,
@@ -2230,7 +2232,9 @@
         "services/README.md",
         "services/metafluxd/README.md",
         "services/metaflux-vfio-userd/README.md",
-        "linux-kernel-drivers/README.md"
+        "linux-kernel-drivers/README.md",
+        "compiler/frontends/ptx/README.md",
+        "contracts/README.md"
       ],
       "repo_shell_profile": "default",
       "repo_status": "ready",
