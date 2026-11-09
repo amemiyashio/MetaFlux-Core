@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-layered-architecture",
-  "repo_initiative": "initiative-layered-architecture",
-  "repo_plan_id": "plan-layered-architecture",
-  "repo_plan_revision": 668,
+  "repo_active_root_task_id": "goal-architecture-convergence",
+  "repo_initiative": "initiative-architecture-convergence",
+  "repo_plan_id": "plan-architecture-convergence",
+  "repo_plan_revision": 670,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1558,7 +1558,7 @@
         "tools/check-component-graph.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "checking",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Restore named responsibility layers"
     },
@@ -1718,7 +1718,211 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Complete the original architecture across compute, execution, runtime and compiler"
+    },
+    {
+      "repo_acceptance": [
+        "check:module-layout",
+        "check:execution-sharing",
+        "check:compute-routing",
+        "check:architecture-integration"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "module-layout",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "module-layout",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "execution-sharing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "execution-sharing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-routing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "compute-routing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "architecture-integration",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "architecture-integration",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Converge runtime sessions, compute semantics and execution ownership",
+      "repo_id": "goal-architecture-convergence",
+      "repo_outcome": "Converge the implemented MetaFlux architecture around one runtime session entry, mathematical compute requests and opaque executable artifacts. Centralize backend routing and launch normalization in runtime, keep services as hosts, remove host deployment details from compute contracts, decouple KFD execution from mathematical kernel bundles, and consolidate independent C17/C++ execution-context lifetime rules. Preserve supported ABI, math, generic CPU interpreter/JIT/AOT, optional Vulkan and direct/worker resource ownership. Retain all previous delivered architecture and serving contracts, failures, raw evidence and retained worktrees.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "adapters/",
+        "runtime/",
+        "compiler/",
+        "compute/",
+        "execution/",
+        "contracts/",
+        "services/",
+        "transports/",
+        "cmake/",
+        "packaging/",
+        "docs/",
+        "tests/",
+        "benchmark/",
+        "tools/check-component-graph.py",
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_tests/",
+        "agent/repo_project/repo-readme.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Converge runtime sessions, compute semantics and execution ownership"
+    },
+    {
+      "repo_acceptance": [
+        "check:module-layout",
+        "check:execution-sharing",
+        "check:compute-routing",
+        "check:architecture-integration"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "module-layout",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "module-layout",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "execution-sharing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "execution-sharing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-routing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "compute-routing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "architecture-integration",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "architecture-integration",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Complete the accepted convergence analysis as production behavior. (1) Provide one runtime session/module launch entry for service CPU/AMD/Vulkan execution; normalize buffer/scalar arguments once and move backend selection, binding, wait and result mapping out of service launch branches. Direct ggml uses a runtime-owned compute context assembly path while retaining its in-process C17 closure. (2) Make public compute operation identities mathematical, remove WORKER/WORKER_PIPELINE deployment tags and public generic worker request records, use explicit argument forms and typed contexts, and preserve every currently supported native operator and macro pipeline. Wire supported routes through the same semantic entry; generic kernels remain independent interpreter/JIT/AOT or compiler-artifact execution. (3) Pass mathematical kernel bundles into execution as opaque artifacts; KFD execution libraries must not embed or link a compute target bundle. Continue consolidating per-owner context admission, submission, completion/timeout retention and reclaim rules shared by C17 and C++ wrappers, without a process-global resource singleton or a second backend framework. (4) Remove hardware-specific test hooks from public compute interfaces and separate host composition, public compute contracts and internal planning in the existing module roots. Update architecture and deployment diagrams with actual callers and explicit ownership. (5) Extend mandatory regressions for normalized CPU/AMD/Vulkan entry, mathematical dispatch and artifact injection, independent numerical answers, stale generations, failures, timeout retention and teardown, C17 closure and public ABI. Missing/skipped/no-op routes fail. Keep kernel arithmetic and tuning unchanged. Batch formal test/Harness input changes into one full self-check and exact human review after the source and regressions are ready. Finish by parent integration, local delivery and a source/call/ownership/behavior audit, including an end-to-end fixed-client generation cost observation. Do not rerun or reset retained performance contracts or claim their acceptance.",
+      "repo_id": "task-architecture-convergence",
+      "repo_outcome": "Runtime owns session orchestration; compute exposes mathematical requests; execution owns opaque code and independent resource contexts with shared lifecycle rules.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-architecture-convergence",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "adapters/",
+        "runtime/",
+        "compiler/",
+        "compute/",
+        "execution/",
+        "contracts/",
+        "services/",
+        "transports/",
+        "cmake/",
+        "packaging/",
+        "docs/",
+        "tests/",
+        "benchmark/",
+        "tools/check-component-graph.py",
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_entry/repo_checkctl.py",
+        "agent/repo_tests/",
+        "agent/repo_project/repo-readme.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Converge real direct and worker architecture paths"
     }
   ],
-  "repo_work_item": "work-item-layered-architecture-0001"
+  "repo_work_item": "work-item-architecture-convergence-0001"
 }

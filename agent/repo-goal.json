@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Restore MetaFlux responsibility layers and module names: adapters, runtime, compiler, compute, execution, transports, services and contracts. Relocate the current main implementation, share real hardware execution mechanisms, route supported math through actual compute implementations, and preserve public APIs, numerical behavior and lifecycle guarantees. Retain the earlier serving tasks and all failed performance evidence without retrying or resetting those contracts.",
+  "repo_objective": "Converge the implemented MetaFlux architecture around one runtime session entry, mathematical compute requests and opaque executable artifacts. Centralize backend routing and launch normalization in runtime, keep services as hosts, remove host deployment details from compute contracts, decouple KFD execution from mathematical kernel bundles, and consolidate independent C17/C++ execution-context lifetime rules. Preserve supported ABI, math, generic CPU interpreter/JIT/AOT, optional Vulkan and direct/worker resource ownership. Retain all previous delivered architecture and serving contracts, failures, raw evidence and retained worktrees.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,35 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-layered-architecture",
-    "repo_label": "Responsibility layers and named modules",
+    "repo_id": "initiative-architecture-convergence",
+    "repo_label": "Runtime and execution architecture convergence",
     "repo_status": "active",
-    "repo_objective": "Restore MetaFlux responsibility layers and module names: adapters, runtime, compiler, compute, execution, transports, services and contracts. Relocate the current main implementation, share real hardware execution mechanisms, route supported math through actual compute implementations, and preserve public APIs, numerical behavior and lifecycle guarantees. Retain the earlier serving tasks and all failed performance evidence without retrying or resetting those contracts.",
+    "repo_objective": "Converge the implemented MetaFlux architecture around one runtime session entry, mathematical compute requests and opaque executable artifacts. Centralize backend routing and launch normalization in runtime, keep services as hosts, remove host deployment details from compute contracts, decouple KFD execution from mathematical kernel bundles, and consolidate independent C17/C++ execution-context lifetime rules. Preserve supported ABI, math, generic CPU interpreter/JIT/AOT, optional Vulkan and direct/worker resource ownership. Retain all previous delivered architecture and serving contracts, failures, raw evidence and retained worktrees.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-layered-architecture-0001"
+      "work-item-architecture-convergence-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-architecture-convergence-0001",
+      "repo_initiative": "initiative-architecture-convergence",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Runtime owns session orchestration; compute exposes mathematical requests; execution owns opaque code and independent resource contexts with shared lifecycle rules.",
+      "repo_acceptance": [
+        "Services use the common runtime session launch interface and direct compute contexts are assembled by runtime.",
+        "Compute contracts express math and typed argument forms, independent of direct/worker hosting.",
+        "Execution accepts opaque code artifacts and shares independent context lifetime rules across C17/C++ consumers.",
+        "Actual supported output, ABI, C17 closure, error/lifetime behavior and end-to-end generation remain verified.",
+        "All retained delivered architecture and serving contracts, failed evidence and worktrees remain unchanged."
+      ]
+    },
+    {
       "repo_id": "work-item-layered-architecture-0001",
       "repo_initiative": "initiative-layered-architecture",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "The current implementation uses named responsibility modules with real compute dispatch, shared execution mechanisms, and verified in-process and worker routes.",
       "repo_acceptance": [
         "Current source, CMake, component IDs, Nix, packaging and owned tests agree with the named module layout.",
