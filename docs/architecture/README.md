@@ -6,10 +6,13 @@ passing tests remain stronger evidence than prose.
 
 - [`repo-layout.md`](repo-layout.md): current repository ownership, language walls,
   execution paths and dependency boundaries.
-- [`module-layout.md`](module-layout.md): target responsibility blocks, module
-  naming, source migration mapping and deployment boundaries.
-- [`control-and-data-plane.md`](control-and-data-plane.md): registry authority,
-  leased workers, and lifecycle ownership.
+- [`module-layout.md`](module-layout.md): responsibility modules, current
+  session/assembly boundaries, ownership and deployment diagrams.
+- [`plugin-architecture.md`](plugin-architecture.md): build-time providers,
+  versioned backend loading, SDK installation and plugin lifetime.
+- [`control-and-data-plane.md`](control-and-data-plane.md): proposed registry
+  authority, leased workers and guest lifecycle ownership; maturity remains
+  separate from implemented local execution.
 - [`agent-execution.md`](agent-execution.md): decision-0033 Epoch/Batch/Iteration
   execution and destructive governance.
 - [`agent-tool-detection.md`](agent-tool-detection.md): decision-0034

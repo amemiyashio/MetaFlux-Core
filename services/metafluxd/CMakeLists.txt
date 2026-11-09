@@ -31,6 +31,7 @@ target_link_libraries(
   metafluxd
   PRIVATE
     MetaFlux::RuntimeSession
+    MetaFlux::RuntimeAssembly
     MetaFlux::RuntimeCore
     MetaFlux::CompilerCore
     MetaFlux::ClientFastpath

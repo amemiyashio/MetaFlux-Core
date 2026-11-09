@@ -37,12 +37,14 @@ llama.cpp -> ggml adapter -> runtime/targets/amd context -> compute math
   -> runtime/execution submit/wait -> C17 KFD execution owner
 ```
 
-`runtime/session` owns backend preparation, scalar/buffer normalization, routing,
-launch, wait and result mapping. Services retain protocol validation, access
-control and CPU compilation/cache policy. The runtime creates independent AMD
-and Vulkan resource owners; compute receives an AMD execution session rather
-than constructing a process-wide resource route. The direct C17 host supplies
-the mathematical code object as opaque bytes to KFD execution.
+RuntimeSession owns neutral provider selection, argument normalization and call lifetime.
+RuntimeAssembly composes compiler/compute/execution implementations and independent native
+owners. Services explicitly request that assembly and retain protocol, access and CPU
+compilation/cache policy. RuntimePluginLoader owns explicit backend-library loading through
+the existing C ABI; live instances retain the library. CPU artifacts supplied by the service
+are retained by prepared calls. The direct C17 host remains separate and supplies the
+mathematical code object as opaque bytes to KFD execution.
+See [plugin-architecture.md](plugin-architecture.md) for extension and lifetime contracts.
 
 `contracts/operator` identifies mathematical operations separately from native,
 descriptor and prepared argument forms. Deployment tags and launch grids stay
@@ -77,7 +79,8 @@ link graph alone does not prove all source boundaries are enforced.
 | Neutral operator descriptors (GEMM, attention, dequant) | `contracts/operator/v1/` |
 | Application-side fast path | `runtime/client/` (C17 enforced) |
 | Neutral registry/runtime mechanisms | `runtime/core/` |
-| Backend preparation, common launch and result mapping | `runtime/session/` |
+| Neutral session, provider matching and call/result lifetime | `runtime/session/` |
+| Native host assembly and explicit backend plugin loading | `runtime/assembly/` |
 | Direct C17 AMD context assembly and code artifact composition | `runtime/targets/amd/` |
 | C17 execution binding, generation and submission/wait coordination | `runtime/execution/` |
 | Neutral C17 compute calls and launch validation | `compute/core/dispatch/` |
