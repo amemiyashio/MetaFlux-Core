@@ -50,6 +50,7 @@ static hsa_signal_value_t load_signal(hsa_signal_t signal) {
 
 int main(void) {
     s_kfd_active = 1;
+    s_kfd_session_id = 1;
     s_fn.memory_lock = lock_memory;
     s_fn.memory_unlock = unlock_memory;
     s_fn.memory_allocate = allocate_memory;
