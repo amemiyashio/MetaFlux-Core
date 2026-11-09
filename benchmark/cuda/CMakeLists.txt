@@ -5,7 +5,7 @@ endif()
 # Pure CUDA / Driver ABI and PTX Compute Benchmarks
 
 # 1. Pure CUDA PTX FMA Throughput across execution modes (Interpreter, Cold-JIT, Warm-JIT, AOT)
-if(TARGET MetaFlux::CpuBackendCompiler AND TARGET MetaFlux::CpuBackendRuntime AND
+if(TARGET MetaFlux::CompilerCpu AND TARGET MetaFlux::ExecutionCpu AND
    TARGET MetaFlux::CompilerCore AND TARGET metafluxd)
   add_executable(
     bench_cuda_fma_throughput
@@ -28,9 +28,9 @@ if(TARGET MetaFlux::CpuBackendCompiler AND TARGET MetaFlux::CpuBackendRuntime AN
     bench_cuda_fma_throughput
     PRIVATE
       MetaFlux::CompilerCore
-      MetaFlux::CudaPtxFrontend
-      MetaFlux::CpuBackendCompiler
-      MetaFlux::CpuBackendRuntime
+      MetaFlux::CompilerPtx
+      MetaFlux::CompilerCpu
+      MetaFlux::ExecutionCpu
   )
   metaflux_configure_target(bench_cuda_fma_throughput CXX)
   add_test(NAME metaflux.benchmark.cuda.fma-throughput COMMAND bench_cuda_fma_throughput)
@@ -38,7 +38,7 @@ if(TARGET MetaFlux::CpuBackendCompiler AND TARGET MetaFlux::CpuBackendRuntime AN
 endif()
 
 # 2. Pure CUDA Driver API Memory & Kernel Launch Benchmarks (requiring libcuda and headers)
-if(TARGET metaflux_cuda_provider AND METAFLUX_NVIDIA_HEADER_DIR)
+if(TARGET metaflux_adapter_cuda_driver AND METAFLUX_NVIDIA_HEADER_DIR)
   add_executable(
     bench_cuda_driver_memory_bandwidth
     cuda_memory_benchmark.c
@@ -50,7 +50,7 @@ if(TARGET metaflux_cuda_provider AND METAFLUX_NVIDIA_HEADER_DIR)
   )
   target_link_libraries(
     bench_cuda_driver_memory_bandwidth
-    PRIVATE metaflux_cuda_provider
+    PRIVATE metaflux_adapter_cuda_driver
   )
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(
@@ -74,7 +74,7 @@ if(TARGET metaflux_cuda_provider AND METAFLUX_NVIDIA_HEADER_DIR)
   )
   target_link_libraries(
     bench_cuda_kernel_launch_latency
-    PRIVATE metaflux_cuda_provider
+    PRIVATE metaflux_adapter_cuda_driver
   )
   metaflux_configure_target(bench_cuda_kernel_launch_latency C)
   add_test(

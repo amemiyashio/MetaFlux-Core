@@ -56,7 +56,7 @@ if(METAFLUX_BUILD_CLIENT_FASTPATH)
   )
 endif()
 
-if(TARGET metaflux_cpu_backend_runtime AND TARGET metaflux_cuda_ptx_frontend AND
+if(TARGET metaflux_execution_cpu AND TARGET metaflux_compiler_ptx AND
    TARGET metaflux_compiler_core AND TARGET metafluxd)
   add_executable(
     metaflux_cpu_fma_throughput
@@ -77,9 +77,9 @@ if(TARGET metaflux_cpu_backend_runtime AND TARGET metaflux_cuda_ptx_frontend AND
     metaflux_cpu_fma_throughput
     PRIVATE
       MetaFlux::CompilerCore
-      MetaFlux::CudaPtxFrontend
-      MetaFlux::CpuBackendCompiler
-      MetaFlux::CpuBackendRuntime
+      MetaFlux::CompilerPtx
+      MetaFlux::CompilerCpu
+      MetaFlux::ExecutionCpu
   )
   metaflux_configure_target(metaflux_cpu_fma_throughput CXX)
   add_test(NAME metaflux.performance.cpu-fma-throughput COMMAND metaflux_cpu_fma_throughput)
@@ -89,7 +89,7 @@ if(TARGET metaflux_cpu_backend_runtime AND TARGET metaflux_cuda_ptx_frontend AND
   )
 endif()
 
-if(TARGET metaflux_cpu_backend_runtime)
+if(TARGET metaflux_execution_cpu)
   # Steady-state executor audit: the per-launch heap cost of the daemon-side
   # CTA launch path must be a constant (two equal windows allocate equally);
   # the remaining per-launch allocations are the kernel-boundary topology
@@ -104,7 +104,7 @@ if(TARGET metaflux_cpu_backend_runtime)
     metaflux_cpu_executor_audit
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/performance"
   )
-  target_link_libraries(metaflux_cpu_executor_audit PRIVATE MetaFlux::CpuBackendRuntime)
+  target_link_libraries(metaflux_cpu_executor_audit PRIVATE MetaFlux::ExecutionCpu)
   target_link_options(
     metaflux_cpu_executor_audit
     PRIVATE
@@ -202,8 +202,8 @@ endif()
 
 if(
   TARGET metaflux_milestone_0_1_0_0_ring_benchmark
-  AND TARGET metaflux_cuda_provider
-  AND TARGET metaflux_nvml_provider
+  AND TARGET metaflux_adapter_cuda_driver
+  AND TARGET metaflux_adapter_cuda_nvml
   AND TARGET metafluxd
   AND METAFLUX_NVIDIA_HEADER_DIR
 )
@@ -220,7 +220,7 @@ if(
   )
   target_link_libraries(
     metaflux_milestone_0_1_0_0_cuda_managed_benchmark
-    PRIVATE metaflux_cuda_provider
+    PRIVATE metaflux_adapter_cuda_driver
   )
   metaflux_configure_target(metaflux_milestone_0_1_0_0_cuda_managed_benchmark C)
 
@@ -234,7 +234,7 @@ if(
   )
   target_link_libraries(
     metaflux_milestone_0_1_0_0_nvml_benchmark
-    PRIVATE metaflux_nvml_provider
+    PRIVATE metaflux_adapter_cuda_nvml
   )
   metaflux_configure_target(metaflux_milestone_0_1_0_0_nvml_benchmark C)
 
@@ -253,9 +253,9 @@ if(
       --cuda-benchmark $<TARGET_FILE:metaflux_milestone_0_1_0_0_cuda_managed_benchmark>
       --nvml-benchmark $<TARGET_FILE:metaflux_milestone_0_1_0_0_nvml_benchmark>
       --daemon $<TARGET_FILE:metafluxd>
-      --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
-      --cuda-provider $<TARGET_FILE:metaflux_cuda_provider>
-      --nvml-provider $<TARGET_FILE:metaflux_nvml_provider>
+      --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+      --cuda-provider $<TARGET_FILE:metaflux_adapter_cuda_driver>
+      --nvml-provider $<TARGET_FILE:metaflux_adapter_cuda_nvml>
       --compiler-epoch "${METAFLUX_COMPILER_EPOCH_FILE}"
       --build-manifest "${CMAKE_BINARY_DIR}/metaflux-build-manifest.json"
       --execution-mode interpreter

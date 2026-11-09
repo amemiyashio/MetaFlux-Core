@@ -170,7 +170,7 @@ class OptimizationQualificationTests(unittest.TestCase):
     def test_compile_commands_require_exact_optimization_and_thin_lto(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "compile_commands.json"
-            source = "/src/plugins/compat/cuda/abi/driver/src/provider.c"
+            source = "/src/adapters/cuda/driver/src/provider.c"
             path.write_text(
                 json.dumps(
                     [

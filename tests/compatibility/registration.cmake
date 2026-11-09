@@ -1,16 +1,16 @@
 # Included from tests/CMakeLists.txt; paths retain the tests/ directory scope.
 
-if(TARGET metaflux_cpu_backend_runtime AND TARGET metaflux_cuda_ptx_frontend AND
+if(TARGET metaflux_execution_cpu AND TARGET metaflux_compiler_ptx AND
    TARGET metaflux_compiler_core)
   add_executable(metaflux_backend_cpu_launch compatibility/backend_cpu_launch.cpp)
   target_link_libraries(
     metaflux_backend_cpu_launch
-    PRIVATE MetaFlux::CpuBackendRuntime MetaFlux::CompilerCore MetaFlux::CudaPtxFrontend
+    PRIVATE MetaFlux::ExecutionCpu MetaFlux::CompilerCore MetaFlux::CompilerPtx
   )
   target_compile_definitions(
     metaflux_backend_cpu_launch
     PRIVATE
-      METAFLUX_CPU_ADD_PTX="${PROJECT_SOURCE_DIR}/plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
+      METAFLUX_CPU_ADD_PTX="${PROJECT_SOURCE_DIR}/compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
   )
   metaflux_configure_target(metaflux_backend_cpu_launch CXX)
   add_test(NAME metaflux.backend.cpu-launch COMMAND metaflux_backend_cpu_launch)
@@ -59,7 +59,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     PROPERTIES LABELS "compatibility;cuda;pytorch;cpu;unit"
   )
   find_program(METAFLUX_NIX_EXECUTABLE NAMES nix)
-  if(METAFLUX_NIX_EXECUTABLE)
+  if(METAFLUX_NIX_EXECUTABLE AND TARGET metafluxd AND TARGET metaflux_adapter_cuda_driver)
     add_test(
       NAME metaflux.compatibility.pytorch-cuda-stock-baseline
       COMMAND
@@ -68,7 +68,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         python3 -B
         "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_stock_baseline.py"
         --daemon $<TARGET_FILE:metafluxd>
-        --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+        --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
     )
     set_tests_properties(
       metaflux.compatibility.pytorch-cuda-stock-baseline
@@ -85,7 +85,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         python3 -B
         "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_cat.py"
         --daemon $<TARGET_FILE:metafluxd>
-        --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+        --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
     )
     set_tests_properties(
       metaflux.compatibility.pytorch-cuda-concat
@@ -94,7 +94,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         TIMEOUT 180
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     )
-    if(TARGET metaflux_cublas_provider)
+    if(TARGET metaflux_adapter_cuda_cublas)
       foreach(metaflux_matmul_admission_mode IN ITEMS interpreter cold-jit warm-jit aot)
         add_test(
           NAME "metaflux.compatibility.pytorch-cuda-matmul-admission.${metaflux_matmul_admission_mode}"
@@ -104,8 +104,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
             python3 -B
             "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_matmul_admission.py"
             --daemon $<TARGET_FILE:metafluxd>
-            --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
-            --cublas-provider $<TARGET_FILE:metaflux_cublas_provider>
+            --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+            --cublas-provider $<TARGET_FILE:metaflux_adapter_cuda_cublas>
             --execution-mode "${metaflux_matmul_admission_mode}"
         )
         set_tests_properties(
@@ -124,8 +124,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
           python3 -B
           "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_cpu_frontier.py"
           --daemon $<TARGET_FILE:metafluxd>
-          --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
-          --cublas-provider $<TARGET_FILE:metaflux_cublas_provider>
+          --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+          --cublas-provider $<TARGET_FILE:metaflux_adapter_cuda_cublas>
       )
       set_tests_properties(
         metaflux.compatibility.pytorch-cuda-cpu-frontier
@@ -144,8 +144,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
             python3 -B
             "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_cpu_frontier.py"
             --daemon $<TARGET_FILE:metafluxd>
-            --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
-            --cublas-provider $<TARGET_FILE:metaflux_cublas_provider>
+            --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+            --cublas-provider $<TARGET_FILE:metaflux_adapter_cuda_cublas>
             --compiled-subset
             --execution-mode "${metaflux_pytorch_frontier_mode}"
         )
@@ -167,10 +167,10 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
           python3 -B
           "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_stock_baseline.py"
           --daemon $<TARGET_FILE:metafluxd>
-          --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+          --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
           --execution-mode "${metaflux_pytorch_execution_mode}"
           --ptx
-          "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
       )
       set_tests_properties(
         "metaflux.compatibility.pytorch-cuda-stock-baseline.${metaflux_pytorch_execution_mode}"
@@ -204,8 +204,8 @@ if(METAFLUX_BUILD_CUDA_DRIVER_PROVIDER AND METAFLUX_BUILD_NVML_PROVIDER)
     NAME metaflux.integration.provider.co-load
     COMMAND
       metaflux_provider_load_smoke
-      "$<TARGET_FILE:metaflux_cuda_provider>"
-      "$<TARGET_FILE:metaflux_nvml_provider>"
+      "$<TARGET_FILE:metaflux_adapter_cuda_driver>"
+      "$<TARGET_FILE:metaflux_adapter_cuda_nvml>"
   )
   set_tests_properties(
     metaflux.integration.provider.co-load
@@ -224,7 +224,7 @@ if(NOT METAFLUX_NVIDIA_HEADER_DIR)
 endif()
 
 if(
-  TARGET metaflux_cuda_provider
+  TARGET metaflux_adapter_cuda_driver
   AND TARGET metafluxd
   AND METAFLUX_NVIDIA_HEADER_DIR
 )
@@ -236,14 +236,14 @@ if(
     metaflux_cuda_add_copy_acceptance
     SYSTEM PRIVATE "${METAFLUX_NVIDIA_HEADER_DIR}"
   )
-  target_link_libraries(metaflux_cuda_add_copy_acceptance PRIVATE metaflux_cuda_provider)
+  target_link_libraries(metaflux_cuda_add_copy_acceptance PRIVATE metaflux_adapter_cuda_driver)
   metaflux_configure_target(metaflux_cuda_add_copy_acceptance C)
   add_executable(metaflux_cuda_process_holder compatibility/cuda_process_holder.c)
   target_include_directories(
     metaflux_cuda_process_holder
     SYSTEM PRIVATE "${METAFLUX_NVIDIA_HEADER_DIR}"
   )
-  target_link_libraries(metaflux_cuda_process_holder PRIVATE metaflux_cuda_provider)
+  target_link_libraries(metaflux_cuda_process_holder PRIVATE metaflux_adapter_cuda_driver)
   set_target_properties(
     metaflux_cuda_process_holder
     PROPERTIES OUTPUT_NAME metaflux-cuda-process-holder
@@ -255,10 +255,10 @@ if(
       "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_cuda_acceptance.py"
       --daemon $<TARGET_FILE:metafluxd>
       --application $<TARGET_FILE:metaflux_cuda_add_copy_acceptance>
-      --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+      --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
       --execution-mode interpreter
       --ptx
-      "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
   )
   set_tests_properties(
     metaflux.integration.cuda-add-copy-managed
@@ -272,10 +272,10 @@ if(
         "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_cuda_acceptance.py"
         --daemon $<TARGET_FILE:metafluxd>
         --application $<TARGET_FILE:metaflux_cuda_add_copy_acceptance>
-        --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+        --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
         --execution-mode "${metaflux_execution_mode}"
         --ptx
-        "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/compat/cuda/compiler/ptx/corpus/fixtures/positive-add-copy.ptx"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
     )
     set_tests_properties(
       "metaflux.integration.cuda-add-copy-managed.${metaflux_execution_mode}"
@@ -288,7 +288,7 @@ if(
     metaflux_cuda_reduction_acceptance
     SYSTEM PRIVATE "${METAFLUX_NVIDIA_HEADER_DIR}"
   )
-  target_link_libraries(metaflux_cuda_reduction_acceptance PRIVATE metaflux_cuda_provider)
+  target_link_libraries(metaflux_cuda_reduction_acceptance PRIVATE metaflux_adapter_cuda_driver)
   metaflux_configure_target(metaflux_cuda_reduction_acceptance C)
   add_test(
     NAME metaflux.integration.cuda-reduction-managed
@@ -296,7 +296,7 @@ if(
       "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_cuda_acceptance.py"
       --daemon $<TARGET_FILE:metafluxd>
       --application $<TARGET_FILE:metaflux_cuda_reduction_acceptance>
-      --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+      --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
       --execution-mode interpreter
       --ptx
       "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/shared-reduction.ptx"
@@ -313,7 +313,7 @@ if(
         "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_cuda_acceptance.py"
         --daemon $<TARGET_FILE:metafluxd>
         --application $<TARGET_FILE:metaflux_cuda_reduction_acceptance>
-        --provider-dir $<TARGET_FILE_DIR:metaflux_cuda_provider>
+        --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
         --execution-mode "${metaflux_execution_mode}"
         --ptx
         "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/shared-reduction.ptx"

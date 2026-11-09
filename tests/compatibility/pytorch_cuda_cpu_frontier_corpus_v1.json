@@ -105,7 +105,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/add-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/add-i32.ptx"
    }
   },
   {
@@ -125,7 +125,7 @@
     "baseline:elementwise-sub-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sub-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sub-i32.ptx"
    }
   },
   {
@@ -145,7 +145,7 @@
     "baseline:elementwise-mul-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/mul-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/mul-i32.ptx"
    }
   },
   {
@@ -163,7 +163,7 @@
     "baseline:elementwise-add-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/add-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/add-f32.ptx"
    }
   },
   {
@@ -181,7 +181,7 @@
     "baseline:elementwise-sub-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sub-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sub-f32.ptx"
    }
   },
   {
@@ -199,7 +199,7 @@
     "baseline:elementwise-mul-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/mul-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/mul-f32.ptx"
    }
   },
   {
@@ -217,7 +217,7 @@
     "baseline:elementwise-div-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/div-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/div-f32.ptx"
    }
   },
   {
@@ -237,7 +237,7 @@
     "baseline:elementwise-neg-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/neg-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/neg-i32.ptx"
    }
   },
   {
@@ -257,7 +257,7 @@
     "baseline:fill-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/fill-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/fill-i32.ptx"
    }
   },
   {
@@ -277,7 +277,7 @@
     "baseline:scalar-add-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/scalar-add-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/scalar-add-i32.ptx"
    }
   },
   {
@@ -297,7 +297,7 @@
     "baseline:scalar-mul-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/scalar-mul-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/scalar-mul-i32.ptx"
    }
   },
   {
@@ -317,7 +317,7 @@
     "baseline:elementwise-alpha-add-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/alpha-add-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/alpha-add-i32.ptx"
    }
   },
   {
@@ -337,7 +337,7 @@
     "baseline:elementwise-abs-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/abs-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/abs-i32.ptx"
    }
   },
   {
@@ -355,7 +355,7 @@
     "baseline:elementwise-abs-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/abs-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/abs-f32.ptx"
    }
   },
   {
@@ -373,7 +373,7 @@
     "baseline:elementwise-sqrt-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sqrt-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sqrt-f32.ptx"
    }
   },
   {
@@ -393,7 +393,7 @@
     "baseline:compare-eq-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/eq-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/eq-i32.ptx"
    }
   },
   {
@@ -413,7 +413,7 @@
     "baseline:compare-gt-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/gt-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/gt-i32.ptx"
    }
   },
   {
@@ -431,7 +431,7 @@
     "baseline:compare-lt-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/lt-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/lt-f32.ptx"
    }
   },
   {
@@ -444,7 +444,7 @@
     "baseline:reduce-sum-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-i32.ptx"
    }
   },
   {
@@ -459,8 +459,8 @@
    ],
    "compiled": {
     "ptx": [
-     "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/cast-copy-i64.ptx",
-     "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-i64.ptx"
+     "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/cast-copy-i64.ptx",
+     "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-i64.ptx"
     ]
    }
   },
@@ -476,7 +476,7 @@
     "baseline:reduce-sum-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-sum-f32.ptx"
    }
   },
   {
@@ -491,7 +491,7 @@
     "baseline:reduce-mean-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-mean-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-mean-f32.ptx"
    }
   },
   {
@@ -504,7 +504,7 @@
     "baseline:reduce-max-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-max-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-max-i32.ptx"
    }
   },
   {
@@ -517,7 +517,7 @@
     "baseline:reduce-min-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/reduce-min-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/reduce-min-i32.ptx"
    }
   },
   {
@@ -537,7 +537,7 @@
     "baseline:cast-to-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/cast-i32-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/cast-i32-f32.ptx"
    }
   },
   {
@@ -575,7 +575,7 @@
     "baseline:strided-copy-u32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/strided-copy-u32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/strided-copy-u32.ptx"
    }
   },
   {
@@ -601,7 +601,7 @@
     "baseline:concat-u32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/concat-u32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/concat-u32.ptx"
    }
   },
   {
@@ -620,7 +620,7 @@
     "baseline:elementwise-relu-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/relu-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/relu-f32.ptx"
    }
   },
   {
@@ -640,7 +640,7 @@
     "baseline:elementwise-clamp-min-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-f32.ptx"
    }
   },
   {
@@ -658,7 +658,7 @@
     "baseline:elementwise-clamp-min-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-f32.ptx"
    }
   },
   {
@@ -676,7 +676,7 @@
     "baseline:matmul-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/matmul-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/matmul-f32.ptx"
    },
    "expected_library_calls": [
     "sgemm-f32"
@@ -705,7 +705,7 @@
     "sgemm-f32"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/matmul-rect-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/matmul-rect-f32.ptx"
    },
    "aot_miss_error": "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`"
   },
@@ -727,7 +727,7 @@
     "sgemm-f32"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/linear-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/linear-f32.ptx"
    },
    "aot_miss_error": "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`"
   },
@@ -749,7 +749,7 @@
     "sgemm-f32"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/addmm-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/addmm-f32.ptx"
    },
    "aot_miss_error": "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasSgemm( handle, opa, opb, m, n, k, &alpha, a, lda, b, ldb, &beta, c, ldc)`"
   },
@@ -771,7 +771,7 @@
     "lt-matmul-bias-f32"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx"
    },
    "aot_miss_error": "CUDA error: operation not supported"
   },
@@ -792,7 +792,7 @@
     "baseline:softmax-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/softmax-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/softmax-f32.ptx"
    }
   },
   {
@@ -818,7 +818,7 @@
     "baseline:softmax-dim-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/softmax-dim-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/softmax-dim-f32.ptx"
    }
   },
   {
@@ -839,7 +839,7 @@
     "baseline:elementwise-sigmoid-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f32.ptx"
    }
   },
   {
@@ -859,7 +859,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -879,7 +879,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -897,7 +897,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -914,7 +914,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -931,7 +931,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -948,7 +948,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -965,7 +965,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -982,7 +982,7 @@
     "baseline:arange-i64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/arange-i64.ptx"
    }
   },
   {
@@ -1000,7 +1000,7 @@
     "baseline:elementwise-exp-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/exp-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/exp-f32.ptx"
    }
   },
   {
@@ -1020,7 +1020,7 @@
     "baseline:clamp-min-i32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-i32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/clamp-min-i32.ptx"
    }
   },
   {
@@ -1038,7 +1038,7 @@
     "baseline:elementwise-exp-f64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/exp-f64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/exp-f64.ptx"
    }
   },
   {
@@ -1059,7 +1059,7 @@
     "baseline:elementwise-sigmoid-f64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sigmoid-f64.ptx"
    }
   },
   {
@@ -1080,7 +1080,7 @@
     "baseline:elementwise-silu-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/silu-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/silu-f32.ptx"
    }
   },
   {
@@ -1101,7 +1101,7 @@
     "baseline:elementwise-silu-f64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/silu-f64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/silu-f64.ptx"
    }
   },
   {
@@ -1121,7 +1121,7 @@
     "baseline:layernorm-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f32.ptx"
    }
   },
   {
@@ -1141,7 +1141,7 @@
     "baseline:layernorm-f64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f64.ptx"
    }
   },
   {
@@ -1161,7 +1161,7 @@
     "baseline:rmsnorm-f32:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f32.ptx"
    }
   },
   {
@@ -1181,7 +1181,7 @@
     "baseline:rmsnorm-f64:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f64.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f64.ptx"
    }
   },
   {
@@ -1201,7 +1201,7 @@
     "baseline:layernorm-f16:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f16.ptx"
    }
   },
   {
@@ -1221,7 +1221,7 @@
     "baseline:layernorm-bf16:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-bf16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/layernorm-bf16.ptx"
    }
   },
   {
@@ -1241,7 +1241,7 @@
     "baseline:rmsnorm-f16:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-f16.ptx"
    }
   },
   {
@@ -1261,7 +1261,7 @@
     "baseline:rmsnorm-bf16:1:2:module-load"
    ],
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-bf16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rmsnorm-bf16.ptx"
    }
   },
   {
@@ -1284,7 +1284,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f32.ptx"
    }
   },
   {
@@ -1307,7 +1307,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-bf16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sdpa-bf16.ptx"
    }
   },
   {
@@ -1330,7 +1330,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sdpa-f16.ptx"
    }
   },
   {
@@ -1361,7 +1361,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-f32.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rope-f32.ptx"
    }
   },
   {
@@ -1392,7 +1392,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-bf16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rope-bf16.ptx"
    }
   },
   {
@@ -1423,7 +1423,7 @@
    ],
    "repetitions": 2,
    "compiled": {
-    "ptx": "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/rope-f16.ptx"
+    "ptx": "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/rope-f16.ptx"
    }
   }
  ],

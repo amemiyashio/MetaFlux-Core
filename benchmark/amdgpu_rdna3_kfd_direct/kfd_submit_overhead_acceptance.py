@@ -16,7 +16,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "plugins/compat/llama_cpp/tests"))
+sys.path.insert(0, str(ROOT / "adapters/ggml/tests"))
 
 from serving_acceptance import _gpu_lock, _run
 from agent.repo_engine.repo_measurements import (
@@ -71,8 +71,8 @@ def main():
     )
     cmd_digest = repo_command_digest(required_command)
     backend_digest = repo_file_digest(dest_binary)
-    client_digest = repo_file_digest(ROOT / "plugins/compat/cuda/abi/driver/src/kfd_driver_bridge.c")
-    kernel_digest = repo_file_digest(ROOT / "plugins/backend/amd/direct/rdna3/tests/test_kernel_fixture.hpp")
+    client_digest = repo_file_digest(ROOT / "execution/amd/kfd/bridge/src/bridge.c")
+    kernel_digest = repo_file_digest(ROOT / "execution/amd/kfd/tests/test_kernel_fixture.hpp")
 
     artifacts = []
     bench_id = f"{run}-benchmark"

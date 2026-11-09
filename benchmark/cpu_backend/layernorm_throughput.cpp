@@ -23,7 +23,7 @@ std::string load_layernorm_ptx() {
   std::filesystem::path cur = std::filesystem::current_path();
   for (int i = 0; i < 6; ++i) {
     const auto candidate =
-        cur / "plugins/compat/cuda/abi/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f32.ptx";
+        cur / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/layernorm-f32.ptx";
     if (std::filesystem::exists(candidate)) {
       std::ifstream stream(candidate);
       std::ostringstream ss;

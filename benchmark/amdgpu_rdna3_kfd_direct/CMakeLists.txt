@@ -384,7 +384,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_gemm_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_gemm_benchmark CXX)
@@ -401,7 +401,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w8a16_benchmark CXX)
@@ -418,7 +418,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a16_benchmark CXX)
@@ -435,7 +435,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w8a8_benchmark CXX)
@@ -452,7 +452,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a8_benchmark CXX)
@@ -469,7 +469,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a4_benchmark CXX)
@@ -486,7 +486,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w2a8_benchmark CXX)
@@ -503,7 +503,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w2a4_benchmark CXX)
@@ -520,7 +520,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_w4a8_nt_benchmark CXX)
@@ -537,7 +537,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_mem_bw_benchmark CXX)
@@ -556,7 +556,7 @@ foreach(operation oracle matrix selection)
 endforeach()
 if(TARGET metaflux_serving_selection)
   set_tests_properties(metaflux.memory-bandwidth.selection PROPERTIES
-    ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_ggml_backend>;METAFLUX_SELECTION_BINARY=$<TARGET_FILE:metaflux_serving_selection>")
+    ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_adapter_ggml>;METAFLUX_SELECTION_BINARY=$<TARGET_FILE:metaflux_serving_selection>")
 endif()
 
 add_executable(
@@ -567,14 +567,14 @@ add_executable(
 target_include_directories(
   metaflux_kfd_submit_overhead_benchmark
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/tests"
-    "${CMAKE_SOURCE_DIR}/plugins/backend/amd/direct/rdna3/include"
+    "${CMAKE_SOURCE_DIR}/execution/amd/kfd/tests"
+    "${CMAKE_SOURCE_DIR}/execution/amd/kfd/include"
 )
 
 target_link_libraries(
   metaflux_kfd_submit_overhead_benchmark
   PRIVATE
-    MetaFlux::AmdgpuRdna3KfdDirectBackend
+    MetaFlux::ExecutionAmdKfd
 )
 
 if(DEFINED ENV{ROCM_PATH})
@@ -607,7 +607,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_breakthrough_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_breakthrough_benchmark CXX)
@@ -619,7 +619,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_test_int8_probe
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_test_int8_probe CXX)
@@ -631,7 +631,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_test_int4_probe
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_test_int4_probe CXX)
@@ -648,7 +648,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_int8_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_int8_benchmark CXX)
@@ -660,7 +660,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_int4_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_int4_benchmark CXX)
@@ -672,7 +672,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_bf16_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_bf16_benchmark CXX)
@@ -684,7 +684,7 @@ add_executable(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_pure_sol
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_pure_sol CXX)
@@ -701,7 +701,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_fp16_nt_benchmark CXX)
@@ -713,7 +713,7 @@ add_executable(
 
 target_link_libraries(
   test_cluster_barrier
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(test_cluster_barrier CXX)
@@ -725,7 +725,7 @@ add_executable(
 
 target_link_libraries(
   cluster_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(cluster_benchmark CXX)
@@ -795,7 +795,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_gemm_placement_benchmark CXX)
@@ -828,7 +828,7 @@ add_dependencies(
 
 target_link_libraries(
   metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark
-  PRIVATE MetaFlux::AmdgpuRdna3KfdDirectBackend
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
 )
 
 metaflux_configure_target(metaflux_amdgpu_rdna3_kfd_direct_paged_attention_placement_benchmark CXX)

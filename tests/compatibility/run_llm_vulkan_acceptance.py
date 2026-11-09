@@ -37,9 +37,9 @@ RUNNER = Path(__file__).with_name("run_pytorch_cuda_cpu_frontier.py")
 REEXEC_MARKER = "MF_ACCEPTANCE_REEXEC"
 PINNED_TORCH_VERSION = "2.11.0+cu126"
 DEFAULT_DAEMON = Path("tmp/build/vulkan/services/metafluxd/metafluxd")
-DEFAULT_PROVIDER_DIR = Path("tmp/build/vulkan/plugins/compat/cuda/abi/driver")
+DEFAULT_PROVIDER_DIR = Path("tmp/build/vulkan/adapters/cuda/driver")
 DEFAULT_CUBLAS_PROVIDER = Path(
-    "tmp/build/vulkan/plugins/compat/cuda/libraries/cublas/libmetaflux-cublas-provider.so.1"
+    "tmp/build/vulkan/adapters/cuda/cublas/libmetaflux-cublas-provider.so.1"
 )
 DEFAULT_CASES = (
     "sdpa-f32",

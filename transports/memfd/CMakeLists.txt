@@ -1,5 +1,5 @@
 metaflux_add_component(
-  ID transport.memfd.client
+  ID transports.memfd.client
   ROLE transport-client
   OPTION METAFLUX_BUILD_MEMFD_TRANSPORT
   DIRECTORY client
@@ -8,7 +8,7 @@ metaflux_add_component(
 )
 
 metaflux_add_component(
-  ID transport.memfd.worker
+  ID transports.memfd.worker
   ROLE transport-worker
   OPTION METAFLUX_BUILD_MEMFD_TRANSPORT
   DIRECTORY worker

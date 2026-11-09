@@ -14,8 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ARGUMENTS_H = ROOT / "contracts/plugin/backend/v1/include/metaflux/backend/vulkan_arguments.h"
 ARGUMENTS_TEST = ROOT / "contracts/plugin/backend/v1/tests/vulkan_arguments.c"
-BACKEND_README = ROOT / "plugins/backend/vulkan/README.md"
-LOWERING = ROOT / "plugins/backend/vulkan/compiler/src/lowering.cpp"
+BACKEND_README = ROOT / "execution/vulkan/README.md"
+LOWERING = ROOT / "compiler/targets/vulkan/src/lowering.cpp"
 
 
 def digest(path: Path) -> str:

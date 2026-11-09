@@ -1,3 +1,5 @@
 add_subdirectory(guest)
-add_subdirectory(server)
+if(METAFLUX_BUILD_RUNTIME_CORE)
+  add_subdirectory(server)
+endif()
 add_subdirectory(live)

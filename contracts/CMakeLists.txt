@@ -132,7 +132,7 @@ install(
 
 set(METAFLUX_BUILD_SHARED_DEVICE_LAYOUT ON)
 metaflux_add_component(
-  ID contract.shared-device-layout
+  ID contracts.shared-device-layout
   ROLE shared-device-layout
   OPTION METAFLUX_BUILD_SHARED_DEVICE_LAYOUT
   DIRECTORY shared/device/v1
@@ -150,7 +150,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/backend/v1/include/metaflux/backen
   )
   metaflux_register_component_graph_entry(
     metaflux_backend_plugin_api
-    contract.backend-plugin-api
+    contracts.backend-plugin-api
     backend-plugin-api
     C
   )
@@ -174,7 +174,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocol/client/v1/include/metaflux/clien
   set_target_properties(metaflux_client_protocol PROPERTIES EXPORT_NAME ClientProtocol)
   metaflux_register_component_graph_entry(
     metaflux_client_protocol
-    contract.client-protocol
+    contracts.client-protocol
     client-protocol
     C
   )
@@ -198,7 +198,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/op
   set_target_properties(metaflux_operator_contract PROPERTIES EXPORT_NAME OperatorContract)
   metaflux_register_component_graph_entry(
     metaflux_operator_contract
-    contract.operator
+    contracts.operator
     operator-contract
     C
   )

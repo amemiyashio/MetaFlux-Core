@@ -13,14 +13,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "cmake/MetaFluxGeneratedFile.cmake"
 OUTPUTS = (
-    "plugins/compat/cuda/abi/driver/managed-renames.h",
-    "plugins/compat/cuda/abi/driver/pytorch-cuda-cpu-kernels.h",
-    "plugins/compat/cuda/abi/driver/exports.map",
-    "plugins/compat/cuda/management/nvml/managed-renames.h",
-    "plugins/compat/cuda/management/nvml/exports.map",
-    "plugins/compat/cuda/libraries/cublas/exports.map",
-    "plugins/compat/cuda/passthrough/tests/cuda-full.map",
-    "plugins/compat/cuda/passthrough/tests/nvml-full.map",
+    "adapters/cuda/driver/managed-renames.h",
+    "adapters/cuda/driver/pytorch-cuda-cpu-kernels.h",
+    "adapters/cuda/driver/exports.map",
+    "adapters/cuda/nvml/managed-renames.h",
+    "adapters/cuda/nvml/exports.map",
+    "adapters/cuda/cublas/exports.map",
+    "adapters/cuda/passthrough/tests/cuda-full.map",
+    "adapters/cuda/passthrough/tests/nvml-full.map",
 )
 
 

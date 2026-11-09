@@ -33,7 +33,7 @@ endif()
 # RMSNorm, RoPE) on the physical device. The benchmark layer owns the operator
 # shaders and the single harness executable; the backend component is only
 # linked, never modified.
-if(TARGET MetaFlux::VulkanBackend)
+if(TARGET MetaFlux::ExecutionVulkan)
   find_program(
     METAFLUX_BENCH_GLSLANG_VALIDATOR
     NAMES glslangValidator
@@ -62,12 +62,12 @@ if(TARGET MetaFlux::VulkanBackend)
     add_executable(metaflux_vulkan_operator_tflops operator_tflops.cpp)
     target_include_directories(
       metaflux_vulkan_operator_tflops
-      PRIVATE "${PROJECT_SOURCE_DIR}/plugins/backend/vulkan/runtime/src"
-              "${PROJECT_SOURCE_DIR}/plugins/backend/vulkan/compiler/include"
+      PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src"
+              "${PROJECT_SOURCE_DIR}/compiler/targets/vulkan/include"
               "${PROJECT_SOURCE_DIR}/compiler/core/include"
               "${PROJECT_SOURCE_DIR}/tests/performance"
     )
-    target_link_libraries(metaflux_vulkan_operator_tflops PRIVATE MetaFlux::VulkanBackend metaflux_vulkan_compiler)
+    target_link_libraries(metaflux_vulkan_operator_tflops PRIVATE MetaFlux::ExecutionVulkan metaflux_compiler_vulkan)
     metaflux_configure_target(metaflux_vulkan_operator_tflops CXX)
     add_dependencies(metaflux_vulkan_operator_tflops metaflux_benchmark_vulkan_operator_spirv)
     get_filename_component(bench_operator_loader_dir "${METAFLUX_VULKAN_LIBRARY}" DIRECTORY)
