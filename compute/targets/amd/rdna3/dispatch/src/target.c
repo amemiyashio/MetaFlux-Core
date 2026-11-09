@@ -4,6 +4,8 @@
 #include <string.h>
 
 static mf_backend_status_v1 execute_gemm(mf_compute_context* context,const mf_gemm_descriptor_t* desc) {
+  if (desc->quant_flags==MF_GEMM_QUANT_I8_AFFINE_GROUP16)
+    return mf_compute_affine_gemm(context,desc);
   if (!desc->m || !desc->n || !desc->k || !desc->a.device_address ||
       !desc->b.device_address || !desc->d.device_address || !desc->quant_scale_address)
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -67,6 +69,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
     case MF_COMPUTE_ATTENTION:
       if (call->argument_size!=sizeof(mf_compute_attention_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_attention(call->arguments);break;
+    case MF_COMPUTE_DIRECT_KV:
+      if (call->argument_size!=sizeof(mf_compute_kv_rows_request)) return MF_BACKEND_INVALID_ARGUMENT;
+      success=mf_compute_kv_rows(call->arguments);break;
     default: return MF_BACKEND_UNSUPPORTED;
   }
   return success ? MF_BACKEND_SUCCESS : MF_BACKEND_INTERNAL_ERROR;

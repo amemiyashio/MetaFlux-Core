@@ -43,6 +43,15 @@ bool mf_compute_norm(const mf_compute_norm_request *request) {
 
 bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_request *request) {
   if (!request || !request->n || !request->a || !request->b || !request->c) return false;
+  if (request->b_elements && request->b_elements!=request->n) {
+    if (request->b_elements>request->n || request->n%request->b_elements ||
+        (kind!=MF_COMPUTE_ADD_F32 && kind!=MF_COMPUTE_MUL_F32)) return false;
+    const uint64_t kernel=mf_kfd_bridge_get_kernel_object("binary_row_f32");
+    struct {uint64_t c,a,b;uint32_t n,bn,multiply,pad;} args={
+      request->c,request->a,request->b,request->n,request->b_elements,kind==MF_COMPUTE_MUL_F32,0};
+    return kernel && mf_queue_launch(kernel,&args,sizeof(args),
+      ((request->n+255U)/256U)*256U,1,1,256,1,1,0);
+  }
   const char *name;
   switch (kind) {
     case MF_COMPUTE_ADD_F32: name="elementwise_add_f32"; break;
@@ -72,7 +81,10 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
 bool mf_compute_rope(const mf_compute_rope_request *request) {
   if (!request || !request->dst || !request->src || !request->positions ||
       !request->rows || !request->n_dims || request->n_dims%2U || !request->n_tokens ||
-      !request->head_dim || request->n_dims>request->head_dim || !request->n_head) return false;
+      !request->head_dim || request->n_dims>request->head_dim || !request->n_head ||
+      !isfinite(request->freq_base) || request->freq_base<=0 ||
+      !isfinite(request->freq_scale) || !isfinite(request->attn_factor)) return false;
+  if (!mf_queue_flush()) return false;
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rope_neox_f32");
   if (!kernel) return false;
   static _Thread_local float *table_cpu;
@@ -94,15 +106,24 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
     if (mf_kfd_bridge_alloc(bytes,(void **)&table_cpu,&table_va)!=0) return false;
     table_capacity=bytes;
   }
-  const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
   const uint32_t pairs=request->n_dims/2U;
-  for (uint32_t token=0;token<request->n_tokens;++token) {
-    float theta=(float)request->positions[token];
-    for (uint32_t j=0;j<pairs;++j) {
-      const float theta_interp=request->freq_scale*theta;
-      table_cpu[(size_t)token*request->n_dims+2U*j]=cosf(theta_interp)*request->attn_factor;
-      table_cpu[(size_t)token*request->n_dims+2U*j+1U]=sinf(theta_interp)*request->attn_factor;
-      theta*=theta_scale;
+  if (request->positions_va) {
+    const uint64_t table_kernel=mf_kfd_bridge_get_kernel_object("rope_table_f32");
+    struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
+      table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
+        request->freq_base,request->freq_scale,request->attn_factor,0};
+    if (!table_kernel || !mf_queue_launch(table_kernel,&table_args,sizeof(table_args),
+        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0) || !mf_queue_flush()) return false;
+  } else {
+    const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
+    for (uint32_t token=0;token<request->n_tokens;++token) {
+      float theta=(float)request->positions[token];
+      for (uint32_t j=0;j<pairs;++j) {
+        const float theta_interp=request->freq_scale*theta;
+        table_cpu[(size_t)token*request->n_dims+2U*j]=cosf(theta_interp)*request->attn_factor;
+        table_cpu[(size_t)token*request->n_dims+2U*j+1U]=sinf(theta_interp)*request->attn_factor;
+        theta*=theta_scale;
+      }
     }
   }
   struct {
@@ -111,4 +132,12 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
   } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
   const uint32_t work=request->rows*pairs;
   return mf_queue_launch(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0);
+}
+bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
+  if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||
+      !r->dst_rows || r->rows>(UINT32_MAX-255U)/r->columns ||
+      r->src_stride<(uint64_t)r->columns*4 || r->dst_stride<(uint64_t)r->columns*2) return false;
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("kv_set_rows_f32_f16");
+  return kernel && mf_queue_launch(kernel,r,sizeof(*r),
+    ((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0);
 }

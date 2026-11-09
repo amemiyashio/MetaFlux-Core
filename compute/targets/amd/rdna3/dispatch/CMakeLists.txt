@@ -1,4 +1,4 @@
-add_library(metaflux_compute_amd_rdna3_dispatch STATIC src/matmul.c src/ops.c src/target.c)
+add_library(metaflux_compute_amd_rdna3_dispatch STATIC src/matmul.c src/affine_matmul.c src/ops.c src/target.c)
 add_library(MetaFlux::ComputeAmdRdna3Dispatch ALIAS metaflux_compute_amd_rdna3_dispatch)
 target_include_directories(metaflux_compute_amd_rdna3_dispatch PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(metaflux_compute_amd_rdna3_dispatch

@@ -1,0 +1,13 @@
+#ifndef METAFLUX_GGML_QUANT_H
+#define METAFLUX_GGML_QUANT_H
+#include "ggml.h"
+#include <stdbool.h>
+#include <stdint.h>
+bool mf_gpu_compute_enabled(void);
+bool mf_affine_weight_selected(const struct ggml_tensor *);
+bool mf_affine_matmul(struct ggml_tensor *);
+/* Decodes original GGUF integers and F32 group parameters, without rounding
+ * to a new quantizer. Exported for independent round-trip regression. */
+bool mf_decode_affine_q4k(const void *,int8_t *,float *,float *,uint32_t);
+bool mf_decode_affine_q6k(const void *,int8_t *,float *,float *,uint32_t);
+#endif

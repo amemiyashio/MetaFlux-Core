@@ -221,155 +221,84 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     if (!request || !result || !request->weight || !request->m || !request->activation_va ||
         !request->output_va || !request->output_cpu) return false;
     const mf_compute_weight *weight = request->weight;
-    const uint64_t generation=mf_kfd_bridge_generation();
-    if (!generation || weight->generation!=generation) return false;
-    bind_scratch_generation(generation);
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation || weight->generation != generation) return false;
     const uint32_t k = weight->k, n = weight->n, m = request->m;
     if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 262144U ||
-        m > UINT32_MAX - MF_W_ROW_TILE || m > UINT32_MAX / k || !weight->packed_va || !weight->scales_va ||
+        m > UINT32_MAX - MF_W_ROW_TILE || m > (UINT32_MAX - 1023U) / k ||
+        !weight->packed_va || !weight->scales_va ||
         request->output_row_stride != (size_t)n * sizeof(float)) return false;
     memset(result, 0, sizeof(*result));
-    /* The activation arrives as f32 and the kernels read halves. The cast runs on
-     * the device, so nothing has to come back to the host between two nodes and a
-     * whole graph can be queued. */
-    /* The tiled kernels read whole tiles, so the scratch covers the padded row
-     * count and the padding rows stay zero. */
-    const uint32_t tiled_m = ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE;
-    const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
-    if (cast == 0 || !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
-                                        (size_t) tiled_m * k * sizeof(uint16_t))) {
-        return false;
-    }
-    if (tiled_m > m) {
-        memset((uint16_t *) g_a_cpu + (size_t) m * k, 0,
-               (size_t) (tiled_m - m) * k * sizeof(uint16_t));
-    }
-    const uint64_t activation_va = request->activation_va;
-    const uint64_t node_va = request->output_va;
-    struct mf_cast_args {
-        uint64_t dst;
-        uint64_t src;
-        uint32_t n;
-        uint32_t pad;
-    } cast_args;
-    memset(&cast_args, 0, sizeof(cast_args));
-    cast_args.dst = g_a_va;
-    cast_args.src = activation_va;
-    cast_args.n = m * k;
-    const uint32_t cast_groups = ((m * k) + 1023U) / 1024U;
-    if (!mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U)) {
-        return false;
-    }
-
-    /* A batched pass covers a whole tile block, so it is used whenever the row
-     * count reaches one tile: the kernel writes the padded tile into scratch, and
-     * after the graph's single wait the m real rows are copied out. A prompt pass
-     * is one graph, so that copy happens once per prompt rather than per node. */
+    /* Drain before touching or resizing scratch, including diagnostic async
+     * work left by a previous operation. Failed drains quarantine the binding. */
+    if (!mf_queue_flush()) return false;
+    bind_scratch_generation(generation);
     const bool batched = m >= MF_W_WMMA_MIN_M;
-    const bool w4 = weight->w4;
-    const double gpu_launch_start = mf_now();
-    if (batched) {
-        const char * const kernel_name = w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16";
-        const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
-        const uint32_t wmma_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
-        if (kernel == 0) {
-            return false;
-        }
-        if (!mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
-                               (size_t) tiled_m * n * sizeof(float))) {
-            return false;
-        }
-        if (tiled_m > m) {
-            memset((float *) g_c_cpu + (size_t) m * n, 0,
-                   (size_t) (tiled_m - m) * n * sizeof(float));
-        }
-        struct mf_wmma_args args;
-        memset(&args, 0, sizeof(args));
-        args.c = g_c_va;
-        args.a = g_a_va;
-        args.b_packed = weight->packed_va;
-        args.scales = weight->scales_va;
-        args.m = tiled_m;
-        args.n = n;
-        args.k = k;
-        args.group_size = MF_W_GROUP_SIZE;
-        const uint32_t gx = ((n + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_GEMV_THREADS;
-        const uint32_t gy = tiled_m / MF_W_ROW_TILE;
-        if (!mf_queue_launch(kernel, &args, sizeof(args), gx, gy, 1U, MF_W_GEMV_THREADS, 1U, 1U, wmma_lds)) {
-            return false;
-        }
-        /* The padded tile lives until the graph's wait; only then may it be read.
-         * The copy below runs in graph order after that wait - the queue's flush
-         * happens once at the end of the graph, so this copy must wait with it.
-         * Registering the copy as a second pass keeps the ordering explicit. */
-        if (!mf_queue_flush()) return false;
-        const float * tile = (const float *) g_c_cpu;
-        for (uint32_t r = 0; r < m; ++r) {
-            memcpy((char *) request->output_cpu + (size_t) r * request->output_row_stride, tile + (size_t) r * n,
-                   (size_t) n * sizeof(float));
-        }
-        result->batched = true;
-    } else {
-        /* The nibble decode kernel covers four columns per thread, so its grid is
-         * a quarter as wide as the byte kernel's. */
-        const char * const kernel_name = w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k";
-        const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
-        const uint64_t reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce");
-        const uint32_t gemv_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
-        const uint32_t reduce_lds = mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce");
-        const uint32_t split_k = mf_choose_split_k(n, k);
-        if (kernel == 0 || split_k == 0) {
-            return false;
-        }
-        if (split_k > 1U) {
-            if (reduce == 0 || !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
-                                                  (size_t) split_k * n * m * sizeof(float))) {
-                return false;
-            }
-        }
-        const uint32_t columns_per_thread = w4 ? 4U : 1U;
+    const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
+    const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
+    const char *kernel_name = batched
+        ? (weight->w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16")
+        : (weight->w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k");
+    const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
+    const uint64_t reduce = split_k > 1U ? mf_kfd_bridge_get_kernel_object("split_k_reduce") : 0;
+    const uint32_t kernel_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
+    const uint32_t reduce_lds = split_k > 1U ? mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce") : 0;
+    /* Resolve kernels and allocate all resources before the first dispatch. */
+    if (!cast || !kernel || (split_k > 1U && !reduce) ||
+        !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, (size_t)tiled_m * k * sizeof(uint16_t)) ||
+        (batched && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
+                                                       (size_t)tiled_m * n * sizeof(float))) ||
+        (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
+                                           (size_t)split_k * n * m * sizeof(float)))) return false;
+    /* GEMV reads only its actual rows. WMMA requires zero-filled tail rows. */
+    if (tiled_m > m)
+        memset((uint16_t *)g_a_cpu + (size_t)m * k, 0, (size_t)(tiled_m - m) * k * sizeof(uint16_t));
+    const double started = mf_now();
+    struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; };
+    struct mf_cast_args cast_args = {g_a_va, request->activation_va, m * k, 0};
+    const uint32_t cast_groups = (m * k + 1023U) / 1024U;
+    bool ok = mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                              1U, 1U, 256U, 1U, 1U, 0U);
+    if (ok && batched) {
+        struct mf_wmma_args args = {g_c_va,
+            g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
+        ok = mf_queue_launch(kernel, &args, sizeof(args), (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS,
+                             tiled_m / MF_W_ROW_TILE, 1U, MF_W_GEMV_THREADS, 1U, 1U, kernel_lds);
+    } else if (ok) {
+        const uint32_t columns_per_thread = weight->w4 ? 4U : 1U;
         const uint32_t gx = (((n + columns_per_thread - 1U) / columns_per_thread +
                               MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
-        const uint32_t gx_reduce = (((n + 3U) / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) *
-                                   MF_W_GEMV_THREADS;
-        for (uint32_t r = 0; r < m; ++r) {
-            const uint64_t row_out = node_va + (uint64_t) r * n * sizeof(float);
-            const uint64_t row_partials = (split_k > 1U)
-                ? g_partials_va + (uint64_t) r * split_k * n * sizeof(float)
-                : row_out;
-            struct mf_gemv_args args;
-            memset(&args, 0, sizeof(args));
-            args.c_partial = row_partials;
-            args.a = g_a_va + (uint64_t) r * k * sizeof(uint16_t);
-            args.b_packed = weight->packed_va;
-            args.scales = weight->scales_va;
-            args.n = n;
-            args.k = k;
-            args.split_k = split_k;
-            args.group_size = MF_W_GROUP_SIZE;
-            if (!mf_queue_launch(kernel, &args, sizeof(args), gx, split_k, 1U, MF_W_GEMV_THREADS, 1U, 1U,
-                                 gemv_lds)) {
-                return false;
-            }
-            if (split_k > 1U) {
-                struct mf_reduce_args reduce_args;
-                memset(&reduce_args, 0, sizeof(reduce_args));
-                reduce_args.c = row_out;
-                reduce_args.c_partial = row_partials;
-                reduce_args.bias = 0;
-                reduce_args.total_elements = n;
-                reduce_args.n = n;
-                reduce_args.split_k = split_k;
-                if (!mf_queue_launch(reduce, &reduce_args, sizeof(reduce_args), gx_reduce, 1U, 1U,
-                                     MF_W_GEMV_THREADS, 1U, 1U, reduce_lds)) {
-                    return false;
-                }
+        const uint32_t gx_reduce = (((n + 3U) / 4U + MF_W_GEMV_THREADS - 1U) /
+                                    MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        for (uint32_t r = 0; r < m && ok; ++r) {
+            const uint64_t row_out = request->output_va + (uint64_t)r * n * sizeof(float);
+            const uint64_t row_partials = split_k > 1U
+                ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float) : row_out;
+            struct mf_gemv_args args = {row_partials, g_a_va + (uint64_t)r * k * sizeof(uint16_t),
+                weight->packed_va, weight->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
+            ok = mf_queue_launch(kernel, &args, sizeof(args), gx, split_k, 1U,
+                                 MF_W_GEMV_THREADS, 1U, 1U, kernel_lds);
+            if (ok && split_k > 1U) {
+                struct mf_reduce_args reduction = {row_out, row_partials, 0, n, n, split_k, 0};
+                ok = mf_queue_launch(reduce, &reduction, sizeof(reduction), gx_reduce, 1U, 1U,
+                                     MF_W_GEMV_THREADS, 1U, 1U, reduce_lds);
             }
         }
-        if (!mf_queue_flush()) return false;
-        result->batched = false;
     }
-    result->gpu_seconds = (mf_now() - gpu_launch_start);
+    /* Production keeps each launch synchronous and WMMA output in scratch.
+     * Direct-output/chaining candidates failed full-model repeatability.
+     * Drain successful earlier launches even after a later diagnostic submit fails. */
+    const bool drained = mf_queue_flush();
+    if (!ok || !drained) return false;
+    if (batched) {
+        const uint64_t copy_started = mf_repo_measurement_start();
+        memcpy(request->output_cpu, g_c_cpu, (size_t)m * n * sizeof(float));
+        mf_repo_measurement_transfer(copy_started);
+    }
+    result->batched = batched;
+    /* Historical field name: host elapsed time, including cast and final wait. */
+    result->gpu_seconds = mf_now() - started;
     return true;
 }
 

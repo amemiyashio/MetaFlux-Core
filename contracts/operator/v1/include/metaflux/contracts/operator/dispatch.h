@@ -7,6 +7,13 @@
 /* In-process compute requests. Addresses refer to the caller's live execution
  * resources. Decoder and source bytes are borrowed only during packing. */
 typedef void (*mf_compute_decode_row)(const void *, float *, int64_t);
+typedef bool (*mf_compute_decode_affine_row)(const void *, int8_t *, float *, float *, uint32_t);
+typedef struct mf_compute_affine_weight {
+  uint32_t k, n;
+  uint64_t generation, packed_va, scales_va, offsets_va;
+  void *packed_host, *scales_host, *offsets_host;
+  size_t packed_bytes, group_bytes;
+} mf_compute_affine_weight;
 typedef struct mf_compute_weight {
   uint32_t k, n;
   uint64_t generation;
@@ -32,6 +39,8 @@ typedef struct mf_compute_norm_request {
 typedef struct mf_compute_binary_request {
   uint64_t c, a, b;
   uint32_t n, pad;
+  /* 0 or n means flat B; otherwise repeat this contiguous B row. */
+  uint32_t b_elements;
 } mf_compute_binary_request;
 typedef enum mf_compute_binary_kind {
   MF_COMPUTE_ADD_F32, MF_COMPUTE_MUL_F32, MF_COMPUTE_GLU_F32
@@ -41,6 +50,9 @@ typedef struct mf_compute_rope_request {
   uint32_t rows, n_head, head_dim, n_dims, n_tokens;
   const int32_t *positions;
   float freq_base, freq_scale, attn_factor;
+  /* Optional execution address of I32 positions. Nonzero computes angles on
+   * the target; zero retains the legacy host-table numerical route. */
+  uint64_t positions_va;
 } mf_compute_rope_request;
 typedef struct mf_compute_attention_request {
   uint64_t out, q, k, v, mask;
@@ -48,4 +60,11 @@ typedef struct mf_compute_attention_request {
   float scale;
   uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 } mf_compute_attention_request;
+/* Copy compact F32 rows into an F16 KV arena at I64 row indices. Strides are
+ * bytes; the caller validates indices as part of input scheduling. */
+typedef struct mf_compute_kv_rows_request {
+  uint64_t dst,src,indices;
+  uint32_t columns,rows,dst_rows,pad;
+  uint64_t src_stride,dst_stride;
+} mf_compute_kv_rows_request;
 #endif

@@ -30,6 +30,11 @@ typedef enum mf_gemm_algorithm {
  * FP16 scales per 32 K values, and zero tensor strides (canonical compact
  * layout). This identifies the existing native dispatch representation. */
 #define MF_GEMM_QUANT_W4_OFFSET_BINARY_GROUP32 UINT32_C(1)
+/* Exact signed-byte codes, four K values per word in [K/4][N] order.
+ * F32 scale and optional additive offset in [K/16][N] order.
+ * quant_zero_address denotes the additive offset for this flag only.
+ * Activations/output are compact F32. No weight or activation requantization. */
+#define MF_GEMM_QUANT_I8_AFFINE_GROUP16 UINT32_C(2)
 
 
 

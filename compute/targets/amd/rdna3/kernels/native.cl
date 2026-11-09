@@ -3572,3 +3572,96 @@ void gemv_rope_f16(
         *(__global _Float16*)(out + col0) = (_Float16)acc0;
     }
 }
+// Original grouped integer weights with F32 activations.
+
+__kernel void gemm_affine_i8_f32(__global float *out, __global const float *a,
+    __global const uint *q, __global const float *scales,
+    __global const float *offsets, uint m, uint n, uint k, uint splits) {
+    const uint col=(__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x())*4;
+    const uint row=__builtin_amdgcn_workgroup_id_y(), part=__builtin_amdgcn_workgroup_id_z();
+    if (col>=n || row>=m) return;
+    float4 accum[1];
+    for (uint r=0;r<1;++r) accum[r]=(float4)(0.0f);
+    const uint groups=k/16, begin=groups*part/splits, end=groups*(part+1)/splits;
+    for (uint g=begin;g<end;++g) {
+        const float4 scale=vload4(0,scales+(size_t)g*n+col);
+        const float4 offset=offsets?vload4(0,offsets+(size_t)g*n+col):(float4)(0.0f);
+        for (uint j=0;j<4;++j) {
+            const uint4 word=vload4(0,q+(size_t)(g*4+j)*n+col);
+            for (uint lane=0;lane<4;++lane) {
+                const int4 code=as_int4(word << (24-lane*8)) >> 24;
+                const float4 weight=convert_float4(code)*scale+offset;
+                for (uint r=0;r<1;++r) if (row+r<m)
+                    accum[r]=fma((float4)(a[(size_t)(row+r)*k+g*16+j*4+lane]),weight,accum[r]);
+            }
+        }
+    }
+    for (uint r=0;r<1;++r) if (row+r<m)
+        vstore4(accum[r],0,out+((size_t)(row+r)*splits+part)*n+col);
+}
+
+__kernel void gemm_affine_i8_f32_m4(__global float *out, __global const float *a,
+    __global const uint *q, __global const float *scales,
+    __global const float *offsets, uint m, uint n, uint k, uint splits) {
+    const uint col=(__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x())*4;
+    const uint row=__builtin_amdgcn_workgroup_id_y()*4, part=__builtin_amdgcn_workgroup_id_z();
+    if (col>=n || row>=m) return;
+    float4 accum[4];
+    for (uint r=0;r<4;++r) accum[r]=(float4)(0.0f);
+    const uint groups=k/16, begin=groups*part/splits, end=groups*(part+1)/splits;
+    for (uint g=begin;g<end;++g) {
+        const float4 scale=vload4(0,scales+(size_t)g*n+col);
+        const float4 offset=offsets?vload4(0,offsets+(size_t)g*n+col):(float4)(0.0f);
+        for (uint j=0;j<4;++j) {
+            const uint4 word=vload4(0,q+(size_t)(g*4+j)*n+col);
+            for (uint lane=0;lane<4;++lane) {
+                const int4 code=as_int4(word << (24-lane*8)) >> 24;
+                const float4 weight=convert_float4(code)*scale+offset;
+                for (uint r=0;r<4;++r) if (row+r<m)
+                    accum[r]=fma((float4)(a[(size_t)(row+r)*k+g*16+j*4+lane]),weight,accum[r]);
+            }
+        }
+    }
+    for (uint r=0;r<4;++r) if (row+r<m)
+        vstore4(accum[r],0,out+((size_t)(row+r)*splits+part)*n+col);
+}
+
+__kernel void affine_reduce(__global float *out,__global const float *partials,
+    uint m,uint n,uint splits,uint pad) {
+    uint i=__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x();
+    if (i>=m*n) return;
+    uint row=i/n,col=i%n;
+    float sum=0;
+    for (uint s=0;s<splits;++s) sum+=partials[((size_t)row*splits+s)*n+col];
+    out[i]=sum;
+}
+__kernel void rope_table_f32(__global float *table,__global const int *positions,
+    uint tokens,uint dims,float base,float scale,float factor,uint pad) {
+    const uint token=__builtin_amdgcn_workgroup_id_x()*64+__builtin_amdgcn_workitem_id_x();
+    if (token>=tokens) return;
+    const float theta_scale=pow(base,-2.0f/(float)dims);
+    float theta=(float)positions[token];
+    for (uint pair=0;pair<dims/2;++pair) {
+        const float angle=scale*theta;
+        table[(size_t)token*dims+pair*2]=cos(angle)*factor;
+        table[(size_t)token*dims+pair*2+1]=sin(angle)*factor;
+        theta*=theta_scale;
+    }
+}
+__kernel void binary_row_f32(__global float *c,__global const float *a,__global const float *b,
+    uint n,uint bn,uint multiply,uint pad) {
+    const uint i=__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x();
+    if (i<n) c[i]=multiply?a[i]*b[i%bn]:a[i]+b[i%bn];
+}
+__kernel void kv_set_rows_f32_f16(__global uchar *dst,__global const uchar *src,
+    __global const long *indices,uint columns,uint rows,uint dst_rows,uint pad,
+    ulong src_stride,ulong dst_stride) {
+    const uint i=__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x();
+    if (i>=columns*rows) return;
+    const uint row=i/columns,col=i%columns;
+    const long target=indices[row];
+    if (target<0 || (ulong)target>=dst_rows) return;
+    __global const float *input=(__global const float *)(src+(size_t)row*src_stride);
+    __global _Float16 *output=(__global _Float16 *)(dst+(size_t)target*dst_stride);
+    output[col]=(_Float16)input[col];
+}
