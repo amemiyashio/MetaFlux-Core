@@ -22,6 +22,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "metaflux_compute.h"
+#include "metaflux_quant.h"
 
 #include "ggml-backend-impl.h"
 
@@ -96,7 +97,7 @@ static bool metaflux_norm_shape(const struct ggml_tensor * node, uint32_t * rows
     return true;
 }
 
-/* Elementwise add or multiply over three identically shaped contiguous tensors. */
+/* Flat add/multiply; GPU-compute also accepts a contiguous broadcast row. */
 static bool metaflux_elementwise_shape(const struct ggml_tensor * node, uint32_t * elements) {
     if (node == NULL || (node->op != GGML_OP_ADD && node->op != GGML_OP_MUL) || node->src[0] == NULL ||
         node->src[1] == NULL) {
@@ -107,8 +108,11 @@ static bool metaflux_elementwise_shape(const struct ggml_tensor * node, uint32_t
     if (node->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
         return false;
     }
-    if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || node->ne[0] != a->ne[0] || node->ne[1] != a->ne[1] ||
-        a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+    if (a->ne[0]<=0 || a->ne[1]<=0 || (uint64_t)a->ne[0]*(uint64_t)a->ne[1]>UINT32_MAX-255U ||
+        a->ne[0] != b->ne[0] || (a->ne[1] != b->ne[1] && !(mf_gpu_compute_enabled() && b->ne[1]==1)) ||
+        node->ne[0] != a->ne[0] || node->ne[1] != a->ne[1] ||
+        a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
+        node->ne[2]!=1 || node->ne[3]!=1 || a->nb[0]!=4 || b->nb[0]!=4 || node->nb[0]!=4) {
         return false;
     }
     const size_t row_bytes = (size_t) a->ne[0] * sizeof(float);
@@ -130,15 +134,10 @@ static bool metaflux_elementwise_ranges_ok(const struct ggml_tensor * node) {
     if (node->data == NULL || a->data == NULL || b->data == NULL) {
         return false;
     }
-    const size_t bytes = (size_t) a->ne[0] * (size_t) a->ne[1] * sizeof(float);
-    return (node->data == a->data || node->data == b->data)
-               ? true
-               : ((const char *) node->data + bytes <= (const char *) a->data ||
-                  (const char *) a->data + bytes <= (const char *) node->data) &&
-                 ((const char *) node->data + bytes <= (const char *) b->data ||
-                  (const char *) b->data + bytes <= (const char *) node->data) &&
-                 ((const char *) a->data + bytes <= (const char *) b->data ||
-                  (const char *) b->data + bytes <= (const char *) a->data);
+    const size_t bytes=ggml_nbytes(node),b_bytes=ggml_nbytes(b);
+    const uintptr_t dst=(uintptr_t)node->data,pa=(uintptr_t)a->data,pb=(uintptr_t)b->data;
+    return (dst==pa || dst+bytes<=pa || pa+bytes<=dst) &&
+        ((dst==pb && b_bytes==bytes) || dst+bytes<=pb || pb+b_bytes<=dst);
 }
 
 static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
@@ -164,6 +163,7 @@ static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
     }
     mf_compute_binary_request request={0};
     request.n=elements;
+    request.b_elements=(uint32_t)ggml_nelements(node->src[1]);
     if (!mf_tensor_address(node,&request.c) || !mf_tensor_address(node->src[0],&request.a) ||
         !mf_tensor_address(node->src[1],&request.b)) return false;
     return mf_adapter_compute(node->op==GGML_OP_ADD ? MF_COMPUTE_ADD : MF_COMPUTE_MUL,&request,sizeof(request),NULL,0);
@@ -217,8 +217,9 @@ static void metaflux_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_p
     props->type = metaflux_dev_type(dev);
     metaflux_dev_memory(dev, &props->memory_free, &props->memory_total);
     props->caps.async = false;
-    props->caps.host_buffer = true;
-    props->caps.buffer_from_host_ptr = true;
+    /* Host-accessible storage does not implement these optional callbacks. */
+    props->caps.host_buffer = false;
+    props->caps.buffer_from_host_ptr = false;
     props->caps.events = false;
 }
 
@@ -441,6 +442,10 @@ static void metaflux_backend_free(ggml_backend_t backend) {
     free(backend);
 }
 
+/* Diagnostic identity of the last successfully submitted node. Used together
+ * with the client's per-node evaluation callback, not inferred from buffers. */
+static const struct ggml_tensor *last_gpu_node;
+const struct ggml_tensor *mf_repo_last_gpu_node(void) { return last_gpu_node; }
 static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     (void) backend;
     if (!metaflux_bridge_up()) {
@@ -456,6 +461,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node) ||
             mf_ops_dispatch(node) || mf_mul_mat_dispatch(node)) {
+            last_gpu_node=node;
             continue;
         }
         /* The client routed a node this backend does not execute. Saying so is

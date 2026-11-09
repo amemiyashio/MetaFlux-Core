@@ -40,6 +40,7 @@ int main(int argc, char ** argv) {
     void * module = dlopen(backend, RTLD_NOW | RTLD_NOLOAD);
     using Snapshot = void (*)(uint64_t *);
     auto snapshot = module ? reinterpret_cast<Snapshot>(dlsym(module, "mf_repo_measurement_snapshot")) : nullptr;
+    auto queue_snapshot = module ? reinterpret_cast<Snapshot>(dlsym(module, "mf_repo_queue_measurement_snapshot")) : nullptr;
     if (!snapshot) { std::cerr << "backend timing probe missing\n"; return 1; }
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 28; mp.devices = devices; mp.use_extra_bufts = false;
@@ -69,7 +70,9 @@ int main(int argc, char ** argv) {
     llama_memory_clear(llama_get_memory(ctx), true);
     if (!rc && workload == "client-decode") rc = decode(0, 128);
     uint64_t before[2], after[2];
+    uint64_t queue_before[4] = {}, queue_after[4] = {};
     snapshot(before);
+    if (queue_snapshot) queue_snapshot(queue_before);
     const uint64_t started = now_ns();
     if (!rc && workload == "client-prefill") rc = decode(0, 512);
     if (!rc && workload == "client-decode") {
@@ -77,9 +80,16 @@ int main(int argc, char ** argv) {
     }
     const uint64_t elapsed = now_ns() - started;
     snapshot(after);
+    if (queue_snapshot) queue_snapshot(queue_after);
     const float * logits = llama_get_logits_ith(ctx, -1);
     if (!logits) rc = 1;
     if (!rc) for (int i = 0; i < llama_vocab_n_tokens(llama_model_get_vocab(model)); ++i) if (!std::isfinite(logits[i])) { rc = 1; break; }
+    if (!rc) if (const char *path = std::getenv("MF_REPO_LOGITS_PATH")) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(logits),
+                  llama_vocab_n_tokens(llama_model_get_vocab(model)) * sizeof(float));
+        if (!out) rc = 1;
+    }
     llama_free(ctx); llama_model_free(model); llama_backend_free(); dlclose(module);
     if (rc || after[0] < before[0] || after[1] <= before[1] || elapsed < after[0] - before[0] + after[1] - before[1]) return 1;
     std::cout << "MF_REPO_SELECTION {\"repo_elapsed_ns\":" << elapsed
@@ -89,6 +99,13 @@ int main(int argc, char ** argv) {
               << "\",\"repo_workload_id\":\"" << workload
               << "\",\"repo_microbatch\":" << ubatch
               << ",\"repo_workload_tokens\":" << (workload == "client-prefill" ? 512 : decode_tokens)
-              << ",\"repo_timing_scope\":\"metaflux-buffer-copy-and-synchronous-queue\"}\n";
+              << ",\"repo_timing_scope\":\"host-buffer-copy-submit-and-completion-waits\"";
+    if (queue_snapshot) {
+        std::cout << ",\"repo_host_submit_ns\":" << queue_after[0] - queue_before[0]
+                  << ",\"repo_host_wait_ns\":" << queue_after[1] - queue_before[1]
+                  << ",\"repo_submit_attempts\":" << queue_after[2] - queue_before[2]
+                  << ",\"repo_wait_attempts\":" << queue_after[3] - queue_before[3];
+    }
+    std::cout << "}\n";
     return 0;
 }

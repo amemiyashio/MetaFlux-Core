@@ -411,6 +411,13 @@ int main(int argc, char ** argv) {
                        "Full prefill tile with stripe tail", "prefill-128-stripe-tail")) all_ok = false;
 
     signed_pattern = true;
+    const int rows[] = {2, 4, 8, 15, 127, 128, 129, 256, 1};
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "matmul-boundary-m%d", rows[i]);
+        if (!test_w4_matmul(backend, buft, rows[i], 256, 512, GGML_TYPE_Q4_0,
+                           rows[i] < 16 ? 1e-4f : 5e-3f, name, name)) all_ok = false;
+    }
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Signed inputs", "signed")) all_ok = false;
     act_multiplier = 1e-6f;
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Near-zero inputs", "near-zero")) all_ok = false;

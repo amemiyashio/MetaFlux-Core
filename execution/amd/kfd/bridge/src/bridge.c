@@ -1045,7 +1045,7 @@ static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_g
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
   }
-  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+  const size_t aligned_bytes = (bytes + (size_t)4095U) & ~(size_t)4095U;
   void* cpu_ptr = NULL;
   const mf_kfd_hsa_api api = shared_api();
   if (!s_host_region.handle || s_fn.memory_allocate == NULL ||
@@ -1232,7 +1232,7 @@ static int bridge_free_locked(void* cpu_ptr, size_t bytes) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
     return -1;
   }
-  const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
+  const size_t aligned_bytes = (bytes + (size_t)4095U) & ~(size_t)4095U;
   size_t owner = s_owned_count;
   for (size_t i = 0; i < s_owned_count; ++i) {
     if (s_owned[i].cpu == cpu_ptr && s_owned[i].span == aligned_bytes) {

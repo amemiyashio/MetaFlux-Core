@@ -61,6 +61,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   add_library(metaflux_adapter_ggml MODULE
     src/ggml_metaflux_backend.c
     src/metaflux_matmul.c
+    src/metaflux_quant.c
     src/metaflux_ops.c
   )
   add_library(MetaFlux::AdapterGgml ALIAS metaflux_adapter_ggml)
@@ -106,6 +107,10 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   )
 
   add_executable(metaflux_ggml_w4a16_parity tests/test_w4a16_route.c)
+  add_executable(metaflux_ggml_affine_parity tests/test_affine_route.c)
+  target_include_directories(metaflux_ggml_affine_parity PRIVATE
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src")
+  target_link_libraries(metaflux_ggml_affine_parity PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}" m dl)
   target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
     "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
@@ -122,6 +127,10 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   find_library(_llama_client_library NAMES llama PATHS "${_client_lib_dir}" NO_DEFAULT_PATH REQUIRED)
   find_library(_ggml_client_library NAMES ggml PATHS "${_client_lib_dir}" NO_DEFAULT_PATH)
   add_executable(metaflux_serving_quality tests/serving_quality.cpp)
+  add_executable(metaflux_gpu_residency tests/gpu_residency.cpp)
+  target_include_directories(metaflux_gpu_residency PRIVATE "${METAFLUX_LLAMA_CPP_SOURCE}/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include")
+  target_compile_features(metaflux_gpu_residency PRIVATE cxx_std_17)
+  target_link_libraries(metaflux_gpu_residency PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}" dl)
   target_include_directories(metaflux_serving_quality PRIVATE "${METAFLUX_LLAMA_CPP_SOURCE}/include" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include")
   target_compile_features(metaflux_serving_quality PRIVATE cxx_std_17)
   target_link_libraries(metaflux_serving_quality PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}")
@@ -235,6 +244,9 @@ if(TARGET metaflux_prefill_mapping_regression)
 endif()
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND TARGET metaflux_adapter_ggml)
+  add_test(NAME metaflux.gpu-compute.affine
+    COMMAND metaflux_ggml_affine_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
+  set_tests_properties(metaflux.gpu-compute.affine PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
   add_test(NAME metaflux.compute-routing.ggml-ops
     COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
   add_test(NAME metaflux.compute-routing.ggml-w4

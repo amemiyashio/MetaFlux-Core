@@ -14,6 +14,7 @@
 
 #include "metaflux_matmul.h"
 #include "metaflux_compute.h"
+#include "metaflux_quant.h"
 
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
@@ -223,9 +224,12 @@ const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node) {
     const struct ggml_tensor * weight = node->src[0];
     const struct ggml_tensor * activation = node->src[1];
     const char * weight_name = ggml_get_name(weight);
-    if (weight_name && strcmp(weight_name, "output.weight") == 0) {
+    if (weight_name && strcmp(weight_name, "output.weight") == 0 && !mf_gpu_compute_enabled()) {
         return "the output projection remains on CPU";
     }
+    if (mf_affine_weight_selected(weight) &&
+        weight->type!=GGML_TYPE_Q4_K && weight->type!=GGML_TYPE_Q6_K)
+        return "the precision-preserving GPU route requires Q4_K or Q6_K";
     if (node->type != GGML_TYPE_F32) {
         return "the node is not f32";
     }
@@ -363,6 +367,7 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
 
 bool mf_mul_mat_dispatch(struct ggml_tensor *node) {
     if (!mf_mul_mat_supported(node)) return false;
+    if (mf_affine_weight_selected(node->src[0])) return mf_affine_matmul(node);
     mf_weight_t *weight=mf_weight_get(node->src[0]);
     if (!weight) return false;
     mf_compute_matmul_request request={0};
