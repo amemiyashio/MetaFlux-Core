@@ -1,3 +1,4 @@
+#include "metaflux/execution/amd/kfd/lifetime.h"
 #include "metaflux/execution/amd/kfd/session.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include <hsa/hsa_ext_amd.h>
@@ -57,7 +58,8 @@ static void drain_pending_timeout_pins_locked(
     Session::State* state, QueueSlot& slot, bool force) {
   // Kernargs, staging, and pinned mappings remain valid until verified device completion.
   // Never unpin if launch fence is still non-zero.
-  const bool fence_drained = (slot.launch_fence && slot.launch_fence->read_value() == 0);
+  const bool fence_drained = mf_kfd_completion_verified(1,slot.launch_fence!=nullptr,
+      slot.launch_fence ? slot.launch_fence->read_value() : 1);
   if (fence_drained || (force && slot.launch_fence == nullptr)) {
     std::lock_guard<std::mutex> pin_lock(state->pinned_cache_mutex);
     for (const auto& ptrs : slot.pending_timeout_pins) {
@@ -338,7 +340,8 @@ struct Launch::Impl {
   Session::State* owner;
   static std::uint64_t current_generation(mf_backend_instance_v1 instance) {
     auto* state=reinterpret_cast<Impl*>(instance);
-    return state && state->owner->initialized ? state->owner->generation : 0;
+    return state && mf_kfd_owner_admits(state->owner->generation,state->owner->generation,
+        state->owner->initialized,0,0) ? state->owner->generation : 0;
   }
   static mf_backend_status_v1 submit_api(mf_backend_instance_v1 instance,
       mf_backend_queue_v1 queue,const mf_backend_launch_v1* request,mf_backend_event_v1 event) {
@@ -424,7 +427,8 @@ mf_backend_binding_v1 Launch::binding() noexcept {
       reinterpret_cast<std::uintptr_t>(impl_.get()),1,1,impl_->owner->generation,&Impl::current_generation};
 }
 bool Launch::complete(std::string& diagnostic) {
-  if (!impl_->submitted || !impl_->completion_submitted || impl_->slot->launch_fence->read_value()!=0) {
+  if (!mf_kfd_completion_verified(impl_->submitted,impl_->completion_submitted,
+      impl_->slot->launch_fence->read_value())) {
     diagnostic="kfd: output requested before verified completion";return false;
   }
   impl_->completed=true;

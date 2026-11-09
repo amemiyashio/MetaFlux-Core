@@ -11,7 +11,7 @@ public:
   Rdna3PowerSteeringExecutor();
   ~Rdna3PowerSteeringExecutor() override = default;
 
-  OperatorStatus execute(const mf_power_steering_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_power_steering_descriptor_t& desc, mf_compute_context* context) override;
 };
 
 } // namespace metaflux::operators::amd_rdna3

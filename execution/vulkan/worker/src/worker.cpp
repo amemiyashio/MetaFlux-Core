@@ -439,13 +439,7 @@ std::string_view VulkanKernelModule::entry_point() const noexcept {
 #endif
 }
 
-std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route() {
-  static std::mutex mutex;
-  static std::weak_ptr<VulkanExecutionRoute> route;
-  std::lock_guard<std::mutex> lock(mutex);
-  if (auto existing = route.lock()) {
-    return existing;
-  }
+std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
   const char* enabled = std::getenv("METAFLUX_VULKAN_EXECUTION");
   if (enabled == nullptr || enabled[0] != '1') {
     return nullptr;
@@ -461,7 +455,6 @@ std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route() {
       backend::vulkan::DeviceStatus::success) {
     return nullptr;
   }
-  route = candidate;
   return candidate;
 }
 
@@ -527,7 +520,7 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(VulkanKernelM
   return nullptr;
 }
 
-std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route() { return nullptr; }
+std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() { return nullptr; }
 
 } // namespace metaflux::backend::vulkan
 

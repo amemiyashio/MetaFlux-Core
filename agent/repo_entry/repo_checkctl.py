@@ -47,6 +47,8 @@ REPO_LAYERED_REQUIRED_TESTS = {
     "architecture-integration": frozenset({
         "metaflux.architecture-integration.boundaries",
         "metaflux.architecture-integration.runtime-binding",
+        "metaflux.architecture-integration.session-cpu",
+        "metaflux.architecture-integration.session-amd",
         "metaflux.architecture-integration.compiler-semantics",
         "metaflux.integration.provider.co-load",
         "metaflux.integration.daemon-cross-process",

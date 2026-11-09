@@ -11,7 +11,7 @@ public:
   CpuGemmExecutor();
   ~CpuGemmExecutor() override = default;
 
-  OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) override;
 };
 
 void register_cpu_operators();

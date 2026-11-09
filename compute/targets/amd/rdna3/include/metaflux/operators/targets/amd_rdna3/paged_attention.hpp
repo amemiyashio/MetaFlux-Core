@@ -11,7 +11,7 @@ public:
   Rdna3AttentionExecutor();
   ~Rdna3AttentionExecutor() override = default;
 
-  OperatorStatus execute(const mf_paged_attention_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_paged_attention_descriptor_t& desc, mf_compute_context* context) override;
 
   /// Returns the OpenCL C source for vectorized 128-bit DPP PagedAttention kernel.
   static const char* get_attention_kernel_source();

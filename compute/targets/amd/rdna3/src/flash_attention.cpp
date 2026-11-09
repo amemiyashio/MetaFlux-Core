@@ -5,8 +5,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3FlashAttentionExecutor::Rdna3FlashAttentionExecutor() = default;
 
 OperatorStatus Rdna3FlashAttentionExecutor::execute(
-    const mf_flash_attention_descriptor_t& desc, void* stream) {
-  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_FLASH_ATTENTION_DESCRIPTOR,&desc,sizeof(desc),stream);
+    const mf_flash_attention_descriptor_t& desc, mf_compute_context* context) {
+  if (context) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_FLASH_ATTENTION,&desc,sizeof(desc),context);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }

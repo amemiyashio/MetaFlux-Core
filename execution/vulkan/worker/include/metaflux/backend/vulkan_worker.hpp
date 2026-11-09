@@ -3,6 +3,7 @@
 
 #include "metaflux/backend/vulkan_program.hpp"
 #include "metaflux/backend/execution.h"
+#include "metaflux/backend/buffer.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,11 +40,7 @@ private:
 
 // One launch buffer view: the daemon-owned host bytes plus the writability
 // mark that selects the copy-back set after the device dispatch.
-struct VulkanLaunchBuffer final {
-  std::byte* bytes = nullptr;
-  std::size_t size_bytes = 0;
-  bool writable = false;
-};
+using VulkanLaunchBuffer = mf_buffer_view_v1;
 
 // Owns prepared device work and borrows host views until completion. Runtime
 // submits and waits through the neutral backend ABI before requesting copy-back.
@@ -63,7 +60,7 @@ private:
 // Process-wide single-adapter compute route. Empty shared_ptr when the daemon
 // lacks the route, the environment gate is unset, or no adapter admits the
 // lowered target; session code treats absence as the CPU-only mode.
-[[nodiscard]] std::shared_ptr<class VulkanExecutionRoute> global_vulkan_execution_route();
+[[nodiscard]] std::shared_ptr<class VulkanExecutionRoute> create_vulkan_execution_route();
 
 class VulkanExecutionRoute final {
 public:
@@ -91,7 +88,7 @@ private:
   std::shared_ptr<State> state_;
 
   friend class VulkanLaunch;
-  friend std::shared_ptr<VulkanExecutionRoute> global_vulkan_execution_route();
+  friend std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route();
 };
 
 } // namespace metaflux::backend::vulkan

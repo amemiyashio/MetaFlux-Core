@@ -11,7 +11,7 @@ public:
   Rdna3DirectToKvExecutor();
   ~Rdna3DirectToKvExecutor() override = default;
 
-  OperatorStatus execute(const mf_direct_to_kv_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_direct_to_kv_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_direct_to_kv_kernel_source();
 };

@@ -1,8 +1,7 @@
 # Embeds the repository's RDNA3 kernel code object as a C header.
 #
-# The KFD bridge includes this header (through __has_include) to reach the
-# kernels it dispatches. It is generated from the tracked blob header so that the
-# code object has one owner and every consumer sees the same bytes.
+# Runtime host composition embeds this artifact and supplies opaque bytes to
+# execution. Mathematical contents remain owned by the compute target.
 #
 # The blob header is generated C++ with the array split over many lines, so the
 # array is located by search rather than by a regular expression, which does not

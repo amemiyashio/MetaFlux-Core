@@ -11,7 +11,7 @@ public:
   Rdna3DequantExecutor();
   ~Rdna3DequantExecutor() override = default;
 
-  OperatorStatus execute(const mf_dequant_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_dequant_descriptor_t& desc, mf_compute_context* context) override;
 
   /// Returns the OpenCL C source for on-the-fly W4A16 / W8A16 dequantization GEMV kernel.
   static const char* get_dequant_kernel_source();

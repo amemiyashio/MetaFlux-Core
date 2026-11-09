@@ -11,7 +11,7 @@ public:
   Rdna3DirectLdsDmaExecutor();
   ~Rdna3DirectLdsDmaExecutor() override = default;
 
-  OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_direct_lds_dma_kernel_source();
 };

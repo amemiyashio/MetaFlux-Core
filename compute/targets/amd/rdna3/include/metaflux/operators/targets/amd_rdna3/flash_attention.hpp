@@ -11,7 +11,7 @@ public:
   Rdna3FlashAttentionExecutor();
   ~Rdna3FlashAttentionExecutor() override = default;
 
-  OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_flash_attention_kernel_source();
 };

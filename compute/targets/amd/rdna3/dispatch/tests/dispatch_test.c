@@ -3,6 +3,7 @@
 #endif
 #include "metaflux/compute/amd/rdna3/dispatch.h"
 #include "metaflux/backend/execution.h"
+#include "metaflux/runtime/amd.h"
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@ static unsigned launches,fail_launch;
 static bool fail_wait;
 static bool missing_kernel;
 static uint64_t generation=1;
+int mf_kfd_bridge_init(const void* code,size_t size) { return code && size ? 0 : -1; }
 uint64_t mf_kfd_bridge_generation(void) { return generation; }
 int mf_kfd_bridge_alloc(size_t bytes,void **cpu,uint64_t *address) {
   *cpu=calloc(1,bytes);*address=(uint64_t)(uintptr_t)*cpu;return *cpu ? 0 : -1;
@@ -98,8 +100,8 @@ static void decode_float_row(const void *source,float *output,int64_t count) {
   memcpy(output,source,(size_t)count*sizeof(float));
 }
 static bool invoke_matmul(const mf_compute_matmul_request* request,mf_compute_matmul_result* result) {
-  mf_compute_context context=mf_compute_amd_context();
-  return mf_compute_invoke(&context,MF_COMPUTE_PACKED_MATMUL,request,sizeof(*request),
+  mf_compute_context context=mf_runtime_amd_context();
+  return mf_compute_invoke(&context,MF_COMPUTE_GEMM,request,sizeof(*request),
                            result,sizeof(*result))==MF_BACKEND_SUCCESS;
 }
 static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
@@ -139,7 +141,7 @@ int main(void) {
     assert(((uint16_t *)weight.scales_host)[col]==UINT16_C(0x3c00));
   }
   run_matmul(&weight,1);run_matmul(&weight,128);run_matmul(&weight,40);
-  mf_compute_context stale_context=mf_compute_amd_context();
+  mf_compute_context stale_context=mf_runtime_amd_context();
   const uint64_t previous_generation=weight.generation;
   ++generation;
   float input=1,output=0;
@@ -147,10 +149,16 @@ int main(void) {
   mf_compute_matmul_result result;
   assert(!mf_compute_matmul(&stale,&result));
   const unsigned before=launches;
-  assert(mf_compute_invoke(&stale_context,MF_COMPUTE_PACKED_MATMUL,&stale,sizeof(stale),
+  assert(mf_compute_invoke(&stale_context,MF_COMPUTE_GEMM,&stale,sizeof(stale),
                            &result,sizeof(result))==MF_BACKEND_DEVICE_LOST);
   assert(launches==before);
   generation=previous_generation;
+  mf_compute_context context=mf_runtime_amd_context();
+  assert(mf_compute_invoke_format(&context,MF_COMPUTE_GEMM,MF_COMPUTE_ARGUMENTS_PREPARED,
+      &stale,sizeof(stale),&result,sizeof(result))==MF_BACKEND_UNSUPPORTED);
+  assert(mf_compute_invoke_format(&context,MF_COMPUTE_GEMM,99,
+      &stale,sizeof(stale),&result,sizeof(result))==MF_BACKEND_UNSUPPORTED);
+  assert(launches==before);
   mf_compute_release_weight(&weight);assert(!weight.packed_va && !weight.scales_va);
   weights[0]=NAN;
   if (w4) assert(!mf_compute_pack_weight(weights,K*sizeof(float),K,N,decode_float_row,&weight));

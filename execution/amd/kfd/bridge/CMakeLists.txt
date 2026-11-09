@@ -1,7 +1,5 @@
 find_package(Threads REQUIRED)
 find_path(HSA_HEADER_DIR NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/rocm/include REQUIRED)
-include(MetaFluxKfdKernels)
-metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
 add_library(metaflux_execution_amd_kfd_bridge STATIC src/bridge.c src/backend_api.c)
 add_library(MetaFlux::ExecutionAmdKfdBridge ALIAS metaflux_execution_amd_kfd_bridge)
 target_include_directories(metaflux_execution_amd_kfd_bridge
@@ -9,7 +7,7 @@ target_include_directories(metaflux_execution_amd_kfd_bridge
   PRIVATE "${HSA_HEADER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
 )
 target_link_libraries(metaflux_execution_amd_kfd_bridge
-  PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::ComputeAmdRdna3Kernels MetaFlux::BackendPluginApi
+  PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi
   PRIVATE Threads::Threads
 )
 if(CMAKE_SYSROOT)

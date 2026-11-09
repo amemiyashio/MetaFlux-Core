@@ -26,6 +26,7 @@ REPO_ACCEPTANCE_TEST_FILES = frozenset({
     "tests/architecture/test_module_layout.py",
     "tests/architecture/test_layer_boundaries.py",
     "tests/architecture/worker_lifetime.cpp",
+    "compute/targets/amd/rdna3/worker/tests/worker_access.hpp",
     "runtime/execution/tests/execution_test.c",
     "tests/architecture/compute_semantics.cpp",
     "tests/architecture/execution_modules.cpp",

@@ -1,6 +1,7 @@
 #ifndef METAFLUX_OPERATORS_REGISTRY_HPP
 #define METAFLUX_OPERATORS_REGISTRY_HPP
 
+#include "metaflux/contracts/operator/compute.h"
 #include "metaflux/contracts/operator/operator.h"
 #include "metaflux/compute/dispatch.h"
 
@@ -29,54 +30,54 @@ enum class OperatorStatus : uint32_t {
 };
 // Typed C++ entry points consume the same target context as production C17
 // callers. A missing context retains explicit Unsupported behavior.
-OperatorStatus execute_context(TargetBackend,uint32_t operation,const void*,std::size_t,void* stream);
+OperatorStatus execute_context(TargetBackend,uint32_t operation,const void*,std::size_t,mf_compute_context* context);
 
 class GemmExecutor {
 public:
   virtual ~GemmExecutor() = default;
-  virtual OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class AttentionExecutor {
 public:
   virtual ~AttentionExecutor() = default;
-  virtual OperatorStatus execute(const mf_paged_attention_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_paged_attention_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class DequantExecutor {
 public:
   virtual ~DequantExecutor() = default;
-  virtual OperatorStatus execute(const mf_dequant_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_dequant_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class FlashAttentionExecutor {
 public:
   virtual ~FlashAttentionExecutor() = default;
-  virtual OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class FlashDecodingExecutor {
 public:
   virtual ~FlashDecodingExecutor() = default;
-  virtual OperatorStatus execute(const mf_flash_decoding_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_flash_decoding_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class SpeculativeVerifierExecutor {
 public:
   virtual ~SpeculativeVerifierExecutor() = default;
-  virtual OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class DirectToKvExecutor {
 public:
   virtual ~DirectToKvExecutor() = default;
-  virtual OperatorStatus execute(const mf_direct_to_kv_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_direct_to_kv_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class PowerSteeringExecutor {
 public:
   virtual ~PowerSteeringExecutor() = default;
-  virtual OperatorStatus execute(const mf_power_steering_descriptor_t& desc, void* stream) = 0;
+  virtual OperatorStatus execute(const mf_power_steering_descriptor_t& desc, mf_compute_context* context) = 0;
 };
 
 class OperatorRegistry {

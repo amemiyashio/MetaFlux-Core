@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "metaflux/execution/amd/kfd/lifetime.h"
 
 #include "kfd_driver_bridge.h"
 #include "metaflux/execution/amd/kfd/core.h"
@@ -17,15 +18,6 @@
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
-
-#if __has_include("kfd-kernels-blob.h")
-#include "kfd-kernels-blob.h"
-#define HAVE_KFD_KERNELS_BLOB 1
-#else
-#define HAVE_KFD_KERNELS_BLOB 0
-static const size_t g_kfd_kernels_hsaco_size = 0;
-static const unsigned char g_kfd_kernels_hsaco[1] = {0};
-#endif
 
 /* Standard AMD Queue Hardware Layout expected by CP microcode */
 typedef struct AmdQueueHw {
@@ -534,21 +526,6 @@ uint32_t mf_kfd_bridge_active_producers(void) {
   return __atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE);
 }
 
-const void* mf_kfd_bridge_embedded_kernel_blob(size_t* out_size) {
-  if (out_size) {
-    #if HAVE_KFD_KERNELS_BLOB
-    *out_size = g_kfd_kernels_hsaco_size;
-    #else
-    *out_size = 0;
-    #endif
-  }
-  #if HAVE_KFD_KERNELS_BLOB
-  return g_kfd_kernels_hsaco;
-  #else
-  return NULL;
-  #endif
-}
-
 static hsa_executable_t s_executable = {0};
 static hsa_executable_t s_extra_executable = {0};
 static hsa_code_object_reader_t s_reader = {0};
@@ -566,7 +543,8 @@ uint64_t mf_kfd_bridge_generation(void) {
       ? __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE) : 0;
 }
 
-int mf_kfd_bridge_init(void) {
+int mf_kfd_bridge_init(const void* code, size_t code_size) {
+  if ((!code && code_size) || (code && !code_size)) return -1;
   if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0 ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE)) {
@@ -792,12 +770,11 @@ int mf_kfd_bridge_init(void) {
   memset(s_kernarg_cpu, 0, (size_t)KFD_KERNARG_RING_SIZE);
   s_kernarg_gpu_va = (uint64_t)(uintptr_t)s_kernarg_cpu;
 
-  /* Load embedded native RDNA3 code object */
-  #if HAVE_KFD_KERNELS_BLOB
-  if (g_kfd_kernels_hsaco_size > 0) {
+  /* Load the caller-supplied opaque code object. */
+  if (code_size > 0) {
     mf_kfd_code_object object;
     const hsa_status_t status = mf_kfd_code_open(&api, s_gpu_agent,
-        g_kfd_kernels_hsaco, g_kfd_kernels_hsaco_size, &object);
+        code, code_size, &object);
     s_reader = object.reader;
     s_executable = object.executable;
     if (status != HSA_STATUS_SUCCESS) {
@@ -806,7 +783,6 @@ int mf_kfd_bridge_init(void) {
       INIT_FAIL_RETURN(-1);
     }
   }
-  #endif
 
   /* Ensure no producers entered during initialization */
   if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
@@ -824,8 +800,7 @@ int mf_kfd_bridge_init(void) {
 #undef INIT_FAIL_RETURN
 }
 
-/* Additional code objects supplied at runtime, kept separate from the embedded
- * blob so a caller can exercise kernels that are not part of it. */
+/* Replaceable supplementary opaque code, fenced before replacement. */
 int mf_kfd_bridge_load_extra_code_object(const char* path) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || path == NULL) {
     return -1;
@@ -960,7 +935,7 @@ static int internal_shutdown_locked(void) {
     sync_rc = internal_sync_ticket_locked(target);
   }
 
-  const int gpu_drained = (sync_rc == 0 && !__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE));
+  const int gpu_drained = (sync_rc==0 && !__atomic_load_n(&s_queue_wedged,__ATOMIC_ACQUIRE));
   if (!gpu_drained) {
     fprintf(stderr, "mf_kfd_bridge_shutdown: teardown failed (producers_drained=%d, gpu_drained=%d, queue_destroy_ok=1); retaining resources\n",
             producers_drained, gpu_drained);
@@ -1564,7 +1539,7 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
      * wait for prev_ticket to genuinely finish execution on GPU. */
     uint32_t sig_spins = 0;
     while (__atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
-      if (s_fn.signal_load_scacquire(completion) < 1) {
+      if (mf_kfd_completion_verified(1,completion.handle!=0,s_fn.signal_load_scacquire(completion))) {
         uint64_t cur_c = __atomic_load_n(&s_signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
         while (prev_ticket > cur_c &&
                !__atomic_compare_exchange_n(&s_signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
@@ -1574,7 +1549,7 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
       if (++sig_spins > 100000) {
         const hsa_signal_value_t settled = shared_signal_wait(
             completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
-        if (settled >= 1) {
+        if (!mf_kfd_completion_verified(1,completion.handle!=0,settled)) {
           __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
           if (has_kernarg) {
             __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
@@ -1707,7 +1682,7 @@ static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_
       }
     }
 
-    if (s_fn.signal_load_scacquire(sig) >= 1) {
+    if (!mf_kfd_completion_verified(1,sig.handle!=0,s_fn.signal_load_scacquire(sig))) {
       uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
       if (requested_timeout_ns<wait_timeout) wait_timeout=requested_timeout_ns;
       if (wait_timeout == 0) wait_timeout = 5000000000ULL;
@@ -1718,7 +1693,7 @@ static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_
       hsa_signal_value_t val = shared_signal_wait(
           sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, HSA_WAIT_STATE_ACTIVE);
       __atomic_store_n(&s_sync_at_device_wait, 0, __ATOMIC_RELEASE);
-      if (val >= 1) {
+      if (!mf_kfd_completion_verified(1,sig.handle!=0,val)) {
         __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s_sync_mutex);
         return -1;
@@ -1946,9 +1921,10 @@ int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes
 }
 int mf_kfd_bridge_begin_operation(uint64_t generation) {
   pthread_mutex_lock(&s_lifecycle_mutex);
-  if (!generation || generation!=mf_kfd_bridge_generation() ||
-      __atomic_load_n(&s_kfd_shutting_down,__ATOMIC_ACQUIRE) ||
-      __atomic_load_n(&s_queue_wedged,__ATOMIC_ACQUIRE)) {
+  if (!mf_kfd_owner_admits(generation,mf_kfd_bridge_generation(),
+      __atomic_load_n(&s_kfd_active,__ATOMIC_ACQUIRE),
+      __atomic_load_n(&s_kfd_shutting_down,__ATOMIC_ACQUIRE),
+      __atomic_load_n(&s_queue_wedged,__ATOMIC_ACQUIRE))) {
     pthread_mutex_unlock(&s_lifecycle_mutex);return -1;
   }
   return 0;

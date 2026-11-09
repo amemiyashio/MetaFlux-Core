@@ -11,7 +11,7 @@ public:
   Rdna3QuantizedGemmExecutor();
   ~Rdna3QuantizedGemmExecutor() override = default;
 
-  OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_quantized_wmma_kernel_source();
 };

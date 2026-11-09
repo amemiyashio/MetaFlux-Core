@@ -7,7 +7,7 @@ extern "C" {
 #endif
 enum { MF_COMPUTE_WEIGHT_GROUP_SIZE=32, MF_COMPUTE_ROW_TILE=128,
        MF_COMPUTE_GEMV_THREADS=256, MF_COMPUTE_WMMA_MIN_M=16 };
-mf_compute_context mf_compute_amd_context(void);
+mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context*, const mf_compute_call*);
 bool mf_compute_weights_are_w4(void);
 bool mf_compute_pack_weight(const void *, size_t row_stride, uint32_t k, uint32_t n,
                             mf_compute_decode_row, mf_compute_weight *);

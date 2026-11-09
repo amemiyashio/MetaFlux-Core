@@ -4,6 +4,7 @@
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
 #include "metaflux/compute/amd/rdna3/dispatch.h"
 #include "kfd_driver_bridge.h"
+#include "metaflux/runtime/amd.h"
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -13,7 +14,12 @@ static void decode(const void* source,float* target,int64_t count) {
 }
 int main() {
   using namespace metaflux::operators;
-  if (mf_kfd_bridge_init()) { std::cerr<<"mandatory registered compute device unavailable\n";return 1; }
+  assert(mf_kfd_bridge_init(nullptr,1)==-1 && !mf_kfd_bridge_is_active());
+  assert(mf_kfd_bridge_init(nullptr,0)==0);
+  assert(mf_kfd_bridge_get_kernel_object("elementwise_add_f32")==0);
+  assert(mf_kfd_bridge_shutdown()==0);
+  assert(mf_kfd_bridge_init("bad",3)==-1 && !mf_kfd_bridge_is_active());
+  if (mf_runtime_amd_init()) { std::cerr<<"mandatory registered compute device unavailable\n";return 1; }
   constexpr std::uint32_t k=256,n=128;
   std::vector<float> source(static_cast<std::size_t>(k)*n);
   for (std::uint32_t col=0;col<n;++col)
@@ -24,7 +30,7 @@ int main() {
   amd_rdna3::register_amd_rdna3_operators();
   auto executor=OperatorRegistry::instance().get_gemm(TargetBackend::AmdRdna3);
   assert(executor);
-  auto context=mf_compute_amd_context();
+  auto context=mf_runtime_amd_context();
   for (const std::uint32_t m:{1U,40U,128U}) {
     void* input=nullptr;void* output=nullptr;std::uint64_t input_va=0,output_va=0;
     const std::size_t input_bytes=static_cast<std::size_t>(m)*k*sizeof(float);

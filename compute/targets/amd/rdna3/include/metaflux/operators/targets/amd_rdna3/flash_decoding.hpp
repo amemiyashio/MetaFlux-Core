@@ -11,7 +11,7 @@ public:
   Rdna3FlashDecodingExecutor();
   ~Rdna3FlashDecodingExecutor() override = default;
 
-  OperatorStatus execute(const mf_flash_decoding_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_flash_decoding_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_flash_decoding_stage1_kernel_source();
   static const char* get_flash_decoding_stage2_kernel_source();

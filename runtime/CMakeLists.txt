@@ -35,3 +35,11 @@ if(METAFLUX_BUILD_RUNTIME_CORE OR METAFLUX_BUILD_CLIENT_FASTPATH)
     COMPONENT Runtime
   )
 endif()
+
+if(METAFLUX_BUILD_DAEMON)
+  add_subdirectory(session)
+endif()
+
+if(METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
+  add_subdirectory(targets/amd)
+endif()

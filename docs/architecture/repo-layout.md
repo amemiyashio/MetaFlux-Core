@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Verified |
+| Status | Source layout; convergence acceptance is recorded in Goal |
 | Scope | Directory taxonomy, dependency direction, navigation |
 
 Source directories express responsibility. Process and package boundaries are
@@ -26,24 +26,29 @@ wrappers remain worker-side. Target compilers live under `compiler/targets/`.
 
 ## Current execution paths and target layering
 
-The current tree has two execution routes:
+Two deployment routes assemble the same functional owners:
 
 ```text
-CUDA/cuBLAS provider -> client queue/transport -> metafluxd
-  -> validated PTX/Kernel IR -> CPU interpreter/JIT/AOT or Vulkan artifact
-  -> validated recognized operation -> common compute entry -> AMD worker
+CUDA/cuBLAS provider -> runtime client queue -> transport -> metafluxd
+  -> compiler frontend / CPU artifact cache -> runtime/session
+  -> compute math selection or generic CPU/Vulkan executable -> execution
 
-llama.cpp -> ggml MetaFlux module -> common compute entry -> AMD math dispatch
-  -> runtime execution binding -> in-process C KFD bridge -> GPU kernels
+llama.cpp -> ggml adapter -> runtime/targets/amd context -> compute math
+  -> runtime/execution submit/wait -> C17 KFD execution owner
 ```
 
-The compiler core depends on neutral operator records rather than the operator
-registry. It proves recognized AddU32 semantics from validated IR; near-matches
-continue through generic kernel execution. Both direct and worker math callers
-use `compute/core/dispatch`, while `runtime/execution` coordinates borrowed
-backend bindings, generation, submission and completion. `execution/` owns
-device resources, code objects, queues, pinning, staging and completion-bound
-reclamation. It does not depend on runtime coordination or mathematical algorithms.
+`runtime/session` owns backend preparation, scalar/buffer normalization, routing,
+launch, wait and result mapping. Services retain protocol validation, access
+control and CPU compilation/cache policy. The runtime creates independent AMD
+and Vulkan resource owners; compute receives an AMD execution session rather
+than constructing a process-wide resource route. The direct C17 host supplies
+the mathematical code object as opaque bytes to KFD execution.
+
+`contracts/operator` identifies mathematical operations separately from native,
+descriptor and prepared argument forms. Deployment tags and launch grids stay
+out of this contract. Target-private preparation retains supported native
+operator geometry. The compiler proves recognized AddU32 semantics from IR;
+near-matches continue through generic interpreter/JIT/AOT or Vulkan artifacts.
 
 The registered C++ GEMM executor can execute the supported W4 descriptor through
 the same C17 compute context. Other unimplemented modes return Unsupported;
@@ -72,6 +77,8 @@ link graph alone does not prove all source boundaries are enforced.
 | Neutral operator descriptors (GEMM, attention, dequant) | `contracts/operator/v1/` |
 | Application-side fast path | `runtime/client/` (C17 enforced) |
 | Neutral registry/runtime mechanisms | `runtime/core/` |
+| Backend preparation, common launch and result mapping | `runtime/session/` |
+| Direct C17 AMD context assembly and code artifact composition | `runtime/targets/amd/` |
 | C17 execution binding, generation and submission/wait coordination | `runtime/execution/` |
 | Neutral C17 compute calls and launch validation | `compute/core/dispatch/` |
 | Neutral compute-kernel IR, passes, cache keys | `compiler/` |

@@ -26,7 +26,7 @@ int mf_kfd_bridge_sync_bound(uint64_t generation, uint64_t timeout_ns);
 int mf_kfd_bridge_is_active(void);
 
 /* Attempts to initialize direct KFD / HSA queue execution; returns 0 on success, -1 on failure */
-int mf_kfd_bridge_init(void);
+int mf_kfd_bridge_init(const void* code, size_t code_size);
 
 /* Shuts down direct KFD / HSA queue execution; returns 0 on clean shutdown, -1 on timeout or failure */
 int mf_kfd_bridge_shutdown(void);
@@ -35,7 +35,7 @@ int mf_kfd_bridge_shutdown(void);
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
 int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** out_host);
-/* Loads an additional code object searched after the embedded kernel blob */
+/* Loads an additional opaque code object searched after the initial object. */
 int mf_kfd_bridge_load_extra_code_object(const char* path);
 
 /* Pins a host range and returns its device address, cached by (pointer, length) */
@@ -110,7 +110,6 @@ uint32_t mf_kfd_bridge_get_producer_drain_timeout_ms(void);
 int mf_kfd_bridge_test_has_reclaimed_resources(void);
 uint64_t mf_kfd_bridge_current_kernarg_offset(void);
 uint32_t mf_kfd_bridge_active_producers(void);
-const void* mf_kfd_bridge_embedded_kernel_blob(size_t* out_size);
 
 int mf_kfd_bridge_sync_ticket(uint64_t target);
 
