@@ -83,6 +83,56 @@ static bool attention_mask_parity(ggml_backend_t backend, ggml_backend_buffer_ty
     return ok;
 }
 
+/* A microbatch with no requested logits can leave zero-row residual nodes.
+ * They are no-ops even without storage, and must not stop later live nodes. */
+static bool empty_graph_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    struct ggml_init_params params = {
+        ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, NULL, true,
+    };
+    struct ggml_context * ctx = ggml_init(params);
+    if (!ctx) return false;
+    struct ggml_tensor * empty = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3584, 0);
+    struct ggml_tensor * empty_add = ggml_add(ctx, empty, empty);
+    struct ggml_tensor * empty_mul = ggml_mul(ctx, empty, empty);
+    struct ggml_cgraph * empty_graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(empty_graph, empty_add);
+    ggml_build_forward_expand(empty_graph, empty_mul);
+    bool ok = ggml_is_empty(empty_add) && empty_add->data == NULL &&
+              ggml_backend_graph_compute(backend, empty_graph) == GGML_STATUS_SUCCESS;
+    if (!ok) {
+        printf("backend_parity: empty graph without storage FAIL\n");
+        ggml_free(ctx);
+        return false;
+    }
+
+    struct ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    struct ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    struct ggml_tensor * sum = ggml_add(ctx, a, b);
+    struct ggml_cgraph * mixed = ggml_new_graph(ctx);
+    ggml_build_forward_expand(mixed, empty_add);
+    ggml_build_forward_expand(mixed, sum);
+    ggml_build_forward_expand(mixed, empty_mul);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer) { ggml_free(ctx); return false; }
+    const float av[] = {1, -2, 3, -4}, bv[] = {4, 3, -2, -1};
+    float got[4], unchanged[4];
+    ggml_backend_tensor_set(a, av, 0, sizeof(av));
+    ggml_backend_tensor_set(b, bv, 0, sizeof(bv));
+    for (int repeat = 0; repeat < 2 && ok; ++repeat) {
+        ok = ggml_backend_graph_compute(backend, mixed) == GGML_STATUS_SUCCESS;
+        if (!ok) break;
+        ggml_backend_tensor_get(sum, got, 0, sizeof(got));
+        for (int i = 0; i < 4; ++i) ok = ok && got[i] == av[i] + bv[i];
+        ggml_backend_tensor_get(a, unchanged, 0, sizeof(unchanged));
+        ok = ok && memcmp(unchanged, av, sizeof(av)) == 0;
+        ggml_backend_tensor_get(b, unchanged, 0, sizeof(unchanged));
+        ok = ok && memcmp(unchanged, bv, sizeof(bv)) == 0;
+    }
+    printf("backend_parity: empty and mixed graph replay %s\n", ok ? "PASS" : "FAIL");
+    ggml_backend_buffer_free(buffer); ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -207,7 +257,8 @@ int main(int argc, char ** argv) {
            (double) worst_rel);
     printf("backend_parity: row 0 scale device %.9g host %.9g (relative %.3g)\n", (double) device_scale,
            (double) host_scale, (double) (fabsf(device_scale - host_scale) / host_scale));
-    const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft);
+    const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft) &&
+                   empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

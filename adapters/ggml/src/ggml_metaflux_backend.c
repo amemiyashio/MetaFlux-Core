@@ -449,6 +449,11 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     const int n_nodes = ggml_graph_n_nodes(cgraph);
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        /* Microbatches without requested logits can contain zero-row nodes.
+         * Like the client CPU backend, skip them without touching storage. */
+        if (ggml_is_empty(node)) {
+            continue;
+        }
         if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node) ||
             mf_ops_dispatch(node) || mf_mul_mat_dispatch(node)) {
             continue;
