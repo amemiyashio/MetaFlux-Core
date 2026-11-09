@@ -30,6 +30,7 @@ target_link_libraries(metaflux_runtime_plugin_loader PUBLIC MetaFlux::BackendPlu
 metaflux_configure_target(metaflux_runtime_plugin_loader CXX)
 metaflux_register_component_graph_entry(metaflux_runtime_plugin_loader runtime.plugin-loader runtime-plugin-loader CXX)
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_subdirectory(tests)
 endif()
 install(TARGETS metaflux_runtime_plugin_loader EXPORT MetaFluxRuntimeTargets
