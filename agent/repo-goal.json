@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Scan current module implementation, build registration and tests; align explanatory module documentation with actual supported routes, partial implementations, experimental fixtures and unqualified deployment paths. Describe ownership, evidence limits, remaining work and completion criteria without changing runtime behavior or accepting deferred performance goals.",
+  "repo_objective": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,34 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-module-capability-documentation",
-    "repo_label": "Module capabilities and remaining work",
+    "repo_id": "initiative-system-benchmark",
+    "repo_label": "Current system baseline measurements",
     "repo_status": "active",
-    "repo_objective": "Scan current module implementation, build registration and tests; align explanatory module documentation with actual supported routes, partial implementations, experimental fixtures and unqualified deployment paths. Describe ownership, evidence limits, remaining work and completion criteria without changing runtime behavior or accepting deferred performance goals.",
+    "repo_objective": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-module-capability-documentation-0001"
+      "work-item-system-benchmark-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-system-benchmark-0001",
+      "repo_initiative": "initiative-system-benchmark",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+      "repo_acceptance": [
+        "Real pinned-client CPU and MetaFlux inference observations with configuration and output retained.",
+        "W4 operator and independently scoped memory measurements retain numerical checks and GPU health.",
+        "Raw commands, source and binary/model identities, limitations and failures support the report.",
+        "Production source and historical performance goals/failures remain unchanged; report validation passes."
+      ]
+    },
+    {
       "repo_id": "work-item-module-capability-documentation-0001",
       "repo_initiative": "initiative-module-capability-documentation",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Scan current module implementation, build registration and tests; align explanatory module documentation with actual supported routes, partial implementations, experimental fixtures and unqualified deployment paths. Describe ownership, evidence limits, remaining work and completion criteria without changing runtime behavior or accepting deferred performance goals.",
       "repo_acceptance": [
         "Module descriptions distinguish implemented bounded behavior, planning interfaces, fixtures and unqualified deployment.",

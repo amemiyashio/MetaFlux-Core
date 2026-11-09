@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-module-capability-documentation",
-  "repo_initiative": "initiative-module-capability-documentation",
-  "repo_plan_id": "plan-module-capability-documentation",
-  "repo_plan_revision": 718,
+  "repo_active_root_task_id": "goal-system-benchmark",
+  "repo_initiative": "initiative-system-benchmark",
+  "repo_plan_id": "plan-system-benchmark",
+  "repo_plan_revision": 729,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2177,7 +2177,7 @@
         "contracts/README.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Align module capability and unfinished-work documentation"
     },
@@ -2237,10 +2237,80 @@
         "contracts/README.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Scan implementation and describe module capability boundaries"
+    },
+    {
+      "repo_acceptance": [
+        "check:measurement-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport hashlib,json,subprocess\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nd=json.loads((base/\"results.json\").read_text())\nassert d[\"measurement_complete\"] and d[\"categories\"]==[\"inference\",\"operators\",\"bandwidth\"]\nassert d[\"source_revision\"]==\"bb0123488a0b10fb52cfdc7f37153c7cdbde23d3\"\nfor a in d[\"artifacts\"]:\n p=base/a[\"path\"]\n assert p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==a[\"sha256\"],str(p)\nassert Path('docs/performance/2026-11-09-system-baseline.md').is_file()\nchanges=subprocess.check_output([\"git\",\"diff\",\"--name-only\",d[\"source_revision\"],\"HEAD\"],text=True).splitlines()\nassert all(p.endswith(\".md\") or p in [\"agent/repo-goal.json\",\"agent/repo_project/repo-plan.json\"] for p in changes)\nsubprocess.run([\"git\",\"diff\",\"--check\",\"HEAD^\",\"HEAD\"],check=True)\nprint(\"Verified measurement report, raw artifact hashes and unchanged product source; no retained performance goal promoted.\")\n"
+          ],
+          "repo_id": "measurement-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+      "repo_id": "goal-system-benchmark",
+      "repo_outcome": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/performance/2026-11-09-system-baseline.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure current system and report actual baseline"
+    },
+    {
+      "repo_acceptance": [
+        "check:measurement-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport hashlib,json,subprocess\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nd=json.loads((base/\"results.json\").read_text())\nassert d[\"measurement_complete\"] and d[\"categories\"]==[\"inference\",\"operators\",\"bandwidth\"]\nassert d[\"source_revision\"]==\"bb0123488a0b10fb52cfdc7f37153c7cdbde23d3\"\nfor a in d[\"artifacts\"]:\n p=base/a[\"path\"]\n assert p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==a[\"sha256\"],str(p)\nassert Path('docs/performance/2026-11-09-system-baseline.md').is_file()\nchanges=subprocess.check_output([\"git\",\"diff\",\"--name-only\",d[\"source_revision\"],\"HEAD\"],text=True).splitlines()\nassert all(p.endswith(\".md\") or p in [\"agent/repo-goal.json\",\"agent/repo_project/repo-plan.json\"] for p in changes)\nsubprocess.run([\"git\",\"diff\",\"--check\",\"HEAD^\",\"HEAD\"],check=True)\nprint(\"Verified measurement report, raw artifact hashes and unchanged product source; no retained performance goal promoted.\")\n"
+          ],
+          "repo_id": "measurement-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+      "repo_id": "task-system-benchmark",
+      "repo_outcome": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-system-benchmark",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/performance/2026-11-09-system-baseline.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure current system and report actual baseline"
     }
   ],
-  "repo_work_item": "work-item-module-capability-documentation-0001"
+  "repo_work_item": "work-item-system-benchmark-0001"
 }
