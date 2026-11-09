@@ -192,11 +192,11 @@ request, cache hit/miss, and loaded-module counters for qualification evidence.
 
 ## Optional Vulkan adapter
 
-The daemon coordinates an experimental route through
-`MetaFlux::ExecutionVulkanWorker` in `execution/vulkan/worker`. The compiler
-produces a `VulkanProgram` record; execution owns pipelines, buffers and submission.
-The service prepares a launch owner and coordinates submission and waiting through
-`MetaFlux::RuntimeExecution`. The launch retains its device and module while work
+The daemon explicitly constructs Session with make_default_registry() from
+runtime/assembly. The Vulkan Provider uses compiler lowering and
+MetaFlux::ExecutionVulkanWorker; execution owns pipelines, buffers and submission.
+Session selects a prepared call and host assembly coordinates the execution owner
+through the runtime binding. The launch retains its device and module while work
 is pending; copy-back requires verified timeline completion.
 It requires `METAFLUX_DAEMON_VULKAN_EXECUTION=ON` at build time and
 `METAFLUX_VULKAN_EXECUTION=1` at runtime. Enabling the Vulkan backend component
@@ -209,3 +209,8 @@ device loss rather than retrying on CPU. This is not a qualified fixed-backend
 PyTorch route. The [project roadmap](../../agent/repo_project/repo_roadmap/repo-readme.md)
 owns its reconciliation, actual-device evidence, lifetime and activation gates.
 The existing fixed-context backend policy remains the target contract.
+
+Architecture/session regression coverage does not qualify a complete fixed-GPU
+framework deployment or guest worker chain. See the
+[capability scan](../../docs/architecture/module-capabilities.md) for remaining
+host, transport and backend work.

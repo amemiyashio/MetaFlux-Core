@@ -1,12 +1,17 @@
 # Vulkan Backend
 
+The native Provider/Session integration is implemented through runtime/assembly.
+Optional worker/session regressions are distinct from stock PyTorch fixed-backend
+qualification. Native assembly remains static even though a generic C ABI loader
+exists. See the [capability scan](../../docs/architecture/module-capabilities.md).
+
 The backend implements a bounded compute target behind the neutral backend C
 ABI. Its capability, compiler, memory, queue and cache components have model
 tests and direct physical AMD/RADV evidence from
-[the current project roadmap](../../../agent/repo_project/repo_roadmap/repo-readme.md).
+[the current project roadmap](../../agent/repo_project/repo_roadmap/repo-readme.md).
 Those completed component results are distinct from the unqualified stock
 PyTorch daemon route owned by
-[the current project facts](../../../agent/repo_project/repo-product-facts.md).
+[the current project facts](../../agent/repo_project/repo-product-facts.md).
 
 ## Build and activation
 
@@ -20,13 +25,13 @@ nix develop .#vulkan --command ctest --preset vulkan
 ```
 
 The preset does not enable daemon GPU execution. The
-[daemon adapter documentation](../../../services/metafluxd/README.md#optional-vulkan-adapter)
+[daemon adapter documentation](../../services/metafluxd/README.md#optional-vulkan-adapter)
 owns its separate build/runtime opt-ins and current fallback behavior.
 Current adapter behavior has not satisfied the fixed-context backend contract;
 it is not a supported policy for substituting CPU results in a Vulkan context.
 
 For physical AMD access use the pinned RADV ICD in the
-[`vulkan-runtime` shell](../../../toolchains/README.md), not a host `/usr`
+[`vulkan-runtime` shell](../../toolchains/README.md), not a host `/usr`
 loader mixed with Nix libraries. Model tests and a Mesa software ICD remain
 useful separate rows. The capability test may print unavailable/unqualified
 and return zero; inspect its actual result. A green generic CTest status alone
@@ -84,6 +89,6 @@ their throughput is not PyTorch model performance.
 - The PyTorch Vulkan work item owns fixed-backend daemon integration, actual
   physical AMD submit/completion, the shared CPU corpus, stream/event/allocator
   behavior, daemon loss and process-level activation.
-- [current qualification scope](../../../agent/repo_project/repo_roadmap/repo-readme.md)
+- [current qualification scope](../../agent/repo_project/repo_roadmap/repo-readme.md)
   owns the physical AMD+NVIDIA matrix, driver-change/validation soak and
   external-memory promotion. It does not block the first AMD PyTorch slice.

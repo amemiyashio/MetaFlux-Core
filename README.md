@@ -1,5 +1,11 @@
 # MetaFlux Core
 
+See the [module capability scan](docs/architecture/module-capabilities.md) for
+current implementation, partial modules and remaining qualification. Architecture
+delivery does not qualify every API, algorithm, dynamic package or deployment.
+The benchmark results below describe their named workload and environment;
+they do not establish full-model throughput or close deferred performance goals.
+
 MetaFlux Core is a low-overhead compatibility and execution substrate for
 unmodified accelerator applications. The compatibility layer already presents a
 functional CUDA Driver and NVML ecosystem plus a bounded cuBLAS profile on top

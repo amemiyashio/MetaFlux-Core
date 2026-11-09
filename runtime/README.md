@@ -1,5 +1,11 @@
 # Runtime
 
+[Session](session/README.md) owns neutral orchestration; [assembly](assembly/README.md)
+connects native implementations and the C ABI loader. The C17 direct AMD host
+is a separate route. The authority/worker description below states the service
+deployment design; it does not assert production wiring of every guest worker
+or transport lifecycle. See the [capability scan](../docs/architecture/module-capabilities.md).
+
 The runtime source boundary owns ecosystem-neutral mechanisms and types for
 device, registry, execution, memory, queue, lifecycle, and scheduling behavior.
 At run time, the authoritative registry, policy, generation, and worker lease
@@ -11,8 +17,10 @@ code remains small, allocation-free on steady-state operations, and independent
 of LLVM/MLIR and concrete execution backends. Cross-component communication uses
 the versioned contracts in `contracts/`.
 
-The application-side chain is `compat provider -> client protocol -> runtime ->
-backend plugin ABI`. Client protocol versions are independent of backend ABI
+The managed service route is `compat provider -> client/transport -> service
+host -> session/assembly -> compute/execution`; operations may use the backend
+C ABI. Direct math hosts use their own runtime binding.
+Client protocol versions are independent of backend ABI
 versions; changing an execution backend does not force a provider ABI change.
 
 Provider DSOs may each statically embed stateless fast-path code for inlining and

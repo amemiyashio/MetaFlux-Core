@@ -1,8 +1,12 @@
 # CUDA PTX Frontend
 
 This directory owns the CUDA PTX input adapter into the ecosystem-neutral
-compiler core. It is deliberately absent from installed daemon artifacts until
-the compiler worker owns frontend registration and execution.
+compiler core. MetaFlux::CompilerPtx is consumed by the daemon/compiler path,
+separately from the application-side provider. There is no independent dynamic
+frontend loading contract. The manifest below describes a bounded baseline;
+later profile-specific paths and target support need separate source/test checks.
+See [compiler scope](../../README.md) and the
+[capability scan](../../../docs/architecture/module-capabilities.md).
 
 The frontend may depend on compiler contracts, but it must not depend on an
 execution backend or application-side CUDA provider DSO.
