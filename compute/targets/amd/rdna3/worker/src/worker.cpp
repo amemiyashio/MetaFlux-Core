@@ -132,7 +132,8 @@ struct KernelModule::State final {
 };
 
 struct ExecutionRoute::State final {
-  execution::amd_kfd::Session session;
+  std::shared_ptr<execution::amd_kfd::Session> session;
+  explicit State(std::shared_ptr<execution::amd_kfd::Session> value):session(std::move(value)) {}
 };
 
 KernelModule::KernelModule() : state_(std::make_unique<State>()) {}
@@ -152,22 +153,64 @@ std::uint32_t KernelModule::kernel_operation() const noexcept {
   return state_ != nullptr ? state_->kernel_operation : 0U;
 }
 
-ExecutionRoute::ExecutionRoute() : state_(std::make_unique<State>()) {}
+std::uint32_t KernelModule::operation() const noexcept {
+  using Kind=State::OperationKind;
+  if (!state_) return 0;
+  switch (state_->kind) {
+    case Kind::GemmWmma:
+    case Kind::GemmWmmaBias:
+    case Kind::GemmWmmaBiasRelu:
+    case Kind::GemmWmmaBiasSilu:
+    case Kind::GemmWmmaBiasGelu:
+    case Kind::GemvSplitK:
+    case Kind::GemvW4A16SplitK:
+    case Kind::GemvW8A16SplitK:
+    case Kind::GemmWmmaW4A16:
+    case Kind::GemmWmmaW8A16:
+    case Kind::GemmWmmaSplitK:
+      return MF_COMPUTE_GEMM;
+    case Kind::RmsNormF32:
+    case Kind::RmsNormF16:
+    case Kind::RmsNormBf16:
+      return MF_COMPUTE_NORM;
+    case Kind::ElementwiseAddI32:
+    case Kind::ElementwiseAddF32:
+    case Kind::ElementwiseAddF16:
+    case Kind::ElementwiseAddBf16:
+      return MF_COMPUTE_ADD;
+    case Kind::ElementwiseMulF32:
+    case Kind::ElementwiseMulF16:
+    case Kind::ElementwiseMulBf16:
+      return MF_COMPUTE_MUL;
+    case Kind::RopeF32:
+    case Kind::RopeF16:
+    case Kind::RopeBf16:
+    case Kind::GemvRopeF16:
+      return MF_COMPUTE_ROPE;
+    case Kind::FlashAttention2F16:
+    case Kind::FlashAttention2F16Hd128:
+      return MF_COMPUTE_FLASH_ATTENTION;
+    case Kind::PagedAttentionGqaF16:
+    case Kind::PagedAttentionGqaF16Hd128:
+      return MF_COMPUTE_ATTENTION;
+    case Kind::SwiGLUGemvF16:
+    case Kind::SwiGLUGemvBf16:
+      return MF_COMPUTE_GLU;
+    case Kind::SwiGLUFfnMacroF16:
+      return MF_COMPUTE_FFN;
+    case Kind::SplitKReduce:
+      return MF_COMPUTE_REDUCE;
+    case Kind::FillU32:
+      return MF_COMPUTE_FILL;
+    case Kind::Unknown: return 0;
+  }
+  return 0;
+}
+ExecutionRoute::ExecutionRoute(std::shared_ptr<execution::amd_kfd::Session> session)
+    : state_(std::make_unique<State>(std::move(session))) {}
+execution::amd_kfd::Session& ExecutionRoute::execution_session() noexcept { return *state_->session; }
 ExecutionRoute::~ExecutionRoute() = default;
-bool ExecutionRoute::ready() const noexcept { return state_ && state_->session.ready(); }
-std::size_t ExecutionRoute::test_deferred_route_count() noexcept { return execution::amd_kfd::Session::test_deferred_route_count(); }
-bool ExecutionRoute::drain_deferred_reclamation() noexcept { return execution::amd_kfd::Session::drain_deferred_reclamation(); }
-void ExecutionRoute::set_test_pre_launch_hook(PreLaunchHook hook, void* data) noexcept { state_->session.set_test_pre_launch_hook(hook,data); }
-void ExecutionRoute::set_test_fence_timeout_override(std::optional<std::chrono::milliseconds> value) noexcept { state_->session.set_test_fence_timeout_override(value); }
-void ExecutionRoute::set_test_forced_queue_idx(std::optional<std::size_t> value) noexcept { state_->session.set_test_forced_queue_idx(value); }
-void ExecutionRoute::set_test_gate_fence(backend::amdgpu_rdna3_kfd_direct::KfdFence* value) noexcept { state_->session.set_test_gate_fence(value); }
-backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool& ExecutionRoute::test_pool() noexcept { return state_->session.test_pool(); }
-std::size_t ExecutionRoute::test_pinned_cache_size() const noexcept { return state_->session.test_pinned_cache_size(); }
-std::uint32_t ExecutionRoute::test_pin_count(void* value) const noexcept { return state_->session.test_pin_count(value); }
-std::size_t ExecutionRoute::test_pending_timeout_pins_count(std::size_t value) const noexcept { return state_->session.test_pending_timeout_pins_count(value); }
-bool ExecutionRoute::test_queue_timed_out_in_flight(std::size_t value) const noexcept { return state_->session.test_queue_timed_out_in_flight(value); }
-backend::amdgpu_rdna3_kfd_direct::KfdFence* ExecutionRoute::test_queue_launch_fence(std::size_t value) noexcept { return state_->session.test_queue_launch_fence(value); }
-void* ExecutionRoute::test_queue_staging_ptr(std::size_t queue, std::size_t buffer) noexcept { return state_->session.test_queue_staging_ptr(queue,buffer); }
+bool ExecutionRoute::ready() const noexcept { return state_ && state_->session && state_->session->ready(); }
 std::unique_ptr<KernelModule>
 ExecutionRoute::prepare(std::string_view entry_point,
                                     std::uint32_t kernel_operation,
@@ -331,7 +374,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
   }
 
   auto module = std::make_unique<KernelModule>();
-  const auto status = state_->session.load(module->state()->kernel,
+  const auto status = state_->session->load(module->state()->kernel,
       g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
       g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size,
       symbol);
@@ -341,7 +384,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
   }
 
   if (symbol_128 != nullptr) {
-    const auto status_128 = state_->session.load(module->state()->kernel_128,
+    const auto status_128 = state_->session->load(module->state()->kernel_128,
          g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
         g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size,
         symbol_128);
@@ -355,7 +398,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
       kind == KernelModule::State::OperationKind::GemmWmmaBiasRelu ||
       kind == KernelModule::State::OperationKind::GemmWmmaBiasSilu ||
       kind == KernelModule::State::OperationKind::GemmWmmaBiasGelu) {
-    const auto status_gemv = state_->session.load(module->state()->kernel_gemv,
+    const auto status_gemv = state_->session->load(module->state()->kernel_gemv,
          g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
         g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size,
         "gemv_split_k.kd");
@@ -364,7 +407,7 @@ ExecutionRoute::prepare(std::string_view entry_point,
     }
   }
 
-  module->state()->generation=state_->session.generation();
+  module->state()->generation=state_->session->generation();
   module->state()->entry_point = symbol;
   module->state()->kernel_operation = kernel_operation;
   module->state()->kind = kind;
@@ -381,7 +424,7 @@ bool ExecutionRoute::execute(KernelModule& module,
   static_cast<void>(block_x);
   static_cast<void>(block_y);
   static_cast<void>(block_z);
-  if (!ready() || !module.dispatchable() || module.state()->generation!=state_->session.generation()) {
+  if (!ready() || !module.dispatchable() || module.state()->generation!=state_->session->generation()) {
     diagnostic = "amdgpu_rdna3_kfd_direct: launch attempted with invalid route or module";
     return false;
   }
@@ -427,7 +470,7 @@ bool ExecutionRoute::execute(KernelModule& module,
     gemm_is_f16 = (buffers[0].size_bytes < static_cast<std::size_t>(gemm_M) * static_cast<std::size_t>(gemm_N) * sizeof(float)) ||
                   (module.state()->kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1);
 
-    if (!state_->session.device_valid() && (gemm_M < 128 || gemm_N < 128 || gemm_K < 32)) {
+    if (!state_->session->device_valid() && (gemm_M < 128 || gemm_N < 128 || gemm_K < 32)) {
       const float* bias_ptr = is_fused_gemm && buffers[3].bytes != nullptr
                                   ? reinterpret_cast<const float*>(buffers[3].bytes)
                                   : nullptr;
@@ -540,7 +583,7 @@ bool ExecutionRoute::execute(KernelModule& module,
       };
     }
   }
-  auto launch=state_->session.begin(views,placements,diagnostic);
+  auto launch=state_->session->begin(views,placements,diagnostic);
   if (!launch) return false;
   const auto effective_gpu_vas=launch->addresses();
   mf_runtime_execution context{};
@@ -1412,28 +1455,6 @@ bool ExecutionRoute::execute(KernelModule& module,
 }
 
 
-std::shared_ptr<ExecutionRoute> global_execution_route() {
-  static std::mutex mutex;
-  static std::weak_ptr<ExecutionRoute> route;
-  std::lock_guard<std::mutex> lock(mutex);
-  if (auto existing = route.lock()) {
-    return existing;
-  }
-
-  const char* env = std::getenv("METAFLUX_AMDGPU_NATIVE_EXECUTION");
-  if (env != nullptr && (env[0] == '0' || env[0] == 'N' || env[0] == 'n')) {
-    return nullptr;
-  }
-
-  auto candidate = std::make_shared<ExecutionRoute>();
-  if (!candidate->ready()) {
-    return nullptr;
-  }
-
-  route = candidate;
-  return candidate;
-}
-
 bool ExecutionRoute::execute_pipeline(
     KernelModule& swiglu_module,
     KernelModule& down_module,
@@ -1445,8 +1466,8 @@ bool ExecutionRoute::execute_pipeline(
     return false;
   }
   if (!swiglu_module.dispatchable() || !down_module.dispatchable() ||
-      swiglu_module.state()->generation!=state_->session.generation() ||
-      down_module.state()->generation!=state_->session.generation()) {
+      swiglu_module.state()->generation!=state_->session->generation() ||
+      down_module.state()->generation!=state_->session->generation()) {
     diagnostic = "amdgpu_rdna3_kfd_direct launch_swiglu_pipeline: invalid kernel module";
     return false;
   }
@@ -1458,7 +1479,7 @@ bool ExecutionRoute::execute_pipeline(
   std::vector<execution::amd_kfd::Buffer> views;
   std::vector<execution::amd_kfd::Placement> placements(buffers.size());
   for (const auto& buffer:buffers) views.push_back({buffer.bytes,buffer.size_bytes,buffer.writable,buffer.gpu_va});
-  auto launch=state_->session.begin(views,placements,diagnostic);
+  auto launch=state_->session->begin(views,placements,diagnostic);
   if (!launch) return false;
   const auto effective_gpu_vas=launch->addresses();
   mf_runtime_execution context{};
@@ -1569,7 +1590,8 @@ std::string_view KernelModule::entry_point() const noexcept { return {}; }
 std::uint32_t KernelModule::kernel_operation() const noexcept { return 0U; }
 
 struct ExecutionRoute::State final {};
-ExecutionRoute::ExecutionRoute() = default;
+std::uint32_t KernelModule::operation() const noexcept { return 0; }
+ExecutionRoute::ExecutionRoute(std::shared_ptr<execution::amd_kfd::Session>) {}
 ExecutionRoute::~ExecutionRoute() = default;
 bool ExecutionRoute::ready() const noexcept { return false; }
 std::unique_ptr<KernelModule>
@@ -1616,30 +1638,28 @@ bool ExecutionRoute::execute_pipeline(
   return false;
 }
 
-void ExecutionRoute::set_test_pre_launch_hook(PreLaunchHook, void*) noexcept {}
-void ExecutionRoute::set_test_fence_timeout_override(std::optional<std::chrono::milliseconds>) noexcept {}
-void ExecutionRoute::set_test_forced_queue_idx(std::optional<std::size_t>) noexcept {}
-std::size_t ExecutionRoute::test_pinned_cache_size() const noexcept { return 0; }
-std::uint32_t ExecutionRoute::test_pin_count(void*) const noexcept { return 0; }
-std::size_t ExecutionRoute::test_pending_timeout_pins_count(std::size_t) const noexcept { return 0; }
-bool ExecutionRoute::test_queue_timed_out_in_flight(std::size_t) const noexcept { return false; }
-backend::amdgpu_rdna3_kfd_direct::KfdFence* ExecutionRoute::test_queue_launch_fence(std::size_t) noexcept { return nullptr; }
-void* ExecutionRoute::test_queue_staging_ptr(std::size_t, std::size_t) noexcept { return nullptr; }
-std::size_t ExecutionRoute::test_deferred_route_count() noexcept { return 0; }
-bool ExecutionRoute::drain_deferred_reclamation() noexcept { return true; }
-
-std::shared_ptr<ExecutionRoute> global_execution_route() { return nullptr; }
-
 } // namespace metaflux::compute::amd_rdna3
 
 #endif
 
 
 namespace metaflux::compute::amd_rdna3 {
+namespace {
+struct PreparedInvocation {
+  KernelModule* module=nullptr;
+  KernelModule* auxiliary_module=nullptr;
+  const LaunchBuffer* buffers=nullptr;
+  std::size_t buffer_count=0;
+  std::uint32_t elements=0,grid[3]{},block[3]{},n=0,k=0;
+  char* diagnostic=nullptr;
+  std::size_t diagnostic_capacity=0;
+};
+} // namespace
+
 mf_compute_context ExecutionRoute::compute_context() noexcept {
   std::uint64_t generation=0;
 #if METAFLUX_COMPUTE_AMD_KFD_WORKER
-  generation=state_->session.generation();
+  generation=state_->session->generation();
 #endif
   return {sizeof(mf_compute_context),MF_BACKEND_TARGET_AMD_RDNA3,generation,this,&ExecutionRoute::execute_request};
 }
@@ -1656,21 +1676,22 @@ std::unique_ptr<KernelModule> ExecutionRoute::prepare(const mf_compute_semantic_
 }
 mf_backend_status_v1 ExecutionRoute::execute_request(mf_compute_context* context,const mf_compute_call* call) {
   void* owner=context->state;
-  if (call->operation!=MF_COMPUTE_WORKER && call->operation!=MF_COMPUTE_WORKER_PIPELINE)
-    return MF_BACKEND_UNSUPPORTED;
-  if (call->argument_size!=sizeof(mf_compute_worker_request)) return MF_BACKEND_INVALID_ARGUMENT;
-  const auto& request=*static_cast<const mf_compute_worker_request*>(call->arguments);
+  if (call->argument_format!=MF_COMPUTE_ARGUMENTS_PREPARED) return MF_BACKEND_UNSUPPORTED;
+  if (call->argument_size!=sizeof(PreparedInvocation)) return MF_BACKEND_INVALID_ARGUMENT;
+  const auto& request=*static_cast<const PreparedInvocation*>(call->arguments);
   if (!owner || !request.module || (request.buffer_count && !request.buffers))
     return MF_BACKEND_INVALID_ARGUMENT;
   auto& route=*static_cast<ExecutionRoute*>(owner);
 #if METAFLUX_COMPUTE_AMD_KFD_WORKER
-  if (!context->generation || context->generation!=route.state_->session.generation()) return MF_BACKEND_DEVICE_LOST;
+  if (!context->generation || context->generation!=route.state_->session->generation()) return MF_BACKEND_DEVICE_LOST;
 #endif
   auto& module=*static_cast<KernelModule*>(request.module);
   const std::span<const LaunchBuffer> buffers{request.buffers,request.buffer_count};
   std::string diagnostic;
   bool success=false;
-  if (call->operation==MF_COMPUTE_WORKER_PIPELINE) {
+  if (call->operation!=module.operation()) return MF_BACKEND_INVALID_ARGUMENT;
+  if (request.auxiliary_module) {
+    if (call->operation!=MF_COMPUTE_FFN) return MF_BACKEND_INVALID_ARGUMENT;
     if (!request.auxiliary_module) return MF_BACKEND_INVALID_ARGUMENT;
     success=route.execute_pipeline(module,*static_cast<KernelModule*>(request.auxiliary_module),
         buffers,request.n,request.k,diagnostic);
@@ -1689,25 +1710,25 @@ bool ExecutionRoute::launch(KernelModule& module,std::span<const LaunchBuffer> b
     std::uint32_t elements,std::uint32_t gx,std::uint32_t gy,std::uint32_t gz,
     std::uint32_t bx,std::uint32_t by,std::uint32_t bz,std::string& diagnostic) {
   char message[1024]{};
-  mf_compute_worker_request request{};
+  PreparedInvocation request{};
   request.module=&module;request.buffers=buffers.data();request.buffer_count=buffers.size();
   request.elements=elements;request.grid[0]=gx;request.grid[1]=gy;request.grid[2]=gz;
   request.block[0]=bx;request.block[1]=by;request.block[2]=bz;
   request.diagnostic=message;request.diagnostic_capacity=sizeof(message);
   auto context=compute_context();
-  const auto status=mf_compute_invoke(&context,MF_COMPUTE_WORKER,&request,sizeof(request),nullptr,0);
+  const auto status=mf_compute_invoke_format(&context,module.operation(),MF_COMPUTE_ARGUMENTS_PREPARED,&request,sizeof(request),nullptr,0);
   diagnostic=message;
   return status==MF_BACKEND_SUCCESS;
 }
 bool ExecutionRoute::launch_swiglu_pipeline(KernelModule& module,KernelModule& down,
     std::span<const LaunchBuffer> buffers,std::uint32_t n,std::uint32_t k,std::string& diagnostic) {
   char message[1024]{};
-  mf_compute_worker_request request{};
+  PreparedInvocation request{};
   request.module=&module;request.auxiliary_module=&down;
   request.buffers=buffers.data();request.buffer_count=buffers.size();request.n=n;request.k=k;
   request.diagnostic=message;request.diagnostic_capacity=sizeof(message);
   auto context=compute_context();
-  const auto status=mf_compute_invoke(&context,MF_COMPUTE_WORKER_PIPELINE,&request,sizeof(request),nullptr,0);
+  const auto status=mf_compute_invoke_format(&context,MF_COMPUTE_FFN,MF_COMPUTE_ARGUMENTS_PREPARED,&request,sizeof(request),nullptr,0);
   diagnostic=message;
   return status==MF_BACKEND_SUCCESS;
 }

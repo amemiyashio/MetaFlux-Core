@@ -50,7 +50,7 @@ static int metaflux_bridge_state = -1; /* -1 unknown, 1 up, 0 unavailable */
 
 static bool metaflux_bridge_up(void) {
     if (metaflux_bridge_state < 0) {
-        metaflux_bridge_state = (mf_kfd_bridge_init() == 0) ? 1 : 0;
+        metaflux_bridge_state = (mf_runtime_amd_init() == 0) ? 1 : 0;
         if (metaflux_bridge_state == 0) {
             fprintf(stderr, "MetaFlux backend: the KFD bridge is unavailable, so no operator is "
                             "claimed and the client keeps the graph where it is\n");

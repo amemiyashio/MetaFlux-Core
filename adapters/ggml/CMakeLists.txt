@@ -49,8 +49,6 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   # executes with, so they are compiled into it rather than reached through the
   # CUDA provider: the loading client is meant to have no CUDA library in its
   # path at all.
-  include(MetaFluxKfdKernels)
-  metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
 
   set(_kfd_bridge_dir "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include")
   # Resolve only the declared Flake ROCm environment, never an arbitrary store match.
@@ -84,7 +82,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   # client's own library rather than carrying a second copy.
   target_link_libraries(metaflux_adapter_ggml PRIVATE
     "${METAFLUX_LLAMA_CPP_LIBRARY}"
-    MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeExecution
+    MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution
     MetaFlux::ExecutionAmdKfdBridge
   )
   set_target_properties(metaflux_adapter_ggml PROPERTIES

@@ -9,7 +9,7 @@ metaflux_register_component_graph_entry(
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_executable(metaflux_compute_dispatch_test tests/dispatch_test.c)
-  target_link_libraries(metaflux_compute_dispatch_test PRIVATE MetaFlux::ComputeAmdRdna3Dispatch m)
+  target_link_libraries(metaflux_compute_dispatch_test PRIVATE MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd m)
   metaflux_configure_target(metaflux_compute_dispatch_test C)
   add_test(NAME metaflux.compute-routing.w4 COMMAND metaflux_compute_dispatch_test)
   add_test(NAME metaflux.compute-routing.w8 COMMAND metaflux_compute_dispatch_test)

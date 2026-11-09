@@ -25,6 +25,7 @@ target_include_directories(
   metaflux_kfd_driver_repair_native_test
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/worker/tests"
     "${PROJECT_SOURCE_DIR}/services/metafluxd/src"
     "${PROJECT_SOURCE_DIR}/compiler/core/include"
     "${PROJECT_SOURCE_DIR}/runtime/core/include"

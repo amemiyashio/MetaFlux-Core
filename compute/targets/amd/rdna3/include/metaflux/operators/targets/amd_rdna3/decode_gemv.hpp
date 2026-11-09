@@ -11,7 +11,7 @@ public:
   Rdna3DecodeGemvExecutor();
   ~Rdna3DecodeGemvExecutor() override = default;
 
-  OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) override;
 
   /// Returns the OpenCL C source for Split-K 128-bit DPP Wave-Shuffle GEMV kernel.
   static const char* get_decode_gemv_kernel_source();

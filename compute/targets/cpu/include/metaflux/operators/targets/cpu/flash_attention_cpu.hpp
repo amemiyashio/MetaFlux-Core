@@ -11,7 +11,7 @@ public:
   CpuFlashAttentionExecutor();
   ~CpuFlashAttentionExecutor() override = default;
 
-  OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_flash_attention_descriptor_t& desc, mf_compute_context* context) override;
 };
 
 } // namespace metaflux::operators::cpu

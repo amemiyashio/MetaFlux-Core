@@ -6,8 +6,8 @@ namespace metaflux::operators::cpu {
 CpuDirectToKvExecutor::CpuDirectToKvExecutor() = default;
 
 OperatorStatus CpuDirectToKvExecutor::execute(
-    const mf_direct_to_kv_descriptor_t& desc, void* stream) {
-  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_DIRECT_KV_DESCRIPTOR,&desc,sizeof(desc),stream);
+    const mf_direct_to_kv_descriptor_t& desc, mf_compute_context* context) {
+  if (context) return execute_context(TargetBackend::Cpu,MF_COMPUTE_DIRECT_KV,&desc,sizeof(desc),context);
   if (desc.batch_size == 0 || desc.seq_len == 0 ||
       desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;

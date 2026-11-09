@@ -11,7 +11,7 @@ public:
   Rdna3SpeculativeVerifier();
   ~Rdna3SpeculativeVerifier() override = default;
 
-  OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_speculative_verify_descriptor_t& desc, mf_compute_context* context) override;
 
   static const char* get_speculative_verify_kernel_source();
 };

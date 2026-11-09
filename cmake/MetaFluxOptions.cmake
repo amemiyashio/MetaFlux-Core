@@ -139,3 +139,15 @@ endif()
 if(METAFLUX_ENABLE_SANITIZERS AND METAFLUX_ENABLE_COVERAGE)
   message(FATAL_ERROR "Sanitizer and coverage presets must use separate build trees")
 endif()
+
+option(
+  METAFLUX_DAEMON_VULKAN_EXECUTION
+  "Route lowered daemon kernels to a Vulkan compute device"
+  OFF
+)
+
+option(
+  METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
+  "Route daemon kernels to an AMD GPU RDNA3 compute device over /dev/kfd direct driver"
+  ON
+)

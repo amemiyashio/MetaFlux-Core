@@ -6,8 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3SpeculativeVerifier::Rdna3SpeculativeVerifier() = default;
 
 OperatorStatus Rdna3SpeculativeVerifier::execute(
-    const mf_speculative_verify_descriptor_t& desc, void* stream) {
-  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_SPECULATIVE_DESCRIPTOR,&desc,sizeof(desc),stream);
+    const mf_speculative_verify_descriptor_t& desc, mf_compute_context* context) {
+  if (context) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_SPECULATIVE,&desc,sizeof(desc),context);
   if (desc.batch_size == 0 || desc.num_candidates == 0 || desc.vocab_size == 0) {
     return OperatorStatus::InvalidArgs;
   }

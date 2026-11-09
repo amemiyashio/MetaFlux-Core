@@ -21,8 +21,8 @@ namespace metaflux::operators::amd_rdna3 {
 
 Rdna3GemmExecutor::Rdna3GemmExecutor() = default;
 
-OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* stream) {
-  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
+OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) {
+  if (context) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM,&desc,sizeof(desc),context);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -39,20 +39,20 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
       desc.a.dtype == MF_OPERATOR_DTYPE_FP8_E4M3 ||
       desc.a.dtype == MF_OPERATOR_DTYPE_FP8_E5M2) {
     Rdna3Fp8GemmExecutor fp8_executor;
-    return fp8_executor.execute(desc, stream);
+    return fp8_executor.execute(desc, context);
   }
 
   // Direct-to-LDS Asynchronous DMA specialization (bypasses VGPRs for 8 waves/SIMD):
   if (desc.algorithm_hint == MF_GEMM_ALGO_DIRECT_LDS_DMA) {
     Rdna3DirectLdsDmaExecutor dma_executor;
-    return dma_executor.execute(desc, stream);
+    return dma_executor.execute(desc, context);
   }
 
   // W4A16 and W8A8 Quantized WMMA specialization:
   if (desc.algorithm_hint == MF_GEMM_ALGO_W4A16_QUANTIZED ||
       desc.algorithm_hint == MF_GEMM_ALGO_W8A8_INT8_WMMA) {
     Rdna3QuantizedGemmExecutor quant_executor;
-    return quant_executor.execute(desc, stream);
+    return quant_executor.execute(desc, context);
   }
 
   // Sub-4-bit (W2A16 and W3A16) Quantized WMMA specialization:
@@ -68,7 +68,7 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
   // Dispatch to Split-K DPP GEMV to saturate all 12 CUs with sub-10us latency
   if (desc.m <= 4 || desc.algorithm_hint == MF_GEMM_ALGO_SPLIT_K_DECODE) {
     Rdna3DecodeGemvExecutor decode_executor;
-    return decode_executor.execute(desc, stream);
+    return decode_executor.execute(desc, context);
   }
 
   // Validate In-Register Epilogue requirements

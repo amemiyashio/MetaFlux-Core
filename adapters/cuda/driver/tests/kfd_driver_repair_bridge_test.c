@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "kfd_driver_bridge.h"
+#include "metaflux/runtime/amd.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -33,7 +34,7 @@ static volatile int g_obs_wedged_recovery = 0;
 static void test_repeated_teardown(void) {
   printf("[TEST 1] Repeated initialization and teardown idempotency...\n");
   for (int iter = 0; iter < 4; ++iter) {
-    int rc = mf_kfd_bridge_init();
+    int rc = mf_runtime_amd_init();
     MF_CHECK(rc == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
@@ -46,7 +47,7 @@ static void test_repeated_teardown(void) {
   }
 
   /* Leave active for subsequent tests */
-  int rc = mf_kfd_bridge_init();
+  int rc = mf_runtime_amd_init();
   MF_CHECK(rc == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   printf("  -> PASS: Repeated init and teardown completed cleanly\n");
@@ -945,7 +946,7 @@ static void test_controlled_signal_reuse_window(void) {
   printf("[TEST 14] Controlled signal generational slot reuse window: deterministic thread pause, timeout & resume...\n");
   /* Cleanly reset bridge so ticket sequence starts from 1 */
   mf_kfd_bridge_shutdown();
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -1049,7 +1050,7 @@ static void test_controlled_signal_reuse_window(void) {
 
   /* Step 5: Test clean resume: fresh sequence, brief pause, verified seamless continuation */
   mf_kfd_bridge_shutdown();
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_alloc(buf_bytes, &cpu_buf, &gpu_va) == 0);
 
   pause_args.target_ticket = pool_size + 1;
@@ -1306,7 +1307,7 @@ static void test_init_pause_cb(void* user_data) {
 
 static void* init_runner_thread(void* arg) {
   int* out_rc = (int*)arg;
-  *out_rc = mf_kfd_bridge_init();
+  *out_rc = mf_runtime_amd_init();
   return NULL;
 }
 
@@ -1402,7 +1403,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
   /* Re-initialize bridge */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
   /* Part B: Test shutdown when queue is already wedged / sync fails.
@@ -1414,7 +1415,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
 
   /* Re-initialize for Part C */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
   kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -1447,7 +1448,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   MF_CHECK(mf_kfd_bridge_active_producers() == 0);
 
   /* Re-initialize for Part D */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
@@ -1460,14 +1461,14 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   mf_kfd_bridge_inject_queue_destroy_failure(0);
 
   /* Re-initialize: handles ownership and clean reclamation of residual failed resources */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   int q_clean_rc = mf_kfd_bridge_shutdown();
   MF_CHECK(q_clean_rc == 0);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
   /* Re-initialize for Part E */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
@@ -1480,14 +1481,14 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   mf_kfd_bridge_inject_sync_failure(0);
 
   /* Re-initialize: handles ownership and clean reclamation of residual failed resources */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   int s_clean_rc = mf_kfd_bridge_shutdown();
   MF_CHECK(s_clean_rc == 0);
   MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
   /* Re-initialize for Part F */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
   kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -1574,7 +1575,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   /* Part G: Producer drain timeout: explicit failure, resource retention, refusal to re-init while producer active, and safe recovery after producer exit */
   mf_kfd_bridge_set_producer_drain_timeout_ms(50);
   for (int iter = 0; iter < 3; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -1610,7 +1611,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
 
     /* Verify init() is rejected while producer is paused */
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
 
     int g_shut_rc = -999;
     pthread_t th_shut_g;
@@ -1628,7 +1629,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     /* Concurrency checks during shutdown wait: */
     /* 1. init() must be rejected during shutdown */
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
     /* 2. launch_kernel must be rejected during shutdown */
     struct {
       uint64_t dst;
@@ -1648,7 +1649,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
 
     /* Re-init MUST still be refused while old producer is still active */
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
 
     /* Now resume and complete the paused producer */
     pthread_mutex_lock(&g_pause.mutex);
@@ -1667,7 +1668,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     pthread_cond_destroy(&g_shut_hs.cond);
 
     /* Safe post-drain re-initialization and clean recovery */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -1707,7 +1708,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * resources are retained while sync is in-flight, clean reclamation on completion,
    * and clean compute in subsequent fresh session. */
   for (int iter = 0; iter < 2; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -1771,7 +1772,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_is_shutdown_waiting() == 1);
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 0);
     MF_CHECK(mf_kfd_bridge_signal_pool_capacity() > 0);
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
 
     /* Resume the paused sync */
     pthread_mutex_lock(&h_sync_args.mutex);
@@ -1798,7 +1799,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     pthread_cond_destroy(&h_shut_hs.cond);
 
     /* Clean fresh session re-initialization and compute check */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -1856,7 +1857,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_is_initializing() == 1);
 
     /* Concurrent init must be rejected */
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
 
     /* Concurrent launch must be rejected without touching active_producers */
     uint64_t rej_launch = mf_kfd_bridge_launch_kernel(
@@ -1908,7 +1909,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_active_producers() >= 1);
 
     /* init() must be rejected while producer is paused inside launch_kernel */
-    MF_CHECK(mf_kfd_bridge_init() == -1);
+    MF_CHECK(mf_runtime_amd_init() == -1);
 
     /* Resume producer and wait for it to complete */
     pthread_mutex_lock(&i_prod_pause.mutex);
@@ -1930,7 +1931,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_is_active() == 0);
 
     /* Fresh session re-initialization and compute check */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -1965,7 +1966,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * Paused thread resumes: must be rejected with 0, must not increment/underflow counters,
    * must not touch new session resources. */
   for (int iter = 0; iter < 2; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     uint64_t old_session = mf_kfd_bridge_session_id();
@@ -2006,7 +2007,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
     /* Re-init bridge: creates a brand-new session with session_id > old_session */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     MF_CHECK(mf_kfd_bridge_session_id() > old_session);
 
@@ -2061,7 +2062,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * Paused sync thread resumes: must be rejected with -1, must not touch new session or
    * reclaimed resources, must not underflow active_syncs counter. */
   for (int iter = 0; iter < 2; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     uint64_t old_session = mf_kfd_bridge_session_id();
@@ -2112,7 +2113,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
     /* Re-init bridge to start fresh session */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     MF_CHECK(mf_kfd_bridge_session_id() > old_session);
 
@@ -2171,7 +2172,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * and resource retention. */
   for (int iter = 0; iter < 2; ++iter) {
     /* Case L1: Real hardware AQL device barrier gate hold & release */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2271,7 +2272,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     free(l_cpu);
 
     /* Case L2: Real hardware device barrier gate timeout -> wedged & resource retention */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2321,7 +2322,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     /* Clean shutdown and fresh session compute check */
     MF_CHECK(mf_kfd_bridge_shutdown() == 0);
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2351,7 +2352,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
     /* Case L3: Supplementary simulated hook error injection */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2413,7 +2414,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
 
     /* Case L4: Independent boundary regression for barrier gate */
     /* 1. Null/0 signal rejected */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     MF_CHECK(mf_kfd_bridge_test_submit_barrier_gate(0) == -1);
@@ -2427,7 +2428,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_active_producers() == 0);
 
     /* 3. Re-init bridge */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2467,7 +2468,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     mf_kfd_bridge_test_destroy_signal(l4_sig);
 
     /* 7. Verify compute works in fresh session after boundary testing */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
 
@@ -2504,7 +2505,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
    * New session's watermark, count, and wedged state remain pristine.
    * Fresh session performs verified compute and checks output. */
   for (int iter = 0; iter < 2; ++iter) {
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     mf_kfd_bridge_reset_wedged();
     uint64_t old_session = mf_kfd_bridge_session_id();
@@ -2555,7 +2556,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
     MF_CHECK(mf_kfd_bridge_test_has_reclaimed_resources() == 1);
 
     /* Re-init bridge to start fresh session */
-    MF_CHECK(mf_kfd_bridge_init() == 0);
+    MF_CHECK(mf_runtime_amd_init() == 0);
     MF_CHECK(mf_kfd_bridge_is_active() == 1);
     MF_CHECK(mf_kfd_bridge_session_id() > old_session);
 
@@ -2613,7 +2614,7 @@ static void test_shutdown_with_inflight_work_and_sync_failure(void) {
   mf_kfd_bridge_set_producer_drain_timeout_ms(2000);
 
   /* Re-initialize for rest of run */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
   kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -2689,7 +2690,7 @@ static void* producer_b_runner(void* arg) {
 static void test_queue_reservation_and_signal_ticket_order(void) {
   printf("[TEST 15] Queue reservation and completion-signal ownership order (Producer A pause, Producer B full generation, resume A)...\n");
   mf_kfd_bridge_shutdown();
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
 
   uint64_t kernel = mf_kfd_bridge_get_kernel_object("fill_u32");
@@ -3129,7 +3130,7 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   (void)sys_rc;
 
   size_t kernel_blob_size = 0;
-  const void* kernel_blob_data = mf_kfd_bridge_embedded_kernel_blob(&kernel_blob_size);
+  const void* kernel_blob_data = mf_runtime_amd_code(&kernel_blob_size);
   char kernel_path[1024];
   snprintf(kernel_path, sizeof(kernel_path), "%s/kfd_kernels.hsaco", acc_dir);
   if (kernel_blob_data != NULL && kernel_blob_size > 0) {
@@ -3231,7 +3232,7 @@ static void test_sync_semantics_and_invalid_state_rejection(void) {
   printf("Testing sync semantics, admission rejection, and invalid signal handling...\n");
 
   /* Ensure bridge is initialized and clean */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 
@@ -3299,7 +3300,7 @@ static void test_sync_semantics_and_invalid_state_rejection(void) {
   MF_CHECK(mf_kfd_bridge_sync_ticket(1) == -1);
 
   /* Re-initialize cleanly for subsequent test suites */
-  MF_CHECK(mf_kfd_bridge_init() == 0);
+  MF_CHECK(mf_runtime_amd_init() == 0);
   MF_CHECK(mf_kfd_bridge_is_active() == 1);
   mf_kfd_bridge_reset_wedged();
 

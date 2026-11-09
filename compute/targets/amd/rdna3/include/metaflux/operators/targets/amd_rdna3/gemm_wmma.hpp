@@ -26,7 +26,7 @@ public:
   Rdna3GemmExecutor();
   ~Rdna3GemmExecutor() override = default;
 
-  OperatorStatus execute(const mf_gemm_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_gemm_descriptor_t& desc, mf_compute_context* context) override;
 
   /// Returns the raw OpenCL C source text for the 12.14 TFLOP/s Balanced Stripe WMMA kernel.
   static const char* get_wmma_kernel_source();

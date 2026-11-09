@@ -6,8 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3Fp8GemmExecutor::Rdna3Fp8GemmExecutor() = default;
 
 OperatorStatus Rdna3Fp8GemmExecutor::execute(
-    const mf_gemm_descriptor_t& desc, void* stream) {
-  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
+    const mf_gemm_descriptor_t& desc, mf_compute_context* context) {
+  if (context) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM,&desc,sizeof(desc),context);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }

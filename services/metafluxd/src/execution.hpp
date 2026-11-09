@@ -2,6 +2,7 @@
 #define METAFLUX_SERVICE_EXECUTION_HPP
 
 #include "compiler_worker.hpp"
+#include "metaflux/backend/launch.hpp"
 
 #include "metaflux/backend/cpu/compiled_kernel.hpp"
 #include "metaflux/backend/cpu/executor.hpp"
@@ -20,11 +21,7 @@
 
 namespace metaflux::service {
 
-enum class BackendKind : std::uint32_t {
-  Cpu = 1,
-  Vulkan = 2,
-  AmdgpuRdna3KfdDirect = 3,
-};
+using backend::BackendKind;
 
 [[nodiscard]] std::string_view backend_kind_name(BackendKind kind) noexcept;
 

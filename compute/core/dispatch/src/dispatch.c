@@ -6,13 +6,18 @@ mf_backend_status_v1 mf_compute_execute(mf_compute_context* context,const mf_com
       !call || call->struct_size!=sizeof(*call) || !call->arguments || !call->argument_size ||
       (call->result_size && !call->result)) return MF_BACKEND_INVALID_ARGUMENT;
   if (context->target<MF_BACKEND_TARGET_CPU || context->target>MF_BACKEND_TARGET_VULKAN ||
-      call->operation==MF_COMPUTE_RESERVED_8 || call->operation<MF_COMPUTE_PACKED_MATMUL || call->operation>MF_COMPUTE_POWER_DESCRIPTOR)
+      call->operation<MF_COMPUTE_GEMM || call->operation>MF_COMPUTE_FFN ||
+      call->argument_format<MF_COMPUTE_ARGUMENTS_NATIVE || call->argument_format>MF_COMPUTE_ARGUMENTS_PREPARED)
     return MF_BACKEND_UNSUPPORTED;
   return context->execute(context,call);
 }
 mf_backend_status_v1 mf_compute_invoke(mf_compute_context* context,uint32_t operation,
     const void* arguments,size_t argument_size,void* result,size_t result_size) {
-  const mf_compute_call call={sizeof(call),operation,arguments,argument_size,result,result_size};
+  return mf_compute_invoke_format(context,operation,MF_COMPUTE_ARGUMENTS_NATIVE,arguments,argument_size,result,result_size);
+}
+mf_backend_status_v1 mf_compute_invoke_format(mf_compute_context* context,uint32_t operation,uint32_t format,
+    const void* arguments,size_t argument_size,void* result,size_t result_size) {
+  const mf_compute_call call={sizeof(call),operation,format,arguments,argument_size,result,result_size};
   return mf_compute_execute(context,&call);
 }
 bool mf_compute_semantic_launch_compatible(const mf_compute_semantic_v1* semantic,

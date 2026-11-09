@@ -11,7 +11,7 @@ public:
   CpuDequantExecutor();
   ~CpuDequantExecutor() override = default;
 
-  OperatorStatus execute(const mf_dequant_descriptor_t& desc, void* stream) override;
+  OperatorStatus execute(const mf_dequant_descriptor_t& desc, mf_compute_context* context) override;
 };
 
 } // namespace metaflux::operators::cpu
