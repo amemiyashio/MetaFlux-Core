@@ -6,12 +6,17 @@
 #include "metaflux/compute/dispatch.h"
 #ifdef METAFLUX_TEST_NATIVE_COMPUTE
 #include "metaflux/compute/amd/rdna3/worker.hpp"
+#include "metaflux/execution/amd/kfd/session.hpp"
 #endif
 #ifdef METAFLUX_TEST_VULKAN_COMPUTE
 #include "metaflux/backend/vulkan_lowering.hpp"
 #include "metaflux/backend/vulkan_worker.hpp"
 #include "metaflux/runtime/execution.h"
 #endif
+#ifdef METAFLUX_TEST_RUNTIME_SESSION
+#include "metaflux/runtime/session.hpp"
+#endif
+#include <cstdlib>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -50,6 +55,20 @@ done:
  ret;
 }
 )ptx";
+#ifdef METAFLUX_TEST_RUNTIME_SESSION
+static mf_shared_status_v1 cpu_add(void* state,std::span<const metaflux::backend::Argument> args,
+    metaflux::backend::LaunchDimensions,std::stop_token) {
+  ++*static_cast<unsigned*>(state);
+  assert(args.size()==4);
+  auto output=std::get<metaflux::backend::BufferArgument>(args[0]);
+  const auto left=std::get<metaflux::backend::BufferArgument>(args[1]);
+  const auto right=std::get<metaflux::backend::BufferArgument>(args[2]);
+  const auto count=std::get<std::uint32_t>(args[3]);
+  assert(output.writable && !left.writable && !right.writable);
+  for (std::uint32_t i=0;i<count;++i) output.words[i]=left.words[i]+right.words[i];
+  return MF_SHARED_SUCCESS;
+}
+#endif
 int main(int argc,char** argv) {
   namespace compiler=metaflux::compiler;
   auto parsed=compiler::ptx::parse(source);
@@ -88,10 +107,44 @@ int main(int argc,char** argv) {
   buffers[0].bytes=reinterpret_cast<mf_compute_byte*>(left.data()+1);
   assert(!mf_compute_semantic_launch_compatible(&*semantic,buffers,4,grid,block));
   buffers[0].bytes=reinterpret_cast<mf_compute_byte*>(out.data());
+#ifdef METAFLUX_TEST_RUNTIME_SESSION
+  if (argc>1 && std::string_view(argv[1]).starts_with("--session-")) {
+    namespace rt=metaflux::runtime;
+    const std::string_view mode=argv[1];
+    const bool cpu=mode=="--session-cpu";
+    const bool amd=mode=="--session-amd";
+    assert(cpu || amd || mode=="--session-vulkan");
+    if (!amd) setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION","0",1);
+    else setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION","1",1);
+    setenv("METAFLUX_VULKAN_EXECUTION",cpu ? "0" : "1",1);
+    unsigned cpu_calls=0;
+    rt::Session session,other;
+    auto module=session.prepare(*parsed.kernel,0,{&cpu_calls,cpu_add,"test-cpu",true});
+    assert(module);
+    const auto expected=cpu ? rt::BackendKind::Cpu :
+        (amd ? rt::BackendKind::AmdgpuRdna3KfdDirect : rt::BackendKind::Vulkan);
+    assert(module->preferred_backend()==expected);
+    const std::array<metaflux::backend::Argument,4> arguments{
+        metaflux::backend::BufferArgument{out,true},metaflux::backend::BufferArgument{left,false},
+        metaflux::backend::BufferArgument{right,false},count};
+    const auto foreign=other.launch(*module,arguments,{1,64,1,1},{});
+    assert(foreign.status==MF_SHARED_STALE_HANDLE && out[0]==0 && cpu_calls==0);
+    std::stop_source cancellation;cancellation.request_stop();
+    assert(session.launch(*module,arguments,{1,64,1,1},cancellation.get_token()).status==MF_SHARED_STALE_HANDLE);
+    assert(out[0]==0 && cpu_calls==0);
+    const auto result=session.launch(*module,arguments,{1,64,1,1},{});
+    if (!result.ok()) std::cerr<<result.diagnostic<<'\n';
+    assert(result.ok() && result.backend==expected && result.memory_active);
+    assert(cpu_calls==(cpu ? 1U : 0U));
+    for (std::uint32_t i=0;i<count;++i) assert(out[i]==5U*i+8U);
+    assert(out[63]==0);
+    std::cout<<"Runtime session normalized arguments, backend output, cancellation and foreign owner rejection verified\n";
+  }
+#endif
   if (argc>1 && std::string_view(argv[1])=="--vulkan") {
 #ifdef METAFLUX_TEST_VULKAN_COMPUTE
     namespace vk=metaflux::backend::vulkan;
-    auto route=vk::global_vulkan_execution_route();
+    auto route=vk::create_vulkan_execution_route();
     assert(route && route->ready());
     vk::SpirvLoweredModule lowered;
     assert(vk::lower_kernel(*parsed.kernel,route->profile(),{128,1,1},&lowered).status==
@@ -131,7 +184,7 @@ int main(int argc,char** argv) {
   if (argc>1 && std::string_view(argv[1])=="--native") {
 #ifdef METAFLUX_TEST_NATIVE_COMPUTE
     using metaflux::compute::amd_rdna3::ExecutionRoute;
-    ExecutionRoute route;
+    ExecutionRoute route(std::make_shared<metaflux::execution::amd_kfd::Session>());
     if (!route.ready()) { std::cerr<<"mandatory native compute device unavailable\n";return 1; }
     std::string diagnostic;
     auto module=route.prepare(*semantic,diagnostic);
@@ -139,7 +192,7 @@ int main(int argc,char** argv) {
     assert(route.launch(*module,buffers,count,1,1,1,64,1,1,diagnostic));
     for (std::uint32_t i=0;i<count;++i) assert(out[i]==5U*i+8U);
     assert(out[63]==0);
-    ExecutionRoute other;
+    ExecutionRoute other(std::make_shared<metaflux::execution::amd_kfd::Session>());
     assert(other.ready());
     assert(!other.launch(*module,buffers,count,1,1,1,64,1,1,diagnostic));
 #else

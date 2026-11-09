@@ -1,3 +1,4 @@
+#include "worker_access.hpp"
 #include "metaflux/compiler/kernel_ir.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
@@ -287,7 +288,7 @@ static void test_memory_pool_registration_lifecycle(KfdDevice& dev, KfdMemoryPoo
 static void test_daemon_concurrent_eviction_deadlock_prevention() {
   std::printf("[TEST 6] Real daemon concurrent multi-queue eviction (>64 cache entries) stress test...\n");
 
-  auto route = metaflux::compute::amd_rdna3::global_execution_route();
+  auto route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route != nullptr);
   if (!route->ready()) {
     std::printf("  [SKIP] Route not ready\n");
@@ -356,7 +357,7 @@ static void test_daemon_concurrent_eviction_deadlock_prevention() {
 static void test_daemon_mapping_eviction_window_prevention() {
   std::printf("[TEST 7] Daemon mapping lifetime guarantee: forced pause after preparation, concurrent eviction of >64 buffers...\n");
 
-  auto route = metaflux::compute::amd_rdna3::global_execution_route();
+  auto route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route != nullptr);
   if (!route->ready()) {
     std::printf("  [SKIP] Route not ready\n");
@@ -385,7 +386,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
     std::atomic<bool> evictions_done{false};
   } sync_state;
 
-  route->set_test_pre_launch_hook([](void* user_data) {
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_pre_launch_hook([](void* user_data) {
     auto* s = static_cast<SyncState*>(user_data);
     s->phase1_entered.store(true, std::memory_order_release);
     // Pause thread 1 until thread 2 has executed 80 buffer allocations/evictions
@@ -416,7 +417,7 @@ static void test_daemon_mapping_eviction_window_prevention() {
 
   // Now Thread 1 is paused between Phase 1 and Phase 2.
   // Temporarily reset test hook so Thread 2's launches don't pause themselves
-  route->set_test_pre_launch_hook(nullptr, nullptr);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_pre_launch_hook(nullptr, nullptr);
 
   // Thread 2 runs 80 distinct launches, overflowing the 64-entry cache and forcing evictions
   for (std::size_t i = 0; i < num_evict_buffers; ++i) {
@@ -446,11 +447,11 @@ static void test_daemon_mapping_eviction_window_prevention() {
 static void test_daemon_timeout_mapping_lifecycle() {
   std::printf("[TEST 8] Daemon timeout mapping lifecycle: repeated timeout, in-flight protection, rejection, and recovery...\n");
 
-  auto route = metaflux::compute::amd_rdna3::global_execution_route();
+  auto route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
-  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pool());
 
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
@@ -470,19 +471,19 @@ static void test_daemon_timeout_mapping_lifecycle() {
     launch_buf.gpu_va = 0;
 
     // Force queue 0 so timeout and reuse happen deterministically on the exact same queue slot
-    route->set_test_forced_queue_idx(0);
+    metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_forced_queue_idx(0);
 
     // Set up gate fence in un-signaled state (value 1) so GPU CP barrier holds before kernel dispatch
     gate_fence.reset(1);
-    route->set_test_gate_fence(&gate_fence);
+    metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(&gate_fence);
 
     // Prepare staging buffer canary on slot 0
-    void* staging_ptr = route->test_queue_staging_ptr(0, 0);
+    void* staging_ptr = metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_staging_ptr(0, 0);
     MF_CHECK(staging_ptr != nullptr);
     std::memset(staging_ptr, 0x5A, 64);
 
     // 1. Force timeout on slot 0 by overriding fence timeout to 0ms
-    route->set_test_fence_timeout_override(std::chrono::milliseconds(0));
+    metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::chrono::milliseconds(0));
     std::string timeout_diag;
     bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xDEAD0000U + iter,
                             1, 1, 1, 256, 1, 1, timeout_diag);
@@ -490,12 +491,12 @@ static void test_daemon_timeout_mapping_lifecycle() {
     MF_CHECK(timeout_diag.find("timed out") != std::string::npos);
 
     // 2. Assert queue 0 is marked in-flight and pending pins are preserved
-    MF_CHECK(route->test_queue_timed_out_in_flight(0) == true);
-    MF_CHECK(route->test_pending_timeout_pins_count(0) >= 1);
-    MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_timed_out_in_flight(0) == true);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pending_timeout_pins_count(0) >= 1);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) >= 1);
 
     // 3. Test in-flight slot reuse rejection while prior task is not completed
-    auto* old_fence = route->test_queue_launch_fence(0);
+    auto* old_fence = metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_launch_fence(0);
     MF_CHECK(old_fence != nullptr);
     MF_CHECK(old_fence->read_value() != 0);
 
@@ -506,10 +507,10 @@ static void test_daemon_timeout_mapping_lifecycle() {
     MF_CHECK(reject_diag.find("busy with in-flight timed-out task") != std::string::npos);
 
     // Assert staging buffer, old fence, and pinned mapping remain intact and protected during rejection
-    MF_CHECK(route->test_queue_launch_fence(0) == old_fence);
-    MF_CHECK(route->test_queue_staging_ptr(0, 0) == staging_ptr);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_launch_fence(0) == old_fence);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_staging_ptr(0, 0) == staging_ptr);
     MF_CHECK(reinterpret_cast<const uint8_t*>(staging_ptr)[0] == 0x5A);
-    MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) >= 1);
 
     // 4. Release gate fence so GPU CP clears barrier and executes the kernel
     gate_fence.reset(0);
@@ -519,8 +520,8 @@ static void test_daemon_timeout_mapping_lifecycle() {
     MF_CHECK(old_fence->read_value() == 0);
 
     // 6. Clear test gate and restore normal fence timeout
-    route->set_test_gate_fence(nullptr);
-    route->set_test_fence_timeout_override(std::nullopt);
+    metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(nullptr);
+    metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::nullopt);
 
     // 7. Relaunch on the same slot 0: recovers cleanly, drains pins, allocates fresh fence, and succeeds
     std::string recover_diag;
@@ -532,29 +533,29 @@ static void test_daemon_timeout_mapping_lifecycle() {
     MF_CHECK(buf[buffer_elements - 1] == expected_val);
 
     // 8. Verify slot 0 state is recovered and pending pins are drained
-    MF_CHECK(route->test_queue_timed_out_in_flight(0) == false);
-    MF_CHECK(route->test_pending_timeout_pins_count(0) == 0);
-    MF_CHECK(route->test_pin_count(buf.data()) == 0);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_timed_out_in_flight(0) == false);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pending_timeout_pins_count(0) == 0);
+    MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) == 0);
   }
 
-  route->set_test_forced_queue_idx(std::nullopt);
-  route->set_test_gate_fence(nullptr);
-  route->set_test_fence_timeout_override(std::nullopt);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_forced_queue_idx(std::nullopt);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(nullptr);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::nullopt);
 
   std::printf("  -> PASS: 3 iterations of real timeout, in-flight pin protection, slot rejection, and recovery validated\n");
 }
 
 static void test_daemon_controlled_gate_and_concurrent_teardown() {
   std::printf("[TEST 9] Daemon teardown with in-flight controlled gate and verified completion...\n");
-  auto route = metaflux::compute::amd_rdna3::global_execution_route();
+  auto route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
-  route->set_test_forced_queue_idx(0);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_forced_queue_idx(0);
 
-  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pool());
   gate_fence.reset(1); // Block GPU CP
-  route->set_test_gate_fence(&gate_fence);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(&gate_fence);
 
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
@@ -572,24 +573,24 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
   launch_buf.gpu_va = 0;
 
   // Launch held by gate fence
-  route->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::chrono::milliseconds(10));
   std::string launch_diag;
   bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xFEEDFACEU,
                           1, 1, 1, 256, 1, 1, launch_diag);
   MF_CHECK(!ok); // Times out because gate holds GPU
 
   // Pinned buffer remains protected
-  MF_CHECK(route->test_pin_count(buf.data()) >= 1);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) >= 1);
 
   // Release gate so GPU executes
   gate_fence.reset(0);
-  auto* old_fence = route->test_queue_launch_fence(0);
+  auto* old_fence = metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_launch_fence(0);
   if (old_fence) {
     MF_CHECK(old_fence->wait_equal(0, std::chrono::seconds(5)));
   }
 
-  route->set_test_gate_fence(nullptr);
-  route->set_test_fence_timeout_override(std::nullopt);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(nullptr);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::nullopt);
 
   // Clean recovery launch
   std::string rec_diag;
@@ -597,8 +598,8 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
                               1, 1, 1, 256, 1, 1, rec_diag);
   MF_CHECK(rec_ok);
   MF_CHECK(buf[0] == 0x12345678U);
-  MF_CHECK(route->test_pin_count(buf.data()) == 0);
-  route->set_test_forced_queue_idx(std::nullopt);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) == 0);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_forced_queue_idx(std::nullopt);
 
   std::printf("  -> PASS: Controlled GPU gate holding in-flight work safely released and recovered\n");
 }
@@ -606,15 +607,15 @@ static void test_daemon_controlled_gate_and_concurrent_teardown() {
 static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   std::printf("[TEST 10] Daemon route destruction with gate blocked: verify deferred reclamation...\n");
 
-  auto route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
+  auto route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route != nullptr);
   MF_CHECK(route->ready());
 
-  route->set_test_forced_queue_idx(0);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_forced_queue_idx(0);
 
-  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(route->test_pool());
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pool());
   gate_fence.reset(1); // Block GPU CP
-  route->set_test_gate_fence(&gate_fence);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_gate_fence(&gate_fence);
 
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
@@ -632,15 +633,15 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   launch_buf.gpu_va = 0;
 
   // 1. Launch with timeout override: GPU is blocked by gate_fence, so launch times out
-  route->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route).set_test_fence_timeout_override(std::chrono::milliseconds(10));
   std::string launch_diag;
   bool ok = route->launch(*module, std::span(&launch_buf, 1), 0xCAFEBABEU,
                           1, 1, 1, 256, 1, 1, launch_diag);
   MF_CHECK(!ok); // Timed out
 
   // 2. Buffer remains pinned and fence is non-zero
-  MF_CHECK(route->test_pin_count(buf.data()) >= 1);
-  auto* launch_fence = route->test_queue_launch_fence(0);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_pin_count(buf.data()) >= 1);
+  auto* launch_fence = metaflux::compute::amd_rdna3::WorkerTestAccess(*route).test_queue_launch_fence(0);
   MF_CHECK(launch_fence != nullptr);
   MF_CHECK(launch_fence->read_value() != 0);
 
@@ -649,7 +650,7 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   route.reset();
 
   // 4. Verify route was deferred and NOT prematurely reclaimed
-  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() >= 1);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess::test_deferred_route_count() >= 1);
 
   // 5. Release gate fence: GPU CP clears barrier and completes the kernel
   gate_fence.reset(0);
@@ -657,12 +658,12 @@ static void test_daemon_teardown_while_gate_blocked_deferred_reclamation() {
   MF_CHECK(launch_fence->read_value() == 0);
 
   // 6. Now that GPU is quiescent, drain deferred reclamation
-  bool drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
+  bool drained = metaflux::compute::amd_rdna3::WorkerTestAccess::drain_deferred_reclamation();
   MF_CHECK(drained);
-  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 0);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess::test_deferred_route_count() == 0);
 
   // 7. Verify subsequent route creation and launch succeeds cleanly
-  auto next_route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
+  auto next_route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(next_route != nullptr);
   MF_CHECK(next_route->ready());
 
@@ -683,20 +684,20 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   std::printf("[TEST 11] Multi-state deferred route reclamation: partial completion, retention of in-flight states, and memory lifetime...\n");
 
   // Route A
-  auto route_a = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
+  auto route_a = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route_a != nullptr && route_a->ready());
-  route_a->set_test_forced_queue_idx(0);
-  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_a(route_a->test_pool());
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_a).set_test_forced_queue_idx(0);
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_a(metaflux::compute::amd_rdna3::WorkerTestAccess(*route_a).test_pool());
   gate_fence_a.reset(1);
-  route_a->set_test_gate_fence(&gate_fence_a);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_a).set_test_gate_fence(&gate_fence_a);
 
   // Route B
-  auto route_b = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
+  auto route_b = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(route_b != nullptr && route_b->ready());
-  route_b->set_test_forced_queue_idx(0);
-  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_b(route_b->test_pool());
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_b).set_test_forced_queue_idx(0);
+  metaflux::backend::amdgpu_rdna3_kfd_direct::KfdFence gate_fence_b(metaflux::compute::amd_rdna3::WorkerTestAccess(*route_b).test_pool());
   gate_fence_b.reset(1);
-  route_b->set_test_gate_fence(&gate_fence_b);
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_b).set_test_gate_fence(&gate_fence_b);
 
   std::string diag;
   metaflux::compiler::Kernel kernel_desc{};
@@ -722,21 +723,21 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   lbuf_b.gpu_va = 0;
 
   // Launch A with timeout override
-  route_a->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_a).set_test_fence_timeout_override(std::chrono::milliseconds(10));
   std::string diag_a;
   bool ok_a = route_a->launch(*module_a, std::span(&lbuf_a, 1), 0xAAAA0001U,
                               1, 1, 1, 256, 1, 1, diag_a);
   MF_CHECK(!ok_a);
 
   // Launch B with timeout override
-  route_b->set_test_fence_timeout_override(std::chrono::milliseconds(10));
+  metaflux::compute::amd_rdna3::WorkerTestAccess(*route_b).set_test_fence_timeout_override(std::chrono::milliseconds(10));
   std::string diag_b;
   bool ok_b = route_b->launch(*module_b, std::span(&lbuf_b, 1), 0xBBBB0001U,
                               1, 1, 1, 256, 1, 1, diag_b);
   MF_CHECK(!ok_b);
 
-  auto* fence_a = route_a->test_queue_launch_fence(0);
-  auto* fence_b = route_b->test_queue_launch_fence(0);
+  auto* fence_a = metaflux::compute::amd_rdna3::WorkerTestAccess(*route_a).test_queue_launch_fence(0);
+  auto* fence_b = metaflux::compute::amd_rdna3::WorkerTestAccess(*route_b).test_queue_launch_fence(0);
   MF_CHECK(fence_a != nullptr && fence_a->read_value() != 0);
   MF_CHECK(fence_b != nullptr && fence_b->read_value() != 0);
 
@@ -745,7 +746,7 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   route_b.reset();
 
   // Both should be deferred
-  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() >= 2);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess::test_deferred_route_count() >= 2);
 
   // Release gate fence A ONLY. Gate fence B remains blocked!
   gate_fence_a.reset(0);
@@ -754,9 +755,9 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   MF_CHECK(fence_b->read_value() != 0);
 
   // Drain deferred reclamation: Route A should drain and reclaim, Route B must remain retained!
-  bool all_drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
+  bool all_drained = metaflux::compute::amd_rdna3::WorkerTestAccess::drain_deferred_reclamation();
   MF_CHECK(!all_drained); // Not all drained because Route B is in-flight
-  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 1);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess::test_deferred_route_count() == 1);
 
   // Route B resources and fence remain valid and non-zero
   MF_CHECK(fence_b->read_value() != 0);
@@ -767,12 +768,12 @@ static void test_daemon_multi_state_deferred_reclamation_and_retention() {
   MF_CHECK(fence_b->read_value() == 0);
 
   // Drain again: now everything should drain cleanly
-  all_drained = metaflux::compute::amd_rdna3::ExecutionRoute::drain_deferred_reclamation();
+  all_drained = metaflux::compute::amd_rdna3::WorkerTestAccess::drain_deferred_reclamation();
   MF_CHECK(all_drained);
-  MF_CHECK(metaflux::compute::amd_rdna3::ExecutionRoute::test_deferred_route_count() == 0);
+  MF_CHECK(metaflux::compute::amd_rdna3::WorkerTestAccess::test_deferred_route_count() == 0);
 
   // Subsequent clean execution
-  auto next_route = std::make_unique<metaflux::compute::amd_rdna3::ExecutionRoute>();
+  auto next_route = metaflux::compute::amd_rdna3::make_test_route();
   MF_CHECK(next_route != nullptr && next_route->ready());
   auto next_module = next_route->prepare(kernel_desc.name, 0, diag);
   MF_CHECK(next_module != nullptr);

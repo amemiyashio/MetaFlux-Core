@@ -19,7 +19,7 @@ def main() -> None:
     required = {
         ("adapters.ggml", "compute.targets.amd.rdna3.dispatch"),
         ("adapters.cuda.driver", "runtime.client-fastpath"),
-        ("adapters.ggml", "runtime.execution"),
+        ("adapters.ggml", "runtime.targets.amd"),
         ("compute.core", "compute.dispatch"),
         ("compiler.core", "contracts.operator"),
         ("compute.targets.amd.rdna3.dispatch", "execution.amd.kfd.bridge"),
@@ -31,15 +31,20 @@ def main() -> None:
         ("execution.amd.kfd.bridge", "execution.amd.kfd.core"),
         ("execution.amd.kfd", "execution.amd.kfd.core"),
         ("compute.targets.amd.rdna3.worker", "execution.amd.kfd"),
-        ("services.metafluxd", "compute.targets.amd.rdna3.worker"),
-        ("services.metafluxd", "execution.vulkan.worker"),
-        ("services.metafluxd", "runtime.execution"),
+        ("services.metafluxd", "runtime.session"),
+        ("runtime.session", "compute.targets.amd.rdna3.worker"),
+        ("runtime.session", "execution.vulkan.worker"),
+        ("runtime.session", "runtime.execution"),
+        ("runtime.targets.amd", "compute.targets.amd.rdna3.dispatch"),
+        ("runtime.targets.amd", "execution.amd.kfd.bridge"),
     }
     assert required <= edges, sorted(required - edges)
     for source, target in edges:
         if source.startswith("execution."):
             assert not target.startswith("runtime."), (source, target)
-            assert not target.startswith("compute.") or target.endswith(".kernels"), (source, target)
+            assert not target.startswith("compute."), (source, target)
+        if source=="services.metafluxd":
+            assert target not in {"compute.targets.amd.rdna3.worker", "execution.vulkan.worker", "runtime.execution"}, (source,target)
         if source.startswith("adapters.cuda."):
             assert not target.startswith(("execution.", "compute.targets.")), (source, target)
     for path in (ROOT / "services/metafluxd/src").glob("*"):
@@ -52,6 +57,21 @@ def main() -> None:
         assert "ggml" not in path.read_text().lower(), path
     bridge = (ROOT / "execution/amd/kfd/bridge/src/bridge.c").read_text()
     assert "mf_kernel_aliases" not in bridge
+    assert "kfd-kernels-blob.h" not in bridge and "g_kfd_kernels" not in bridge
+    public=(ROOT / "contracts/operator/v1/include/metaflux/contracts/operator/compute.h").read_text()
+    assert "WORKER" not in public and "grid[" not in public and "void* module" not in public
+    assert "argument_format" in public
+    worker=(ROOT / "compute/targets/amd/rdna3/worker/include/metaflux/compute/amd/rdna3/worker.hpp").read_text()
+    assert "set_test_" not in worker and "KfdFence" not in worker and "KfdMemoryPool" not in worker
+    assert "global_execution_route" not in worker
+    service=(ROOT / "services/metafluxd/src/server.cpp").read_text()
+    assert "runtime_session_.launch(" in service
+    assert "amd_rdna3::" not in service and "VulkanLaunchBuffer" not in service
+    direct=(ROOT / "compute/targets/amd/rdna3/dispatch/src/target.c").read_text()
+    assert "mf_queue_bind(" not in direct and "mf_kfd_bridge_begin_operation(" not in direct
+    for owner in ("execution/amd/kfd/bridge/src/bridge.c","execution/amd/kfd/src/session.cpp"):
+        text=(ROOT / owner).read_text()
+        assert "mf_kfd_owner_admits(" in text and "mf_kfd_completion_verified(" in text,owner
     provider = (ROOT / "adapters/cuda/driver/src/provider.c").read_text()
     assert "mf_kfd_bridge_" not in provider and "native_symbols.h" not in provider
     queue = (ROOT / "runtime/execution/src/dispatch_queue.c").read_text()
@@ -61,7 +81,7 @@ def main() -> None:
     for path in (ROOT / "compute/targets/amd/rdna3/worker").rglob("*.cpp"):
         text = path.read_text()
         assert "#include <hsa/" not in text and "hsa_amd_memory_lock(" not in text, path
-        assert "mf_compute_invoke(" in text and "mf_runtime_submit(" in text, path
+        assert "mf_compute_invoke_format(" in text and "mf_runtime_submit(" in text, path
     for root in ("execution/amd/kfd/src", "execution/cpu/src"):
         for path in (ROOT / root).glob("*.cpp"):
             assert "register_all_" not in path.read_text(), path
@@ -88,7 +108,7 @@ def main() -> None:
         "-DBUILD_TESTING=ON", "-DMETAFLUX_BUILD_TESTS=ON"]))
     run(repo_nix_command(ROOT, spec, [
         "cmake", "--build", str(build), "--parallel", "2", "--target", "metafluxd",
-        "metaflux_vulkan_worker_test"]))
+        "metaflux_vulkan_worker_test", "metaflux_compute_semantics_test"]))
     optional = graph(build)
     assert "execution.vulkan.worker" in optional
     # This configured route must produce a real result and preserve device/module
@@ -96,7 +116,7 @@ def main() -> None:
     runtime = RepoEnvironmentSpec("vulkan-runtime", context["repo_flake_revision"], "")
     run(repo_nix_command(ROOT, runtime, [
         "ctest", "--test-dir", str(build), "-R",
-        "^metaflux.architecture-integration.vulkan-worker$", "--verbose",
+        "^metaflux.architecture-integration.(vulkan-worker|session-cpu|session-vulkan)$", "--verbose",
         "--output-on-failure", "--no-tests=error"]))
     print("Actual compute/execution/host ownership and Vulkan output/lifetime verified")
 
