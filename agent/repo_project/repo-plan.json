@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-plugin-architecture",
   "repo_initiative": "initiative-plugin-architecture",
   "repo_plan_id": "plan-plugin-architecture",
-  "repo_plan_revision": 689,
+  "repo_plan_revision": 702,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2014,7 +2014,8 @@
         "CMakeLists.txt",
         "tools/check-component-graph.py",
         "agent/repo_engine/repo_admission.py",
-        "agent/repo_tests/"
+        "agent/repo_tests/",
+        "agent/repo_entry/repo_checkctl.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -2112,7 +2113,8 @@
         "CMakeLists.txt",
         "tools/check-component-graph.py",
         "agent/repo_engine/repo_admission.py",
-        "agent/repo_tests/"
+        "agent/repo_tests/",
+        "agent/repo_entry/repo_checkctl.py"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",

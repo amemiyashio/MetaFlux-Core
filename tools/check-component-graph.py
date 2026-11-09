@@ -33,6 +33,9 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     "runtime-host": {"compute-core", "compute-dispatch", "execution-host", "runtime-execution"},
     "runtime-session": {"backend-plugin-api", "shared-device-layout", "compiler-core",
                         "runtime-execution", "compute-worker", "execution-worker", "backend-runtime", "backend-compiler"},
+    "runtime-assembly": {"runtime-session", "runtime-execution", "compiler-core",
+                         "compute-worker", "execution-worker", "backend-runtime", "backend-compiler"},
+    "runtime-plugin-loader": {"backend-plugin-api"},
     "compute-core": {"operator-contract", "backend-plugin-api"},
     "operator-core": {"operator-contract", "shared-device-layout", "compute-core"},
     # Application-side plugins (C17 closure).
@@ -71,6 +74,7 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     # neither dependency permits an application-side edge back to the daemon.
     "daemon": {
         "runtime-session",
+        "runtime-assembly",
         "compute-worker",
         "execution-worker",
         "compute-kernels",
@@ -86,8 +90,7 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
         "operator-core",
         "operator-target",
     },
-    # Transport halves (decision-0010). No transport code exists yet; the rows freeze
-    # the rules the first implementation must satisfy.
+    # Transport halves (decision-0010) retain independent client/worker closures.
     "transport-client": {"client-protocol", "client-fastpath"},
     "transport-worker": {"runtime-core", "compiler-core", "backend-plugin-api"},
 }

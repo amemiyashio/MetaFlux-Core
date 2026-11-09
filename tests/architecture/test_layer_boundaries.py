@@ -32,14 +32,20 @@ def main() -> None:
         ("execution.amd.kfd", "execution.amd.kfd.core"),
         ("compute.targets.amd.rdna3.worker", "execution.amd.kfd"),
         ("services.metafluxd", "runtime.session"),
-        ("runtime.session", "compute.targets.amd.rdna3.worker"),
-        ("runtime.session", "execution.vulkan.worker"),
-        ("runtime.session", "runtime.execution"),
+        ("runtime.assembly", "compute.targets.amd.rdna3.worker"),
+        ("runtime.assembly", "runtime.execution"),
+        ("runtime.assembly", "runtime.session"),
+        ("services.metafluxd", "runtime.assembly"),
+        ("runtime.plugin-loader", "contracts.backend-plugin-api"),
         ("runtime.targets.amd", "compute.targets.amd.rdna3.dispatch"),
         ("runtime.targets.amd", "execution.amd.kfd.bridge"),
     }
     assert required <= edges, sorted(required - edges)
     for source, target in edges:
+        if source == "runtime.session":
+            assert target in {"contracts.backend-plugin-api", "contracts.shared-device-layout"}, (source,target)
+        if source == "runtime.plugin-loader":
+            assert target == "contracts.backend-plugin-api", (source,target)
         if source.startswith("execution."):
             assert not target.startswith("runtime."), (source, target)
             assert not target.startswith("compute."), (source, target)
@@ -64,7 +70,13 @@ def main() -> None:
     worker=(ROOT / "compute/targets/amd/rdna3/worker/include/metaflux/compute/amd/rdna3/worker.hpp").read_text()
     assert "set_test_" not in worker and "KfdFence" not in worker and "KfdMemoryPool" not in worker
     assert "global_execution_route" not in worker
+    session=(ROOT / "runtime/session/src/session.cpp").read_text()
+    assert "candidate.call->launch(request)" in session
+    for forbidden in ("amd_rdna3", "vulkan", "METAFLUX_RUNTIME_AMD", "getenv(", "recognize_compute"):
+        assert forbidden not in session, forbidden
     service=(ROOT / "services/metafluxd/src/server.cpp").read_text()
+    assert "runtime::make_default_registry()" in service
+
     assert "runtime_session_.launch(" in service
     assert "amd_rdna3::" not in service and "VulkanLaunchBuffer" not in service
     direct=(ROOT / "compute/targets/amd/rdna3/dispatch/src/target.c").read_text()
@@ -111,6 +123,8 @@ def main() -> None:
         "metaflux_vulkan_worker_test", "metaflux_compute_semantics_test"]))
     optional = graph(build)
     assert "execution.vulkan.worker" in optional
+    optional_edges=json.loads((build / "metaflux-component-graph.json").read_text())["edges"]
+    assert ["runtime.assembly","execution.vulkan.worker"] in optional_edges
     # This configured route must produce a real result and preserve device/module
     # ownership after the callers release them. Absence or skips fail this gate.
     runtime = RepoEnvironmentSpec("vulkan-runtime", context["repo_flake_revision"], "")
