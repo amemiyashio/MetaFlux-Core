@@ -40,6 +40,8 @@ if(METAFLUX_BUILD_DAEMON)
   add_subdirectory(session)
 endif()
 
-if(METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
+# The C17 host also supplies opaque code to the standalone provider bridge
+# regression. Provider libraries themselves keep their client-only link closure.
+if(METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND OR METAFLUX_BUILD_CUDA_DRIVER_PROVIDER)
   add_subdirectory(targets/amd)
 endif()
