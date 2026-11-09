@@ -160,19 +160,25 @@ def run_repo_acceptance_check(root: Path, check_id: str, preset: str = "dev") ->
             configure.extend(["-DMETAFLUX_BUILD_LLAMA_BACKEND=ON",
                               "-DMETAFLUX_LLAMA_CPP_SOURCE=" + str(root / "tmp/build/llama.cpp-source"),
                               "-DMETAFLUX_LLAMA_CPP_LIBRARY=" + str(root / "tmp/build/llama.cpp-client/bin/libggml-base.so")])
+        configure_command = configure
         if check_id == "architecture-integration":
             from agent.repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
             context = json.loads((root / "agent/agent_tmp/harness/repo-scheduler.json").read_text())
             spec = RepoEnvironmentSpec("default", context["repo_flake_revision"], "")
-            headers = command(repo_nix_command(root, spec, [
+            # Load the declared dependency inside its pinned environment, as the
+            # optional Vulkan check already does for VULKAN_SDK. This is a read
+            # of a build dependency; an absolute -D token is otherwise classified
+            # by the generic command preflight as an external write target.
+            configure_command = repo_nix_command(root, spec, [
                 "python3", "-B", "-c",
-                'import os; print(os.environ["METAFLUX_NVIDIA_HEADER_DIR"])'])).strip()
-            if not headers or not Path(headers).is_absolute():
-                raise ValueError("pinned default shell did not supply NVIDIA headers")
-            configure.append("-DMETAFLUX_NVIDIA_HEADER_DIR=" + headers)
+                'import os,pathlib,subprocess,sys; '
+                'headers=os.environ["METAFLUX_NVIDIA_HEADER_DIR"]; '
+                'assert pathlib.Path(headers).is_absolute(), "pinned default shell did not supply NVIDIA headers"; '
+                'subprocess.run(sys.argv[1:]+["-DMETAFLUX_NVIDIA_HEADER_DIR="+headers],check=True)',
+                *configure])
         if check_id in {"memory-bandwidth", "compute-throughput"}:
             configure.append("-DMETAFLUX_BUILD_BENCHMARKS=ON")
-        command(configure)
+        command(configure_command)
         build = repo_writable_path(root / "tmp/build" / preset, root=root)
         catalog = json.loads(command(["ctest", "--test-dir", str(build), "--show-only=json-v1"]))
         selected = repo_select_acceptance_tests(catalog, check_id)

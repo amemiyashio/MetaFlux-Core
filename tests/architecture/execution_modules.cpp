@@ -41,9 +41,10 @@ int main() {
   assert(!retained.expired());
   assert(mf_runtime_wait(&context,1,1000000)==MF_BACKEND_TIMEOUT);
   for (auto value:output) assert(value==0);
+  launch.reset();
+  // The launch frame holds the slot mutex; inspect it only after releasing that frame.
   auto* completion=session->test_queue_launch_fence(0);
   assert(completion);
-  launch.reset();
   const auto before=execution::Session::test_deferred_route_count();
   session.reset();
   assert(execution::Session::test_deferred_route_count()==before+1 && !retained.expired());

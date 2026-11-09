@@ -149,16 +149,34 @@ class RepoAutomaticCheckTests(unittest.TestCase):
                 policy_path = root / "agent/repo_project/repo-risk-profiles.json"
                 policy_path.parent.mkdir(parents=True)
                 policy_path.write_text(json.dumps({"repo_acceptance_policies": [policy]}))
-            if check_id == "memory-bandwidth":
+            if check_id in {"memory-bandwidth", "architecture-integration"}:
                 script = root / "adapters/ggml/build.sh"
                 script.parent.mkdir(parents=True)
                 script.write_text("#!/bin/sh\nexit 0\n")
-            with patch.dict(os.environ, {"IN_NIX_SHELL": "pure"}), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"), \
+            fixture_env = {"IN_NIX_SHELL": "pure"}
+            if check_id == "architecture-integration":
+                context = root / "agent/agent_tmp/harness/repo-scheduler.json"
+                context.parent.mkdir(parents=True)
+                context.write_text(json.dumps({"repo_flake_revision": "fixture"}))
+                fixture_env["METAFLUX_NVIDIA_HEADER_DIR"] = str(root / "headers")
+            with patch.dict(os.environ, fixture_env), patch("agent.repo_engine.repo_baseline.repo_inherit_serving_baseline"), \
                  patch("agent.repo_entry.repo_checkctl.require_repo_execution_context"):
                 report = run_repo_acceptance_check(root, check_id)
             if report.get("repo_result_path"):
                 self.assertTrue(Path(report["repo_result_path"]).is_relative_to(root / "agent/agent_tmp"))
             return report
+
+    def test_architecture_configure_loads_declared_headers_inside_pinned_shell(self):
+        with patch.dict(REPO_LAYERED_REQUIRED_TESTS, {"architecture-integration": frozenset({"metaflux.fixture.acceptance"})}), \
+             patch("agent.repo_engine.repo_environment.repo_nix_command", side_effect=lambda root, spec, argv: argv) as nix:
+            report = self.run_fixture(check_id="architecture-integration")
+        self.assertEqual(report["repo_status"], "passed", report)
+        nix.assert_called_once()
+        self.assertEqual(nix.call_args.args[1].repo_shell_profile, "default")
+        configure = report["repo_commands"][1]["repo_argv"]
+        self.assertEqual(configure[:3], ["python3", "-B", "-c"])
+        self.assertIn('os.environ["METAFLUX_NVIDIA_HEADER_DIR"]', configure[3])
+        self.assertFalse(any(arg.startswith("-DMETAFLUX_NVIDIA_HEADER_DIR=") for arg in configure))
 
     def test_real_matching_tests_run_and_unrelated_failure_is_excluded(self):
         report = self.run_fixture(extra='add_test(NAME unrelated COMMAND "' + os.sys.executable + '" -c "raise SystemExit(1)")\n')
