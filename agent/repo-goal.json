@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Measure resident inference and saturation, repair the observed empty-tensor graph failure at microbatch boundaries, and verify previously failing long prompts and concurrent requests. Preserve original measurements, all failures, frozen kernels and retained performance goals; deliver a tested minimal adapter fix, regression coverage and an evidence-linked report.",
+  "repo_objective": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,34 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-resident-saturation",
-    "repo_label": "Resident inference and bottleneck measurements",
+    "repo_id": "initiative-hardware-utilization",
+    "repo_label": "Measured hardware utilization improvements",
     "repo_status": "active",
-    "repo_objective": "Measure resident inference and saturation, repair the observed empty-tensor graph failure at microbatch boundaries, and verify previously failing long prompts and concurrent requests. Preserve original measurements, all failures, frozen kernels and retained performance goals; deliver a tested minimal adapter fix, regression coverage and an evidence-linked report.",
+    "repo_objective": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-resident-saturation-0001"
+      "work-item-hardware-utilization-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-hardware-utilization-0001",
+      "repo_initiative": "initiative-hardware-utilization",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_acceptance": [
+        "Scoped queue lifetime, error and generation tests pass; mathematical parity includes small batches and tile boundaries.",
+        "Host submit, completion waiting and actual host copies are measured separately without calling them hardware occupancy.",
+        "Paired real-model measurements demonstrate retained optimization; thread and polling sweep produces a reproducible configuration.",
+        "Raw failures, prior acceptance goals and source/binary identities remain available; measured limits are documented."
+      ]
+    },
+    {
       "repo_id": "work-item-resident-saturation-0001",
       "repo_initiative": "initiative-resident-saturation",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure resident inference and saturation, repair the observed empty-tensor graph failure at microbatch boundaries, and verify previously failing long prompts and concurrent requests. Preserve original measurements, all failures, frozen kernels and retained performance goals; deliver a tested minimal adapter fix, regression coverage and an evidence-linked report.",
       "repo_acceptance": [
         "Resident CPU/MetaFlux first-token, per-request and aggregate throughput measured with exact workload and cache settings.",
