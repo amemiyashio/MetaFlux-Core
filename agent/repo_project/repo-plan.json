@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-architecture-convergence",
-  "repo_initiative": "initiative-architecture-convergence",
-  "repo_plan_id": "plan-architecture-convergence",
-  "repo_plan_revision": 670,
+  "repo_active_root_task_id": "goal-plugin-architecture",
+  "repo_initiative": "initiative-plugin-architecture",
+  "repo_plan_id": "plan-plugin-architecture",
+  "repo_plan_revision": 689,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1817,7 +1817,7 @@
         "agent/repo_project/repo-readme.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Converge runtime sessions, compute semantics and execution ownership"
     },
@@ -1919,10 +1919,206 @@
         "agent/repo_project/repo-readme.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Converge real direct and worker architecture paths"
+    },
+    {
+      "repo_acceptance": [
+        "check:module-layout",
+        "check:execution-sharing",
+        "check:compute-routing",
+        "check:architecture-integration"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "module-layout",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "module-layout",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "execution-sharing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "execution-sharing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-routing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "compute-routing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "architecture-integration",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "architecture-integration",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence.",
+      "repo_id": "goal-plugin-architecture",
+      "repo_outcome": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "runtime/",
+        "contracts/",
+        "services/",
+        "compute/",
+        "execution/",
+        "adapters/",
+        "compiler/",
+        "transports/",
+        "docs/",
+        "README.md",
+        "tests/",
+        "cmake/",
+        "CMakeLists.txt",
+        "tools/check-component-graph.py",
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_tests/"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Complete responsibility-based plugin architecture"
+    },
+    {
+      "repo_acceptance": [
+        "check:module-layout",
+        "check:execution-sharing",
+        "check:compute-routing",
+        "check:architecture-integration"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "module-layout",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "module-layout",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "execution-sharing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "execution-sharing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "compute-routing",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "compute-routing",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "agent/repo_entry/repo_checkctl.py",
+            "--repo-check-id",
+            "architecture-integration",
+            "--repo-preset",
+            "dev"
+          ],
+          "repo_id": "architecture-integration",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence. Implement registry/capability matching and prepared-call ownership in production, migrate native service composition into a separate assembly component, preserve CPU callback/cache ownership and direct AMD host. Provide explicit static/dynamic backend loading with validated API and pinned library/instance lifetime, tested using an independent fixture. Strengthen component graph restrictions and runtime regression coverage for selection, foreign sessions, cancellation, failure without retry, duplicate/invalid registration, retained prepared owners and version rejection. Keep mathematical kernels unchanged. Document actual assembly, deployment, resource ownership and extension maturity. Batch reviewed acceptance changes into one full self-check and exact-report review before formal checks, then integrate and deliver locally. Retain historical tasks and performance failure budgets.",
+      "repo_id": "task-plugin-architecture",
+      "repo_outcome": "Target-independent runtime session, explicit host composition and versioned plugin loading with verified lifetime and unchanged supported execution.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-plugin-architecture",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "cross-component",
+      "repo_scope": [
+        "runtime/",
+        "contracts/",
+        "services/",
+        "compute/",
+        "execution/",
+        "adapters/",
+        "compiler/",
+        "transports/",
+        "docs/",
+        "README.md",
+        "tests/",
+        "cmake/",
+        "CMakeLists.txt",
+        "tools/check-component-graph.py",
+        "agent/repo_engine/repo_admission.py",
+        "agent/repo_tests/"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Separate session core, capabilities and host assembly"
     }
   ],
-  "repo_work_item": "work-item-architecture-convergence-0001"
+  "repo_work_item": "work-item-plugin-architecture-0001"
 }

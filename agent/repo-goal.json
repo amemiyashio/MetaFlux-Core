@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Converge the implemented MetaFlux architecture around one runtime session entry, mathematical compute requests and opaque executable artifacts. Centralize backend routing and launch normalization in runtime, keep services as hosts, remove host deployment details from compute contracts, decouple KFD execution from mathematical kernel bundles, and consolidate independent C17/C++ execution-context lifetime rules. Preserve supported ABI, math, generic CPU interpreter/JIT/AOT, optional Vulkan and direct/worker resource ownership. Retain all previous delivered architecture and serving contracts, failures, raw evidence and retained worktrees.",
+  "repo_objective": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,35 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-architecture-convergence",
-    "repo_label": "Runtime and execution architecture convergence",
+    "repo_id": "initiative-plugin-architecture",
+    "repo_label": "Responsibility-based plugin architecture",
     "repo_status": "active",
-    "repo_objective": "Converge the implemented MetaFlux architecture around one runtime session entry, mathematical compute requests and opaque executable artifacts. Centralize backend routing and launch normalization in runtime, keep services as hosts, remove host deployment details from compute contracts, decouple KFD execution from mathematical kernel bundles, and consolidate independent C17/C++ execution-context lifetime rules. Preserve supported ABI, math, generic CPU interpreter/JIT/AOT, optional Vulkan and direct/worker resource ownership. Retain all previous delivered architecture and serving contracts, failures, raw evidence and retained worktrees.",
+    "repo_objective": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-architecture-convergence-0001"
+      "work-item-plugin-architecture-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-plugin-architecture-0001",
+      "repo_initiative": "initiative-plugin-architecture",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Complete responsibility-based plugin architecture: keep session orchestration independent of target implementations, move native composition to host assembly, inject capability providers, retain executable owners for prepared calls, and load explicit backend plugins through the existing versioned C ABI. Preserve adapter ABI, C17 direct closure, compiler/math ownership, execution resources, transport/service boundaries and all previous task evidence.",
+      "repo_acceptance": [
+        "Session orchestration links only neutral contracts and supports injected capability providers.",
+        "Hosts explicitly assemble native CPU/AMD/Vulkan capabilities; prepared calls preserve provider/resource ownership.",
+        "Existing versioned C ABI supports explicit static/dynamic backend loading and validated lifecycle.",
+        "Supported application ABI, math, CPU/Vulkan/native paths and C17 closure pass the registered regressions.",
+        "All prior tasks, failure evidence and frozen mathematical kernels remain retained."
+      ]
+    },
+    {
       "repo_id": "work-item-architecture-convergence-0001",
       "repo_initiative": "initiative-architecture-convergence",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Runtime owns session orchestration; compute exposes mathematical requests; execution owns opaque code and independent resource contexts with shared lifecycle rules.",
       "repo_acceptance": [
         "Services use the common runtime session launch interface and direct compute contexts are assembled by runtime.",
