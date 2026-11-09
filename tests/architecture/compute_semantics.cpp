@@ -15,6 +15,9 @@
 #endif
 #ifdef METAFLUX_TEST_RUNTIME_SESSION
 #include "metaflux/runtime/session.hpp"
+#ifdef METAFLUX_TEST_RUNTIME_ASSEMBLY
+#include "metaflux/runtime/assembly.hpp"
+#endif
 #endif
 #include <cstdlib>
 #include <array>
@@ -118,7 +121,11 @@ int main(int argc,char** argv) {
     else setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION","1",1);
     setenv("METAFLUX_VULKAN_EXECUTION",cpu ? "0" : "1",1);
     unsigned cpu_calls=0;
+#ifdef METAFLUX_TEST_RUNTIME_ASSEMBLY
+    rt::Session session(rt::make_default_registry()),other(rt::make_default_registry());
+#else
     rt::Session session,other;
+#endif
     auto module=session.prepare(*parsed.kernel,0,{&cpu_calls,cpu_add,"test-cpu",true});
     assert(module);
     const auto expected=cpu ? rt::BackendKind::Cpu :

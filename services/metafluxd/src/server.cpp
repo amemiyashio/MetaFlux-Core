@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "execution.hpp"
 #include "metaflux/runtime/session.hpp"
+#include "metaflux/runtime/assembly.hpp"
 
 #include "metaflux/backend/cpu.h"
 #include "metaflux/client/fastpath.h"
@@ -1377,7 +1378,7 @@ struct Object final {
   ArtifactSourceRange artifact_source{};
   std::vector<std::uint8_t> owned_bytes;
   PayloadMapping mapped_bytes;
-  std::unique_ptr<PreparedModule> prepared_module;
+  std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
 #if METAFLUX_DAEMON_CDEV_BACKEND
@@ -1580,7 +1581,7 @@ private:
   ucred credentials_{};
   mf_registry_view_id_v1 view_id_{};
   std::shared_ptr<CpuExecutionEngine> execution_;
-  runtime::Session runtime_session_;
+  runtime::Session runtime_session_{runtime::make_default_registry()};
   BackendKind backend_kind_ = BackendKind::Cpu;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   const mf_backend_api_v1* cdev_backend_api_ = nullptr;
@@ -3229,7 +3230,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
     module_object->kernel_operation=artifact->kernel_operation;
     runtime::CpuKernel cpu{module_object->prepared_module.get(),launch_cpu_artifact,
         module_object->prepared_module->executor_name(),
-        module_object->prepared_module->accesses_global_memory()};
+        module_object->prepared_module->accesses_global_memory(),module_object->prepared_module};
     module_object->runtime_kernel=runtime_session_.prepare(*parsed.kernel,module_object->kernel_operation,cpu);
     if (!module_object->runtime_kernel) return MF_SHARED_SYSTEM_ERROR;
     backend_kind_=module_object->runtime_kernel->preferred_backend();

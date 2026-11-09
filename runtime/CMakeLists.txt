@@ -36,8 +36,9 @@ if(METAFLUX_BUILD_RUNTIME_CORE OR METAFLUX_BUILD_CLIENT_FASTPATH)
   )
 endif()
 
-if(METAFLUX_BUILD_DAEMON)
+if(METAFLUX_BUILD_RUNTIME_CORE OR METAFLUX_BUILD_DAEMON)
   add_subdirectory(session)
+  add_subdirectory(assembly)
 endif()
 
 # The C17 host also supplies opaque code to the standalone provider bridge

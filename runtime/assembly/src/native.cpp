@@ -1,0 +1,172 @@
+#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/runtime/assembly.hpp"
+#include "metaflux/runtime/execution.h"
+#if METAFLUX_RUNTIME_AMD
+#include "metaflux/compiler/compute.hpp"
+#include "metaflux/compute/amd/rdna3/worker.hpp"
+#include "metaflux/execution/amd/kfd/session.hpp"
+#endif
+#if METAFLUX_RUNTIME_VULKAN
+#include "metaflux/backend/vulkan_lowering.hpp"
+#include "metaflux/backend/vulkan_worker.hpp"
+#endif
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+namespace metaflux::runtime {
+namespace {
+#if METAFLUX_RUNTIME_AMD
+class AmdCall final : public PreparedCall {
+  std::shared_ptr<compute::amd_rdna3::ExecutionRoute> route_;
+  std::unique_ptr<compute::amd_rdna3::KernelModule> module_;
+  std::optional<mf_compute_semantic_v1> semantic_;
+
+public:
+  AmdCall(std::shared_ptr<compute::amd_rdna3::ExecutionRoute> route,
+          std::unique_ptr<compute::amd_rdna3::KernelModule> module,
+          std::optional<mf_compute_semantic_v1> semantic)
+      : route_(std::move(route)), module_(std::move(module)), semantic_(semantic) {}
+  BackendKind backend() const noexcept override { return BackendKind::AmdgpuRdna3KfdDirect; }
+  bool supports(const LaunchRequest& request) const noexcept override {
+    const auto d = request.dimensions;
+    const std::uint32_t grid[3] = {d.grid_x, d.grid_y, 1}, block[3] = {d.block_x, d.block_y, 1};
+    return request.native_compatible && (!semantic_ || mf_compute_semantic_launch_compatible(
+                                                           &*semantic_, request.buffers.data(),
+                                                           request.buffers.size(), grid, block));
+  }
+  LaunchResult launch(const LaunchRequest& request) override {
+    LaunchResult result;
+    result.backend = backend();
+    result.executor_name = "amd-native";
+    const auto d = request.dimensions;
+    result.status = route_->launch(*module_, request.buffers, request.element_count, d.grid_x,
+                                   d.grid_y, 1, d.block_x, d.block_y, 1, result.diagnostic)
+                        ? MF_SHARED_SUCCESS
+                        : MF_SHARED_DEVICE_LOST;
+    result.memory_active = result.ok();
+    return result;
+  }
+};
+class AmdProvider final : public Provider {
+  std::shared_ptr<compute::amd_rdna3::ExecutionRoute> route_;
+
+public:
+  ProviderDescriptor descriptor() const override {
+    return {"amd-rdna3", provider_interface_version, Program | MathematicalOperation};
+  }
+  std::unique_ptr<PreparedCall> prepare(const PrepareRequest& request) override {
+    if (!route_) {
+      const char* enabled = std::getenv("METAFLUX_AMDGPU_NATIVE_EXECUTION");
+      if (enabled && (enabled[0] == '0' || enabled[0] == 'N' || enabled[0] == 'n'))
+        return {};
+      auto owner = std::make_shared<execution::amd_kfd::Session>();
+      if (!owner->ready())
+        return {};
+      route_ = std::make_shared<compute::amd_rdna3::ExecutionRoute>(std::move(owner));
+    }
+    std::string diagnostic;
+    std::optional<mf_compute_semantic_v1> semantic;
+    std::unique_ptr<compute::amd_rdna3::KernelModule> module;
+    if (request.operation)
+      module = route_->prepare(request.program.name, request.operation, diagnostic);
+    else {
+      semantic = compiler::recognize_compute(request.program);
+      if (semantic)
+        module = route_->prepare(*semantic, diagnostic);
+    }
+    if (!module)
+      return {};
+    return std::make_unique<AmdCall>(route_, std::move(module), semantic);
+  }
+};
+#endif
+#if METAFLUX_RUNTIME_VULKAN
+class VulkanCall final : public PreparedCall {
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
+  std::unique_ptr<backend::vulkan::VulkanKernelModule> module_;
+
+public:
+  VulkanCall(std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route,
+             std::unique_ptr<backend::vulkan::VulkanKernelModule> module)
+      : route_(std::move(route)), module_(std::move(module)) {}
+  BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
+  bool supports(const LaunchRequest& request) const noexcept override {
+    return request.native_compatible;
+  }
+  LaunchResult launch(const LaunchRequest& request) override {
+    LaunchResult result;
+    result.backend = backend();
+    result.executor_name = "vulkan-native";
+    auto frame =
+        route_->prepare_launch(*module_, request.buffers, request.element_count, result.diagnostic);
+    mf_runtime_execution execution{};
+    const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
+    const auto launch = frame ? frame->request() : mf_backend_launch_v1{};
+    const bool completed =
+        frame && mf_runtime_execution_bind(&execution, &binding) == MF_BACKEND_SUCCESS &&
+        mf_runtime_submit(&execution, &launch, frame->event()) == MF_BACKEND_SUCCESS &&
+        mf_runtime_wait(&execution, frame->event(), UINT64_C(10000000000)) == MF_BACKEND_SUCCESS &&
+        frame->complete(result.diagnostic);
+    result.status = completed ? MF_SHARED_SUCCESS : MF_SHARED_DEVICE_LOST;
+    result.memory_active = completed;
+    return result;
+  }
+};
+class VulkanProvider final : public Provider {
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
+
+public:
+  ProviderDescriptor descriptor() const override {
+    return {"vulkan", provider_interface_version, Program | MathematicalOperation};
+  }
+  std::unique_ptr<PreparedCall> prepare(const PrepareRequest& request) override {
+    if (!route_)
+      route_ = backend::vulkan::create_vulkan_execution_route();
+    if (!route_)
+      return {};
+    backend::vulkan::SpirvLoweredModule lowered;
+    const auto status =
+        backend::vulkan::lower_kernel(request.program, route_->profile(), {128, 1, 1}, &lowered);
+    if (status.status != backend::vulkan::LoweringStatus::success)
+      return {};
+    backend::vulkan::VulkanProgram program{std::move(lowered.entry_point), lowered.requirements,
+                                           std::move(lowered.reflection),
+                                           std::move(lowered.spirv_binary)};
+    std::string diagnostic;
+    auto module = route_->prepare(program, diagnostic);
+    if (!module)
+      return {};
+    return std::make_unique<VulkanCall>(route_, std::move(module));
+  }
+};
+#endif
+} // namespace
+std::shared_ptr<Provider> make_amd_provider() {
+#if METAFLUX_RUNTIME_AMD
+  return std::make_shared<AmdProvider>();
+#else
+  return {};
+#endif
+}
+std::shared_ptr<Provider> make_vulkan_provider() {
+#if METAFLUX_RUNTIME_VULKAN
+  return std::make_shared<VulkanProvider>();
+#else
+  return {};
+#endif
+}
+ProviderRegistry make_default_registry() {
+  ProviderRegistry registry;
+  std::string diagnostic;
+  auto add = [&](std::shared_ptr<Provider> provider) {
+    if (!registry.add(std::move(provider), diagnostic))
+      throw std::logic_error(diagnostic);
+  };
+  if (auto amd = make_amd_provider())
+    add(std::move(amd));
+  if (auto vulkan = make_vulkan_provider())
+    add(std::move(vulkan));
+  add(make_cpu_provider());
+  return registry;
+}
+} // namespace metaflux::runtime

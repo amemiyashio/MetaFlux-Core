@@ -1,111 +1,123 @@
-# 模块分层与职责命名
+# 职责架构与插件装配
 
-本文描述当前源码的职责和调用关系。收敛改动的正式验收及集成状态以 `agent/repo-goal.json` 和任务生命周期为准。
+本文描述源码的职责、装配与生命周期。正式验收及集成状态以 `agent/repo-goal.json` 和任务生命周期为准。
 
-## 四层主链与三个侧面
+## 总体结构
 
-八个顶层目录不是八层。主调用链分成四层，编译和算子计算处于同一层；共享契约、请求通道和进程宿主从侧面支撑它。
-
-| 层次 | 模块 | 唯一责任 |
-| --- | --- | --- |
-| 应用入口 | `adapters` | CUDA/cuBLAS/NVML/ggml ABI、对象、张量与参数转换 |
-| 执行协调 | `runtime` | 后端准备、参数统一、路线选择、generation 绑定、提交与等待 |
-| 计算实现 | `compiler`、`compute` | compiler 处理通用 kernel；compute 决定数学算法、布局、打包、分块和融合 |
-| 设备机制 | `execution` | 设备、映射、代码对象、队列、事件、完成证明和回收 |
-| 共享定义 | `contracts` | ABI、协议、共享布局和数学请求，不持有设备资源 |
-| 请求通道 | `transports` | 连接、映射、通知及请求/完成传送 |
-| 进程宿主 | `services` | 协议验证、权限、注册、编译策略、缓存和进程生命周期 |
-
-Linux 内核模块另由 `linux-kernel-drivers` 和 Kbuild 管理。
-
-## 逻辑架构
+应用适配、运行协调、编译/数学实现、设备执行构成职责层次。
+contracts 定义边界，transports 提供连接，services 承载管理策略。
+这些模块不是一条必须逐层经过的串行流水线。
 
 ```mermaid
 flowchart TB
-  A[adapters · 应用语义与 ABI] --> R[runtime · 执行协调]
-  R -->|通用 kernel| C[compiler · IR 与目标产物]
-  R -->|数学请求| M[compute · 算法、布局与数学 kernel]
-  C -->|证明出的数学语义| M
-  C -->|可执行产物| R
-  M --> Q[runtime/execution · binding / submit / wait]
-  R -->|GPU 产物、复制与同步| Q
-  R -->|已准备 CPU artifact| E
-  Q --> E[execution · 资源、队列、完成与回收]
-  S[services · 进程宿主与策略] -.承载.-> R
-  T[transports · 请求与完成通道] -.接入.-> S
-  K[contracts · 共享 ABI 与记录] -.定义边界.-> R
-  K -.定义边界.-> C
-  K -.定义边界.-> M
+  A[应用] --> AD[adapters · API 与对象转换]
+  AD --> L[进程内宿主]
+  AD --> CL[runtime/client]
+  CL --> T[transports] --> S[services · 权限、对象与缓存策略]
+  L --> R[runtime/session · 会话与调用协调]
+  S --> R
+  H[runtime/assembly · 显式宿主装配] -.注入 ProviderRegistry.-> R
+  H -.组合.-> C[compiler · IR 与代码生成]
+  H -.组合.-> M[compute · 算法与数学内核]
+  H -.创建独立 owner.-> E[execution · 设备、内存、队列与回收]
+  R -->|准备与能力匹配| P[Provider / PreparedCall]
+  P --> C
+  P --> M
+  P --> Q[runtime/execution · 中立绑定、提交与等待]
+  M --> Q
+  Q --> E
+  P -->|CPU artifact| E
+  K[contracts · ABI、操作记录与协议] -.定义边界.-> R
   K -.定义边界.-> E
 ```
 
-箭头表达请求和产物流向。链接依赖进一步区分宿主装配与中立提交库：`runtime/session` 可以组合具体实现，`runtime/execution` 只依赖 backend 契约。execution 不反向链接 runtime 或数学 compute。
+箭头描述调用和产物关系。链接依赖单独验证：
+`RuntimeSession` 仅依赖 BackendPluginApi 和 SharedDeviceLayout；
+具体 compiler/compute/execution 依赖由 `RuntimeAssembly` 承担。
+execution 不反向链接 runtime 或 compute。
 
-## 两种部署
+## 模块与源码位置
 
-```mermaid
-flowchart LR
-  subgraph P[应用进程 · C17 闭包]
-    GG[llama.cpp / ggml] --> GA[ggml adapter]
-    GA --> RH[runtime/targets/amd · 上下文与代码包装配]
-    RH --> CM[compute · RDNA3 数学实现]
-    CM --> RQ[runtime/execution]
-    RQ --> CE[execution · C17 KFD owner]
-    CA[CUDA / cuBLAS adapter] --> CQ[客户端队列]
-  end
-  CQ --> TR[transport]
-  subgraph D[服务进程]
-    TR --> H[metafluxd · 协议、权限与编译缓存策略]
-    H --> RS[runtime/session · 统一 launch]
-    RS --> MC[compute · 已知数学实现]
-    RS --> GE[CPU / Vulkan 通用产物执行]
-    MC --> WQ[runtime/execution]
-    WQ --> KE[execution · 独立 KFD session]
-  end
-  CE --> GPU[GPU / OS]
-  KE --> GPU
-  GE --> GPU
+| 模块 | 内部内容 | 边界 |
+| --- | --- | --- |
+| adapters | CUDA/cuBLAS/NVML、ggml API、张量与参数转换 | 不拥有服务端设备队列 |
+| runtime/core | 对象注册、协议中立生命周期与恢复机制 | 不识别数学内核 |
+| runtime/session | ProviderRegistry 快照、Kernel、Session、参数视图与结果 | 不包含 AMD/Vulkan 类型、环境探测或编译实现 |
+| runtime/assembly | 默认原生 Provider 装配、独立设备 owner、backend 动态库加载 | 宿主显式调用；无全局设备注册器 |
+| runtime/targets/amd | 进程内 C17 上下文和代码包装配 | 保留轻量应用依赖闭包 |
+| runtime/execution | C17 binding、generation、submit/wait、图队列协调 | 不调用 KFD 特有接口 |
+| compiler | PTX、Kernel IR、验证、已证明语义、CPU/SPIR-V 代码生成 | 交付产物，不持有设备队列 |
+| compute | 操作分派、算法、布局、打包、融合和目标数学内核 | 使用注入的 execution owner |
+| execution | CPU、AMD KFD/HSA、Vulkan 的资源、队列、事件与回收 | 接收不透明代码产物 |
+| contracts | backend C ABI、数学记录、参数视图、协议与 Linux UAPI | 不创建设备或插件实例 |
+| transports | memfd、cdev、vfio-user 的连接、映射和通知 | 不决定数学实现 |
+| services | 客户端对象、权限、配额、CPU 编译/缓存和进程策略 | 使用装配入口与统一 Session，不分支启动 GPU |
+| linux-kernel-drivers | cdev、PCI、vroot | 独立 Kbuild；不承担数学计算 |
+
+模块内部各职责按代码规模组织，不要求每个概念对应新目录。
+cuBLAS/NVML 继续位于 adapters/cuda 生态内；不建立集中容纳所有实现的 plugins 根目录。
+
+## 实例、调用与资源
+
+1. 宿主创建 ProviderRegistry，注册顺序就是显式优先级。默认装配顺序保持 AMD、Vulkan、CPU。
+2. Session 对注册表取快照。后续注册不改变现有会话；提供者状态由宿主决定是否共享。
+3. prepare 根据 Program/MathematicalOperation 能力筛选提供者。准备得到的候选都属于本次 Kernel。
+4. launch 一次规范化标量/缓冲视图，按顺序调用 supports；只有首个支持当前参数的候选执行。
+5. 一旦进入候选 launch，错误直接返回，不再执行下一候选。取消与跨会话 Kernel 在调用前拒绝。
+6. Kernel 保留提供者；先销毁 PreparedCall，再释放提供者。原生 PreparedCall 另持有执行路线与模块。
+7. 服务侧 CPU artifact 通过 CpuKernel.owner 保活。轻量借用模式仍可用，调用方必须覆盖 Kernel 生命周期。
+8. Execution 依据实际完成证明回收设备资源；超时或逻辑取消不代表设备工作已经停止。
+
+| 对象 | 所有者 |
+| --- | --- |
+| 插件库、实例装配和配置 | 宿主 |
+| 会话身份、调用状态和借用参数 | runtime |
+| 编译产物与缓存策略 | compiler 生成；宿主/缓存持有 |
+| 算法与数学准备状态 | compute |
+| 内存、代码对象、队列、信号 | execution |
+| 连接、映射和通知 | transports |
+
+## 插件边界
+
+- **构建期扩展**：Provider/PreparedCall 是同一工具链内的 C++ 能力接口。
+  compiler IR 不经动态 ABI 传递。CPU/AMD/Vulkan 原生提供者目前静态装配。
+- **动态 backend 扩展**：RuntimePluginLoader 从宿主显式路径加载
+  `mf_backend_get_api_v1`，复用既有版本化 C ABI；静态表使用 builtin 入口。
+  校验版本、表大小、所需能力和广告能力的必需回调。
+- BackendInstance 保留库对象和 host API 表。上下文、模块及在途资源包装器须保留该实例，
+  才能在最后一个资源释放后销毁实例并卸载库。
+- 加载器不自动把任意 backend 接入 PTX 或数学请求。宿主需提供匹配的产物、参数编码及能力适配。
+  当前没有目录扫描、进程内热升级或独立动态 IR 优化插件。
+- Adapter 和 Transport 的扩展继续遵守各自 API/协议及构建边界，不被强行包装成同一个 Provider 类。
+
+细节与接入示例见 [plugin-architecture.md](plugin-architecture.md)。
+
+## 两种实际部署
+
+```text
+llama.cpp -> adapters/ggml -> runtime/targets/amd
+  -> compute C17 -> runtime/execution -> execution KFD bridge
+
+CUDA/cuBLAS -> runtime/client -> transport -> metafluxd
+  -> CPU 编译/缓存策略
+  -> runtime/assembly 装配的 runtime/session
+  -> Provider / PreparedCall
+  -> compute 或通用 CPU/Vulkan 产物执行 -> execution
 ```
 
-两种部署保留各自的资源所有者。C17 bridge 和 C++ Session 共享设备发现、分配、代码加载、AQL、等待以及 generation/完成判断规则，各自持有队列、映射和回收状态。超时不会被视作完成，未完成工作保留代码、参数和映射。运行时会话创建独立 AMD/Vulkan owner，compute 接收宿主传入的执行会话。
+C17 与 C++ owner 共享底层设备、分配、代码加载、AQL、等待与生命周期判定规则；
+各自保留资源上下文。独立 owner 的意义是明确归属，不要求消除所有局部静态状态。
+代码包由 compute 拥有，宿主注入，execution 加载并保活。
+已有 C17 直连路径不引入 C++ 插件加载库。
 
-## 当前入口与所有者
+## 成熟度与验证
 
-| 位置 | 当前职责 / 入口 |
-| --- | --- |
-| `runtime/session` | `Session::prepare/launch`：后端准备、一次标量/缓冲视图转换、路线选择、等待与结果映射 |
-| `runtime/targets/amd` | `mf_runtime_amd_init/context`：C17 上下文装配；将数学代码包作为不透明字节传给 execution |
-| `runtime/execution` | backend binding、generation、提交/等待记账和图队列顺序；不认识数学内核 |
-| `compiler/core` | 中立 IR、验证、产物身份及经过证明的计算语义 |
-| `compiler/frontends/ptx` | PTX 解析 |
-| `compiler/targets/{cpu,vulkan}` | CPU ELF / SPIR-V 目标生成 |
-| `compute/core/dispatch` | 中立数学调用与参数形式校验 |
-| `compute/core` | C++ 注册、选择和规划辅助；规划结果与执行结果分开 |
-| `compute/targets/amd/rdna3/dispatch` | C17 权重表示、打包和原生数学执行 |
-| `compute/targets/amd/rdna3/worker` | 目标准备和计算参数生成；接收宿主注入的 execution Session |
-| `compute/targets/amd/rdna3/kernels` | 数学 kernel 与固定代码包的源码归属 |
-| `execution/amd/kfd/core` | C17 共享机制和独立 owner 的生命周期判断规则 |
-| `execution/amd/kfd/bridge` | 直接执行 owner；接收不透明代码对象，不嵌入数学包 |
-| `execution/amd/kfd` | C++ Session、设备、映射、暂存、模块、队列及延迟回收 |
-| `execution/{cpu,vulkan}` | 通用 CPU 解释/本机产物，以及 Vulkan 资源和 pipeline 执行 |
-| `services/metafluxd` | 客户端对象、权限、编译/缓存和进程策略；launch 委托 runtime session |
-| `adapters/{ggml,cuda}` | 应用生态语义与 ABI 展示 |
-| `transports/{memfd,cdev,vfio-user}` | 部署场景中的传输两端 |
+CPU、AMD、可选 Vulkan 的实际输出和生命周期由现有架构验收覆盖；
+新增 runtime-providers 与 plugin-loader 回归验证能力选择、无重试失败、实例保活及 ABI 拒绝。
+构建图验证会话核心的中立依赖、服务装配边界和 C17 应用闭包。
 
-模块名、CMake target 和组件 ID 按职责对应，例如 `MetaFlux::RuntimeSession` / `runtime.session`、`MetaFlux::RuntimeAmd` / `runtime.targets.amd`。目录中的 worker 描述部署位置，不进入公共数学操作枚举。
+VFIO-user、PCI、vroot 的完整 guest 到设备执行链仍按阶段集成；
+源码组件存在不等于生产部署资格。vroot 保持实验性。
+旧性能任务、失败证据和冻结数学内核保持原结论，本次不获取旧吞吐验收进度。
 
-## 请求与生命周期边界
-
-- 数学身份使用 GEMM、ADD、NORM、ROPE、ATTENTION、FFN 等；`argument_format` 单独说明 native、descriptor、prepared 参数形式。
-- 公共 compute 契约不含 worker 身份、模块指针或 grid/block。目标私有的预备调用保留现有原生算子的启动几何兼容逻辑。
-- 跨进程只传协议记录和资源 ID。`mf_buffer_view_v1`、CPU artifact 和 backend binding 是进程内借用，持有者覆盖提交与完成周期。
-- 数学代码由 compute 拥有，宿主决定装配哪个代码包，execution 负责加载和保活代码对象。
-- compute 公开接口不暴露 KFD fence、memory pool 或故障注入钩子；回归通过测试目录的私有访问器观察 execution owner。
-- C++ 注册接口明确接收 `mf_compute_context*`。成功对应声明的执行/完成语义，尚未实现的模式返回 Unsupported。
-- 经过证明的 AddU32 可以进入 compute；不匹配的通用 kernel 保留解释、JIT、AOT 和 Vulkan 产物路线。
-
-## 验证入口
-
-`module-layout` 验证模块图、C17 闭包和独立 provider/Vulkan 构建；`execution-sharing` 验证独立 owner、提交失败、generation、超时保留与回收；`compute-routing` 验证 W4/W8、ggml 数值、描述符分派和不透明代码注入；`architecture-integration` 验证统一 CPU/AMD 会话、可选 Vulkan 会话、ABI、通用解释/JIT/AOT 及跨进程执行。
-
-旧性能任务的失败、证据和冻结内核保持其原有结论，本次收敛单独验收。源码目录索引见 [repo-layout.md](repo-layout.md)。
+完整目录索引见 [repo-layout.md](repo-layout.md)。

@@ -57,7 +57,7 @@ private:
   std::unique_ptr<State> state_;
 };
 
-// Process-wide single-adapter compute route. Empty shared_ptr when the daemon
+// Independent single-adapter execution owner. Empty shared_ptr when the host
 // lacks the route, the environment gate is unset, or no adapter admits the
 // lowered target; session code treats absence as the CPU-only mode.
 [[nodiscard]] std::shared_ptr<class VulkanExecutionRoute> create_vulkan_execution_route();

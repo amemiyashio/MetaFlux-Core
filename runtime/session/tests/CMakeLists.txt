@@ -1,0 +1,4 @@
+add_executable(metaflux_runtime_providers_test providers.cpp)
+target_link_libraries(metaflux_runtime_providers_test PRIVATE MetaFlux::RuntimeSession MetaFlux::CompilerCore)
+metaflux_configure_target(metaflux_runtime_providers_test CXX)
+add_test(NAME metaflux.architecture-integration.runtime-providers COMMAND metaflux_runtime_providers_test)
