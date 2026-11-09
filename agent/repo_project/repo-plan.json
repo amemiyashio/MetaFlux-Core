@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-layered-architecture",
   "repo_initiative": "initiative-layered-architecture",
   "repo_plan_id": "plan-layered-architecture",
-  "repo_plan_revision": 662,
+  "repo_plan_revision": 668,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -1558,7 +1558,7 @@
         "tools/check-component-graph.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "implementing",
+      "repo_status": "checking",
       "repo_task_kind": "coordination",
       "repo_title": "Restore named responsibility layers"
     },
@@ -1715,7 +1715,7 @@
         "transports/"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Complete the original architecture across compute, execution, runtime and compiler"
     }
