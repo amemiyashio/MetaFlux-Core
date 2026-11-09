@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+  "repo_objective": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,34 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-system-benchmark",
-    "repo_label": "Current system baseline measurements",
+    "repo_id": "initiative-resident-saturation",
+    "repo_label": "Resident inference and bottleneck measurements",
     "repo_status": "active",
-    "repo_objective": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
+    "repo_objective": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-system-benchmark-0001"
+      "work-item-resident-saturation-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-resident-saturation-0001",
+      "repo_initiative": "initiative-resident-saturation",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
+      "repo_acceptance": [
+        "Resident CPU/MetaFlux first-token, per-request and aggregate throughput measured with exact workload and cache settings.",
+        "Prompt-length and concurrency experiments retain actual responses, timings and live hardware observations.",
+        "Existing fixed-token transfer/submit timing identifies measured costs without treating host timing as hardware occupancy.",
+        "Evidence-linked findings and reproducible resident configuration delivered; source and retained acceptance goals unchanged."
+      ]
+    },
+    {
       "repo_id": "work-item-system-benchmark-0001",
       "repo_initiative": "initiative-system-benchmark",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure the current MetaFlux system on the available host using pinned Qwen2.5-7B CPU/MetaFlux inference, W4 GEMM and separately scoped memory-bandwidth workloads. Retain commands, inputs, raw logs, correctness and GPU health observations; deliver an evidence-linked report. This is a baseline experiment, not performance tuning or acceptance of retained throughput goals.",
       "repo_acceptance": [
         "Real pinned-client CPU and MetaFlux inference observations with configuration and output retained.",

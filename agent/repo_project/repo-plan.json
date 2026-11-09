@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-system-benchmark",
-  "repo_initiative": "initiative-system-benchmark",
-  "repo_plan_id": "plan-system-benchmark",
-  "repo_plan_revision": 729,
+  "repo_active_root_task_id": "goal-resident-saturation",
+  "repo_initiative": "initiative-resident-saturation",
+  "repo_plan_id": "plan-resident-saturation",
+  "repo_plan_revision": 740,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2272,7 +2272,7 @@
         "docs/performance/2026-11-09-system-baseline.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure current system and report actual baseline"
     },
@@ -2307,10 +2307,80 @@
         "docs/performance/2026-11-09-system-baseline.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure current system and report actual baseline"
+    },
+    {
+      "repo_acceptance": [
+        "check:measurement-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport hashlib,json,subprocess\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-resident-saturation')\nd=json.loads((base/\"results.json\").read_text())\nassert d[\"measurement_complete\"]\nassert set(d[\"categories\"])=={\"resident\",\"concurrency\",\"prompt-scaling\",\"submission-timing\"}\nfor x in d[\"artifacts\"]:\n p=base/x[\"path\"]\n assert p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==x[\"sha256\"],str(p)\nassert Path('docs/performance/2026-11-09-resident-saturation.md').is_file()\npaths=subprocess.check_output([\"git\",\"diff\",\"--name-only\",d[\"source_revision\"],\"HEAD\"],text=True).splitlines()\nassert all(p.endswith(\".md\") or p in [\"agent/repo-goal.json\",\"agent/repo_project/repo-plan.json\"] for p in paths)\nsubprocess.run([\"git\",\"diff\",\"--check\",\"HEAD^\",\"HEAD\"],check=True)\nprint(\"Resident experiment report and evidence hashes verified; source unchanged; retained performance goals not promoted.\")\n"
+          ],
+          "repo_id": "measurement-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
+      "repo_id": "goal-resident-saturation",
+      "repo_outcome": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/performance/2026-11-09-resident-saturation.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Investigate resident inference and saturation limits"
+    },
+    {
+      "repo_acceptance": [
+        "check:measurement-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport hashlib,json,subprocess\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-resident-saturation')\nd=json.loads((base/\"results.json\").read_text())\nassert d[\"measurement_complete\"]\nassert set(d[\"categories\"])=={\"resident\",\"concurrency\",\"prompt-scaling\",\"submission-timing\"}\nfor x in d[\"artifacts\"]:\n p=base/x[\"path\"]\n assert p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==x[\"sha256\"],str(p)\nassert Path('docs/performance/2026-11-09-resident-saturation.md').is_file()\npaths=subprocess.check_output([\"git\",\"diff\",\"--name-only\",d[\"source_revision\"],\"HEAD\"],text=True).splitlines()\nassert all(p.endswith(\".md\") or p in [\"agent/repo-goal.json\",\"agent/repo_project/repo-plan.json\"] for p in paths)\nsubprocess.run([\"git\",\"diff\",\"--check\",\"HEAD^\",\"HEAD\"],check=True)\nprint(\"Resident experiment report and evidence hashes verified; source unchanged; retained performance goals not promoted.\")\n"
+          ],
+          "repo_id": "measurement-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
+      "repo_id": "task-resident-saturation",
+      "repo_outcome": "Continue measured bottleneck investigation: compare resident CPU/MetaFlux requests, record first-token and request latency with live GPU/CPU telemetry, sweep prompt length and concurrency, and measure existing fixed-token transfer/submission timing. Preserve correctness, raw failures, source/binary identities and prior performance goals. Deliver measured conclusions and a reproducible resident configuration without speculative kernel changes.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-resident-saturation",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "docs/performance/2026-11-09-resident-saturation.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Investigate resident inference and saturation limits"
     }
   ],
-  "repo_work_item": "work-item-system-benchmark-0001"
+  "repo_work_item": "work-item-resident-saturation-0001"
 }
