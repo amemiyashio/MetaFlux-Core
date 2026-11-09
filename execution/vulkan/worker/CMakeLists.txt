@@ -4,7 +4,8 @@ target_include_directories(metaflux_execution_vulkan_worker PUBLIC "${CMAKE_CURR
 target_link_libraries(metaflux_execution_vulkan_worker PUBLIC MetaFlux::BackendPluginApi)
 if(METAFLUX_DAEMON_VULKAN_EXECUTION)
   target_compile_definitions(metaflux_execution_vulkan_worker PRIVATE METAFLUX_EXECUTION_VULKAN_WORKER=1)
-  target_link_libraries(metaflux_execution_vulkan_worker PRIVATE MetaFlux::ExecutionVulkan)
+  target_link_libraries(metaflux_execution_vulkan_worker PRIVATE
+    MetaFlux::ExecutionVulkan "${METAFLUX_VULKAN_LIBRARY}")
   target_include_directories(metaflux_execution_vulkan_worker PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src")
 else()
   target_compile_definitions(metaflux_execution_vulkan_worker PRIVATE METAFLUX_EXECUTION_VULKAN_WORKER=0)
