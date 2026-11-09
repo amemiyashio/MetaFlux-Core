@@ -1,5 +1,11 @@
 # Character-Device Transport
 
+State: bounded cdev/worker/CPU-import paths, with physical GPU DMA qualification
+still open. Backend handles, registered kernel ranges and DMA master capability
+are distinct resources. A complete GPU route needs device import, in-flight
+reference drain and fault evidence on the intended kernel/device. See the
+[capability scan](../../docs/architecture/module-capabilities.md).
+
 Local transport over `/dev/metafluxN` mappings and the `/dev/metafluxctl` worker
 broker. Setup, registration, teardown, and blocking waits are cold operations;
 active queues use shared descriptors and timelines directly.

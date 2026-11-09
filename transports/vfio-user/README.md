@@ -1,5 +1,12 @@
 # Static vfio-user Transport
 
+State: bounded protocol/ring/lifecycle components and qualification fixtures.
+Production QEMU-to-GPU execution still needs host assembly, real notifications,
+DMA/backend lifetime and guest/host qualification. The
+[current service](../../services/metaflux-vfio-userd/README.md) is a control
+server; the separate live executable is a qualification fixture. See the
+[capability scan](../../docs/architecture/module-capabilities.md).
+
 The guest half is a C17 encoder for the generated MetaFlux message, DMA map, and
 DMA unmap records. The server half is a C++20 `SOCK_SEQPACKET` adapter that
 negotiates a static Type-0 profile, reports BAR0 (64 KiB), BAR2 (4 KiB), and BAR4

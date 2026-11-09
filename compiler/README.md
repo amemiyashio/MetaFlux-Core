@@ -1,29 +1,35 @@
 # Compiler
 
-The compiler owns MetaFlux Kernel IR and Graph IR, common optimization passes,
-cache-key construction, diagnostics, and backend-independent compilation
-orchestration.
+The compiler owns executable Kernel IR, compilation passes, cache identity,
+diagnostics, semantic recognition and target lowering. A general Graph IR and
+whole-graph optimizer remain design directions, not complete capabilities
+established by the current compiler core. Supported forms depend on frontend/
+profile and target tests. See the [capability scan](../docs/architecture/module-capabilities.md).
 
 Kernel IR describes compute kernels: their parameters, per-thread operations,
 memory accesses, and synchronization. It is processed by userspace compilers and
 execution backends. Linux operating-system drivers live separately under
 [`linux-kernel-drivers/`](../linux-kernel-drivers/README.md).
 
-LLVM/MLIR lives in compiler services or workers, never in an application-side
-provider. Ecosystem inputs such as PTX belong to their compatibility-layer
-plugin, while target lowering belongs to the corresponding execution backend.
-The compiler core must remain independent of CUDA, ROCm, Vulkan, and concrete
-transport implementations.
+LLVM/MLIR lives in compiler services or workers, outside the C17 application
+provider closure. PTX translation belongs to compiler/frontends/ptx; CPU and
+SPIR-V lowering belong to compiler/targets. Execution loads artifacts and owns
+resources. Compiler core remains independent of concrete transport and hardware
+execution implementations.
 
 Frontend and target selection are independent build roles. For example,
 `compiler/frontends/ptx` depends on compiler core to translate PTX into
 Kernel IR, while `compiler/targets/cpu` lowers that neutral IR to a
-validated x86-64 PIC ELF artifact. Future target-lowering paths such as
-`compiler/targets/vulkan` remain separate backend-owned components. A
+validated x86-64 PIC ELF artifact. `compiler/targets/vulkan` already implements
+bounded Kernel IR to SPIR-V lowering as a separate compiler target. A
 daemon/compiler-worker package enables the frontends and backends it serves
 without enabling application-side provider DSOs.
 
 ## Implemented milestone-0.1.0.0 slice
+
+This section describes the original baseline; later profile-specific extensions
+and target subsets are checked separately in source/tests. Neither this baseline
+nor an application fixture establishes full PTX or arbitrary framework graphs.
 
 Kernel IR schema v2 is the executable, ecosystem-neutral milestone-0.1.0.0 semantic slice.
 It carries typed scalar/buffer parameters, 2D launch values, predicates, exact

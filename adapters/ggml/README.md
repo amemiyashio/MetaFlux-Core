@@ -1,5 +1,21 @@
 # MetaFlux llama.cpp / ggml backend
 
+## Current route and scope
+
+The route is ggml adapter -> runtime/targets/amd -> compute dispatch ->
+runtime/execution -> execution/amd/kfd. The adapter translates tensors/shapes;
+compute owns packing, math and native kernels. supports_op gates matmul, RMSNorm,
+add/mul, GLU, RoPE, attention and metadata nodes by their actual type/shape rules.
+W4/W8 packing and dispatch are selected by compute; current support is broader
+than the historical eight-bit checkpoint below.
+
+This is a pinned-client, bounded graph path, not arbitrary model/operator coverage.
+Historical measurements below describe their revisions and configurations, not
+current-head performance acceptance. Deferred serving/bandwidth goals and failed
+evidence remain retained. See the [capability scan](../../docs/architecture/module-capabilities.md).
+
+## Historical direct-route bring-up measurements
+
 The module in this directory gives an unmodified `llama.cpp` a direct entry to
 the repository's GPU execution. The client resolves its ggml backends from shared
 objects at startup, so this module is loaded from the client's own backend path:
@@ -31,7 +47,7 @@ The client compares a module's backend `api_version` with its own compile-time
 constant and refuses a module built from a different revision, so the module is
 compiled against the headers of the exact client it loads into. That revision,
 its licence and the archive hash are named in
-[`toolchains/llama-cpp-client-1.json`](../../../toolchains/llama-cpp-client-1.json),
+[`toolchains/llama-cpp-client-1.json`](../../toolchains/llama-cpp-client-1.json),
 and `materialize_client_headers.py` fetches and verifies it. The module resolves
 ggml's ABI from the client's own `libggml-base.so` rather than carrying a second
 copy of it.
@@ -103,9 +119,9 @@ load time. **The prompt rate is the honest problem here**: it is far below what
 the diagnostic harness measures (33.9 tokens/s), and the counts say the device is
 not the reason - 46 prefill dispatches cost 0.47 s in total. The cost is the split
 itself: the attention, rotation and gated-linear-unit nodes of an offloaded layer
-still run on the CPU, so llama.cpp copies state across the backend boundary
-several times per layer. Claiming those families is what closes that, and it is
-the next step on this route.
+still ran on the CPU at that checkpoint, so llama.cpp copied state across the
+backend boundary several times per layer. The subsequent checkpoint below
+added those families; these numbers describe the earlier partial-offload run.
 
 ## The whole layer, not part of it
 
@@ -130,10 +146,8 @@ The diagnostic interposition harness that prototyped this route is gone:
 `benchmark/llama.cpp/` is removed, because the route it existed to prototype is
 now the product path.
 
-Operator execution arrives along this route family by family, each verified
-against the reference arithmetic before it is claimed: the dispatch the
-diagnostic interposition harness prototypes under `benchmark/llama.cpp/` moves
-here, and the harness retires once the direct route carries the verified token
-stream. The device reaches a buffer through the bridge's host-range registration
-(`mf_kfd_bridge_register_host_range`), which is what lets a kernel read a client
-tensor without copying it; binding that to this buffer type is the next step.
+The current adapter delegates math through the C17 runtime host to compute.
+The interposition prototype is retired. Host-range registration and allocation
+ownership belong to the execution bridge. Additional operations and performance
+claims require their own numerical and application acceptance beyond these
+historical measurements.

@@ -8,6 +8,8 @@ passing tests remain stronger evidence than prose.
   execution paths and dependency boundaries.
 - [`module-layout.md`](module-layout.md): responsibility modules, current
   session/assembly boundaries, ownership and deployment diagrams.
+- [`module-capabilities.md`](module-capabilities.md): source-based capability boundaries,
+  unfinished modules, evidence limits and completion criteria.
 - [`plugin-architecture.md`](plugin-architecture.md): build-time providers,
   versioned backend loading, SDK installation and plugin lifetime.
 - [`control-and-data-plane.md`](control-and-data-plane.md): proposed registry

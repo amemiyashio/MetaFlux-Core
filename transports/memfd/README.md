@@ -1,5 +1,9 @@
 # memfd Transport
 
+State: implemented local client path plus a worker lifecycle fixture. Production
+lifecycle completion requires host wiring and restart/replacement qualification,
+not another protocol copy. See the [capability scan](../../docs/architecture/module-capabilities.md).
+
 Local userspace fallback transport for the `v0.1.x` compatibility line. It uses
 the common device protocol and generation semantics and is selected only during
 provider initialization under the documented fallback rules.

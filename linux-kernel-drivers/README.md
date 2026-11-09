@@ -1,5 +1,11 @@
 # Linux Kernel Drivers
 
+Maturity differs by module: core owns bounded cdev/broker behavior; PCI covers
+the static resource/profile stage; vroot is experimental presentation.
+METAFLUX_BUILD_VROOT_MODEL=ON builds the host model, not the default-off kernel
+module. Physical DMA, queues/interrupts and deployment qualification remain
+route-specific. See the [capability scan](../docs/architecture/module-capabilities.md).
+
 Linux kernel components provide character devices, shared mappings, waits, PCI
 transport binding, and the later experimental software PCI presentation. They
 are written in Linux GNU C and built through the target kernel's Kbuild system.

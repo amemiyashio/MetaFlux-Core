@@ -1,5 +1,10 @@
 # Transports
 
+Local client execution, lifecycle fixtures, injected guest doorbells and physical
+deployment qualification are separate evidence levels. See [memfd](memfd/README.md),
+[cdev](cdev/README.md), [vfio-user](vfio-user/README.md) and the
+[capability scan](../docs/architecture/module-capabilities.md).
+
 Transports connect providers, services, kernel components, guests, and execution
 backends without owning compute semantics. Implemented stages include local
 memfd, character-device, and vfio-user paths.
@@ -9,10 +14,10 @@ completion, and data movement. All transports carry the same generation-bound
 handles and fixed descriptor contracts; transport choice must not leak CUDA or
 backend-specific types into the core.
 
-`metafluxd` authorizes the generation and exclusive worker lease. The leased
-worker directly consumes queues: a local worker serves `memfd/` or `cdev/`, while
-`metaflux-vfio-userd` serves `vfio-user/`. No control RPC is inserted into an
-active queue.
+The target deployment has metafluxd authorize generation and exclusive worker
+leases. A local worker consumes memfd/cdev queues; a fully assembled guest worker
+would own vfio-user execution. Today metaflux-vfio-userd hosts the control-protocol
+server. The intended active queue path does not insert a control RPC.
 
 MetaFlux protocol records are little-endian. A transport whose framing is
 host-native, including vfio-user, adapts framing at its boundary and then uses
