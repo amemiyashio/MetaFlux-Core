@@ -1,0 +1,25 @@
+add_library(metaflux_execution_vulkan_worker STATIC src/worker.cpp)
+add_library(MetaFlux::ExecutionVulkanWorker ALIAS metaflux_execution_vulkan_worker)
+target_include_directories(metaflux_execution_vulkan_worker PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(metaflux_execution_vulkan_worker PUBLIC MetaFlux::BackendPluginApi)
+if(METAFLUX_DAEMON_VULKAN_EXECUTION)
+  target_compile_definitions(metaflux_execution_vulkan_worker PRIVATE METAFLUX_EXECUTION_VULKAN_WORKER=1)
+  target_link_libraries(metaflux_execution_vulkan_worker PRIVATE
+    MetaFlux::ExecutionVulkan "${METAFLUX_VULKAN_LIBRARY}")
+  target_include_directories(metaflux_execution_vulkan_worker PRIVATE "${PROJECT_SOURCE_DIR}/execution/vulkan/src")
+else()
+  target_compile_definitions(metaflux_execution_vulkan_worker PRIVATE METAFLUX_EXECUTION_VULKAN_WORKER=0)
+endif()
+metaflux_configure_target(metaflux_execution_vulkan_worker CXX)
+metaflux_register_component_graph_entry(metaflux_execution_vulkan_worker execution.vulkan.worker execution-worker CXX)
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND METAFLUX_DAEMON_VULKAN_EXECUTION)
+  add_executable(metaflux_vulkan_worker_test "${PROJECT_SOURCE_DIR}/tests/architecture/compute_semantics.cpp")
+  target_compile_definitions(metaflux_vulkan_worker_test PRIVATE METAFLUX_TEST_VULKAN_COMPUTE=1)
+  target_link_libraries(metaflux_vulkan_worker_test PRIVATE MetaFlux::CompilerCore
+    MetaFlux::CompilerPtx MetaFlux::CompilerVulkan MetaFlux::ComputeDispatch
+    MetaFlux::RuntimeExecution MetaFlux::ExecutionVulkanWorker)
+  metaflux_configure_target(metaflux_vulkan_worker_test CXX)
+  add_test(NAME metaflux.architecture-integration.vulkan-worker COMMAND metaflux_vulkan_worker_test --vulkan)
+  set_tests_properties(metaflux.architecture-integration.vulkan-worker PROPERTIES
+    ENVIRONMENT "METAFLUX_VULKAN_EXECUTION=1" RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 90)
+endif()

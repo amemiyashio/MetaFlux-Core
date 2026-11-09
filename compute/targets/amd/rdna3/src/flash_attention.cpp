@@ -5,7 +5,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3FlashAttentionExecutor::Rdna3FlashAttentionExecutor() = default;
 
 OperatorStatus Rdna3FlashAttentionExecutor::execute(
-    const mf_flash_attention_descriptor_t& desc, void* /*stream*/) {
+    const mf_flash_attention_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_FLASH_ATTENTION_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -27,7 +28,7 @@ OperatorStatus Rdna3FlashAttentionExecutor::execute(
   [[maybe_unused]] uint32_t num_tiles_q = (desc.seq_len_q + kBr - 1) / kBr;
   [[maybe_unused]] uint32_t num_tiles_kv = (desc.seq_len_kv + kBc - 1) / kBc;
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3FlashAttentionExecutor::get_flash_attention_kernel_source() {

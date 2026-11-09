@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "kfd_driver_bridge.h"
+#include "metaflux/execution/amd/kfd/core.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -130,6 +131,32 @@ typedef struct KernelSymbolEntry {
 
 static void* s_hsa_lib = NULL;
 static HsaFunctions s_fn;
+
+static mf_kfd_hsa_api shared_api(void) {
+  const mf_kfd_hsa_api api = {
+    s_fn.iterate_agents,
+    s_fn.agent_get_info,
+    s_fn.agent_iterate_regions,
+    s_fn.region_get_info,
+    s_fn.memory_allocate,
+    s_fn.memory_free,
+    s_fn.code_object_reader_create_from_memory,
+    s_fn.code_object_reader_destroy,
+    s_fn.executable_create_alt,
+    s_fn.executable_destroy,
+    s_fn.executable_load_agent_code_object,
+    s_fn.executable_freeze,
+    s_fn.signal_load_scacquire,
+    s_fn.signal_wait_scacquire
+  };
+  return api;
+}
+
+static hsa_signal_value_t shared_signal_wait(hsa_signal_t signal, hsa_signal_condition_t condition,
+    hsa_signal_value_t expected, uint64_t timeout, hsa_wait_state_t state) {
+  const mf_kfd_hsa_api api=shared_api();
+  return mf_kfd_signal_wait(&api,signal,condition,expected,0,timeout,state);
+}
 static int s_kfd_active = 0;
 static hsa_agent_t s_gpu_agent = {0};
 static hsa_region_t s_host_region = {0};
@@ -212,10 +239,13 @@ static int s_shutdown_at_drain_wait = 0;
 static int s_inject_queue_destroy_failure = 0;
 static int s_inject_sync_failure = 0;
 static uint32_t s_producer_drain_timeout_ms = 2000;
-static pthread_mutex_t s_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* An operator borrows the one direct execution owner across nested allocation,
+ * submission and host access. Cold resource APIs may enter this same scope. */
+static pthread_mutex_t s_lifecycle_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 static int internal_shutdown_locked(void);
 static int internal_sync_ticket_locked(uint64_t target);
+static int internal_sync_ticket_with_timeout(uint64_t target, uint64_t timeout_ns);
 
 static pthread_mutex_t s_producer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_producer_cond = PTHREAD_COND_INITIALIZER;
@@ -362,7 +392,7 @@ int mf_kfd_bridge_test_submit_barrier_gate(uint64_t gate_signal_handle) {
                                      AQL_HEADER_BARRIER_BIT |
                                      AQL_HEADER_SCACQUIRE_SYSTEM |
                                      AQL_HEADER_SCRELEASE_SYSTEM);
-  __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
+  mf_kfd_aql_publish(pkt, header);
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
 
   const uint64_t barrier_ticket = index + 1U;
@@ -527,37 +557,13 @@ static hsa_code_object_reader_t s_reader = {0};
 static KernelSymbolEntry s_kernel_cache[MAX_CACHED_KERNELS];
 static size_t s_kernel_cache_count = 0;
 
-static hsa_status_t find_gpu_agent_callback(hsa_agent_t agent, void* data) {
-  hsa_device_type_t dev_type;
-  if (s_fn.agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) == HSA_STATUS_SUCCESS) {
-    if (dev_type == HSA_DEVICE_TYPE_GPU) {
-      *(hsa_agent_t*)data = agent;
-      return HSA_STATUS_INFO_BREAK;
-    }
-  }
-  return HSA_STATUS_SUCCESS;
-}
-
-/* CPU and GPU share fine-grained allocations. Kernel arguments additionally
- * require the KERNARG flag; a pinned anonymous host range does not prove it. */
-static hsa_status_t find_host_region_callback(hsa_region_t region, void* data) {
-  (void)data;
-  hsa_region_segment_t segment;
-  uint32_t flags = 0;
-  bool alloc_allowed = false;
-  if (s_fn.region_get_info(region, HSA_REGION_INFO_SEGMENT, &segment) != HSA_STATUS_SUCCESS ||
-      segment != HSA_REGION_SEGMENT_GLOBAL ||
-      s_fn.region_get_info(region, HSA_REGION_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed) != HSA_STATUS_SUCCESS ||
-      !alloc_allowed ||
-      s_fn.region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS ||
-      !(flags & HSA_REGION_GLOBAL_FLAG_FINE_GRAINED)) return HSA_STATUS_SUCCESS;
-  if (!s_host_region.handle) s_host_region = region;
-  if (flags & HSA_REGION_GLOBAL_FLAG_KERNARG) s_kernarg_region = region;
-  return HSA_STATUS_SUCCESS;
-}
-
 int mf_kfd_bridge_is_active(void) {
   return __atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE);
+}
+
+uint64_t mf_kfd_bridge_generation(void) {
+  return __atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE)
+      ? __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE) : 0;
 }
 
 int mf_kfd_bridge_init(void) {
@@ -705,7 +711,8 @@ int mf_kfd_bridge_init(void) {
 
   /* Discover AMD GPU agent */
   s_gpu_agent.handle = 0;
-  s_fn.iterate_agents(find_gpu_agent_callback, &s_gpu_agent);
+  const mf_kfd_hsa_api api = shared_api();
+  (void)mf_kfd_find_gpu(&api, &s_gpu_agent);
   if (s_gpu_agent.handle == 0) {
     fprintf(stderr, "DEBUG: s_gpu_agent.handle == 0\n");
     s_fn.shut_down();
@@ -716,7 +723,10 @@ int mf_kfd_bridge_init(void) {
 
   s_host_region.handle = 0;
   s_kernarg_region.handle = 0;
-  s_fn.agent_iterate_regions(s_gpu_agent, find_host_region_callback, NULL);
+  mf_kfd_regions regions;
+  (void)mf_kfd_find_regions(&api, s_gpu_agent, &regions);
+  s_host_region = regions.fine;
+  s_kernarg_region = regions.fine_kernarg;
   if (!s_host_region.handle || !s_kernarg_region.handle) {
     fprintf(stderr, "DEBUG: find_host_region failed\n");
     s_fn.shut_down();
@@ -785,17 +795,15 @@ int mf_kfd_bridge_init(void) {
   /* Load embedded native RDNA3 code object */
   #if HAVE_KFD_KERNELS_BLOB
   if (g_kfd_kernels_hsaco_size > 0) {
-    hsa_status_t st = s_fn.code_object_reader_create_from_memory(
-        g_kfd_kernels_hsaco, g_kfd_kernels_hsaco_size, &s_reader);
-    if (st == HSA_STATUS_SUCCESS) {
-      st = s_fn.executable_create_alt(
-          HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &s_executable);
-      if (st == HSA_STATUS_SUCCESS) {
-        st = s_fn.executable_load_agent_code_object(s_executable, s_gpu_agent, s_reader, NULL, NULL);
-        if (st == HSA_STATUS_SUCCESS) {
-          (void)s_fn.executable_freeze(s_executable, NULL);
-        }
-      }
+    mf_kfd_code_object object;
+    const hsa_status_t status = mf_kfd_code_open(&api, s_gpu_agent,
+        g_kfd_kernels_hsaco, g_kfd_kernels_hsaco_size, &object);
+    s_reader = object.reader;
+    s_executable = object.executable;
+    if (status != HSA_STATUS_SUCCESS) {
+      __atomic_store_n(&s_kfd_active, 1, __ATOMIC_RELEASE);
+      (void)internal_shutdown_locked();
+      INIT_FAIL_RETURN(-1);
     }
   }
   #endif
@@ -848,26 +856,17 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
     return -1;
   }
 
-  hsa_code_object_reader_t reader = {0};
-  hsa_status_t status =
-      s_fn.code_object_reader_create_from_memory(image, (size_t)size, &reader);
-  if (status != HSA_STATUS_SUCCESS) {
-    fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: reader failed (%d)\n", (int)status);
-  } else {
-    status = s_fn.executable_create_alt(
-        HSA_PROFILE_BASE, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, NULL, &s_extra_executable);
-    if (status != HSA_STATUS_SUCCESS) {
-      fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: executable failed (%d)\n", (int)status);
-    } else {
-      status = s_fn.executable_load_agent_code_object(
-          s_extra_executable, s_gpu_agent, reader, NULL, NULL);
-      if (status != HSA_STATUS_SUCCESS) {
-        fprintf(stderr, "mf_kfd_bridge_load_extra_code_object: load failed (%d)\n", (int)status);
-      } else {
-        (void)s_fn.executable_freeze(s_extra_executable, NULL);
-      }
-    }
-    (void)s_fn.code_object_reader_destroy(reader);
+  const mf_kfd_hsa_api api = shared_api();
+  mf_kfd_code_object object;
+  hsa_status_t status = mf_kfd_code_open(&api, s_gpu_agent, image, (size_t)size, &object);
+  if (status == HSA_STATUS_SUCCESS && s_extra_executable.handle && mf_kfd_bridge_sync() != 0) {
+    mf_kfd_code_close(&api, &object);
+    status = HSA_STATUS_ERROR;
+  }
+  if (status == HSA_STATUS_SUCCESS) {
+    if (s_extra_executable.handle) s_fn.executable_destroy(s_extra_executable);
+    s_extra_executable = object.executable;
+    (void)s_fn.code_object_reader_destroy(object.reader);
   }
   free(image);
   return status == HSA_STATUS_SUCCESS ? 0 : -1;
@@ -1066,18 +1065,16 @@ typedef struct OwnedAllocation {
 static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
 static size_t s_owned_count;
 
-int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
+static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || bytes == 0 || bytes > SIZE_MAX - 4095U ||
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
   }
   const size_t aligned_bytes = (bytes + 4095U) & ~4095U;
   void* cpu_ptr = NULL;
+  const mf_kfd_hsa_api api = shared_api();
   if (!s_host_region.handle || s_fn.memory_allocate == NULL ||
-      s_fn.memory_allocate(s_host_region, aligned_bytes, &cpu_ptr) != HSA_STATUS_SUCCESS ||
-      cpu_ptr == NULL) return -1;
-  /* Callers rely on zeroed tile padding, as with the previous anonymous mmap. */
-  memset(cpu_ptr, 0, aligned_bytes);
+      mf_kfd_allocate(&api, s_host_region, aligned_bytes, 1, &cpu_ptr) != HSA_STATUS_SUCCESS) return -1;
   void* locked_gpu_va = cpu_ptr;
   *out_cpu_ptr = cpu_ptr;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
@@ -1175,7 +1172,7 @@ void mf_kfd_bridge_release_fresh(void) {
   s_fresh_lock_count = 0;
 }
 
-int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
+static int bridge_register_host_range_locked(void* ptr, size_t bytes, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || ptr == NULL || bytes == 0 || out_gpu_va == NULL) {
     return -1;
   }
@@ -1256,7 +1253,7 @@ int mf_kfd_bridge_register_host_range(void* ptr, size_t bytes, uint64_t* out_gpu
   return 0;
 }
 
-int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
+static int bridge_free_locked(void* cpu_ptr, size_t bytes) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || cpu_ptr == NULL || bytes == 0 || bytes > SIZE_MAX - 4095U) {
     return -1;
   }
@@ -1269,6 +1266,12 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
     }
   }
   if (owner == s_owned_count) return -1;
+  /* Retire physical memory only after registered producers and submitted work
+   * have released it. On failure the execution owner retains the allocation. */
+  if (__atomic_load_n(&s_active_producers,__ATOMIC_ACQUIRE) ||
+      internal_sync_ticket_locked(__atomic_load_n(&s_highest_submitted_ticket,__ATOMIC_ACQUIRE)))
+    return -1;
+
 
   /* Drop every registration that points into the range being freed. The
    * allocator reuses a just-unmapped address immediately, so a stale entry would
@@ -1294,64 +1297,12 @@ int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes) {
   return 0;
 }
 
-typedef struct SymbolAlias {
-  const char* alias;
-  const char* native_symbol;
-} SymbolAlias;
-
-static const SymbolAlias s_symbol_aliases[] = {
-  {"metaflux_cublas_sgemm_f32", "gemm_wmma_128"},
-  {"metaflux_cublas_hgemm_f16", "gemm_wmma_128"},
-  {"metaflux_cublas_lt_matmul_bias_f32", "gemm_wmma_128_bias"},
-  {"matmul_f32", "gemm_wmma_128"},
-  {"matmul_rect_f32", "gemm_wmma_128"},
-  {"matmul_f16", "gemm_wmma_128"},
-  {"matmul_rect_f16", "gemm_wmma_128"},
-  {"linear_f32", "gemm_wmma_128"},
-  {"linear_f16", "gemm_wmma_128"},
-  {"addmm_f32", "gemm_wmma_128"},
-  {"addmm_f16", "gemm_wmma_128"},
-  {"linear_bias_f32", "gemm_wmma_128_bias"},
-  {"linear_bias_f16", "gemm_wmma_128_bias"},
-  {"rmsnorm_f16", "rmsnorm_f16"},
-  {"rmsnorm_f32", "rmsnorm_f32"},
-  {"rmsnorm_bf16", "rmsnorm_bf16"},
-  {"rope_f16", "rope_f16"},
-  {"rope_f32", "rope_f32"},
-  {"rope_bf16", "rope_bf16"},
-  {"sdpa_f16", "flash_attention_2_f16"},
-  {"sdpa_bf16", "flash_attention_2_f16"},
-  {"add_f32", "elementwise_add_f32"},
-  {"mul_f32", "elementwise_mul_f32"},
-  {"add_f16", "elementwise_add_f16"},
-  {"mul_f16", "elementwise_mul_f16"},
-  {"fill_i32", "fill_u32"},
-  {"gemv_split_k", "gemv_split_k"},
-  {"gemv_w4a16_split_k", "gemv_w4a16_split_k"},
-  {"gemv_w8a16_split_k", "gemv_w8a16_split_k"},
-  {"gemm_wmma_w4a16", "gemm_wmma_w4a16"},
-  {"gemm_wmma_w8a16", "gemm_wmma_w8a16"},
-  {"split_k_reduce", "split_k_reduce"},
-  {"paged_attention_gqa_f16", "paged_attention_gqa_f16"},
-  {"swiglu_gemv_f16", "swiglu_gemv_f16"},
-  {"swiglu_gemv_bf16", "swiglu_gemv_bf16"},
-  {"swiglu_ffn_macro_f16", "swiglu_ffn_macro_f16"},
-  {"gemv_rope_f16", "gemv_rope_f16"},
-  {NULL, NULL}
-};
-
 static int resolve_kernel_symbol(const char* symbol_name, hsa_executable_symbol_t* out_symbol) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || symbol_name == NULL || s_executable.handle == 0 || out_symbol == NULL) {
     return -1;
   }
 
   const char* target_name = symbol_name;
-  for (size_t i = 0; s_symbol_aliases[i].alias != NULL; ++i) {
-    if (strcmp(s_symbol_aliases[i].alias, symbol_name) == 0) {
-      target_name = s_symbol_aliases[i].native_symbol;
-      break;
-    }
-  }
 
   char kd_name[256];
   if (strstr(target_name, ".kd") == NULL) {
@@ -1419,7 +1370,13 @@ uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name) {
   return st == HSA_STATUS_SUCCESS ? group_segment_size : 0;
 }
 
-uint64_t mf_kfd_bridge_launch_kernel(
+uint64_t mf_kfd_bridge_launch_kernel(uint64_t kernel,const void* args,size_t bytes,
+    uint32_t gx,uint32_t gy,uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,
+    uint32_t lds,int wait) {
+  return mf_kfd_bridge_launch_bound(0,kernel,args,bytes,gx,gy,gz,bx,by,bz,lds,wait);
+}
+
+uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
     uint64_t kernel_object,
     const void* kernarg_data, size_t kernarg_size,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
@@ -1443,7 +1400,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
 
   /* Step 1: Initial admission check & capture session ID */
   uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
-  if (my_session == 0 ||
+  if ((expected_generation && expected_generation != my_session) || my_session == 0 ||
       !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_initializing, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
@@ -1527,37 +1484,12 @@ uint64_t mf_kfd_bridge_launch_kernel(
     pthread_mutex_unlock(&s_kernarg_mutex);
   }
 
-  /* Step 2: Capacity backpressure: atomically reserve slot in queue ring buffer via CAS */
-  uint64_t current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-  uint32_t ring_spins = 0;
   uint64_t index = 0;
-  while (1) {
-    uint64_t current_read = __atomic_load_n(&s_queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
-    if (current_write - current_read >= s_ring_packet_count) {
-      if (++ring_spins > 50000000) {
-        __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
-        if (has_kernarg) {
-          __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
-        }
-        LAUNCH_RETURN(0);
-      }
-      if ((ring_spins & 0x7F) == 0) {
-        sched_yield();
-      } else {
-        __builtin_ia32_pause();
-      }
-      current_write = __atomic_load_n(&s_queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-      continue;
-    }
-    if (__atomic_compare_exchange_n(&s_queue_hw->write_dispatch_id,
-                                    &current_write,
-                                    current_write + 1U,
-                                    0,
-                                    __ATOMIC_RELEASE,
-                                    __ATOMIC_ACQUIRE)) {
-      index = current_write;
-      break;
-    }
+  if (!mf_kfd_aql_reserve(&s_queue_hw->write_dispatch_id, &s_queue_hw->read_dispatch_id,
+                          s_ring_packet_count, 50000000, 128, &index)) {
+    __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
+    if (has_kernarg) __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+    LAUNCH_RETURN(0);
   }
   const uint32_t slot = (uint32_t)(index % s_ring_packet_count);
 
@@ -1587,24 +1519,14 @@ uint64_t mf_kfd_bridge_launch_kernel(
     aql_grid_z *= wg_z;
   }
 
-  /* Formulate 64-byte AQL packet directly in hardware queue memory ring */
   AqlKernelDispatchPacket* pkt = &s_ring_packets[slot];
-  /* Mark packet header invalid first so CP ignores partially written packet */
-  __atomic_store_n(&pkt->header, (uint16_t)1 /* AQL_PACKET_TYPE_INVALID */, __ATOMIC_RELEASE);
-
-  pkt->setup = (uint16_t)(aql_grid_z > 1 ? 3 : (aql_grid_y > 1 ? 2 : 1));
-  pkt->workgroup_size_x = (uint16_t)wg_x;
-  pkt->workgroup_size_y = (uint16_t)wg_y;
-  pkt->workgroup_size_z = (uint16_t)wg_z;
-  pkt->reserved0 = 0;
-  pkt->grid_size_x = aql_grid_x;
-  pkt->grid_size_y = aql_grid_y;
-  pkt->grid_size_z = aql_grid_z;
-  pkt->private_segment_size = 0;
-  pkt->group_segment_size = group_segment_size;
-  pkt->kernel_object = kernel_object;
-  pkt->kernarg_address = karg_gpu_va;
-  pkt->reserved2 = 0;
+  mf_kfd_dispatch dispatch = {0};
+  dispatch.kernel_object = kernel_object;
+  dispatch.kernarg_address = karg_gpu_va;
+  dispatch.grid[0] = aql_grid_x; dispatch.grid[1] = aql_grid_y; dispatch.grid[2] = aql_grid_z;
+  dispatch.block[0] = (uint16_t)wg_x; dispatch.block[1] = (uint16_t)wg_y; dispatch.block[2] = (uint16_t)wg_z;
+  dispatch.group_segment_size = group_segment_size;
+  mf_kfd_aql_prepare(pkt, &dispatch);
 
   const uint32_t slot_idx = (uint32_t)((my_ticket - 1U) % s_signal_pool_count);
   const hsa_signal_t completion = s_signal_slots[slot_idx].signal;
@@ -1650,7 +1572,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
         break;
       }
       if (++sig_spins > 100000) {
-        const hsa_signal_value_t settled = s_fn.signal_wait_scacquire(
+        const hsa_signal_value_t settled = shared_signal_wait(
             completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
         if (settled >= 1) {
           __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
@@ -1687,7 +1609,7 @@ uint64_t mf_kfd_bridge_launch_kernel(
                                      AQL_HEADER_SCACQUIRE_SYSTEM |
                                      AQL_HEADER_SCRELEASE_SYSTEM);
 
-  __atomic_store_n(&pkt->header, header, __ATOMIC_RELEASE);
+  mf_kfd_aql_publish(pkt, header);
 
   /* Trigger MMIO doorbell write (0 syscalls). */
   s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
@@ -1718,6 +1640,9 @@ uint64_t mf_kfd_bridge_launch_kernel(
 /* Internal ticket synchronization under s_sync_mutex.
  * Correctly increments s_total_completed_dispatches by newly completed dispatches. */
 static int internal_sync_ticket_locked(uint64_t target) {
+  return internal_sync_ticket_with_timeout(target,UINT64_MAX);
+}
+static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_timeout_ns) {
   if (__atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE)) {
     return -1;
   }
@@ -1784,12 +1709,13 @@ static int internal_sync_ticket_locked(uint64_t target) {
 
     if (s_fn.signal_load_scacquire(sig) >= 1) {
       uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
+      if (requested_timeout_ns<wait_timeout) wait_timeout=requested_timeout_ns;
       if (wait_timeout == 0) wait_timeout = 5000000000ULL;
       __atomic_store_n(&s_sync_at_device_wait, 1, __ATOMIC_RELEASE);
       if (s_test_sync_device_wait_hook) {
         s_test_sync_device_wait_hook(t, s_test_sync_device_wait_user_data);
       }
-      hsa_signal_value_t val = s_fn.signal_wait_scacquire(
+      hsa_signal_value_t val = shared_signal_wait(
           sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, HSA_WAIT_STATE_ACTIVE);
       __atomic_store_n(&s_sync_at_device_wait, 0, __ATOMIC_RELEASE);
       if (val >= 1) {
@@ -1872,10 +1798,11 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
 
 /* Waits for all submitted dispatches across all threads up to the latest submitted ticket.
  * Covers the full calling convention without premature return from out-of-order completions. */
-int mf_kfd_bridge_sync(void) {
+int mf_kfd_bridge_sync(void) { return mf_kfd_bridge_sync_bound(0,UINT64_MAX); }
+int mf_kfd_bridge_sync_bound(uint64_t expected_generation,uint64_t timeout_ns) {
   /* Step 1: Pre-admission check and capture session ID & target ticket */
   uint64_t my_session = __atomic_load_n(&s_kfd_session_id, __ATOMIC_ACQUIRE);
-  if (my_session == 0 ||
+  if ((expected_generation && expected_generation != my_session) || my_session == 0 ||
       !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_ACQUIRE) ||
       __atomic_load_n(&s_queue_wedged, __ATOMIC_ACQUIRE) ||
@@ -1913,7 +1840,7 @@ int mf_kfd_bridge_sync(void) {
     s_test_sync_pause_hook(s_test_sync_pause_user_data);
   }
 
-  int rc = internal_sync_ticket_locked(target);
+  int rc = internal_sync_ticket_with_timeout(target,timeout_ns);
 
   if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
     pthread_mutex_lock(&s_sync_drain_mutex);
@@ -1980,3 +1907,50 @@ void mf_kfd_bridge_reset_metrics(void) {
   __atomic_store_n(&s_kernarg_wrap_events, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&s_total_completed_dispatches, 0, __ATOMIC_RELEASE);
 }
+
+int mf_kfd_bridge_alloc(size_t bytes,void** cpu,uint64_t* gpu) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_alloc_locked(bytes,cpu,gpu);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_free(void* cpu,size_t bytes) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_free_locked(cpu,bytes);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_register_host_range(void* cpu,size_t bytes,uint64_t* gpu) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_register_host_range_locked(cpu,bytes,gpu);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** host) {
+  if (!host || !bytes) return -1;
+  int result=-1;
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  if (generation && generation==mf_kfd_bridge_generation()) {
+    for (size_t i=0;i<s_owned_count;++i) {
+      if (address>=s_owned[i].gpu && address-s_owned[i].gpu<s_owned[i].span) {
+        const size_t offset=(size_t)(address-s_owned[i].gpu);
+        if (bytes<=s_owned[i].span-offset) {
+          *host=(unsigned char*)s_owned[i].cpu+offset;result=0;
+        }
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return result;
+}
+int mf_kfd_bridge_begin_operation(uint64_t generation) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  if (!generation || generation!=mf_kfd_bridge_generation() ||
+      __atomic_load_n(&s_kfd_shutting_down,__ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&s_queue_wedged,__ATOMIC_ACQUIRE)) {
+    pthread_mutex_unlock(&s_lifecycle_mutex);return -1;
+  }
+  return 0;
+}
+void mf_kfd_bridge_end_operation(void) { pthread_mutex_unlock(&s_lifecycle_mutex); }

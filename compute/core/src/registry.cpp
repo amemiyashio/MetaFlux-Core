@@ -1,6 +1,23 @@
 #include "metaflux/operators/registry.hpp"
+#include "metaflux/compute/dispatch.h"
+#include "metaflux/backend/execution.h"
 
 namespace metaflux::operators {
+
+OperatorStatus execute_context(TargetBackend backend,uint32_t operation,const void* descriptor,
+    std::size_t size,void* stream) {
+  if (!stream) return OperatorStatus::Unsupported;
+  auto* context=static_cast<mf_compute_context*>(stream);
+  const uint32_t target=backend==TargetBackend::AmdRdna3 ? MF_BACKEND_TARGET_AMD_RDNA3 :
+      (backend==TargetBackend::Cpu ? MF_BACKEND_TARGET_CPU :
+      (backend==TargetBackend::Vulkan ? MF_BACKEND_TARGET_VULKAN : 0));
+  if (!target || context->target!=target) return OperatorStatus::Unsupported;
+  const auto status=mf_compute_invoke(context,operation,descriptor,size,nullptr,0);
+  if (status==MF_BACKEND_SUCCESS) return OperatorStatus::Success;
+  if (status==MF_BACKEND_UNSUPPORTED) return OperatorStatus::Unsupported;
+  if (status==MF_BACKEND_INVALID_ARGUMENT) return OperatorStatus::InvalidArgs;
+  return OperatorStatus::ExecutionFailed;
+}
 
 OperatorRegistry& OperatorRegistry::instance() {
   static OperatorRegistry registry;

@@ -1,0 +1,114 @@
+#include "metaflux/compute/amd/rdna3/dispatch.h"
+#include "kfd_driver_bridge.h"
+#include "metaflux_queue.h"
+#include <math.h>
+#include <string.h>
+
+static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
+    static _Thread_local uint64_t cached_va = 0;
+    static _Thread_local uint32_t cached_hidden = 0;
+    static _Thread_local uint64_t cached_generation;
+    const uint64_t generation=mf_kfd_bridge_generation();
+    if (!generation) return false;
+    if (cached_generation!=generation) { cached_va=0; cached_hidden=0; cached_generation=generation; }
+    if (cached_va != 0 && cached_hidden == hidden) {
+        *out_va = cached_va;
+        return true;
+    }
+    void * cpu = NULL;
+    uint64_t va = 0;
+    if (mf_kfd_bridge_alloc((size_t) hidden * sizeof(float), &cpu, &va) != 0) {
+        return false;
+    }
+    float * values = (float *) cpu;
+    for (uint32_t i = 0; i < hidden; ++i) {
+        values[i] = 1.0f;
+    }
+    cached_va = va;
+    cached_hidden = hidden;
+    *out_va = va;
+    return true;
+}
+
+bool mf_compute_norm(const mf_compute_norm_request *request) {
+  if (!request || !request->rows || !request->hidden || !request->x || !request->y ||
+      !isfinite(request->eps) || request->eps < 0) return false;
+  mf_compute_norm_request args=*request;
+  if (!args.gamma && !mf_unit_weight(args.hidden,&args.gamma)) return false;
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
+  if (!kernel) return false;
+  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
+  return mf_queue_launch(kernel,&args,sizeof(args),request->rows*256U,1,1,256,1,1,lds);
+}
+
+bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_request *request) {
+  if (!request || !request->n || !request->a || !request->b || !request->c) return false;
+  const char *name;
+  switch (kind) {
+    case MF_COMPUTE_ADD_F32: name="elementwise_add_f32"; break;
+    case MF_COMPUTE_MUL_F32: name="elementwise_mul_f32"; break;
+    case MF_COMPUTE_GLU_F32: name="glu_silu_mul_f32"; break;
+    default: return false;
+  }
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
+  if (!kernel) return false;
+  const uint32_t work=kind==MF_COMPUTE_GLU_F32 ? request->n : (request->n+3U)/4U;
+  const uint32_t groups=(work+255U)/256U;
+  return mf_queue_launch(kernel,request,sizeof(*request),groups*256U,1,1,256,1,1,0);
+}
+
+bool mf_compute_attention(const mf_compute_attention_request *request) {
+  if (!request || !request->out || !request->q || !request->k || !request->v ||
+      !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
+      !request->n_kv || !isfinite(request->scale)) return false;
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("flash_attn_f32");
+  if (!kernel) return false;
+  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32");
+  if (!mf_queue_launch(kernel,request,sizeof(*request),request->n_q*request->n_head*256U,
+                       1,1,256,1,1,lds)) return false;
+  return mf_queue_flush();
+}
+
+bool mf_compute_rope(const mf_compute_rope_request *request) {
+  if (!request || !request->dst || !request->src || !request->positions ||
+      !request->rows || !request->n_dims || request->n_dims%2U || !request->n_tokens ||
+      !request->head_dim || request->n_dims>request->head_dim || !request->n_head) return false;
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rope_neox_f32");
+  if (!kernel) return false;
+  static _Thread_local float *table_cpu;
+  static _Thread_local uint64_t table_va;
+  static _Thread_local size_t table_capacity;
+  static _Thread_local uint64_t table_generation;
+  const uint64_t generation=mf_kfd_bridge_generation();
+  if (!generation) return false;
+  if (table_generation!=generation) { table_cpu=NULL; table_va=0; table_capacity=0; table_generation=generation; }
+  const size_t needed=(size_t)request->n_tokens*request->n_dims*sizeof(float);
+  if (!table_cpu || table_capacity<needed) {
+    if (table_cpu) {
+      (void)mf_kfd_bridge_free(table_cpu,table_capacity);
+      table_cpu=NULL; table_capacity=0;
+    }
+    size_t bytes=needed;
+    const size_t minimum=512U*128U*sizeof(float);
+    if (bytes<minimum) bytes=minimum;
+    if (mf_kfd_bridge_alloc(bytes,(void **)&table_cpu,&table_va)!=0) return false;
+    table_capacity=bytes;
+  }
+  const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
+  const uint32_t pairs=request->n_dims/2U;
+  for (uint32_t token=0;token<request->n_tokens;++token) {
+    float theta=(float)request->positions[token];
+    for (uint32_t j=0;j<pairs;++j) {
+      const float theta_interp=request->freq_scale*theta;
+      table_cpu[(size_t)token*request->n_dims+2U*j]=cosf(theta_interp)*request->attn_factor;
+      table_cpu[(size_t)token*request->n_dims+2U*j+1U]=sinf(theta_interp)*request->attn_factor;
+      theta*=theta_scale;
+    }
+  }
+  struct {
+    uint64_t dst,src,table;
+    uint32_t rows,n_head,head_dim,n_dims;
+  } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
+  const uint32_t work=request->rows*pairs;
+  return mf_queue_launch(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0);
+}

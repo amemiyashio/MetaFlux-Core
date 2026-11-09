@@ -1,3 +1,4 @@
+#include "metaflux/execution/amd/kfd/core.h"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
 
@@ -105,30 +106,10 @@ std::uint64_t KfdQueue::submit_barrier(
     bool ring_doorbell) {
   if (!is_valid()) return 0;
 
-  // Atomic CAS backpressure loop: atomically reserve slot in queue ring buffer
-  std::uint64_t current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-  std::uint32_t spins = 0;
   std::uint64_t index = 0;
-  while (true) {
-    std::uint64_t read_id = __atomic_load_n(&impl_->queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
-    if (current_write - read_id >= impl_->ring_packet_count) {
-      if (++spins > 50000000) {
-        return 0; // Queue stalled
-      }
-      __builtin_ia32_pause();
-      current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-      continue;
-    }
-    if (__atomic_compare_exchange_n(&impl_->queue_hw->write_dispatch_id,
-                                    &current_write,
-                                    current_write + 1U,
-                                    false,
-                                    __ATOMIC_RELEASE,
-                                    __ATOMIC_ACQUIRE)) {
-      index = current_write;
-      break;
-    }
-  }
+  if (!mf_kfd_aql_reserve(&impl_->queue_hw->write_dispatch_id,
+                         &impl_->queue_hw->read_dispatch_id,
+                         impl_->ring_packet_count, 50000000, 0, &index)) return 0;
 
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
@@ -184,30 +165,10 @@ std::uint64_t KfdQueue::submit_kernel(
     bool ring_doorbell) {
   if (!is_valid() || kernel_object == 0) return 0;
 
-  // Atomic CAS backpressure loop: atomically reserve slot in queue ring buffer
-  std::uint64_t current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-  std::uint32_t spins = 0;
   std::uint64_t index = 0;
-  while (true) {
-    std::uint64_t read_id = __atomic_load_n(&impl_->queue_hw->read_dispatch_id, __ATOMIC_ACQUIRE);
-    if (current_write - read_id >= impl_->ring_packet_count) {
-      if (++spins > 50000000) {
-        return 0; // Queue stalled
-      }
-      __builtin_ia32_pause();
-      current_write = __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
-      continue;
-    }
-    if (__atomic_compare_exchange_n(&impl_->queue_hw->write_dispatch_id,
-                                    &current_write,
-                                    current_write + 1U,
-                                    false,
-                                    __ATOMIC_RELEASE,
-                                    __ATOMIC_ACQUIRE)) {
-      index = current_write;
-      break;
-    }
-  }
+  if (!mf_kfd_aql_reserve(&impl_->queue_hw->write_dispatch_id,
+                         &impl_->queue_hw->read_dispatch_id,
+                         impl_->ring_packet_count, 50000000, 0, &index)) return 0;
 
   auto slot = static_cast<std::uint32_t>(index % impl_->ring_packet_count);
 
@@ -221,30 +182,16 @@ std::uint64_t KfdQueue::submit_kernel(
   const std::uint16_t header = (AQL_PACKET_TYPE_KERNEL_DISPATCH & AQL_HEADER_TYPE_MASK) |
                                AQL_HEADER_BARRIER_BIT | acquire | release;
 
-  std::uint16_t dimensions = 1;
-  if (grid_z > 1) dimensions = 3;
-  else if (grid_y > 1) dimensions = 2;
-
-  // In-place zero-copy packet setup directly into mapped AQL ring buffer
+  mf_kfd_dispatch dispatch{};
+  dispatch.kernel_object = kernel_object;
+  dispatch.kernarg_address = kernarg_address;
+  dispatch.completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
+  dispatch.grid[0] = grid_x; dispatch.grid[1] = grid_y; dispatch.grid[2] = grid_z;
+  dispatch.block[0] = block_x; dispatch.block[1] = block_y; dispatch.block[2] = block_z;
+  dispatch.group_segment_size = group_segment_size;
   auto* dest = &impl_->ring_packets[slot];
-  // Invalidate header first so hardware CP ignores partially written packet
-  __atomic_store_n(&dest->header, AQL_PACKET_TYPE_INVALID, __ATOMIC_RELEASE);
-  dest->setup = dimensions;
-  dest->workgroup_size_x = block_x;
-  dest->workgroup_size_y = block_y;
-  dest->workgroup_size_z = block_z;
-  dest->reserved0 = 0;
-  dest->grid_size_x = grid_x;
-  dest->grid_size_y = grid_y;
-  dest->grid_size_z = grid_z;
-  dest->private_segment_size = 0;
-  dest->group_segment_size = group_segment_size;
-  dest->kernel_object = kernel_object;
-  dest->kernarg_address = kernarg_address;
-  dest->reserved2 = 0;
-  dest->completion_signal = completion_fence ? completion_fence->signal_handle() : 0;
-
-  __atomic_store_n(&dest->header, header, __ATOMIC_RELEASE);
+  mf_kfd_aql_prepare(dest, &dispatch);
+  mf_kfd_aql_publish(dest, header);
 
   if (completion_fence) {
     completion_fence->mark_dispatch_time();

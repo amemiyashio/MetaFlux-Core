@@ -71,7 +71,7 @@ void test_operator_registry() {
   desc.d.device_address = 0x4000;
 
   auto status = gemm->execute(desc, nullptr);
-  assert(status == OperatorStatus::Success);
+  assert(status == OperatorStatus::Unsupported);
 
   // Test execution with invalid args
   mf_gemm_descriptor_t invalid_desc{};
@@ -83,23 +83,23 @@ void test_operator_registry() {
   // Test in-register epilogue fusion (Bias, GELU, RMSNorm)
   desc.epilogue_op_id = MF_EPILOGUE_KIND_BIAS;
   desc.epilogue_aux_address = 0x5000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   desc.epilogue_op_id = MF_EPILOGUE_KIND_BIAS;
   desc.epilogue_aux_address = 0; // missing aux address
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
 
   desc.epilogue_op_id = MF_EPILOGUE_KIND_GELU;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   desc.epilogue_op_id = MF_EPILOGUE_KIND_RMSNORM;
   desc.epilogue_aux_address = 0x6000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   // Test SwiGLU in-register epilogue
   desc.epilogue_op_id = MF_EPILOGUE_KIND_SWIGLU;
   desc.epilogue_aux_address = 0x7000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   desc.epilogue_aux_address = 0;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
@@ -111,7 +111,7 @@ void test_operator_registry() {
 
   // Test Snake L2 Algorithm hint
   desc.algorithm_hint = MF_GEMM_ALGO_SNAKE_L2;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 Snake L2 Tiling Dispatch)\n";
 
   // Test LLM Decode M=1 Split-K GEMV Specialization
@@ -123,7 +123,7 @@ void test_operator_registry() {
   decode_desc.b.device_address = 0x2000;
   decode_desc.d.device_address = 0x3000;
   decode_desc.algorithm_hint = MF_GEMM_ALGO_SPLIT_K_DECODE;
-  assert(gemm->execute(decode_desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(decode_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 Decode Split-K DPP GEMV Dispatch)\n";
 
   // Test Attention executor
@@ -140,7 +140,7 @@ void test_operator_registry() {
   attn_desc.v_cache_ptr = 0x3000;
   attn_desc.block_tables_ptr = 0x4000;
   attn_desc.out_ptr = 0x5000;
-  assert(attn->execute(attn_desc, nullptr) == OperatorStatus::Success);
+  assert(attn->execute(attn_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 PagedAttention GQA Dispatch)\n";
 
   // Test Dequant executor
@@ -156,30 +156,30 @@ void test_operator_registry() {
   dequant_desc.scales_ptr = 0x2000;
   dequant_desc.activation_ptr = 0x3000;
   dequant_desc.out_ptr = 0x4000;
-  assert(dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
+  assert(dequant->execute(dequant_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 W4A16 Dequant Dispatch)\n";
 
   // Test CPU Target Executors
   auto cpu_gemm = registry.get_gemm(TargetBackend::Cpu);
   assert(cpu_gemm != nullptr);
-  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (CPU GEMM Dispatch)\n";
 
   auto cpu_attn = registry.get_attention(TargetBackend::Cpu);
   assert(cpu_attn != nullptr);
-  assert(cpu_attn->execute(attn_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_attn->execute(attn_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (CPU PagedAttention Dispatch)\n";
 
   // Test Persistent Workgroup Algorithm hint
   desc.algorithm_hint = MF_GEMM_ALGO_PERSISTENT_WGP;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 Persistent WGP GEMM Dispatch)\n";
 
   // Test W4A16 Quantized WMMA GEMM
   desc.algorithm_hint = MF_GEMM_ALGO_W4A16_QUANTIZED;
   desc.quant_scale_address = 0x8000;
   desc.quant_group_size = 128;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   // Missing scales
   desc.quant_scale_address = 0;
@@ -193,7 +193,7 @@ void test_operator_registry() {
   // Test W8A8 Native INT8 WMMA GEMM
   desc.algorithm_hint = MF_GEMM_ALGO_W8A8_INT8_WMMA;
   desc.quant_scale_address = 0x8000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   desc.quant_scale_address = 0;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
   std::cout << "[PASS] test_operator_registry (RDNA3 W4A16 & W8A8 INT8 WMMA GEMM Dispatch)\n";
@@ -207,11 +207,11 @@ void test_operator_registry() {
   desc.algorithm_hint = MF_GEMM_ALGO_FP8_WMMA;
   desc.a.dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
   desc.b.dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   desc.a.dtype = MF_OPERATOR_DTYPE_FP8_E5M2;
   desc.b.dtype = MF_OPERATOR_DTYPE_FP8_E5M2;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   // Missing output pointer should fail
   mf_gemm_descriptor_t invalid_fp8_desc = desc;
@@ -223,7 +223,7 @@ void test_operator_registry() {
   desc.algorithm_hint = MF_GEMM_ALGO_DIRECT_LDS_DMA;
   desc.a.dtype = MF_OPERATOR_DTYPE_F16;
   desc.b.dtype = MF_OPERATOR_DTYPE_F16;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 Direct-to-LDS DMA GEMM Dispatch)\n";
 
   // Reset algorithm hint
@@ -245,7 +245,7 @@ void test_operator_registry() {
   flash_desc.k_ptr = 0x2000;
   flash_desc.v_ptr = 0x3000;
   flash_desc.out_ptr = 0x4000;
-  assert(flash_attn->execute(flash_desc, nullptr) == OperatorStatus::Success);
+  assert(flash_attn->execute(flash_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Invalid seq_len
   mf_flash_attention_descriptor_t invalid_flash_desc = flash_desc;
@@ -261,17 +261,17 @@ void test_operator_registry() {
   // Test CPU FlashAttention
   auto cpu_flash = registry.get_flash_attention(TargetBackend::Cpu);
   assert(cpu_flash != nullptr);
-  assert(cpu_flash->execute(flash_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_flash->execute(flash_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (CPU FlashAttention Dispatch)\n";
 
   auto cpu_dequant = registry.get_dequant(TargetBackend::Cpu);
   assert(cpu_dequant != nullptr);
-  assert(cpu_dequant->execute(dequant_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_dequant->execute(dequant_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (CPU Dequant Dispatch)\n";
 
   // Test RDNA3 Cluster WGP GEMM Dispatch
   desc.algorithm_hint = MF_GEMM_ALGO_CLUSTER_WGP;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   desc.algorithm_hint = MF_GEMM_ALGO_DEFAULT;
   std::cout << "[PASS] test_operator_registry (RDNA3 Cluster 2x3 WGP GEMM Dispatch)\n";
 
@@ -292,12 +292,12 @@ void test_operator_registry() {
   fd_desc.mid_out_ptr = 0x4000;
   fd_desc.mid_lse_ptr = 0x5000;
   fd_desc.out_ptr = 0x6000;
-  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Test FlashDecoding with FP8 compressed KV Cache
   fd_desc.kv_dtype = MF_OPERATOR_DTYPE_FP8_E4M3;
   fd_desc.kv_scale_ptr = 0x7000;
-  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Missing scales for compressed KV
   fd_desc.kv_scale_ptr = 0;
@@ -306,12 +306,12 @@ void test_operator_registry() {
   // Test FlashDecoding with INT4 compressed KV Cache
   fd_desc.kv_dtype = MF_OPERATOR_DTYPE_I4;
   fd_desc.kv_scale_ptr = 0x7000;
-  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Success);
+  assert(flash_decoding->execute(fd_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Test FlashDecoding on CPU
   auto cpu_fd = registry.get_flash_decoding(TargetBackend::Cpu);
   assert(cpu_fd != nullptr);
-  assert(cpu_fd->execute(fd_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_fd->execute(fd_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU FlashDecoding Dispatch)\n";
 
   // Test Speculative Verifier on RDNA3
@@ -327,12 +327,12 @@ void test_operator_registry() {
   spec_desc.accepted_tokens_out_ptr = 0x3000;
   spec_desc.num_accepted_out_ptr = 0x4000;
   spec_desc.bonus_token_out_ptr = 0x5000;
-  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Rejection sampling mode with probabilities
   spec_desc.mode = MF_SPECULATIVE_MODE_REJECTION_SAMPLING;
   spec_desc.draft_probs_ptr = 0x6000;
-  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Missing draft probs in rejection sampling
   spec_desc.draft_probs_ptr = 0;
@@ -341,22 +341,22 @@ void test_operator_registry() {
   // Tree speculative mode
   spec_desc.mode = MF_SPECULATIVE_MODE_TREE;
   spec_desc.tree_mask_ptr = 0x7000;
-  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Success);
+  assert(spec_verifier->execute(spec_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Test Speculative Verifier on CPU
   auto cpu_spec = registry.get_speculative_verifier(TargetBackend::Cpu);
   assert(cpu_spec != nullptr);
-  assert(cpu_spec->execute(spec_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_spec->execute(spec_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Speculative Verification Engine Dispatch)\n";
 
   // Test SLC L2 Streaming Bypass algorithm hint
   desc.algorithm_hint = MF_GEMM_ALGO_SLC_BYPASS_A;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 SLC L2 Streaming Bypass GEMM Dispatch)\n";
 
   // Test 2.5D Register-Level Micro-Tiling algorithm hint
   desc.algorithm_hint = MF_GEMM_ALGO_2_5D_REG_TILING;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 2.5D Register Micro-Tiling GEMM Dispatch)\n";
 
   // Test deprecated scalar vectorized algorithm hint (explicitly rejected on RDNA3)
@@ -369,16 +369,16 @@ void test_operator_registry() {
   desc.quant_scale_address = 0;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
   desc.quant_scale_address = 0x8000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
-  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
 
   // Test W3A16 Sub-4-bit Quantized GEMM
   desc.algorithm_hint = MF_GEMM_ALGO_W3A16_QUANTIZED;
   desc.quant_scale_address = 0;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
   desc.quant_scale_address = 0x8000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
-  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Sub-4-bit W2A16 / W3A16 GEMM Dispatch)\n";
 
   // Reset algorithm hint and quantization
@@ -390,8 +390,8 @@ void test_operator_registry() {
   desc.epilogue_aux_address = 0;
   assert(gemm->execute(desc, nullptr) == OperatorStatus::InvalidArgs);
   desc.epilogue_aux_address = 0x9000;
-  assert(gemm->execute(desc, nullptr) == OperatorStatus::Success);
-  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Success);
+  assert(gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
+  assert(cpu_gemm->execute(desc, nullptr) == OperatorStatus::Unsupported);
   desc.epilogue_op_id = MF_EPILOGUE_KIND_NONE;
   desc.epilogue_aux_address = 0;
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Direct-to-KV Epilogue Fusion Dispatch)\n";
@@ -411,7 +411,7 @@ void test_operator_registry() {
   d2kv_desc.k_cache_dest_ptr = 0x3000;
   d2kv_desc.v_cache_dest_ptr = 0x4000;
   d2kv_desc.paged_block_tables_ptr = 0x5000;
-  assert(direct_to_kv->execute(d2kv_desc, nullptr) == OperatorStatus::Success);
+  assert(direct_to_kv->execute(d2kv_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Invalid args for Direct-to-KV
   d2kv_desc.qkv_in_ptr = 0;
@@ -420,7 +420,7 @@ void test_operator_registry() {
 
   auto cpu_d2kv = registry.get_direct_to_kv(TargetBackend::Cpu);
   assert(cpu_d2kv != nullptr);
-  assert(cpu_d2kv->execute(d2kv_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_d2kv->execute(d2kv_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU Direct-to-KV Dispatch)\n";
 
   // Test Power Steering Executor on RDNA3 and CPU
@@ -429,7 +429,7 @@ void test_operator_registry() {
   mf_power_steering_descriptor_t ps_desc{};
   ps_desc.target_package_power_watts = 45.0f;
   ps_desc.mode = MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT;
-  assert(power_steering->execute(ps_desc, nullptr) == OperatorStatus::Success);
+  assert(power_steering->execute(ps_desc, nullptr) == OperatorStatus::Unsupported);
 
   // Invalid args for Power Steering
   ps_desc.target_package_power_watts = 0.0f;
@@ -438,7 +438,7 @@ void test_operator_registry() {
 
   auto cpu_ps = registry.get_power_steering(TargetBackend::Cpu);
   assert(cpu_ps != nullptr);
-  assert(cpu_ps->execute(ps_desc, nullptr) == OperatorStatus::Success);
+  assert(cpu_ps->execute(ps_desc, nullptr) == OperatorStatus::Unsupported);
   std::cout << "[PASS] test_operator_registry (RDNA3 & CPU APU Power Steering Dispatch)\n";
 }
 

@@ -20,6 +20,10 @@ in `tests/`. The private headers are not an installed or public include surface.
 | PTX translation | `MetaFlux::CompilerPtx` | Parse and serialize once during module load |
 | CPU compilation | `MetaFlux::CompilerCpu` | Publish UID-isolated PIC ELF or administrator AOT content |
 | CPU execution | `MetaFlux::ExecutionCpu` | Interpret canonical Kernel IR or call a validated, loaded PIC ELF entry |
+| Recognized math | `MetaFlux::CompilerCore` and `MetaFlux::ComputeDispatch` | Consume an IR-proven semantic record; unsupported launch shapes retain generic execution |
+| Native AMD math | `MetaFlux::ComputeAmdRdna3Worker` | Translate validated views into the selected mathematical implementation |
+| Submit/wait coordination | `MetaFlux::RuntimeExecution` | Validate a borrowed generation-bound backend binding and record actual completion |
+| Native AMD resources | `MetaFlux::ExecutionAmdKfd` | Own queues, mappings, staging and code-object references through completion or deferred reclamation |
 
 One daemon incarnation publishes one canonical full registry view to every
 connection. The daemon retains its original read/write mapping and seals the
@@ -188,7 +192,12 @@ request, cache hit/miss, and loaded-module counters for qualification evidence.
 
 ## Optional Vulkan adapter
 
-The daemon contains an experimental adapter in `src/vulkan_execution.cpp`.
+The daemon coordinates an experimental route through
+`MetaFlux::ExecutionVulkanWorker` in `execution/vulkan/worker`. The compiler
+produces a `VulkanProgram` record; execution owns pipelines, buffers and submission.
+The service prepares a launch owner and coordinates submission and waiting through
+`MetaFlux::RuntimeExecution`. The launch retains its device and module while work
+is pending; copy-back requires verified timeline completion.
 It requires `METAFLUX_DAEMON_VULKAN_EXECUTION=ON` at build time and
 `METAFLUX_VULKAN_EXECUTION=1` at runtime. Enabling the Vulkan backend component
 or using the Vulkan preset alone does not enable this daemon route.

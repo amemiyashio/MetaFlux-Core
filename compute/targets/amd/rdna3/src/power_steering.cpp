@@ -6,7 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3PowerSteeringExecutor::Rdna3PowerSteeringExecutor() = default;
 
 OperatorStatus Rdna3PowerSteeringExecutor::execute(
-    const mf_power_steering_descriptor_t& desc, void* /*stream*/) {
+    const mf_power_steering_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_POWER_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.target_package_power_watts < 10.0f || desc.target_package_power_watts > 65.0f) {
     return OperatorStatus::InvalidArgs;
   }
@@ -16,7 +17,7 @@ OperatorStatus Rdna3PowerSteeringExecutor::execute(
 
   [[maybe_unused]] auto plan = PowerSteeringCoordinator::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::amd_rdna3

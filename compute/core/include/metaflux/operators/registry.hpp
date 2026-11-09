@@ -2,8 +2,10 @@
 #define METAFLUX_OPERATORS_REGISTRY_HPP
 
 #include "metaflux/contracts/operator/operator.h"
+#include "metaflux/compute/dispatch.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -25,6 +27,9 @@ enum class OperatorStatus : uint32_t {
   InvalidArgs = 2,
   ExecutionFailed = 3,
 };
+// Typed C++ entry points consume the same target context as production C17
+// callers. A missing context retains explicit Unsupported behavior.
+OperatorStatus execute_context(TargetBackend,uint32_t operation,const void*,std::size_t,void* stream);
 
 class GemmExecutor {
 public:

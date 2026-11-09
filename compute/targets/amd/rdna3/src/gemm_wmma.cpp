@@ -22,6 +22,7 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3GemmExecutor::Rdna3GemmExecutor() = default;
 
 OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -60,7 +61,7 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
     if (desc.quant_scale_address == 0) {
       return OperatorStatus::InvalidArgs;
     }
-    return OperatorStatus::Success;
+    return OperatorStatus::Unsupported;
   }
 
   // LLM Decode token generation specialization (M <= 4):
@@ -90,7 +91,7 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
   if (desc.algorithm_hint == MF_GEMM_ALGO_PERSISTENT_WGP) {
     [[maybe_unused]] auto persistent_cfg = PersistentTaskScheduler::plan_persistent_grid(
         desc.m, desc.n, desc.k, 6, 2, 256, 256);
-    return OperatorStatus::Success;
+    return OperatorStatus::Unsupported;
   }
 
   // WGP Cluster Affinity path:
@@ -100,7 +101,7 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
         desc.m, desc.n, desc.k, 6, 2, 256, 256);
     uint32_t wgp_id = 0, cu_id = 0, partner = 0;
     PersistentTaskScheduler::map_wgp_cluster_affinity(0, cluster_cfg, wgp_id, cu_id, partner);
-    return OperatorStatus::Success;
+    return OperatorStatus::Unsupported;
   }
 
   // SLC Streaming Cache-Bypass path for Matrix A:
@@ -108,14 +109,14 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
   if (desc.algorithm_hint == MF_GEMM_ALGO_SLC_BYPASS_A) {
     [[maybe_unused]] auto slc_cfg = TilingPlanner::plan_slc_l2_cache_residence(
         desc.m, desc.n, desc.k);
-    return OperatorStatus::Success;
+    return OperatorStatus::Unsupported;
   }
 
   // 2.5D Register-Level Micro-Tiling path:
   // Expands wave micro-tile to 32x32 (2x2 WMMA 16x16 grid), reducing LDS bandwidth traffic by 50%
   if (desc.algorithm_hint == MF_GEMM_ALGO_2_5D_REG_TILING) {
     [[maybe_unused]] auto reg_cfg = TilingPlanner::plan_2_5d_register_micro_tile();
-    return OperatorStatus::Success;
+    return OperatorStatus::Unsupported;
   }
 
   // Deprecated legacy scalar vectorized fallback is explicitly rejected on RDNA3 hardware
@@ -134,7 +135,7 @@ OperatorStatus Rdna3GemmExecutor::execute(const mf_gemm_descriptor_t& desc, void
         desc.m, desc.n, desc.k, total_n_workgroups, 5);
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3GemmExecutor::get_wmma_kernel_source() {

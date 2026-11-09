@@ -21,6 +21,8 @@
 /* posix_memalign is what gives a buffer its page alignment. */
 #define _POSIX_C_SOURCE 200809L
 
+#include "metaflux_compute.h"
+
 #include "ggml-backend-impl.h"
 
 #include "kfd_driver_bridge.h"
@@ -65,28 +67,6 @@ static float metaflux_op_param_f32(const struct ggml_tensor * node, int index) {
 
 /* A unit norm weight, allocated once per hidden size, for the RMSNorm nodes the
  * client builds without one. */
-static bool metaflux_unit_weight(uint32_t hidden, uint64_t * out_va) {
-    static uint64_t cached_va = 0;
-    static uint32_t cached_hidden = 0;
-    if (cached_va != 0 && cached_hidden == hidden) {
-        *out_va = cached_va;
-        return true;
-    }
-    void * cpu = NULL;
-    uint64_t va = 0;
-    if (mf_kfd_bridge_alloc((size_t) hidden * sizeof(float), &cpu, &va) != 0) {
-        return false;
-    }
-    float * values = (float *) cpu;
-    for (uint32_t i = 0; i < hidden; ++i) {
-        values[i] = 1.0f;
-    }
-    cached_va = va;
-    cached_hidden = hidden;
-    *out_va = va;
-    return true;
-}
-
 /* RMSNorm over contiguous rows of an F32 tensor, as the repository's kernel
  * implements it. */
 static bool metaflux_norm_shape(const struct ggml_tensor * node, uint32_t * rows, uint32_t * hidden,
@@ -169,35 +149,11 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
         (node->src[1] != NULL && node->src[1]->data == NULL)) {
         return false;
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
-    if (kernel == 0) {
-        return false;
-    }
-    struct {
-        uint64_t y;
-        uint64_t x;
-        uint64_t gamma;
-        uint32_t rows;
-        uint32_t hidden;
-        float eps;
-        uint32_t pad;
-    } args;
-    memset(&args, 0, sizeof(args));
-    if (!mf_tensor_address(node, &args.y) || !mf_tensor_address(node->src[0], &args.x)) {
-        return false;
-    }
-    if (node->src[1] != NULL) {
-        if (!mf_tensor_address(node->src[1], &args.gamma)) {
-            return false;
-        }
-    } else if (!metaflux_unit_weight(hidden, &args.gamma)) {
-        return false;
-    }
-    args.rows = rows;
-    args.hidden = hidden;
-    args.eps = eps;
-    const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
-    return mf_queue_launch(kernel, &args, sizeof(args), rows * 256U, 1U, 1U, 256U, 1U, 1U, lds);
+    mf_compute_norm_request request={0};
+    request.rows=rows; request.hidden=hidden; request.eps=eps;
+    if (!mf_tensor_address(node,&request.y) || !mf_tensor_address(node->src[0],&request.x)) return false;
+    if (node->src[1] && !mf_tensor_address(node->src[1],&request.gamma)) return false;
+    return mf_adapter_compute(MF_COMPUTE_NORM,&request,sizeof(request),NULL,0);
 }
 
 static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
@@ -206,28 +162,11 @@ static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
         !metaflux_elementwise_ranges_ok(node)) {
         return false;
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object(
-        node->op == GGML_OP_ADD ? "elementwise_add_f32" : "elementwise_mul_f32");
-    if (kernel == 0) {
-        return false;
-    }
-    struct {
-        uint64_t c;
-        uint64_t a;
-        uint64_t b;
-        uint32_t n;
-        uint32_t pad;
-    } args;
-    memset(&args, 0, sizeof(args));
-    if (!mf_tensor_address(node, &args.c) || !mf_tensor_address(node->src[0], &args.a) ||
-        !mf_tensor_address(node->src[1], &args.b)) {
-        return false;
-    }
-    args.n = elements;
-    /* Four elements per workitem, rounded up so a tail is never dropped. */
-    const uint32_t quads = (elements + 3U) / 4U;
-    const uint32_t groups = (quads + 255U) / 256U;
-    return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1U, 1U, 256U, 1U, 1U, 0U);
+    mf_compute_binary_request request={0};
+    request.n=elements;
+    if (!mf_tensor_address(node,&request.c) || !mf_tensor_address(node->src[0],&request.a) ||
+        !mf_tensor_address(node->src[1],&request.b)) return false;
+    return mf_adapter_compute(node->op==GGML_OP_ADD ? MF_COMPUTE_ADD : MF_COMPUTE_MUL,&request,sizeof(request),NULL,0);
 }
 
 /* ------------------------------------------------------------------ device */
@@ -530,8 +469,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     }
     /* One wait per graph: the queue runs its packets in order, so waiting for the
      * last of them proves every dispatch of this graph finished. */
-    mf_queue_flush();
-    return GGML_STATUS_SUCCESS;
+    return mf_queue_flush() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static const struct ggml_backend_i metaflux_backend_iface = {

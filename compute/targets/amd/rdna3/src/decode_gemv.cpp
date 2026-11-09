@@ -5,7 +5,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3DecodeGemvExecutor::Rdna3DecodeGemvExecutor() = default;
 
 OperatorStatus Rdna3DecodeGemvExecutor::execute(
-    const mf_gemm_descriptor_t& desc, void* /*stream*/) {
+    const mf_gemm_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -17,7 +18,7 @@ OperatorStatus Rdna3DecodeGemvExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DecodeGemvExecutor::get_decode_gemv_kernel_source() {

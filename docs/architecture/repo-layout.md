@@ -30,26 +30,33 @@ The current tree has two execution routes:
 
 ```text
 CUDA/cuBLAS provider -> client queue/transport -> metafluxd
-  -> PTX/Kernel IR -> CPU interpreter or target compilation
-  -> optional Vulkan / native AMD execution adapters
+  -> validated PTX/Kernel IR -> CPU interpreter/JIT/AOT or Vulkan artifact
+  -> validated recognized operation -> common compute entry -> AMD worker
 
-llama.cpp -> ggml MetaFlux module -> in-process C KFD bridge -> GPU kernels
+llama.cpp -> ggml MetaFlux module -> common compute entry -> AMD math dispatch
+  -> runtime execution binding -> in-process C KFD bridge -> GPU kernels
 ```
 
-The compiler core does not depend on the operator registry. The ggml module
-links the registered C17 KFD bridge from `execution/`; the daemon's native AMD adapter uses execution
-C++ classes. Selected AMD operator executors perform argument validation and
-planning without submitting device work. The directory names and registered
-interfaces therefore do not establish a mandatory compiler-to-operator chain
-or a completed common execution ABI.
+The compiler core depends on neutral operator records rather than the operator
+registry. It proves recognized AddU32 semantics from validated IR; near-matches
+continue through generic kernel execution. Both direct and worker math callers
+use `compute/core/dispatch`, while `runtime/execution` coordinates borrowed
+backend bindings, generation, submission and completion. `execution/` owns
+device resources, code objects, queues, pinning, staging and completion-bound
+reclamation. It does not depend on runtime coordination or mathematical algorithms.
+
+The registered C++ GEMM executor can execute the supported W4 descriptor through
+the same C17 compute context. Other unimplemented modes return Unsupported;
+planning APIs report plans separately from actual computation. CUDA resource
+copies and execution use the worker path; ggml retains the in-process C17 path.
 
 The user-selected vocabulary and full responsibility split are defined in
 [`module-layout.md`](module-layout.md): `adapters`, `runtime`, `compiler`,
 `compute`, `execution`, `transports`, `services`, and `contracts`. Its target
-paths and component names describe this source layout. Sharing C/C++ execution
-mechanisms, moving remaining ggml math orchestration and reducing daemon target
-logic are separate implementation steps; the directory move does not imply
-those behavioral changes are complete.
+paths and component names describe this source layout. Actual supported shapes,
+ownership rules and shared execution mechanisms are described there. Formal
+acceptance and integrated progress remain owned by `agent/repo-goal.json` and
+the existing task lifecycle.
 
 Dependency points from volatile to stable. Contracts have no implementation
 dependencies. The component graph checks registered direct link edges against
@@ -65,6 +72,8 @@ link graph alone does not prove all source boundaries are enforced.
 | Neutral operator descriptors (GEMM, attention, dequant) | `contracts/operator/v1/` |
 | Application-side fast path | `runtime/client/` (C17 enforced) |
 | Neutral registry/runtime mechanisms | `runtime/core/` |
+| C17 execution binding, generation and submission/wait coordination | `runtime/execution/` |
+| Neutral C17 compute calls and launch validation | `compute/core/dispatch/` |
 | Neutral compute-kernel IR, passes, cache keys | `compiler/` |
 | Multi-device operator acceleration engine, HAL, and targets | `compute/` |
 | Ecosystem ABI presentation (CUDA, NVML, ggml) | `adapters/<ecosystem>/...` |

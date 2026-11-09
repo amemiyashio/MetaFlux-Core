@@ -5,7 +5,8 @@ namespace metaflux::operators::cpu {
 CpuAttentionExecutor::CpuAttentionExecutor() = default;
 
 OperatorStatus CpuAttentionExecutor::execute(
-    const mf_paged_attention_descriptor_t& desc, void* /*stream*/) {
+    const mf_paged_attention_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_ATTENTION_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -17,7 +18,7 @@ OperatorStatus CpuAttentionExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

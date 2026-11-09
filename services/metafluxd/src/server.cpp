@@ -1,12 +1,17 @@
+#include "metaflux/runtime/execution.h"
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#include "metaflux/backend/vulkan_lowering.hpp"
+#endif
 #include "server.hpp"
 
 #include "execution.hpp"
-#include "vulkan_execution.hpp"
-#include "amdgpu_rdna3_kfd_direct_execution.hpp"
+#include "metaflux/backend/vulkan_worker.hpp"
+#include "metaflux/compute/amd/rdna3/worker.hpp"
 
 #include "metaflux/backend/cpu.h"
 #include "metaflux/client/fastpath.h"
 #include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/compute.hpp"
 #include "metaflux/compiler/ptx_frontend.hpp"
 #include "metaflux/runtime/core.hpp"
 #include "metaflux/runtime/lifecycle_dispatch.hpp"
@@ -1380,13 +1385,14 @@ struct Object final {
   std::vector<std::uint8_t> owned_bytes;
   PayloadMapping mapped_bytes;
   std::unique_ptr<PreparedModule> prepared_module;
-  std::unique_ptr<VulkanKernelModule> vulkan_module;
+  std::unique_ptr<metaflux::backend::vulkan::VulkanKernelModule> vulkan_module;
   bool vulkan_preparation_failed = false;
   std::string vulkan_diagnostic;
-  std::unique_ptr<AmdgpuRdna3KfdDirectKernelModule> amdgpu_rdna3_kfd_direct_module;
+  std::unique_ptr<metaflux::compute::amd_rdna3::KernelModule> amdgpu_rdna3_kfd_direct_module;
   bool amdgpu_rdna3_kfd_direct_preparation_failed = false;
   std::string amdgpu_rdna3_kfd_direct_diagnostic;
   uint32_t kernel_operation = 0U;
+  std::optional<mf_compute_semantic_v1> recognized_compute;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   mf_backend_memory_v1 cdev_backend_memory = 0U;
   mf_backend_module_v1 cdev_backend_module = 0U;
@@ -1587,8 +1593,8 @@ private:
   ucred credentials_{};
   mf_registry_view_id_v1 view_id_{};
   std::shared_ptr<CpuExecutionEngine> execution_;
-  std::shared_ptr<VulkanExecutionRoute> vulkan_route_;
-  std::shared_ptr<AmdgpuRdna3KfdDirectExecutionRoute> amdgpu_rdna3_kfd_direct_route_;
+  std::shared_ptr<metaflux::backend::vulkan::VulkanExecutionRoute> vulkan_route_;
+  std::shared_ptr<metaflux::compute::amd_rdna3::ExecutionRoute> amdgpu_rdna3_kfd_direct_route_;
   BackendKind backend_kind_ = BackendKind::Cpu;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   const mf_backend_api_v1* cdev_backend_api_ = nullptr;
@@ -3116,12 +3122,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   }
 #if METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
   if (amdgpu_rdna3_kfd_direct_route_ == nullptr) {
-    amdgpu_rdna3_kfd_direct_route_ = global_amdgpu_rdna3_kfd_direct_execution_route();
+    amdgpu_rdna3_kfd_direct_route_ = metaflux::compute::amd_rdna3::global_execution_route();
   }
   if (amdgpu_rdna3_kfd_direct_route_ != nullptr &&
       module->amdgpu_rdna3_kfd_direct_module != nullptr &&
       module->amdgpu_rdna3_kfd_direct_module->dispatchable()) {
-    std::vector<AmdgpuRdna3KfdDirectLaunchBuffer> launch_buffers;
+    std::vector<metaflux::compute::amd_rdna3::LaunchBuffer> launch_buffers;
     launch_buffers.reserve(arguments.size());
     std::vector<std::uint32_t> scalar_storage;
     scalar_storage.reserve(arguments.size());
@@ -3129,19 +3135,25 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     for (const auto& argument : arguments) {
       if (const auto* buffer = std::get_if<backend::cpu::BufferArgument>(&argument)) {
         launch_buffers.push_back(
-            AmdgpuRdna3KfdDirectLaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
+            metaflux::compute::amd_rdna3::LaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
                                      buffer->words.size() * sizeof(std::uint32_t), buffer->writable});
       } else if (const auto* scalar = std::get_if<std::uint32_t>(&argument)) {
         element_count = *scalar;
         scalar_storage.push_back(*scalar);
-        launch_buffers.push_back(AmdgpuRdna3KfdDirectLaunchBuffer{
+        launch_buffers.push_back(metaflux::compute::amd_rdna3::LaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       } else if (const auto* f32_scalar = std::get_if<backend::cpu::Float32Argument>(&argument)) {
         scalar_storage.push_back(f32_scalar->bits);
-        launch_buffers.push_back(AmdgpuRdna3KfdDirectLaunchBuffer{
+        launch_buffers.push_back(metaflux::compute::amd_rdna3::LaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       }
     }
+    const uint32_t compute_grid[3]={dimensions.grid_x,dimensions.grid_y,1};
+    const uint32_t compute_block[3]={dimensions.block_x,dimensions.block_y,1};
+    const bool compatible=!module->recognized_compute.has_value() ||
+        mf_compute_semantic_launch_compatible(&*module->recognized_compute,
+            launch_buffers.data(),launch_buffers.size(),compute_grid,compute_block);
+    if (compatible) {
     std::string native_diagnostic;
     if (amdgpu_rdna3_kfd_direct_route_->launch(*module->amdgpu_rdna3_kfd_direct_module, launch_buffers, element_count,
                                      dimensions.grid_x, dimensions.grid_y, 1U,
@@ -3162,15 +3174,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       return MF_SHARED_SUCCESS;
     }
     std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct launch failed diagnostic=" << native_diagnostic << '\n';
+    return MF_SHARED_DEVICE_LOST;
+    }
   }
 #endif
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
   if (vulkan_route_ == nullptr) {
-    vulkan_route_ = global_vulkan_execution_route();
+    vulkan_route_ = metaflux::backend::vulkan::global_vulkan_execution_route();
   }
   if (vulkan_route_ != nullptr && !module->vulkan_preparation_failed &&
       module->vulkan_module != nullptr && module->vulkan_module->dispatchable()) {
-    std::vector<VulkanLaunchBuffer> launch_buffers;
+    std::vector<metaflux::backend::vulkan::VulkanLaunchBuffer> launch_buffers;
     launch_buffers.reserve(arguments.size());
     std::vector<std::uint32_t> scalar_storage;
     scalar_storage.reserve(arguments.size());
@@ -3178,24 +3192,31 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     for (const auto& argument : arguments) {
       if (const auto* buffer = std::get_if<backend::cpu::BufferArgument>(&argument)) {
         launch_buffers.push_back(
-            VulkanLaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
+            metaflux::backend::vulkan::VulkanLaunchBuffer{reinterpret_cast<std::byte*>(buffer->words.data()),
                                buffer->words.size() * sizeof(std::uint32_t), buffer->writable});
       } else if (const auto* scalar = std::get_if<std::uint32_t>(&argument)) {
         // The lowered shaders take every kernel parameter, scalars included,
         // as a one-element storage buffer; the view aliases the local copy.
         element_count = *scalar;
         scalar_storage.push_back(*scalar);
-        launch_buffers.push_back(VulkanLaunchBuffer{
+        launch_buffers.push_back(metaflux::backend::vulkan::VulkanLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       } else if (const auto* f32_scalar = std::get_if<backend::cpu::Float32Argument>(&argument)) {
         scalar_storage.push_back(f32_scalar->bits);
-        launch_buffers.push_back(VulkanLaunchBuffer{
+        launch_buffers.push_back(metaflux::backend::vulkan::VulkanLaunchBuffer{
             reinterpret_cast<std::byte*>(&scalar_storage.back()), sizeof(std::uint32_t), false});
       }
     }
     std::string vulkan_diagnostic;
-    if (vulkan_route_->launch(*module->vulkan_module, launch_buffers, element_count,
-                              vulkan_diagnostic)) {
+    auto frame = vulkan_route_->prepare_launch(*module->vulkan_module, launch_buffers,
+                                                element_count, vulkan_diagnostic);
+    mf_runtime_execution execution{};
+    const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
+    const auto request = frame ? frame->request() : mf_backend_launch_v1{};
+    if (frame && mf_runtime_execution_bind(&execution, &binding) == MF_BACKEND_SUCCESS &&
+        mf_runtime_submit(&execution, &request, frame->event()) == MF_BACKEND_SUCCESS &&
+        mf_runtime_wait(&execution, frame->event(), UINT64_C(10000000000)) == MF_BACKEND_SUCCESS &&
+        frame->complete(vulkan_diagnostic)) {
       memory_active = true;
       if (trace_execution_) {
         std::fprintf(stderr,
@@ -3324,7 +3345,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
       return added;
     }
     if (vulkan_route_ == nullptr) {
-      vulkan_route_ = global_vulkan_execution_route();
+      vulkan_route_ = metaflux::backend::vulkan::global_vulkan_execution_route();
     }
     Object* module_object = nullptr;
     if (resolve(result_id, result_generation, ObjectKind::kModule, module_object) ==
@@ -3337,7 +3358,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
     }
 #if METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION
     if (amdgpu_rdna3_kfd_direct_route_ == nullptr) {
-      amdgpu_rdna3_kfd_direct_route_ = global_amdgpu_rdna3_kfd_direct_execution_route();
+      amdgpu_rdna3_kfd_direct_route_ = metaflux::compute::amd_rdna3::global_execution_route();
     }
     if (amdgpu_rdna3_kfd_direct_route_ != nullptr && module_object != nullptr &&
         resolve(result_id, result_generation, ObjectKind::kModule,
@@ -3345,8 +3366,16 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         module_object->amdgpu_rdna3_kfd_direct_module == nullptr &&
         !module_object->amdgpu_rdna3_kfd_direct_preparation_failed) {
       std::string native_diagnostic;
-      module_object->amdgpu_rdna3_kfd_direct_module =
-          amdgpu_rdna3_kfd_direct_route_->prepare(*parsed.kernel, module_object->kernel_operation, native_diagnostic);
+      if (!module_object->kernel_operation) {
+        module_object->recognized_compute=compiler::recognize_compute(*parsed.kernel);
+        if (module_object->recognized_compute)
+          module_object->amdgpu_rdna3_kfd_direct_module =
+              amdgpu_rdna3_kfd_direct_route_->prepare(*module_object->recognized_compute,native_diagnostic);
+        else native_diagnostic="generic IR has no proven native compute equivalent";
+      } else {
+        module_object->amdgpu_rdna3_kfd_direct_module =
+            amdgpu_rdna3_kfd_direct_route_->prepare(parsed.kernel->name,module_object->kernel_operation,native_diagnostic);
+      }
       if (module_object->amdgpu_rdna3_kfd_direct_module != nullptr) {
         backend_kind_ = BackendKind::AmdgpuRdna3KfdDirect;
         std::cerr << "metafluxd: amdgpu_rdna3_kfd_direct route prepared artifact entry="
@@ -3366,7 +3395,23 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         !module_object->vulkan_preparation_failed) {
       std::string vulkan_diagnostic;
       module_object->vulkan_module =
-          vulkan_route_->prepare(*parsed.kernel, vulkan_diagnostic);
+          [&]() -> std::unique_ptr<metaflux::backend::vulkan::VulkanKernelModule> {
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+            metaflux::backend::vulkan::SpirvLoweredModule lowered;
+            const auto result = metaflux::backend::vulkan::lower_kernel(
+                *parsed.kernel, vulkan_route_->profile(), {128U, 1U, 1U}, &lowered);
+            if (result.status != metaflux::backend::vulkan::LoweringStatus::success) {
+              vulkan_diagnostic = result.diagnostic;
+              return nullptr;
+            }
+            metaflux::backend::vulkan::VulkanProgram program{
+                std::move(lowered.entry_point), lowered.requirements,
+                std::move(lowered.reflection), std::move(lowered.spirv_binary)};
+            return vulkan_route_->prepare(program, vulkan_diagnostic);
+#else
+            return nullptr;
+#endif
+          }();
       if (module_object->vulkan_module != nullptr) {
         std::cerr << "metafluxd: vulkan route prepared artifact entry="
                   << module_object->vulkan_module->entry_point() << '\n';

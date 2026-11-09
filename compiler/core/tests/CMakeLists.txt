@@ -1,5 +1,19 @@
 find_package(Threads REQUIRED)
 
+if(METAFLUX_BUILD_CUDA_PTX_FRONTEND)
+  add_executable(metaflux_compute_semantics_test "${PROJECT_SOURCE_DIR}/tests/architecture/compute_semantics.cpp")
+  target_link_libraries(metaflux_compute_semantics_test PRIVATE
+    MetaFlux::CompilerCore MetaFlux::CompilerPtx MetaFlux::ComputeDispatch)
+  if(METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
+    target_compile_definitions(metaflux_compute_semantics_test PRIVATE METAFLUX_TEST_NATIVE_COMPUTE=1)
+    target_link_libraries(metaflux_compute_semantics_test PRIVATE MetaFlux::ComputeAmdRdna3Worker)
+    add_test(NAME metaflux.compute-routing.compiler-native COMMAND metaflux_compute_semantics_test --native)
+    set_tests_properties(metaflux.compute-routing.compiler-native PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
+  endif()
+  metaflux_configure_target(metaflux_compute_semantics_test CXX)
+  add_test(NAME metaflux.architecture-integration.compiler-semantics COMMAND metaflux_compute_semantics_test)
+endif()
+
 add_executable(metaflux_compiler_core_test compiler_core_test.cpp)
 target_link_libraries(metaflux_compiler_core_test PRIVATE MetaFlux::CompilerCore)
 metaflux_configure_target(metaflux_compiler_core_test CXX)

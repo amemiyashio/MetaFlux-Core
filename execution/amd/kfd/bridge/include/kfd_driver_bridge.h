@@ -1,12 +1,26 @@
-#ifndef METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
-#define METAFLUX_CUDA_KFD_DRIVER_BRIDGE_H
+#ifndef METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
+#define METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
 
+#include "metaflux/backend/execution.h"
 #include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Resource generation; zero means the bridge has no active resource owner. */
+uint64_t mf_kfd_bridge_generation(void);
+int mf_kfd_bridge_begin_operation(uint64_t generation);
+void mf_kfd_bridge_end_operation(void);
+
+/* Borrow this execution owner's ABI only while the captured generation lives. */
+mf_backend_status_v1 mf_kfd_bridge_binding(mf_backend_binding_v1* out);
+uint64_t mf_kfd_bridge_launch_bound(uint64_t generation,
+    uint64_t kernel, const void* args, size_t bytes,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds, int wait);
+int mf_kfd_bridge_sync_bound(uint64_t generation, uint64_t timeout_ns);
 
 /* Checks whether KFD direct hardware execution is currently initialized and active */
 int mf_kfd_bridge_is_active(void);
@@ -20,7 +34,7 @@ int mf_kfd_bridge_shutdown(void);
 /* Zero-copy host-registered memory allocation and freeing for unified APU memory */
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
-
+int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** out_host);
 /* Loads an additional code object searched after the embedded kernel blob */
 int mf_kfd_bridge_load_extra_code_object(const char* path);
 

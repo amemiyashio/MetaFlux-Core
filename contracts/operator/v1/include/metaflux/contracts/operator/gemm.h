@@ -26,6 +26,11 @@ typedef enum mf_gemm_algorithm {
   MF_GEMM_ALGO_W3A16_QUANTIZED = 15,
 } mf_gemm_algorithm_t;
 
+/* Compact F32 activation/output matrices with packed offset-binary W4 weights,
+ * FP16 scales per 32 K values, and zero tensor strides (canonical compact
+ * layout). This identifies the existing native dispatch representation. */
+#define MF_GEMM_QUANT_W4_OFFSET_BINARY_GROUP32 UINT32_C(1)
+
 
 
 typedef struct mf_gemm_descriptor {

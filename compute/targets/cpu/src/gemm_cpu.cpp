@@ -12,7 +12,8 @@ namespace metaflux::operators::cpu {
 
 CpuGemmExecutor::CpuGemmExecutor() = default;
 
-OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* /*stream*/) {
+OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_GEMM_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -40,7 +41,7 @@ OperatorStatus CpuGemmExecutor::execute(const mf_gemm_descriptor_t& desc, void* 
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 void register_cpu_operators() {

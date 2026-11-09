@@ -6,7 +6,8 @@ namespace metaflux::operators::cpu {
 CpuDirectToKvExecutor::CpuDirectToKvExecutor() = default;
 
 OperatorStatus CpuDirectToKvExecutor::execute(
-    const mf_direct_to_kv_descriptor_t& desc, void* /*stream*/) {
+    const mf_direct_to_kv_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_DIRECT_KV_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.seq_len == 0 ||
       desc.num_heads_q == 0 || desc.num_heads_kv == 0) {
     return OperatorStatus::InvalidArgs;
@@ -24,7 +25,7 @@ OperatorStatus CpuDirectToKvExecutor::execute(
 
   [[maybe_unused]] auto plan = DirectToKvPipeline::plan(desc);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

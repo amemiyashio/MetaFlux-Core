@@ -6,7 +6,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3SpeculativeVerifier::Rdna3SpeculativeVerifier() = default;
 
 OperatorStatus Rdna3SpeculativeVerifier::execute(
-    const mf_speculative_verify_descriptor_t& desc, void* /*stream*/) {
+    const mf_speculative_verify_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_SPECULATIVE_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.batch_size == 0 || desc.num_candidates == 0 || desc.vocab_size == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -28,7 +29,7 @@ OperatorStatus Rdna3SpeculativeVerifier::execute(
   // Plan verification dispatch
   [[maybe_unused]] auto plan = SpeculativeVerifier::plan(desc, 24);
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3SpeculativeVerifier::get_speculative_verify_kernel_source() {

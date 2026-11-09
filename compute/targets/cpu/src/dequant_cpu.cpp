@@ -5,7 +5,8 @@ namespace metaflux::operators::cpu {
 CpuDequantExecutor::CpuDequantExecutor() = default;
 
 OperatorStatus CpuDequantExecutor::execute(
-    const mf_dequant_descriptor_t& desc, void* /*stream*/) {
+    const mf_dequant_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::Cpu,MF_COMPUTE_DEQUANT_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -17,7 +18,7 @@ OperatorStatus CpuDequantExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 } // namespace metaflux::operators::cpu

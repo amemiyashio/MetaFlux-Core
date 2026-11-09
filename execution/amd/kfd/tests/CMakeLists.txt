@@ -1,4 +1,10 @@
 add_executable(metaflux_execution_amd_kfd_test test_amdgpu_rdna3_kfd_direct.cpp)
+add_executable(metaflux_execution_modules_test "${PROJECT_SOURCE_DIR}/tests/architecture/execution_modules.cpp")
+target_include_directories(metaflux_execution_modules_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(metaflux_execution_modules_test PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::RuntimeExecution)
+metaflux_configure_target(metaflux_execution_modules_test CXX)
+add_test(NAME metaflux.execution-sharing.modules COMMAND metaflux_execution_modules_test)
+set_tests_properties(metaflux.execution-sharing.modules PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
 target_link_libraries(
   metaflux_execution_amd_kfd_test
   PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels
@@ -13,12 +19,12 @@ set_tests_properties(
 
 add_executable(
   metaflux_kfd_driver_repair_native_test
-  test_kfd_driver_repair.cpp
-  "${PROJECT_SOURCE_DIR}/services/metafluxd/src/amdgpu_rdna3_kfd_direct_execution.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/architecture/worker_lifetime.cpp"
 )
 target_include_directories(
   metaflux_kfd_driver_repair_native_test
   PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/services/metafluxd/src"
     "${PROJECT_SOURCE_DIR}/compiler/core/include"
     "${PROJECT_SOURCE_DIR}/runtime/core/include"
@@ -32,7 +38,7 @@ target_compile_definitions(
 )
 target_link_libraries(
   metaflux_kfd_driver_repair_native_test
-  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels Threads::Threads MetaFlux::CompilerCore MetaFlux::RuntimeCore MetaFlux::ClientFastpath
+  PRIVATE MetaFlux::ComputeAmdRdna3Worker MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels Threads::Threads MetaFlux::CompilerCore MetaFlux::RuntimeCore MetaFlux::ClientFastpath
 )
 metaflux_configure_target(metaflux_kfd_driver_repair_native_test CXX)
 
@@ -45,3 +51,7 @@ set_tests_properties(
     SKIP_RETURN_CODE 77
     TIMEOUT 600
 )
+
+add_test(NAME metaflux.execution-sharing.worker COMMAND metaflux_kfd_driver_repair_native_test)
+set_tests_properties(metaflux.execution-sharing.worker PROPERTIES
+  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+
 #include "managed-renames.h"
 
 #define METAFLUX_CUDA_ABI_INTERNAL 1
@@ -15,7 +16,6 @@
 #if METAFLUX_PROVIDER_CDEV
 #include "metaflux/transport/cdev.h"
 #endif
-#include "kfd_driver_bridge.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -3067,9 +3067,6 @@ CUresult cuInit(unsigned int flags) {
   }
   mf_cuda_lock();
   result = mf_cuda_initialize_locked();
-  if (result == CUDA_SUCCESS) {
-    (void)mf_kfd_bridge_init();
-  }
   mf_cuda_unlock();
   return result;
 }
@@ -4445,12 +4442,6 @@ static CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_obj
   command.arguments[0] = record->remote_generation;
   result = mf_cuda_submit_locked(&command, &completion);
   if (result == CUDA_SUCCESS) {
-    if (record->aux == UINT32_C(0x4B4644) && record->materialized_generation != UINT64_C(0)) {
-      (void)mf_kfd_bridge_free((void*)(uintptr_t)record->materialized_generation, (size_t)record->size);
-      record->aux = UINT32_C(0);
-      record->materialized_id = UINT64_C(0);
-      record->materialized_generation = UINT64_C(0);
-    }
     record->active = UINT32_C(0);
   }
   return result;
@@ -4856,9 +4847,6 @@ CUresult cuCtxSynchronize(void) {
     if (result == CUDA_SUCCESS) {
       result = mf_cuda_take_async_error_locked(index, context->generation, UINT32_C(0),
                                                MF_CUDA_INDEX_NONE, UINT32_C(0), target_request);
-    }
-    if (mf_kfd_bridge_is_active() && mf_kfd_bridge_sync() != 0 && result == CUDA_SUCCESS) {
-      result = CUDA_ERROR_LAUNCH_FAILED;
     }
   }
   mf_cuda_unlock();
@@ -5621,15 +5609,6 @@ CUresult cuMemAlloc_v2(CUdeviceptr* device_pointer, size_t bytes) {
       record->remote_generation = completion.result_generation;
       record->address = mf_cuda_global.next_address;
       record->size = (uint64_t)bytes;
-      if (mf_kfd_bridge_is_active()) {
-        void* kfd_cpu = NULL;
-        uint64_t kfd_gva = 0;
-        if (mf_kfd_bridge_alloc((size_t)aligned_bytes, &kfd_cpu, &kfd_gva) == 0) {
-          record->materialized_id = kfd_gva;
-          record->materialized_generation = (uint64_t)(uintptr_t)kfd_cpu;
-          record->aux = UINT32_C(0x4B4644);
-        }
-      }
       mf_cuda_global.next_address += aligned_bytes + MF_CUDA_ADDRESS_GUARD;
       *device_pointer = (CUdeviceptr)record->address;
     }
@@ -5767,31 +5746,6 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
         destination_memory->owner_context != context_index) ||
        (source_memory != (mf_cuda_object*)0 && source_memory->owner_context != context_index))) {
     result = CUDA_ERROR_INVALID_CONTEXT;
-  }
-  if (result == CUDA_SUCCESS) {
-    if (direction == MF_CUDA_COPY_H2D && destination_memory != (mf_cuda_object*)0 &&
-        destination_memory->aux == UINT32_C(0x4B4644) && destination_memory->materialized_generation != UINT64_C(0)) {
-      void* dst = (void*)((uintptr_t)destination_memory->materialized_generation + destination_offset);
-      memcpy(dst, source_host, bytes);
-      mf_cuda_queue_unlock();
-      return CUDA_SUCCESS;
-    }
-    if (direction == MF_CUDA_COPY_D2H && source_memory != (mf_cuda_object*)0 &&
-        source_memory->aux == UINT32_C(0x4B4644) && source_memory->materialized_generation != UINT64_C(0)) {
-      const void* src = (const void*)((uintptr_t)source_memory->materialized_generation + source_offset);
-      memcpy(destination_host, src, bytes);
-      mf_cuda_queue_unlock();
-      return CUDA_SUCCESS;
-    }
-    if (direction == MF_CUDA_COPY_D2D && destination_memory != (mf_cuda_object*)0 && source_memory != (mf_cuda_object*)0 &&
-        destination_memory->aux == UINT32_C(0x4B4644) && source_memory->aux == UINT32_C(0x4B4644) &&
-        destination_memory->materialized_generation != UINT64_C(0) && source_memory->materialized_generation != UINT64_C(0)) {
-      void* dst = (void*)((uintptr_t)destination_memory->materialized_generation + destination_offset);
-      const void* src = (const void*)((uintptr_t)source_memory->materialized_generation + source_offset);
-      memcpy(dst, src, bytes);
-      mf_cuda_queue_unlock();
-      return CUDA_SUCCESS;
-    }
   }
   if (result == CUDA_SUCCESS && mf_cuda_global.cdev_active == UINT32_C(0) &&
       direction != MF_CUDA_COPY_D2D &&
@@ -6153,9 +6107,6 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
     if (result == CUDA_SUCCESS) {
       result = mf_cuda_take_async_error_locked(context_index, context->generation, UINT32_C(1),
                                                stream_index, stream_generation, target_request);
-    }
-    if (mf_kfd_bridge_is_active() && mf_kfd_bridge_sync() != 0 && result == CUDA_SUCCESS) {
-      result = CUDA_ERROR_LAUNCH_FAILED;
     }
   }
   mf_cuda_unlock();
@@ -6626,17 +6577,6 @@ static int mf_cuda_matrix_span(uint32_t rows, uint32_t columns, uint32_t leading
   return 1;
 }
 
-static uint64_t mf_cuda_resolve_gva_locked(CUdeviceptr dptr) {
-  mf_cuda_object* mem_obj = (mf_cuda_object*)0;
-  uint64_t mem_off = 0;
-  if (mf_cuda_memory_locked(dptr, 1, &mem_obj, &mem_off) == CUDA_SUCCESS && mem_obj != (mf_cuda_object*)0) {
-    return (mem_obj->aux == UINT32_C(0x4B4644) && mem_obj->materialized_id != 0)
-               ? (mem_obj->materialized_id + mem_off)
-               : (mem_obj->remote_id + mem_off);
-  }
-  return (uint64_t)dptr;
-}
-
 static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, unsigned int grid_y,
                                       unsigned int grid_z, unsigned int block_x,
                                       unsigned int block_y, unsigned int block_z,
@@ -6719,169 +6659,6 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   }
   if (result == CUDA_SUCCESS) {
     const char* k_name = mf_function_names[function_index];
-    if (mf_kfd_bridge_is_active() && k_name != (const char*)0 && k_name[0] != '\0') {
-      /* 1. Specialized GEMM / GEMV Routing */
-      if ((strstr(k_name, "gemm") != (char*)0 || strstr(k_name, "matmul") != (char*)0 ||
-           strstr(k_name, "linear") != (char*)0 || strstr(k_name, "addmm") != (char*)0) &&
-          kernel_parameters != (void**)0 && kernel_parameters[0] != (void*)0 &&
-          kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t dest = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-        uint64_t left = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-        uint64_t right = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-        uint32_t m_val = kernel_parameters[6] != (void*)0 ? *(const uint32_t*)kernel_parameters[6] : (grid_y > 0 ? grid_y * 128U : 128U);
-        uint32_t n_val = kernel_parameters[7] != (void*)0 ? *(const uint32_t*)kernel_parameters[7] : (grid_x > 0 ? grid_x * 128U : 128U);
-        uint32_t k_val = kernel_parameters[8] != (void*)0 ? *(const uint32_t*)kernel_parameters[8] : n_val;
-
-        if (m_val <= 4U) {
-          uint64_t gemv_kobj = mf_kfd_bridge_get_kernel_object("gemv_split_k");
-          if (gemv_kobj != 0) {
-            struct {
-              uint64_t c;
-              uint64_t a;
-              uint64_t b;
-              uint32_t n;
-              uint32_t k;
-              uint32_t split_k;
-            } gemv_args;
-            gemv_args.c = dest;
-            gemv_args.a = left;
-            gemv_args.b = right;
-            gemv_args.n = n_val;
-            gemv_args.k = k_val;
-            gemv_args.split_k = 1U;
-            uint32_t gx = ((n_val + 255U) / 256U) * 256U;
-            (void)mf_kfd_bridge_launch_kernel(
-                gemv_kobj,
-                &gemv_args, sizeof(gemv_args),
-                gx, 1U, 1U,
-                256U, 1U, 1U,
-                mf_kfd_bridge_get_kernel_group_segment_size("gemv_split_k"), 0);
-            mf_cuda_queue_unlock();
-            return CUDA_SUCCESS;
-          }
-        } else {
-          uint64_t wmma_kobj = mf_kfd_bridge_get_kernel_object("gemm_wmma_128");
-          if (wmma_kobj != 0) {
-            struct {
-              uint64_t c;
-              uint64_t a;
-              uint64_t b;
-              uint32_t m;
-              uint32_t n;
-              uint32_t k;
-            } gemm_args;
-            gemm_args.c = dest;
-            gemm_args.a = left;
-            gemm_args.b = right;
-            gemm_args.m = m_val;
-            gemm_args.n = n_val;
-            gemm_args.k = k_val;
-            uint32_t gx = ((n_val + 127U) / 128U) * 256U;
-            uint32_t gy = (m_val + 127U) / 128U;
-            if (gy == 0) gy = 1U;
-            (void)mf_kfd_bridge_launch_kernel(
-                wmma_kobj,
-                &gemm_args, sizeof(gemm_args),
-                gx, gy, 1U,
-                256U, 1U, 1U,
-                mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_128"), 0);
-            mf_cuda_queue_unlock();
-            return CUDA_SUCCESS;
-          }
-        }
-      }
-
-      /* 2. Specialized RMSNorm Routing */
-      if (strstr(k_name, "rmsnorm") != (char*)0 && kernel_parameters != (void**)0 &&
-          kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t rms_kobj = mf_kfd_bridge_get_kernel_object(k_name);
-        if (rms_kobj != 0) {
-          struct {
-            uint64_t y;
-            uint64_t x;
-            uint64_t gamma;
-            uint32_t rows;
-            uint32_t hidden;
-            float eps;
-          } rms_args;
-          rms_args.y = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-          rms_args.x = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-          rms_args.gamma = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-          rms_args.hidden = kernel_parameters[4] != (void*)0 ? *(const uint32_t*)kernel_parameters[4] : 4096U;
-          rms_args.eps = kernel_parameters[5] != (void*)0 ? *(const float*)kernel_parameters[5] : 1e-5f;
-          rms_args.rows = kernel_parameters[8] != (void*)0 ? *(const uint32_t*)kernel_parameters[8] : 1U;
-          uint32_t gx = rms_args.rows * 256U;
-          if (gx == 0) gx = 256U;
-          (void)mf_kfd_bridge_launch_kernel(
-              rms_kobj,
-              &rms_args, sizeof(rms_args),
-              gx, 1U, 1U,
-              256U, 1U, 1U,
-              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
-          mf_cuda_queue_unlock();
-          return CUDA_SUCCESS;
-        }
-      }
-
-      /* 3. Specialized Elementwise Add / Mul Routing */
-      if ((strstr(k_name, "elementwise") != (char*)0 ||
-           strcmp(k_name, "add_f32") == 0 || strcmp(k_name, "mul_f32") == 0 ||
-           strcmp(k_name, "add_f16") == 0 || strcmp(k_name, "mul_f16") == 0) &&
-          kernel_parameters != (void**)0 && kernel_parameters[0] != (void*)0 &&
-          kernel_parameters[1] != (void*)0 && kernel_parameters[2] != (void*)0) {
-        uint64_t elt_kobj = mf_kfd_bridge_get_kernel_object(k_name);
-        if (elt_kobj != 0) {
-          struct {
-            uint64_t c;
-            uint64_t a;
-            uint64_t b;
-            uint32_t n;
-          } elt_args;
-          elt_args.c = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[0]);
-          elt_args.a = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[1]);
-          elt_args.b = mf_cuda_resolve_gva_locked(*(const CUdeviceptr*)kernel_parameters[2]);
-          elt_args.n = kernel_parameters[3] != (void*)0 ? *(const uint32_t*)kernel_parameters[3] : (grid_x * block_x);
-          uint32_t gx = ((elt_args.n / 4U + 255U) / 256U) * 256U;
-          if (gx == 0) gx = 256U;
-          (void)mf_kfd_bridge_launch_kernel(
-              elt_kobj,
-              &elt_args, sizeof(elt_args),
-              gx, 1U, 1U,
-              256U, 1U, 1U,
-              mf_kfd_bridge_get_kernel_group_segment_size(k_name), 0);
-          mf_cuda_queue_unlock();
-          return CUDA_SUCCESS;
-        }
-      }
-
-      /* 4. Generic Kernel Dispatch */
-      const uint64_t kfd_kobj = mf_kfd_bridge_get_kernel_object(k_name);
-      if (kfd_kobj != 0) {
-        uint64_t karg_buf[64] = {0};
-        size_t karg_pos = 0;
-        uint32_t pi = 0;
-        for (pi = 0; pi < 16 && kernel_parameters[pi] != (void*)0; ++pi) {
-          CUdeviceptr dptr = *(const CUdeviceptr*)kernel_parameters[pi];
-          uint64_t gva = mf_cuda_resolve_gva_locked(dptr);
-          if (gva != (uint64_t)dptr) {
-            karg_buf[karg_pos++] = gva;
-          } else {
-            uint64_t scalar_val = 0;
-            memcpy(&scalar_val, kernel_parameters[pi], sizeof(uint64_t));
-            karg_buf[karg_pos++] = scalar_val;
-          }
-        }
-        (void)mf_kfd_bridge_launch_kernel(
-            kfd_kobj,
-            karg_buf, karg_pos * sizeof(uint64_t),
-            grid_x, grid_y, grid_z,
-            (uint16_t)block_x, (uint16_t)block_y, (uint16_t)block_z,
-            shared_memory_bytes,
-            0);
-        mf_cuda_queue_unlock();
-        return CUDA_SUCCESS;
-      }
-    }
     if (mf_cuda_entry_trace_enabled() != 0 &&
         (k_name[0] == '\0' || strstr(k_name, "RowwiseMomentsCUDAKernel") == (char*)0)) {
       fprintf(stderr, "MF_LAUNCH f=%p grid=%ux%u\n", (void*)function, grid_x, block_x);

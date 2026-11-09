@@ -33,6 +33,7 @@ target_link_libraries(
   metaflux_compute_core
   PUBLIC
     MetaFlux::OperatorContract
+    MetaFlux::ComputeDispatch
     MetaFlux::SharedDeviceLayout
 )
 

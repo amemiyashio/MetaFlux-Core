@@ -5,7 +5,8 @@ namespace metaflux::operators::amd_rdna3 {
 Rdna3DequantExecutor::Rdna3DequantExecutor() = default;
 
 OperatorStatus Rdna3DequantExecutor::execute(
-    const mf_dequant_descriptor_t& desc, void* /*stream*/) {
+    const mf_dequant_descriptor_t& desc, void* stream) {
+  if (stream) return execute_context(TargetBackend::AmdRdna3,MF_COMPUTE_DEQUANT_DESCRIPTOR,&desc,sizeof(desc),stream);
   if (desc.m == 0 || desc.n == 0 || desc.k == 0) {
     return OperatorStatus::InvalidArgs;
   }
@@ -18,7 +19,7 @@ OperatorStatus Rdna3DequantExecutor::execute(
     return OperatorStatus::InvalidArgs;
   }
 
-  return OperatorStatus::Success;
+  return OperatorStatus::Unsupported;
 }
 
 const char* Rdna3DequantExecutor::get_dequant_kernel_source() {
