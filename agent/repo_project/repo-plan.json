@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-peak-energy",
-  "repo_initiative": "initiative-peak-energy",
-  "repo_plan_id": "plan-peak-energy",
-  "repo_plan_revision": 866,
+  "repo_active_root_task_id": "goal-gpu-cache",
+  "repo_initiative": "initiative-gpu-cache",
+  "repo_plan_id": "plan-gpu-cache",
+  "repo_plan_revision": 867,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3040,7 +3040,79 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure peak workload energy efficiency"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-weight-cache"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/analyze.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-weight-cache",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate GPU hardware-cache and packed-weight reuse using the delivered W4 kernels, matched fine/coarse memory placement, independent numeric checks, repeated throughput and simultaneous SoC energy; preserve raw evidence and qualify model-level limits without promoting an unqualified runtime variant.",
+      "repo_id": "goal-gpu-cache",
+      "repo_outcome": "Evaluate GPU hardware-cache and packed-weight reuse using the delivered W4 kernels, matched fine/coarse memory placement, independent numeric checks, repeated throughput and simultaneous SoC energy; preserve raw evidence and qualify model-level limits without promoting an unqualified runtime variant.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache",
+        "docs/performance/2026-11-10-gpu-weight-cache.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Evaluate GPU hardware-cache and weight reuse"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-weight-cache"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/analyze.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-weight-cache",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate GPU hardware-cache and packed-weight reuse using the delivered W4 kernels, matched fine/coarse memory placement, independent numeric checks, repeated throughput and simultaneous SoC energy; preserve raw evidence and qualify model-level limits without promoting an unqualified runtime variant.",
+      "repo_id": "task-gpu-cache",
+      "repo_outcome": "Evaluate GPU hardware-cache and packed-weight reuse using the delivered W4 kernels, matched fine/coarse memory placement, independent numeric checks, repeated throughput and simultaneous SoC energy; preserve raw evidence and qualify model-level limits without promoting an unqualified runtime variant.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-cache",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache",
+        "docs/performance/2026-11-10-gpu-weight-cache.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Evaluate GPU hardware-cache and weight reuse"
     }
   ],
-  "repo_work_item": "work-item-peak-energy-0001"
+  "repo_work_item": "work-item-gpu-cache-0001"
 }
