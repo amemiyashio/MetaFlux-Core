@@ -234,11 +234,13 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     if (!mf_queue_flush()) return false;
     bind_scratch_generation(generation);
     const bool batched = m >= MF_W_WMMA_MIN_M;
+    const bool shared_rows = weight->w4 && m > 1U && !batched;
     const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
     const char *kernel_name = batched
         ? (weight->w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16")
-        : (weight->w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k");
+        : (shared_rows ? "gemv_w4a16_rows4" :
+           (weight->w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k"));
     const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
     const uint64_t reduce = split_k > 1U ? mf_kfd_bridge_get_kernel_object("split_k_reduce") : 0;
@@ -247,7 +249,7 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     /* Resolve kernels and allocate all resources before the first dispatch. */
     if (!cast || !kernel || (split_k > 1U && !reduce) ||
         !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, (size_t)tiled_m * k * sizeof(uint16_t)) ||
-        (batched && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
+        ((batched || shared_rows) && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
                                                        (size_t)tiled_m * n * sizeof(float))) ||
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
                                            (size_t)split_k * n * m * sizeof(float)))) return false;
@@ -265,6 +267,23 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
             g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
         ok = mf_queue_launch(kernel, &args, sizeof(args), (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS,
                              tiled_m / MF_W_ROW_TILE, 1U, MF_W_GEMV_THREADS, 1U, 1U, kernel_lds);
+    } else if (ok && shared_rows) {
+        /* A weight vector serves up to four activation rows. Partials use
+         * [split][row][column], so the existing reducer handles all rows. */
+        struct {
+            uint64_t out,a,b,scales;
+            uint32_t n,k,split,group,m,pad;
+        } args={split_k>1U ? g_partials_va : g_c_va,g_a_va,
+            weight->packed_va,weight->scales_va,n,k,split_k,MF_W_GROUP_SIZE,m,0};
+        const uint32_t gx=((n/4U+MF_W_GEMV_THREADS-1U)/MF_W_GEMV_THREADS)*MF_W_GEMV_THREADS;
+        ok=mf_queue_launch(kernel,&args,sizeof(args),gx,split_k,(m+3U)/4U,
+            MF_W_GEMV_THREADS,1U,1U,kernel_lds);
+        if (ok && split_k>1U) {
+            struct mf_reduce_args reduction={g_c_va,g_partials_va,0,m*n,n,split_k,0};
+            const uint32_t reduce_x=((m*n/4U+MF_W_GEMV_THREADS-1U)/MF_W_GEMV_THREADS)*MF_W_GEMV_THREADS;
+            ok=mf_queue_launch(reduce,&reduction,sizeof(reduction),reduce_x,1U,1U,
+                MF_W_GEMV_THREADS,1U,1U,reduce_lds);
+        }
     } else if (ok) {
         const uint32_t columns_per_thread = weight->w4 ? 4U : 1U;
         const uint32_t gx = (((n + columns_per_thread - 1U) / columns_per_thread +
@@ -286,12 +305,12 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
             }
         }
     }
-    /* Production keeps each launch synchronous and WMMA output in scratch.
+    /* Production keeps each launch synchronous and multirow output in scratch.
      * Direct-output/chaining candidates failed full-model repeatability.
      * Drain successful earlier launches even after a later diagnostic submit fails. */
     const bool drained = mf_queue_flush();
     if (!ok || !drained) return false;
-    if (batched) {
+    if (batched || shared_rows) {
         const uint64_t copy_started = mf_repo_measurement_start();
         memcpy(request->output_cpu, g_c_cpu, (size_t)m * n * sizeof(float));
         mf_repo_measurement_transfer(copy_started);
