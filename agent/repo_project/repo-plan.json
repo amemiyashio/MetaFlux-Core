@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-project-docs",
-  "repo_initiative": "initiative-project-docs",
-  "repo_plan_id": "plan-project-docs",
-  "repo_plan_revision": 840,
+  "repo_active_root_task_id": "goal-peak-energy",
+  "repo_initiative": "initiative-peak-energy",
+  "repo_plan_id": "plan-peak-energy",
+  "repo_plan_revision": 851,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2926,7 +2926,7 @@
         "docs/performance/2026-11-10-gpu-midsize.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Refresh project and Agent documentation from delivered GPU evidence"
     },
@@ -2967,10 +2967,80 @@
         "docs/performance/2026-11-10-gpu-midsize.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Refresh project and Agent documentation from delivered GPU evidence"
+    },
+    {
+      "repo_acceptance": [
+        "check:peak-energy"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/agent/agent_tmp/peak-energy/analyze.py",
+            "--verify"
+          ],
+          "repo_id": "peak-energy",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
+      "repo_id": "goal-peak-energy",
+      "repo_outcome": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "docs/performance/2026-11-10-peak-energy.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure peak workload energy efficiency"
+    },
+    {
+      "repo_acceptance": [
+        "check:peak-energy"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/agent/agent_tmp/peak-energy/analyze.py",
+            "--verify"
+          ],
+          "repo_id": "peak-energy",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
+      "repo_id": "task-peak-energy",
+      "repo_outcome": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-peak-energy",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "docs/performance/2026-11-10-peak-energy.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure peak workload energy efficiency"
     }
   ],
-  "repo_work_item": "work-item-project-docs-0001"
+  "repo_work_item": "work-item-peak-energy-0001"
 }
