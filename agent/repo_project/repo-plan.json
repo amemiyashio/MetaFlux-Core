@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-peak-energy",
   "repo_initiative": "initiative-peak-energy",
   "repo_plan_id": "plan-peak-energy",
-  "repo_plan_revision": 851,
+  "repo_plan_revision": 866,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3002,7 +3002,7 @@
         "docs/performance/2026-11-10-peak-energy.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure peak workload energy efficiency"
     },
@@ -3037,7 +3037,7 @@
         "docs/performance/2026-11-10-peak-energy.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure peak workload energy efficiency"
     }

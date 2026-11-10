@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-peak-energy",
     "repo_label": "Peak workload energy efficiency",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-peak-energy-0001",
       "repo_initiative": "initiative-peak-energy",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure delivered peak model throughput and simultaneous SoC energy at 1/8/16 concurrency, preserve raw power channels and their disagreement, verify generated output and device health, and provide a qualified efficiency comparison without changing runtime or power settings.",
       "repo_acceptance": [
         "Fresh fixed-model runs at 1/8/16 concurrency retain complete text, timestamps, power, CPU/GPU observations, artifact hashes and health.",
