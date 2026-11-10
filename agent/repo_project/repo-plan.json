@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-midsize",
-  "repo_initiative": "initiative-gpu-midsize",
-  "repo_plan_id": "plan-gpu-midsize",
-  "repo_plan_revision": 820,
+  "repo_active_root_task_id": "goal-project-docs",
+  "repo_initiative": "initiative-project-docs",
+  "repo_plan_id": "plan-project-docs",
+  "repo_plan_revision": 840,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2812,9 +2812,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally. Isolate and repair the baseline generation instability before accepting performance. A potential attention maximum/sum reduction scratch reuse race requires independent stress evidence. For a fair dispatch comparison, both performance controls must include any proven stability repair; preserve the original unmodified failing baseline and its exact provenance. Require additional repeated four-request real generation checks on both controls.",
       "repo_id": "goal-gpu-midsize",
-      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally. Isolate and repair the baseline generation instability before accepting performance. A potential attention maximum/sum reduction scratch reuse race requires independent stress evidence. For a fair dispatch comparison, both performance controls must include any proven stability repair; preserve the original unmodified failing baseline and its exact provenance. Require additional repeated four-request real generation checks on both controls.",
       "repo_owner": "compute",
       "repo_parent_task_id": null,
       "repo_priority": 100,
@@ -2825,10 +2825,13 @@
         "adapters/ggml/tests/test_w4a16_route.c",
         "adapters/ggml/tests/gpu_residency.cpp",
         "adapters/ggml/tests/gpu_midsize_check.py",
-        "docs/performance/2026-11-10-gpu-midsize.md"
+        "docs/performance/2026-11-10-gpu-midsize.md",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Avoid padded WMMA for midsize GPU decode batches"
     },
@@ -2863,9 +2866,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally. Isolate and repair the baseline generation instability before accepting performance. A potential attention maximum/sum reduction scratch reuse race requires independent stress evidence. For a fair dispatch comparison, both performance controls must include any proven stability repair; preserve the original unmodified failing baseline and its exact provenance. Require additional repeated four-request real generation checks on both controls.",
       "repo_id": "task-gpu-midsize",
-      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally. Isolate and repair the baseline generation instability before accepting performance. A potential attention maximum/sum reduction scratch reuse race requires independent stress evidence. For a fair dispatch comparison, both performance controls must include any proven stability repair; preserve the original unmodified failing baseline and its exact provenance. Require additional repeated four-request real generation checks on both controls.",
       "repo_owner": "compute",
       "repo_parent_task_id": "goal-gpu-midsize",
       "repo_priority": 100,
@@ -2876,13 +2879,98 @@
         "adapters/ggml/tests/test_w4a16_route.c",
         "adapters/ggml/tests/gpu_residency.cpp",
         "adapters/ggml/tests/gpu_midsize_check.py",
-        "docs/performance/2026-11-10-gpu-midsize.md"
+        "docs/performance/2026-11-10-gpu-midsize.md",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Avoid padded WMMA for midsize GPU decode batches"
+    },
+    {
+      "repo_acceptance": [
+        "check:focused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run(['git', 'diff', '--check', 'HEAD^', 'HEAD'], check=True)\nlinks = 0\nfor name in ['README.md', 'agent/repo-readme.md', 'agent/repo_project/repo-readme.md', 'adapters/ggml/README.md', 'compute/targets/amd/rdna3/README.md', 'docs/architecture/module-capabilities.md', 'docs/performance/2026-11-10-gpu-midsize.md']:\n    path = Path(name)\n    content = path.read_text()\n    assert content.endswith('\\n'), name\n    assert all(line == line.rstrip() for line in content.splitlines()), name\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, name\n    assert 'plugins/compat/llama_cpp/' not in content, name\n    assert 'plugins/backend/amd/direct/rdna3/' not in content, name\n    for target in re.findall(r'\\]\\(([^)]+)\\)', content):\n        if '://' in target or target.startswith('#'):\n            continue\n        assert (path.parent / target.split('#')[0]).exists(), (name, target)\n        links += 1\nprint(f'Checked {len(['README.md', 'agent/repo-readme.md', 'agent/repo_project/repo-readme.md', 'adapters/ggml/README.md', 'compute/targets/amd/rdna3/README.md', 'docs/architecture/module-capabilities.md', 'docs/performance/2026-11-10-gpu-midsize.md'])} documents and {links} local links; whitespace, fences and retired paths valid.')\n"
+          ],
+          "repo_id": "focused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
+      "repo_id": "goal-project-docs",
+      "repo_outcome": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "README.md",
+        "agent/repo-readme.md",
+        "agent/repo_project/repo-readme.md",
+        "adapters/ggml/README.md",
+        "compute/targets/amd/rdna3/README.md",
+        "docs/architecture/module-capabilities.md",
+        "docs/performance/2026-11-10-gpu-midsize.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Refresh project and Agent documentation from delivered GPU evidence"
+    },
+    {
+      "repo_acceptance": [
+        "check:focused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "from pathlib import Path\nimport re, subprocess\nsubprocess.run(['git', 'diff', '--check', 'HEAD^', 'HEAD'], check=True)\nlinks = 0\nfor name in ['README.md', 'agent/repo-readme.md', 'agent/repo_project/repo-readme.md', 'adapters/ggml/README.md', 'compute/targets/amd/rdna3/README.md', 'docs/architecture/module-capabilities.md', 'docs/performance/2026-11-10-gpu-midsize.md']:\n    path = Path(name)\n    content = path.read_text()\n    assert content.endswith('\\n'), name\n    assert all(line == line.rstrip() for line in content.splitlines()), name\n    assert sum(line.startswith(chr(96)*3) for line in content.splitlines()) % 2 == 0, name\n    assert 'plugins/compat/llama_cpp/' not in content, name\n    assert 'plugins/backend/amd/direct/rdna3/' not in content, name\n    for target in re.findall(r'\\]\\(([^)]+)\\)', content):\n        if '://' in target or target.startswith('#'):\n            continue\n        assert (path.parent / target.split('#')[0]).exists(), (name, target)\n        links += 1\nprint(f'Checked {len(['README.md', 'agent/repo-readme.md', 'agent/repo_project/repo-readme.md', 'adapters/ggml/README.md', 'compute/targets/amd/rdna3/README.md', 'docs/architecture/module-capabilities.md', 'docs/performance/2026-11-10-gpu-midsize.md'])} documents and {links} local links; whitespace, fences and retired paths valid.')\n"
+          ],
+          "repo_id": "focused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
+      "repo_id": "task-project-docs",
+      "repo_outcome": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-project-docs",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "maintenance",
+      "repo_scope": [
+        "README.md",
+        "agent/repo-readme.md",
+        "agent/repo_project/repo-readme.md",
+        "adapters/ggml/README.md",
+        "compute/targets/amd/rdna3/README.md",
+        "docs/architecture/module-capabilities.md",
+        "docs/performance/2026-11-10-gpu-midsize.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Refresh project and Agent documentation from delivered GPU evidence"
     }
   ],
-  "repo_work_item": "work-item-gpu-midsize-0001"
+  "repo_work_item": "work-item-project-docs-0001"
 }

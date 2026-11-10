@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+  "repo_objective": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,23 +8,35 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-midsize",
-    "repo_label": "GPU midsize decode dispatch",
+    "repo_id": "initiative-project-docs",
+    "repo_label": "Project and Agent documentation refresh",
     "repo_status": "active",
-    "repo_objective": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+    "repo_objective": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-midsize-0001"
+      "work-item-project-docs-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-project-docs-0001",
+      "repo_initiative": "initiative-project-docs",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Refresh project and explanatory Agent documentation against delivered source and GPU evidence; describe current architecture, plugin boundaries, actual model throughput, retained failures and unfinished goals. Validate document links and consistency, and deliver detailed local Git commits without changing runtime or Harness policy.",
+      "repo_acceptance": [
+        "Project and Agent documentation matches current source ownership and delivered GPU evidence; historical failed and deferred goals remain explicit.",
+        "Focused document validation, parent integration and local commit delivery pass; no runtime, Harness policy or Nix inputs change."
+      ]
+    },
+    {
       "repo_id": "work-item-gpu-midsize-0001",
       "repo_initiative": "initiative-gpu-midsize",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
-      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_status": "completed",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally. Isolate and repair the baseline generation instability before accepting performance. A potential attention maximum/sum reduction scratch reuse race requires independent stress evidence. For a fair dispatch comparison, both performance controls must include any proven stability repair; preserve the original unmodified failing baseline and its exact provenance. Require additional repeated four-request real generation checks on both controls.",
       "repo_acceptance": [
+        "Preserve rejected v1 and the abnormal baseline generation. Independently reproduce and repair the identified numerical instability, and include the same proven stability repair in both performance controls with traceable sources; repeated four-request generation must pass.",
         "Measure real model matrix shapes with frozen baseline/candidate modules; small-batch boundaries and split-K branches pass independent CPU and exact serial GPU parity.",
         "Sixteen-sequence complete logits match the accepted serial GPU reference; repeated candidate checks, >=8192-token CPU-reference PPL <=1.01 and full GPU core math routing pass.",
         "Three alternating pairs at 1/4/8/16 requests retain identical output text, >=3% sixteen-request throughput gain and >=0.99 ratios elsewhere; preserve raw latency, CPU/GPU telemetry and health.",
