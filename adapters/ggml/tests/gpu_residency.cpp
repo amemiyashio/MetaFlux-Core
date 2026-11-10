@@ -47,7 +47,7 @@ int main(int argc, char ** argv) {
     bool gpu = std::string(argv[5]) == "metaflux";
     const char *seq_setting=std::getenv("MF_REPO_AUDIT_SEQUENCES");
     const int sequences=seq_setting?std::stoi(seq_setting):1;
-    if (sequences!=1 && (sequences!=4 || !gpu)) return 2;
+    if (sequences!=1 && ((sequences!=4 && sequences!=8 && sequences!=16) || !gpu)) return 2;
     const char * client_dir = std::getenv("METAFLUX_CLIENT_DIR");
     if (client_dir) {
         ggml_backend_load_all_from_path(client_dir);
@@ -96,7 +96,7 @@ int main(int argc, char ** argv) {
     auto cp = llama_context_default_params();
     cp.n_ctx = 512; cp.n_batch = 512; cp.n_ubatch = 128;
     cp.n_seq_max=sequences;cp.kv_unified=true;
-    if (sequences==4) cp.n_ctx=4096;
+    if (sequences>1) cp.n_ctx=4096;
     cp.n_threads = cp.n_threads_batch = gpu ? 1 : 8;
     cp.offload_kqv = gpu; cp.op_offload = gpu;
     if (gpu) { cp.cb_eval = audit; cp.cb_eval_user_data = &route; }
@@ -107,7 +107,7 @@ int main(int argc, char ** argv) {
     int vocabulary_size = llama_vocab_n_tokens(vocab);
     const char *block_limit=std::getenv("MF_REPO_QUALITY_BLOCKS");
     const size_t blocks=block_limit?std::stoul(block_limit):17;
-    if (!blocks || blocks>17 || (sequences==4 && blocks!=1)) return 2;
+    if (!blocks || blocks>17 || (sequences>1 && blocks!=1)) return 2;
     for (size_t start = 0; start < blocks*512; start += 512) {
         std::cerr << "quality block " << start / 512 + 1 << "/" << tokens.size() / 512 << " started" << std::endl;
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -149,17 +149,18 @@ int main(int argc, char ** argv) {
         llama_batch_free(batch);
         std::cerr << "quality block " << start / 512 + 1 << " completed, predicted tokens=" << nll.size() << std::endl;
     }
-    if (sequences==4) {
+    if (sequences>1) {
         std::ofstream final_logits;
         if (const char *path=std::getenv("MF_REPO_FINAL_LOGITS"))
             final_logits.open(path,std::ios::binary);
-        auto batch=llama_batch_init(4,0,1);batch.n_tokens=4;
-        for (int i=0;i<4;++i) {
-            batch.token[i]=tokens[(i+1)*128];batch.pos[i]=128;
+        const int prefix=512/sequences;
+        auto batch=llama_batch_init(sequences,0,1);batch.n_tokens=sequences;
+        for (int i=0;i<sequences;++i) {
+            batch.token[i]=tokens[(i+1)*prefix];batch.pos[i]=prefix;
             batch.n_seq_id[i]=1;batch.seq_id[i][0]=i;batch.logits[i]=1;
         }
         if (llama_decode(ctx,batch)!=0) return 1;
-        for (int row=0;row<4;++row) {
+        for (int row=0;row<sequences;++row) {
             const float *logits=llama_get_logits_ith(ctx,row);
             if (!logits) return 1;
             for (int col=0;col<vocabulary_size;++col) if (!std::isfinite(logits[col])) return 1;

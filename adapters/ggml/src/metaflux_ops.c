@@ -56,6 +56,15 @@ static uint64_t mf_hash_bytes(const void * data, size_t bytes) {
 static uint64_t g_attn_hash_k_before;
 static uint64_t g_attn_hash_v_before;
 static uint64_t g_attn_hash_q_before;
+static long g_attn_audit_budget = -2;
+
+static bool mf_attn_audit_requested(void) {
+    if (g_attn_audit_budget == -2) {
+        const char *value = getenv("MF_ATTN_AUDIT");
+        g_attn_audit_budget = value ? atol(value) : 0;
+    }
+    return g_attn_audit_budget > 0;
+}
 
 static float mf_op_param_f32(const struct ggml_tensor * node, int index) {
     float value = 0.0f;
@@ -304,11 +313,16 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     args.out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args.out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
     args.mask_pass = mask_pass;
-    g_attn_hash_k_before = mf_hash_bytes(k->data, ggml_nbytes(k));
-    g_attn_hash_v_before = mf_hash_bytes(v->data, ggml_nbytes(v));
-    g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
+    /* Diagnostic scans touch the entire strided KV span on the host. Keep them
+     * out of normal GPU execution, including after an audit budget is spent. */
+    const bool audit = mf_attn_audit_requested();
+    if (audit) {
+        g_attn_hash_k_before = mf_hash_bytes(k->data, ggml_nbytes(k));
+        g_attn_hash_v_before = mf_hash_bytes(v->data, ggml_nbytes(v));
+        g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
+    }
     const bool launched = mf_adapter_compute(MF_COMPUTE_ATTENTION,&args,sizeof(args),NULL,0);
-    if (launched) {
+    if (launched && audit) {
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
     }
     return launched;
@@ -377,15 +391,7 @@ static bool mf_meta_dispatch(struct ggml_tensor * node) {
  * Enabled with MF_ATTN_AUDIT=<checks>. */
 static void mf_attn_audit(const struct ggml_tensor * node, uint32_t d, uint32_t n_kv, uint32_t n_head,
                           uint32_t n_head_kv, uint32_t n_q, float scale) {
-    static long budget = -2;
-    if (budget == -2) {
-        const char * value = getenv("MF_ATTN_AUDIT");
-        budget = (value != NULL) ? atol(value) : 0;
-    }
-    if (budget <= 0) {
-        return;
-    }
-    budget--;
+    --g_attn_audit_budget;
     const struct ggml_tensor * q = node->src[0];
     const struct ggml_tensor * k = node->src[1];
     const struct ggml_tensor * v = node->src[2];
