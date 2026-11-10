@@ -11,7 +11,7 @@ parser.add_argument("--model", type=Path, required=True)
 parser.add_argument("--corpus", type=Path, required=True)
 parser.add_argument("--threads", type=int, choices=[1,2,4,8], default=8)
 parser.add_argument("--poll", type=int, choices=[0,50], default=50)
-parser.add_argument("--slots", type=int, choices=[1,4], default=1)
+parser.add_argument("--slots", type=int, choices=[1,4,8,16], default=1)
 parser.add_argument("--repetitions", type=int, default=3)
 parser.add_argument("--workload", choices=["short","long","concurrent"], default="short")
 parser.add_argument("--gpu-compute", action="store_true",
@@ -19,7 +19,10 @@ parser.add_argument("--gpu-compute", action="store_true",
 args=parser.parse_args()
 if args.gpu_compute and (args.threads!=1 or args.poll!=0):
  parser.error("GPU-compute measurements require --threads 1 --poll 0")
-if args.repetitions < 1 or (args.workload=="concurrent" and args.slots!=4):parser.error("invalid workload/repetition settings")
+if args.repetitions < 1 or (args.workload=="concurrent" and args.slots==1):parser.error("invalid workload/repetition settings")
+context_size=min(1024*args.slots,4096) if args.gpu_compute else 1024*args.slots
+if args.workload=="long" and context_size//args.slots<512+128:
+ parser.error("the long workload needs at least 640 context tokens per slot")
 OUT=args.output.resolve();OUT.mkdir(parents=True,exist_ok=False)
 backend="metaflux";slots=args.slots;name="resident"
 client=args.client_dir.resolve();module=args.module.resolve();model=args.model.resolve()
@@ -29,7 +32,7 @@ for k in ['MF_REPO_ROUTE_TRACE','MF_REPO_MEMORY_TIMING','MF_METAFLUX_ONLY']:env.
 env['MF_METAFLUX_GPU_COMPUTE']='1' if args.gpu_compute else '0'
 if probe:env['MF_BACKEND_TRACE_OPS']='0'
 with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
-argv=[str(client/'llama-server'),'-m',str(model),'--host','127.0.0.1','--port',str(port),'--device','MetaFlux0' if backend=='metaflux' else 'none','-ngl',('99' if args.gpu_compute else '28') if backend=='metaflux' else '0','-t',str(args.threads),'-tb',str(args.threads),'--poll',str(args.poll),'--poll-batch',str(args.poll),'-c',str(1024*slots),'-np',str(slots),'-b','512','-ub','128','--no-repack','--no-webui']
+argv=[str(client/'llama-server'),'-m',str(model),'--host','127.0.0.1','--port',str(port),'--device','MetaFlux0' if backend=='metaflux' else 'none','-ngl',('99' if args.gpu_compute else '28') if backend=='metaflux' else '0','-t',str(args.threads),'-tb',str(args.threads),'--poll',str(args.poll),'--poll-batch',str(args.poll),'-c',str(context_size),'-np',str(slots),'-b','512','-ub','128','--no-repack','--no-webui']
 if args.gpu_compute:argv.append('--kv-unified')
 result=dict(name=name,backend=backend,slots=slots,threads=args.threads,poll=args.poll,argv=argv,environment={k:env[k] for k in ['GGML_BACKEND_PATH','LD_LIBRARY_PATH','MF_METAFLUX_WEIGHTS','MF_METAFLUX_ASYNC','MF_METAFLUX_GPU_COMPUTE']},groups=[])
 phase='startup';stop=threading.Event();proc=None
@@ -136,7 +139,7 @@ try:
   group('warmup',prompt,64,1,True)
   for r in range(args.repetitions):
    if args.workload=="long":group(f'prompt512-{r}',tokens[:512])
-   elif args.workload=="concurrent":group(f'concurrency4-{r}',prompt,128,4)
+   elif args.workload=="concurrent":group(f'concurrency{slots}-{r}',prompt,128,slots)
    else:group(f'short-{r}',prompt)
   result['status']='passed' if all(g['status']=='passed' for g in result['groups']) else 'failed'
 except Exception as ex:
