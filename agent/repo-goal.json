@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+  "repo_objective": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,34 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-batch",
-    "repo_label": "GPU small-batch weight reuse",
+    "repo_id": "initiative-gpu-saturation",
+    "repo_label": "GPU attention host-work removal and concurrency scaling",
     "repo_status": "active",
-    "repo_objective": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+    "repo_objective": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-batch-0001"
+      "work-item-gpu-saturation-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-gpu-saturation-0001",
+      "repo_initiative": "initiative-gpu-saturation",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
+      "repo_acceptance": [
+        "Normal attention performs no diagnostic host tensor reads; positive audit budgets still run and exhausted budgets stop all diagnostic reads, covered by a registered access regression.",
+        "CPU-reference quality uses >=8192 scored tokens with PPL ratio <=1.01; matched 4/8/16-sequence GPU logits and all real-request texts agree; core math remains on GPU.",
+        "Three alternating pairs at 1/4/8/16 requests retain >=3% median throughput gain at a declared concurrent load and >=0.99 single-stream/four-request ratios, with raw latency, CPU/GPU observations, hashes and health retained.",
+        "Formal checks, parent integration and exact-tree local delivery complete; earlier claims and failures remain retained."
+      ]
+    },
+    {
       "repo_id": "work-item-gpu-batch-0001",
       "repo_initiative": "initiative-gpu-batch",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
       "repo_acceptance": [
         "Small-batch W4 parity includes row tails and split-K branches; complete concurrent logits match the accepted GPU baseline.",
