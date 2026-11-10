@@ -2835,6 +2835,10 @@ void flash_attn_f32(
     __local float lds[MFA_MAX_KV + 2U * MFA_RED];
     __local float *scores = lds;
     __local float *red = lds + MFA_MAX_KV;
+    /* Keep the maximum alive until every wave has read it. A fast wave may
+     * finish its exponentials before another wave loads red[0]; reusing red
+     * for the sum would overwrite that wave's normalization reference. */
+    __local float *sum_red = red + MFA_RED;
 
     const uint wg = __builtin_amdgcn_workgroup_id_x();
     const uint lid = __builtin_amdgcn_workitem_id_x();
@@ -2915,13 +2919,13 @@ void flash_attn_f32(
         scores[kv] = p;
         local_sum += p;
     }
-    red[lid] = local_sum;
+    sum_red[lid] = local_sum;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint stride = MFA_RED / 2U; stride > 0U; stride >>= 1U) {
-        if (lid < stride) red[lid] += red[lid + stride];
+        if (lid < stride) sum_red[lid] += sum_red[lid + stride];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    const float total = red[0];
+    const float total = sum_red[0];
     const float inverse = (total == 0.0f) ? 0.0f : (1.0f / total);
 
     for (uint d = lid; d < dv; d += MFA_RED) {

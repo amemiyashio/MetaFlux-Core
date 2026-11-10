@@ -6,10 +6,11 @@
  * 2. M=1 decode GEMV parity against independent CPU W4 reference (tol < 1e-4).
  * 3. Requantization L2 diagnostic; tokenwise perplexity gates model quality.
  * 4. Split-K decode execution and partials reduction (split_k = 8).
- * 5. M>=16 batched prefill WMMA GEMM parity (tol <= 5e-3).
+ * 5. M2-31 shared-row GEMV and M>=32 WMMA parity.
  * 6. Multiple quantization formats (Q4_0, Q4_K, Q8_0).
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
@@ -24,11 +25,19 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <float.h>
+#include <time.h>
 #include "metaflux/compute/amd/rdna3/w4.h"
 
 static const char * (*support_reason)(const struct ggml_tensor *);
 static float act_multiplier = 1.0f;
 static bool signed_pattern = false;
+static bool benchmark_only = false;
+
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 typedef ggml_backend_reg_t (*backend_init_fn)(void);
 
@@ -52,6 +61,7 @@ static float pattern_act(uint32_t i) {
 
 /* Deterministic test weight pattern */
 static float pattern_weight(uint32_t col, uint32_t row) {
+    if (benchmark_only) return ((float)((col*17U+row*13U)%251U)-125.0f)/125.0f;
     return 0.6f * sinf(0.19f * (float) (col + 1) + 0.31f * (float) row) +
            0.2f * cosf(0.05f * (float) (col * 3 + row));
 }
@@ -259,8 +269,29 @@ static bool test_w4_matmul(
         ggml_backend_tensor_get(node, gpu_out + (size_t) r * n,
                                (size_t) r * node->nb[1], n * sizeof(float));
     }
+    if (benchmark_only) {
+        double times[11];
+        float *repeated=malloc((size_t)m*n*sizeof(float));
+        bool ok=repeated!=NULL;
+        for (unsigned repeat=0;repeat<13 && ok;++repeat) {
+            const double started=now_seconds();
+            ok=ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS;
+            ggml_backend_synchronize(backend);
+            const double elapsed=now_seconds()-started;
+            if (repeat>=2) times[repeat-2]=elapsed;
+            ggml_backend_tensor_get(node,repeated,0,(size_t)m*n*sizeof(float));
+            ok=ok && memcmp(repeated,gpu_out,(size_t)m*n*sizeof(float))==0;
+            for (size_t i=0;i<(size_t)m*n;++i) if (!isfinite(repeated[i])) ok=false;
+        }
+        printf("{\"repo_kind\":\"shape-benchmark\",\"m\":%u,\"n\":%u,\"k\":%u,\"passed\":%s,\"seconds\":[",m,n,k,ok?"true":"false");
+        if (ok) for (unsigned i=0;i<11;++i) printf("%s%.9g",i?",":"",times[i]);
+        printf("]}\n");
+        free(repeated);free(raw_weights);free(act_data);free(gpu_out);
+        ggml_backend_buffer_free(buffer);ggml_free(ctx);
+        return ok;
+    }
     bool serial_equal=true;
-    if (m>1 && m<16) {
+    if (m>1 && m<32) {
         const struct ggml_tensor saved_act=*act,saved_node=*node;
         float *serial=malloc((size_t)n*sizeof(float));
         if (!serial) return false;
@@ -350,8 +381,8 @@ static bool test_w4_matmul(
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: test_w4a16_route <libggml-metaflux.so>\n");
+    if (argc != 2 && (argc != 3 || strcmp(argv[2],"--benchmark"))) {
+        fprintf(stderr, "usage: test_w4a16_route <libggml-metaflux.so> [--benchmark]\n");
         return 2;
     }
 
@@ -388,6 +419,17 @@ int main(int argc, char ** argv) {
 
     support_reason = (const char * (*)(const struct ggml_tensor *)) dlsym(module, "mf_mul_mat_rejection_reason");
     if (!support_reason) return 1;
+    if (argc==3) {
+        benchmark_only=true;
+        bool passed=true;
+        const uint32_t shapes[][2]={{512,3584},{3584,3584},{18944,3584},{3584,18944}};
+        const uint32_t rows[]={16,31,32};
+        for (unsigned shape=0;shape<4;++shape) for (unsigned row=0;row<3;++row)
+            if (!test_w4_matmul(backend,buft,rows[row],shapes[shape][0],shapes[shape][1],
+                    GGML_TYPE_Q4_0,1e-4f,"Real model shape","shape")) passed=false;
+        ggml_backend_free(backend);
+        return passed?0:1;
+    }
     bool all_ok = test_scaling();
 
     /* 1. Unsupported Inputs Rejection */
@@ -415,8 +457,8 @@ int main(int argc, char ** argv) {
         all_ok = false;
     }
 
-    /* 6. Batched Prefill WMMA (M=16, N=256, K=512) */
-    if (!test_w4_matmul(backend, buft, 16, 256, 512, GGML_TYPE_Q4_0, 5e-3f, "Batched Prefill WMMA (M=16, N=256, K=512)", "prefill-16")) {
+    /* 6. Shared-row GEMV at the former WMMA boundary. */
+    if (!test_w4_matmul(backend, buft, 16, 256, 512, GGML_TYPE_Q4_0, 1e-4f, "Shared rows (M=16, N=256, K=512)", "prefill-16")) {
         all_ok = false;
     }
 
@@ -430,18 +472,22 @@ int main(int argc, char ** argv) {
                        "Full prefill tile with stripe tail", "prefill-128-stripe-tail")) all_ok = false;
 
     signed_pattern = true;
-    const int rows[] = {2, 3, 4, 5, 8, 15, 127, 128, 129, 256, 1};
+    const int rows[] = {2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 127, 128, 129, 256, 1};
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         char name[64];
         snprintf(name, sizeof(name), "matmul-boundary-m%d", rows[i]);
         if (!test_w4_matmul(backend, buft, rows[i], 256, 512, GGML_TYPE_Q4_0,
-                           rows[i] < 16 ? 1e-4f : 5e-3f, name, name)) all_ok = false;
+                           rows[i] < 32 ? 1e-4f : 5e-3f, name, name)) all_ok = false;
     }
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Signed inputs", "signed")) all_ok = false;
     if (!test_w4_matmul(backend, buft, 4, 256, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-8", "batch-split8")) all_ok = false;
     if (!test_w4_matmul(backend, buft, 4, 8320, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-4", "batch-split4")) all_ok = false;
     if (!test_w4_matmul(backend, buft, 2, 8320, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-2", "batch-split2")) all_ok = false;
     if (!test_w4_matmul(backend, buft, 3, 32896, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-1 tail", "batch-split1")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 16, 256, 1024, GGML_TYPE_Q4_0, 1e-4f, "M16 split-8", "m16-split8")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 17, 8320, 1024, GGML_TYPE_Q4_0, 1e-4f, "M17 split-4 tail", "m17-split4")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 16, 8320, 256, GGML_TYPE_Q4_0, 1e-4f, "M16 split-2", "m16-split2")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 31, 32896, 256, GGML_TYPE_Q4_0, 1e-4f, "M31 split-1 tail", "m31-split1")) all_ok = false;
     act_multiplier = 1e-6f;
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Near-zero inputs", "near-zero")) all_ok = false;
     printf("\n=================================================================\n");

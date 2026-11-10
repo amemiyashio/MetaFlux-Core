@@ -233,8 +233,10 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
      * work left by a previous operation. Failed drains quarantine the binding. */
     if (!mf_queue_flush()) return false;
     bind_scratch_generation(generation);
-    const bool batched = m >= MF_W_WMMA_MIN_M;
-    const bool shared_rows = weight->w4 && m > 1U && !batched;
+    /* M16-31 would fill a 128-row WMMA tile mostly with padding. Reuse the
+     * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
+    const bool shared_rows = weight->w4 && m > 1U && m < 32U;
+    const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
     const char *kernel_name = batched
