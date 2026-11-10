@@ -34,7 +34,7 @@ in the same leaf. Owner cards describe responsibility; their source roots are
 context, not an exclusive write fence. Parent integration inherits descendant
 scopes. A leased task needs handoff before scope expansion through `replan`.
 
-The current serving graph is in `repo-plan.json`; `inspect` provides its live
+The active graph is in `repo-plan.json`; `inspect` provides its live
 readiness and accepted progress. Tasks with stored `ready` status may still
 wait on direct or inherited parent dependencies. Use `repo_claimable_tasks`
 and each task's `repo_waiting_on` to select work. Leaf delivery validates its
@@ -47,7 +47,39 @@ this document does not duplicate their task/status table. Shared source and
 registration paths are serialized. Parallel work requires disjoint paths or
 explicit alternative candidates.
 
-The new `performance-contracts` and `compute-throughput` checks are implementation
+## Current GPU application context
+
+The [project README](../../README.md) and
+[capability scan](../../docs/architecture/module-capabilities.md) describe the
+current layered source tree. The measured application route is
+`adapters/ggml -> runtime/targets/amd -> compute -> runtime/execution -> execution/amd/kfd/bridge`.
+It is separate from the CUDA service route through `services/metafluxd/`.
+The [plugin design](../../docs/architecture/plugin-architecture.md) distinguishes
+C++ Provider composition from the explicitly loaded backend C ABI.
+
+| Responsibility | Source and evidence |
+| --- | --- |
+| Client ABI, tensor mapping and supported graph inputs | [ggml adapter](../../adapters/ggml/README.md), [pinned client manifest](../../toolchains/llama-cpp-client-1.json) |
+| Packing, W4 shape selection and native math | [RDNA3 target](../../compute/targets/amd/rdna3/README.md), [matmul dispatch](../../compute/targets/amd/rdna3/dispatch/src/matmul.c), [native kernels](../../compute/targets/amd/rdna3/kernels/native.cl) |
+| Device memory, submission and completion | [execution](../../execution/README.md), AMD KFD bridge |
+| Operator and model acceptance | [W4](../../adapters/ggml/tests/test_w4a16_route.c), [affine](../../adapters/ggml/tests/test_affine_route.c), [residency](../../adapters/ggml/tests/gpu_residency.cpp), [measurement checker](../../adapters/ggml/tests/gpu_midsize_check.py) |
+
+The [2026-11-10 report](../../docs/performance/2026-11-10-gpu-midsize.md)
+records the delivered M16–31 W4 selection and attention LDS repair.
+Its v2 contract uses three alternating pairs at 1/4/8/16 requests with 128-token
+outputs, complete logits, CPU-reference quality and actual generated text.
+Core mathematics stays on GPU; GET_ROWS and client orchestration still use CPU.
+GPU busy is an observation, not a hardware-utilization ceiling.
+The failed v1 baseline and independent old-kernel NaNs remain retained.
+
+This contract is distinct from the retained serving/bandwidth contract below.
+The sixteen-request aggregate result does not close its single-stream >50
+tokens/s requirement. Use Goal and the exact delivery receipt for current
+acceptance; do not infer completion from this explanatory guide or old symbols.
+
+## Retained serving and bandwidth contract
+
+The `performance-contracts` and `compute-throughput` checks are implementation
 requirements owned by `task-performance-contracts`; declaring them in the graph
 does not make them registered or accepted. That task also closes the inspect
 ordering gap so presentation and claim use the same inherited prerequisites.
@@ -72,14 +104,15 @@ there as well as its bench measurement components. The check runner enables
 METAFLUX_BUILD_BENCHMARKS for this acceptance automatically. Bench-only registration does not satisfy the
 contract. Prior cache-audit artifacts are leads, not accepted evidence for it.
 
-The token stream enters through `plugins/compat/llama_cpp/`; the daemon under
+The token stream enters through `adapters/ggml/`; the daemon under
 `services/metafluxd/` is a distinct execution route. Kernels live under
-`plugins/backend/amd/direct/rdna3/`, and the client uses the KFD bridge under
-`plugins/compat/cuda/abi/driver/src/`. The neutral `runtime/` is not the default
+`compute/targets/amd/rdna3/`, and the client uses the KFD bridge under
+`execution/amd/kfd/bridge/`. The neutral `runtime/` is not the default
 location for all serving work. Add runtime/compiler paths through replan only
 when an inspected dependency actually needs modification.
 
-W4 packing and kernel selection already exist in `metaflux_matmul.c`. The current
+The adapter maps source tensor formats in `metaflux_matmul.c`; W4 packing and
+kernel selection belong to compute's RDNA3 dispatch. The current
 GLU dispatch in `metaflux_ops.c` uses `glu_silu_mul_f32`; this alone does not
 establish whole-FFN macro-fusion. Existing symbols, historical README rates and
 the old `verify_direct_route.sh` 12 tokens/s threshold do not satisfy this plan.
@@ -106,7 +139,7 @@ after rerunning the memory-bandwidth, W4, fusion and queue checks; its assertion
 enforce the actual throughput threshold. A zero exit code alone supplies no benchmark or
 hardware qualification evidence.
 
-## Bandwidth acceptance raw contract
+## Retained bandwidth acceptance raw contract
 
 `check:memory-bandwidth` requires the exact CTests
 `metaflux.memory-bandwidth.oracle`, `metaflux.memory-bandwidth.matrix` and
@@ -202,7 +235,7 @@ After interruption or expiry, use the lifecycle recovery and reclaim the task
 before further edits. Contract changes require handoff/replan; old attempts and
 worktrees remain available for diagnosis, with affected evidence invalidated.
 
-## Serving measurement and baseline contract
+## Retained serving measurement and baseline contract
 
 Serving policies require twenty measured pairs after one warmup per backend.
 Every warmup and measured run generates exactly `repo_decode_tokens` (currently
@@ -250,7 +283,8 @@ must match the frozen digests; inheritance never overwrites a mismatched input.
 New acceptance contracts reopen baseline/W4 verification through the existing
 replan operation; a prepared patch stays under `agent/agent_tmp/` until the
 current self-check receives explicit human review. Stored old task states do
-not constitute acceptance under the tightened contract. Bandwidth remains the
+not constitute acceptance under the tightened contract. For this retained contract,
+bandwidth remains the
 first optimization after KFD/AQL, baseline/W4 and executable performance
 contracts, followed by compute kernels, SwiGLU, compute-parent integration and
 final qualification. Every final

@@ -1,10 +1,18 @@
 # 模块能力与未完成边界
 
-本页扫描基线为架构交付 `2b57e2d7`（2026-11-09），覆盖 adapters、runtime、
+本页架构扫描基线为 `2b57e2d7`（2026-11-09）；2026-11-10 对照已交付
+`ecc6ae84` 补充 ggml/AMD GPU 路径与模型证据。扫描覆盖 adapters、runtime、
 compiler、compute、execution、contracts、transports、services、linux-kernel-drivers
 的源码入口、CMake 注册、测试和说明。本页解释能力，不建立第二份任务进度账本；
 产品目标与正式验收仍由 [Goal](../../agent/repo-goal.json)及其证据管理。
 本次文档扫描未重新执行硬件验收。
+
+最新 [GPU 实测报告](../performance/2026-11-10-gpu-midsize.md)覆盖 W4 M16–31
+分派及 attention LDS 修复，包含数值、真实生成和设备健康证据。
+单路约 15.29 token/s，十六路合计约 50.33 token/s；后者包含预填充，
+且每槽容量仅 256 token。该结果未关闭单流 >50 token/s 或长上下文资格目标。
+核心数学走 GPU，CPU 仍承担 GET_ROWS 与客户端控制；GPU busy 约 93%
+不等于有效算力利用率或硬件极限。
 
 ## 怎样理解完成度
 
