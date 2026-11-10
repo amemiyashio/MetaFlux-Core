@@ -47,6 +47,7 @@ int main(int argc, char ** argv) {
     bool gpu = std::string(argv[5]) == "metaflux";
     const char *seq_setting=std::getenv("MF_REPO_AUDIT_SEQUENCES");
     const int sequences=seq_setting?std::stoi(seq_setting):1;
+    const bool serial_audit=std::getenv("MF_REPO_AUDIT_SERIAL")!=nullptr;
     if (sequences!=1 && ((sequences!=4 && sequences!=8 && sequences!=16) || !gpu)) return 2;
     const char * client_dir = std::getenv("METAFLUX_CLIENT_DIR");
     if (client_dir) {
@@ -154,18 +155,22 @@ int main(int argc, char ** argv) {
         if (const char *path=std::getenv("MF_REPO_FINAL_LOGITS"))
             final_logits.open(path,std::ios::binary);
         const int prefix=512/sequences;
-        auto batch=llama_batch_init(sequences,0,1);batch.n_tokens=sequences;
-        for (int i=0;i<sequences;++i) {
-            batch.token[i]=tokens[(i+1)*prefix];batch.pos[i]=prefix;
-            batch.n_seq_id[i]=1;batch.seq_id[i][0]=i;batch.logits[i]=1;
-        }
-        if (llama_decode(ctx,batch)!=0) return 1;
-        for (int row=0;row<sequences;++row) {
-            const float *logits=llama_get_logits_ith(ctx,row);
-            if (!logits) return 1;
-            for (int col=0;col<vocabulary_size;++col) if (!std::isfinite(logits[col])) return 1;
-            if (final_logits.is_open())
-                final_logits.write(reinterpret_cast<const char *>(logits),vocabulary_size*sizeof(float));
+        const int batch_rows=serial_audit?1:sequences;
+        auto batch=llama_batch_init(batch_rows,0,1);batch.n_tokens=batch_rows;
+        for (int first=0;first<sequences;first+=batch_rows) {
+            for (int row=0;row<batch_rows;++row) {
+                const int sequence=first+row;
+                batch.token[row]=tokens[(sequence+1)*prefix];batch.pos[row]=prefix;
+                batch.n_seq_id[row]=1;batch.seq_id[row][0]=sequence;batch.logits[row]=1;
+            }
+            if (llama_decode(ctx,batch)!=0) return 1;
+            for (int row=0;row<batch_rows;++row) {
+                const float *logits=llama_get_logits_ith(ctx,row);
+                if (!logits) return 1;
+                for (int col=0;col<vocabulary_size;++col) if (!std::isfinite(logits[col])) return 1;
+                if (final_logits.is_open())
+                    final_logits.write(reinterpret_cast<const char *>(logits),vocabulary_size*sizeof(float));
+            }
         }
         llama_batch_free(batch);
         if (std::getenv("MF_REPO_FINAL_LOGITS") && !final_logits) return 1;
@@ -184,6 +189,7 @@ int main(int argc, char ** argv) {
     output << ",\"repo_cpu_gathers\":";
     write_counts(output,route.cpu_gathers);
     output << ",\"repo_audit_sequences\":" << sequences;
+    output << ",\"repo_audit_serial\":" << (serial_audit?"true":"false");
     output << "}\n";
     return output ? 0 : 1;
 }

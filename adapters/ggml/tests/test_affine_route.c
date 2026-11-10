@@ -10,6 +10,60 @@
 #include <string.h>
 
 typedef bool (*decode_fn)(const void *,int8_t *,float *,float *,uint32_t);
+static bool attention_repeated(ggml_backend_t backend,ggml_backend_buffer_type_t buft) {
+    const int lengths[]={64,128,192,256,320,512,1024,4096},queries[]={1,4,40,128};
+    for (unsigned mi=0;mi<2;++mi) for (unsigned ki=0;ki<8;++ki) for (unsigned qi=0;qi<4;++qi) {
+        const bool masked=mi==0;
+        const int nk=lengths[ki],nq=queries[qi],heads=28,kv_heads=4,d=128;
+        struct ggml_init_params params={.mem_size=ggml_tensor_overhead()*8+ggml_graph_overhead(),.no_alloc=true};
+        struct ggml_context *ctx=ggml_init(params);
+        if (!ctx) return false;
+        struct ggml_tensor *q=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,d,nq,heads);
+        struct ggml_tensor *k=ggml_new_tensor_3d(ctx,GGML_TYPE_F16,d,nk,kv_heads);
+        struct ggml_tensor *v=ggml_new_tensor_3d(ctx,GGML_TYPE_F16,d,nk,kv_heads);
+        struct ggml_tensor *mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F16,nk,nq);
+        struct ggml_tensor *y=ggml_flash_attn_ext(ctx,q,k,v,masked?mask:NULL,1.f,0.f,0.f);
+        if (!ggml_prec_set_acc(y,GGML_PREC_F32)) return false;
+        struct ggml_cgraph *graph=ggml_new_graph(ctx);ggml_build_forward_expand(graph,y);
+        ggml_backend_buffer_t buffer=ggml_backend_alloc_ctx_tensors_from_buft(ctx,buft);
+        bool ok=buffer && ggml_backend_supports_op(backend,y);
+        int completed=0;
+        double average=0;
+        const int first=masked?nk/2:0;
+        for (int key=first;key<nk;++key) average+=1+(key/32)%7;
+        average/=nk-first;
+        /* Equal large scores give uniform probabilities. Values vary between
+         * waves, so an incorrect maximum in one wave also changes finite output,
+         * rather than cancelling between the numerator and denominator. */
+        for (int repeat=0;ok && repeat<200;++repeat) {
+            for (int t=0;t<nq;++t) for (int key=0;key<nk;++key)
+                ((_Float16 *)mask->data)[(size_t)t*nk+key]=key<nk/2?-INFINITY:0.f;
+            for (int i=0;i<d*nq*heads;++i) ((float *)q->data)[i]=1.f+(repeat%4)*.25f;
+            for (int h=0;h<kv_heads;++h) for (int key=0;key<nk;++key) for (int c=0;c<d;++c) {
+                const size_t i=((size_t)h*nk+key)*d+c;
+                ((_Float16 *)k->data)[i]=1;
+                ((_Float16 *)v->data)[i]=(_Float16)ldexpf(((h+c)&1?-1.f:1.f)*(1+(key/32)%7),repeat%7-6);
+            }
+            ok=ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS;
+            if (!ok) break;
+            for (int t=0;t<nq && ok;++t) for (int h=0;h<heads && ok;++h) for (int c=0;c<d;++c) {
+                const float want=(float)ldexp(average*(((h/(heads/kv_heads))+c)&1?-1.:1.),repeat%7-6);
+                const size_t i=((size_t)t*heads+h)*d+c;
+                const float got=((float *)y->data)[i];
+                if (!isfinite(got) || fabsf(got-want)>1e-5f) {
+                    fprintf(stderr,"Attention masked=%d keys=%d queries=%d iteration=%d index=%zu got=%.9g want=%.9g\n",
+                        masked,nk,nq,repeat,i,got,want);ok=false;break;
+                }
+            }
+            if (ok) ++completed;
+        }
+        printf("{\"case\":\"attention-repeated\",\"masked\":%s,\"keys\":%d,\"queries\":%d,\"iterations\":%d,\"passed\":%s}\n",
+            masked?"true":"false",nk,nq,completed,ok?"true":"false");
+        if (buffer) ggml_backend_buffer_free(buffer);ggml_free(ctx);
+        if (!ok) return false;
+    }
+    return true;
+}
 static bool rmsnorm_repeated(ggml_backend_t backend,ggml_backend_buffer_type_t buft) {
     const int widths[]={256,3584,18944}, row_counts[]={1,5,40,129};
     for (unsigned wi=0;wi<3;++wi) for (unsigned ri=0;ri<4;++ri) {
@@ -155,7 +209,7 @@ static bool check(ggml_backend_t backend,ggml_backend_buffer_type_t buft,void *m
     return ok;
 }
 int main(int argc,char **argv) {
-    if (argc!=2) return 2;
+    if (argc!=2 && (argc!=3 || strcmp(argv[2],"--attention-stress"))) return 2;
     setenv("MF_METAFLUX_GPU_COMPUTE","1",1);setenv("MF_METAFLUX_ASYNC","0",1);
     void *module=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
     if (!module) {fprintf(stderr,"%s\n",dlerror());return 1;}
@@ -170,6 +224,10 @@ int main(int argc,char **argv) {
     }
     ggml_backend_t backend=ggml_backend_dev_init(dev,NULL);
     if (!backend) return 1;
+    if (argc==3) {
+        bool ok=attention_repeated(backend,ggml_backend_dev_buffer_type(dev));
+        ggml_backend_free(backend);return ok?0:1;
+    }
     ggml_backend_buffer_t initial=ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev),4096);
     if (!initial) return 1;
     ggml_backend_buffer_free(initial);
@@ -191,6 +249,7 @@ int main(int argc,char **argv) {
     if (resolve(generation(),va,large,&resolved)==0) return 1;
     puts("{\"case\":\"allocation-above-4GiB\",\"passed\":true}");
     bool ok=rmsnorm_repeated(backend,ggml_backend_dev_buffer_type(dev));
+    ok=attention_repeated(backend,ggml_backend_dev_buffer_type(dev))&&ok;
     ok=elementwise_and_rope(backend,ggml_backend_dev_buffer_type(dev))&&ok;
     const int rows[]={1,2,4,15,128};
     for (int t=0;t<2;++t) for (unsigned i=0;i<sizeof(rows)/sizeof(rows[0]);++i)
