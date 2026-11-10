@@ -8,6 +8,21 @@ project only after delivery.
 The `repo` prefix marks interfaces specific to this repository. Runtime scratch
 files live in `agent_tmp/`, the harness temporary directory.
 
+## Project navigation
+
+Start with the [project README](../README.md) for the current architecture and
+full-model measurements, then the [capability scan](../docs/architecture/module-capabilities.md)
+and [plugin contracts](../docs/architecture/plugin-architecture.md).
+The [project guide](repo_project/repo-readme.md) maps implementation owners,
+GPU checks and retained serving/bandwidth contracts.
+
+The measured ggml AMD route and the CUDA service route have different hosts
+and qualification. The [GPU report](../docs/performance/2026-11-10-gpu-midsize.md)
+records the delivered short-context result, rejected baseline and corrected
+kernel evidence. Aggregate concurrent throughput does not complete the retained
+single-stream target. These guides explain evidence; Goal remains the sole
+accepted-progress authority.
+
 ## Public flow
 
 ```text
@@ -22,7 +37,8 @@ attempt, worktree, and candidate data belongs to the scheduler and never defines
 project progress.
 
 The runtime enforces a workspace admission gate before product work.
-`self-check` runs an isolated lifecycle rehearsal and stops for human review.
+`self-check` runs an isolated lifecycle rehearsal; a new Harness version stops
+for human review. An identical healthy recheck retains its existing approval.
 `review` records an explicit decision for that exact report without claiming a
 task. A changed harness/Nix configuration requires a new check; normal task
 advancement retains approval. This gate adds no product task states or progress.
@@ -107,7 +123,8 @@ repository-local temporary/cache paths. External directories need explicit
 human approval with a read or write scope and purpose. `agentctl review` records
 or revokes those grants on the exact current self-check report; the single
 ignored `agent_tmp/harness/repo-admission.json` contains them. Changed harness
-inputs or a new self-check invalidate these grants. Declare external shell targets with `--repo-read-path` or
+inputs invalidate these grants; an identical healthy recheck retains them,
+while pending or failed health checks suspend access. Declare external shell targets with `--repo-read-path` or
 `--repo-write-path`. Every shell write target must follow the granted scope;
 computed paths and script-internal writes remain the executing Agent's rule
 obligation. The launcher performs no syscall containment. Host `ps` and separate

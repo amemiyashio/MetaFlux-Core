@@ -1,101 +1,142 @@
 # MetaFlux Core
 
-See the [module capability scan](docs/architecture/module-capabilities.md) for
-current implementation, partial modules and remaining qualification. Architecture
-delivery does not qualify every API, algorithm, dynamic package or deployment.
-The benchmark results below describe their named workload and environment;
-they do not establish full-model throughput or close deferred performance goals.
+MetaFlux Core is a compatibility and execution substrate for accelerator
+applications. It provides bounded CUDA Driver, NVML and cuBLAS interfaces,
+PTX compilation and CPU execution, Vulkan compute, and a direct AMD GPU backend
+for a pinned llama.cpp/ggml client. Support is qualified per API, input format,
+device and application route; it is not a general CUDA or model-training guarantee.
 
-MetaFlux Core is a low-overhead compatibility and execution substrate for
-unmodified accelerator applications. The compatibility layer already presents a
-functional CUDA Driver and NVML ecosystem plus a bounded cuBLAS profile on top
-of its own execution backends: the CPU backend runs unmodified PTX kernels
-through interpreter, cold-JIT, warm-JIT, and AOT paths, and the Vulkan backend
-executes SPIR-V compute on physical adapters. Measured evidence lives beside
-each owning work item.
+Start with the [capability scan](docs/architecture/module-capabilities.md),
+[architecture index](docs/architecture/README.md),
+[module layout](docs/architecture/module-layout.md) and
+[plugin design](docs/architecture/plugin-architecture.md).
 
-Stock PyTorch CUDA support is a bounded profile under the current
-[project roadmap](agent/repo_project/repo_roadmap/repo-readme.md).
-The five-stage baseline is integrated and the CPU corpus is expanding; its
-[current product facts](agent/repo_project/repo-product-facts.md)
-is not a general model or training guarantee. Physical Vulkan component
-execution is separate from the still-unqualified PyTorch daemon GPU route.
+## Architecture
 
-## Architectural Vision and Verified Hardware Breakthroughs
-
-MetaFlux Core is not a conventional API shim or modest translation layer. It is an ultra-low-overhead accelerator runtime substrate engineered to **dismantle the physical memory wall** on unified memory architectures (specifically demonstrated on AMD RDNA3 / gfx1103 / Radeon 780M APU) and achieve discrete-GPU class throughput without application modification.
-
-Traditional frameworks treat APU unified memory as a bottlenecked DRAM pool capped at ~90 GB/s. MetaFlux redefines the execution substrate by orchestrating zero-syscall user-space MMIO doorbell submissions over `/dev/kfd` HSA ring buffers, deep L2 crossbar caching, hardware WMMA matrix cores, on-chip low-bit quantization, and macro-operator fusion.
-
-### Measured Physical Performance on AMD Radeon 780M (gfx1103)
-
-Every metric below is verified by standalone reproducible benchmarks on physical silicon, running with bit-exact and tolerance-gated CPU mathematical references:
-
-| Substrate Dimension | Metric & Test Harness | Measured Result | Architectural Significance |
-| :--- | :--- | :--- | :--- |
-| **L2 Crossbar Punch-Through** | L2 resident streaming (`mem_bw_native_benchmark`) | **1058.94 – 1141.03 GB/s** Read<br>**1003.59 GB/s** Triad (2R+1W) | **1.14 TB/s on-chip crossbar bandwidth**, shattering the 90–100 GB/s DRAM ceiling for resident working sets. |
-| **Physical DRAM Streaming** | 128-bit streaming bursts (`mem_bw_native_benchmark`) | **95.48 GB/s** Sustained Read<br>**98.30 GB/s** Peak Read | **96.0% bus saturation** against the physical dual-channel DDR5/LPDDR5 theoretical ceiling (102.4 GB/s). |
-| **Quantized Effective Bandwidth** | W4A16 WMMA GEMM (`w4a16_native_benchmark`) | **82.56 GB/s** Effective Bandwidth<br>**10.568 TFLOP/s** Sustained | **(Punch-through!)** In-register bitwise unpacking and deferred group scaling scale effective bandwidth beyond physical memory traffic. |
-| **Frontier LLM Compute** | Qwen3-8B / Qwen2.5-7B MLP (`qwen_gemm_benchmark`) | **12.05 – 12.46 TFLOP/s** Sustained<br>**13.01 TFLOP/s** Peak Compute | Smashes through the 11.52 TFLOP/s DRAM-bound compute wall via L2 operands placement, with power efficiency reaching **798.0 GFLOP/s/W**. |
-| **Full-Layer Prefill Throughput** | 32-Layer Qwen3-8B Prefill (`qwen_gemm_benchmark`) | **943.3 tokens/sec**<br>(4.34 s for 4096 tokens) | 135.70 ms per-layer GEMM compute latency with sustained 11.65 TFLOP/s across all 32 layers. |
-| **Macro-Operator Fusion** | SwiGLU FFN Block (`breakthrough_benchmark`) | **100% Intermediate DRAM Traffic Eliminated** | Fuses $\text{SiLU}(\text{Gate}) \odot \text{Up} \to \text{Down}$ entirely on-chip within registers/LDS with zero DRAM roundtrips. |
-| **PagedAttention with GQA** | GQA decode step (`paged_attention_placement_benchmark`) | **486.8 μs** Decode Latency<br>(Batch 2, Seq 2048, 32Q / 8KV heads) | Sub-millisecond attention execution on arbitrary non-contiguous block tables. |
-
-### The Non-Negotiable Performance Law for MetaFlux Development
-
-> [!IMPORTANT]
-> **To all future agents and contributors:**
-> 1. **Never Confuse Unoptimized Software with Hardware Limits**: If an end-to-end integration (e.g. `llama.cpp` or PyTorch runtime) exhibits mediocre throughput (such as 17.8 tokens/s decode), that is an artifact of unoptimized high-level dispatch (scalar unpacking loops, lack of macro-fusion, per-node launch overhead), **NOT** the hardware ceiling!
-> 2. **Never Prematurely Solidify Mediocre Rates**: Do not treat intermediate checkpoints as "final achievements" or prematurely freeze milestones when 75% of the physical memory bandwidth or 80% of the compute capacity remains idle.
-> 3. **Always Harness the Verified Hardware Engine**: Any high-level compatibility or runtime integration must wire directly into the verified low-level assets: vector bit-unpacking (`v_perm_b32`), deferred group scaling, SwiGLU on-chip fusion, and AQL chained barrier dispatches.
-
-## Bootstrap
-
-Enable the repository-local Git gate once per worktree:
-
-```sh
-git config core.hooksPath .githooks
+```mermaid
+flowchart TD
+    CUDA[CUDA / NVML / cuBLAS adapters] --> Client[runtime client]
+    Client --> Transport[memfd / cdev transports]
+    Transport --> Service[metafluxd: objects and policy]
+    Service --> Compiler[compiler: PTX / Kernel IR / artifacts]
+    Service --> Assembly[runtime assembly]
+    Compiler --> Assembly
+    Plugin[Explicit backend C ABI plugin] -. host adaptation .-> Assembly
+    Assembly --> Session[runtime session / Provider / PreparedCall]
+    Session --> Compute[compute: algorithms and kernels]
+    Session --> Execution[execution: CPU / AMD / Vulkan]
+    GGML[Pinned llama.cpp / ggml adapter] --> Direct[runtime AMD C17 assembly]
+    Direct --> Compute
+    Compute --> Execution
+    Execution --> Device[Device resources, queues and completion]
 ```
 
-Nix pins and materializes repository tools. CMake owns the project build graph,
-Ninja executes it, CTest owns test execution, and Clang/LLD compile and link
-userspace code. Invoke each owning command directly through the development
-shell:
+These are distinct application routes. The measured ggml route uses the AMD
+C17 host and KFD execution; it does not pass through metafluxd or a C++ Provider.
+The CUDA service route has bounded CPU PTX/JIT/AOT qualification. Physical
+Vulkan component execution does not qualify arbitrary PyTorch models through
+the daemon GPU route.
+
+| Module | Responsibility |
+| --- | --- |
+| [adapters](adapters/README.md) | Ecosystem APIs, tensor formats and application integration |
+| [runtime](runtime/README.md) | Neutral objects, session selection, host assembly and execution binding |
+| [compiler](compiler/README.md) | PTX / Kernel IR, compilation and executable artifacts |
+| [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
+| [execution](execution/README.md) | Device resources, code loading, queues and completion |
+| [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
+| [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
+| [services](services/README.md) | Long-lived hosts, object policy and orchestration |
+| [linux-kernel-drivers](linux-kernel-drivers/README.md) | Kernel transport and PCI/vroot presentation |
+
+Plugins attach at their owning boundary. The same-toolchain C++ Provider
+interface and versioned backend C ABI are separate contracts.
+Assembly supports explicit dynamic-library loading and owner lifetime retention;
+native CPU/AMD/optional Vulkan providers are currently statically assembled.
+Independent production packages, automatic discovery and hot upgrades are
+not established by loader fixtures. See the
+[remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
+
+## Latest full-model measurements
+
+The [2026-11-10 GPU report](docs/performance/2026-11-10-gpu-midsize.md)
+records the delivered Radeon 780M / gfx1103 result for Qwen2.5-7B-Instruct
+Q4_K_M, with pinned llama.cpp revision
+`b29c606e28a01b1bc8c1351026a0fa6e616bf6c4`.
+Both sides use the same attention stability repair; their W4 M16–31 dispatch
+differs. Results below are three alternating baseline/candidate pairs per load.
+
+| Concurrent requests | Repaired control, token/s | Candidate, token/s | Median paired speed ratio |
+| ---: | ---: | ---: | ---: |
+| 1 | 15.290 | 15.287 | 0.99933 |
+| 4 | 44.425 | 44.385 | 0.99927 |
+| 8 | 48.131 | 48.064 | 0.99939 |
+| 16 | 21.158 | 50.334 | 2.37982 |
+
+Single-request numbers measure decode; concurrent numbers measure total
+throughput including prefill. Inputs contain 40 tokens and each request generates
+128 tokens. Sixteen-request capacity is 256 tokens per slot, so these results
+do not qualify long-context serving. The recipe uses one CPU thread, W4 GPU
+compute, synchronous execution and disabled attention audit scans.
+
+At sixteen requests, candidate GPU busy averages 92.80–93.20% and process CPU
+usage is about 1.02 core equivalents. Busy time is not effective FLOP utilization
+or proof of a hardware ceiling. Core model mathematics ran on GPU in the
+recorded route; CPU work still includes GET_ROWS, client scheduling, sampling,
+submission/waiting and output handling.
+
+Validation includes 8,687 scored tokens with PPL/CPU-reference ratio 0.993184614,
+complete logits comparisons, independent CPU operator references, 38,400
+attention stability executions and 250 checked generation requests.
+The report preserves the rejected v1 run and reproduced old-kernel NaNs.
+The retained **single-stream >50 token/s goal remains open**; aggregate
+sixteen-request throughput does not close it.
+
+Historical operator and logical-bandwidth measurements are documented in the
+[system baseline](docs/performance/2026-11-09-system-baseline.md).
+Kernel TFLOP/s, cache-equivalent bandwidth and matrix-only prefill estimates
+remain separate from full-model generation and physical DRAM traffic.
+
+## Build and contribute
+
+Start with the
+[Agent entry guide](agent/repo-readme.md) and
+[project-specific guide](agent/repo_project/repo-readme.md).
+Use the repository hook and pinned Nix environment:
 
 ```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command cmake --preset dev
-nix develop . --ignore-environment --keep HOME --keep USER --command cmake --build --preset dev
-nix develop . --ignore-environment --keep HOME --keep USER --command ctest --preset dev
+python3 -B agent/repo_entry/repo_write_hook.py -- git config core.hooksPath .githooks
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop . --ignore-environment --keep HOME --keep USER --command cmake --preset dev
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop . --ignore-environment --keep HOME --keep USER --command cmake --build --preset dev
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop . --ignore-environment --keep HOME --keep USER --command ctest --preset dev
 ```
 
-Each preset writes to `tmp/build/<preset>`. Custom workspace builds must also
-use a named directory below `tmp/build/`; CMake checks this before compiler
-detection. Vulkan configuration uses `nix develop .#vulkan --ignore-environment
---keep HOME --keep USER --command cmake --preset vulkan`. Generic Linux releases use
-[`tools/build-generic-release.sh`](tools/build-generic-release.sh), which selects
-the target SDK and the `generic-release` preset.
+These are development build/test commands. Formal product acceptance runs
+through Harness `run --repo-execute` and parent `settle` under the approved
+environment and live task context.
 
-The [Linux kernel drivers](linux-kernel-drivers/README.md) introduced by
-milestone-0.1.1.0 / `v0.1.1` are built separately by the target kernel's Kbuild
-environment. Compute-kernel intermediate representation (Kernel IR) belongs to
-the [userspace compiler](compiler/README.md).
+Nix pins tools; CMake, Ninja and CTest own build and tests; Clang/LLD compile
+userspace. Presets write below `tmp/build/<preset>`. Use the `vulkan` Nix profile
+and CMake preset for Vulkan, or the `rocm` profile and
+[ggml build recipe](adapters/ggml/README.md) for the measured AMD route.
+[Generic Linux releases](tools/build-generic-release.sh) select a target SDK;
+kernel drivers use the target kernel's Kbuild separately.
 
-MetaFlux project Agent context starts at [`agent/repo-readme.md`](agent/repo-readme.md):
-project facts, roadmap inputs, and workflow contracts. Architecture records
-remain authoritative under `docs/architecture/`, and ABI/UAPI definitions
-remain authoritative under `contracts/`. The directory taxonomy and dependency
-map are in
-[`docs/architecture/repo-layout.md`](docs/architecture/repo-layout.md).
-Research-only upstream source pointers live under [`references/`](references/README.md)
-as exact, on-demand submodule gitlinks; ordinary builds and qualification do
-not materialize them.
+## Status and evidence
 
-Containers for release qualification run under podman from the clean
-`nix develop .#release --ignore-environment --keep HOME --keep USER` shell;
-`docker/` is the approved home for their build contexts. Workspace scratch —
-CMake trees, debug-kernel overlays, measurement
-dumps, and retained work directories — lives under [`tmp/`](tmp/README.md)
-(decision-0042). Installed compiler and AOT caches stay at
-`/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot`. The numbers and
-the recipe land in the owning plan record; generated files under `tmp/` are
-never committed.
+[Goal](agent/repo-goal.json) owns product objectives and accepted progress.
+The [plan](agent/repo_project/repo-plan.json) orchestrates tasks;
+ignored evidence and delivery receipts live under `agent/agent_tmp/`.
+Generated builds, models and raw measurements live under [tmp](tmp/README.md).
+Git history retains previous source and documentation.
+
+The [capability scan](docs/architecture/module-capabilities.md) distinguishes
+working bounded routes from planning interfaces, experimental passthrough,
+unfinished dynamic packages and pending VFIO/PCI/vroot deployment qualification.
+The [PyTorch roadmap](agent/repo_project/repo_roadmap/repo-readme.md) and
+[product facts](agent/repo_project/repo-product-facts.md) define that separate
+application profile. [Research references](references/README.md) are pinned
+on-demand source links, not ordinary build dependencies.

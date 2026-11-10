@@ -1,153 +1,94 @@
-# MetaFlux llama.cpp / ggml backend
+# MetaFlux ggml Backend
 
-## Current route and scope
+This adapter integrates the manifest-pinned llama.cpp/ggml ABI with the AMD
+C17 runtime. It owns tensor/operation mapping, supported-input predicates and
+source quantization decoding. Mathematical packing and kernel dispatch belong
+to compute; device memory, queues and completion belong to execution.
 
-The route is ggml adapter -> runtime/targets/amd -> compute dispatch ->
-runtime/execution -> execution/amd/kfd. The adapter translates tensors/shapes;
-compute owns packing, math and native kernels. supports_op gates matmul, RMSNorm,
-add/mul, GLU, RoPE, attention and metadata nodes by their actual type/shape rules.
-W4/W8 packing and dispatch are selected by compute; current support is broader
-than the historical eight-bit checkpoint below.
+```text
+llama.cpp -> adapters/ggml -> runtime/targets/amd
+          -> compute/core/dispatch -> compute/targets/amd/rdna3
+          -> runtime/execution -> execution/amd/kfd/bridge
+```
 
-This is a pinned-client, bounded graph path, not arbitrary model/operator coverage.
-Historical measurements below describe their revisions and configurations, not
-current-head performance acceptance. Deferred serving/bandwidth goals and failed
-evidence remain retained. See the [capability scan](../../docs/architecture/module-capabilities.md).
+This direct route does not use metafluxd or the C++ Provider registry.
+See the [module layout](../../docs/architecture/module-layout.md) and
+[capability scan](../../docs/architecture/module-capabilities.md).
 
-## Historical direct-route bring-up measurements
+## Supported route
 
-The module in this directory gives an unmodified `llama.cpp` a direct entry to
-the repository's GPU execution. The client resolves its ggml backends from shared
-objects at startup, so this module is loaded from the client's own backend path:
-no CUDA library takes part and no client symbol is interposed, which is what
-makes the path direct rather than a compatibility shim.
+Capability predicates qualify each shape, dtype, stride and operation.
+The bounded GPU path includes matmul, RMSNorm, add/mul with supported broadcast,
+GLU SiLU multiplication, RoPE, masked attention and KV SET_ROWS. Metadata-only
+nodes do not imply GPU arithmetic. Unsupported graph operations may remain on
+the client CPU; the measured model's CPU operator trace contains GET_ROWS.
+
+W4 mode uses compute-owned packing and shape dispatch. Single-row decode uses
+the split-K scalar path; 2–31 rows use shared-row GEMV; M>=32 selects WMMA
+for supported inputs. W8 retains its M16 transition. Sensitive affine Q4_K/Q6_K
+weights use the existing integer/F32 route rather than lossy W4 repacking.
+These dispatch rules do not establish support for every ggml quantization type
+or arbitrary model graph.
+
+GPU-addressable host buffers avoid some transfer stages, but synchronous
+completion and output copying still exist. GLU fusion does not establish a
+complete fused FFN. The current attention kernel uses separate LDS regions
+for maximum and exponential-sum reductions.
+
+## Build the pinned client and backend
+
+[Client manifest](../../toolchains/llama-cpp-client-1.json) pins revision
+`b29c606e28a01b1bc8c1351026a0fa6e616bf6c4` and the expected client package.
+[build.sh](build.sh) materializes the client under `tmp/build/`, disables
+UI downloads, and builds the backend with declared ROCm tools:
 
 ```sh
-nix develop . --ignore-environment --keep HOME --keep USER --command bash \
-  -c "bash adapters/ggml/build.sh"
-GGML_BACKEND_PATH=$PWD/tmp/build/llama_cpp-backend/adapters/ggml/libggml-metaflux.so \
-  llama-cli --list-devices
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop .#rocm --ignore-environment --keep HOME --keep USER \
+  --command bash adapters/ggml/build.sh
 ```
 
-Measured on this host with the installed client (llama.cpp build 10964):
+The client binaries/libraries are in `tmp/build/llama.cpp-client/bin/`.
+The backend is `tmp/build/release/adapters/ggml/libggml-metaflux.so`.
+For enumeration, point `GGML_BACKEND_PATH` at that module and
+`LD_LIBRARY_PATH` at the client library directory:
 
-```text
-Available devices:
-  BLAS: BLAS (0 MiB, 0 MiB free)
-  MetaFlux0: MetaFlux direct KFD execution on gfx1103 (25586 MiB, 25586 MiB free)
+```sh
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+  env GGML_BACKEND_PATH="$PWD/tmp/build/release/adapters/ggml/libggml-metaflux.so" \
+  LD_LIBRARY_PATH="$PWD/tmp/build/llama.cpp-client/bin" \
+  tmp/build/llama.cpp-client/bin/llama-cli --list-devices
 ```
 
-Neither the module nor the client links a CUDA library (`ldd` finds none in
-either), and the client still reproduces "The capital of France is Paris." with
-the module loaded, so registering it does not disturb a normal run.
+A successful build or enumeration is not model qualification.
+The [latest full-model report](../../docs/performance/2026-11-10-gpu-midsize.md)
+uses `MF_METAFLUX_GPU_COMPUTE=1`, `MF_METAFLUX_WEIGHTS=w4`,
+`MF_METAFLUX_ASYNC=0` and `MF_ATTN_AUDIT=0`, with
+`-t 1 -tb 1 --poll 0 --poll-batch 0 -ngl 99 --kv-unified`.
+These settings describe that tested recipe, not a universal default.
+The report binds the model, client, module hashes, prompts and output checks.
 
-## The client revision is pinned
+## Validation and remaining work
 
-The client compares a module's backend `api_version` with its own compile-time
-constant and refuses a module built from a different revision, so the module is
-compiled against the headers of the exact client it loads into. That revision,
-its licence and the archive hash are named in
-[`toolchains/llama-cpp-client-1.json`](../../toolchains/llama-cpp-client-1.json),
-and `materialize_client_headers.py` fetches and verifies it. The module resolves
-ggml's ABI from the client's own `libggml-base.so` rather than carrying a second
-copy of it.
+Tests and evidence have distinct purposes:
 
-## What it executes
+- [W4 route](tests/test_w4a16_route.c): independent CPU reference and exact
+  shared-row/serial GPU comparison, including M16/17/31/32 and split-K cases.
+- [Affine route](tests/test_affine_route.c): supported affine operators,
+  repeated RMSNorm and attention correctness.
+- [GPU residency](tests/gpu_residency.cpp): model quality and routing observations.
+- [Midsize evidence checker](tests/gpu_midsize_check.py): source/artifact binding,
+  logits, output text, measured throughput, CPU/GPU telemetry and retained failures.
+- [CTest registration](CMakeLists.txt): owning build and regression entrypoints.
 
-The module brings the repository's KFD bridge up inside the process that loads
-it (nothing here is CUDA; the bridge talks to `/dev/kfd` directly), embeds the
-tracked kernel code object, and claims exactly the operators it can dispatch:
+Run formal checks through Harness `run --repo-execute` or parent `settle`;
+these bind the live task, pinned environment and evidence. Development checks
+do not replace those acceptance records.
 
-- **RMSNorm** over contiguous F32 rows, through the repository's `rmsnorm_f32`.
-- **Elementwise add and multiply** over three identically shaped contiguous F32
-  tensors, through `elementwise_add_f32` and `elementwise_mul_f32`. A node whose
-  operands overlap with an offset is refused rather than dispatched.
-
-Tensors live in the bridge's arena, which the device can address, so a kernel
-reads a client tensor without a copy. `supports_op` accepts what the dispatch
-executes and nothing else, so the client only routes nodes this backend can
-actually run; a node that arrives anyway makes the graph report failure instead
-of leaving the tensor stale.
-
-`tests/backend_parity.c` is the verification vehicle: `build.sh` compiles it and
-runs it after the module, and it loads the module the way the client does
-(dlopen, then `ggml_backend_init`), takes the registered device, allocates
-tensors in this backend's buffer type and computes a norm → multiply → add graph
-through the client's own ggml API. It compares against the same arithmetic
-written out independently, and reports both bounds, because a value that lands
-near zero through cancellation says nothing about the reduction:
-
-```text
-backend_parity: 2048 elements, worst absolute 4.768e-07 (want 2.63429 got 2.63429)
-backend_parity: row 0 scale device 2.4739325 host 2.47393274 (relative 9.64e-08)
-backend_parity: PASS
-```
-
-## The model's weights
-
-A client hands this backend the model's weights by allocating them in its buffer
-type and writing them there, so the packing happens where the data arrives: a
-weight is dequantized with the client's own row dequantizer
-(`dequantize_row_q4_K` and friends, resolved from the client this module is
-loaded into), requantized to the layout the repository's kernels read (one scale
-per 128-value group followed by one byte per value) and kept in the device arena.
-The matmul then runs against those buffers: `gemm_wmma_w8a16` for a batched
-graph and `gemv_w8a16_split_k` with `split_k_reduce` for a narrow one.
-
-Two things the client's shape forces, and both are measured rather than assumed:
-
-- The scheduler asks a backend whether it supports a node **before** it allocates
-  the graph's tensors, so a weight it is about to place still has no data. The
-  packability check therefore reads shape and type only, and the packing happens
-  on first dispatch.
-- A client that writes weights straight into a host buffer never calls that
-  buffer's `set_tensor`, so packing cannot depend on that hook.
-
-`adapters/ggml/` therefore carries the token stream of an unmodified
-client with the model's projections on the device. Measured with Qwen2.5-7B
-Q4_K_M and the client's `--device MetaFlux0 -ngl N`:
-
-| layers | weights packed | prefill | decode | device seconds | pack seconds | prompt | generation |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 2 | 8 | 4 | 68 | 0.13 | 3.2 | 1.6 | 6.6 |
-| 4 | 22 | 18 | 180 | 0.23 | 5.0 | 1.7 | 6.7 |
-| 8 | 50 | 46 | 404 | 0.47 | 8.1 | 2.3 | 5.8 |
-
-Every configuration reproduces "The capital of France is Paris." through the
-direct route, and the packing is a one-off cost of about one second per layer at
-load time. **The prompt rate is the honest problem here**: it is far below what
-the diagnostic harness measures (33.9 tokens/s), and the counts say the device is
-not the reason - 46 prefill dispatches cost 0.47 s in total. The cost is the split
-itself: the attention, rotation and gated-linear-unit nodes of an offloaded layer
-still ran on the CPU at that checkpoint, so llama.cpp copied state across the
-backend boundary several times per layer. The subsequent checkpoint below
-added those families; these numbers describe the earlier partial-offload run.
-
-## The whole layer, not part of it
-
-The rotation, gated-linear-unit and attention families dispatch here too, along
-with the metadata nodes a client's scheduler places on whichever backend holds
-their source (reshape, view, permute, transpose - they move no data). With those,
-an offloaded layer has no node left on the CPU, so the client stops copying state
-across a backend boundary inside every layer.
-
-Measured with the unmodified client at full offload, `--device MetaFlux0 -ngl 28`
-on Qwen2.5-7B Q4_K_M with `-t 8`: 190 weights packed, 186 prefill and 1524 decode
-dispatches, 2.5 s of device time, 24 s of one-off packing at load, "The capital of
-France is Paris." reproduced, **17.2 tokens/s prompt processing and 6.7 tokens/s
-generation**. Generation matches what the diagnostic harness measured (6.9) and
-prompt processing is above the pure-CPU baseline (13.8). What is left against the
-harness's 33.9 is weight traffic and kernel selection, not the graph: this route
-keeps weights in the eight-bit kernel layout, twice the four-bit traffic the
-harness packed, and a small-batch prompt takes the per-row GEMV path rather than
-the tiled one.
-
-The diagnostic interposition harness that prototyped this route is gone:
-`benchmark/llama.cpp/` is removed, because the route it existed to prototype is
-now the product path.
-
-The current adapter delegates math through the C17 runtime host to compute.
-The interposition prototype is retired. Host-range registration and allocation
-ownership belong to the execution bridge. Additional operations and performance
-claims require their own numerical and application acceptance beyond these
-historical measurements.
+The delivered short-context workload reaches about 15.29 token/s single-stream
+and 50.33 token/s aggregate at sixteen requests on Radeon 780M. GPU busy near
+93% does not prove maximum useful throughput. Long contexts, broader models,
+asynchronous scheduling and the retained single-stream >50 token/s goal each
+need their own numerical and end-to-end evidence. The latest report preserves
+the failed v1 baseline, attention repair and qualified v2 measurements.

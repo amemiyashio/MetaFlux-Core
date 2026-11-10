@@ -24,3 +24,25 @@ attention does not imply generic descriptor attention. New work needs a selected
 entry and parameters verified with numerical and lifecycle tests. Benchmark
 throughput is separate from full-model acceptance and retained performance failures.
 See the [capability scan](../../../../docs/architecture/module-capabilities.md).
+
+## Delivered native GPU path
+
+[Matmul dispatch](dispatch/src/matmul.c) selects shared-row W4 GEMV for 2–31
+rows and WMMA for supported M>=32 inputs; single-row split-K and the W8 M16
+transition retain their existing routes. This avoids padding a sixteen-row
+decode workload to a 128-row WMMA tile. Adapter tensor-format gates and the
+descriptor restrictions above still apply.
+
+[Native attention](kernels/native.cl) keeps maximum and exponential-sum
+reductions in separate existing LDS regions. This repairs a reproduced
+cross-wave scratch overwrite without moving mathematics to CPU.
+The [blob generator](tools/generate_kernel_blob.py) regenerates the embedded
+gfx1103 code object; its `--check` mode verifies source/blob consistency in the
+pinned ROCm environment.
+
+The [W4](../../../../adapters/ggml/tests/test_w4a16_route.c) and
+[affine](../../../../adapters/ggml/tests/test_affine_route.c) regressions cover
+numerical behavior. The [full-model report](../../../../docs/performance/2026-11-10-gpu-midsize.md)
+separately records logits, quality, generation, concurrency and telemetry,
+including rejected baseline evidence. These results qualify the specified
+short-context model route, not every registry executor or the hardware ceiling.
