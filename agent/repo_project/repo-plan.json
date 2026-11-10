@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-saturation",
-  "repo_initiative": "initiative-gpu-saturation",
-  "repo_plan_id": "plan-gpu-saturation",
-  "repo_plan_revision": 813,
+  "repo_active_root_task_id": "goal-gpu-midsize",
+  "repo_initiative": "initiative-gpu-midsize",
+  "repo_plan_id": "plan-gpu-midsize",
+  "repo_plan_revision": 820,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2724,7 +2724,7 @@
         "docs/performance/2026-11-10-gpu-saturation.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Remove CPU attention diagnostic scans and measure GPU concurrency scaling"
     },
@@ -2777,10 +2777,112 @@
         "docs/performance/2026-11-10-gpu-saturation.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Remove CPU attention diagnostic scans and measure GPU concurrency scaling"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-compute",
+        "check:gpu-midsize-measurement"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_attention_audit_test','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.](affine|attention-audit-[a-z]+)|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
+          ],
+          "repo_id": "gpu-compute",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "adapters/ggml/tests/gpu_midsize_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261110-gpu-midsize"
+          ],
+          "repo_id": "gpu-midsize-measurement",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_id": "goal-gpu-midsize",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_midsize_check.py",
+        "docs/performance/2026-11-10-gpu-midsize.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Avoid padded WMMA for midsize GPU decode batches"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-compute",
+        "check:gpu-midsize-measurement"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_attention_audit_test','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.](affine|attention-audit-[a-z]+)|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
+          ],
+          "repo_id": "gpu-compute",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "adapters/ggml/tests/gpu_midsize_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261110-gpu-midsize"
+          ],
+          "repo_id": "gpu-midsize-measurement",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_id": "task-gpu-midsize",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-midsize",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_midsize_check.py",
+        "docs/performance/2026-11-10-gpu-midsize.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Avoid padded WMMA for midsize GPU decode batches"
     }
   ],
-  "repo_work_item": "work-item-gpu-saturation-0001"
+  "repo_work_item": "work-item-gpu-midsize-0001"
 }

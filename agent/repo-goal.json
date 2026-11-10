@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
+  "repo_objective": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,34 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-saturation",
-    "repo_label": "GPU attention host-work removal and concurrency scaling",
+    "repo_id": "initiative-gpu-midsize",
+    "repo_label": "GPU midsize decode dispatch",
     "repo_status": "active",
-    "repo_objective": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
+    "repo_objective": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-saturation-0001"
+      "work-item-gpu-midsize-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-gpu-midsize-0001",
+      "repo_initiative": "initiative-gpu-midsize",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Remove the measured sixteen-request GPU throughput cliff by selecting the existing shared-row W4 GEMV for 16-31 rows when supported by real-shape measurements. Preserve M1, 2-15 rows, M>=32, W8, GPU ownership and synchronous memory lifetime. Require independent CPU operator parity, exact per-row GPU reference parity, complete sixteen-sequence logits against the accepted serial GPU route, >=8192-token CPU-reference model quality, identical real generated text, and three alternating paired measurements with >=3% sixteen-request throughput gain and >=0.99 single/four/eight-request ratios. Retain all inputs, failures, latency and CPU/GPU observations; deliver the exact checked tree locally.",
+      "repo_acceptance": [
+        "Measure real model matrix shapes with frozen baseline/candidate modules; small-batch boundaries and split-K branches pass independent CPU and exact serial GPU parity.",
+        "Sixteen-sequence complete logits match the accepted serial GPU reference; repeated candidate checks, >=8192-token CPU-reference PPL <=1.01 and full GPU core math routing pass.",
+        "Three alternating pairs at 1/4/8/16 requests retain identical output text, >=3% sixteen-request throughput gain and >=0.99 ratios elsewhere; preserve raw latency, CPU/GPU telemetry and health.",
+        "Formal checks, parent integration and exact-tree local delivery complete; prior release limitations and failures remain retained."
+      ]
+    },
+    {
       "repo_id": "work-item-gpu-saturation-0001",
       "repo_initiative": "initiative-gpu-saturation",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Remove unconditional CPU Q/K/V diagnostic scans from normal GPU attention while retaining explicitly bounded audit behavior. Measure the accepted GPU route and candidate at 1, 4, 8 and 16 concurrent requests with one CPU worker, no polling and identical inputs. Preserve all GPU numerical paths and prior evidence; require full CPU-reference quality, exact matched-concurrency logits/text, >=3% paired throughput gain at a prespecified concurrent load, and no >1% median regression at single-stream or four requests. Report latency, CPU and GPU observations and the supported context boundary without claiming hardware peak saturation.",
       "repo_acceptance": [
         "Normal attention performs no diagnostic host tensor reads; positive audit budgets still run and exhausted budgets stop all diagnostic reads, covered by a registered access regression.",
