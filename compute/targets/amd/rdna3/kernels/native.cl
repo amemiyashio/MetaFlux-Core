@@ -1214,14 +1214,16 @@ void rmsnorm_f32(
         float val = row_x[i];
         ssq += val * val;
     }
+    /* Cross-wave reduction needs both execution rendezvous and LDS visibility.
+     * A raw s_barrier does not drain outstanding local-memory stores. */
     partial[tid] = ssq;
-    __builtin_amdgcn_s_barrier();
+    barrier(CLK_LOCAL_MEM_FENCE);
 
     for (uint s = 128; s > 0; s >>= 1) {
         if (tid < s) {
             partial[tid] += partial[tid + s];
         }
-        __builtin_amdgcn_s_barrier();
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
     float mean_ssq = partial[0] / (float)hidden;
@@ -3664,4 +3666,52 @@ __kernel void kv_set_rows_f32_f16(__global uchar *dst,__global const uchar *src,
     __global const float *input=(__global const float *)(src+(size_t)row*src_stride);
     __global _Float16 *output=(__global _Float16 *)(dst+(size_t)target*dst_stride);
     output[col]=(_Float16)input[col];
+}
+
+// Small decode batches: four columns x up to four rows reuse each weight load.
+// Preserve M1's group accumulation and split reduction order per output.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows4(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    const uint col=(__builtin_amdgcn_workgroup_id_x()*256U+
+        __builtin_amdgcn_workitem_id_x())*4U;
+    const uint split=__builtin_amdgcn_workgroup_id_y();
+    const uint row=__builtin_amdgcn_workgroup_id_z()*4U;
+    if (col>=n || row>=m) return;
+    const uint span=(k+splits-1U)/splits;
+    const uint end=min(k,(split+1U)*span);
+    float4 acc[4]={(float4)(0),(float4)(0),(float4)(0),(float4)(0)};
+    for (uint g=split*span;g<end;g+=group_size) {
+        const uint ge=min(g+group_size,end);
+        float4 scale=(float4)(1);
+        if (scales) {
+            __global const _Float16 *s=(__global const _Float16 *)(scales+(ulong)(g/group_size)*n+col);
+            scale=(float4)((float)s[0],(float)s[1],(float)s[2],(float)s[3]);
+        }
+        float4 sum[4]={(float4)(0),(float4)(0),(float4)(0),(float4)(0)};
+        for (uint base=g;base<ge;base+=8U) {
+            const uint4 weights=*(__global const uint4 *)(packed+(ulong)(base/8U)*n+col);
+            uint4 acts[4];
+            #pragma unroll
+            for (uint r=0;r<4;++r)
+                if (row+r<m) acts[r]=*(__global const uint4 *)(a+(ulong)(row+r)*k+base);
+            #pragma unroll
+            for (uint i=0;i<8;++i) {
+                const float4 q=convert_float4(convert_int4((weights>>(4U*i))&(uint4)(15))-(int4)(8));
+                #pragma unroll
+                for (uint r=0;r<4;++r) if (row+r<m) {
+                    const uint word=i<2 ? acts[r].x : i<4 ? acts[r].y : i<6 ? acts[r].z : acts[r].w;
+                    const float v=(float)as_half((ushort)(word>>((i&1U)*16U)));
+                    sum[r]+=v*q;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r=0;r<4;++r) acc[r]+=sum[r]*scale;
+    }
+    #pragma unroll
+    for (uint r=0;r<4;++r) if (row+r<m)
+        *(__global float4 *)(out+((ulong)split*m+row+r)*n+col)=acc[r];
 }

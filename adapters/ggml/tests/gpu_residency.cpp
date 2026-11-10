@@ -150,6 +150,9 @@ int main(int argc, char ** argv) {
         std::cerr << "quality block " << start / 512 + 1 << " completed, predicted tokens=" << nll.size() << std::endl;
     }
     if (sequences==4) {
+        std::ofstream final_logits;
+        if (const char *path=std::getenv("MF_REPO_FINAL_LOGITS"))
+            final_logits.open(path,std::ios::binary);
         auto batch=llama_batch_init(4,0,1);batch.n_tokens=4;
         for (int i=0;i<4;++i) {
             batch.token[i]=tokens[(i+1)*128];batch.pos[i]=128;
@@ -160,8 +163,11 @@ int main(int argc, char ** argv) {
             const float *logits=llama_get_logits_ith(ctx,row);
             if (!logits) return 1;
             for (int col=0;col<vocabulary_size;++col) if (!std::isfinite(logits[col])) return 1;
+            if (final_logits.is_open())
+                final_logits.write(reinterpret_cast<const char *>(logits),vocabulary_size*sizeof(float));
         }
         llama_batch_free(batch);
+        if (std::getenv("MF_REPO_FINAL_LOGITS") && !final_logits) return 1;
     }
     llama_free(ctx); llama_model_free(model); llama_backend_free();
     std::ofstream output(argv[4]);

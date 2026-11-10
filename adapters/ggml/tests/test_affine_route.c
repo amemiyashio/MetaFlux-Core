@@ -10,6 +10,45 @@
 #include <string.h>
 
 typedef bool (*decode_fn)(const void *,int8_t *,float *,float *,uint32_t);
+static bool rmsnorm_repeated(ggml_backend_t backend,ggml_backend_buffer_type_t buft) {
+    const int widths[]={256,3584,18944}, row_counts[]={1,5,40,129};
+    for (unsigned wi=0;wi<3;++wi) for (unsigned ri=0;ri<4;++ri) {
+        const int hidden=widths[wi],rows=row_counts[ri];
+        struct ggml_init_params params={.mem_size=ggml_tensor_overhead()*4+ggml_graph_overhead(),.no_alloc=true};
+        struct ggml_context *ctx=ggml_init(params);
+        if (!ctx) return false;
+        struct ggml_tensor *x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,hidden,rows);
+        struct ggml_tensor *y=ggml_rms_norm(ctx,x,0.f);
+        struct ggml_cgraph *graph=ggml_new_graph(ctx);ggml_build_forward_expand(graph,y);
+        ggml_backend_buffer_t buffer=ggml_backend_alloc_ctx_tensors_from_buft(ctx,buft);
+        const size_t count=(size_t)hidden*rows;
+        float *input=malloc(count*sizeof(float)),*output=malloc(count*sizeof(float));
+        bool ok=buffer && input && output && ggml_backend_supports_op(backend,y);
+        int completed=0;
+        /* Constant magnitude per row gives an independent exact +/-1 reference.
+         * Change the magnitude between rows and dispatches to expose stale LDS
+         * contributions in the eight-wave reduction, including decode M=1. */
+        for (int repeat=0;ok && repeat<1000;++repeat) {
+            for (int row=0;row<rows;++row) for (int i=0;i<hidden;++i)
+                input[(size_t)row*hidden+i]=ldexpf(i&1?-1.f:1.f,(repeat+row)%20-10);
+            ggml_backend_tensor_set(x,input,0,count*sizeof(float));
+            ok=ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS;
+            if (!ok) break;
+            ggml_backend_tensor_get(y,output,0,count*sizeof(float));
+            for (size_t i=0;i<count;++i) if (!isfinite(output[i]) ||
+                fabsf(output[i]-((i%(size_t)hidden)&1?-1.f:1.f))>1e-5f) {
+                fprintf(stderr,"RMSNorm hidden=%d rows=%d iteration=%d index=%zu got=%.9g\n",
+                    hidden,rows,repeat,i,output[i]);ok=false;break;
+            }
+            if (ok) ++completed;
+        }
+        printf("{\"case\":\"rmsnorm-repeated\",\"hidden\":%d,\"rows\":%d,\"iterations\":%d,\"passed\":%s}\n",
+            hidden,rows,completed,ok?"true":"false");
+        free(input);free(output);if (buffer) ggml_backend_buffer_free(buffer);ggml_free(ctx);
+        if (!ok) return false;
+    }
+    return true;
+}
 static bool elementwise_and_rope(ggml_backend_t backend,ggml_backend_buffer_type_t buft) {
     struct ggml_init_params params={.mem_size=ggml_tensor_overhead()*20+ggml_graph_overhead()*2,.no_alloc=true};
     struct ggml_context *ctx=ggml_init(params);
@@ -151,7 +190,8 @@ int main(int argc,char **argv) {
         release(host,large)) return 1;
     if (resolve(generation(),va,large,&resolved)==0) return 1;
     puts("{\"case\":\"allocation-above-4GiB\",\"passed\":true}");
-    bool ok=elementwise_and_rope(backend,ggml_backend_dev_buffer_type(dev));
+    bool ok=rmsnorm_repeated(backend,ggml_backend_dev_buffer_type(dev));
+    ok=elementwise_and_rope(backend,ggml_backend_dev_buffer_type(dev))&&ok;
     const int rows[]={1,2,4,15,128};
     for (int t=0;t<2;++t) for (unsigned i=0;i<sizeof(rows)/sizeof(rows[0]);++i)
         ok=check(backend,ggml_backend_dev_buffer_type(dev),module,t?GGML_TYPE_Q6_K:GGML_TYPE_Q4_K,rows[i],128,512)&&ok;

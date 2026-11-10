@@ -259,6 +259,25 @@ static bool test_w4_matmul(
         ggml_backend_tensor_get(node, gpu_out + (size_t) r * n,
                                (size_t) r * node->nb[1], n * sizeof(float));
     }
+    bool serial_equal=true;
+    if (m>1 && m<16) {
+        const struct ggml_tensor saved_act=*act,saved_node=*node;
+        float *serial=malloc((size_t)n*sizeof(float));
+        if (!serial) return false;
+        for (uint32_t r=0;r<m;++r) {
+            act->ne[1]=node->ne[1]=1;
+            act->data=(char *)saved_act.data+(size_t)r*saved_act.nb[1];
+            node->data=(char *)saved_node.data+(size_t)r*saved_node.nb[1];
+            if (ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS) {
+                serial_equal=false;break;
+            }
+            ggml_backend_tensor_get(node,serial,0,(size_t)n*sizeof(float));
+            if (memcmp(serial,gpu_out+(size_t)r*n,(size_t)n*sizeof(float))) serial_equal=false;
+        }
+        *act=saved_act;*node=saved_node;free(serial);
+        printf("{\"repo_kind\":\"batch-serial-parity\",\"m\":%u,\"n\":%u,\"k\":%u,\"exact\":%s}\n",
+            m,n,k,serial_equal ? "true" : "false");
+    }
 
     /* Compute dequantized weights on host matching what metaflux_matmul sees */
     float * dequant_weights = (float *) malloc((size_t) n * k * sizeof(float));
@@ -304,7 +323,7 @@ static bool test_w4_matmul(
     printf("  -> Parity vs CPU W4: worst rel = %.4e (limit: %.4e)\n", (double) worst_parity_rel, (double) parity_tol);
     printf("  -> Requantization L2 diagnostic: %.4e\n", (double) quant_l2_rel);
 
-    bool ok = worst_parity_rel <= parity_tol;
+    bool ok = serial_equal && worst_parity_rel <= parity_tol;
     printf("{\"repo_kind\":\"parity\",\"repo_case\":\"%s\",\"repo_actual\":[", case_id);
     for (size_t i = 0; i < (size_t) m * n; ++i) {
         if (!isfinite(gpu_out[i]) || !isfinite(cpu_w4_out[i])) ok = false;
@@ -411,7 +430,7 @@ int main(int argc, char ** argv) {
                        "Full prefill tile with stripe tail", "prefill-128-stripe-tail")) all_ok = false;
 
     signed_pattern = true;
-    const int rows[] = {2, 4, 8, 15, 127, 128, 129, 256, 1};
+    const int rows[] = {2, 3, 4, 5, 8, 15, 127, 128, 129, 256, 1};
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         char name[64];
         snprintf(name, sizeof(name), "matmul-boundary-m%d", rows[i]);
@@ -419,6 +438,10 @@ int main(int argc, char ** argv) {
                            rows[i] < 16 ? 1e-4f : 5e-3f, name, name)) all_ok = false;
     }
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Signed inputs", "signed")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 4, 256, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-8", "batch-split8")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 4, 8320, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-4", "batch-split4")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 2, 8320, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-2", "batch-split2")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 3, 32896, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-1 tail", "batch-split1")) all_ok = false;
     act_multiplier = 1e-6f;
     if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Near-zero inputs", "near-zero")) all_ok = false;
     printf("\n=================================================================\n");
