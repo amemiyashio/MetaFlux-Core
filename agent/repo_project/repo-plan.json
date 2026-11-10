@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-hardware-utilization",
-  "repo_initiative": "initiative-hardware-utilization",
-  "repo_plan_id": "plan-hardware-utilization",
-  "repo_plan_revision": 762,
+  "repo_active_root_task_id": "goal-gpu-batch",
+  "repo_initiative": "initiative-gpu-batch",
+  "repo_plan_id": "plan-gpu-batch",
+  "repo_plan_revision": 797,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -2411,8 +2411,8 @@
     },
     {
       "repo_acceptance": [
-        "check:execution-queue",
-        "check:utilization-measurement"
+        "check:gpu-compute",
+        "check:gpu-residency-measurement"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -2421,28 +2421,28 @@
             "python3",
             "-B",
             "-c",
-            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.]ggml-(ops|w4)|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\n"
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.]affine|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
           ],
-          "repo_id": "execution-queue",
+          "repo_id": "gpu-compute",
           "repo_optional": false,
-          "repo_timeout_seconds": 1200
+          "repo_timeout_seconds": 1800
         },
         {
           "repo_argv": [
             "python3",
             "-B",
-            "adapters/ggml/tests/utilization_check.py",
-            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-hardware-utilization"
+            "adapters/ggml/tests/gpu_residency_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-gpu-resident"
           ],
-          "repo_id": "utilization-measurement",
+          "repo_id": "gpu-residency-measurement",
           "repo_optional": false,
           "repo_timeout_seconds": 300
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_description": "Deliver an explicitly selected GPU-compute route for the pinned Qwen model: GPU owns all dense projections including the first block and output head, FFN, attention, normalization and rotary math; CPU is limited to loading, necessary input/control and output/sampling boundaries. Preserve original sensitive quantized weights through a grouped integer/F32 GPU representation rather than lowering head precision to W4. Audit every executed operator and remaining CPU data operation, validate at least 8192 scored tokens against the pinned CPU quality reference (PPL ratio <=1.01), and measure real single-stream/concurrent throughput and hardware observations with minimal CPU workers. Preserve all earlier evidence, rejected candidates, legacy route contracts and the unmet >50 token/s release goal.",
       "repo_id": "goal-hardware-utilization",
-      "repo_outcome": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_outcome": "Deliver an explicitly selected GPU-compute route for the pinned Qwen model: GPU owns all dense projections including the first block and output head, FFN, attention, normalization and rotary math; CPU is limited to loading, necessary input/control and output/sampling boundaries. Preserve original sensitive quantized weights through a grouped integer/F32 GPU representation rather than lowering head precision to W4. Audit every executed operator and remaining CPU data operation, validate at least 8192 scored tokens against the pinned CPU quality reference (PPL ratio <=1.01), and measure real single-stream/concurrent throughput and hardware observations with minimal CPU workers. Preserve all earlier evidence, rejected candidates, legacy route contracts and the unmet >50 token/s release goal.",
       "repo_owner": "project",
       "repo_parent_task_id": null,
       "repo_priority": 100,
@@ -2450,25 +2450,48 @@
       "repo_risk": "performance",
       "repo_scope": [
         "runtime/execution/src/dispatch_queue.c",
+        "runtime/execution/src/measurement.c",
         "runtime/execution/include/metaflux_queue.h",
         "runtime/execution/CMakeLists.txt",
         "runtime/execution/tests/queue_test.c",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "contracts/operator/v1/include/metaflux/contracts/operator/gemm.h",
+        "contracts/operator/v1/include/metaflux/contracts/operator/compute.h",
+        "compute/core/dispatch/src/dispatch.c",
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "compute/targets/amd/rdna3/dispatch/src/target.c",
+        "compute/targets/amd/rdna3/dispatch/include/metaflux/compute/amd/rdna3/dispatch.h",
+        "compute/targets/amd/rdna3/dispatch/CMakeLists.txt",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/src/metaflux_matmul.c",
+        "adapters/ggml/src/metaflux_quant.c",
+        "adapters/ggml/src/metaflux_quant.h",
+        "adapters/ggml/src/metaflux_ops.c",
+        "adapters/ggml/src/metaflux_compute.h",
+        "adapters/ggml/src/ggml_metaflux_backend.c",
+        "adapters/ggml/CMakeLists.txt",
         "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/test_affine_route.c",
         "adapters/ggml/tests/serving_selection.cpp",
-        "adapters/ggml/tests/utilization_check.py",
         "adapters/ggml/tests/utilization_benchmark.py",
-        "docs/performance/2026-11-09-hardware-utilization.md"
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_residency_check.py",
+        "adapters/ggml/tests/gpu_residency_benchmark.py",
+        "docs/performance/2026-11-09-gpu-residency.md",
+        "execution/amd/kfd/bridge/src/bridge.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
-      "repo_title": "Improve measured inference hardware utilization"
+      "repo_title": "Move inference performance to the GPU with verified precision and routing"
     },
     {
       "repo_acceptance": [
-        "check:execution-queue",
-        "check:utilization-measurement"
+        "check:gpu-compute",
+        "check:gpu-residency-measurement"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -2477,28 +2500,28 @@
             "python3",
             "-B",
             "-c",
-            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.]ggml-(ops|w4)|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\n"
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.]affine|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
           ],
-          "repo_id": "execution-queue",
+          "repo_id": "gpu-compute",
           "repo_optional": false,
-          "repo_timeout_seconds": 1200
+          "repo_timeout_seconds": 1800
         },
         {
           "repo_argv": [
             "python3",
             "-B",
-            "adapters/ggml/tests/utilization_check.py",
-            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-hardware-utilization"
+            "adapters/ggml/tests/gpu_residency_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-gpu-resident"
           ],
-          "repo_id": "utilization-measurement",
+          "repo_id": "gpu-residency-measurement",
           "repo_optional": false,
           "repo_timeout_seconds": 300
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_description": "Deliver an explicitly selected GPU-compute route for the pinned Qwen model: GPU owns all dense projections including the first block and output head, FFN, attention, normalization and rotary math; CPU is limited to loading, necessary input/control and output/sampling boundaries. Preserve original sensitive quantized weights through a grouped integer/F32 GPU representation rather than lowering head precision to W4. Audit every executed operator and remaining CPU data operation, validate at least 8192 scored tokens against the pinned CPU quality reference (PPL ratio <=1.01), and measure real single-stream/concurrent throughput and hardware observations with minimal CPU workers. Preserve all earlier evidence, rejected candidates, legacy route contracts and the unmet >50 token/s release goal.",
       "repo_id": "task-hardware-utilization",
-      "repo_outcome": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_outcome": "Deliver an explicitly selected GPU-compute route for the pinned Qwen model: GPU owns all dense projections including the first block and output head, FFN, attention, normalization and rotary math; CPU is limited to loading, necessary input/control and output/sampling boundaries. Preserve original sensitive quantized weights through a grouped integer/F32 GPU representation rather than lowering head precision to W4. Audit every executed operator and remaining CPU data operation, validate at least 8192 scored tokens against the pinned CPU quality reference (PPL ratio <=1.01), and measure real single-stream/concurrent throughput and hardware observations with minimal CPU workers. Preserve all earlier evidence, rejected candidates, legacy route contracts and the unmet >50 token/s release goal.",
       "repo_owner": "project",
       "repo_parent_task_id": "goal-hardware-utilization",
       "repo_priority": 100,
@@ -2506,21 +2529,150 @@
       "repo_risk": "performance",
       "repo_scope": [
         "runtime/execution/src/dispatch_queue.c",
+        "runtime/execution/src/measurement.c",
         "runtime/execution/include/metaflux_queue.h",
         "runtime/execution/CMakeLists.txt",
         "runtime/execution/tests/queue_test.c",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "contracts/operator/v1/include/metaflux/contracts/operator/gemm.h",
+        "contracts/operator/v1/include/metaflux/contracts/operator/compute.h",
+        "compute/core/dispatch/src/dispatch.c",
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "compute/targets/amd/rdna3/dispatch/src/target.c",
+        "compute/targets/amd/rdna3/dispatch/include/metaflux/compute/amd/rdna3/dispatch.h",
+        "compute/targets/amd/rdna3/dispatch/CMakeLists.txt",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/src/metaflux_matmul.c",
+        "adapters/ggml/src/metaflux_quant.c",
+        "adapters/ggml/src/metaflux_quant.h",
+        "adapters/ggml/src/metaflux_ops.c",
+        "adapters/ggml/src/metaflux_compute.h",
+        "adapters/ggml/src/ggml_metaflux_backend.c",
+        "adapters/ggml/CMakeLists.txt",
         "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/test_affine_route.c",
         "adapters/ggml/tests/serving_selection.cpp",
-        "adapters/ggml/tests/utilization_check.py",
         "adapters/ggml/tests/utilization_benchmark.py",
-        "docs/performance/2026-11-09-hardware-utilization.md"
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_residency_check.py",
+        "adapters/ggml/tests/gpu_residency_benchmark.py",
+        "docs/performance/2026-11-09-gpu-residency.md",
+        "execution/amd/kfd/bridge/src/bridge.c"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "delivered",
+      "repo_task_kind": "execution",
+      "repo_title": "Move inference performance to the GPU with verified precision and routing"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-compute",
+        "check:gpu-batch-measurement"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.]affine|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
+          ],
+          "repo_id": "gpu-compute",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "adapters/ggml/tests/gpu_batch_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261110-gpu-batch"
+          ],
+          "repo_id": "gpu-batch-measurement",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+      "repo_id": "goal-gpu-batch",
+      "repo_outcome": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_batch_check.py",
+        "docs/performance/2026-11-10-gpu-batch.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Share W4 weights across GPU decode rows"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-compute",
+        "check:gpu-batch-measurement"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import subprocess\nfrom pathlib import Path\nbase=Path('/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261109-system-baseline')\nsubprocess.run(['cmake','--preset','release','-DMETAFLUX_BUILD_LLAMA_BACKEND=ON','-DMETAFLUX_LLAMA_CPP_SOURCE='+str(base.joinpath('inputs/llama.cpp')),'-DMETAFLUX_LLAMA_CPP_LIBRARY='+str(base.joinpath('inputs/client/libggml-base.so'))],check=True)\nsubprocess.run(['cmake','--build','--preset','release','--target','metaflux_adapter_ggml','metaflux_adapter_ggml_parity','metaflux_ggml_w4a16_parity','metaflux_ggml_affine_parity','metaflux_gpu_residency','metaflux_compute_dispatch_test','metaflux_runtime_queue_test','metaflux_runtime_execution_test','--parallel','4'],check=True)\nsubprocess.run(['ctest','--test-dir','tmp/build/release','-R','^metaflux[.](compute-routing[.](ggml-(ops|w4)|w[48])|gpu-compute[.]affine|execution-queue[.]lifecycle|architecture-integration[.]runtime-binding)$','--output-on-failure','--no-tests=error'],check=True)\nsubprocess.run(['python3','-B','compute/targets/amd/rdna3/tools/generate_kernel_blob.py','--check'],check=True)\n"
+          ],
+          "repo_id": "gpu-compute",
+          "repo_optional": false,
+          "repo_timeout_seconds": 1800
+        },
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "adapters/ggml/tests/gpu_batch_check.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/20261110-gpu-batch"
+          ],
+          "repo_id": "gpu-batch-measurement",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+      "repo_id": "task-gpu-batch",
+      "repo_outcome": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-gpu-batch",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "adapters/ggml/tests/test_w4a16_route.c",
+        "adapters/ggml/tests/gpu_residency.cpp",
+        "adapters/ggml/tests/gpu_batch_check.py",
+        "docs/performance/2026-11-10-gpu-batch.md"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Improve measured inference hardware utilization"
+      "repo_title": "Share W4 weights across GPU decode rows"
     }
   ],
-  "repo_work_item": "work-item-hardware-utilization-0001"
+  "repo_work_item": "work-item-gpu-batch-0001"
 }

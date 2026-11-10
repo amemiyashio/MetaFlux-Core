@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+  "repo_objective": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,27 +8,40 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-hardware-utilization",
-    "repo_label": "Measured hardware utilization improvements",
+    "repo_id": "initiative-gpu-batch",
+    "repo_label": "GPU small-batch weight reuse",
     "repo_status": "active",
-    "repo_objective": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+    "repo_objective": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-hardware-utilization-0001"
+      "work-item-gpu-batch-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-gpu-batch-0001",
+      "repo_initiative": "initiative-gpu-batch",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Improve GPU-owned multi-request decode by sharing original W4 weights across small activation batches, preserving the accepted M1 and WMMA numerical paths, synchronous ownership and CPU-minimal serving configuration. Require independent operator parity, full CPU-reference model quality, exact concurrent logits against the accepted GPU baseline, and alternating paired real-request measurements. Retain only a measured concurrent gain without single-stream regression; preserve all prior contracts and failed evidence.",
+      "repo_acceptance": [
+        "Small-batch W4 parity includes row tails and split-K branches; complete concurrent logits match the accepted GPU baseline.",
+        "At least 8192 scored tokens retain CPU-reference PPL ratio <=1.01 and all core math stays on GPU.",
+        "Three alternating baseline/candidate pairs per workload demonstrate >=3% median concurrent total-throughput improvement and >=0.99 single-stream ratio; configuration, all outputs, health and identities are preserved.",
+        "Checked source and parent integration are delivered locally; previous GPU ownership and unmet release qualification remain retained."
+      ]
+    },
+    {
       "repo_id": "work-item-hardware-utilization-0001",
       "repo_initiative": "initiative-hardware-utilization",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
-      "repo_outcome": "Improve measured hardware utilization while preserving module and plugin boundaries: synchronous-return scoped matmul submission, shape-appropriate scratch and output movement, separated host submission/wait counters, numerical and lifecycle regressions, and paired real-model measurements plus thread/poll tuning. Preserve prior raw evidence and unmet performance goals; accept only measured improvements, with explicit remaining limits rather than a saturation claim.",
+      "repo_status": "completed",
+      "repo_outcome": "Deliver an explicitly selected GPU-compute route for the pinned Qwen model: GPU owns all dense projections including the first block and output head, FFN, attention, normalization and rotary math; CPU is limited to loading, necessary input/control and output/sampling boundaries. Preserve original sensitive quantized weights through a grouped integer/F32 GPU representation rather than lowering head precision to W4. Audit every executed operator and remaining CPU data operation, validate at least 8192 scored tokens against the pinned CPU quality reference (PPL ratio <=1.01), and measure real single-stream/concurrent throughput and hardware observations with minimal CPU workers. Preserve all earlier evidence, rejected candidates, legacy route contracts and the unmet >50 token/s release goal.",
       "repo_acceptance": [
-        "Scoped queue lifetime, error and generation tests pass; mathematical parity includes small batches and tile boundaries.",
-        "Host submit, completion waiting and actual host copies are measured separately without calling them hardware occupancy.",
-        "Paired real-model measurements demonstrate retained optimization; thread and polling sweep produces a reproducible configuration.",
-        "Raw failures, prior acceptance goals and source/binary identities remain available; measured limits are documented."
+        "An explicit GPU-compute profile offloads every transformer layer and output projection; no CPU matmul, FFN, attention, normalization or rotary arithmetic remains in the audited supported model route.",
+        "Sensitive original quantized values have a GPU representation with F32 activations; independent parity and >=8192-token CPU-reference PPL ratio <=1.01 pass.",
+        "All remaining CPU graph operations and control/I/O work are recorded; single-stream and concurrency observations use minimal CPU workers and retain actual model outputs, health and identities.",
+        "The existing buffer/timing improvements, all failed candidates and retained release goals remain traceable; exact-tree checks and local integration precede completion."
       ]
     },
     {
