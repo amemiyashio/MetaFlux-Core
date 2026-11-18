@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-w4-nibble-decode",
     "repo_label": "Qualify offset-binary W4 decoding in the eight-row GPU kernel",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-w4-nibble-decode-0001",
       "repo_initiative": "initiative-w4-nibble-decode",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
       "repo_acceptance": [
         "Check complete decoder logits at eight and sixteen rows.",

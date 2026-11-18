@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-w4-nibble-decode",
   "repo_initiative": "initiative-w4-nibble-decode",
   "repo_plan_id": "plan-w4-nibble-decode",
-  "repo_plan_revision": 1102,
+  "repo_plan_revision": 1112,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4495,7 +4495,7 @@
         "docs/performance/2026-11-18-w4-nibble-decode.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Qualify offset-binary W4 decoding in the eight-row GPU kernel"
     },
@@ -4531,7 +4531,7 @@
         "docs/performance/2026-11-18-w4-nibble-decode.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify offset-binary W4 decoding in the eight-row GPU kernel"
     }
