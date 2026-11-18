@@ -70,6 +70,12 @@ not established by loader fixtures. See the
 
 ## Direct-path full-model measurements
 
+In the 2026-11-18 Qwen2.5-7B-Instruct Q4_K_M serving test, the Radeon 780M
+delivered **53.01 output tokens/s at 0.905 tokens/J** across eight simultaneous
+requests. At sixteen requests, throughput reached 53.66 tokens/s and median
+time to first content rose from 2.65 to 4.93 seconds. Energy uses the SoC power
+sensor over the request window. [Measurements and public comparisons](docs/performance/2026-11-18-qwen-history-width.md#并发能效复测)
+
 The [2026-11-10 GPU report](docs/performance/2026-11-10-gpu-midsize.md)
 records the delivered Radeon 780M / gfx1103 result for Qwen2.5-7B-Instruct
 Q4_K_M, with pinned llama.cpp revision
