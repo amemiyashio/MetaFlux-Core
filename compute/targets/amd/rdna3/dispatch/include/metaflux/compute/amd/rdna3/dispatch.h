@@ -18,11 +18,13 @@ bool mf_compute_pack_weight(const void *, size_t row_stride, uint32_t k, uint32_
                             mf_compute_decode_row, mf_compute_weight *);
 void mf_compute_release_weight(mf_compute_weight *);
 bool mf_compute_matmul(const mf_compute_matmul_request *, mf_compute_matmul_result *);
+bool mf_compute_matmul_prepared(const mf_compute_matmul_request *, mf_compute_matmul_result *, uint64_t input_version);
 const void *mf_compute_activation_scratch(size_t *capacity);
 uint64_t mf_compute_activation_scratch_va(void);
 bool mf_compute_norm(const mf_compute_norm_request *);
 bool mf_compute_binary(mf_compute_binary_kind, const mf_compute_binary_request *);
 bool mf_compute_rope(const mf_compute_rope_request *);
+bool mf_compute_rope_prepared(const mf_compute_rope_request *, uint64_t input_version);
 bool mf_compute_attention(const mf_compute_attention_request *);
 bool mf_compute_kv_rows(const mf_compute_kv_rows_request *);
 #ifdef __cplusplus

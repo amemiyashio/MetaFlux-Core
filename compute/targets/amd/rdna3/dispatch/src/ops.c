@@ -98,6 +98,12 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
 }
 
 bool mf_compute_rope(const mf_compute_rope_request *request) {
+  return mf_compute_rope_prepared(request,0);
+}
+
+bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t version) {
+  static _Thread_local uint64_t saved_version;
+  static _Thread_local mf_compute_rope_request saved;
   if (!request || !request->dst || !request->src || !request->positions ||
       !request->rows || !request->n_dims || request->n_dims%2U || !request->n_tokens ||
       !request->head_dim || request->n_dims>request->head_dim || !request->n_head ||
@@ -112,9 +118,10 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
   static _Thread_local uint64_t table_generation;
   const uint64_t generation=mf_kfd_bridge_generation();
   if (!generation) return false;
-  if (table_generation!=generation) { table_cpu=NULL; table_va=0; table_capacity=0; table_generation=generation; }
+  if (table_generation!=generation) { table_cpu=NULL; table_va=0; table_capacity=0; table_generation=generation; saved_version=0; }
   const size_t needed=(size_t)request->n_tokens*request->n_dims*sizeof(float);
   if (!table_cpu || table_capacity<needed) {
+    saved_version=0;
     if (table_cpu) {
       (void)mf_kfd_bridge_free(table_cpu,table_capacity);
       table_cpu=NULL; table_capacity=0;
@@ -126,14 +133,21 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
     table_capacity=bytes;
   }
   const uint32_t pairs=request->n_dims/2U;
-  if (request->positions_va) {
+  const bool reuse=version && version==saved_version && request->positions_va &&
+      request->positions_va==saved.positions_va && request->n_tokens==saved.n_tokens &&
+      request->n_dims==saved.n_dims && !memcmp(&request->freq_base,&saved.freq_base,sizeof(float)) &&
+      !memcmp(&request->freq_scale,&saved.freq_scale,sizeof(float)) &&
+      !memcmp(&request->attn_factor,&saved.attn_factor,sizeof(float));
+  if (!reuse) saved_version=0;
+  if (!reuse && request->positions_va) {
     const uint64_t table_kernel=mf_kfd_bridge_get_kernel_object("rope_table_f32");
     struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
       table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
         request->freq_base,request->freq_scale,request->attn_factor,0};
     if (!table_kernel || !mf_queue_launch(table_kernel,&table_args,sizeof(table_args),
         ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0) || !mf_queue_flush()) return false;
-  } else {
+    if (version) { saved=*request; saved_version=version; }
+  } else if (!reuse) {
     const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
     for (uint32_t token=0;token<request->n_tokens;++token) {
       float theta=(float)request->positions[token];

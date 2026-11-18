@@ -366,6 +366,10 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
 }
 
 bool mf_mul_mat_dispatch(struct ggml_tensor *node) {
+    return mf_mul_mat_dispatch_versioned(node,0);
+}
+
+bool mf_mul_mat_dispatch_versioned(struct ggml_tensor *node, uint64_t version) {
     if (!mf_mul_mat_supported(node)) return false;
     if (mf_affine_weight_selected(node->src[0])) return mf_affine_matmul(node);
     mf_weight_t *weight=mf_weight_get(node->src[0]);
@@ -378,7 +382,8 @@ bool mf_mul_mat_dispatch(struct ggml_tensor *node) {
     if (!mf_tensor_address(node->src[1],&request.activation_va) ||
         !mf_tensor_address(node,&request.output_va)) return false;
     mf_compute_matmul_result result;
-    if (!mf_adapter_compute(MF_COMPUTE_GEMM,&request,sizeof(request),&result,sizeof(result))) return false;
+    const mf_compute_versioned_matmul prepared={request,version};
+    if (!mf_adapter_compute(MF_COMPUTE_GEMM,&prepared,sizeof(prepared),&result,sizeof(result))) return false;
     mf_gemv_audit(node,weight,request.m);
     if (result.batched) ++g_prefill_dispatches; else ++g_decode_dispatches;
     g_gpu_seconds+=result.gpu_seconds;

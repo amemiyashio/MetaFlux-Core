@@ -12,7 +12,7 @@
 /* A CPU execution fixture interprets actual launch records from production
  * compute. Expected answers below come from fixed integer matrices. The GPU
  * parity tests separately execute the same routes through the real module. */
-static unsigned launches,fail_launch;
+static unsigned launches,fail_launch,cast_launches,table_launches;
 static bool fail_wait;
 static bool missing_kernel;
 static uint64_t generation=1;
@@ -25,6 +25,7 @@ int mf_kfd_bridge_free(void *cpu,size_t bytes) { (void)bytes;free(cpu);return 0;
 uint64_t mf_kfd_bridge_get_kernel_object(const char *name) {
   if (missing_kernel) return 0;
   if (!strcmp(name,"cast_f32_to_f16")) return 1;
+  if (!strcmp(name,"rope_table_f32")) return 6;
   if (!strncmp(name,"gemm_wmma_",10)) return 2;
   if (!strncmp(name,"gemv_w",6)) return 3;
   if (!strcmp(name,"split_k_reduce")) return 4;
@@ -60,7 +61,9 @@ bool mf_queue_launch(uint64_t kernel,const void *data,size_t size,uint32_t gx,ui
     uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds) {
   (void)size;(void)gx;(void)gz;(void)bx;(void)by;(void)bz;(void)lds;
   ++launches;if (fail_launch && launches==fail_launch) return false;
+  if (kernel==6) ++table_launches;
   if (kernel==1) {
+    ++cast_launches;
     struct args {uint64_t dst,src;uint32_t n,pad;};const struct args *a=data;
     const float *input=(const float *)(uintptr_t)a->src;
     uint16_t *output=(uint16_t *)(uintptr_t)a->dst;
@@ -121,13 +124,45 @@ static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
     assert(capacity>=(size_t)128*k*2U);
     for (size_t i=(size_t)m*k;i<(size_t)128*k;++i) assert(scratch[i]==0);
   }
+  if (m==1) {
+    unsigned initial=cast_launches;
+    assert(mf_compute_matmul_prepared(&request,&result,1));
+    assert(mf_compute_matmul_prepared(&request,&result,1));
+    assert(cast_launches==initial+1 && output[0]==weight_sum*0.25f);
+    for (uint32_t j=0;j<k;++j) input[j]=0.5f;
+    assert(mf_compute_matmul_prepared(&request,&result,2));
+    assert(cast_launches==initial+2 && output[0]==weight_sum*0.5f);
+    assert(invoke_matmul(&request,&result));
+    assert(mf_compute_matmul_prepared(&request,&result,2));
+    assert(cast_launches==initial+4);
+  }
   request.m=0;assert(!invoke_matmul(&request,&result));request.m=m;
   fail_launch=launches+1U;assert(!invoke_matmul(&request,&result));fail_launch=0;
   missing_kernel=true;assert(!invoke_matmul(&request,&result));missing_kernel=false;
   fail_wait=true;assert(!invoke_matmul(&request,&result));fail_wait=false;
   free(input);free(output);
 }
+static void test_rope_preparation(void) {
+  int32_t positions[]={2,1};
+  mf_compute_rope_request r={.dst=1,.src=1,.rows=2,.n_head=1,.head_dim=8,.n_dims=8,
+    .n_tokens=2,.positions=positions,.positions_va=(uintptr_t)positions,
+    .freq_base=10000.0f,.freq_scale=1.0f,.attn_factor=1.0f};
+  assert(mf_compute_rope_prepared(&r,7));
+  assert(mf_compute_rope_prepared(&r,7) && table_launches==1);
+  r.freq_scale=0.5f;
+  assert(mf_compute_rope_prepared(&r,7) && table_launches==2);
+  positions[0]=3;
+  assert(mf_compute_rope_prepared(&r,8) && table_launches==3);
+  assert(mf_compute_rope(&r) && table_launches==4);
+  assert(mf_compute_rope_prepared(&r,8) && table_launches==5);
+  fail_launch=launches+1;
+  assert(!mf_compute_rope_prepared(&r,9));
+  fail_launch=0;
+  assert(mf_compute_rope_prepared(&r,8) && table_launches==6);
+}
+
 int main(void) {
+  test_rope_preparation();
   enum { K=256,N=128 };
   float *weights=malloc((size_t)K*N*sizeof(float));assert(weights);
   const bool w4=mf_compute_weights_are_w4();

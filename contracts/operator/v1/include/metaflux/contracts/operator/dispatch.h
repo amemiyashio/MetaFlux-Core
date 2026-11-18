@@ -29,6 +29,13 @@ typedef struct mf_compute_matmul_request {
   void *output_cpu;
   size_t output_row_stride;
 } mf_compute_matmul_request;
+/* Optional native request extensions. On a dispatch thread a producer must
+ * issue a fresh version after a graph boundary, an input change or a write
+ * through an alias. Zero and original-sized requests request fresh data. */
+typedef struct mf_compute_versioned_matmul {
+  mf_compute_matmul_request request;
+  uint64_t input_version;
+} mf_compute_versioned_matmul;
 typedef struct mf_compute_matmul_result { bool batched; double gpu_seconds; } mf_compute_matmul_result;
 typedef struct mf_compute_norm_request {
   uint64_t y, x, gamma;
@@ -54,6 +61,11 @@ typedef struct mf_compute_rope_request {
    * the target; zero retains the legacy host-table numerical route. */
   uint64_t positions_va;
 } mf_compute_rope_request;
+/* Uses the same input-version contract as mf_compute_versioned_matmul. */
+typedef struct mf_compute_versioned_rope {
+  mf_compute_rope_request request;
+  uint64_t input_version;
+} mf_compute_versioned_rope;
 typedef struct mf_compute_attention_request {
   uint64_t out, q, k, v, mask;
   uint32_t dv, n_kv, n_head, n_head_kv, n_q;

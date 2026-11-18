@@ -446,11 +446,43 @@ static void metaflux_backend_free(ggml_backend_t backend) {
  * with the client's per-node evaluation callback, not inferred from buffers. */
 static const struct ggml_tensor *last_gpu_node;
 const struct ggml_tensor *mf_repo_last_gpu_node(void) { return last_gpu_node; }
+/* The graph owns tensor identities. Another node, including an in-place or
+ * strided view writer, may overwrite the same storage under a different name. */
+struct prepared_input {
+    const struct ggml_tensor *tensor;
+    uintptr_t address;
+    size_t bytes;
+    uint64_t version;
+};
+
+static uint64_t input_version(struct prepared_input *input, const struct ggml_tensor *tensor) {
+    static _Thread_local uint64_t sequence;
+    if (!tensor || !tensor->data) return 0;
+    if (input->tensor != tensor) {
+        input->tensor = tensor;
+        input->address = (uintptr_t)tensor->data;
+        input->bytes = ggml_nbytes(tensor);
+        input->version = ++sequence;
+    }
+    return input->version;
+}
+
+static void retire_written_input(struct prepared_input *input, uintptr_t output, size_t bytes) {
+    if (!input->tensor) return;
+    const uintptr_t start = input->address;
+    if (start <= output ? output-start < input->bytes : start-output < bytes)
+        input->tensor = NULL;
+}
+
 static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     (void) backend;
     if (!metaflux_bridge_up()) {
         return GGML_STATUS_FAILED;
     }
+    struct prepared_input positions={0}, activation={0};
+    const char *mode=getenv("MF_GRAPH_REUSE");
+    const bool rope_enabled=!mode || strcmp(mode,"both")==0 || strcmp(mode,"rope")==0;
+    const bool cast_enabled=!mode || strcmp(mode,"both")==0 || strcmp(mode,"cast")==0;
     const int n_nodes = ggml_graph_n_nodes(cgraph);
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
@@ -459,8 +491,18 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         if (ggml_is_empty(node)) {
             continue;
         }
+        uint64_t rope_version=0, cast_version=0;
+        if (rope_enabled && node->op==GGML_OP_ROPE)
+            rope_version=input_version(&positions,node->src[1]);
+        if (cast_enabled && node->op==GGML_OP_MUL_MAT)
+            cast_version=input_version(&activation,node->src[1]);
         if (metaflux_dispatch_norm(node) || metaflux_dispatch_elementwise(node) ||
-            mf_ops_dispatch(node) || mf_mul_mat_dispatch(node)) {
+            mf_ops_dispatch_versioned(node,rope_version) || mf_mul_mat_dispatch_versioned(node,cast_version)) {
+            if ((positions.tensor || activation.tensor) && !mf_meta_op(node) && node->op!=GGML_OP_NONE) {
+                const size_t bytes=ggml_nbytes(node);
+                retire_written_input(&positions,(uintptr_t)node->data,bytes);
+                retire_written_input(&activation,(uintptr_t)node->data,bytes);
+            }
             last_gpu_node=node;
             continue;
         }
