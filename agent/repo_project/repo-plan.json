@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-managed-ring-wake",
-  "repo_initiative": "initiative-managed-ring-wake",
-  "repo_plan_id": "plan-managed-ring-wake",
-  "repo_plan_revision": 1037,
+  "repo_active_root_task_id": "goal-qwen-attention-wave",
+  "repo_initiative": "initiative-qwen-attention-wave",
+  "repo_plan_id": "plan-qwen-attention-wave",
+  "repo_plan_revision": 1038,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4158,7 +4158,85 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Wake hot managed AMD submissions on the memfd ring"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-attention-wave"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import os,subprocess,sys\nfrom pathlib import Path\nroot=Path(subprocess.check_output([\"git\",\"rev-parse\",\"--path-format=absolute\",\"--git-common-dir\"],text=True).strip()).parent\nbuild=Path(\"tmp/build/attention-wave8\")\nclient=root/\"tmp/build/llama.cpp-adaptive-draft/client/bin\"\ndef run(*args,env=None):\n    subprocess.run([str(x) for x in args],env=env,check=True)\nrun(sys.executable,\"-B\",\"compute/targets/amd/rdna3/tools/generate_kernel_blob.py\",\"--check\")\nrun(\"cmake\",\"--preset\",\"dev\",\"-B\",build,\"-DCMAKE_BUILD_TYPE=Release\",\"-DMETAFLUX_BUILD_LLAMA_BACKEND=ON\",\"-DMETAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND=ON\",\"-DMETAFLUX_LLAMA_CPP_SOURCE=\"+str(root/\"tmp/build/llama.cpp-source\"),\"-DMETAFLUX_LLAMA_CPP_LIBRARY=\"+str(client/\"libggml.so\"))\nrun(\"cmake\",\"--build\",build,\"--parallel\",\"6\",\"--target\",\"metaflux_adapter_ggml\",\"metaflux_adapter_ggml_parity\")\nfrom tempfile import mkdtemp\nout=Path(mkdtemp(dir=build)).resolve()\nmodule=(build/\"adapters/ggml/libggml-metaflux.so\").resolve()\nfixture=root/\"tmp/bench/20261118-gpu-m8/v1\"\nmodel=root/\"benchmark/models/qwen2.5-7b/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf\"\nimport hashlib,fcntl,json\nwith (root/\"agent/agent_tmp/locks/gpu-gfx1103.lock\").open(\"a\") as lock:\n    fcntl.flock(lock,fcntl.LOCK_EX)\n    for mode in (\"0\",\"1\"):\n        logits=out/(mode+\".f32\")\n        env=dict(os.environ,MF_METAFLUX_ATTN_WAVE8=mode,MF_METAFLUX_GPU_COMPUTE=\"1\",MF_METAFLUX_ASYNC=\"0\",MF_ATTN_AUDIT=\"0\",MF_METAFLUX_WEIGHTS=\"w4\",MF_METAFLUX_W4_ROWS8=\"1\",MF_METAFLUX_W4_M1_FUSED_CAST=\"1\",MF_REPO_AUDIT_SEQUENCES=\"8\",MF_REPO_QUALITY_BLOCKS=\"1\",MF_REPO_FINAL_LOGITS=str(logits),GGML_BACKEND_PATH=str(module),METAFLUX_CLIENT_DIR=str(client),LD_LIBRARY_PATH=str(client)+os.pathsep+os.environ.get(\"LD_LIBRARY_PATH\",\"\"))\n        run(build/\"adapters/ggml/metaflux_adapter_ggml_parity\",module,env=env)\n        run(fixture/\"residency\",model,fixture/\"corpus.txt\",fixture/\"fixed-tokens.txt\",out/(mode+\".json\"),\"metaflux\",env=env)\n        assert logits.stat().st_size==8*152064*4\n        assert hashlib.sha256(logits.read_bytes()).hexdigest()==\"d6e5279f07fcf912baa864b2a00e9b5132cc0907a462579baf5eca69cb8c5876\"\nprint(json.dumps({\"repo_metadata\":{\"attention_wave8\":{\"full_logits_per_mode\":1216512,\"module\":str(module)}}}))"
+          ],
+          "repo_id": "qwen-attention-wave",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+      "repo_id": "goal-qwen-attention-wave",
+      "repo_outcome": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "adapters/ggml/tests/backend_parity.c",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Reduce native Qwen attention synchronization on gfx1103"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-attention-wave"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import os,subprocess,sys\nfrom pathlib import Path\nroot=Path(subprocess.check_output([\"git\",\"rev-parse\",\"--path-format=absolute\",\"--git-common-dir\"],text=True).strip()).parent\nbuild=Path(\"tmp/build/attention-wave8\")\nclient=root/\"tmp/build/llama.cpp-adaptive-draft/client/bin\"\ndef run(*args,env=None):\n    subprocess.run([str(x) for x in args],env=env,check=True)\nrun(sys.executable,\"-B\",\"compute/targets/amd/rdna3/tools/generate_kernel_blob.py\",\"--check\")\nrun(\"cmake\",\"--preset\",\"dev\",\"-B\",build,\"-DCMAKE_BUILD_TYPE=Release\",\"-DMETAFLUX_BUILD_LLAMA_BACKEND=ON\",\"-DMETAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND=ON\",\"-DMETAFLUX_LLAMA_CPP_SOURCE=\"+str(root/\"tmp/build/llama.cpp-source\"),\"-DMETAFLUX_LLAMA_CPP_LIBRARY=\"+str(client/\"libggml.so\"))\nrun(\"cmake\",\"--build\",build,\"--parallel\",\"6\",\"--target\",\"metaflux_adapter_ggml\",\"metaflux_adapter_ggml_parity\")\nfrom tempfile import mkdtemp\nout=Path(mkdtemp(dir=build)).resolve()\nmodule=(build/\"adapters/ggml/libggml-metaflux.so\").resolve()\nfixture=root/\"tmp/bench/20261118-gpu-m8/v1\"\nmodel=root/\"benchmark/models/qwen2.5-7b/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf\"\nimport hashlib,fcntl,json\nwith (root/\"agent/agent_tmp/locks/gpu-gfx1103.lock\").open(\"a\") as lock:\n    fcntl.flock(lock,fcntl.LOCK_EX)\n    for mode in (\"0\",\"1\"):\n        logits=out/(mode+\".f32\")\n        env=dict(os.environ,MF_METAFLUX_ATTN_WAVE8=mode,MF_METAFLUX_GPU_COMPUTE=\"1\",MF_METAFLUX_ASYNC=\"0\",MF_ATTN_AUDIT=\"0\",MF_METAFLUX_WEIGHTS=\"w4\",MF_METAFLUX_W4_ROWS8=\"1\",MF_METAFLUX_W4_M1_FUSED_CAST=\"1\",MF_REPO_AUDIT_SEQUENCES=\"8\",MF_REPO_QUALITY_BLOCKS=\"1\",MF_REPO_FINAL_LOGITS=str(logits),GGML_BACKEND_PATH=str(module),METAFLUX_CLIENT_DIR=str(client),LD_LIBRARY_PATH=str(client)+os.pathsep+os.environ.get(\"LD_LIBRARY_PATH\",\"\"))\n        run(build/\"adapters/ggml/metaflux_adapter_ggml_parity\",module,env=env)\n        run(fixture/\"residency\",model,fixture/\"corpus.txt\",fixture/\"fixed-tokens.txt\",out/(mode+\".json\"),\"metaflux\",env=env)\n        assert logits.stat().st_size==8*152064*4\n        assert hashlib.sha256(logits.read_bytes()).hexdigest()==\"d6e5279f07fcf912baa864b2a00e9b5132cc0907a462579baf5eca69cb8c5876\"\nprint(json.dumps({\"repo_metadata\":{\"attention_wave8\":{\"full_logits_per_mode\":1216512,\"module\":str(module)}}}))"
+          ],
+          "repo_id": "qwen-attention-wave",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+      "repo_id": "task-qwen-attention-wave",
+      "repo_outcome": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-qwen-attention-wave",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "adapters/ggml/tests/backend_parity.c",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Reduce native Qwen attention synchronization on gfx1103"
     }
   ],
-  "repo_work_item": "work-item-managed-ring-wake-0001"
+  "repo_work_item": "work-item-qwen-attention-wave-0001"
 }

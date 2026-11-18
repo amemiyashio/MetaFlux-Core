@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+  "repo_objective": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-managed-ring-wake",
-    "repo_label": "Wake hot managed AMD submissions on the memfd ring",
-    "repo_status": "completed",
-    "repo_objective": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+    "repo_id": "initiative-qwen-attention-wave",
+    "repo_label": "Reduce native Qwen attention synchronization on gfx1103",
+    "repo_status": "active",
+    "repo_objective": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-managed-ring-wake-0001"
+      "work-item-qwen-attention-wave-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-qwen-attention-wave-0001",
+      "repo_initiative": "initiative-qwen-attention-wave",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+      "repo_acceptance": [
+        "Verify masked logits, short and long attention behavior, and the generated kernel image.",
+        "Verify 8-sequence FP32 output and report measured native Qwen throughput and token handoff."
+      ]
+    },
     {
       "repo_id": "work-item-managed-ring-wake-0001",
       "repo_initiative": "initiative-managed-ring-wake",
