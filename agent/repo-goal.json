@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-graph-preparation",
     "repo_label": "Reduce repeated GPU input preparation across graph nodes",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-graph-preparation-0001",
       "repo_initiative": "initiative-graph-preparation",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
       "repo_acceptance": [
         "Verify complete logits and measured GPU preparation work.",

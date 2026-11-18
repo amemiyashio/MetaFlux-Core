@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-graph-preparation",
   "repo_initiative": "initiative-graph-preparation",
   "repo_plan_id": "plan-graph-preparation",
-  "repo_plan_revision": 1065,
+  "repo_plan_revision": 1075,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4345,7 +4345,7 @@
         "docs/performance/2026-11-18-graph-preparation.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Reduce repeated GPU input preparation across graph nodes"
     },
@@ -4383,7 +4383,7 @@
         "docs/performance/2026-11-18-graph-preparation.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reduce repeated GPU input preparation across graph nodes"
     }
