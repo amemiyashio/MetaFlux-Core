@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "$#:${1:-}" in
+    0:|1:--check) ;;
+    *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+prefix=vendor/gpu-tools
+nix build --out-link "$prefix" --impure --expr '
+  let
+    project = builtins.getFlake (toString ./.);
+    pkgs = project.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  in import ./vendor/gpu-tools.nix { inherit pkgs; }
+'
+if [[ "${1:-}" == --check ]]; then
+    for tool in rocminfo rocprofv3 rocprofv3-avail amdgpu_top; do
+        test -x "$prefix/bin/$tool"
+    done
+    "$prefix/bin/amdgpu_top" --version
+    "$prefix/bin/rocprofv3" --help >/dev/null
+    "$prefix/bin/rocprofv3-avail" --help >/dev/null
+    python3 - "$prefix/amd/rocr-runtime/lib/libhsa-runtime64.so" <<'PY'
+import ctypes
+import sys
+
+runtime = ctypes.CDLL(sys.argv[1])
+for symbol in ("hsa_amd_profiling_set_profiler_enabled", "hsa_amd_profiling_get_dispatch_time"):
+    getattr(runtime, symbol)
+print("ROCr queue profiling API available")
+PY
+fi

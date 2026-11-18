@@ -4,6 +4,9 @@ This directory owns the declared tool versions and immutable external inputs
 used to develop and qualify MetaFlux. Milestones consume these declarations;
 they do not redefine them.
 
+The local ROCr, ROCprofiler, rocminfo and amdgpu_top package entries for GPU
+diagnostics are documented in [vendor/](../vendor/README.md).
+
 ## Ownership
 
 | Concern | Owner |
