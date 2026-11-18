@@ -120,3 +120,9 @@ matched the reference tokens and text. Long contexts, broader models,
 asynchronous scheduling and the single-stream target above 50 token/s each
 require their own measurements. See the [W4 study](../../docs/performance/2026-11-10-gpu-midsize.md)
 and the [attention results](../../docs/performance/2026-11-18-qwen-history-width.md#gfx1103-注意力的-wave-内归约).
+
+The native W4 serving profile enables eight-row weight reuse when a matrix
+call contains 8 or 16 activation rows. Qualified shapes include the FFN and
+attention projections exercised by Qwen2.5-1.5B and 7B. Dispatch uses matrix
+dimensions, so an incoming request can take different kernels as its batch
+size changes. See the [qualified shapes and matched serving results](../../docs/performance/2026-11-18-gpu-rows8.md#两种解码宽度上的投影复用).
