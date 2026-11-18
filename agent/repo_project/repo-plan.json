@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-i8-affine-width",
-  "repo_initiative": "initiative-i8-affine-width",
-  "repo_plan_id": "plan-i8-affine-width",
-  "repo_plan_revision": 1101,
+  "repo_active_root_task_id": "goal-w4-nibble-decode",
+  "repo_initiative": "initiative-w4-nibble-decode",
+  "repo_plan_id": "plan-w4-nibble-decode",
+  "repo_plan_revision": 1102,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4462,7 +4462,79 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify eight-row affine I8 weight reuse on the native GPU path"
+    },
+    {
+      "repo_acceptance": [
+        "check:w4-nibble-decode"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "w4-nibble-decode",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
+      "repo_id": "goal-w4-nibble-decode",
+      "repo_outcome": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-18-w4-nibble-decode.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Qualify offset-binary W4 decoding in the eight-row GPU kernel"
+    },
+    {
+      "repo_acceptance": [
+        "check:w4-nibble-decode"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "w4-nibble-decode",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
+      "repo_id": "task-w4-nibble-decode",
+      "repo_outcome": "Compare equivalent W4 decoders on gfx1103, retain a measured implementation with exact full logits, and report paired native serving throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-w4-nibble-decode",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-18-w4-nibble-decode.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Qualify offset-binary W4 decoding in the eight-row GPU kernel"
     }
   ],
-  "repo_work_item": "work-item-i8-affine-width-0001"
+  "repo_work_item": "work-item-w4-nibble-decode-0001"
 }
