@@ -3719,3 +3719,58 @@ void gemv_w4a16_rows4(
     for (uint r=0;r<4;++r) if (row+r<m)
         *(__global float4 *)(out+((ulong)split*m+row+r)*n+col)=acc[r];
 }
+
+// The M16 FFN experiment gives each packed load eight output rows. The
+// dispatcher admits only complete eight-row groups, with N divisible by 128.
+// Keep the rows4 accumulation and partial layout to compare exact outputs.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows8(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    const uint col = (__builtin_amdgcn_workgroup_id_x() * 256U +
+                      __builtin_amdgcn_workitem_id_x()) * 4U;
+    const uint split = __builtin_amdgcn_workgroup_id_y();
+    const uint row = __builtin_amdgcn_workgroup_id_z() * 8U;
+    if (col >= n || row + 8U > m) return;
+
+    const uint span = (k + splits - 1U) / splits;
+    const uint end = min(k, (split + 1U) * span);
+    float4 accumulators[8];
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r) accumulators[r] = (float4)(0);
+    for (uint group = split * span; group < end; group += group_size) {
+        const uint group_end = min(group + group_size, end);
+        float4 scale = (float4)(1);
+        if (scales) {
+            const __global _Float16 *s = (__global const _Float16 *)
+                (scales + (ulong)(group / group_size) * n + col);
+            scale = (float4)((float)s[0], (float)s[1], (float)s[2], (float)s[3]);
+        }
+        float4 sums[8];
+        #pragma unroll
+        for (uint r = 0; r < 8; ++r) sums[r] = (float4)(0);
+        for (uint base = group; base < group_end; base += 8U) {
+            const uint4 weights = *(__global const uint4 *)(packed + (ulong)(base / 8U) * n + col);
+            uint4 activations[8];
+            #pragma unroll
+            for (uint r = 0; r < 8; ++r)
+                activations[r] = *(__global const uint4 *)(a + (ulong)(row + r) * k + base);
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const float4 q = convert_float4(convert_int4((weights >> (4U * i)) & (uint4)(15)) - (int4)(8));
+                #pragma unroll
+                for (uint r = 0; r < 8; ++r) {
+                    const uint word = activations[r][i / 2U];
+                    const float value = (float)as_half((ushort)(word >> ((i & 1U) * 16U)));
+                    sums[r] += value * q;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < 8; ++r) accumulators[r] += sums[r] * scale;
+    }
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r)
+        *(__global float4 *)(out + ((ulong)split * m + row + r) * n + col) = accumulators[r];
+}
