@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-gpu-tile16",
   "repo_initiative": "initiative-gpu-tile16",
   "repo_plan_id": "plan-gpu-tile16",
-  "repo_plan_revision": 894,
+  "repo_plan_revision": 900,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3224,7 +3224,7 @@
         "docs/performance/2026-11-18-gpu-ffn-tuning.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Evaluate FFN reuse and qualify the M8 route"
     },
@@ -3261,7 +3261,7 @@
         "docs/performance/2026-11-18-gpu-ffn-tuning.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate FFN reuse and qualify the M8 route"
     }

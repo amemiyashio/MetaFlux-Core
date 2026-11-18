@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-gpu-tile16",
     "repo_label": "W4 FFN reuse for eight concurrent rows",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-gpu-tile16-0001",
       "repo_initiative": "initiative-gpu-tile16",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
       "repo_acceptance": [
         "Retain both real-shape 16-versus-8 operator results and their frozen sources and module.",
