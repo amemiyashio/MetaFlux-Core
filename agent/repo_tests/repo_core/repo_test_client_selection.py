@@ -80,7 +80,10 @@ static const mf_backend_api_v1 api={
             probe = probe.replace('int main(void) {', '''int main(void) {
     const mf_backend_binding_v1 binding={sizeof(binding),MF_BACKEND_TARGET_AMD_RDNA3,&api,1,1,1,1,generation};
     if (!mf_queue_bind(&binding,1024)) return 2;''')
-            extra_sources = [str(root / "runtime/execution/src/execution.c")]
+            extra_sources = [
+                str(root / "runtime/execution/src/execution.c"),
+                str(root / "runtime/execution/src/measurement.c"),
+            ]
             extra_includes = ["-I" + str(root / "contracts/plugin/backend/v1/include")]
         source.write_text(probe)
         cls.binary = directory / "probe"
