@@ -42,8 +42,8 @@ static float reference_rms_norm(uint32_t i, const float * x, uint32_t hidden,
 
 /* Masked cache slots may contain arbitrary prior data. They must contribute
  * neither scores nor values, including when the whole query row is masked. */
-static bool attention_mask_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
-    const int d = 128, nq = 8, nk = 512, heads = 2;
+static bool attention_mask_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft, int nk) {
+    const int d = 128, nq = 8, heads = 2;
     struct ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true};
     struct ggml_context * ctx = ggml_init(params);
     struct ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nq, heads);
@@ -257,7 +257,8 @@ int main(int argc, char ** argv) {
            (double) worst_rel);
     printf("backend_parity: row 0 scale device %.9g host %.9g (relative %.3g)\n", (double) device_scale,
            (double) host_scale, (double) (fabsf(device_scale - host_scale) / host_scale));
-    const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft) &&
+    const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft, 512) &&
+                   attention_mask_parity(backend, buft, 2048) && attention_mask_parity(backend, buft, 2050) &&
                    empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

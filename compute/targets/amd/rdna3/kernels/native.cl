@@ -2855,8 +2855,8 @@ void rope_neox_f32(
 #define MFA_RED_PER_KEY 8U
 #define MFA_SCORE_LANES (MFA_RED / MFA_RED_PER_KEY)
 
-__kernel __attribute__((amdgpu_flat_work_group_size(MFA_RED, MFA_RED)))
-void flash_attn_f32(
+static inline __attribute__((always_inline))
+void flash_attn_impl(
     __global float *out,
     __global const float *q,
     __global const short *k,
@@ -2875,10 +2875,10 @@ void flash_attn_f32(
     uint mask_st_t,
     uint out_st_h,
     uint out_st_t,
-    uint mask_pass) {
-    __local float lds[MFA_MAX_KV + 2U * MFA_RED];
+    uint mask_pass,
+    __local float *lds, uint score_capacity, bool wave_scores) {
     __local float *scores = lds;
-    __local float *red = lds + MFA_MAX_KV;
+    __local float *red = lds + score_capacity;
     /* Keep the maximum alive until every wave has read it. A fast wave may
      * finish its exponentials before another wave loads red[0]; reusing red
      * for the sum would overwrite that wave's normalization reference. */
@@ -2899,15 +2899,16 @@ void flash_attn_f32(
     __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
-    /* Local memory carries whatever the previous kernel on this compute unit
-     * left there, so the scratch is defined before any lane can read it. */
-    for (uint i = lid; i < MFA_MAX_KV; i += MFA_RED) {
-        scores[i] = 0.0f;
+    // Each live score and reduction lane is assigned before use on the wave path.
+    if (!wave_scores) {
+        for (uint i = lid; i < MFA_MAX_KV; i += MFA_RED) {
+            scores[i] = 0.0f;
+        }
+        for (uint i = lid; i < 2U * MFA_RED; i += MFA_RED) {
+            red[i] = 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    for (uint i = lid; i < 2U * MFA_RED; i += MFA_RED) {
-        red[i] = 0.0f;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
 
     /* Score pass. Several workitems share one key row so that the reads of a
      * wave stay consecutive instead of each thread walking a row of its own,
@@ -2933,20 +2934,29 @@ void flash_attn_f32(
                 partial += q_row[d] * (float)as_half((ushort)k_row[d]);
             }
         }
-        red[lid] = partial;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lane == 0U && key < n_kv) {
-            float s = 0.0f;
+        float s = 0.0f;
+        if (wave_scores) {
+            // Each eight-lane key stays inside one gfx1103 wave. Gather the
+            // partial sums in the same lane order as the shared-memory path.
+            const uint first_lane = (lid % 32U) & ~(MFA_RED_PER_KEY - 1U);
             for (uint i = 0U; i < MFA_RED_PER_KEY; ++i) {
-                s += red[lid + i];
+                s += as_float(__builtin_amdgcn_ds_bpermute((first_lane + i) * 4U, as_int(partial)));
             }
+        } else {
+            red[lid] = partial;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lane == 0U && key < n_kv) {
+                for (uint i = 0U; i < MFA_RED_PER_KEY; ++i) s += red[lid + i];
+            }
+        }
+        if (lane == 0U && key < n_kv) {
             /* A masked slot need not contain initialized K/V. Do not turn its
              * NaN/Inf bytes into a score before applying the mask. */
             s = active ? s * scale + mask_value : -INFINITY;
             scores[key] = s;
             local_max = fmax(local_max, s);
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        if (!wave_scores) barrier(CLK_LOCAL_MEM_FENCE);
     }
     red[lid] = local_max;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -2983,6 +2993,60 @@ void flash_attn_f32(
         }
         out[(ulong)token * (ulong)out_st_t + (ulong)head * (ulong)out_st_h + d] = acc * inverse;
     }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(MFA_RED, MFA_RED)))
+void flash_attn_f32(
+    __global float *out,
+    __global const float *q,
+    __global const short *k,
+    __global const short *v,
+    __global const short *mask,
+    uint dv,
+    uint n_kv,
+    uint n_head,
+    uint n_head_kv,
+    uint n_q,
+    float scale,
+    uint q_st_t,
+    uint q_st_h,
+    uint kv_st_k,
+    uint kv_st_g,
+    uint mask_st_t,
+    uint out_st_h,
+    uint out_st_t,
+    uint mask_pass) {
+    __local float lds[MFA_MAX_KV + 2U * MFA_RED];
+    flash_attn_impl(out, q, k, v, mask, dv, n_kv, n_head, n_head_kv, n_q, scale,
+                    q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t,
+                    mask_pass, lds, MFA_MAX_KV, false);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(MFA_RED, MFA_RED)))
+void flash_attn_f32_wave8(
+    __global float *out,
+    __global const float *q,
+    __global const short *k,
+    __global const short *v,
+    __global const short *mask,
+    uint dv,
+    uint n_kv,
+    uint n_head,
+    uint n_head_kv,
+    uint n_q,
+    float scale,
+    uint q_st_t,
+    uint q_st_h,
+    uint kv_st_k,
+    uint kv_st_g,
+    uint mask_st_t,
+    uint out_st_h,
+    uint out_st_t,
+    uint mask_pass) {
+    __local float lds[2048U + 2U * MFA_RED];
+    flash_attn_impl(out, q, k, v, mask, dv, n_kv, n_head, n_head_kv, n_q, scale,
+                    q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t,
+                    mask_pass, lds, 2048U, true);
 }
 
 // 10. Rotary Position Embedding (RoPE)

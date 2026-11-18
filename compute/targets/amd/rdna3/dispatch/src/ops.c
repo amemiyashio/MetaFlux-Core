@@ -2,6 +2,7 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
@@ -86,9 +87,11 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (!request || !request->out || !request->q || !request->k || !request->v ||
       !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
       !request->n_kv || !isfinite(request->scale)) return false;
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("flash_attn_f32");
+  const char *wave8 = request->n_kv <= 2048U ? getenv("MF_METAFLUX_ATTN_WAVE8") : NULL;
+  const char *name = wave8 && strcmp(wave8, "1") == 0 ? "flash_attn_f32_wave8" : "flash_attn_f32";
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
   if (!kernel) return false;
-  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32");
+  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size(name);
   if (!mf_queue_launch(kernel,request,sizeof(*request),request->n_q*request->n_head*256U,
                        1,1,256,1,1,lds)) return false;
   return mf_queue_flush();
