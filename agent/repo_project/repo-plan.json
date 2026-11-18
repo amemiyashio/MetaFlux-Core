@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-w4-widths",
   "repo_initiative": "initiative-w4-widths",
   "repo_plan_id": "plan-w4-widths",
-  "repo_plan_revision": 1054,
+  "repo_plan_revision": 1064,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4270,7 +4270,7 @@
         "adapters/ggml/README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Qualify eight-row W4 weight reuse across two decoder widths"
     },
@@ -4307,7 +4307,7 @@
         "adapters/ggml/README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify eight-row W4 weight reuse across two decoder widths"
     }
