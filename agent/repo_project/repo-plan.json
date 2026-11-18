@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-qwen-history-width",
-  "repo_initiative": "initiative-qwen-history-width",
-  "repo_plan_id": "plan-qwen-history-width",
-  "repo_plan_revision": 988,
+  "repo_active_root_task_id": "goal-vendor-gpu-tools",
+  "repo_initiative": "initiative-vendor-gpu-tools",
+  "repo_plan_id": "plan-vendor-gpu-tools",
+  "repo_plan_revision": 1004,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3892,10 +3892,11 @@
       "repo_risk": "performance",
       "repo_scope": [
         "benchmark/gpu_weight_cache/history_width.py",
-        "docs/performance/2026-11-18-qwen-history-width.md"
+        "docs/performance/2026-11-18-qwen-history-width.md",
+        "adapters/ggml/serve-qwen-history.sh"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure single-model history verification widths on native Qwen"
     },
@@ -3928,13 +3929,84 @@
       "repo_risk": "performance",
       "repo_scope": [
         "benchmark/gpu_weight_cache/history_width.py",
-        "docs/performance/2026-11-18-qwen-history-width.md"
+        "docs/performance/2026-11-18-qwen-history-width.md",
+        "adapters/ggml/serve-qwen-history.sh"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "delivered",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure single-model history verification widths on native Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:vendor-gpu-tools"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "bash",
+            "vendor/materialize-gpu-tools",
+            "--check"
+          ],
+          "repo_id": "vendor-gpu-tools",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+      "repo_id": "goal-vendor-gpu-tools",
+      "repo_outcome": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "vendor/",
+        "toolchains/README.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Provide vendor-local access to GPU diagnostic packages"
+    },
+    {
+      "repo_acceptance": [
+        "check:vendor-gpu-tools"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "bash",
+            "vendor/materialize-gpu-tools",
+            "--check"
+          ],
+          "repo_id": "vendor-gpu-tools",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+      "repo_id": "task-vendor-gpu-tools",
+      "repo_outcome": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-vendor-gpu-tools",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "vendor/",
+        "toolchains/README.md"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Measure single-model history verification widths on native Qwen"
+      "repo_title": "Provide vendor-local access to GPU diagnostic packages"
     }
   ],
-  "repo_work_item": "work-item-qwen-history-width-0001"
+  "repo_work_item": "work-item-vendor-gpu-tools-0001"
 }

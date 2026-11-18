@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+  "repo_objective": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,32 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-history-width",
-    "repo_label": "Measure single-model history verification widths on native Qwen",
+    "repo_id": "initiative-vendor-gpu-tools",
+    "repo_label": "Provide vendor-local access to GPU diagnostic packages",
     "repo_status": "active",
-    "repo_objective": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+    "repo_objective": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-history-width-0001"
+      "work-item-vendor-gpu-tools-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-vendor-gpu-tools-0001",
+      "repo_initiative": "initiative-vendor-gpu-tools",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+      "repo_acceptance": [
+        "Materialize ROCr, rocminfo, ROCprofiler-SDK and amdgpu_top in the vendor package tree.",
+        "Verify the pinned diagnostic binaries and HSA profiling symbols."
+      ]
+    },
+    {
       "repo_id": "work-item-qwen-history-width-0001",
       "repo_initiative": "initiative-qwen-history-width",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
       "repo_acceptance": [
         "Verify a single native target model, exact outputs and no auxiliary draft GPU execution.",
