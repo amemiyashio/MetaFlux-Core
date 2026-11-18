@@ -64,6 +64,49 @@ static bool attention_repeated(ggml_backend_t backend,ggml_backend_buffer_type_t
     }
     return true;
 }
+static bool rmsnorm_alternating_widths(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    const size_t widths[] = {1536, 3584};
+    struct ggml_init_params params = {
+        .mem_size = ggml_tensor_overhead() * 8 + ggml_graph_overhead() * 2, .no_alloc = true};
+    struct ggml_context *ctx = ggml_init(params);
+    if (!ctx) return false;
+    struct ggml_tensor *inputs[2], *outputs[2];
+    struct ggml_cgraph *graphs[2];
+    for (size_t i = 0; i < 2; ++i) {
+        inputs[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) widths[i], 1);
+        outputs[i] = ggml_rms_norm(ctx, inputs[i], 0.f);
+        graphs[i] = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graphs[i], outputs[i]);
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    bool ok = buffer && ggml_backend_supports_op(backend, outputs[0]) &&
+              ggml_backend_supports_op(backend, outputs[1]);
+    float input[3584], output[3584];
+    int completed = 0;
+    for (int repeat = 0; ok && repeat < 2048; ++repeat) {
+        const size_t i = (size_t) (repeat % 2);
+        const size_t bytes = widths[i] * sizeof(float);
+        const float magnitude = ldexpf(1.f, repeat % 20 - 10);
+        for (size_t j = 0; j < widths[i]; ++j) input[j] = j % 2 ? -magnitude : magnitude;
+        ggml_backend_tensor_set(inputs[i], input, 0, bytes);
+        ok = ggml_backend_graph_compute(backend, graphs[i]) == GGML_STATUS_SUCCESS;
+        if (!ok) break;
+        ggml_backend_tensor_get(outputs[i], output, 0, bytes);
+        for (size_t j = 0; j < widths[i]; ++j) {
+            if (!isfinite(output[j]) || fabsf(output[j] - (j % 2 ? -1.f : 1.f)) > 1e-5f) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) ++completed;
+    }
+    printf("{\"case\":\"rmsnorm-alternating-widths\",\"iterations\":%d,\"passed\":%s}\n",
+           completed, ok ? "true" : "false");
+    if (buffer) ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
 static bool rmsnorm_repeated(ggml_backend_t backend,ggml_backend_buffer_type_t buft) {
     const int widths[]={256,3584,18944}, row_counts[]={1,5,40,129};
     for (unsigned wi=0;wi<3;++wi) for (unsigned ri=0;ri<4;++ri) {
@@ -248,7 +291,8 @@ int main(int argc,char **argv) {
         release(host,large)) return 1;
     if (resolve(generation(),va,large,&resolved)==0) return 1;
     puts("{\"case\":\"allocation-above-4GiB\",\"passed\":true}");
-    bool ok=rmsnorm_repeated(backend,ggml_backend_dev_buffer_type(dev));
+    bool ok=rmsnorm_alternating_widths(backend,ggml_backend_dev_buffer_type(dev)) &&
+        rmsnorm_repeated(backend,ggml_backend_dev_buffer_type(dev));
     ok=attention_repeated(backend,ggml_backend_dev_buffer_type(dev))&&ok;
     ok=elementwise_and_rope(backend,ggml_backend_dev_buffer_type(dev))&&ok;
     const int rows[]={1,2,4,15,128};
