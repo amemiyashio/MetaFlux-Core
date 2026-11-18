@@ -5,15 +5,30 @@
 #include <string.h>
 
 static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
+    static _Thread_local void * cached_cpu;
     static _Thread_local uint64_t cached_va = 0;
     static _Thread_local uint32_t cached_hidden = 0;
     static _Thread_local uint64_t cached_generation;
     const uint64_t generation=mf_kfd_bridge_generation();
     if (!generation) return false;
-    if (cached_generation!=generation) { cached_va=0; cached_hidden=0; cached_generation=generation; }
-    if (cached_va != 0 && cached_hidden == hidden) {
+    if (cached_generation != generation) {
+        cached_cpu = NULL;
+        cached_va = 0;
+        cached_hidden = 0;
+        cached_generation = generation;
+    }
+    /* Every element is one, so a smaller width can read the same prefix. */
+    if (cached_va != 0 && cached_hidden >= hidden) {
         *out_va = cached_va;
         return true;
+    }
+    if (cached_cpu != NULL) {
+        if (!mf_queue_flush() || mf_kfd_bridge_free(cached_cpu, (size_t) cached_hidden * sizeof(float)) != 0) {
+            return false;
+        }
+        cached_cpu = NULL;
+        cached_va = 0;
+        cached_hidden = 0;
     }
     void * cpu = NULL;
     uint64_t va = 0;
@@ -24,6 +39,7 @@ static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
     for (uint32_t i = 0; i < hidden; ++i) {
         values[i] = 1.0f;
     }
+    cached_cpu = cpu;
     cached_va = va;
     cached_hidden = hidden;
     *out_va = va;
