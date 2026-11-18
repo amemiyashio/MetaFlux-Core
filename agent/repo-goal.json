@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+  "repo_objective": "Extend measured native W4 dispatch to additional attention and FFN projections, preserving full logits and validating end-to-end serving.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-attention-wave",
-    "repo_label": "Reduce native Qwen attention synchronization on gfx1103",
-    "repo_status": "completed",
-    "repo_objective": "Deliver a selectable short-KV wave-lane score reduction, verify full Qwen logits and masked attention, and report native serving measurements.",
+    "repo_id": "initiative-w4-widths",
+    "repo_label": "Qualify eight-row W4 weight reuse across two decoder widths",
+    "repo_status": "active",
+    "repo_objective": "Extend measured native W4 dispatch to additional attention and FFN projections, preserving full logits and validating end-to-end serving.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-attention-wave-0001"
+      "work-item-w4-widths-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-w4-widths-0001",
+      "repo_initiative": "initiative-w4-widths",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Extend measured native W4 dispatch to additional attention and FFN projections, preserving full logits and validating end-to-end serving.",
+      "repo_acceptance": [
+        "Verify full logits and the selected native W4 projection routes at both qualified widths.",
+        "Report matched 8- and 16-slot native throughput and exact generated tokens for both model sizes."
+      ]
+    },
     {
       "repo_id": "work-item-qwen-attention-wave-0001",
       "repo_initiative": "initiative-qwen-attention-wave",
