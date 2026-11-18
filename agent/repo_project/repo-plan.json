@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-draft",
-  "repo_initiative": "initiative-gpu-draft",
-  "repo_plan_id": "plan-gpu-draft",
-  "repo_plan_revision": 915,
+  "repo_active_root_task_id": "goal-amd-upper-baseline",
+  "repo_initiative": "initiative-amd-upper-baseline",
+  "repo_plan_id": "plan-amd-upper-baseline",
+  "repo_plan_revision": 926,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3448,7 +3448,7 @@
         "docs/performance/2026-11-18-gpu-draft.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure independent Qwen draft models"
     },
@@ -3485,10 +3485,86 @@
         "docs/performance/2026-11-18-gpu-draft.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure independent Qwen draft models"
+    },
+    {
+      "repo_acceptance": [
+        "check:amd-upper-baseline"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+            "--check"
+          ],
+          "repo_id": "amd-upper-baseline",
+          "repo_optional": false,
+          "repo_timeout_seconds": 600
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+      "repo_id": "goal-amd-upper-baseline",
+      "repo_outcome": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.cpp",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+        "docs/performance/2026-11-18-amd-upper.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure AMD native execution through the upper stack"
+    },
+    {
+      "repo_acceptance": [
+        "check:amd-upper-baseline"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+            "--check"
+          ],
+          "repo_id": "amd-upper-baseline",
+          "repo_optional": false,
+          "repo_timeout_seconds": 600
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+      "repo_id": "task-amd-upper-baseline",
+      "repo_outcome": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": "goal-amd-upper-baseline",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.cpp",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+        "docs/performance/2026-11-18-amd-upper.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure AMD native execution through the upper stack"
     }
   ],
-  "repo_work_item": "work-item-gpu-draft-0001"
+  "repo_work_item": "work-item-amd-upper-baseline-0001"
 }
