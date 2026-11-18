@@ -59,7 +59,7 @@ def sensor_paths():
     raise RuntimeError("gfx1103 PPT sensor was not found")
 
 
-def worker(output, client, module, model, arm, order):
+def worker(output, client, module, model, arm, order, *, candidate_flags=None):
     with socket.socket() as port_socket:
         port_socket.bind(("127.0.0.1", 0))
         port = port_socket.getsockname()[1]
@@ -67,7 +67,10 @@ def worker(output, client, module, model, arm, order):
             "--device", "MetaFlux0", "-ngl", "99", "-t", "1", "-tb", "1", "--poll", "0",
             "--poll-batch", "0", "-c", "1024", "-np", "1", "-b", "512", "-ub", "128",
             "--no-repack", "--no-webui", "--kv-unified"]
-    argv += DRAFT if arm == "candidate" else ["--spec-type", "none"]
+    if arm == "candidate":
+        argv += DRAFT if candidate_flags is None else candidate_flags
+    else:
+        argv += ["--spec-type", "none"]
     env = dict(os.environ, LD_LIBRARY_PATH=str(client) + os.pathsep + os.environ.get("LD_LIBRARY_PATH", ""),
                GGML_BACKEND_PATH=str(module), METAFLUX_CLIENT_DIR=str(client), MF_METAFLUX_GPU_COMPUTE="1",
                MF_METAFLUX_W4_ROWS8="1", MF_METAFLUX_W4_M1_FUSED_CAST="1",
