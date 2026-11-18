@@ -1,0 +1,160 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,5 @@
+ #include "server-context.h"
++#include "metaflux-adaptive-draft.h"
+ #include "server-chat.h"
+ #include "server-common.h"
+ #include "server-http.h"
+@@ -19,6 +20,8 @@
+
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
++#include <string_view>
+ #include <cinttypes>
+ #include <exception>
+ #include <memory>
+@@ -258,6 +261,9 @@
+     bool spec_is_replay = false;
+     std::mt19937 spec_synth_rng;
+
++    bool adaptive_draft_enabled = false;
++    metaflux_adaptive_draft adaptive_draft;
++
+     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
+     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
+     std::unique_ptr<const server_task> task;
+@@ -370,6 +376,7 @@
+         SLT_DBG(*this, "%s", "\n");
+
+         spec_is_replay = false;
++        adaptive_draft = {};
+
+         last_nl_pos    = 0;
+         generated_text = "";
+@@ -552,7 +559,8 @@
+             state = SLOT_STATE_IDLE;
+
+             // do not keep context of the child slots - the parent's context is enough
+-            if (task->is_child()) {
++            // With mirroring paused the draft context may hold a shorter prefix.
++            if (task->is_child() || adaptive_draft.active()) {
+                 prompt_clear();
+             }
+
+@@ -630,6 +638,14 @@
+     }
+
+     void print_timings() const {
++        if (adaptive_draft.active()) {
++            SLT_INF(*this, "adaptive_draft: state=%s baseline_steps=%d baseline_us=%" PRId64
++                    " draft_steps=%d draft_tokens=%d draft_us=%" PRId64
++                    " catchup_us=%" PRId64 " retired_steps=%d\n",
++                    adaptive_draft.state_name(), adaptive_draft.baseline_steps, adaptive_draft.baseline_us,
++                    adaptive_draft.draft_steps, adaptive_draft.draft_tokens, adaptive_draft.draft_us,
++                    adaptive_draft.catchup_us, adaptive_draft.retired_steps);
++        }
+         const double t_prompt_total = stats.t_prompt_ms();
+         const double t_gen_total    = stats.t_gen_ms();
+
+@@ -1284,8 +1300,25 @@
+             return false;
+         }
+
++        const char * adaptive_env = std::getenv("MF_LLAMA_ADAPTIVE_DRAFT");
++        const bool enable_adaptive = adaptive_env && std::string_view(adaptive_env) == "1";
++        const bool adaptive_supported = spec && ctx_dft && !mctx && slots.size() == 1 &&
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
++            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
++            llama_n_batch(ctx_dft) >= metaflux_adaptive_draft::calibration_steps &&
++            std::count(params_base.speculative.types.begin(), params_base.speculative.types.end(),
++                    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) == 1 &&
++            std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
++                return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
++            }) &&
++            !params_base.speculative.has_synth();
++        if (enable_adaptive && !adaptive_supported) {
++            SRV_WRN("%s", "adaptive_draft requires one text slot and draft-simple with partial KV rollback\n");
++        }
++
+         for (int i = 0; i < params_base.n_parallel; i++) {
+             server_slot & slot = slots[i];
++            slot.adaptive_draft_enabled = enable_adaptive && adaptive_supported;
+
+             slot.id      = i;
+             slot.ctx_tgt = ctx_tgt;
+@@ -3001,7 +3034,26 @@
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+-                const int n_draft_max = slot.get_n_draft_max();
++                auto & policy = slot.adaptive_draft;
++                if (policy.needs_catchup()) {
++                    auto tokens = slot.prompt.tokens.get_text_tokens();
++                    const auto start = ggml_time_us();
++                    // No context shift or cache reuse is allowed while this policy runs.
++                    auto pending = llama_batch_get_one(
++                            tokens.data() + tokens.size() - policy.calibration_steps,
++                            policy.calibration_steps);
++                    const int status = llama_decode(ctx_dft, pending);
++                    llama_synchronize(ctx_dft);
++                    policy.finish_catchup(status == 0, ggml_time_us() - start);
++                    if (status != 0) {
++                        SLT_WRN(slot, "adaptive_draft catch-up failed, status=%d\n", status);
++                    }
++                }
++                if (policy.measuring()) {
++                    policy.started_us = ggml_time_us();
++                }
++
++                const int n_draft_max = policy.propose() ? slot.get_n_draft_max() : 0;
+
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -3741,7 +3793,8 @@
+         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+         //       for now, always re-evaluate for simplicity
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+-        if (spec) {
++        // With adaptive mode active, this view belongs to its sole slot.
++        if (spec && (slots.size() != 1 || slots.front().adaptive_draft.mirror())) {
+             bool ok = true;
+             queue_tasks.yield_to_queue([&]() {
+                 ok = common_speculative_process(spec.get(), batch_view);
+@@ -3839,6 +3892,12 @@
+                 if (slot.can_speculate()) {
+                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                 }
++                // This experiment measures stateless, bounded text completions.
++                if (slot.adaptive_draft_enabled && !slot.task->params.cache_prompt && slot.lora.empty() &&
++                        slot.n_predict_max >= 32 &&
++                        slot.n_predict_max <= std::min(slot.n_ctx, (int) llama_n_ctx_seq(ctx_dft)) - slot.prompt.n_tokens()) {
++                    slot.adaptive_draft.start();
++                }
+             } else if (slot.state != SLOT_STATE_GENERATING) {
+                 return;
+             }
+@@ -3862,6 +3921,11 @@
+
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
++
++            auto & policy = slot.adaptive_draft;
++            if (slot.stats.n_gen != 0 && policy.active()) {
++                policy.observe(1, t_now);
++            }
+
+             slot.stats.n_gen += 1;
+
+@@ -3996,6 +4060,10 @@
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++
++            if (slot.adaptive_draft.measuring()) {
++                slot.adaptive_draft.observe(ids.size(), ggml_time_us());
++            }
+
+             for (size_t i = 0; i < ids.size(); ++i) {
+                 completion_token_output result;
