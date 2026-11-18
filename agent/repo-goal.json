@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+  "repo_objective": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-rows8",
-    "repo_label": "Eight-row GPU FFN weight reuse",
-    "repo_status": "completed",
-    "repo_objective": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+    "repo_id": "initiative-gpu-tile16",
+    "repo_label": "Sixteen-row GPU FFN weight reuse",
+    "repo_status": "active",
+    "repo_objective": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-rows8-0001"
+      "work-item-gpu-tile16-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-gpu-tile16-0001",
+      "repo_initiative": "initiative-gpu-tile16",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
+      "repo_acceptance": [
+        "Matched 8/16 row operator measurements and independent numeric parity.",
+        "Run full model pairs only for an operator mode faster in each of three pairs with at least 3% paired median gain. Bind evidence and record disposition."
+      ]
+    },
     {
       "repo_id": "work-item-gpu-rows8-0001",
       "repo_initiative": "initiative-gpu-rows8",
