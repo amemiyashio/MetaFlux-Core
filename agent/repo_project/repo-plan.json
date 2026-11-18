@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-cache",
-  "repo_initiative": "initiative-gpu-cache",
-  "repo_plan_id": "plan-gpu-cache",
-  "repo_plan_revision": 877,
+  "repo_active_root_task_id": "goal-gpu-rows8",
+  "repo_initiative": "initiative-gpu-rows8",
+  "repo_plan_id": "plan-gpu-rows8",
+  "repo_plan_revision": 878,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3112,7 +3112,85 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate GPU hardware-cache and weight reuse"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-rows8"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/rows8.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-rows8",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+      "repo_id": "goal-gpu-rows8",
+      "repo_outcome": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "benchmark/gpu_weight_cache/rows8.py",
+        "docs/performance/2026-11-18-gpu-rows8.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Evaluate eight-row W4 FFN reuse"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-rows8"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/rows8.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-rows8",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+      "repo_id": "task-gpu-rows8",
+      "repo_outcome": "Implement and measure an eight-row W4 GEMV candidate on gfx1103 for M=16 and two Qwen FFN shapes. Compare independent arithmetic, exact four-row/model output, paired one- and sixteen-stream generation, and SoC energy against four-row control. Retain raw evidence and qualify the candidate before selecting any production default.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-rows8",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "benchmark/gpu_weight_cache/rows8.py",
+        "docs/performance/2026-11-18-gpu-rows8.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Evaluate eight-row W4 FFN reuse"
     }
   ],
-  "repo_work_item": "work-item-gpu-cache-0001"
+  "repo_work_item": "work-item-gpu-rows8-0001"
 }
