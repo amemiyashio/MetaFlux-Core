@@ -3,6 +3,7 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -236,12 +237,17 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     /* M16-31 would fill a 128-row WMMA tile mostly with padding. Reuse the
      * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
     const bool shared_rows = weight->w4 && m > 1U && m < 32U;
+    // Narrow experiment for the two Qwen FFN projection shapes at decode M16.
+    const bool rows8_shape = m == 16U &&
+        ((n == 18944U && k == 3584U) || (n == 3584U && k == 18944U));
+    const char *rows8_mode = shared_rows && rows8_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
+    const bool rows8 = rows8_mode && strcmp(rows8_mode, "1") == 0;
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
     const char *kernel_name = batched
         ? (weight->w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16")
-        : (shared_rows ? "gemv_w4a16_rows4" :
+        : (shared_rows ? (rows8 ? "gemv_w4a16_rows8" : "gemv_w4a16_rows4") :
            (weight->w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k"));
     const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
@@ -270,7 +276,7 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
         ok = mf_queue_launch(kernel, &args, sizeof(args), (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS,
                              tiled_m / MF_W_ROW_TILE, 1U, MF_W_GEMV_THREADS, 1U, 1U, kernel_lds);
     } else if (ok && shared_rows) {
-        /* A weight vector serves up to four activation rows. Partials use
+        /* A weight vector serves one activation-row group. Partials use
          * [split][row][column], so the existing reducer handles all rows. */
         struct {
             uint64_t out,a,b,scales;
@@ -278,8 +284,11 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
         } args={split_k>1U ? g_partials_va : g_c_va,g_a_va,
             weight->packed_va,weight->scales_va,n,k,split_k,MF_W_GROUP_SIZE,m,0};
         const uint32_t gx=((n/4U+MF_W_GEMV_THREADS-1U)/MF_W_GEMV_THREADS)*MF_W_GEMV_THREADS;
-        ok=mf_queue_launch(kernel,&args,sizeof(args),gx,split_k,(m+3U)/4U,
+        const uint32_t rows_per_group = rows8 ? 8U : 4U;
+        ok=mf_queue_launch(kernel,&args,sizeof(args),gx,split_k,(m+rows_per_group-1U)/rows_per_group,
             MF_W_GEMV_THREADS,1U,1U,kernel_lds);
+        if (ok && rows8 && getenv("MF_REPO_ROUTE_TRACE"))
+            fprintf(stderr, "MF_ROWS8_DISPATCH m=%u n=%u k=%u\n", m, n, k);
         if (ok && split_k>1U) {
             struct mf_reduce_args reduction={g_c_va,g_partials_va,0,m*n,n,split_k,0};
             const uint32_t reduce_x=((m*n/4U+MF_W_GEMV_THREADS-1U)/MF_W_GEMV_THREADS)*MF_W_GEMV_THREADS;
