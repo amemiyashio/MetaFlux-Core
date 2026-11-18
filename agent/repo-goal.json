@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+  "repo_objective": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-m1-fused",
-    "repo_label": "Fused GPU activation cast at M1",
-    "repo_status": "completed",
-    "repo_objective": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+    "repo_id": "initiative-gpu-ngram",
+    "repo_label": "Single-stream speculative verification",
+    "repo_status": "active",
+    "repo_objective": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-m1-fused-0001"
+      "work-item-gpu-ngram-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-gpu-ngram-0001",
+      "repo_initiative": "initiative-gpu-ngram",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+      "repo_acceptance": [
+        "Three alternating fresh process pairs and three fixed prompt types with exact token-ID comparison.",
+        "Report independent-workload median gains, draft acceptance, elapsed time and packaged energy. Use >=25% paired median decode gain and exact parity on both non-copy prompts to call the result a broader single-stream breakthrough. Keep all correctly measured negative or narrower results."
+      ]
+    },
     {
       "repo_id": "work-item-gpu-m1-fused-0001",
       "repo_initiative": "initiative-gpu-m1-fused",

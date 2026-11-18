@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-m1-fused",
-  "repo_initiative": "initiative-gpu-m1-fused",
-  "repo_plan_id": "plan-gpu-m1-fused",
-  "repo_plan_revision": 907,
+  "repo_active_root_task_id": "goal-gpu-ngram",
+  "repo_initiative": "initiative-gpu-ngram",
+  "repo_plan_id": "plan-gpu-ngram",
+  "repo_plan_revision": 908,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3342,7 +3342,79 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate a fused cast for M1 W4 FFN"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-ngram"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/speculative.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-ngram",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+      "repo_id": "goal-gpu-ngram",
+      "repo_outcome": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/speculative.py",
+        "docs/performance/2026-11-18-gpu-ngram.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure speculative target verification on gfx1103"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-ngram"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/speculative.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-ngram",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+      "repo_id": "task-gpu-ngram",
+      "repo_outcome": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-ngram",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/speculative.py",
+        "docs/performance/2026-11-18-gpu-ngram.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure speculative target verification on gfx1103"
     }
   ],
-  "repo_work_item": "work-item-gpu-m1-fused-0001"
+  "repo_work_item": "work-item-gpu-ngram-0001"
 }
