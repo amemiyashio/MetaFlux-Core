@@ -3646,6 +3646,15 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       if (tombstoned) {
         return;
       }
+      // After completing a request the next producer publication can wake us.
+      // Bound the wait so socket control and shutdown remain responsive.
+      if (did_work && !observer_ && !pending_completion_.has_value()
+#if METAFLUX_DAEMON_CDEV_BACKEND
+          && !cdev_worker_
+#endif
+      ) {
+        (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(50000));
+      }
       continue;
     }
     if ((descriptor.revents & POLLIN) != 0) {
