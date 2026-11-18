@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-qwen-native-draft",
   "repo_initiative": "initiative-qwen-native-draft",
   "repo_plan_id": "plan-qwen-native-draft",
-  "repo_plan_revision": 954,
+  "repo_plan_revision": 963,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3732,9 +3732,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_description": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
       "repo_id": "goal-qwen-native-draft",
-      "repo_outcome": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_outcome": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
       "repo_owner": "compute",
       "repo_parent_task_id": null,
       "repo_priority": 100,
@@ -3742,7 +3742,9 @@
       "repo_risk": "performance",
       "repo_scope": [
         "benchmark/gpu_weight_cache/native_draft.py",
-        "docs/performance/2026-11-18-gpu-native-draft.md"
+        "docs/performance/2026-11-18-gpu-native-draft.md",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -3768,9 +3770,9 @@
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_description": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
       "repo_id": "task-qwen-native-draft",
-      "repo_outcome": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_outcome": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
       "repo_owner": "compute",
       "repo_parent_task_id": "goal-qwen-native-draft",
       "repo_priority": 100,
@@ -3778,7 +3780,9 @@
       "repo_risk": "performance",
       "repo_scope": [
         "benchmark/gpu_weight_cache/native_draft.py",
-        "docs/performance/2026-11-18-gpu-native-draft.md"
+        "docs/performance/2026-11-18-gpu-native-draft.md",
+        "compute/targets/amd/rdna3/dispatch/src/ops.c",
+        "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
