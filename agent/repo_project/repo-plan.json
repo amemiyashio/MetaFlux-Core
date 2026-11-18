@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-gpu-ngram",
   "repo_initiative": "initiative-gpu-ngram",
   "repo_plan_id": "plan-gpu-ngram",
-  "repo_plan_revision": 908,
+  "repo_plan_revision": 914,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3375,7 +3375,7 @@
         "docs/performance/2026-11-18-gpu-ngram.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure speculative target verification on gfx1103"
     },
@@ -3411,7 +3411,7 @@
         "docs/performance/2026-11-18-gpu-ngram.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure speculative target verification on gfx1103"
     }

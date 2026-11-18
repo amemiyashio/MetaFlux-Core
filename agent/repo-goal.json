@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-gpu-ngram",
     "repo_label": "Single-stream speculative verification",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-gpu-ngram-0001",
       "repo_initiative": "initiative-gpu-ngram",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
       "repo_acceptance": [
         "Three alternating fresh process pairs and three fixed prompt types with exact token-ID comparison.",
