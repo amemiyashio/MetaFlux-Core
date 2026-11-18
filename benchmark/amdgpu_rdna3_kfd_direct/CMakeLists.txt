@@ -2,6 +2,16 @@ if(NOT METAFLUX_BUILD_BENCHMARKS)
   return()
 endif()
 
+if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION AND
+   TARGET MetaFlux::RuntimeAssembly AND TARGET MetaFlux::CompilerPtx AND
+   TARGET MetaFlux::ComputeAmdRdna3Worker AND TARGET MetaFlux::ExecutionAmdKfd)
+  add_executable(metaflux_amd_upper_pair amd_upper_pair.cpp)
+  target_link_libraries(metaflux_amd_upper_pair PRIVATE
+    MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::CompilerPtx
+    MetaFlux::ComputeAmdRdna3Worker MetaFlux::ExecutionAmdKfd)
+  metaflux_configure_target(metaflux_amd_upper_pair CXX)
+endif()
+
 find_program(
   METAFLUX_AMDGPU_CLANG
   NAMES clang
