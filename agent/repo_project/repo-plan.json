@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-graph-preparation",
-  "repo_initiative": "initiative-graph-preparation",
-  "repo_plan_id": "plan-graph-preparation",
-  "repo_plan_revision": 1075,
+  "repo_active_root_task_id": "goal-i8-affine-width",
+  "repo_initiative": "initiative-i8-affine-width",
+  "repo_plan_id": "plan-i8-affine-width",
+  "repo_plan_revision": 1076,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4386,7 +4386,83 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reduce repeated GPU input preparation across graph nodes"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-affine-width"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "i8-affine-width",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
+      "repo_id": "goal-i8-affine-width",
+      "repo_outcome": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "adapters/ggml/src",
+        "compute/targets/amd/rdna3/dispatch",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "docs/performance/2026-11-18-i8-affine-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Qualify eight-row affine I8 weight reuse on the native GPU path"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-affine-width"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "i8-affine-width",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
+      "repo_id": "task-i8-affine-width",
+      "repo_outcome": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-i8-affine-width",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "adapters/ggml/src",
+        "compute/targets/amd/rdna3/dispatch",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "docs/performance/2026-11-18-i8-affine-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Qualify eight-row affine I8 weight reuse on the native GPU path"
     }
   ],
-  "repo_work_item": "work-item-graph-preparation-0001"
+  "repo_work_item": "work-item-i8-affine-width-0001"
 }
