@@ -3888,13 +3888,16 @@ void gemv_w4a16_rows8(
         for (uint r = 0; r < 8; ++r) sums[r] = (float4)(0);
         for (uint base = group; base < group_end; base += 8U) {
             const uint4 weights = *(__global const uint4 *)(packed + (ulong)(base / 8U) * n + col);
+            // Flip each nibble's sign bit to convert offset binary to two's complement.
+            const uint4 signed_nibbles = weights ^ (uint4)(0x88888888U);
             uint4 activations[8];
             #pragma unroll
             for (uint r = 0; r < 8; ++r)
                 activations[r] = *(__global const uint4 *)(a + (ulong)(row + r) * k + base);
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
-                const float4 q = convert_float4(convert_int4((weights >> (4U * i)) & (uint4)(15)) - (int4)(8));
+                const int4 codes = as_int4(signed_nibbles << (28U - 4U * i)) >> 28;
+                const float4 q = convert_float4(codes);
                 #pragma unroll
                 for (uint r = 0; r < 8; ++r) {
                     const uint word = activations[r][i / 2U];
