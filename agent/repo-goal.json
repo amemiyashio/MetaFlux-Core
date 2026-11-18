@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+  "repo_objective": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,33 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-amd-upper-baseline",
-    "repo_label": "Measure AMD native execution through the upper stack",
+    "repo_id": "initiative-amd-managed-pair",
+    "repo_label": "Measure managed CUDA overhead on the AMD native path",
     "repo_status": "active",
-    "repo_objective": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
+    "repo_objective": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-amd-upper-baseline-0001"
+      "work-item-amd-managed-pair-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-amd-managed-pair-0001",
+      "repo_initiative": "initiative-amd-managed-pair",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+      "repo_acceptance": [
+        "Three counterbalanced process pairs at both shapes check exact output and guard elements.",
+        "Separate CUDA enqueue from synchronized completion and report native-versus-managed paired differences.",
+        "Require every launch in the trace-enabled measurement to complete on AMD. Repeat with trace disabled to quantify its effect."
+      ]
+    },
+    {
       "repo_id": "work-item-amd-upper-baseline-0001",
       "repo_initiative": "initiative-amd-upper-baseline",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Establish a paired hardware baseline for the overhead of integrating the MetaFlux Session with native AMD execution. Compare equivalent synchronous AddU32 Work on ExecutionRoute and AMD-only Session, record steady wall and CPU timing and first launches, and confirm GPU completion on the supported CUDA/daemon Add route with correctness and explicit execution trace.",
       "repo_acceptance": [
         "Both paths execute native AMD AddU32 and return exact numeric output with the sentinel intact.",

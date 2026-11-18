@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-amd-upper-baseline",
-  "repo_initiative": "initiative-amd-upper-baseline",
-  "repo_plan_id": "plan-amd-upper-baseline",
-  "repo_plan_revision": 926,
+  "repo_active_root_task_id": "goal-amd-managed-pair",
+  "repo_initiative": "initiative-amd-managed-pair",
+  "repo_plan_id": "plan-amd-managed-pair",
+  "repo_plan_revision": 942,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3523,7 +3523,7 @@
         "docs/performance/2026-11-18-amd-upper.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure AMD native execution through the upper stack"
     },
@@ -3561,10 +3561,86 @@
         "docs/performance/2026-11-18-amd-upper.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure AMD native execution through the upper stack"
+    },
+    {
+      "repo_acceptance": [
+        "check:amd-managed-pair"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+            "--check-managed"
+          ],
+          "repo_id": "amd-managed-pair",
+          "repo_optional": false,
+          "repo_timeout_seconds": 600
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+      "repo_id": "goal-amd-managed-pair",
+      "repo_outcome": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.cpp",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+        "docs/performance/2026-11-18-amd-managed.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure managed CUDA overhead on the AMD native path"
+    },
+    {
+      "repo_acceptance": [
+        "check:amd-managed-pair"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+            "--check-managed"
+          ],
+          "repo_id": "amd-managed-pair",
+          "repo_optional": false,
+          "repo_timeout_seconds": 600
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+      "repo_id": "task-amd-managed-pair",
+      "repo_outcome": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+      "repo_owner": "runtime",
+      "repo_parent_task_id": "goal-amd-managed-pair",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/amdgpu_rdna3_kfd_direct/CMakeLists.txt",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.cpp",
+        "benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py",
+        "docs/performance/2026-11-18-amd-managed.md"
+      ],
+      "repo_shell_profile": "default",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure managed CUDA overhead on the AMD native path"
     }
   ],
-  "repo_work_item": "work-item-amd-upper-baseline-0001"
+  "repo_work_item": "work-item-amd-managed-pair-0001"
 }
