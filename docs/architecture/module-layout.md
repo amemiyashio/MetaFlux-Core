@@ -92,12 +92,12 @@ cuBLAS/NVML 继续位于 adapters/cuda 生态内；不建立集中容纳所有�
 
 细节与接入示例见 [plugin-architecture.md](plugin-architecture.md)。
 
-## 两种实际部署
+## 产品主线与临时验证链
+
+产品主线负责让现有应用通过 MetaFlux 的兼容接口和运行时使用设备。当前托管路径
+已有有界的 CPU 编译和执行资格。以下是对应的宿主装配关系，具体执行能力以验收为准。
 
 ```text
-llama.cpp -> adapters/ggml -> runtime/targets/amd
-  -> compute C17 -> runtime/execution -> execution KFD bridge
-
 CUDA/cuBLAS -> runtime/client -> transport -> metafluxd
   -> CPU 编译/缓存策略
   -> runtime/assembly 装配的 runtime/session
@@ -105,10 +105,41 @@ CUDA/cuBLAS -> runtime/client -> transport -> metafluxd
   -> compute 或通用 CPU/Vulkan 产物执行 -> execution
 ```
 
+### AMD 直连与上层接入
+
+AMD 直连的长期职责是通过 KFD/HSA 原生执行，为上层提供低开销的设备资源管理、
+代码加载、队列提交、完成和回收。驱动探针用于测这些环节各自的开销和可达性能。
+固定版本的 llama.cpp/ggml 是当前阶段的临时整模验证入口，它绕过服务与
+C++ Provider 选择，让真实模型直接使用这套能力，测量其可达吞吐、延迟和能效。
+
+```mermaid
+flowchart LR
+    P[原生驱动微基准] --> H[KFD / HSA 队列与 GPU]
+    G[llama.cpp / ggml 临时整模验证] --> D[runtime AMD C17 宿主]
+    D --> M[compute C17 / runtime execution] --> K
+    U[MetaFlux 上层兼容与运行时] -.整链接入性能待验证.-> K
+    K --> H
+```
+
 C17 与 C++ owner 共享底层设备、分配、代码加载、AQL、等待与生命周期判定规则；
-各自保留资源上下文。独立 owner 的意义是明确归属，不要求消除所有局部静态状态。
-代码包由 compute 拥有，宿主注入，execution 加载并保活。
-已有 C17 直连路径不引入 C++ 插件加载库。
+各自保留资源上下文。代码包由 compute 拥有，宿主注入，execution 加载并保活。
+已覆盖的 AMD Provider 和算子提交证明了局部接入能力。上层在真实负载上能保留
+多少直连收益，仍需整链测量。
+
+上层接入追求相对原生提交的**稳态零额外开销**。条件允许时，在建会话、注册资源和
+准备调用时完成能力选择、校验与参数准备，重复提交复用预备资源。比较时对齐内核、
+输入、内存布局与驻留、提交批量和完成语义，保留正确性与错误传播检查。稳态增量以
+测量不确定性为尺度，同时记录首次请求与整链耗时，便于定位额外的准备、搬运、
+提交或等待成本。
+
+| 证据 | 回答的问题 |
+| --- | --- |
+| 原生驱动微基准 | 提交、执行、等待或内存访问各自的成本与当前可达性能 |
+| ggml 直连整模 | 在固定模型与请求条件下，底层能力转化成的吞吐、延迟与能效 |
+| 上层接入对照（待验证） | 同等执行与完成语义下，接入后的额外开销及整模收益保留程度 |
+
+现有 [直连实测与反例](../performance/amd-direct-lessons.md) 和 [ggml 验证入口](../../adapters/ggml/README.md)
+提供前两类参照。具体数值目标和验收状态由 Goal 与对应任务管理。
 
 ## 成熟度与验证
 

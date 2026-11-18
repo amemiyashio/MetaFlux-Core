@@ -1,9 +1,10 @@
 # MetaFlux ggml Backend
 
-This adapter integrates the manifest-pinned llama.cpp/ggml ABI with the AMD
-C17 runtime. It owns tensor/operation mapping, supported-input predicates and
+This adapter is the temporary full-model validation harness for the AMD native
+driver path. It connects the manifest-pinned llama.cpp/ggml ABI to the AMD C17
+runtime and owns tensor/operation mapping, supported-input predicates and
 source quantization decoding. Mathematical packing and kernel dispatch belong
-to compute; device memory, queues and completion belong to execution.
+to compute. Device memory, queues and completion belong to execution.
 
 ```text
 llama.cpp -> adapters/ggml -> runtime/targets/amd
@@ -11,8 +12,13 @@ llama.cpp -> adapters/ggml -> runtime/targets/amd
           -> runtime/execution -> execution/amd/kfd/bridge
 ```
 
-This direct route does not use metafluxd or the C++ Provider registry.
-See the [module layout](../../docs/architecture/module-layout.md) and
+The harness bypasses metafluxd and the C++ Provider registry. It measures how
+native KFD/HSA execution behaves under real inference and supplies a reference
+for integrating that execution capability into the upper MetaFlux stack. Its
+model results describe the tested direct configuration. Measuring the added
+overhead of the integrated stack requires a paired run with equivalent kernels,
+resource placement, work and completion semantics.
+See the [AMD integration target](../../docs/architecture/module-layout.md#amd-直连与上层接入) and
 [capability scan](../../docs/architecture/module-capabilities.md).
 
 ## Supported route
@@ -62,7 +68,7 @@ python3 -B agent/repo_entry/repo_write_hook.py -- \
 ```
 
 A successful build or enumeration is not model qualification.
-The [latest full-model report](../../docs/performance/2026-11-10-gpu-midsize.md)
+The [W4 concurrency report](../../docs/performance/2026-11-10-gpu-midsize.md)
 uses `MF_METAFLUX_GPU_COMPUTE=1`, `MF_METAFLUX_WEIGHTS=w4`,
 `MF_METAFLUX_ASYNC=0` and `MF_ATTN_AUDIT=0`, with
 `-t 1 -tb 1 --poll 0 --poll-batch 0 -ngl 99 --kv-unified`.

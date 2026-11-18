@@ -24,15 +24,18 @@ modules while preserving the C17 application closure.
 mechanisms; its C17 KFD bridge can be linked into an application, while its C++
 wrappers remain worker-side. Target compilers live under `compiler/targets/`.
 
-## Current execution paths and target layering
+## Product execution and direct-path validation
 
-Two deployment routes assemble the same functional owners:
+The product compatibility path and the temporary full-model validation harness
+assemble functional owners for different purposes.
 
 ```text
+Product compatibility path
 CUDA/cuBLAS provider -> runtime client queue -> transport -> metafluxd
   -> compiler frontend / CPU artifact cache -> runtime/session
   -> compute math selection or generic CPU/Vulkan executable -> execution
 
+Temporary AMD native execution validation
 llama.cpp -> ggml adapter -> runtime/targets/amd context -> compute math
   -> runtime/execution submit/wait -> C17 KFD execution owner
 ```
@@ -56,6 +59,12 @@ The registered C++ GEMM executor can execute the supported W4 descriptor through
 the same C17 compute context. Other unimplemented modes return Unsupported;
 planning APIs report plans separately from actual computation. CUDA resource
 copies and execution use the worker path; ggml retains the in-process C17 path.
+
+The C17 harness gives real-model context to native driver microbenchmarks. The
+integration target is to make native AMD device resource, queue and completion
+mechanisms available to the upper stack with near-zero added steady-state
+software overhead. This comparison still needs a paired integrated workload.
+See [AMD integration and evidence](module-layout.md#amd-直连与上层接入).
 
 The user-selected vocabulary and full responsibility split are defined in
 [`module-layout.md`](module-layout.md): `adapters`, `runtime`, `compiler`,

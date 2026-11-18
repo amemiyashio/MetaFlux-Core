@@ -7,12 +7,16 @@ compiler、compute、execution、contracts、transports、services、linux-kerne
 产品目标与正式验收仍由 [Goal](../../agent/repo-goal.json)及其证据管理。
 本次文档扫描未重新执行硬件验收。
 
-最新 [GPU 实测报告](../performance/2026-11-10-gpu-midsize.md)覆盖 W4 M16–31
+[W4 并发实测报告](../performance/2026-11-10-gpu-midsize.md)覆盖 W4 M16–31
 分派及 attention LDS 修复，包含数值、真实生成和设备健康证据。
 单路约 15.29 token/s，十六路合计约 50.33 token/s；后者包含预填充，
 且每槽容量仅 256 token。该结果未关闭单流 >50 token/s 或长上下文资格目标。
 核心数学走 GPU，CPU 仍承担 GET_ROWS 与客户端控制；GPU busy 约 93%
 不等于有效算力利用率或硬件极限。
+
+这些数字来自临时 ggml 直连验证链，用于建立 AMD 原生执行在真实负载下的性能参照。
+上层兼容与运行时接入 AMD 后的额外稳态开销，仍需在同等内核、资源布局和同步条件下
+配对测量。定义与测量口径见 [AMD 直连与上层接入](module-layout.md#amd-直连与上层接入)。
 
 ## 怎样理解完成度
 
@@ -42,7 +46,7 @@ flowchart TD
     P --> M[compute 已支持数学路径]
     P --> E[execution CPU / AMD / Vulkan]
     M --> E
-    G[ggml adapter] --> D[runtime AMD C17 直连宿主]
+    G[ggml 临时整模验证] --> D[runtime AMD C17 直连宿主]
     D --> M
     L[显式 C ABI 动态库加载] -.需要宿主适配.-> H
     V[vfio-userd 控制协议服务器] -.尚缺生产执行装配.-> H
@@ -57,7 +61,7 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 | 模块 | 当前能力与状态 | 未完成范围与完成条件 |
 | --- | --- | --- |
 | [adapters/cuda](../../adapters/cuda/README.md) | 有界 Driver、NVML、cuBLAS/cuBLASLt；C17 应用闭包；独立 vendor 模式 | API 导出与行为覆盖分开；新增功能需参数、错误、生命周期及真实应用回归 |
-| [adapters/ggml](../../adapters/ggml/README.md) | 固定客户端 ABI；按 shape/dtype 认领 matmul、norm、add/mul、GLU、RoPE、attention 等 | 非任意图/量化格式保证；模型、长序列与吞吐各自验收，旧性能失败证据保留 |
+| [adapters/ggml](../../adapters/ggml/README.md) | AMD 原生执行的临时整模验证入口；固定客户端 ABI，按 shape/dtype 认领 matmul、norm、add/mul、GLU、RoPE、attention 等 | 模型、长序列与吞吐各自验收，旧性能失败证据保留。上层接入性能需要同负载独立对照 |
 | [runtime/session](../../runtime/session/README.md) | 注册快照、能力选择、prepare/launch、取消/跨会话检查、owner 保活 | 同工具链 C++ 接缝；顺序选择不是通用多设备优化器，shared_ptr 不构成并发保证 |
 | [runtime/assembly](../../runtime/assembly/README.md) | 静态 CPU/AMD/Vulkan 原生组合；C ABI 显式加载与独立 SDK 消费 | 原生提供者尚非统一动态包；外部 backend 需产物/参数/资源适配，无自动发现和热升级 |
 | runtime/core、client、execution | 有界共享视图、代际/租约、消息和执行绑定 | 宿主负责策略；所有 transport 的生产替换/恢复不因核心模型通过而完成 |

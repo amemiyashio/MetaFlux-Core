@@ -7,11 +7,21 @@ epoch/batch/task execution state. Concise roadmap views live under
 `agent/repo_project/repo_owners/` identify source homes. No second progress ledger is
 maintained here.
 
-The active initiative is `initiative-high-throughput-serving`. Its work item is
-`work-item-high-throughput-serving-0001`; it targets deferred release `v0.1.8` but
-does not enter that release gate automatically.
+The retained `work-item-high-throughput-serving-0001` belongs to
+`initiative-high-throughput-serving` and targets deferred release `v0.1.8`.
+Release entry and current initiative status are recorded in Goal.
 
-## Active v0.2 Route
+## AMD native execution integration
+
+Native KFD/HSA execution is the AMD device foundation for the upper MetaFlux
+stack. Driver probes establish resource and submission cost, and the temporary
+ggml harness measures what that path delivers under real inference. The
+integrated path aims to preserve that performance by keeping repeat submission
+and completion close to the native baseline. The remaining comparison uses an
+equivalent workload through the upper stack to quantify its added cost. See the
+[integration design and evidence boundaries](architecture/module-layout.md#amd-直连与上层接入).
+
+## v0.2 Compatibility Route
 
 milestone-0.2.0.0 reuses the established component boundaries while making the
 stock client the observable goal. This diagram is the target qualification
@@ -26,7 +36,7 @@ references/catalog/pytorch/pytorch-v2.11.0.json
 
 stock PyTorch 2.11.0+cu126 normal torch.cuda path
   -> import -> driver enumeration -> runtime copy -> artifact intake -> eager add
-  -> plugins/compat/cuda provider and profile translation
+  -> adapters/cuda provider and profile translation
   -> versioned ecosystem-neutral client request
   -> services/metafluxd private compiler-worker mode
   -> compiler/core canonical Kernel IR

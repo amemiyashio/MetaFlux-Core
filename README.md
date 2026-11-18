@@ -2,9 +2,12 @@
 
 MetaFlux Core is a compatibility and execution substrate for accelerator
 applications. It provides bounded CUDA Driver, NVML and cuBLAS interfaces,
-PTX compilation and CPU execution, Vulkan compute, and a direct AMD GPU backend
-for a pinned llama.cpp/ggml client. Support is qualified per API, input format,
-device and application route; it is not a general CUDA or model-training guarantee.
+PTX compilation and CPU execution, and Vulkan compute. The product architecture
+aims to connect existing accelerator applications to native execution with
+minimal steady-state overhead. On AMD, a pinned llama.cpp/ggml adapter currently
+exercises the native KFD path as a temporary performance validation harness.
+CUDA and model workloads are supported within the qualified API, input-format,
+device and application profiles.
 
 Start with the [capability scan](docs/architecture/module-capabilities.md),
 [architecture index](docs/architecture/README.md),
@@ -25,17 +28,25 @@ flowchart TD
     Assembly --> Session[runtime session / Provider / PreparedCall]
     Session --> Compute[compute: algorithms and kernels]
     Session --> Execution[execution: CPU / AMD / Vulkan]
-    GGML[Pinned llama.cpp / ggml adapter] --> Direct[runtime AMD C17 assembly]
+    GGML[Pinned llama.cpp / ggml · temporary validation] --> Direct[runtime AMD C17 assembly]
     Direct --> Compute
     Compute --> Execution
     Execution --> Device[Device resources, queues and completion]
 ```
 
-These are distinct application routes. The measured ggml route uses the AMD
-C17 host and KFD execution; it does not pass through metafluxd or a C++ Provider.
-The CUDA service route has bounded CPU PTX/JIT/AOT qualification. Physical
-Vulkan component execution does not qualify arbitrary PyTorch models through
-the daemon GPU route.
+The CUDA service route is part of the product architecture and has bounded CPU
+PTX/JIT/AOT qualification. Physical Vulkan component execution has its own
+qualification scope. The temporary ggml validation path uses the AMD C17 host
+and KFD execution, bypassing the daemon and C++ Provider selection so a real
+model can exercise the native driver path directly. The reusable pieces are
+device resource handling, submission, completion and their performance baselines.
+
+For the integrated AMD path, the zero-overhead target means that steady-state
+software overhead added above native submission is near zero within measurement
+uncertainty under equivalent execution and completion semantics. The existing
+ggml results establish a direct-path reference for the tested workloads. The
+paired comparison against the integrated upper stack remains open. See the
+[AMD integration target and evidence boundaries](docs/architecture/module-layout.md#amd-直连与上层接入).
 
 | Module | Responsibility |
 | --- | --- |
@@ -57,7 +68,7 @@ Independent production packages, automatic discovery and hot upgrades are
 not established by loader fixtures. See the
 [remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
 
-## Latest full-model measurements
+## Direct-path full-model measurements
 
 The [2026-11-10 GPU report](docs/performance/2026-11-10-gpu-midsize.md)
 records the delivered Radeon 780M / gfx1103 result for Qwen2.5-7B-Instruct
@@ -96,6 +107,11 @@ Historical operator and logical-bandwidth measurements are documented in the
 [system baseline](docs/performance/2026-11-09-system-baseline.md).
 Kernel TFLOP/s, cache-equivalent bandwidth and matrix-only prefill estimates
 remain separate from full-model generation and physical DRAM traffic.
+
+The [GPU draft experiment](docs/performance/2026-11-18-gpu-draft.md) separately
+measures a Vulkan draft model paired with the native MetaFlux target. Its gains
+apply to the tested inference configuration and measure a different effect from
+the overhead of connecting the upper stack to native execution.
 
 ## Build and contribute
 
