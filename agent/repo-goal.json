@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
+  "repo_objective": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,32 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-native-draft",
-    "repo_label": "Measure native KFD target and draft execution for Qwen",
+    "repo_id": "initiative-qwen-adaptive-draft",
+    "repo_label": "Evaluate adaptive native draft decoding for Qwen",
     "repo_status": "active",
-    "repo_objective": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
+    "repo_objective": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-native-draft-0001"
+      "work-item-qwen-adaptive-draft-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-qwen-adaptive-draft-0001",
+      "repo_initiative": "initiative-qwen-adaptive-draft",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_acceptance": [
+        "Keep adaptive draft opt-in and preserve target verification.",
+        "Compare three fresh runs per arm and retain parity, placement, latency and energy evidence."
+      ]
+    },
+    {
       "repo_id": "work-item-qwen-native-draft-0001",
       "repo_initiative": "initiative-qwen-native-draft",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Repair gamma-free RMSNorm allocation reuse across the Qwen target and native draft widths. Reproduce the prior failure, verify alternating-width output and compare three fresh Qwen7B ordinary/native 1.5B draft runs for exact output, hardware placement, throughput and SoC energy.",
       "repo_acceptance": [
         "Verify a frozen client without a Vulkan plugin and explicit MetaFlux0 placement for native drafts.",

@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-qwen-native-draft",
-  "repo_initiative": "initiative-qwen-native-draft",
-  "repo_plan_id": "plan-qwen-native-draft",
-  "repo_plan_revision": 963,
+  "repo_active_root_task_id": "goal-qwen-adaptive-draft",
+  "repo_initiative": "initiative-qwen-adaptive-draft",
+  "repo_plan_id": "plan-qwen-adaptive-draft",
+  "repo_plan_revision": 970,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3747,7 +3747,7 @@
         "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure native KFD target and draft execution for Qwen"
     },
@@ -3785,10 +3785,84 @@
         "adapters/ggml/tests/test_affine_route.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure native KFD target and draft execution for Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-adaptive-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/adaptive_draft.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-adaptive-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_id": "goal-qwen-adaptive-draft",
+      "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/adaptive_draft.py",
+        "adapters/ggml/adaptive_draft/",
+        "docs/performance/2026-11-18-gpu-adaptive-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Evaluate adaptive native draft decoding for Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-adaptive-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/adaptive_draft.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-adaptive-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_id": "task-qwen-adaptive-draft",
+      "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-qwen-adaptive-draft",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/adaptive_draft.py",
+        "adapters/ggml/adaptive_draft/",
+        "docs/performance/2026-11-18-gpu-adaptive-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Evaluate adaptive native draft decoding for Qwen"
     }
   ],
-  "repo_work_item": "work-item-qwen-native-draft-0001"
+  "repo_work_item": "work-item-qwen-adaptive-draft-0001"
 }
