@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-gpu-rows8",
   "repo_initiative": "initiative-gpu-rows8",
   "repo_plan_id": "plan-gpu-rows8",
-  "repo_plan_revision": 878,
+  "repo_plan_revision": 884,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3148,7 +3148,7 @@
         "docs/performance/2026-11-18-gpu-rows8.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Evaluate eight-row W4 FFN reuse"
     },
@@ -3187,7 +3187,7 @@
         "docs/performance/2026-11-18-gpu-rows8.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate eight-row W4 FFN reuse"
     }
