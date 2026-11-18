@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-gpu-tile16",
   "repo_initiative": "initiative-gpu-tile16",
   "repo_plan_id": "plan-gpu-tile16",
-  "repo_plan_revision": 885,
+  "repo_plan_revision": 894,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3193,7 +3193,7 @@
     },
     {
       "repo_acceptance": [
-        "check:gpu-tile16"
+        "check:gpu-ffn-tuning"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -3201,18 +3201,18 @@
           "repo_argv": [
             "python3",
             "-B",
-            "benchmark/gpu_weight_cache/tile16.py",
+            "benchmark/gpu_weight_cache/m8.py",
             "--verify"
           ],
-          "repo_id": "gpu-tile16",
+          "repo_id": "gpu-ffn-tuning",
           "repo_optional": false,
           "repo_timeout_seconds": 300
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
+      "repo_description": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
       "repo_id": "goal-gpu-tile16",
-      "repo_outcome": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
+      "repo_outcome": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
       "repo_owner": "compute",
       "repo_parent_task_id": null,
       "repo_priority": 100,
@@ -3220,19 +3220,17 @@
       "repo_risk": "performance",
       "repo_scope": [
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
-        "compute/targets/amd/rdna3/kernels/native.cl",
-        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
-        "benchmark/gpu_weight_cache/tile16.py",
-        "docs/performance/2026-11-18-gpu-tile16.md"
+        "benchmark/gpu_weight_cache/m8.py",
+        "docs/performance/2026-11-18-gpu-ffn-tuning.md"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "coordination",
-      "repo_title": "Evaluate sixteen-row W4 FFN reuse"
+      "repo_title": "Evaluate FFN reuse and qualify the M8 route"
     },
     {
       "repo_acceptance": [
-        "check:gpu-tile16"
+        "check:gpu-ffn-tuning"
       ],
       "repo_candidate_group_id": null,
       "repo_checks": [
@@ -3240,18 +3238,18 @@
           "repo_argv": [
             "python3",
             "-B",
-            "benchmark/gpu_weight_cache/tile16.py",
+            "benchmark/gpu_weight_cache/m8.py",
             "--verify"
           ],
-          "repo_id": "gpu-tile16",
+          "repo_id": "gpu-ffn-tuning",
           "repo_optional": false,
           "repo_timeout_seconds": 300
         }
       ],
       "repo_depends_on": [],
-      "repo_description": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
+      "repo_description": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
       "repo_id": "task-gpu-tile16",
-      "repo_outcome": "Evaluate M16 W4 FFN reuse across all sixteen rows with two columns per thread against the qualified eight-row baseline. Require independent arithmetic and a repeatable operator improvement before model A/B. Report exact model parity, throughput, energy and disposition for any qualified operator route, and retain rejected measurements.",
+      "repo_outcome": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
       "repo_owner": "compute",
       "repo_parent_task_id": "goal-gpu-tile16",
       "repo_priority": 100,
@@ -3259,15 +3257,13 @@
       "repo_risk": "performance",
       "repo_scope": [
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
-        "compute/targets/amd/rdna3/kernels/native.cl",
-        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
-        "benchmark/gpu_weight_cache/tile16.py",
-        "docs/performance/2026-11-18-gpu-tile16.md"
+        "benchmark/gpu_weight_cache/m8.py",
+        "docs/performance/2026-11-18-gpu-ffn-tuning.md"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
       "repo_task_kind": "execution",
-      "repo_title": "Evaluate sixteen-row W4 FFN reuse"
+      "repo_title": "Evaluate FFN reuse and qualify the M8 route"
     }
   ],
   "repo_work_item": "work-item-gpu-tile16-0001"
