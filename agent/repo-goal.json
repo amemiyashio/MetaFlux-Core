@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+  "repo_objective": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-vendor-gpu-tools",
-    "repo_label": "Provide vendor-local access to GPU diagnostic packages",
-    "repo_status": "completed",
-    "repo_objective": "Expose the four previously used GPU diagnostic components through pinned, reproducible vendor paths and verify their executables and HSA library.",
+    "repo_id": "initiative-qwen-energy-report",
+    "repo_label": "Document and reproduce native Qwen serving efficiency",
+    "repo_status": "active",
+    "repo_objective": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-vendor-gpu-tools-0001"
+      "work-item-qwen-energy-report-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-qwen-energy-report-0001",
+      "repo_initiative": "initiative-qwen-energy-report",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+      "repo_acceptance": [
+        "Report verified serving efficiency and link workload-specific public references.",
+        "Recompute the archived comparison with the tracked script."
+      ]
+    },
     {
       "repo_id": "work-item-vendor-gpu-tools-0001",
       "repo_initiative": "initiative-vendor-gpu-tools",

@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-vendor-gpu-tools",
-  "repo_initiative": "initiative-vendor-gpu-tools",
-  "repo_plan_id": "plan-vendor-gpu-tools",
-  "repo_plan_revision": 1018,
+  "repo_active_root_task_id": "goal-qwen-energy-report",
+  "repo_initiative": "initiative-qwen-energy-report",
+  "repo_plan_id": "plan-qwen-energy-report",
+  "repo_plan_revision": 1019,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4006,7 +4006,83 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Provide vendor-local access to GPU diagnostic packages"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-energy-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/compare_serving.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/hwdiag-vendor-recheck-1794982103215",
+            "--verify"
+          ],
+          "repo_id": "qwen-energy-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+      "repo_id": "goal-qwen-energy-report",
+      "repo_outcome": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "README.md",
+        "docs/performance/2026-11-18-qwen-history-width.md",
+        "benchmark/gpu_weight_cache/compare_serving.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Document and reproduce native Qwen serving efficiency"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-energy-report"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/compare_serving.py",
+            "/home/amamiya/Dev-ws-next/repos/MetaFlux-Core/tmp/bench/hwdiag-vendor-recheck-1794982103215",
+            "--verify"
+          ],
+          "repo_id": "qwen-energy-report",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+      "repo_id": "task-qwen-energy-report",
+      "repo_outcome": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-qwen-energy-report",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "README.md",
+        "docs/performance/2026-11-18-qwen-history-width.md",
+        "benchmark/gpu_weight_cache/compare_serving.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Document and reproduce native Qwen serving efficiency"
     }
   ],
-  "repo_work_item": "work-item-vendor-gpu-tools-0001"
+  "repo_work_item": "work-item-qwen-energy-report-0001"
 }
