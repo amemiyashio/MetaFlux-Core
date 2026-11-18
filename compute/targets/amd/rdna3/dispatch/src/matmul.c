@@ -238,26 +238,33 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
      * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
     const bool shared_rows = weight->w4 && m > 1U && m < 32U;
     // Narrow experiment for complete eight-row groups in Qwen FFN projections.
-    const bool rows8_shape = (m == 8U || m == 16U) &&
-        ((n == 18944U && k == 3584U) || (n == 3584U && k == 18944U));
+    const bool gate_up = n == 18944U && k == 3584U;
+    const bool down = n == 3584U && k == 18944U;
+    const bool rows8_shape = (m == 8U || m == 16U) && (gate_up || down);
     const char *rows8_mode = shared_rows && rows8_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
     const bool rows8 = rows8_mode &&
         (strcmp(rows8_mode, "1") == 0 || (m == 16U && strcmp(rows8_mode, "m16") == 0));
+    const char *fused_mode = weight->w4 && m == 1U && (gate_up || down)
+        ? getenv("MF_METAFLUX_W4_M1_FUSED_CAST") : NULL;
+    const bool fused_cast = fused_mode &&
+        (strcmp(fused_mode, "1") == 0 || strcmp(fused_mode, gate_up ? "gate-up" : "down") == 0);
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
     const char *kernel_name = batched
         ? (weight->w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16")
         : (shared_rows ? (rows8 ? "gemv_w4a16_rows8" : "gemv_w4a16_rows4") :
-           (weight->w4 ? "gemv_w4a16_nibble_x4_split_k" : "gemv_w8a16_split_k"));
-    const uint64_t cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
+           (weight->w4 ? (fused_cast ? "gemv_w4a16_x4_lds_cast" : "gemv_w4a16_nibble_x4_split_k")
+                       : "gemv_w8a16_split_k"));
+    const uint64_t cast = fused_cast ? 0 : mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kernel_name);
     const uint64_t reduce = split_k > 1U ? mf_kfd_bridge_get_kernel_object("split_k_reduce") : 0;
     const uint32_t kernel_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
     const uint32_t reduce_lds = split_k > 1U ? mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce") : 0;
     /* Resolve kernels and allocate all resources before the first dispatch. */
-    if (!cast || !kernel || (split_k > 1U && !reduce) ||
-        !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, (size_t)tiled_m * k * sizeof(uint16_t)) ||
+    if ((!fused_cast && !cast) || !kernel || (split_k > 1U && !reduce) ||
+        (!fused_cast && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
+                                         (size_t)tiled_m * k * sizeof(uint16_t))) ||
         ((batched || shared_rows) && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
                                                        (size_t)tiled_m * n * sizeof(float))) ||
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
@@ -269,8 +276,8 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; };
     struct mf_cast_args cast_args = {g_a_va, request->activation_va, m * k, 0};
     const uint32_t cast_groups = (m * k + 1023U) / 1024U;
-    bool ok = mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
-                              1U, 1U, 256U, 1U, 1U, 0U);
+    bool ok = fused_cast || mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                                            1U, 1U, 256U, 1U, 1U, 0U);
     if (ok && batched) {
         struct mf_wmma_args args = {g_c_va,
             g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
@@ -306,10 +313,14 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
             const uint64_t row_out = request->output_va + (uint64_t)r * n * sizeof(float);
             const uint64_t row_partials = split_k > 1U
                 ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float) : row_out;
-            struct mf_gemv_args args = {row_partials, g_a_va + (uint64_t)r * k * sizeof(uint16_t),
+            const uint64_t activation = fused_cast ? request->activation_va :
+                g_a_va + (uint64_t)r * k * sizeof(uint16_t);
+            struct mf_gemv_args args = {row_partials, activation,
                 weight->packed_va, weight->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
             ok = mf_queue_launch(kernel, &args, sizeof(args), gx, split_k, 1U,
                                  MF_W_GEMV_THREADS, 1U, 1U, kernel_lds);
+            if (ok && fused_cast && getenv("MF_REPO_ROUTE_TRACE"))
+                fprintf(stderr, "MF_M1_FUSED_CAST n=%u k=%u\n", n, k);
             if (ok && split_k > 1U) {
                 struct mf_reduce_args reduction = {row_out, row_partials, 0, n, n, split_k, 0};
                 ok = mf_queue_launch(reduce, &reduction, sizeof(reduction), gx_reduce, 1U, 1U,

@@ -2034,6 +2034,50 @@ void gemv_w4a16_nibble_x4_split_k(
     if (col0 + 3U < n) c_partial[(ulong)split_idx * (ulong)n + (ulong)col0 + 3U] = acc3;
 }
 
+// Single-row FFN: cast the workgroup's K slice to F16 once, then use the
+// existing group32 accumulation and split-K reduction order. The admitted
+// K/split pairs are 3584/4 and 18944/8. This covers the larger slice.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_x4_lds_cast(
+    __global float *partials, __global const float *activations,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint split_k, uint group_size) {
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = (__builtin_amdgcn_workgroup_id_x() * 256U + tid) * 4U;
+    const uint split = __builtin_amdgcn_workgroup_id_y();
+    const uint span = (k + split_k - 1U) / split_k;
+    const uint start = split * span;
+    const uint end = min(k, start + span);
+    __local _Float16 prepared[2368] __attribute__((aligned(16)));
+    if (span > 2368U) return;
+    for (uint i = tid; start + i < end; i += 256U)
+        prepared[i] = (_Float16)activations[start + i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (col >= n) return;
+
+    float4 accumulators = (float4)(0);
+    for (uint group = start; group < end; group += group_size) {
+        const uint group_end = min(end, group + group_size);
+        const __global _Float16 *s = (__global const _Float16 *)
+            (scales + (ulong)(group / group_size) * n + col);
+        const float4 scale = (float4)((float)s[0], (float)s[1], (float)s[2], (float)s[3]);
+        float4 sums = (float4)(0);
+        for (uint base = group; base < group_end; base += 8U) {
+            const uint4 weights = *(__global const uint4 *)(packed + (ulong)(base / 8U) * n + col);
+            const uint4 halves = *(__local const uint4 *)(prepared + (base - start));
+            #pragma unroll
+            for (uint i = 0; i < 8U; ++i) {
+                const uint word = halves[i / 2U];
+                const float value = (float)as_half((ushort)(word >> ((i & 1U) * 16U)));
+                const float4 q = convert_float4(convert_int4((weights >> (4U * i)) & (uint4)(15)) - (int4)(8));
+                sums += value * q;
+            }
+        }
+        accumulators += sums * scale;
+    }
+    *(__global float4 *)(partials + (ulong)split * n + col) = accumulators;
+}
+
 // Diagnostic streaming probe: measures the read bandwidth this device reaches
 // over the same buffers the decode kernels read, with no dequantization work.
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
