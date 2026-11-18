@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+  "repo_objective": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-ngram",
-    "repo_label": "Single-stream speculative verification",
-    "repo_status": "completed",
-    "repo_objective": "Measure whether seven-token n-gram proposals verified by the unchanged Qwen target can materially accelerate single-stream decode on gfx1103. Compare complete output token IDs, actual draft/accept counts, end-to-end time and SoC energy for explanation, code and a structured copy workload. Keep the result scoped to workloads that pass exact output equivalence and do not change runtime defaults.",
+    "repo_id": "initiative-gpu-draft",
+    "repo_label": "Independent Qwen speculative draft",
+    "repo_status": "active",
+    "repo_objective": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-ngram-0001"
+      "work-item-gpu-draft-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-gpu-draft-0001",
+      "repo_initiative": "initiative-gpu-draft",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
+      "repo_acceptance": [
+        "Verify the published draft hash and actual initialized draft device.",
+        "Measure three fresh counterbalanced runs per supported mode and preserve exact token checks, accepted draft counts, whole-request time and energy even when the candidate is slower."
+      ]
+    },
     {
       "repo_id": "work-item-gpu-ngram-0001",
       "repo_initiative": "initiative-gpu-ngram",

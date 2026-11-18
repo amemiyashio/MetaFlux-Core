@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-ngram",
-  "repo_initiative": "initiative-gpu-ngram",
-  "repo_plan_id": "plan-gpu-ngram",
-  "repo_plan_revision": 914,
+  "repo_active_root_task_id": "goal-gpu-draft",
+  "repo_initiative": "initiative-gpu-draft",
+  "repo_plan_id": "plan-gpu-draft",
+  "repo_plan_revision": 915,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3414,7 +3414,81 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure speculative target verification on gfx1103"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/draft_model.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
+      "repo_id": "goal-gpu-draft",
+      "repo_outcome": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/speculative.py",
+        "benchmark/gpu_weight_cache/draft_model.py",
+        "docs/performance/2026-11-18-gpu-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure independent Qwen draft models"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/draft_model.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
+      "repo_id": "task-gpu-draft",
+      "repo_outcome": "Evaluate official Qwen2.5-0.5B Q4_K_M speculative drafts for single-stream Qwen2.5-7B generation. Use the frozen MetaFlux target and compare a CPU draft and an RDNA3 Vulkan draft against ordinary decode. Retain actual placement, exact token and text comparisons, complete request timings, accepted draft counts and SoC energy. Keep failed candidates distinguishable.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-draft",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/speculative.py",
+        "benchmark/gpu_weight_cache/draft_model.py",
+        "docs/performance/2026-11-18-gpu-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure independent Qwen draft models"
     }
   ],
-  "repo_work_item": "work-item-gpu-ngram-0001"
+  "repo_work_item": "work-item-gpu-draft-0001"
 }
