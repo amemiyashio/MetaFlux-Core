@@ -20,16 +20,14 @@ integrated path aims to preserve that performance by keeping repeat submission
 and completion close to the native baseline. See the
 [integration design and evidence boundaries](architecture/module-layout.md#amd-直连与上层接入).
 
-### Open issue — memfd submission wake-up
+### Managed AMD submission wake-up
 
-On Radeon 780M, the managed CUDA AddU32 path returned from enqueue in about
-3.56 μs and reached synchronized completion in about 2.12 ms. The paired native
-worker completed in 9.35–10.58 μs. A separate syscall capture showed a 2.083 ms
-control-socket `poll` timeout immediately before an AMD completion. The memfd
-submission ring and the control socket currently use different wake mechanisms.
-Requalification should exercise a queue submission waking the daemon from idle,
-preserve control and completion handling, and rerun the same single-request
-baseline. See the [managed AMD baseline](performance/2026-11-18-amd-managed.md).
+A hot memfd session waits briefly on its submission ring after handling a request.
+On Radeon 780M this reduced synchronized CUDA AddU32 completion from about 2.12 ms
+to 54–56 μs, with a paired 45 μs overhead over the native worker. A first request
+after the session has returned to the idle control-socket poll can still encounter
+the 2 ms timeout. Idle wake and attribution of the remaining hot-path overhead
+are open. See the [paired measurements](performance/2026-11-18-amd-managed.md).
 
 ## v0.2 Compatibility Route
 
