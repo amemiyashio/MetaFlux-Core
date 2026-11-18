@@ -1335,14 +1335,20 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
 }
 
 uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name) {
+  uint32_t size = 0;
+  (void)mf_kfd_bridge_query_kernel_group_segment_size(symbol_name, &size);
+  return size;
+}
+
+int mf_kfd_bridge_query_kernel_group_segment_size(const char* symbol_name, uint32_t* size) {
   hsa_executable_symbol_t symbol = {0};
-  if (resolve_kernel_symbol(symbol_name, &symbol) != 0) {
-    return 0;
-  }
+  if (!size || resolve_kernel_symbol(symbol_name, &symbol) != 0) return -1;
   uint32_t group_segment_size = 0;
   hsa_status_t st = s_fn.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &group_segment_size);
-  return st == HSA_STATUS_SUCCESS ? group_segment_size : 0;
+  if (st != HSA_STATUS_SUCCESS) return -1;
+  *size = group_segment_size;
+  return 0;
 }
 
 uint64_t mf_kfd_bridge_launch_kernel(uint64_t kernel,const void* args,size_t bytes,

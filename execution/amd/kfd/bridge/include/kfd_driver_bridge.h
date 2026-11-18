@@ -51,6 +51,8 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name);
 
 /* LDS bytes the kernel reserves per workgroup; AQL packets must carry this value */
 uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name);
+/* Distinguish a valid zero-byte group segment from lookup failure. */
+int mf_kfd_bridge_query_kernel_group_segment_size(const char* symbol_name, uint32_t* size);
 
 /* Fast-path AQL kernel dispatch with direct MMIO doorbell write (0 syscalls) */
 uint64_t mf_kfd_bridge_launch_kernel(

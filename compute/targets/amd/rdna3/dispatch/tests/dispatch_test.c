@@ -15,6 +15,8 @@
 static unsigned launches,fail_launch,cast_launches,table_launches;
 static bool fail_wait;
 static bool missing_kernel;
+static bool missing_group_size;
+static unsigned metadata_queries;
 static uint64_t generation=1;
 int mf_kfd_bridge_init(const void* code,size_t size) { return code && size ? 0 : -1; }
 uint64_t mf_kfd_bridge_generation(void) { return generation; }
@@ -32,6 +34,13 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char *name) {
   return 5;
 }
 uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char *name) { (void)name;return 0; }
+int mf_kfd_bridge_query_kernel_group_segment_size(const char *name, uint32_t *size) {
+  (void)name;
+  ++metadata_queries;
+  if (missing_group_size) return -1;
+  *size=0;
+  return 0;
+}
 int mf_kfd_bridge_begin_operation(uint64_t expected) { return expected==generation ? 0 : -1; }
 void mf_kfd_bridge_end_operation(void) {}
 uint32_t mf_kfd_bridge_queue_depth(void) { return 1024; }
@@ -115,7 +124,13 @@ static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
   memset(output,0,(size_t)m*n*sizeof(float));
   mf_compute_matmul_request request={weight,m,(uint64_t)(uintptr_t)input,(uint64_t)(uintptr_t)output,output,(size_t)n*sizeof(float)};
   mf_compute_matmul_result result;
+  const unsigned before=launches;
+  missing_kernel=true;assert(!invoke_matmul(&request,&result));missing_kernel=false;
+  missing_group_size=true;assert(!invoke_matmul(&request,&result));missing_group_size=false;
+  assert(launches==before);
   assert(invoke_matmul(&request,&result));assert(result.batched==(m>=16));
+  const unsigned prepared=metadata_queries;
+  assert(invoke_matmul(&request,&result) && metadata_queries==prepared);
   const float weight_sum=(weight->w4 ? -28.0f : -988.0f)*(float)(k/8U);
   for (uint32_t row=0;row<m;++row) for (uint32_t col=0;col<n;++col)
     assert(output[(size_t)row*n+col]==weight_sum*(float)(row%4U+1U)*0.25f);
@@ -138,7 +153,6 @@ static void run_matmul(const mf_compute_weight *weight,uint32_t m) {
   }
   request.m=0;assert(!invoke_matmul(&request,&result));request.m=m;
   fail_launch=launches+1U;assert(!invoke_matmul(&request,&result));fail_launch=0;
-  missing_kernel=true;assert(!invoke_matmul(&request,&result));missing_kernel=false;
   fail_wait=true;assert(!invoke_matmul(&request,&result));fail_wait=false;
   free(input);free(output);
 }
@@ -195,6 +209,10 @@ int main(void) {
       &stale,sizeof(stale),&result,sizeof(result))==MF_BACKEND_UNSUPPORTED);
   assert(launches==before);
   mf_compute_release_weight(&weight);assert(!weight.packed_va && !weight.scales_va);
+  ++generation;
+  assert(mf_compute_pack_weight(weights,K*sizeof(float),K,N,decode_float_row,&weight));
+  run_matmul(&weight,1);
+  mf_compute_release_weight(&weight);
   weights[0]=NAN;
   if (w4) assert(!mf_compute_pack_weight(weights,K*sizeof(float),K,N,decode_float_row,&weight));
   mf_compute_binary_request binary={.a=1,.b=2,.c=3,.n=4};
