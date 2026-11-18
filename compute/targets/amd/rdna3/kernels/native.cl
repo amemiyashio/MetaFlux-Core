@@ -3740,6 +3740,34 @@ __kernel void gemm_affine_i8_f32_m4(__global float *out, __global const float *a
         vstore4(accum[r],0,out+((size_t)(row+r)*splits+part)*n+col);
 }
 
+// The dispatcher supplies full eight-row tiles. Reuse each decoded weight
+// vector across all rows while keeping each dot product in its original order.
+__kernel void gemm_affine_i8_f32_m8(__global float *out, __global const float *a,
+    __global const uint *q, __global const float *scales,
+    __global const float *offsets, uint m, uint n, uint k, uint splits) {
+    const uint col=(__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x())*4;
+    const uint row=__builtin_amdgcn_workgroup_id_y()*8, part=__builtin_amdgcn_workgroup_id_z();
+    if (col>=n || row>=m) return;
+    float4 accum[8];
+    for (uint r=0;r<8;++r) accum[r]=(float4)(0.0f);
+    const uint groups=k/16, begin=groups*part/splits, end=groups*(part+1)/splits;
+    for (uint g=begin;g<end;++g) {
+        const float4 scale=vload4(0,scales+(size_t)g*n+col);
+        const float4 offset=offsets?vload4(0,offsets+(size_t)g*n+col):(float4)(0.0f);
+        for (uint j=0;j<4;++j) {
+            const uint4 word=vload4(0,q+(size_t)(g*4+j)*n+col);
+            for (uint lane=0;lane<4;++lane) {
+                const int4 code=as_int4(word << (24-lane*8)) >> 24;
+                const float4 weight=convert_float4(code)*scale+offset;
+                for (uint r=0;r<8;++r)
+                    accum[r]=fma((float4)(a[(size_t)(row+r)*k+g*16+j*4+lane]),weight,accum[r]);
+            }
+        }
+    }
+    for (uint r=0;r<8;++r)
+        vstore4(accum[r],0,out+((size_t)(row+r)*splits+part)*n+col);
+}
+
 __kernel void affine_reduce(__global float *out,__global const float *partials,
     uint m,uint n,uint splits,uint pad) {
     uint i=__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x();
