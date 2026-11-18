@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-qwen-attention-wave",
   "repo_initiative": "initiative-qwen-attention-wave",
   "repo_plan_id": "plan-qwen-attention-wave",
-  "repo_plan_revision": 1043,
+  "repo_plan_revision": 1053,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4194,7 +4194,7 @@
         "docs/performance/2026-11-18-qwen-history-width.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Reduce native Qwen attention synchronization on gfx1103"
     },
@@ -4233,7 +4233,7 @@
         "docs/performance/2026-11-18-qwen-history-width.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reduce native Qwen attention synchronization on gfx1103"
     }
