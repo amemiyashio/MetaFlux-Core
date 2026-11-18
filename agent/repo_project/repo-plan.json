@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-qwen-adaptive-draft",
-  "repo_initiative": "initiative-qwen-adaptive-draft",
-  "repo_plan_id": "plan-qwen-adaptive-draft",
-  "repo_plan_revision": 970,
+  "repo_active_root_task_id": "goal-qwen-history-width",
+  "repo_initiative": "initiative-qwen-history-width",
+  "repo_plan_id": "plan-qwen-history-width",
+  "repo_plan_revision": 988,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3822,7 +3822,7 @@
         "docs/performance/2026-11-18-gpu-adaptive-draft.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Evaluate adaptive native draft decoding for Qwen"
     },
@@ -3847,7 +3847,7 @@
       "repo_depends_on": [],
       "repo_description": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
       "repo_id": "task-qwen-adaptive-draft",
-      "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+      "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding. Bind the acceptance to the exact committed source tree.",
       "repo_owner": "compute",
       "repo_parent_task_id": "goal-qwen-adaptive-draft",
       "repo_priority": 100,
@@ -3859,10 +3859,82 @@
         "docs/performance/2026-11-18-gpu-adaptive-draft.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate adaptive native draft decoding for Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-history-width"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/history_width.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-history-width",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+      "repo_id": "goal-qwen-history-width",
+      "repo_outcome": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/history_width.py",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure single-model history verification widths on native Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-history-width"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/history_width.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-history-width",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+      "repo_id": "task-qwen-history-width",
+      "repo_outcome": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-qwen-history-width",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/history_width.py",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure single-model history verification widths on native Qwen"
     }
   ],
-  "repo_work_item": "work-item-qwen-adaptive-draft-0001"
+  "repo_work_item": "work-item-qwen-history-width-0001"
 }

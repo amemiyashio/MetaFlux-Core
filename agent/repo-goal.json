@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+  "repo_objective": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,32 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-adaptive-draft",
-    "repo_label": "Evaluate adaptive native draft decoding for Qwen",
+    "repo_id": "initiative-qwen-history-width",
+    "repo_label": "Measure single-model history verification widths on native Qwen",
     "repo_status": "active",
-    "repo_objective": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
+    "repo_objective": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-adaptive-draft-0001"
+      "work-item-qwen-history-width-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-qwen-history-width-0001",
+      "repo_initiative": "initiative-qwen-history-width",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Remove the second model and online calibration, compare direct decode to native history verification at widths eight and sixteen, and quantify end-to-end latency and utilization.",
+      "repo_acceptance": [
+        "Verify a single native target model, exact outputs and no auxiliary draft GPU execution.",
+        "Compare three fresh runs per arm and retain parity, placement, latency and energy evidence."
+      ]
+    },
+    {
       "repo_id": "work-item-qwen-adaptive-draft-0001",
       "repo_initiative": "initiative-qwen-adaptive-draft",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Add an opt-in request policy to the pinned llama.cpp adapter and stop draft KV mirroring when native speculation regresses. Measure parity, placement, latency and energy for ordinary, fixed and adaptive Qwen decoding.",
       "repo_acceptance": [
         "Keep adaptive draft opt-in and preserve target verification.",
