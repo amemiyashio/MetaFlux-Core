@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-w4-nibble-decode",
-  "repo_initiative": "initiative-w4-nibble-decode",
-  "repo_plan_id": "plan-w4-nibble-decode",
-  "repo_plan_revision": 1112,
+  "repo_active_root_task_id": "goal-projection-plan",
+  "repo_initiative": "initiative-projection-plan",
+  "repo_plan_id": "plan-projection-plan",
+  "repo_plan_revision": 1113,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4534,7 +4534,79 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify offset-binary W4 decoding in the eight-row GPU kernel"
+    },
+    {
+      "repo_acceptance": [
+        "check:projection-plan"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "projection-plan",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+      "repo_id": "goal-projection-plan",
+      "repo_outcome": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
+        "docs/performance/2026-11-18-projection-plan.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Prepare reusable quantized projection dispatch plans"
+    },
+    {
+      "repo_acceptance": [
+        "check:projection-plan"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "projection-plan",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+      "repo_id": "task-projection-plan",
+      "repo_outcome": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-projection-plan",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
+        "docs/performance/2026-11-18-projection-plan.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Prepare reusable quantized projection dispatch plans"
     }
   ],
-  "repo_work_item": "work-item-w4-nibble-decode-0001"
+  "repo_work_item": "work-item-projection-plan-0001"
 }
