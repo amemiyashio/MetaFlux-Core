@@ -8,12 +8,20 @@ esac
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 prefix=vendor/gpu-tools
-nix build --out-link "$prefix" --impure --expr '
-  let
-    project = builtins.getFlake (toString ./.);
-    pkgs = project.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
-  in import ./vendor/gpu-tools.nix { inherit pkgs; }
-'
+mkdir -p "$prefix"/{amd,umio-yasuno,bin}
+for package in rocm-runtime rocminfo rocprofiler-sdk; do
+    entry=$package
+    if [[ $package == rocm-runtime ]]; then entry=rocr-runtime; fi
+    nix build --inputs-from . --out-link "$prefix/amd/$entry" "nixpkgs#rocmPackages.$package"
+done
+snapshot=https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1122334.e21fec321d73/nixexprs.tar.zst
+hash='sha256-i4bQ1%2BDYOg%2B08KQNJDtmhTlFnn1DYUMKGzVOfBt23mQ%3D'
+nix build --out-link "$prefix/umio-yasuno/amdgpu_top" "tarball+$snapshot?narHash=$hash#amdgpu_top"
+ln -sfnT ../amd/rocminfo/bin/rocminfo "$prefix/bin/rocminfo"
+for tool in rocprofv3 rocprofv3-avail; do
+    ln -sfnT "../amd/rocprofiler-sdk/bin/$tool" "$prefix/bin/$tool"
+done
+ln -sfnT ../umio-yasuno/amdgpu_top/bin/amdgpu_top "$prefix/bin/amdgpu_top"
 if [[ "${1:-}" == --check ]]; then
     for tool in rocminfo rocprofv3 rocprofv3-avail amdgpu_top; do
         test -x "$prefix/bin/$tool"

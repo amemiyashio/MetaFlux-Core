@@ -1,8 +1,7 @@
 # 第三方 GPU 诊断组件
 
 在仓库根目录执行 `vendor/materialize-gpu-tools --check`。Nix 将已固定版本的供应商包链接到
-`vendor/gpu-tools/`，其中 `bin/` 是可执行入口。Git 跟踪包定义和安装脚本；生成的包目录是本机的 Nix GC root。
-每个包目录都指向完整的 Nix 包输出。
+`vendor/gpu-tools/`，其中 `bin/` 是可执行入口。Git 跟踪安装脚本，各包目录分别指向完整的 Nix 包输出，并作为本机的 Nix GC root。
 
 | 包目录（相对于 `vendor/gpu-tools/`） | 用途 | 版本 |
 | --- | --- | --- |
