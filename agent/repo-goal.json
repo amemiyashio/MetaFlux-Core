@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
+  "repo_objective": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-gpu-tile16",
-    "repo_label": "W4 FFN reuse for eight concurrent rows",
-    "repo_status": "completed",
-    "repo_objective": "Retain the rejected sixteen-row trial and extend the validated W4 eight-row kernel to the same two Qwen FFN shapes at exactly M8. Screen with paired operator timings and independent arithmetic. Use an eight-sequence exact logits comparison, three matched eight-stream request pairs, a single-stream guard and matching SoC energy windows to qualify the scoped opt-in route.",
+    "repo_id": "initiative-gpu-m1-fused",
+    "repo_label": "Fused GPU activation cast at M1",
+    "repo_status": "active",
+    "repo_objective": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-gpu-tile16-0001"
+      "work-item-gpu-m1-fused-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-gpu-m1-fused-0001",
+      "repo_initiative": "initiative-gpu-m1-fused",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+      "repo_acceptance": [
+        "Run three operator pairs per shape and use a 2% median speedup with all pairs positive before full-model A/B for that shape.",
+        "Run exact serial logits, three fresh single-stream pairs, and report decode and J/token. Retain failed or rejected candidate evidence and only select demonstrably beneficial routes."
+      ]
+    },
     {
       "repo_id": "work-item-gpu-tile16-0001",
       "repo_initiative": "initiative-gpu-tile16",

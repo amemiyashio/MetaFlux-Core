@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-gpu-tile16",
-  "repo_initiative": "initiative-gpu-tile16",
-  "repo_plan_id": "plan-gpu-tile16",
-  "repo_plan_revision": 900,
+  "repo_active_root_task_id": "goal-gpu-m1-fused",
+  "repo_initiative": "initiative-gpu-m1-fused",
+  "repo_plan_id": "plan-gpu-m1-fused",
+  "repo_plan_revision": 901,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3264,7 +3264,85 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate FFN reuse and qualify the M8 route"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-m1-fused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/m1_fused.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-m1-fused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+      "repo_id": "goal-gpu-m1-fused",
+      "repo_outcome": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "benchmark/gpu_weight_cache/m1_fused.py",
+        "docs/performance/2026-11-18-gpu-m1-fused.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Evaluate a fused cast for M1 W4 FFN"
+    },
+    {
+      "repo_acceptance": [
+        "check:gpu-m1-fused"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/m1_fused.py",
+            "--verify"
+          ],
+          "repo_id": "gpu-m1-fused",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+      "repo_id": "task-gpu-m1-fused",
+      "repo_outcome": "Evaluate a single-row W4 FFN kernel that prepares F16 activations in workgroup LDS and avoids a separate cast dispatch. Preserve shape, rounding and split-K order. Use paired operator timing with independent parity and compare real single-stream Qwen decode, exact serial logits and SoC energy for locally qualified shapes.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-gpu-m1-fused",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "benchmark/gpu_weight_cache/m1_fused.py",
+        "docs/performance/2026-11-18-gpu-m1-fused.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Evaluate a fused cast for M1 W4 FFN"
     }
   ],
-  "repo_work_item": "work-item-gpu-tile16-0001"
+  "repo_work_item": "work-item-gpu-m1-fused-0001"
 }
