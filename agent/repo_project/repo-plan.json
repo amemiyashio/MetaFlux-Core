@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-w4-widths",
-  "repo_initiative": "initiative-w4-widths",
-  "repo_plan_id": "plan-w4-widths",
-  "repo_plan_revision": 1064,
+  "repo_active_root_task_id": "goal-graph-preparation",
+  "repo_initiative": "initiative-graph-preparation",
+  "repo_plan_id": "plan-graph-preparation",
+  "repo_plan_revision": 1065,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4310,7 +4310,83 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify eight-row W4 weight reuse across two decoder widths"
+    },
+    {
+      "repo_acceptance": [
+        "check:graph-preparation"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "graph-preparation",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
+      "repo_id": "goal-graph-preparation",
+      "repo_outcome": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "adapters/ggml/src",
+        "compute/targets/amd/rdna3/dispatch",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "docs/performance/2026-11-18-graph-preparation.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Reduce repeated GPU input preparation across graph nodes"
+    },
+    {
+      "repo_acceptance": [
+        "check:graph-preparation"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "graph-preparation",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
+      "repo_id": "task-graph-preparation",
+      "repo_outcome": "Measure and qualify reuse of rotary tables and converted projection inputs on native GPU graphs, retaining exact results and documenting workload-dependent throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-graph-preparation",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "adapters/ggml/src",
+        "compute/targets/amd/rdna3/dispatch",
+        "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "docs/performance/2026-11-18-graph-preparation.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Reduce repeated GPU input preparation across graph nodes"
     }
   ],
-  "repo_work_item": "work-item-w4-widths-0001"
+  "repo_work_item": "work-item-graph-preparation-0001"
 }
