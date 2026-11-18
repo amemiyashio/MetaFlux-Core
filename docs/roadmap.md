@@ -17,9 +17,19 @@ Native KFD/HSA execution is the AMD device foundation for the upper MetaFlux
 stack. Driver probes establish resource and submission cost, and the temporary
 ggml harness measures what that path delivers under real inference. The
 integrated path aims to preserve that performance by keeping repeat submission
-and completion close to the native baseline. The remaining comparison uses an
-equivalent workload through the upper stack to quantify its added cost. See the
+and completion close to the native baseline. See the
 [integration design and evidence boundaries](architecture/module-layout.md#amd-直连与上层接入).
+
+### Open issue — memfd submission wake-up
+
+On Radeon 780M, the managed CUDA AddU32 path returned from enqueue in about
+3.56 μs and reached synchronized completion in about 2.12 ms. The paired native
+worker completed in 9.35–10.58 μs. A separate syscall capture showed a 2.083 ms
+control-socket `poll` timeout immediately before an AMD completion. The memfd
+submission ring and the control socket currently use different wake mechanisms.
+Requalification should exercise a queue submission waking the daemon from idle,
+preserve control and completion handling, and rerun the same single-request
+baseline. See the [managed AMD baseline](performance/2026-11-18-amd-managed.md).
 
 ## v0.2 Compatibility Route
 
