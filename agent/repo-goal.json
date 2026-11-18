@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-projection-plan",
     "repo_label": "Prepare reusable quantized projection dispatch plans",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-projection-plan-0001",
       "repo_initiative": "initiative-projection-plan",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
       "repo_acceptance": [
         "Check complete decoder logits at eight and sixteen rows.",

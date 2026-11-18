@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-projection-plan",
   "repo_initiative": "initiative-projection-plan",
   "repo_plan_id": "plan-projection-plan",
-  "repo_plan_revision": 1118,
+  "repo_plan_revision": 1128,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4569,7 +4569,7 @@
         "execution/amd/kfd/bridge/src/bridge.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Prepare reusable quantized projection dispatch plans"
     },
@@ -4607,7 +4607,7 @@
         "execution/amd/kfd/bridge/src/bridge.c"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Prepare reusable quantized projection dispatch plans"
     }
