@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-i8-affine-width",
   "repo_initiative": "initiative-i8-affine-width",
   "repo_plan_id": "plan-i8-affine-width",
-  "repo_plan_revision": 1076,
+  "repo_plan_revision": 1085,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4418,7 +4418,8 @@
         "compute/targets/amd/rdna3/dispatch",
         "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
         "benchmark/gpu_weight_cache/verify_rows8_widths.py",
-        "docs/performance/2026-11-18-i8-affine-width.md"
+        "docs/performance/2026-11-18-i8-affine-width.md",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -4456,7 +4457,8 @@
         "compute/targets/amd/rdna3/dispatch",
         "contracts/operator/v1/include/metaflux/contracts/operator/dispatch.h",
         "benchmark/gpu_weight_cache/verify_rows8_widths.py",
-        "docs/performance/2026-11-18-i8-affine-width.md"
+        "docs/performance/2026-11-18-i8-affine-width.md",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
