@@ -32,8 +32,11 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
         subprocess.run([binaries / "metaflux_gpu_residency", model, fixture / "corpus.txt",
                         tokens or fixture / "fixed-tokens.txt", out / f"{stem}.json", "metaflux"],
                        env=env, stderr=stderr, check=True)
+    trace = log.read_text()
+    if (vocab, hidden) == (152064, 3584):
+        assert f"MF_ROUTE_AFFINE weight=output.weight m={rows} n={vocab} k={hidden}" in trace, stem
     launches = {tuple(map(int, match)) for match in re.findall(
-        r"MF_ROWS8_DISPATCH m=(\d+) n=(\d+) k=(\d+)", log.read_text())}
+        r"MF_ROWS8_DISPATCH m=(\d+) n=(\d+) k=(\d+)", trace)}
     qualified = set()
     if ffn is not None and mode == "1":
         qualified = {(rows, ffn, hidden), (rows, hidden, ffn),

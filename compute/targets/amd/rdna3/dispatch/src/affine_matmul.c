@@ -90,7 +90,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         partial_capacity=output_capacity=0; partial_va=output_va=0;
     }
     const uint32_t split=n<8192 ? 8 : (n<32768 ? 4 : 1);
-    const char *name=m==1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
+    /* The measured output projection uses scale-only weights and full eight-row tiles. */
+    const bool rows8 = (m == 8 || m == 16) && n == 152064 && k == 3584 && !d->quant_zero_address;
+    const uint32_t row_groups = rows8 ? m / 8 : (m + 3) / 4;
+    const char *name = m == 1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
+    if (rows8) name = "gemm_affine_i8_f32_m8";
     const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
     const uint64_t reduce=mf_kfd_bridge_get_kernel_object("affine_reduce");
     if (!kernel || !reduce || !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4) ||
@@ -100,7 +104,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         split>1?partial_va:output_va,d->a.device_address,d->b.device_address,
         d->quant_scale_address,d->quant_zero_address,m,n,k,split};
     bool ok=mf_queue_launch(kernel,&args,sizeof(args),((n/4+255)/256)*256,
-        m==1?1:(m+3)/4,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name));
+        row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name));
     if (ok && split>1) {
         struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={output_va,partial_va,m,n,split,0};
         ok=mf_queue_launch(reduce,&r,sizeof(r),((m*n+255)/256)*256,1,1,256,1,1,0);
