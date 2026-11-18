@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-vendor-gpu-tools",
   "repo_initiative": "initiative-vendor-gpu-tools",
   "repo_plan_id": "plan-vendor-gpu-tools",
-  "repo_plan_revision": 1004,
+  "repo_plan_revision": 1018,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3968,7 +3968,7 @@
         "toolchains/README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Provide vendor-local access to GPU diagnostic packages"
     },
@@ -4003,7 +4003,7 @@
         "toolchains/README.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Provide vendor-local access to GPU diagnostic packages"
     }
