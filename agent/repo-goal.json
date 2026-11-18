@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-i8-affine-width",
     "repo_label": "Qualify eight-row affine I8 weight reuse on the native GPU path",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-i8-affine-width-0001",
       "repo_initiative": "initiative-i8-affine-width",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Measure four- versus eight-row affine I8 projection at decoder widths 8 and 16, check complete logits and serving metrics, and retain only qualified routes.",
       "repo_acceptance": [
         "Check complete decoder logits at eight and sixteen rows.",

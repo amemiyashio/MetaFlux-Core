@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-i8-affine-width",
   "repo_initiative": "initiative-i8-affine-width",
   "repo_plan_id": "plan-i8-affine-width",
-  "repo_plan_revision": 1095,
+  "repo_plan_revision": 1101,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4421,7 +4421,7 @@
         "docs/performance/2026-11-18-i8-affine-width.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Qualify eight-row affine I8 weight reuse on the native GPU path"
     },
@@ -4459,7 +4459,7 @@
         "docs/performance/2026-11-18-i8-affine-width.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify eight-row affine I8 weight reuse on the native GPU path"
     }
