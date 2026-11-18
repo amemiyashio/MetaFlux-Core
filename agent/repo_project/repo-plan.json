@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-amd-managed-pair",
-  "repo_initiative": "initiative-amd-managed-pair",
-  "repo_plan_id": "plan-amd-managed-pair",
-  "repo_plan_revision": 942,
+  "repo_active_root_task_id": "goal-qwen-draft-cap",
+  "repo_initiative": "initiative-qwen-draft-cap",
+  "repo_plan_id": "plan-qwen-draft-cap",
+  "repo_plan_revision": 949,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3599,7 +3599,7 @@
         "docs/performance/2026-11-18-amd-managed.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure managed CUDA overhead on the AMD native path"
     },
@@ -3637,10 +3637,82 @@
         "docs/performance/2026-11-18-amd-managed.md"
       ],
       "repo_shell_profile": "default",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure managed CUDA overhead on the AMD native path"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-draft-cap"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/draft_tuning.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-draft-cap",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+      "repo_id": "goal-qwen-draft-cap",
+      "repo_outcome": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/draft_tuning.py",
+        "docs/performance/2026-11-18-gpu-draft-cap.md"
+      ],
+      "repo_shell_profile": "vulkan-runtime",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Tune Radeon 780M draft length on the direct Qwen path"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-draft-cap"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/draft_tuning.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-draft-cap",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+      "repo_id": "task-qwen-draft-cap",
+      "repo_outcome": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-qwen-draft-cap",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/draft_tuning.py",
+        "docs/performance/2026-11-18-gpu-draft-cap.md"
+      ],
+      "repo_shell_profile": "vulkan-runtime",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Tune Radeon 780M draft length on the direct Qwen path"
     }
   ],
-  "repo_work_item": "work-item-amd-managed-pair-0001"
+  "repo_work_item": "work-item-qwen-draft-cap-0001"
 }

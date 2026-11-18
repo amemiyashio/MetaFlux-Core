@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+  "repo_objective": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,21 +8,33 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-amd-managed-pair",
-    "repo_label": "Measure managed CUDA overhead on the AMD native path",
+    "repo_id": "initiative-qwen-draft-cap",
+    "repo_label": "Tune Radeon 780M draft length on the direct Qwen path",
     "repo_status": "active",
-    "repo_objective": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
+    "repo_objective": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-amd-managed-pair-0001"
+      "work-item-qwen-draft-cap-0001"
     ]
   },
   "repo_work_items": [
     {
+      "repo_id": "work-item-qwen-draft-cap-0001",
+      "repo_initiative": "initiative-qwen-draft-cap",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+      "repo_acceptance": [
+        "Three counterbalanced fresh processes per draft cap compare exact token IDs and text to the previous frozen ordinary decode.",
+        "Confirm physical 780M Vulkan draft and MetaFlux target placement at all caps.",
+        "Retain paired decode/request and SoC energy metrics including slower or non-identical candidates."
+      ]
+    },
+    {
       "repo_id": "work-item-amd-managed-pair-0001",
       "repo_initiative": "initiative-amd-managed-pair",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Compare native AMD ExecutionRoute against managed CUDA through metafluxd for the same checked AddU32 workload. Record paired synchronous completion latency and CUDA enqueue latency, retain explicit per-request AMD placement and identify the effect of execution tracing.",
       "repo_acceptance": [
         "Three counterbalanced process pairs at both shapes check exact output and guard elements.",
