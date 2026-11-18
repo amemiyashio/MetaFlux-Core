@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-managed-ring-wake",
     "repo_label": "Wake hot managed AMD submissions on the memfd ring",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-managed-ring-wake-0001",
       "repo_initiative": "initiative-managed-ring-wake",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
       "repo_acceptance": [
         "Verify all AMD completions and keep hot managed paired overhead below 1 ms for both shapes.",
