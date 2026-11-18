@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-projection-plan",
   "repo_initiative": "initiative-projection-plan",
   "repo_plan_id": "plan-projection-plan",
-  "repo_plan_revision": 1113,
+  "repo_plan_revision": 1118,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4564,7 +4564,9 @@
       "repo_scope": [
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
         "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
-        "docs/performance/2026-11-18-projection-plan.md"
+        "docs/performance/2026-11-18-projection-plan.md",
+        "execution/amd/kfd/bridge/include/kfd_driver_bridge.h",
+        "execution/amd/kfd/bridge/src/bridge.c"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
@@ -4600,7 +4602,9 @@
       "repo_scope": [
         "compute/targets/amd/rdna3/dispatch/src/matmul.c",
         "compute/targets/amd/rdna3/dispatch/tests/dispatch_test.c",
-        "docs/performance/2026-11-18-projection-plan.md"
+        "docs/performance/2026-11-18-projection-plan.md",
+        "execution/amd/kfd/bridge/include/kfd_driver_bridge.h",
+        "execution/amd/kfd/bridge/src/bridge.c"
       ],
       "repo_shell_profile": "rocm",
       "repo_status": "ready",
