@@ -9,6 +9,11 @@ if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION AND
   target_link_libraries(metaflux_amd_upper_pair PRIVATE
     MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::CompilerPtx
     MetaFlux::ComputeAmdRdna3Worker MetaFlux::ExecutionAmdKfd)
+  if(TARGET metaflux_adapter_cuda_driver AND EXISTS "${METAFLUX_NVIDIA_HEADER_DIR}/cuda.h")
+    target_compile_definitions(metaflux_amd_upper_pair PRIVATE METAFLUX_AMD_UPPER_MANAGED=1)
+    target_include_directories(metaflux_amd_upper_pair SYSTEM PRIVATE "${METAFLUX_NVIDIA_HEADER_DIR}")
+    target_link_libraries(metaflux_amd_upper_pair PRIVATE metaflux_adapter_cuda_driver)
+  endif()
   metaflux_configure_target(metaflux_amd_upper_pair CXX)
 endif()
 
