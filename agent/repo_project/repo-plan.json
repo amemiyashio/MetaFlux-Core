@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-qwen-energy-report",
-  "repo_initiative": "initiative-qwen-energy-report",
-  "repo_plan_id": "plan-qwen-energy-report",
-  "repo_plan_revision": 1025,
+  "repo_active_root_task_id": "goal-managed-ring-wake",
+  "repo_initiative": "initiative-managed-ring-wake",
+  "repo_plan_id": "plan-managed-ring-wake",
+  "repo_plan_revision": 1026,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4082,7 +4082,83 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Document and reproduce native Qwen serving efficiency"
+    },
+    {
+      "repo_acceptance": [
+        "check:managed-ring-wake"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import json,subprocess,sys\np=subprocess.run([sys.executable,\"-B\",\"benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py\",\"--check-managed\"],stdout=subprocess.PIPE,text=True)\nprint(p.stdout,end=\"\")\np.check_returncode()\ne=json.loads(p.stdout.splitlines()[-1])[\"repo_metadata\"][\"benchmark\"]\nassert e[\"traced_amd_completions\"]==[10752]*3\nassert all(e[\"steady\"][\"trace_0\"][s][\"wall\"][\"paired_delta_ns\"]<1000000 for s in (\"63\",\"4095\"))"
+          ],
+          "repo_id": "managed-ring-wake",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+      "repo_id": "goal-managed-ring-wake",
+      "repo_outcome": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+      "repo_owner": "project",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "docs/roadmap.md",
+        "services/metafluxd/src/server.cpp",
+        "docs/performance/2026-11-18-amd-managed.md",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Wake hot managed AMD submissions on the memfd ring"
+    },
+    {
+      "repo_acceptance": [
+        "check:managed-ring-wake"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "-c",
+            "import json,subprocess,sys\np=subprocess.run([sys.executable,\"-B\",\"benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py\",\"--check-managed\"],stdout=subprocess.PIPE,text=True)\nprint(p.stdout,end=\"\")\np.check_returncode()\ne=json.loads(p.stdout.splitlines()[-1])[\"repo_metadata\"][\"benchmark\"]\nassert e[\"traced_amd_completions\"]==[10752]*3\nassert all(e[\"steady\"][\"trace_0\"][s][\"wall\"][\"paired_delta_ns\"]<1000000 for s in (\"63\",\"4095\"))"
+          ],
+          "repo_id": "managed-ring-wake",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+      "repo_id": "task-managed-ring-wake",
+      "repo_outcome": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+      "repo_owner": "project",
+      "repo_parent_task_id": "goal-managed-ring-wake",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "docs/roadmap.md",
+        "services/metafluxd/src/server.cpp",
+        "docs/performance/2026-11-18-amd-managed.md",
+        "docs/performance/2026-11-18-qwen-history-width.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Wake hot managed AMD submissions on the memfd ring"
     }
   ],
-  "repo_work_item": "work-item-qwen-energy-report-0001"
+  "repo_work_item": "work-item-managed-ring-wake-0001"
 }

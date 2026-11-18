@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+  "repo_objective": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-energy-report",
-    "repo_label": "Document and reproduce native Qwen serving efficiency",
-    "repo_status": "completed",
-    "repo_objective": "Publish the verified 8/16-request serving and profiling comparison, including power scope and external reference workloads.",
+    "repo_id": "initiative-managed-ring-wake",
+    "repo_label": "Wake hot managed AMD submissions on the memfd ring",
+    "repo_status": "active",
+    "repo_objective": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-energy-report-0001"
+      "work-item-managed-ring-wake-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-managed-ring-wake-0001",
+      "repo_initiative": "initiative-managed-ring-wake",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Reduce hot synchronous CUDA-to-AMD overhead below 1 ms for both reference shapes, preserve verified device completion, and document native Qwen comparisons.",
+      "repo_acceptance": [
+        "Verify all AMD completions and keep hot managed paired overhead below 1 ms for both shapes.",
+        "Record paired native Qwen serving experiments and the tested throughput and timing limits."
+      ]
+    },
     {
       "repo_id": "work-item-qwen-energy-report-0001",
       "repo_initiative": "initiative-qwen-energy-report",
