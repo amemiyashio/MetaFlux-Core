@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-managed-ring-wake",
   "repo_initiative": "initiative-managed-ring-wake",
   "repo_plan_id": "plan-managed-ring-wake",
-  "repo_plan_revision": 1026,
+  "repo_plan_revision": 1031,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4116,7 +4116,7 @@
         "docs/performance/2026-11-18-amd-managed.md",
         "docs/performance/2026-11-18-qwen-history-width.md"
       ],
-      "repo_shell_profile": "rocm",
+      "repo_shell_profile": "default",
       "repo_status": "ready",
       "repo_task_kind": "coordination",
       "repo_title": "Wake hot managed AMD submissions on the memfd ring"
@@ -4154,7 +4154,7 @@
         "docs/performance/2026-11-18-amd-managed.md",
         "docs/performance/2026-11-18-qwen-history-width.md"
       ],
-      "repo_shell_profile": "rocm",
+      "repo_shell_profile": "default",
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Wake hot managed AMD submissions on the memfd ring"
