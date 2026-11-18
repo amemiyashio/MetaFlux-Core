@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-qwen-energy-report",
   "repo_initiative": "initiative-qwen-energy-report",
   "repo_plan_id": "plan-qwen-energy-report",
-  "repo_plan_revision": 1019,
+  "repo_plan_revision": 1025,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4041,7 +4041,7 @@
         "benchmark/gpu_weight_cache/compare_serving.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Document and reproduce native Qwen serving efficiency"
     },
@@ -4079,7 +4079,7 @@
         "benchmark/gpu_weight_cache/compare_serving.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Document and reproduce native Qwen serving efficiency"
     }
