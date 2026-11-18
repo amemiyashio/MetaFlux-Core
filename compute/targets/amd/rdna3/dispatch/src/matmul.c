@@ -237,11 +237,12 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     /* M16-31 would fill a 128-row WMMA tile mostly with padding. Reuse the
      * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
     const bool shared_rows = weight->w4 && m > 1U && m < 32U;
-    // Narrow experiment for the two Qwen FFN projection shapes at decode M16.
-    const bool rows8_shape = m == 16U &&
+    // Narrow experiment for complete eight-row groups in Qwen FFN projections.
+    const bool rows8_shape = (m == 8U || m == 16U) &&
         ((n == 18944U && k == 3584U) || (n == 3584U && k == 18944U));
     const char *rows8_mode = shared_rows && rows8_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
-    const bool rows8 = rows8_mode && strcmp(rows8_mode, "1") == 0;
+    const bool rows8 = rows8_mode &&
+        (strcmp(rows8_mode, "1") == 0 || (m == 16U && strcmp(rows8_mode, "m16") == 0));
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const uint32_t tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const uint32_t split_k = batched ? 1U : mf_choose_split_k(n, k);
