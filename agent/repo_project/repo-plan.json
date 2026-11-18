@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-gpu-cache",
   "repo_initiative": "initiative-gpu-cache",
   "repo_plan_id": "plan-gpu-cache",
-  "repo_plan_revision": 867,
+  "repo_plan_revision": 877,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3073,7 +3073,7 @@
         "docs/performance/2026-11-10-gpu-weight-cache.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Evaluate GPU hardware-cache and weight reuse"
     },
@@ -3109,7 +3109,7 @@
         "docs/performance/2026-11-10-gpu-weight-cache.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Evaluate GPU hardware-cache and weight reuse"
     }
