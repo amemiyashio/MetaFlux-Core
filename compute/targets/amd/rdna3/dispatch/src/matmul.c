@@ -219,6 +219,13 @@ static void bind_scratch_generation(uint64_t generation) {
 }
 
 bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matmul_result *result) {
+    return mf_compute_matmul_prepared(request,result,0);
+}
+
+bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_compute_matmul_result *result,
+                                uint64_t version) {
+    static _Thread_local uint64_t saved_version, saved_generation, saved_source;
+    static _Thread_local uint32_t saved_m, saved_k;
     if (!request || !result || !request->weight || !request->m || !request->activation_va ||
         !request->output_va || !request->output_cpu) return false;
     const mf_compute_weight *weight = request->weight;
@@ -265,10 +272,15 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     const uint64_t reduce = split_k > 1U ? mf_kfd_bridge_get_kernel_object("split_k_reduce") : 0;
     const uint32_t kernel_lds = mf_kfd_bridge_get_kernel_group_segment_size(kernel_name);
     const uint32_t reduce_lds = split_k > 1U ? mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce") : 0;
+    const size_t activation_bytes = (size_t)tiled_m * k * sizeof(uint16_t);
+    const bool reuse = g_a_capacity >= activation_bytes && version && version == saved_version &&
+                       generation == saved_generation &&
+                       request->activation_va == saved_source && m == saved_m && k == saved_k;
+    saved_version = 0;
     /* Resolve kernels and allocate all resources before the first dispatch. */
     if ((!fused_cast && !cast) || !kernel || (split_k > 1U && !reduce) ||
         (!fused_cast && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
-                                         (size_t)tiled_m * k * sizeof(uint16_t))) ||
+                                         activation_bytes)) ||
         ((batched || shared_rows) && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
                                                        (size_t)tiled_m * n * sizeof(float))) ||
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
@@ -280,7 +292,7 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; };
     struct mf_cast_args cast_args = {g_a_va, request->activation_va, m * k, 0};
     const uint32_t cast_groups = (m * k + 1023U) / 1024U;
-    bool ok = fused_cast || mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+    bool ok = fused_cast || reuse || mf_queue_launch(cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
                                             1U, 1U, 256U, 1U, 1U, 0U);
     if (ok && batched) {
         struct mf_wmma_args args = {g_c_va,
@@ -341,6 +353,10 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
         const uint64_t copy_started = mf_repo_measurement_start();
         memcpy(request->output_cpu, g_c_cpu, (size_t)m * n * sizeof(float));
         mf_repo_measurement_transfer(copy_started);
+    }
+    if (!fused_cast && version) {
+        saved_version=version; saved_generation=generation; saved_source=request->activation_va;
+        saved_m=m; saved_k=k;
     }
     result->batched = batched;
     /* Historical field name: host elapsed time, including cast and final wait. */

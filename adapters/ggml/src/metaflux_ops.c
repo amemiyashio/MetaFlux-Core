@@ -127,7 +127,7 @@ static bool mf_rope_shape(const struct ggml_tensor * node, uint32_t * rows, uint
 
 /* The table the reference's own rotation uses: theta starts at the position and is
  * multiplied by freq_base^(-2/n_dims) after every pair. */
-static bool mf_rope_dispatch(struct ggml_tensor * node) {
+static bool mf_rope_dispatch(struct ggml_tensor * node, uint64_t version) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
     if (!mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor)) {
@@ -151,6 +151,10 @@ static bool mf_rope_dispatch(struct ggml_tensor * node) {
     request.freq_base=freq_base; request.freq_scale=freq_scale; request.attn_factor=attn_factor;
     if (mf_gpu_compute_enabled() && !mf_tensor_address(node->src[1],&request.positions_va)) return false;
     if (!mf_tensor_address(node,&request.dst) || !mf_tensor_address(x,&request.src)) return false;
+    if (version) {
+        const mf_compute_versioned_rope prepared={request,version};
+        return mf_adapter_compute(MF_COMPUTE_ROPE,&prepared,sizeof(prepared),NULL,0);
+    }
     return mf_adapter_compute(MF_COMPUTE_ROPE,&request,sizeof(request),NULL,0);
 }
 
@@ -359,7 +363,7 @@ static bool mf_kv_rows_dispatch(struct ggml_tensor *node) {
         !mf_tensor_address(node->src[1],&r.indices)) return false;
     return mf_adapter_compute(MF_COMPUTE_DIRECT_KV,&r,sizeof(r),NULL,0);
 }
-static bool mf_meta_op(const struct ggml_tensor * node) {
+bool mf_meta_op(const struct ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -474,6 +478,10 @@ bool mf_ops_supported(const struct ggml_tensor * node) {
 }
 
 bool mf_ops_dispatch(struct ggml_tensor * node) {
-    return mf_meta_dispatch(node) || mf_kv_rows_dispatch(node) || mf_rope_dispatch(node) || mf_glu_dispatch(node) ||
+    return mf_ops_dispatch_versioned(node,0);
+}
+
+bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version) {
+    return mf_meta_dispatch(node) || mf_kv_rows_dispatch(node) || mf_rope_dispatch(node,version) || mf_glu_dispatch(node) ||
            mf_attn_dispatch(node);
 }

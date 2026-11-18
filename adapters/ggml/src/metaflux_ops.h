@@ -11,9 +11,11 @@
 #include <stdbool.h>
 
 /* Whether the node is one of the families this backend executes. */
+bool mf_meta_op(const struct ggml_tensor *node);
 bool mf_ops_supported(const struct ggml_tensor * node);
 
 /* Executes the node, returning false if it could not be dispatched. */
 bool mf_ops_dispatch(struct ggml_tensor * node);
+bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version);
 
 #endif /* METAFLUX_LLAMA_OPS_H */
