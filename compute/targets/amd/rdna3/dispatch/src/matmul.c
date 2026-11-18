@@ -240,7 +240,11 @@ bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matm
     // Narrow experiment for complete eight-row groups in Qwen FFN projections.
     const bool gate_up = n == 18944U && k == 3584U;
     const bool down = n == 3584U && k == 18944U;
-    const bool rows8_shape = (m == 8U || m == 16U) && (gate_up || down);
+    const bool small_ffn = (n == 8960U && k == 1536U) || (n == 1536U && k == 8960U);
+    const bool attention_projection = (k == 3584U && (n == k || n == 512U)) ||
+                                      (k == 1536U && (n == k || n == 256U));
+    const bool rows8_shape = (m == 8U || m == 16U) &&
+                             (gate_up || down || small_ffn || attention_projection);
     const char *rows8_mode = shared_rows && rows8_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
     const bool rows8 = rows8_mode &&
         (strcmp(rows8_mode, "1") == 0 || (m == 16U && strcmp(rows8_mode, "m16") == 0));
