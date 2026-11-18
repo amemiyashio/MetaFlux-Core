@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+  "repo_objective": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,28 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-qwen-draft-cap",
-    "repo_label": "Tune Radeon 780M draft length on the direct Qwen path",
+    "repo_id": "initiative-qwen-native-draft",
+    "repo_label": "Measure native KFD target and draft execution for Qwen",
     "repo_status": "active",
-    "repo_objective": "Measure Qwen2.5-7B MetaFlux direct generation with maximum Vulkan draft lengths 7, 15 and 31 at a fixed confidence threshold on the frozen client and GPU module. Compare counterbalanced fresh processes, exact ordinary-decode token and text parity, request throughput and SoC energy.",
+    "repo_objective": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-qwen-draft-cap-0001"
+      "work-item-qwen-native-draft-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-qwen-native-draft-0001",
+      "repo_initiative": "initiative-qwen-native-draft",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_acceptance": [
+        "Verify a frozen client without a Vulkan plugin and explicit MetaFlux0 placement for native drafts.",
+        "Retain a 0.5B routing audit and three fresh 1.5B/ordinary pairs for exact token and text comparison.",
+        "Cover throughput including prefill, SoC energy and target/draft compute evidence."
+      ]
+    },
     {
       "repo_id": "work-item-qwen-draft-cap-0001",
       "repo_initiative": "initiative-qwen-draft-cap",

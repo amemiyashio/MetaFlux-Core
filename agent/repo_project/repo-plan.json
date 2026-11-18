@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-qwen-draft-cap",
-  "repo_initiative": "initiative-qwen-draft-cap",
-  "repo_plan_id": "plan-qwen-draft-cap",
-  "repo_plan_revision": 949,
+  "repo_active_root_task_id": "goal-qwen-native-draft",
+  "repo_initiative": "initiative-qwen-native-draft",
+  "repo_plan_id": "plan-qwen-native-draft",
+  "repo_plan_revision": 954,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -3712,7 +3712,79 @@
       "repo_status": "ready",
       "repo_task_kind": "execution",
       "repo_title": "Tune Radeon 780M draft length on the direct Qwen path"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-native-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/native_draft.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-native-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_id": "goal-qwen-native-draft",
+      "repo_outcome": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/native_draft.py",
+        "docs/performance/2026-11-18-gpu-native-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure native KFD target and draft execution for Qwen"
+    },
+    {
+      "repo_acceptance": [
+        "check:qwen-native-draft"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/native_draft.py",
+            "--verify"
+          ],
+          "repo_id": "qwen-native-draft",
+          "repo_optional": false,
+          "repo_timeout_seconds": 300
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_id": "task-qwen-native-draft",
+      "repo_outcome": "Measure frozen Qwen2.5-7B direct generation and native MetaFlux drafts without the Vulkan backend. Trace the existing 0.5B geometry boundary, qualify the aligned 1.5B candidate, and compare three fresh ordinary/native-draft pairs for token parity, throughput, placement and SoC energy.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-qwen-native-draft",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "performance",
+      "repo_scope": [
+        "benchmark/gpu_weight_cache/native_draft.py",
+        "docs/performance/2026-11-18-gpu-native-draft.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure native KFD target and draft execution for Qwen"
     }
   ],
-  "repo_work_item": "work-item-qwen-draft-cap-0001"
+  "repo_work_item": "work-item-qwen-native-draft-0001"
 }
