@@ -70,7 +70,14 @@ not established by loader fixtures. See the
 
 ## Direct-path full-model measurements
 
-In the 2026-11-18 Qwen2.5-7B-Instruct Q4_K_M serving test, the Radeon 780M
+On Radeon 780M, Qwen2.5-7B-Instruct Q4_K_M reached **53.50 output tokens/s
+at eight concurrent requests and 55.26 at sixteen** with wave-lane attention
+enabled. All six matched runs gained throughput. The median paired gains were
+1.45% and 1.64%, respectively, for 40-token prompts and 128-token responses.
+See the [adapter instructions](adapters/ggml/README.md#enable-wave-lane-attention-on-radeon-780m)
+and the [paired measurements](docs/performance/2026-11-18-qwen-history-width.md#gfx1103-注意力的-wave-内归约).
+
+In the earlier 2026-11-18 energy comparison on the same model, the Radeon 780M
 delivered **53.01 output tokens/s at 0.905 tokens/J** across eight simultaneous
 requests. At sixteen requests, throughput reached 53.66 tokens/s and median
 time to first content rose from 2.65 to 4.93 seconds. Energy uses the SoC power

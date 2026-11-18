@@ -75,6 +75,26 @@ uses `MF_METAFLUX_GPU_COMPUTE=1`, `MF_METAFLUX_WEIGHTS=w4`,
 These settings describe that tested recipe, not a universal default.
 The report binds the model, client, module hashes, prompts and output checks.
 
+### Enable wave-lane attention on Radeon 780M
+
+Set `MF_METAFLUX_ATTN_WAVE8=1` in the server environment. The gfx1103 kernel
+sums eight partial scores per key within a wave. Dispatch selects it for
+attention operations with up to 2,048 KV positions. Longer operations use the
+standard kernel. Leave the variable unset or set it to `0` to use the standard
+kernel throughout.
+
+From the repository root, this starts the native Qwen server with sixteen
+slots sharing a 4,096-token context. Pass the first shard of the model to the
+launcher and keep both GGUF shards in the same directory.
+
+```sh
+python3 -B agent/repo_entry/repo_write_hook.py -- \
+  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+  env MF_METAFLUX_ATTN_WAVE8=1 bash adapters/ggml/serve-qwen-history.sh \
+  benchmark/models/qwen2.5-7b/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf \
+  -np 16 -c 4096
+```
+
 ## Validation and remaining work
 
 Tests and evidence have distinct purposes:
@@ -92,9 +112,11 @@ Run formal checks through Harness `run --repo-execute` or parent `settle`;
 these bind the live task, pinned environment and evidence. Development checks
 do not replace those acceptance records.
 
-The delivered short-context workload reaches about 15.29 token/s single-stream
-and 50.33 token/s aggregate at sixteen requests on Radeon 780M. GPU busy near
-93% does not prove maximum useful throughput. Long contexts, broader models,
-asynchronous scheduling and the retained single-stream >50 token/s goal each
-need their own numerical and end-to-end evidence. The latest report preserves
-the failed v1 baseline, attention repair and qualified v2 measurements.
+The November 10 W4 study measured 15.29 token/s single-stream and 50.33
+token/s aggregate at sixteen requests on Radeon 780M. The November 18
+wave-lane attention test reached 55.26 aggregate output tokens/s at sixteen
+requests. All 144 scored responses across the eight- and sixteen-request runs
+matched the reference tokens and text. Long contexts, broader models,
+asynchronous scheduling and the single-stream target above 50 token/s each
+require their own measurements. See the [W4 study](../../docs/performance/2026-11-10-gpu-midsize.md)
+and the [attention results](../../docs/performance/2026-11-18-qwen-history-width.md#gfx1103-注意力的-wave-内归约).
