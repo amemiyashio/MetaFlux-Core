@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-i8-decode-study",
   "repo_initiative": "initiative-i8-decode-study",
   "repo_plan_id": "plan-i8-decode-study",
-  "repo_plan_revision": 1176,
+  "repo_plan_revision": 1181,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -5010,7 +5010,7 @@
             "python3",
             "-B",
             "benchmark/gpu_weight_cache/verify_rows8_widths.py",
-            "--w4-small-rows"
+            "--i8-split-rows"
           ],
           "repo_id": "i8-decode-study",
           "repo_optional": false,
@@ -5020,7 +5020,7 @@
       "repo_depends_on": [],
       "repo_description": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
       "repo_id": "goal-i8-decode-study",
-      "repo_outcome": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_outcome": "Attribute the I8 affine hot path and verify width-dependent split-K reuse only where numerical, device and serving results qualify it.",
       "repo_owner": "compute",
       "repo_parent_task_id": null,
       "repo_priority": 100,
@@ -5049,7 +5049,7 @@
             "python3",
             "-B",
             "benchmark/gpu_weight_cache/verify_rows8_widths.py",
-            "--w4-small-rows"
+            "--i8-split-rows"
           ],
           "repo_id": "i8-decode-study",
           "repo_optional": false,
@@ -5059,7 +5059,7 @@
       "repo_depends_on": [],
       "repo_description": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
       "repo_id": "task-i8-decode-study",
-      "repo_outcome": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_outcome": "Attribute the I8 affine hot path and verify width-dependent split-K reuse only where numerical, device and serving results qualify it.",
       "repo_owner": "compute",
       "repo_parent_task_id": "goal-i8-decode-study",
       "repo_priority": 100,
