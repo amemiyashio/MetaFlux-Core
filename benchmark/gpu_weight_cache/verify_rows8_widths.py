@@ -15,7 +15,7 @@ from native_draft import paths
 
 
 def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, kv, vocab,
-               *, graph_mode="both", tokens=None, final_rows=None, prefill64=False):
+               *, graph_mode="both", tokens=None, final_rows=None, prefill64=False, split_affine=False):
     stem = f"{hidden}-{rows}-{mode}-{graph_mode}"
     active_rows = rows if final_rows is None else final_rows
     if final_rows is not None:
@@ -43,6 +43,9 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
                         tokens or fixture / "fixed-tokens.txt", out / f"{stem}.json", "metaflux"],
                        env=env, stderr=stderr, check=True)
     trace = log.read_text()
+    if split_affine:
+        for op, n, k in (("ffn_gate", ffn, hidden), ("ffn_down", hidden, ffn)):
+            assert f"MF_ROUTE_AFFINE weight=blk.0.{op}.weight m={active_rows} n={n} k={k}" in trace, stem
     if prefill64:
         for n, k in ((ffn, hidden), (hidden, ffn)):
             assert f"MF_ROUTE_DISPATCH w4=1 m=64 n={n} k={k}" in trace, stem
@@ -84,6 +87,8 @@ def main():
                         help="also compare five, six and seven live W4 rows against four-row dispatch")
     parser.add_argument("--i8-output-tail", action="store_true",
                         help="check the 7B output projection at five to eight rows against frozen logits")
+    parser.add_argument("--i8-split-rows", action="store_true",
+                        help="check split affine projections and small-row controls on both model sizes")
     parser.add_argument("--w4-small-rows", action="store_true",
                         help="compare two to four active rows with the frozen eight-row decoder output")
     parser.add_argument("--w4-prefill64", action="store_true",
@@ -121,6 +126,18 @@ def main():
     observations = {}
     with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.i8_split_rows:
+            for model, hidden, ffn, kv, vocab, expected in models:
+                args = (binaries, fixture, client, model, out, 8, "1", hidden, ffn, kv, vocab)
+                full, digest = check_mode(*args, split_affine=True)
+                assert digest == expected, model.name
+                observations[f"{hidden}-8"] = digest
+                for rows in range(2, 8):
+                    data, digest = check_mode(*args, final_rows=rows, split_affine=True)
+                    assert data == full[:rows * vocab * 4], (model.name, rows)
+                    observations[f"{hidden}-{rows}"] = digest
+            print(json.dumps({"repo_metadata": {"i8_split_rows": observations}}))
+            return
         if options.w4_prefill64:
             for model, hidden, ffn, kv, vocab, expected in models:
                 for width in (64, 128):

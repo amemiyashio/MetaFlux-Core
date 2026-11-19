@@ -92,13 +92,16 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     const uint32_t split=n<8192 ? 8 : (n<32768 ? 4 : 1);
     /* The measured output projection uses scale-only weights and full eight-row tiles. */
     const bool rows8 = (m == 8 || m == 16) && n == 152064 && k == 3584 && !d->quant_zero_address;
-    // Large scale-only projections use one row group for the whole tail.
-    const bool tail = m >= 5 && m <= 7 && split == 1 && !d->quant_zero_address;
+    /* Within each K partition, one row group can share decoded weights across
+     * every live row. The reducer still consumes [row][split][column]. */
+    const bool tail = m >= 5 && m <= 8 &&
+        (split > 1 || (m < 8 && !d->quant_zero_address));
     const uint32_t row_groups = tail ? 1 : (rows8 ? m / 8 : (m + 3) / 4);
     const char *name = m == 1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
     if (tail) {
         static const char *const kernels[] = {
-            "gemm_affine_i8_f32_m5", "gemm_affine_i8_f32_m6", "gemm_affine_i8_f32_m7"
+            "gemm_affine_i8_f32_m5", "gemm_affine_i8_f32_m6",
+            "gemm_affine_i8_f32_m7", "gemm_affine_i8_f32_m8"
         };
         name = kernels[m - 5];
     } else if (rows8) name = "gemm_affine_i8_f32_m8";
