@@ -70,6 +70,8 @@ def main():
                         help="also check the pinned TinyLlama Q4_K_M model and its tokenized corpus")
     parser.add_argument("--tail-rows", action="store_true",
                         help="also compare five, six and seven live W4 rows against four-row dispatch")
+    parser.add_argument("--i8-output-tail", action="store_true",
+                        help="check the 7B output projection at five to eight rows against frozen logits")
     options = parser.parse_args()
     common = subprocess.check_output(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
@@ -103,6 +105,21 @@ def main():
     observations = {}
     with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.i8_output_tail:
+            model, hidden, ffn, kv, vocab, expected8 = models[1]
+            frozen = {
+                5: "6d6816198495c05ce5503528c91bcf1e5da1012ba12521558a9274527a96370b",
+                6: "2c0bdd7849bfe5fcab5444d8375c756383ddcd8fb667e0014eadba02a7041e62",
+                7: "25f07687da080e56f196ff3309e213a6a7576f7d41313642685e0c25de2e5707",
+                8: expected8,
+            }
+            for active, expected in frozen.items():
+                data, digest = check_mode(binaries, fixture, client, model, out, 8, "1",
+                                          hidden, ffn, kv, vocab, final_rows=active)
+                assert digest == expected, (model.name, active, digest)
+                observations[active] = dict(logits=len(data) // 4, sha256=digest)
+            print(json.dumps({"repo_metadata": {"i8_output_tail": observations}}))
+            return
         for model, hidden, ffn, kv, vocab, expected in models:
             for rows in (8, 16):
                 params = (hidden, ffn, kv, vocab)
