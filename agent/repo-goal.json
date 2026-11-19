@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+  "repo_objective": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-w4-tail-reuse",
-    "repo_label": "Reuse packed W4 weights across five to seven active rows",
-    "repo_status": "completed",
-    "repo_objective": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+    "repo_id": "initiative-i8-output-tail",
+    "repo_label": "Reuse large scale-only I8 output projections across five to seven rows",
+    "repo_status": "active",
+    "repo_objective": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-w4-tail-reuse-0001"
+      "work-item-i8-output-tail-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-i8-output-tail-0001",
+      "repo_initiative": "initiative-i8-output-tail",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
+      "repo_acceptance": [
+        "Verify full decoder output for M=5,6,7 against baseline and complete tile controls.",
+        "Compare paired real variable-length completions, route coverage and exact output; retain production changes only for qualified reuse."
+      ]
+    },
     {
       "repo_id": "work-item-w4-tail-reuse-0001",
       "repo_initiative": "initiative-w4-tail-reuse",

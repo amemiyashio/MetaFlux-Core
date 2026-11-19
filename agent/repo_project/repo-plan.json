@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-w4-tail-reuse",
-  "repo_initiative": "initiative-w4-tail-reuse",
-  "repo_plan_id": "plan-w4-tail-reuse",
-  "repo_plan_revision": 1150,
+  "repo_active_root_task_id": "goal-i8-output-tail",
+  "repo_initiative": "initiative-i8-output-tail",
+  "repo_plan_id": "plan-i8-output-tail",
+  "repo_plan_revision": 1151,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4762,7 +4762,85 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reuse packed W4 weights across five to seven active rows"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-output-tail"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--i8-output-tail"
+          ],
+          "repo_id": "i8-output-tail",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
+      "repo_id": "goal-i8-output-tail",
+      "repo_outcome": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-i8-output-tail.md",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Reuse large scale-only I8 output projections across five to seven rows"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-output-tail"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--i8-output-tail"
+          ],
+          "repo_id": "i8-output-tail",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
+      "repo_id": "task-i8-output-tail",
+      "repo_outcome": "Qualify exact-width GPU I8 output-head tiles on staggered inference, using complete logits, hardware timestamps and paired fixed-length and mixed-length serving.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-i8-output-tail",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-i8-output-tail.md",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Reuse large scale-only I8 output projections across five to seven rows"
     }
   ],
-  "repo_work_item": "work-item-w4-tail-reuse-0001"
+  "repo_work_item": "work-item-i8-output-tail-0001"
 }
