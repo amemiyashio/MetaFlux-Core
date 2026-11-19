@@ -3856,25 +3856,23 @@ void gemv_w4a16_rows4(
         *(__global float4 *)(out+((ulong)split*m+row+r)*n+col)=acc[r];
 }
 
-// The M16 FFN experiment gives each packed load eight output rows. The
-// dispatcher admits only complete eight-row groups, with N divisible by 128.
-// Keep the rows4 accumulation and partial layout to compare exact outputs.
-__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void gemv_w4a16_rows8(
-    __global float *out, __global const short *a,
+// Each entry point supplies a constant width so unused rows need no loads,
+// accumulators or stores. Keep partials tightly packed as [split][row][column].
+static inline __attribute__((always_inline))
+void gemv_w4a16_row_tile(__global float *out, __global const short *a,
     __global const uint *packed, __global const short *scales,
-    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    uint n, uint k, uint splits, uint group_size, uint m, uint tile_rows) {
     const uint col = (__builtin_amdgcn_workgroup_id_x() * 256U +
                       __builtin_amdgcn_workitem_id_x()) * 4U;
     const uint split = __builtin_amdgcn_workgroup_id_y();
-    const uint row = __builtin_amdgcn_workgroup_id_z() * 8U;
-    if (col >= n || row + 8U > m) return;
+    const uint row = __builtin_amdgcn_workgroup_id_z() * tile_rows;
+    if (col >= n || row + tile_rows > m) return;
 
     const uint span = (k + splits - 1U) / splits;
     const uint end = min(k, (split + 1U) * span);
     float4 accumulators[8];
     #pragma unroll
-    for (uint r = 0; r < 8; ++r) accumulators[r] = (float4)(0);
+    for (uint r = 0; r < tile_rows; ++r) accumulators[r] = (float4)(0);
     for (uint group = split * span; group < end; group += group_size) {
         const uint group_end = min(group + group_size, end);
         float4 scale = (float4)(1);
@@ -3885,21 +3883,21 @@ void gemv_w4a16_rows8(
         }
         float4 sums[8];
         #pragma unroll
-        for (uint r = 0; r < 8; ++r) sums[r] = (float4)(0);
+        for (uint r = 0; r < tile_rows; ++r) sums[r] = (float4)(0);
         for (uint base = group; base < group_end; base += 8U) {
             const uint4 weights = *(__global const uint4 *)(packed + (ulong)(base / 8U) * n + col);
             // Flip each nibble's sign bit to convert offset binary to two's complement.
             const uint4 signed_nibbles = weights ^ (uint4)(0x88888888U);
             uint4 activations[8];
             #pragma unroll
-            for (uint r = 0; r < 8; ++r)
+            for (uint r = 0; r < tile_rows; ++r)
                 activations[r] = *(__global const uint4 *)(a + (ulong)(row + r) * k + base);
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
                 const int4 codes = as_int4(signed_nibbles << (28U - 4U * i)) >> 28;
                 const float4 q = convert_float4(codes);
                 #pragma unroll
-                for (uint r = 0; r < 8; ++r) {
+                for (uint r = 0; r < tile_rows; ++r) {
                     const uint word = activations[r][i / 2U];
                     const float value = (float)as_half((ushort)(word >> ((i & 1U) * 16U)));
                     sums[r] += value * q;
@@ -3907,9 +3905,41 @@ void gemv_w4a16_rows8(
             }
         }
         #pragma unroll
-        for (uint r = 0; r < 8; ++r) accumulators[r] += sums[r] * scale;
+        for (uint r = 0; r < tile_rows; ++r) accumulators[r] += sums[r] * scale;
     }
     #pragma unroll
-    for (uint r = 0; r < 8; ++r)
+    for (uint r = 0; r < tile_rows; ++r)
         *(__global float4 *)(out + ((ulong)split * m + row + r) * n + col) = accumulators[r];
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows5(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 5U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows6(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 6U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows7(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 7U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows8(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 8U);
 }
