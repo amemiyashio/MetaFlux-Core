@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-i8-decode-study",
   "repo_initiative": "initiative-i8-decode-study",
   "repo_plan_id": "plan-i8-decode-study",
-  "repo_plan_revision": 1181,
+  "repo_plan_revision": 1191,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -5034,7 +5034,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure small-row affine decode on native KFD"
     },
@@ -5073,7 +5073,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure small-row affine decode on native KFD"
     }

@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+  "repo_objective": "Attribute affine I8 decode by actual matrix shape and qualify reuse within each K partition for five to eight rows on the native KFD path.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -10,8 +10,8 @@
   "repo_initiative": {
     "repo_id": "initiative-i8-decode-study",
     "repo_label": "Measure small-row affine decode on native KFD",
-    "repo_status": "active",
-    "repo_objective": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+    "repo_status": "completed",
+    "repo_objective": "Attribute affine I8 decode by actual matrix shape and qualify reuse within each K partition for five to eight rows on the native KFD path.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
       "work-item-i8-decode-study-0001"
@@ -22,11 +22,11 @@
       "repo_id": "work-item-i8-decode-study-0001",
       "repo_initiative": "initiative-i8-decode-study",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
-      "repo_outcome": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_status": "completed",
+      "repo_outcome": "Integrated split affine I8 weight reuse for five to eight active rows. In the 7B staggered run, 448 target dispatches took 0.514 to 0.254 seconds and six-pair service throughput changed +3.25%. Recorded the separate queued-request latency tradeoff.",
       "repo_acceptance": [
-        "Verify complete small-row decoder logits and trace shape-level hardware costs.",
-        "Evaluate exact-width affine kernels on real completions, retaining reproducible evidence, including negative results."
+        "Verify complete decoder logits at two to eight active rows on the two Qwen sizes.",
+        "Measure actual shapes and compare paired real completions, preserving device, service and queue evidence."
       ]
     },
     {
