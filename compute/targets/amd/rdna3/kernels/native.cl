@@ -1611,9 +1611,9 @@ void gemv_w8a16_split_k(
     }
 }
 
-// 16. Native RDNA3 WMMA W4A16 GEMM with On-Chip Dequantization (128x128 tile)
+// 16. Native RDNA3 WMMA W4A16 GEMM with On-Chip Dequantization (64 or 128 rows by 128 columns)
 static inline __attribute__((always_inline))
-void gemm_wmma_w4a16_128_core(
+void gemm_wmma_w4a16_core(
     __global float *c,
     __global const short *a,
     __global const uint *b_packed,
@@ -1621,13 +1621,14 @@ void gemm_wmma_w4a16_128_core(
     uint m, uint n, uint k,
     uint group_size,
     __local short* lds_a,
-    __local short* lds_b) {
+    __local short* lds_b, uint tile_rows) {
+    const uint row_fragments = tile_rows / 32U;
 
     const uint tid = __builtin_amdgcn_workitem_id_x();
     const uint raw_wg_x = __builtin_amdgcn_workgroup_id_x();
     const uint raw_wg_y = __builtin_amdgcn_workgroup_id_y();
     const uint num_wg_x = n / BN128;
-    const uint num_wg_y = m / BM128;
+    const uint num_wg_y = m / tile_rows;
 
     const uint linear_wg = raw_wg_y * num_wg_x + raw_wg_x;
     const uint TILE_X = (num_wg_x < 16u) ? num_wg_x : 16u;
@@ -1650,17 +1651,17 @@ void gemm_wmma_w4a16_128_core(
     }
     const uint swizzled_x = stripe_idx * TILE_X + x_off;
 
-    const uint block_row = swizzled_y * BM128;
+    const uint block_row = swizzled_y * tile_rows;
     const uint block_col = swizzled_x * BN128;
 
     const uint warp = tid >> 5;
     const uint lane = tid & 31;
-    const uint warp_m = (warp >> 2) * 64;
+    const uint warp_m = (warp >> 2) * (tile_rows / 2U);
     const uint warp_n = (warp & 3) * 32;
 
     float8 acc[4][2];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (uint i = 0; i < row_fragments; ++i) {
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             acc[i][j] = (float8)(0.0f);
@@ -1673,7 +1674,7 @@ void gemm_wmma_w4a16_128_core(
 
     for (uint t = 0; t < ktiles; ++t) {
         #pragma unroll
-        for (int pass = 0; pass < A_PASSES_128; ++pass) {
+        for (int pass = 0; pass < (tile_rows * BK128 / (8U * 256U)); ++pass) {
             const uint load_idx = tid + pass * 256;
             const uint load_row = load_idx / (BK128 / 8);
             const uint load_col = (load_idx % (BK128 / 8)) << 3;
@@ -1722,7 +1723,7 @@ void gemm_wmma_w4a16_128_core(
         {
             short16 a_frag[4];
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (uint i = 0; i < row_fragments; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0]);
             }
@@ -1736,7 +1737,7 @@ void gemm_wmma_w4a16_128_core(
                     b_frag[r] = lds_b[(0 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
                 }
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (uint i = 0; i < row_fragments; ++i) {
                     __asm__ volatile (
                         "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
                         : "+v"(acc[i][j])
@@ -1750,7 +1751,7 @@ void gemm_wmma_w4a16_128_core(
         {
             short16 a_frag[4];
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (uint i = 0; i < row_fragments; ++i) {
                 const uint r = warp_m + i * 16 + a_sub_row;
                 a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16]);
             }
@@ -1764,7 +1765,7 @@ void gemm_wmma_w4a16_128_core(
                     b_frag[r] = lds_b[(16 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
                 }
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (uint i = 0; i < row_fragments; ++i) {
                     __asm__ volatile (
                         "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
                         : "+v"(acc[i][j])
@@ -1777,7 +1778,7 @@ void gemm_wmma_w4a16_128_core(
     }
 
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (uint i = 0; i < row_fragments; ++i) {
         const uint row_base = block_row + warp_m + i * 16 + ((lane < 16) ? 0 : 8);
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -1807,7 +1808,20 @@ void gemm_wmma_w4a16(
     uint group_size) {
     __local short lds_a[BM128 * LDS_A_STRIDE_128];
     __local short lds_b[BK128 * LDS_B_STRIDE_128];
-    gemm_wmma_w4a16_128_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b);
+    gemm_wmma_w4a16_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b, BM128);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(2, 4)))
+void gemm_wmma_w4a16_64x128(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size) {
+    __local short lds_a[64U * LDS_A_STRIDE_128];
+    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    gemm_wmma_w4a16_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b, 64U);
 }
 
 // 16b. Split-K W4A16 GEMV with Nibble-Packed Weights (M=1 decode phase)
