@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-w4-tail-reuse",
     "repo_label": "Reuse packed W4 weights across five to seven active rows",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-w4-tail-reuse-0001",
       "repo_initiative": "initiative-w4-tail-reuse",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
       "repo_acceptance": [
         "Verify full decoder output for M=5,6,7 against baseline and complete tile controls.",

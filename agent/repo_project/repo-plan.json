@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-w4-tail-reuse",
   "repo_initiative": "initiative-w4-tail-reuse",
   "repo_plan_id": "plan-w4-tail-reuse",
-  "repo_plan_revision": 1140,
+  "repo_plan_revision": 1150,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4719,7 +4719,7 @@
         "adapters/ggml/tests/gpu_residency.cpp"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Reuse packed W4 weights across five to seven active rows"
     },
@@ -4759,7 +4759,7 @@
         "adapters/ggml/tests/gpu_residency.cpp"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reuse packed W4 weights across five to seven active rows"
     }
