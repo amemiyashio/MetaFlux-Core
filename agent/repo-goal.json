@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-w4-small-rows",
     "repo_label": "Qualify small-row native W4 decode on staggered serving",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Attribute four-row GPU time by actual shape. Qualify fixed row width and signed unpacking on devices and staggered requests, retaining only repeatable improvements.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-w4-small-rows-0001",
       "repo_initiative": "initiative-w4-small-rows",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Attribute four-row GPU time by actual shape. Qualify fixed row width and signed unpacking on devices and staggered requests, retaining only repeatable improvements.",
       "repo_acceptance": [
         "Verify full decoder output for M=2,3,4 against the frozen full-width baseline.",

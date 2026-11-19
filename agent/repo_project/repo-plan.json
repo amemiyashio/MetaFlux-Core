@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-w4-small-rows",
   "repo_initiative": "initiative-w4-small-rows",
   "repo_plan_id": "plan-w4-small-rows",
-  "repo_plan_revision": 1162,
+  "repo_plan_revision": 1168,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4876,7 +4876,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Qualify small-row native W4 decode on staggered serving"
     },
@@ -4915,7 +4915,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify small-row native W4 decode on staggered serving"
     }
