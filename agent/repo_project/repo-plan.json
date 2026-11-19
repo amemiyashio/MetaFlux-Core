@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-i8-output-tail",
   "repo_initiative": "initiative-i8-output-tail",
   "repo_plan_id": "plan-i8-output-tail",
-  "repo_plan_revision": 1151,
+  "repo_plan_revision": 1161,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4798,7 +4798,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Reuse large scale-only I8 output projections across five to seven rows"
     },
@@ -4837,7 +4837,7 @@
         "benchmark/gpu_weight_cache/verify_rows8_widths.py"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Reuse large scale-only I8 output projections across five to seven rows"
     }
