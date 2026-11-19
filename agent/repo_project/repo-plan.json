@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-m1-w4-bandwidth",
-  "repo_initiative": "initiative-m1-w4-bandwidth",
-  "repo_plan_id": "plan-m1-w4-bandwidth",
-  "repo_plan_revision": 1139,
+  "repo_active_root_task_id": "goal-w4-tail-reuse",
+  "repo_initiative": "initiative-w4-tail-reuse",
+  "repo_plan_id": "plan-w4-tail-reuse",
+  "repo_plan_revision": 1140,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4682,7 +4682,87 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure native single-row W4 decoding and matched weight reads"
+    },
+    {
+      "repo_acceptance": [
+        "check:w4-tail-reuse"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--tail-rows"
+          ],
+          "repo_id": "w4-tail-reuse",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+      "repo_id": "goal-w4-tail-reuse",
+      "repo_outcome": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-w4-tail-reuse.md",
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "adapters/ggml/tests/gpu_residency.cpp"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Reuse packed W4 weights across five to seven active rows"
+    },
+    {
+      "repo_acceptance": [
+        "check:w4-tail-reuse"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--tail-rows"
+          ],
+          "repo_id": "w4-tail-reuse",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+      "repo_id": "task-w4-tail-reuse",
+      "repo_outcome": "Test exact-width GPU W4 row tiles on staggered inference requests, validate actual GPU routing and exact logits, and qualify the route by paired direct-serving throughput.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-w4-tail-reuse",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-w4-tail-reuse.md",
+        "compute/targets/amd/rdna3/dispatch/src/matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+        "adapters/ggml/tests/gpu_residency.cpp"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Reuse packed W4 weights across five to seven active rows"
     }
   ],
-  "repo_work_item": "work-item-m1-w4-bandwidth-0001"
+  "repo_work_item": "work-item-w4-tail-reuse-0001"
 }
