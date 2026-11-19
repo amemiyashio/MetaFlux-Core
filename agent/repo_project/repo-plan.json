@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-projection-plan",
-  "repo_initiative": "initiative-projection-plan",
-  "repo_plan_id": "plan-projection-plan",
-  "repo_plan_revision": 1128,
+  "repo_active_root_task_id": "goal-m1-w4-bandwidth",
+  "repo_initiative": "initiative-m1-w4-bandwidth",
+  "repo_plan_id": "plan-m1-w4-bandwidth",
+  "repo_plan_revision": 1129,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4610,7 +4610,79 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Prepare reusable quantized projection dispatch plans"
+    },
+    {
+      "repo_acceptance": [
+        "check:m1-w4-bandwidth"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "m1-w4-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
+      "repo_id": "goal-m1-w4-bandwidth",
+      "repo_outcome": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-m1-w4-bandwidth.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure native single-row W4 decoding and matched weight reads"
+    },
+    {
+      "repo_acceptance": [
+        "check:m1-w4-bandwidth"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+          ],
+          "repo_id": "m1-w4-bandwidth",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
+      "repo_id": "task-m1-w4-bandwidth",
+      "repo_outcome": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-m1-w4-bandwidth",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-m1-w4-bandwidth.md"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure native single-row W4 decoding and matched weight reads"
     }
   ],
-  "repo_work_item": "work-item-projection-plan-0001"
+  "repo_work_item": "work-item-m1-w4-bandwidth-0001"
 }

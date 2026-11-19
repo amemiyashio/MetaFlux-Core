@@ -1,6 +1,6 @@
 {
   "repo_schema_version": 6,
-  "repo_objective": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+  "repo_objective": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
   "repo_release": {
     "repo_id": "v0.1.8",
     "repo_milestone": "milestone-0.1.8.0",
@@ -8,16 +8,27 @@
     "repo_entry_gate": "explicit-user-sign-off"
   },
   "repo_initiative": {
-    "repo_id": "initiative-projection-plan",
-    "repo_label": "Prepare reusable quantized projection dispatch plans",
-    "repo_status": "completed",
-    "repo_objective": "Evaluate reusable static projection plans through native ggml serving with identical dispatches, exact logits, CPU and serving measurements.",
+    "repo_id": "initiative-m1-w4-bandwidth",
+    "repo_label": "Measure native single-row W4 decoding and matched weight reads",
+    "repo_status": "active",
+    "repo_objective": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
-      "work-item-projection-plan-0001"
+      "work-item-m1-w4-bandwidth-0001"
     ]
   },
   "repo_work_items": [
+    {
+      "repo_id": "work-item-m1-w4-bandwidth-0001",
+      "repo_initiative": "initiative-m1-w4-bandwidth",
+      "repo_iteration": "iteration-0001",
+      "repo_status": "active",
+      "repo_outcome": "Compare single-row W4 decoding to a same-address weight stream and alternate decoding, verify numerical equivalence and qualify a faster candidate in real serving if supported.",
+      "repo_acceptance": [
+        "Check all operator partials and independent CPU references.",
+        "Measure both real FFN shapes, a verified read-only checksum and service impact before promoting an implementation."
+      ]
+    },
     {
       "repo_id": "work-item-projection-plan-0001",
       "repo_initiative": "initiative-projection-plan",
