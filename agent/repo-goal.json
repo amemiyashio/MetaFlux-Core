@@ -10,7 +10,7 @@
   "repo_initiative": {
     "repo_id": "initiative-w4-prefill64",
     "repo_label": "Qualify a native 64-row W4 WMMA prefill tile",
-    "repo_status": "active",
+    "repo_status": "completed",
     "repo_objective": "Avoid padded 128-row GPU work for 64-row prefill. Verify device timings, bitwise logits, first content latency and full-generation throughput, promoting only qualified shapes.",
     "repo_release_target": "v0.1.8",
     "repo_work_items": [
@@ -22,7 +22,7 @@
       "repo_id": "work-item-w4-prefill64-0001",
       "repo_initiative": "initiative-w4-prefill64",
       "repo_iteration": "iteration-0001",
-      "repo_status": "active",
+      "repo_status": "completed",
       "repo_outcome": "Avoid padded 128-row GPU work for 64-row prefill. Verify device timings, bitwise logits, first content latency and full-generation throughput, promoting only qualified shapes.",
       "repo_acceptance": [
         "Verify full decoder output after real 64-row prefill against the previous release.",

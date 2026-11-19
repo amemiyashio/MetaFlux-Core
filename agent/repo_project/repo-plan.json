@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-w4-prefill64",
   "repo_initiative": "initiative-w4-prefill64",
   "repo_plan_id": "plan-w4-prefill64",
-  "repo_plan_revision": 1169,
+  "repo_plan_revision": 1175,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4955,7 +4955,7 @@
         "adapters/ggml/tests/gpu_residency.cpp"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Qualify a native 64-row W4 WMMA prefill tile"
     },
@@ -4995,7 +4995,7 @@
         "adapters/ggml/tests/gpu_residency.cpp"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify a native 64-row W4 WMMA prefill tile"
     }
