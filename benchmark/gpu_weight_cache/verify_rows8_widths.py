@@ -15,8 +15,11 @@ from native_draft import paths
 
 
 def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, kv, vocab,
-               *, graph_mode="both", tokens=None):
+               *, graph_mode="both", tokens=None, final_rows=None):
     stem = f"{hidden}-{rows}-{mode}-{graph_mode}"
+    active_rows = rows if final_rows is None else final_rows
+    if final_rows is not None:
+        stem += f"-tail{final_rows}"
     logits = out / f"{stem}.f32"
     log = out / f"{stem}.log"
     env = dict(os.environ, METAFLUX_CLIENT_DIR=str(client),
@@ -27,6 +30,7 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
                MF_METAFLUX_ATTN_WAVE8="1", MF_ATTN_AUDIT="0", MF_REPO_ROUTE_TRACE="1",
                MF_REPO_FINAL_LOGITS=str(logits), MF_REPO_AUDIT_SEQUENCES=str(rows),
                MF_REPO_QUALITY_BLOCKS="1")
+    env["MF_REPO_FINAL_ROWS"] = str(active_rows)
     env.pop("MF_REPO_AUDIT_SERIAL", None)
     with log.open("w") as stderr:
         subprocess.run([binaries / "metaflux_gpu_residency", model, fixture / "corpus.txt",
@@ -34,24 +38,38 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
                        env=env, stderr=stderr, check=True)
     trace = log.read_text()
     if (vocab, hidden) == (152064, 3584):
-        assert f"MF_ROUTE_AFFINE weight=output.weight m={rows} n={vocab} k={hidden}" in trace, stem
+        assert f"MF_ROUTE_AFFINE weight=output.weight m={active_rows} n={vocab} k={hidden}" in trace, stem
     launches = {tuple(map(int, match)) for match in re.findall(
         r"MF_ROWS8_DISPATCH m=(\d+) n=(\d+) k=(\d+)", trace)}
     qualified = set()
     if ffn is not None and mode == "1":
-        qualified = {(rows, ffn, hidden), (rows, hidden, ffn),
-                     (rows, hidden, hidden), (rows, kv, hidden)}
+        qualified = {(active_rows, ffn, hidden), (active_rows, hidden, ffn),
+                     (active_rows, hidden, hidden), (active_rows, kv, hidden)}
     assert launches == qualified, (stem, launches)
     data = logits.read_bytes()
-    assert len(data) == rows * vocab * 4, stem
+    assert len(data) == active_rows * vocab * 4, stem
     digest = hashlib.sha256(data).hexdigest()
     return data, digest
+
+
+def check_tail_rows(binaries, fixture, client, model, out, params, full_logits, tokens=None):
+    observations = {}
+    hidden, _, _, vocab = params
+    for active in (5, 6, 7):
+        args = (binaries, fixture, client, model, out, 8)
+        reference, _ = check_mode(*args, "0", *params, final_rows=active, tokens=tokens)
+        candidate, digest = check_mode(*args, "1", *params, final_rows=active, tokens=tokens)
+        assert candidate == reference == full_logits[:active * vocab * 4], (model.name, active)
+        observations[f"{hidden}-{active}"] = dict(logits=active * vocab, sha256=digest)
+    return observations
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tinyllama", type=Path, nargs=2, metavar=("MODEL", "TOKENS"),
                         help="also check the pinned TinyLlama Q4_K_M model and its tokenized corpus")
+    parser.add_argument("--tail-rows", action="store_true",
+                        help="also compare five, six and seven live W4 rows against four-row dispatch")
     options = parser.parse_args()
     common = subprocess.check_output(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
@@ -93,6 +111,9 @@ def main():
                 assert candidate == reference, (model.name, rows)
                 assert digest == (expected if rows == 8 else expected16[hidden]), (model.name, rows, digest)
                 observations[f"{hidden}-{rows}"] = dict(logits=rows * vocab, sha256=digest)
+                if options.tail_rows and rows == 8:
+                    observations.update(check_tail_rows(binaries, fixture, client, model, out,
+                                                        params, reference))
         if options.tinyllama:
             model, tokens = options.tinyllama
             with model.open("rb") as stream:
@@ -103,9 +124,12 @@ def main():
                 (16, "56c3f18ac4e9cb7c96330a89200b270d65188214b39223e43458aa3fd4336133"),
             ):
                 for graph_mode in ("off", "both"):
-                    _, digest = check_mode(binaries, fixture, client, model, out, rows, "1",
+                    full_logits, digest = check_mode(binaries, fixture, client, model, out, rows, "1",
                                            2048, None, None, 32000, graph_mode=graph_mode, tokens=tokens)
                     assert digest == expected, (rows, graph_mode, digest)
+                if options.tail_rows and rows == 8:
+                    observations.update(check_tail_rows(binaries, fixture, client, model, out,
+                                                        (2048, 5632, 256, 32000), full_logits, tokens))
                 observations[f"tinyllama-{rows}"] = dict(logits=rows * 32000, sha256=digest)
     print(json.dumps({"repo_metadata": {"rows8_widths": observations}}))
 

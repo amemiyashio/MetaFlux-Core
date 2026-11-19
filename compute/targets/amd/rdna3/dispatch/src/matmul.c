@@ -228,11 +228,11 @@ struct projection_plan {
     uint64_t generation, cast, kernel, reduce;
     uint32_t m, n, k, split, tiled_m, kernel_lds, reduce_lds;
     uint32_t grid_x, grid_y, grid_z, reduce_x;
-    bool w4, rows8, fused_cast;
+    bool w4, wide_rows, fused_cast;
 };
 
 static const struct projection_plan *prepare_projection(uint64_t generation, uint32_t m, uint32_t n,
-        uint32_t k, bool w4, bool shared_rows, bool batched, bool rows8, bool fused_cast) {
+        uint32_t k, bool w4, bool shared_rows, bool batched, bool wide_rows, bool fused_cast) {
     enum { plan_slots = 32, probe_limit = 4 };
     static _Thread_local struct projection_plan plans[plan_slots];
     const uint32_t shape = (n / MF_W_ROW_TILE) * 31U + (k / 256U) * 17U + m;
@@ -245,11 +245,11 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
             break;
         }
         if (entry->m == m && entry->n == n && entry->k == k && entry->w4 == w4 &&
-            entry->rows8 == rows8 && entry->fused_cast == fused_cast) return entry;
+            entry->wide_rows == wide_rows && entry->fused_cast == fused_cast) return entry;
     }
 
     struct projection_plan plan = {.generation=generation, .m=m, .n=n, .k=k, .w4=w4,
-                                   .rows8=rows8, .fused_cast=fused_cast};
+                                   .wide_rows=wide_rows, .fused_cast=fused_cast};
     plan.split = batched ? 1U : mf_choose_split_k(n,k);
     plan.tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
     const char *name;
@@ -260,12 +260,16 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         plan.grid_y = plan.tiled_m / MF_W_ROW_TILE;
         plan.grid_z = 1;
     } else {
-        if (shared_rows) name = rows8 ? "gemv_w4a16_rows8" : "gemv_w4a16_rows4";
-        else if (w4) name = fused_cast ? "gemv_w4a16_x4_lds_cast" : "gemv_w4a16_nibble_x4_split_k";
+        if (shared_rows) {
+            static const char *const row_kernels[] = {
+                "gemv_w4a16_rows5", "gemv_w4a16_rows6", "gemv_w4a16_rows7", "gemv_w4a16_rows8"
+            };
+            name = wide_rows ? row_kernels[(m < 8U ? m : 8U) - 5U] : "gemv_w4a16_rows4";
+        } else if (w4) name = fused_cast ? "gemv_w4a16_x4_lds_cast" : "gemv_w4a16_nibble_x4_split_k";
         else name = "gemv_w8a16_split_k";
         plan.grid_x = ((n / cols + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
         plan.grid_y = plan.split;
-        const uint32_t rows = rows8 ? 8U : 4U;
+        const uint32_t rows = wide_rows ? 8U : 4U;
         plan.grid_z = shared_rows ? (m + rows - 1U) / rows : 1U;
     }
     if (!fused_cast && !(plan.cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16"))) return NULL;
@@ -304,24 +308,24 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
     /* M16-31 would fill a 128-row WMMA tile mostly with padding. Reuse the
      * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
     const bool shared_rows = weight->w4 && m > 1U && m < 32U;
-    // Narrow experiment for complete eight-row groups in Qwen FFN projections.
+    // Full tiles retain their qualified shapes. Narrow tails share weights across all live rows.
     const bool gate_up = n == 18944U && k == 3584U;
     const bool down = n == 3584U && k == 18944U;
     const bool small_ffn = (n == 8960U && k == 1536U) || (n == 1536U && k == 8960U);
     const bool attention_projection = (k == 3584U && (n == k || n == 512U)) ||
                                       (k == 1536U && (n == k || n == 256U));
-    const bool rows8_shape = (m == 8U || m == 16U) &&
-                             (gate_up || down || small_ffn || attention_projection);
-    const char *rows8_mode = shared_rows && rows8_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
-    const bool rows8 = rows8_mode &&
-        (strcmp(rows8_mode, "1") == 0 || (m == 16U && strcmp(rows8_mode, "m16") == 0));
+    const bool wide_shape = (m >= 5U && m <= 7U) || ((m == 8U || m == 16U) &&
+                             (gate_up || down || small_ffn || attention_projection));
+    const char *wide_mode = shared_rows && wide_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
+    const bool wide_rows = wide_mode &&
+        (strcmp(wide_mode, "1") == 0 || (m == 16U && strcmp(wide_mode, "m16") == 0));
     const char *fused_mode = weight->w4 && m == 1U && (gate_up || down)
         ? getenv("MF_METAFLUX_W4_M1_FUSED_CAST") : NULL;
     const bool fused_cast = fused_mode &&
         (strcmp(fused_mode, "1") == 0 || strcmp(fused_mode, gate_up ? "gate-up" : "down") == 0);
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const struct projection_plan *plan = prepare_projection(generation, m, n, k, weight->w4,
-                                                            shared_rows, batched, rows8, fused_cast);
+                                                            shared_rows, batched, wide_rows, fused_cast);
     if (!plan) return false;
     const uint32_t tiled_m = plan->tiled_m, split_k = plan->split;
     const size_t activation_bytes = (size_t)tiled_m * k * sizeof(uint16_t);
@@ -360,7 +364,7 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
             weight->packed_va,weight->scales_va,n,k,split_k,MF_W_GROUP_SIZE,m,0};
         ok=mf_queue_launch(plan->kernel,&args,sizeof(args),plan->grid_x,plan->grid_y,plan->grid_z,
             MF_W_GEMV_THREADS,1U,1U,plan->kernel_lds);
-        if (ok && rows8 && getenv("MF_REPO_ROUTE_TRACE"))
+        if (ok && wide_rows && getenv("MF_REPO_ROUTE_TRACE"))
             fprintf(stderr, "MF_ROWS8_DISPATCH m=%u n=%u k=%u\n", m, n, k);
         if (ok && split_k>1U) {
             struct mf_reduce_args reduction={g_c_va,g_partials_va,0,m*n,n,split_k,0};
