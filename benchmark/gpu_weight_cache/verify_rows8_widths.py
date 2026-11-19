@@ -42,9 +42,12 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
     launches = {tuple(map(int, match)) for match in re.findall(
         r"MF_ROWS8_DISPATCH m=(\d+) n=(\d+) k=(\d+)", trace)}
     qualified = set()
-    if ffn is not None and mode == "1":
+    if ffn is not None and mode == "1" and active_rows >= 5:
         qualified = {(active_rows, ffn, hidden), (active_rows, hidden, ffn),
                      (active_rows, hidden, hidden), (active_rows, kv, hidden)}
+    if ffn is not None and 2 <= active_rows <= 4:
+        for n, k in ((ffn, hidden), (hidden, ffn)):
+            assert f"MF_ROUTE_DISPATCH w4=1 m={active_rows} n={n} k={k}" in trace, stem
     assert launches == qualified, (stem, launches)
     data = logits.read_bytes()
     assert len(data) == active_rows * vocab * 4, stem
@@ -72,6 +75,8 @@ def main():
                         help="also compare five, six and seven live W4 rows against four-row dispatch")
     parser.add_argument("--i8-output-tail", action="store_true",
                         help="check the 7B output projection at five to eight rows against frozen logits")
+    parser.add_argument("--w4-small-rows", action="store_true",
+                        help="compare two to four active rows with the frozen eight-row decoder output")
     options = parser.parse_args()
     common = subprocess.check_output(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
@@ -105,6 +110,17 @@ def main():
     observations = {}
     with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.w4_small_rows:
+            for model, hidden, ffn, kv, vocab, expected in models:
+                args = (binaries, fixture, client, model, out, 8, "1", hidden, ffn, kv, vocab)
+                full, digest = check_mode(*args)
+                assert digest == expected, (model.name, digest)
+                for active in (2, 3, 4):
+                    data, digest = check_mode(*args, final_rows=active)
+                    assert data == full[:active * vocab * 4], (model.name, active)
+                    observations[f"{hidden}-{active}"] = dict(logits=active * vocab, sha256=digest)
+            print(json.dumps({"repo_metadata": {"w4_small_rows": observations}}))
+            return
         if options.i8_output_tail:
             model, hidden, ffn, kv, vocab, expected8 = models[1]
             frozen = {

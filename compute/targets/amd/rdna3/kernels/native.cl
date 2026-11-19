@@ -3936,6 +3936,30 @@ void gemv_w4a16_row_tile(__global float *out, __global const short *a,
 }
 
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows2(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 2U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows3(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 3U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_w4a16_rows4_exact(
+    __global float *out, __global const short *a,
+    __global const uint *packed, __global const short *scales,
+    uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
+    gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 4U);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void gemv_w4a16_rows5(
     __global float *out, __global const short *a,
     __global const uint *packed, __global const short *scales,

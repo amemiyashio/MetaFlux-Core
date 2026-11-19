@@ -264,7 +264,12 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
             static const char *const row_kernels[] = {
                 "gemv_w4a16_rows5", "gemv_w4a16_rows6", "gemv_w4a16_rows7", "gemv_w4a16_rows8"
             };
-            name = wide_rows ? row_kernels[(m < 8U ? m : 8U) - 5U] : "gemv_w4a16_rows4";
+            static const char *const small_row_kernels[] = {
+                "gemv_w4a16_rows2", "gemv_w4a16_rows3", "gemv_w4a16_rows4_exact"
+            };
+            if (m <= 4U) name = small_row_kernels[m - 2U];
+            else if (wide_rows) name = row_kernels[(m < 8U ? m : 8U) - 5U];
+            else name = "gemv_w4a16_rows4";
         } else if (w4) name = fused_cast ? "gemv_w4a16_x4_lds_cast" : "gemv_w4a16_nibble_x4_split_k";
         else name = "gemv_w8a16_split_k";
         plan.grid_x = ((n / cols + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
