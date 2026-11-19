@@ -99,6 +99,7 @@ int main(int argc, char ** argv) {
     }
     auto cp = llama_context_default_params();
     cp.n_ctx = 512; cp.n_batch = 512; cp.n_ubatch = 128;
+    if (std::getenv("MF_REPO_AUDIT_PREFILL64")) cp.n_ubatch = 64;
     cp.n_seq_max=sequences;cp.kv_unified=true;
     if (sequences>1) cp.n_ctx=4096;
     cp.n_threads = cp.n_threads_batch = gpu ? 1 : 8;

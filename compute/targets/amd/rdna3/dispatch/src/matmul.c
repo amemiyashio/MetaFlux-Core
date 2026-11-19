@@ -251,13 +251,17 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     struct projection_plan plan = {.generation=generation, .m=m, .n=n, .k=k, .w4=w4,
                                    .wide_rows=wide_rows, .fused_cast=fused_cast};
     plan.split = batched ? 1U : mf_choose_split_k(n,k);
-    plan.tiled_m = batched ? ((m + MF_W_ROW_TILE - 1U) / MF_W_ROW_TILE) * MF_W_ROW_TILE : m;
+    plan.tiled_m = m;
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
     if (batched) {
+        const bool prefill64 = w4 && m == 64U;
+        const uint32_t tile_rows = prefill64 ? 64U : MF_W_ROW_TILE;
+        plan.tiled_m = ((m + tile_rows - 1U) / tile_rows) * tile_rows;
         name = w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16";
+        if (prefill64) name = "gemm_wmma_w4a16_64x128";
         plan.grid_x = (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS;
-        plan.grid_y = plan.tiled_m / MF_W_ROW_TILE;
+        plan.grid_y = plan.tiled_m / tile_rows;
         plan.grid_z = 1;
     } else {
         if (shared_rows) {

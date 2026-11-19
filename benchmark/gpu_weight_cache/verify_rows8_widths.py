@@ -15,11 +15,13 @@ from native_draft import paths
 
 
 def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, kv, vocab,
-               *, graph_mode="both", tokens=None, final_rows=None):
+               *, graph_mode="both", tokens=None, final_rows=None, prefill64=False):
     stem = f"{hidden}-{rows}-{mode}-{graph_mode}"
     active_rows = rows if final_rows is None else final_rows
     if final_rows is not None:
         stem += f"-tail{final_rows}"
+    if prefill64:
+        stem += "-prefill64"
     logits = out / f"{stem}.f32"
     log = out / f"{stem}.log"
     env = dict(os.environ, METAFLUX_CLIENT_DIR=str(client),
@@ -32,11 +34,18 @@ def check_mode(binaries, fixture, client, model, out, rows, mode, hidden, ffn, k
                MF_REPO_QUALITY_BLOCKS="1")
     env["MF_REPO_FINAL_ROWS"] = str(active_rows)
     env.pop("MF_REPO_AUDIT_SERIAL", None)
+    if prefill64:
+        env["MF_REPO_AUDIT_PREFILL64"] = "1"
+    else:
+        env.pop("MF_REPO_AUDIT_PREFILL64", None)
     with log.open("w") as stderr:
         subprocess.run([binaries / "metaflux_gpu_residency", model, fixture / "corpus.txt",
                         tokens or fixture / "fixed-tokens.txt", out / f"{stem}.json", "metaflux"],
                        env=env, stderr=stderr, check=True)
     trace = log.read_text()
+    if prefill64:
+        for n, k in ((ffn, hidden), (hidden, ffn)):
+            assert f"MF_ROUTE_DISPATCH w4=1 m=64 n={n} k={k}" in trace, stem
     if (vocab, hidden) == (152064, 3584):
         assert f"MF_ROUTE_AFFINE weight=output.weight m={active_rows} n={vocab} k={hidden}" in trace, stem
     launches = {tuple(map(int, match)) for match in re.findall(
@@ -77,6 +86,8 @@ def main():
                         help="check the 7B output projection at five to eight rows against frozen logits")
     parser.add_argument("--w4-small-rows", action="store_true",
                         help="compare two to four active rows with the frozen eight-row decoder output")
+    parser.add_argument("--w4-prefill64", action="store_true",
+                        help="verify full decoder logits after 64-row W4 prefill on both Qwen sizes")
     options = parser.parse_args()
     common = subprocess.check_output(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
@@ -110,6 +121,15 @@ def main():
     observations = {}
     with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if options.w4_prefill64:
+            for model, hidden, ffn, kv, vocab, expected in models:
+                for width in (64, 128):
+                    data, digest = check_mode(binaries, fixture, client, model, out, 8, "1",
+                                              hidden, ffn, kv, vocab, prefill64=(width == 64))
+                    assert digest == expected, (model.name, width, digest)
+                    observations[f"{hidden}-{width}"] = dict(logits=len(data) // 4, sha256=digest)
+            print(json.dumps({"repo_metadata": {"w4_prefill64": observations}}))
+            return
         if options.w4_small_rows:
             for model, hidden, ffn, kv, vocab, expected in models:
                 args = (binaries, fixture, client, model, out, 8, "1", hidden, ffn, kv, vocab)
