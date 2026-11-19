@@ -2,7 +2,7 @@
   "repo_active_root_task_id": "goal-m1-w4-bandwidth",
   "repo_initiative": "initiative-m1-w4-bandwidth",
   "repo_plan_id": "plan-m1-w4-bandwidth",
-  "repo_plan_revision": 1129,
+  "repo_plan_revision": 1139,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4643,7 +4643,7 @@
         "docs/performance/2026-11-19-m1-w4-bandwidth.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "coordination",
       "repo_title": "Measure native single-row W4 decoding and matched weight reads"
     },
@@ -4679,7 +4679,7 @@
         "docs/performance/2026-11-19-m1-w4-bandwidth.md"
       ],
       "repo_shell_profile": "rocm",
-      "repo_status": "ready",
+      "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Measure native single-row W4 decoding and matched weight reads"
     }
