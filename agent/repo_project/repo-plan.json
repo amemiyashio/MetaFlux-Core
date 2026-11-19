@@ -1,8 +1,8 @@
 {
-  "repo_active_root_task_id": "goal-w4-prefill64",
-  "repo_initiative": "initiative-w4-prefill64",
-  "repo_plan_id": "plan-w4-prefill64",
-  "repo_plan_revision": 1175,
+  "repo_active_root_task_id": "goal-i8-decode-study",
+  "repo_initiative": "initiative-i8-decode-study",
+  "repo_plan_id": "plan-i8-decode-study",
+  "repo_plan_revision": 1176,
   "repo_schema_version": 3,
   "repo_tasks": [
     {
@@ -4998,7 +4998,85 @@
       "repo_status": "delivered",
       "repo_task_kind": "execution",
       "repo_title": "Qualify a native 64-row W4 WMMA prefill tile"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-decode-study"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--w4-small-rows"
+          ],
+          "repo_id": "i8-decode-study",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_id": "goal-i8-decode-study",
+      "repo_outcome": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": null,
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-i8-decode-study.md",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "coordination",
+      "repo_title": "Measure small-row affine decode on native KFD"
+    },
+    {
+      "repo_acceptance": [
+        "check:i8-decode-study"
+      ],
+      "repo_candidate_group_id": null,
+      "repo_checks": [
+        {
+          "repo_argv": [
+            "python3",
+            "-B",
+            "benchmark/gpu_weight_cache/verify_rows8_widths.py",
+            "--w4-small-rows"
+          ],
+          "repo_id": "i8-decode-study",
+          "repo_optional": false,
+          "repo_timeout_seconds": 900
+        }
+      ],
+      "repo_depends_on": [],
+      "repo_description": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_id": "task-i8-decode-study",
+      "repo_outcome": "Attribute four-row affine dispatch by real shape and evaluate small-row scale-only kernels against current serving. Retain only a qualified improvement.",
+      "repo_owner": "compute",
+      "repo_parent_task_id": "goal-i8-decode-study",
+      "repo_priority": 100,
+      "repo_required_capabilities": [],
+      "repo_risk": "component",
+      "repo_scope": [
+        "compute/targets/amd/rdna3/kernels/native.cl",
+        "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+        "docs/performance/2026-11-19-i8-decode-study.md",
+        "compute/targets/amd/rdna3/dispatch/src/affine_matmul.c",
+        "benchmark/gpu_weight_cache/verify_rows8_widths.py"
+      ],
+      "repo_shell_profile": "rocm",
+      "repo_status": "ready",
+      "repo_task_kind": "execution",
+      "repo_title": "Measure small-row affine decode on native KFD"
     }
   ],
-  "repo_work_item": "work-item-w4-prefill64-0001"
+  "repo_work_item": "work-item-i8-decode-study-0001"
 }
