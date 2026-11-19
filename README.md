@@ -70,7 +70,16 @@ not established by loader fixtures. See the
 
 ## Direct-path full-model measurements
 
-On Radeon 780M, Qwen2.5-7B-Instruct Q4_K_M reached **53.50 output tokens/s
+On November 19, the native KFD path on Radeon 780M delivered **43.90 aggregate
+output tokens/s** for eight Qwen2.5-7B-Instruct Q4_K_M requests generating
+16 to 128 tokens each, up from 42.56. All six paired runs improved, with a
+median gain of 3.25%. When all eight requests generated 128 tokens, throughput
+rose from **56.63 to 59.61 tokens/s** across two pairs (5.26% paired gain). Both workloads used
+40-token prompts and timed the whole request group, including prefill.
+The 1.5B variable-length workload gained 0.44% by paired median, with mixed
+results across its three pairs. [Split I8 decode measurements](docs/performance/2026-11-19-i8-decode-study.md#无插桩服务对照)
+
+In the November 18 attention study on Radeon 780M, Qwen2.5-7B-Instruct Q4_K_M reached **53.50 output tokens/s
 at eight concurrent requests and 55.26 at sixteen** with wave-lane attention
 enabled. All six matched runs gained throughput. The median paired gains were
 1.45% and 1.64%, respectively, for 40-token prompts and 128-token responses.

@@ -7,6 +7,7 @@ runtime assembles the host.
 | Entry | Current scope |
 | --- | --- |
 | dispatch/src/target.c, descriptor format | Exact W4 group32 GEMM subset with shape/layout/type/generation gates |
+| dispatch/src/affine_matmul.c, descriptor format | Group16 affine I8 weights, per-group F32 scales, optional offsets and F32 activations/output |
 | dispatch/src/target.c, native format | Matmul, norm, add/mul/GLU, RoPE and attention, each with its own validation |
 | worker/src/worker.cpp, prepared format | Supported proven semantics using worker execution resources |
 | src/* registry executors | Context dispatch, or context-free validation/planning followed by Unsupported |
@@ -32,6 +33,13 @@ rows and WMMA for supported M>=32 inputs; single-row split-K and the W8 M16
 transition retain their existing routes. This avoids padding a sixteen-row
 decode workload to a 128-row WMMA tile. Adapter tensor-format gates and the
 descriptor restrictions above still apply.
+
+For affine I8 GEMM with 5–8 active rows and multiple K partitions, dispatch
+selects one row workgroup per partition. It shares decoded weights across
+all live rows and writes partials in `[row][partition][column]` order for the
+existing reducer. Both scale-only weights and weights with offsets take this
+path. The selector uses the GEMM dimensions and launches the existing GPU
+kernels with the same number of submissions. [Affine dispatch](dispatch/src/affine_matmul.c) · [Numerical and hardware validation](../../../../docs/performance/2026-11-19-i8-decode-study.md)
 
 [Native attention](kernels/native.cl) keeps maximum and exponential-sum
 reductions in separate existing LDS regions. This repairs a reproduced

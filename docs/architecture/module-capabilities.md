@@ -18,6 +18,11 @@ compiler、compute、execution、contracts、transports、services、linux-kerne
 上层兼容与运行时接入 AMD 后的额外稳态开销，仍需在同等内核、资源布局和同步条件下
 配对测量。定义与测量口径见 [AMD 直连与上层接入](module-layout.md#amd-直连与上层接入)。
 
+2026-11-19 的直连验证补充了 I8 分片投影的职责边界。ggml 将量化权重、输入输出视图和矩阵尺寸传给 compute；
+AMD dispatch 按有效行数和 K 分片数选择现有内核，5～8 行可在同一工作组内复用解码后的权重。
+KFD 沿用已有提交与完成路径。实测中的空槽补位发生在客户端投递请求时，属于服务负载对照。
+见 [RDNA3 数学目标](../../compute/targets/amd/rdna3/README.md)和[直连实测报告](../performance/2026-11-19-i8-decode-study.md)。
+
 ## 怎样理解完成度
 
 分层、职责命名、Session/Assembly 分离及版本化加载入口已经落地。

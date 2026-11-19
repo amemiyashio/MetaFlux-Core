@@ -104,6 +104,12 @@ Tests and evidence have distinct purposes:
 - [Affine route](tests/test_affine_route.c): supported affine operators,
   repeated RMSNorm and attention correctness.
 - [GPU residency](tests/gpu_residency.cpp): model quality and routing observations.
+- To check split I8 projections through ggml, run
+  `python3 -B benchmark/gpu_weight_cache/verify_rows8_widths.py --i8-split-rows`
+  from the repository root in the ROCm development environment with the Qwen
+  fixtures. It checks the first block's affine FFN route and compares the full
+  final-position logits for 2–8 active sequences on both model sizes against
+  the frozen eight-row output and its prefixes. [Split I8 validation and serving results](../../docs/performance/2026-11-19-i8-decode-study.md)
 - [Midsize evidence checker](tests/gpu_midsize_check.py): source/artifact binding,
   logits, output text, measured throughput, CPU/GPU telemetry and retained failures.
 - [CTest registration](CMakeLists.txt): owning build and regression entrypoints.
