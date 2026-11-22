@@ -155,6 +155,86 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
     return mf_adapter_compute(MF_COMPUTE_NORM,&request,sizeof(request),NULL,0);
 }
 
+/* Fuse GGML_OP_RMS_NORM(x, gamma=NULL) + GGML_OP_MUL(norm, weight) into one rmsnorm_f32 launch
+ * when the intermediate norm tensor has no other consumer in the graph. Bit-exact with unfused
+ * execution because rmsnorm_f32 computes (x * inv_rms) * gamma in the exact same order. */
+static bool metaflux_can_fuse_norm_mul(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                       struct ggml_tensor ** out_gamma) {
+    if (index + 1 >= n_nodes) {
+        return false;
+    }
+    struct ggml_tensor * norm = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    struct ggml_tensor * mul = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 1);
+    if (norm == NULL || mul == NULL || ggml_is_empty(mul) ||
+        norm->op != GGML_OP_RMS_NORM || norm->src[1] != NULL ||
+        mul->op != GGML_OP_MUL || mul->src[0] == NULL || mul->src[1] == NULL) {
+        return false;
+    }
+    uint32_t rows = 0, hidden = 0, elements = 0;
+    float eps = 0.0f;
+    if (!metaflux_norm_shape(norm, &rows, &hidden, &eps) ||
+        !metaflux_elementwise_shape(mul, &elements) ||
+        !metaflux_elementwise_ranges_ok(mul)) {
+        return false;
+    }
+    if (mul->ne[0] != norm->ne[0] || mul->ne[1] != norm->ne[1]) {
+        return false;
+    }
+    struct ggml_tensor * gamma = NULL;
+    if (mul->src[0] == norm && mul->src[1] != norm) {
+        gamma = mul->src[1];
+    } else if (mul->src[1] == norm && mul->src[0] != norm) {
+        gamma = mul->src[0];
+    } else {
+        return false;
+    }
+    if (gamma->type != GGML_TYPE_F32 || gamma->ne[0] != norm->ne[0] || gamma->ne[1] != 1 ||
+        gamma->ne[2] != 1 || gamma->ne[3] != 1 || gamma->nb[0] != sizeof(float) ||
+        norm->src[0]->data == NULL || mul->data == NULL || gamma->data == NULL) {
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(mul);
+    const size_t gbytes = ggml_nbytes(gamma);
+    const uintptr_t dst = (uintptr_t) mul->data;
+    const uintptr_t px = (uintptr_t) norm->src[0]->data;
+    const uintptr_t pg = (uintptr_t) gamma->data;
+    if (!(dst == px || dst + bytes <= px || px + bytes <= dst)) {
+        return false;
+    }
+    if (!((dst == pg && gbytes == bytes) || dst + bytes <= pg || pg + gbytes <= dst)) {
+        return false;
+    }
+    for (int j = index + 2; j < n_nodes; ++j) {
+        const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
+        if (later == NULL) continue;
+        if (later->view_src == norm) return false;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (later->src[s] == norm) return false;
+        }
+    }
+    *out_gamma = gamma;
+    return true;
+}
+
+static bool metaflux_dispatch_norm_fused_mul(struct ggml_tensor * norm, struct ggml_tensor * mul,
+                                             struct ggml_tensor * gamma) {
+    uint32_t rows = 0, hidden = 0;
+    float eps = 0.0f;
+    if (!metaflux_norm_shape(norm, &rows, &hidden, &eps)) {
+        return false;
+    }
+    mf_compute_norm_request request = {0};
+    request.rows = rows;
+    request.hidden = hidden;
+    request.eps = eps;
+    if (!mf_tensor_address(mul, &request.y) ||
+        !mf_tensor_address(norm->src[0], &request.x) ||
+        !mf_tensor_address(gamma, &request.gamma)) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_NORM, &request, sizeof(request), NULL, 0);
+}
+
 static bool metaflux_dispatch_elementwise(struct ggml_tensor * node) {
     uint32_t elements = 0;
     if (!metaflux_elementwise_shape(node, &elements) || elements == 0 ||
@@ -504,6 +584,11 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     if (last_exec > 0) {
         mf_queue_set_graph_async(true);
     }
+    static int fuse_norm_mul_cached = -1;
+    if (fuse_norm_mul_cached < 0) {
+        const char *fuse_env = getenv("MF_METAFLUX_FUSE_NORM_MUL");
+        fuse_norm_mul_cached = (!fuse_env || strcmp(fuse_env, "0") != 0) ? 1 : 0;
+    }
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         /* Microbatches without requested logits can contain zero-row nodes.
@@ -514,6 +599,24 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         /* Final compute node releases SYSTEM coherence and drains before host readback. */
         if (i == last_exec) {
             mf_queue_set_graph_async(false);
+        }
+        struct ggml_tensor * fused_gamma = NULL;
+        if (fuse_norm_mul_cached != 0 &&
+            metaflux_can_fuse_norm_mul(cgraph, i, n_nodes, &fused_gamma)) {
+            struct ggml_tensor * mul_node = ggml_graph_node(cgraph, i + 1);
+            if (i + 1 == last_exec) {
+                mf_queue_set_graph_async(false);
+            }
+            if (metaflux_dispatch_norm_fused_mul(node, mul_node, fused_gamma)) {
+                if (positions.tensor || activation.tensor) {
+                    const size_t bytes = ggml_nbytes(mul_node);
+                    retire_written_input(&positions, (uintptr_t) mul_node->data, bytes);
+                    retire_written_input(&activation, (uintptr_t) mul_node->data, bytes);
+                }
+                last_gpu_node = mul_node;
+                ++i;
+                continue;
+            }
         }
         uint64_t rope_version=0, cast_version=0;
         if (rope_enabled && node->op==GGML_OP_ROPE)

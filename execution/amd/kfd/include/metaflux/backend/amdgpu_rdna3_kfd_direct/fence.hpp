@@ -28,6 +28,7 @@ public:
       std::int64_t expected_value = 0,
       std::chrono::nanoseconds timeout = std::chrono::seconds(2)) noexcept;
 
+  void set_timing_enabled(bool enabled) noexcept { timing_enabled_ = enabled; }
   void mark_dispatch_time() noexcept;
   [[nodiscard]] std::uint64_t elapsed_nanoseconds() const noexcept;
 
@@ -41,6 +42,7 @@ private:
   AmdSignal* signal_ptr_ = nullptr;
   std::chrono::steady_clock::time_point dispatch_time_;
   std::uint64_t elapsed_ns_ = 0;
+  bool timing_enabled_ = true;
 };
 
 } // namespace metaflux::backend::amdgpu_rdna3_kfd_direct

@@ -1230,10 +1230,23 @@ void rmsnorm_f32(
     __global float* row_y = y + (ulong)row * (ulong)hidden;
     const bool vec4_ok = ((hidden & 3U) == 0U) &&
                          ((((ulong)row_x | (ulong)row_y | (ulong)gamma) & 15UL) == 0UL);
+    const uint hidden4 = hidden >> 2;
+    const bool cached_ok = vec4_ok && (hidden4 <= 1024U);
 
     float ssq = 0.0f;
-    if (vec4_ok) {
-        const uint hidden4 = hidden >> 2;
+    float4 x_cache[4];
+    if (cached_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                const float4 v = vx[i];
+                x_cache[k] = v;
+                ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+            }
+        }
+    } else if (vec4_ok) {
         __global const float4* vx = (__global const float4*)row_x;
         for (uint i = tid; i < hidden4; i += 256U) {
             const float4 v = vx[i];
@@ -1267,8 +1280,27 @@ void rmsnorm_f32(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const float scale = wave_sums[0];
-    if (vec4_ok) {
-        const uint hidden4 = hidden >> 2;
+    if (cached_ok) {
+        __global float4* vy = (__global float4*)row_y;
+        if (gamma != 0) {
+            __global const float4* vg = (__global const float4*)gamma;
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = (x_cache[k] * scale) * vg[i];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = x_cache[k] * scale;
+                }
+            }
+        }
+    } else if (vec4_ok) {
         __global const float4* vx = (__global const float4*)row_x;
         __global float4* vy = (__global float4*)row_y;
         if (gamma != 0) {
@@ -4502,6 +4534,16 @@ __kernel void binary_row_f32(__global float *c,__global const float *a,__global 
     const uint i=__builtin_amdgcn_workgroup_id_x()*256+__builtin_amdgcn_workitem_id_x();
     if (i<n) c[i]=multiply?a[i]*b[i%bn]:a[i]+b[i%bn];
 }
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void binary_row_f32_v4(__global float4 *c,__global const float4 *a,__global const float4 *b,
+    uint bn4,uint rows,uint multiply,uint pad) {
+    (void)pad;
+    const uint col4=__builtin_amdgcn_workgroup_id_x()*256U+__builtin_amdgcn_workitem_id_x();
+    const uint row=__builtin_amdgcn_workgroup_id_y();
+    if (col4>=bn4 || row>=rows) return;
+    const size_t idx=(size_t)row*(size_t)bn4+(size_t)col4;
+    c[idx]=multiply ? (a[idx]*b[col4]) : (a[idx]+b[col4]);
+}
 __kernel void kv_set_rows_f32_f16(__global uchar *dst,__global const uchar *src,
     __global const long *indices,uint columns,uint rows,uint dst_rows,uint pad,
     ulong src_stride,ulong dst_stride) {
@@ -4513,6 +4555,24 @@ __kernel void kv_set_rows_f32_f16(__global uchar *dst,__global const uchar *src,
     __global const float *input=(__global const float *)(src+(size_t)row*src_stride);
     __global _Float16 *output=(__global _Float16 *)(dst+(size_t)target*dst_stride);
     output[col]=(_Float16)input[col];
+}
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void kv_set_rows_f32_f16_v4(__global uchar *dst,__global const uchar *src,
+    __global const long *indices,uint columns,uint rows,uint dst_rows,uint pad,
+    ulong src_stride,ulong dst_stride) {
+    (void)pad;
+    const uint col4=__builtin_amdgcn_workgroup_id_x()*256U+__builtin_amdgcn_workitem_id_x();
+    const uint row=__builtin_amdgcn_workgroup_id_y();
+    const uint cols4=columns>>2;
+    if (col4>=cols4 || row>=rows) return;
+    const long target=indices[row];
+    if (target<0 || (ulong)target>=dst_rows) return;
+    __global const float4 *input=(__global const float4 *)(src+(size_t)row*src_stride);
+    __global ushort4 *output=(__global ushort4 *)(dst+(size_t)target*dst_stride);
+    const float4 v=input[col4];
+    const ushort4 h=(ushort4)(as_ushort((_Float16)v.x), as_ushort((_Float16)v.y),
+                              as_ushort((_Float16)v.z), as_ushort((_Float16)v.w));
+    output[col4]=h;
 }
 
 // Small decode batches: four columns x up to four rows reuse each weight load.

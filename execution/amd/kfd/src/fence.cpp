@@ -29,7 +29,8 @@ KfdFence::KfdFence(KfdFence&& other) noexcept
     : buffer_(std::move(other.buffer_)),
       signal_ptr_(other.signal_ptr_),
       dispatch_time_(other.dispatch_time_),
-      elapsed_ns_(other.elapsed_ns_) {
+      elapsed_ns_(other.elapsed_ns_),
+      timing_enabled_(other.timing_enabled_) {
   other.signal_ptr_ = nullptr;
 }
 
@@ -43,6 +44,7 @@ KfdFence& KfdFence::operator=(KfdFence&& other) noexcept {
     signal_ptr_ = other.signal_ptr_;
     dispatch_time_ = other.dispatch_time_;
     elapsed_ns_ = other.elapsed_ns_;
+    timing_enabled_ = other.timing_enabled_;
     other.signal_ptr_ = nullptr;
   }
   return *this;
@@ -65,7 +67,9 @@ void KfdFence::reset(std::int64_t initial_value) noexcept {
 }
 
 void KfdFence::mark_dispatch_time() noexcept {
-  dispatch_time_ = std::chrono::steady_clock::now();
+  if (timing_enabled_) {
+    dispatch_time_ = std::chrono::steady_clock::now();
+  }
 }
 
 std::uint64_t KfdFence::elapsed_nanoseconds() const noexcept {
@@ -81,9 +85,11 @@ bool KfdFence::wait_equal(std::int64_t expected_value, std::chrono::nanoseconds 
       static_cast<std::uint64_t>(timeout.count()), HSA_WAIT_STATE_BLOCKED);
 
   if (val == expected_value) {
-    auto end = std::chrono::steady_clock::now();
-    elapsed_ns_ = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
+    if (timing_enabled_) {
+      auto end = std::chrono::steady_clock::now();
+      elapsed_ns_ = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - dispatch_time_).count());
+    }
     return true;
   }
   return false;

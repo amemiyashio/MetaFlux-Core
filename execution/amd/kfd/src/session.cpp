@@ -613,6 +613,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
     drain_pending_timeout_pins_locked(state_.get(), slot, false);
     slot.timed_out_in_flight = false;
     slot.launch_fence = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
+    slot.launch_fence->set_timing_enabled(false);
   } else {
     drain_pending_timeout_pins_locked(state_.get(), slot, false);
   }
@@ -652,7 +653,10 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
     }
     frame.addresses[i]=staged->gpu_va();
   }
-  if (!slot.launch_fence) slot.launch_fence=std::make_unique<native::KfdFence>(*state_->pool);
+  if (!slot.launch_fence) {
+    slot.launch_fence = std::make_unique<native::KfdFence>(*state_->pool);
+  }
+  slot.launch_fence->set_timing_enabled(false);
   slot.launch_fence->reset(1);
   if (state_->test_gate_fence) {
     const native::KfdFence* dependencies[1]={state_->test_gate_fence};

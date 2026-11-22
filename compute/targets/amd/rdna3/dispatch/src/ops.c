@@ -5,53 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool mf_unit_weight(uint32_t hidden, uint64_t * out_va) {
-    static _Thread_local void * cached_cpu;
-    static _Thread_local uint64_t cached_va = 0;
-    static _Thread_local uint32_t cached_hidden = 0;
-    static _Thread_local uint64_t cached_generation;
-    const uint64_t generation=mf_kfd_bridge_generation();
-    if (!generation) return false;
-    if (cached_generation != generation) {
-        cached_cpu = NULL;
-        cached_va = 0;
-        cached_hidden = 0;
-        cached_generation = generation;
-    }
-    /* Every element is one, so a smaller width can read the same prefix. */
-    if (cached_va != 0 && cached_hidden >= hidden) {
-        *out_va = cached_va;
-        return true;
-    }
-    if (cached_cpu != NULL) {
-        if (!mf_queue_flush() || mf_kfd_bridge_free(cached_cpu, (size_t) cached_hidden * sizeof(float)) != 0) {
-            return false;
-        }
-        cached_cpu = NULL;
-        cached_va = 0;
-        cached_hidden = 0;
-    }
-    void * cpu = NULL;
-    uint64_t va = 0;
-    if (mf_kfd_bridge_alloc((size_t) hidden * sizeof(float), &cpu, &va) != 0) {
-        return false;
-    }
-    float * values = (float *) cpu;
-    for (uint32_t i = 0; i < hidden; ++i) {
-        values[i] = 1.0f;
-    }
-    cached_cpu = cpu;
-    cached_va = va;
-    cached_hidden = hidden;
-    *out_va = va;
-    return true;
-}
-
 bool mf_compute_norm(const mf_compute_norm_request *request) {
   if (!request || !request->rows || !request->hidden || !request->x || !request->y ||
       !isfinite(request->eps) || request->eps < 0) return false;
   mf_compute_norm_request args=*request;
-  if (!args.gamma && !mf_unit_weight(args.hidden,&args.gamma)) return false;
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
   if (!kernel) return false;
   const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
@@ -63,6 +20,18 @@ bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_requ
   if (request->b_elements && request->b_elements!=request->n) {
     if (request->b_elements>request->n || request->n%request->b_elements ||
         (kind!=MF_COMPUTE_ADD_F32 && kind!=MF_COMPUTE_MUL_F32)) return false;
+    if ((request->b_elements & 3U) == 0U &&
+        ((request->a | request->b | request->c) & 15ULL) == 0ULL) {
+      const uint64_t v4=mf_kfd_bridge_get_kernel_object("binary_row_f32_v4");
+      if (v4) {
+        const uint32_t bn4=request->b_elements>>2;
+        const uint32_t rows=request->n/request->b_elements;
+        struct {uint64_t c,a,b;uint32_t bn4,rows,multiply,pad;} vargs={
+          request->c,request->a,request->b,bn4,rows,kind==MF_COMPUTE_MUL_F32,0};
+        return mf_queue_launch(v4,&vargs,sizeof(vargs),
+          ((bn4+255U)/256U)*256U,rows,1,256,1,1,0);
+      }
+    }
     const uint64_t kernel=mf_kfd_bridge_get_kernel_object("binary_row_f32");
     struct {uint64_t c,a,b;uint32_t n,bn,multiply,pad;} args={
       request->c,request->a,request->b,request->n,request->b_elements,kind==MF_COMPUTE_MUL_F32,0};
@@ -267,6 +236,15 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
   if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||
       !r->dst_rows || r->rows>(UINT32_MAX-255U)/r->columns ||
       r->src_stride<(uint64_t)r->columns*4 || r->dst_stride<(uint64_t)r->columns*2) return false;
+  if ((r->columns & 3U) == 0U &&
+      ((r->src | r->src_stride) & 15ULL) == 0ULL &&
+      ((r->dst | r->dst_stride) & 7ULL) == 0ULL) {
+    const uint64_t v4=mf_kfd_bridge_get_kernel_object("kv_set_rows_f32_f16_v4");
+    if (v4) {
+      const uint32_t cols4=r->columns>>2;
+      return mf_queue_launch(v4,r,sizeof(*r),((cols4+255U)/256U)*256U,r->rows,1,256,1,1,0);
+    }
+  }
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object("kv_set_rows_f32_f16");
   return kernel && mf_queue_launch(kernel,r,sizeof(*r),
     ((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0);
