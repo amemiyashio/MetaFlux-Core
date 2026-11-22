@@ -487,6 +487,8 @@ typedef struct mf_cuda_state {
   uint32_t direct_host_copy_ready;
   uint32_t cdev_active;
   uint32_t control_gate;
+  uint32_t context_gate_bound;
+  uint32_t locked_gate_bound;
   uint32_t context_gates[MF_CUDA_OBJECT_CAPACITY];
 } mf_cuda_state;
 
@@ -625,6 +627,9 @@ static CUresult mf_cuda_queue_lock(uint32_t create_thread_state) {
       context_index >= MF_CUDA_OBJECT_CAPACITY) {
     do { if (mf_cuda_entry_trace_enabled() != 0) { fprintf(stderr, "MF_INVALID_CONTEXT %s:%d\n", __func__, __LINE__); } return CUDA_ERROR_INVALID_CONTEXT; } while (0);
   }
+  if (context_index >= mf_atomic_load_u32_acquire(&mf_cuda_global.context_gate_bound)) {
+    do { if (mf_cuda_entry_trace_enabled() != 0) { fprintf(stderr, "MF_INVALID_CONTEXT %s:%d\n", __func__, __LINE__); } return CUDA_ERROR_INVALID_CONTEXT; } while (0);
+  }
   if (state->queue_depth != UINT32_C(0)) {
     if (state->queue_depth == UINT32_MAX || state->queue_context_index != context_index) {
       return CUDA_ERROR_OUT_OF_MEMORY;
@@ -658,6 +663,7 @@ static void mf_cuda_queue_unlock(void) {
 static void mf_cuda_lock(void) {
   mf_cuda_tls_state* state = (mf_cuda_tls_state*)0;
   uint32_t context_index = UINT32_C(0);
+  uint32_t bound = UINT32_C(0);
   state = mf_cuda_thread_state(UINT32_C(1));
   if (state == (mf_cuda_tls_state*)0) {
     return;
@@ -672,7 +678,9 @@ static void mf_cuda_lock(void) {
   while (atomic_flag_test_and_set_explicit(&mf_cuda_global.lock, memory_order_acquire)) {
     (void)sched_yield();
   }
-  for (context_index = UINT32_C(0); context_index < MF_CUDA_OBJECT_CAPACITY; ++context_index) {
+  bound = mf_atomic_load_u32_acquire(&mf_cuda_global.context_gate_bound);
+  mf_cuda_global.locked_gate_bound = bound;
+  for (context_index = UINT32_C(0); context_index < bound; ++context_index) {
     mf_cuda_gate_lock(&mf_cuda_global.context_gates[context_index]);
   }
   (void)atomic_fetch_add_explicit(&mf_cuda_global.global_lock_acquisitions, UINT64_C(1),
@@ -682,7 +690,7 @@ static void mf_cuda_lock(void) {
 
 static void mf_cuda_unlock(void) {
   mf_cuda_tls_state* state = mf_cuda_thread_state(UINT32_C(0));
-  uint32_t context_index = MF_CUDA_OBJECT_CAPACITY;
+  uint32_t context_index = UINT32_C(0);
   if (state != (mf_cuda_tls_state*)0 && state->lock_depth > UINT32_C(1)) {
     state->lock_depth -= UINT32_C(1);
     return;
@@ -693,6 +701,7 @@ static void mf_cuda_unlock(void) {
   if (state != (mf_cuda_tls_state*)0) {
     state->lock_depth = UINT32_C(0);
   }
+  context_index = mf_cuda_global.locked_gate_bound;
   while (context_index != UINT32_C(0)) {
     --context_index;
     mf_cuda_gate_unlock(&mf_cuda_global.context_gates[context_index]);
@@ -4216,6 +4225,14 @@ static CUresult mf_cuda_create_context_locked(CUcontext* out_context, CUdevice d
                                     (uint64_t*)0, (uint64_t*)0);
   }
   if (result == CUDA_SUCCESS) {
+    if (index >= mf_cuda_global.locked_gate_bound) {
+      uint32_t gate_index = UINT32_C(0);
+      for (gate_index = mf_cuda_global.locked_gate_bound; gate_index <= index; ++gate_index) {
+        mf_cuda_gate_lock(&mf_cuda_global.context_gates[gate_index]);
+      }
+      mf_cuda_global.locked_gate_bound = index + UINT32_C(1);
+      mf_atomic_store_u32_release(&mf_cuda_global.context_gate_bound, index + UINT32_C(1));
+    }
     mf_cuda_global.contexts[index].flags = primary;
     mf_cuda_global.contexts[index].aux = primary;
     *out_context = (CUcontext)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_CONTEXT, index,

@@ -78,7 +78,7 @@ bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_requ
   }
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
   if (!kernel) return false;
-  const uint32_t work=kind==MF_COMPUTE_GLU_F32 ? request->n : (request->n+3U)/4U;
+  const uint32_t work = (request->n + 3U) / 4U;
   const uint32_t groups=(work+255U)/256U;
   return mf_queue_launch(kernel,request,sizeof(*request),groups*256U,1,1,256,1,1,0);
 }

@@ -174,8 +174,8 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         generation=ctx->generation; partial_host=output_host=NULL;
         partial_capacity=output_capacity=0; partial_va=output_va=0;
     }
-    const uint32_t split=n<8192 ? 8 : (n<32768 ? 4 : 1);
     uint32_t row_groups = 1U;
+    uint32_t col_step = 4U;
     const char *name = NULL;
     if (is_u4) {
         static const char *const u4_kernels[8] = {
@@ -203,7 +203,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         /* Within each K partition, one row group can share decoded weights across
          * every live row. The reducer still consumes [row][split][column]. */
         const bool tail = m >= 5 && m <= 8 &&
-            (split > 1 || (m < 8 && !d->quant_zero_address));
+            (n < 8192U || n < 32768U || (m < 8 && !d->quant_zero_address));
         row_groups = tail ? 1 : (rows8 ? m / 8 : (m + 3) / 4);
         name = m == 1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
         if (tail) {
@@ -213,6 +213,13 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             };
             name = kernels[m - 5];
         } else if (rows8) name = "gemm_affine_i8_f32_m8";
+    }
+    const uint32_t col_groups = (n / col_step + 255U) / 256U;
+    uint32_t split = n < 8192U ? 8U : (n < 32768U ? 4U : 1U);
+    if (m >= 16U && col_groups * row_groups >= 48U) {
+        split = 1U;
+    } else if (m >= 8U && col_groups * row_groups >= 24U && split > 2U) {
+        split = 2U;
     }
     static int direct_cached = -1;
     if (direct_cached < 0) {
@@ -233,7 +240,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     struct { uint64_t out,a,q,s,o; uint32_t m,n,k,split; } args={
         split>1?partial_va:out_dst_va,d->a.device_address,d->b.device_address,
         d->quant_scale_address,d->quant_zero_address,m,n,k,split};
-    bool ok=mf_queue_enqueue_flags(kernel,&args,sizeof(args),((n/4+255)/256)*256,
+    bool ok=mf_queue_enqueue_flags(kernel,&args,sizeof(args),col_groups*256U,
         row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name),
         split>1 ? inter_flags : tail_flags);
     if (ok && split>1) {

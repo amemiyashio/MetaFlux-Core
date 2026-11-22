@@ -39,6 +39,7 @@ struct Session::State final {
   std::unique_ptr<backend::amdgpu_rdna3_kfd_direct::KfdMemoryPool> pool;
   std::array<QueueSlot, QUEUE_POOL_SIZE> queues;
   std::atomic<std::size_t> round_robin_counter{0};
+  std::atomic<std::size_t> preferred_queue_idx{0};
 
   std::mutex pinned_cache_mutex;
   std::unordered_map<void*, PinnedBufferEntry> pinned_cache;
@@ -558,9 +559,26 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
     chosen_idx = *state_->test_forced_queue_idx % State::QUEUE_POOL_SIZE;
     slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
   } else {
-    for (std::size_t attempt = 0; attempt < State::QUEUE_POOL_SIZE; ++attempt) {
+    // Prefer reusing the last active uncontended slot so sequential launches stay hot
+    // on one AQL ring, doorbell, fence, and staging buffer set instead of rotating across 4.
+    const std::size_t preferred =
+        state_->preferred_queue_idx.load(std::memory_order_relaxed) % State::QUEUE_POOL_SIZE;
+    if (state_->queues[preferred].mutex.try_lock()) {
+      if (state_->queues[preferred].timed_out_in_flight &&
+          state_->queues[preferred].launch_fence &&
+          state_->queues[preferred].launch_fence->read_value() != 0) {
+        state_->queues[preferred].mutex.unlock();
+      } else {
+        slot_lock = std::unique_lock<std::mutex>(state_->queues[preferred].mutex, std::adopt_lock);
+        chosen_idx = preferred;
+      }
+    }
+    for (std::size_t attempt = 0; !slot_lock.owns_lock() && attempt < State::QUEUE_POOL_SIZE; ++attempt) {
       const std::size_t idx =
           (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
+      if (idx == preferred) {
+        continue;
+      }
       if (state_->queues[idx].mutex.try_lock()) {
         if (state_->queues[idx].timed_out_in_flight &&
             state_->queues[idx].launch_fence &&
@@ -578,6 +596,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
           (state_->round_robin_counter.fetch_add(1, std::memory_order_relaxed)) % State::QUEUE_POOL_SIZE;
       slot_lock = std::unique_lock<std::mutex>(state_->queues[chosen_idx].mutex);
     }
+    state_->preferred_queue_idx.store(chosen_idx, std::memory_order_relaxed);
   }
   auto& slot = state_->queues[chosen_idx];
   if (slot.timed_out_in_flight) {

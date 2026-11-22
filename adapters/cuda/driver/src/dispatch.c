@@ -68,6 +68,7 @@ static void mf_cuda_dispatch_unlock(void) {
 }
 
 static void mf_cuda_dispatch_after_fork_child(void) {
+  atomic_store_explicit(&mf_cuda_dispatch_global.owner_pid, (pid_t)-1, memory_order_release);
   atomic_flag_clear_explicit(&mf_cuda_dispatch_global.lock, memory_order_release);
 }
 
@@ -223,8 +224,8 @@ static CUresult mf_cuda_dispatch_init_v1(unsigned int flags) {
   }
   selected = atomic_load_explicit(&mf_cuda_dispatch_global.selected_runtime, memory_order_acquire);
   if (selected == MF_CUDA_SELECTED_MANAGED_V1) {
-    return atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_relaxed) ==
-                   getpid()
+    return atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_acquire) >
+                   (pid_t)0
                ? mf_cuda_managed_cuInit(flags)
                : CUDA_ERROR_DEINITIALIZED;
   }
@@ -279,8 +280,8 @@ static CUresult mf_cuda_dispatch_resolve_v1(const char* symbol, void** out_symbo
   *out_vendor = UINT32_C(0);
   selected = atomic_load_explicit(&mf_cuda_dispatch_global.selected_runtime, memory_order_acquire);
   if (selected == MF_CUDA_SELECTED_MANAGED_V1) {
-    return atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_relaxed) ==
-                   getpid()
+    return atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_acquire) >
+                   (pid_t)0
                ? CUDA_SUCCESS
                : CUDA_ERROR_DEINITIALIZED;
   }

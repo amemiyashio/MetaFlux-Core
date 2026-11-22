@@ -1880,6 +1880,137 @@ void gemm_wmma_w4a16_64x128(
     gemm_wmma_w4a16_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b, 64U);
 }
 
+// 16a. Narrow-tile (16x128) Split-K RDNA3 WMMA W4A16 GEMM for medium batches (M = 8..31).
+// Uses a 1x8 Wave32 layout (one 16x16 WMMA accumulator per wave -> low VGPRs, 11.25 KB LDS),
+// single-pass weight reads for M <= 16, bounds-checked A/C for zero-copy direct output,
+// and split-K partitioning to saturate 12 CUs on narrower N projections.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_wmma_w4a16_16x128_split_k(
+    __global float *c,
+    __global const short *a,
+    __global const uint *b_packed,
+    __global const short *scales,
+    uint m, uint n, uint k,
+    uint group_size,
+    uint split_k,
+    uint pad) {
+    (void)pad;
+    __local short lds_a[16U * LDS_A_STRIDE_128] __attribute__((aligned(16)));
+    __local short lds_b[BN128 * LDS_B_T_STRIDE_128] __attribute__((aligned(16)));
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint block_col = __builtin_amdgcn_workgroup_id_x() * BN128;
+    const uint block_row = __builtin_amdgcn_workgroup_id_y() * 16U;
+    const uint split_idx = __builtin_amdgcn_workgroup_id_z();
+    if (block_col >= n || block_row >= m || split_idx >= split_k) return;
+
+    const uint ktiles = k / BK128;
+    const uint t_begin = (ktiles * split_idx) / split_k;
+    const uint t_end = (ktiles * (split_idx + 1U)) / split_k;
+    if (t_begin >= t_end) return;
+
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31U;
+    const uint warp_n = warp * 16U;
+    const uint out_col = block_col + warp_n + (lane & 15U);
+
+    float8 acc = (float8)(0.0f);
+    const uint a_sub_row = (lane < 16U) ? (lane >> 1) : (8U + ((lane - 16U) >> 1));
+    const uint b_sub_col = lane & 15U;
+
+    const uint sub_col = tid & 127U;
+    const uint cur_col = block_col + sub_col;
+    const uint sub_k0 = (tid >> 7) * 8U;
+    const uint sub_k1 = ((tid >> 7) + 2U) * 8U;
+
+    _Float16 h_sc = (_Float16)1.0f;
+    if (scales != 0) {
+        const ulong s_idx = (group_size > 0U) ?
+            ((ulong)((t_begin * BK128) / group_size) * (ulong)n + (ulong)out_col) : (ulong)out_col;
+        h_sc = *(__global const _Float16 *)(scales + s_idx);
+    }
+    uint val0 = b_packed[(ulong)((t_begin * BK128 + sub_k0) >> 3) * (ulong)n + (ulong)cur_col];
+    uint val1 = b_packed[(ulong)((t_begin * BK128 + sub_k1) >> 3) * (ulong)n + (ulong)cur_col];
+
+    for (uint t = t_begin; t < t_end; ++t) {
+        if (tid < 64U) {
+            const uint load_row = tid >> 2;
+            const uint load_col = (tid & 3U) << 3;
+            short8 aval = (short8)(0);
+            if (block_row + load_row < m) {
+                const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(t * BK128 + load_col);
+                aval = *(__global const short8 *)(a + global_a_idx);
+            }
+            *(__local short8 *)(&lds_a[load_row * LDS_A_STRIDE_128 + load_col]) = aval;
+        }
+
+        // Unpack exact signed 4-bit integers [-8, 7] to FP16 in LDS without rounding by scale;
+        // scale is applied in FP32 after the group-32 WMMA accumulation for ~2e-6 parity.
+        {
+            uint4 w0;
+            w0.x = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 0U));
+            w0.y = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 8U));
+            w0.z = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 16U));
+            w0.w = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 24U));
+            *(__local uint4 *)(&lds_b[sub_col * LDS_B_T_STRIDE_128 + sub_k0]) = w0;
+
+            uint4 w1;
+            w1.x = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 0U));
+            w1.y = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 8U));
+            w1.z = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 16U));
+            w1.w = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 24U));
+            *(__local uint4 *)(&lds_b[sub_col * LDS_B_T_STRIDE_128 + sub_k1]) = w1;
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const float sc_f = (float)h_sc;
+        const uint next_t = t + 1U;
+        if (next_t < t_end) {
+            if (scales != 0) {
+                const ulong s_idx = (group_size > 0U) ?
+                    ((ulong)((next_t * BK128) / group_size) * (ulong)n + (ulong)out_col) : (ulong)out_col;
+                h_sc = *(__global const _Float16 *)(scales + s_idx);
+            }
+            val0 = b_packed[(ulong)((next_t * BK128 + sub_k0) >> 3) * (ulong)n + (ulong)cur_col];
+            val1 = b_packed[(ulong)((next_t * BK128 + sub_k1) >> 3) * (ulong)n + (ulong)cur_col];
+        }
+
+        {
+            float8 tile_acc = (float8)(0.0f);
+            const short16 a_frag0 = *(__local const short16 *)(&lds_a[a_sub_row * LDS_A_STRIDE_128 + 0U]);
+            const short16 b_frag0 = *(__local const short16 *)(&lds_b[(warp_n + b_sub_col) * LDS_B_T_STRIDE_128 + 0U]);
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                : "+v"(tile_acc)
+                : "v"(a_frag0), "v"(b_frag0)
+            );
+            const short16 a_frag1 = *(__local const short16 *)(&lds_a[a_sub_row * LDS_A_STRIDE_128 + 16U]);
+            const short16 b_frag1 = *(__local const short16 *)(&lds_b[(warp_n + b_sub_col) * LDS_B_T_STRIDE_128 + 16U]);
+            __asm__ volatile (
+                "v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+                : "+v"(tile_acc)
+                : "v"(a_frag1), "v"(b_frag1)
+            );
+            acc = fma(tile_acc, (float8)(sc_f), acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const uint row_base = block_row + ((lane < 16U) ? 0U : 8U);
+    if (row_base < m && out_col < n) {
+        __global float *c_ptr = c + ((ulong)split_idx * (ulong)m + (ulong)row_base) * (ulong)n + (ulong)out_col;
+        const ulong n_step = (ulong)n;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (row_base + (uint)e < m) {
+                *c_ptr = acc[e];
+            }
+            c_ptr += n_step;
+        }
+    }
+}
+
 // 16b. Split-K W4A16 GEMV with Nibble-Packed Weights (M=1 decode phase)
 //
 // The byte-per-value GEMV kernels read one byte per weight, so a decode token
@@ -2869,10 +3000,22 @@ void glu_silu_mul_f32(
     __global const float *a,
     __global const float *b,
     uint n) {
-    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
-    if (gid >= n) return;
-    float x = a[gid];
-    c[gid] = (x / (1.0f + exp(-x))) * b[gid];
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15UL) == 0UL) && (((ulong)b & 15UL) == 0UL) && (((ulong)c & 15UL) == 0UL)) {
+        const float4 x = *(__global const float4 *)(a + gid);
+        const float4 y = *(__global const float4 *)(b + gid);
+        const float4 r = (float4)(
+            (x.x / (1.0f + exp(-x.x))) * y.x,
+            (x.y / (1.0f + exp(-x.y))) * y.y,
+            (x.z / (1.0f + exp(-x.z))) * y.z,
+            (x.w / (1.0f + exp(-x.w))) * y.w);
+        *(__global float4 *)(c + gid) = r;
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            float x = a[i];
+            c[i] = (x / (1.0f + exp(-x))) * b[i];
+        }
+    }
 }
 
 // Rotary position embedding in the halved-pair convention: element j rotates with
@@ -3180,28 +3323,23 @@ void flash_attn_f32_gqa128(
     const uint load_d = (lid & 15U) * 8U;
 
     for (uint kv_start = 0U; kv_start < n_kv; kv_start += 16U) {
-        if (lid < 16U) {
-            const uint kv = kv_start + lid;
+        if (wave == 0U) {
             float mv = -INFINITY;
-            if (kv < n_kv) {
-                mv = (mask_pass != 0U) ? (float)as_half((ushort)mask_row[kv]) : 0.0f;
+            if (lane < 16U) {
+                const uint kv = kv_start + lane;
+                if (kv < n_kv) {
+                    mv = (mask_pass != 0U) ? (float)as_half((ushort)mask_row[kv]) : 0.0f;
+                }
+                lds_mask[lane] = mv;
             }
-            lds_mask[lid] = mv;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (lid == 0U) {
-            uint bits = 0U;
-            #pragma unroll
-            for (uint t = 0U; t < 16U; ++t) {
-                if (lds_mask[t] != -INFINITY) bits |= (1U << t);
-            }
-            lds_active_bits = bits;
+            const uint bits = __builtin_amdgcn_ballot_w32(lane < 16U && mv != -INFINITY);
+            if (lane == 0U) lds_active_bits = bits;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
         const uint active_bits = lds_active_bits;
         if (active_bits == 0U) {
+            barrier(CLK_LOCAL_MEM_FENCE);
             continue;
         }
 
@@ -3335,28 +3473,23 @@ void flash_attn_f32_gqa128_split(
 
     for (uint tile = tile_begin; tile < tile_end; ++tile) {
         const uint kv_start = tile << 4;
-        if (lid < 16U) {
-            const uint kv = kv_start + lid;
+        if (wave == 0U) {
             float mv = -INFINITY;
-            if (kv < n_kv) {
-                mv = (mask_pass != 0U) ? (float)as_half((ushort)mask_row[kv]) : 0.0f;
+            if (lane < 16U) {
+                const uint kv = kv_start + lane;
+                if (kv < n_kv) {
+                    mv = (mask_pass != 0U) ? (float)as_half((ushort)mask_row[kv]) : 0.0f;
+                }
+                lds_mask[lane] = mv;
             }
-            lds_mask[lid] = mv;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (lid == 0U) {
-            uint bits = 0U;
-            #pragma unroll
-            for (uint t = 0U; t < 16U; ++t) {
-                if (lds_mask[t] != -INFINITY) bits |= (1U << t);
-            }
-            lds_active_bits = bits;
+            const uint bits = __builtin_amdgcn_ballot_w32(lane < 16U && mv != -INFINITY);
+            if (lane == 0U) lds_active_bits = bits;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
         const uint active_bits = lds_active_bits;
         if (active_bits == 0U) {
+            barrier(CLK_LOCAL_MEM_FENCE);
             continue;
         }
 
