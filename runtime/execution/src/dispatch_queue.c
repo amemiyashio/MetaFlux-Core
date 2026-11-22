@@ -76,6 +76,32 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gx
     if (queued) atomic_fetch_add_explicit(&g_queued_total, 1, memory_order_relaxed);
     return queued || mf_queue_flush();
 }
+bool mf_queue_enqueue(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
+                      uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds) {
+    const char *pipe = getenv("MF_METAFLUX_INTRA_PIPE");
+    if (pipe && strcmp(pipe, "0") == 0) {
+        return mf_queue_launch(kernel, args, size, gx, gy, gz, bx, by, bz, lds);
+    }
+    mf_runtime_execution *context = bound_context();
+    if (!context) return false;
+    const uint32_t limit = queue_depth > 2U ? queue_depth / 2U : 1U;
+    if (g_queued >= limit && !mf_queue_flush()) {
+        return false;
+    }
+    mf_backend_launch_v1 request = {0};
+    request.struct_size = sizeof(request); request.module = 1; request.kernel_id = kernel;
+    request.argument_bytes = args; request.argument_size = size;
+    request.grid[0] = gx; request.grid[1] = gy; request.grid[2] = gz;
+    request.block[0] = bx; request.block[1] = by; request.block[2] = bz;
+    request.dynamic_shared_bytes = lds;
+    const uint64_t started = mf_repo_measurement_start();
+    const bool submitted = mf_runtime_submit(context, &request, 1) == MF_BACKEND_SUCCESS;
+    mf_repo_measurement_queue(started, false);
+    if (!submitted) return false;
+    ++g_queued;
+    atomic_fetch_add_explicit(&g_queued_total, 1, memory_order_relaxed);
+    return true;
+}
 uint64_t mf_queue_queued(void) { return atomic_load_explicit(&g_queued_total, memory_order_relaxed); }
 uint64_t mf_queue_flushes(void) { return atomic_load_explicit(&g_flushes, memory_order_relaxed); }
 double mf_queue_wait_seconds(void) { return (double)atomic_load_explicit(&g_wait_ns, memory_order_relaxed) * 1e-9; }

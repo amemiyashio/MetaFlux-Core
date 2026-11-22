@@ -119,6 +119,8 @@ typedef struct HsaFunctions {
 typedef struct KernelSymbolEntry {
   const char* name;
   uint64_t kernel_object;
+  uint32_t group_segment_size;
+  int has_group_segment_size;
 } KernelSymbolEntry;
 
 static void* s_hsa_lib = NULL;
@@ -841,6 +843,7 @@ int mf_kfd_bridge_load_extra_code_object(const char* path) {
   if (status == HSA_STATUS_SUCCESS) {
     if (s_extra_executable.handle) s_fn.executable_destroy(s_extra_executable);
     s_extra_executable = object.executable;
+    s_kernel_cache_count = 0;
     (void)s_fn.code_object_reader_destroy(object.reader);
   }
   free(image);
@@ -851,12 +854,12 @@ static void release_host_ranges(void);
 
 static int internal_shutdown_locked(void) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE)) return 0;
-  __atomic_store_n(&s_kfd_shutting_down, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&s_kfd_shutting_down, 1, __ATOMIC_SEQ_CST);
 
   /* Drain any in-flight producers currently in launch_kernel */
   int producers_drained = 1;
   pthread_mutex_lock(&s_producer_mutex);
-  if (__atomic_load_n(&s_active_producers, __ATOMIC_ACQUIRE) > 0) {
+  if (__atomic_load_n(&s_active_producers, __ATOMIC_SEQ_CST) > 0) {
     __atomic_store_n(&s_shutdown_at_drain_wait, 1, __ATOMIC_RELEASE);
     if (s_test_shutdown_wait_hook) {
       s_test_shutdown_wait_hook(s_test_shutdown_wait_user_data);
@@ -892,7 +895,7 @@ static int internal_shutdown_locked(void) {
   /* Drain in-flight external sync callers before destroying queue or freeing signals */
   int syncs_drained = 1;
   pthread_mutex_lock(&s_sync_drain_mutex);
-  if (__atomic_load_n(&s_active_syncs, __ATOMIC_ACQUIRE) > 0) {
+  if (__atomic_load_n(&s_active_syncs, __ATOMIC_SEQ_CST) > 0) {
     __atomic_store_n(&s_shutdown_at_drain_wait, 1, __ATOMIC_RELEASE);
     if (s_test_shutdown_wait_hook) {
       s_test_shutdown_wait_hook(s_test_shutdown_wait_user_data);
@@ -1308,7 +1311,7 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
   }
   /* Check cache first */
   for (size_t i = 0; i < s_kernel_cache_count; ++i) {
-    if (strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
+    if (s_kernel_cache[i].name == symbol_name || strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
       return s_kernel_cache[i].kernel_object;
     }
   }
@@ -1325,9 +1328,15 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char* symbol_name) {
     return 0;
   }
 
+  uint32_t group_segment_size = 0;
+  int has_lds = (s_fn.executable_symbol_get_info(
+      symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &group_segment_size) == HSA_STATUS_SUCCESS);
+
   if (s_kernel_cache_count < MAX_CACHED_KERNELS) {
     s_kernel_cache[s_kernel_cache_count].name = symbol_name;
     s_kernel_cache[s_kernel_cache_count].kernel_object = kernel_object;
+    s_kernel_cache[s_kernel_cache_count].group_segment_size = group_segment_size;
+    s_kernel_cache[s_kernel_cache_count].has_group_segment_size = has_lds;
     s_kernel_cache_count++;
   }
 
@@ -1341,13 +1350,30 @@ uint32_t mf_kfd_bridge_get_kernel_group_segment_size(const char* symbol_name) {
 }
 
 int mf_kfd_bridge_query_kernel_group_segment_size(const char* symbol_name, uint32_t* size) {
+  if (!size || !__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || symbol_name == NULL || s_executable.handle == 0) {
+    return -1;
+  }
+  for (size_t i = 0; i < s_kernel_cache_count; ++i) {
+    if ((s_kernel_cache[i].name == symbol_name || strcmp(s_kernel_cache[i].name, symbol_name) == 0) &&
+        s_kernel_cache[i].has_group_segment_size) {
+      *size = s_kernel_cache[i].group_segment_size;
+      return 0;
+    }
+  }
   hsa_executable_symbol_t symbol = {0};
-  if (!size || resolve_kernel_symbol(symbol_name, &symbol) != 0) return -1;
+  if (resolve_kernel_symbol(symbol_name, &symbol) != 0) return -1;
   uint32_t group_segment_size = 0;
   hsa_status_t st = s_fn.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &group_segment_size);
   if (st != HSA_STATUS_SUCCESS) return -1;
   *size = group_segment_size;
+  for (size_t i = 0; i < s_kernel_cache_count; ++i) {
+    if (s_kernel_cache[i].name == symbol_name || strcmp(s_kernel_cache[i].name, symbol_name) == 0) {
+      s_kernel_cache[i].group_segment_size = group_segment_size;
+      s_kernel_cache[i].has_group_segment_size = 1;
+      break;
+    }
+  }
   return 0;
 }
 
@@ -1399,7 +1425,8 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
   __atomic_fetch_add(&s_active_producers, 1U, __ATOMIC_ACQ_REL);
 
 #define LAUNCH_RETURN(ret_val) do { \
-  if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_ACQ_REL) == 0) { \
+  if (__atomic_sub_fetch(&s_active_producers, 1U, __ATOMIC_SEQ_CST) == 0 && \
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_SEQ_CST)) { \
     pthread_mutex_lock(&s_producer_mutex); \
     pthread_cond_broadcast(&s_producer_cond); \
     pthread_mutex_unlock(&s_producer_mutex); \
@@ -1768,7 +1795,8 @@ int mf_kfd_bridge_sync_ticket(uint64_t target) {
 
   int rc = internal_sync_ticket_locked(target);
 
-  if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
+  if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_SEQ_CST) == 0 &&
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_SEQ_CST)) {
     pthread_mutex_lock(&s_sync_drain_mutex);
     pthread_cond_broadcast(&s_sync_cond);
     pthread_mutex_unlock(&s_sync_drain_mutex);
@@ -1823,7 +1851,8 @@ int mf_kfd_bridge_sync_bound(uint64_t expected_generation,uint64_t timeout_ns) {
 
   int rc = internal_sync_ticket_with_timeout(target,timeout_ns);
 
-  if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_ACQ_REL) == 0) {
+  if (__atomic_sub_fetch(&s_active_syncs, 1U, __ATOMIC_SEQ_CST) == 0 &&
+      __atomic_load_n(&s_kfd_shutting_down, __ATOMIC_SEQ_CST)) {
     pthread_mutex_lock(&s_sync_drain_mutex);
     pthread_cond_broadcast(&s_sync_cond);
     pthread_mutex_unlock(&s_sync_drain_mutex);

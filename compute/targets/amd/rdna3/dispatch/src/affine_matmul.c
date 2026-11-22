@@ -47,6 +47,85 @@ bool mf_compute_pack_affine(const void *src,size_t stride,uint32_t k,uint32_t n,
     return ok;
 }
 
+bool mf_compute_pack_affine_u4(const void *src,size_t stride,uint32_t k,uint32_t n,
+        bool offsets,mf_compute_decode_affine_row decode,mf_compute_affine_weight *w) {
+    if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
+    memset(w,0,sizeof(*w));
+    w->generation=mf_kfd_bridge_generation();
+    if (!w->generation) return false;
+    w->k=k; w->n=n; w->packed_bytes=(size_t)(k/8)*n*sizeof(uint32_t);
+    w->group_bytes=(size_t)(k/32)*n*sizeof(float);
+    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        (offsets && mf_kfd_bridge_alloc(w->group_bytes,&w->offsets_host,&w->offsets_va))) {
+        mf_compute_release_affine(w); return false;
+    }
+    int8_t *q=malloc(k);
+    float *sc=malloc((size_t)(k/16)*sizeof(float)),*off=calloc(k/16,sizeof(float));
+    bool ok=q && sc && off;
+    for (uint32_t c=0;ok && c<n;++c) {
+        ok=decode((const char *)src+(size_t)c*stride,q,sc,off,k);
+        if (!ok) break;
+        for (uint32_t i=0;i<k;i+=8) {
+            uint32_t word=0;
+            for (unsigned j=0;j<8;++j) {
+                if (q[i+j]<0 || q[i+j]>15) { ok=false; break; }
+                word|=(uint32_t)(uint8_t)q[i+j]<<(4*j);
+            }
+            if (!ok) break;
+            ((uint32_t *)w->packed_host)[(size_t)(i/8)*n+c]=word;
+        }
+        for (uint32_t g=0;ok && g<k/32;++g) {
+            if (sc[g*2]!=sc[g*2+1] || (offsets && off[g*2]!=off[g*2+1])) { ok=false; break; }
+            ((float *)w->scales_host)[(size_t)g*n+c]=sc[g*2];
+            if (offsets) ((float *)w->offsets_host)[(size_t)g*n+c]=off[g*2];
+        }
+    }
+    free(q);free(sc);free(off);
+    if (!ok) mf_compute_release_affine(w);
+    return ok;
+}
+
+bool mf_compute_pack_affine_i6(const void *src,size_t stride,uint32_t k,uint32_t n,
+        mf_compute_decode_affine_row decode,mf_compute_affine_weight *w) {
+    if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
+    memset(w,0,sizeof(*w));
+    w->generation=mf_kfd_bridge_generation();
+    if (!w->generation) return false;
+    w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
+    w->group_bytes=(size_t)(k/16)*n*sizeof(float);
+    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va)) {
+        mf_compute_release_affine(w); return false;
+    }
+    int8_t *q=malloc(k);
+    float *sc=malloc((size_t)(k/16)*sizeof(float)),*off=calloc(k/16,sizeof(float));
+    bool ok=q && sc && off;
+    for (uint32_t c=0;ok && c<n;++c) {
+        ok=decode((const char *)src+(size_t)c*stride,q,sc,off,k);
+        if (!ok) break;
+        for (uint32_t g=0;ok && g<k/16;++g) {
+            uint32_t w0=0,w1=0,w2=0;
+            for (unsigned j=0;j<16;++j) {
+                const int v=(int)q[g*16+j]+32;
+                if (v<0 || v>63) { ok=false; break; }
+                const uint32_t u=(uint32_t)v;
+                if (j<8) w0|=(u&15U)<<(4*j);
+                else w1|=(u&15U)<<(4*(j-8));
+                w2|=((u>>4)&3U)<<(2*j);
+            }
+            if (!ok) break;
+            ((uint32_t *)w->packed_host)[(size_t)(g*3U+0U)*n+c]=w0;
+            ((uint32_t *)w->packed_host)[(size_t)(g*3U+1U)*n+c]=w1;
+            ((uint32_t *)w->packed_host)[(size_t)(g*3U+2U)*n+c]=w2;
+            ((float *)w->scales_host)[(size_t)g*n+c]=sc[g];
+        }
+    }
+    free(q);free(sc);free(off);
+    if (!ok) mf_compute_release_affine(w);
+    return ok;
+}
+
 /* Scratch belongs to execution. No live view survives its generation. */
 static _Thread_local uint64_t generation,partial_va,output_va;
 static _Thread_local void *partial_host,*output_host;
@@ -61,8 +140,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     if (!ctx || !d || !d->m || !d->n || !d->k ||
         !d->a.device_address || !d->b.device_address || !d->d.device_address ||
         !d->quant_scale_address) return MF_BACKEND_INVALID_ARGUMENT;
+    const bool is_i8 = d->quant_flags==MF_GEMM_QUANT_I8_AFFINE_GROUP16 && d->quant_group_size==16;
+    const bool is_u4 = d->quant_flags==MF_GEMM_QUANT_U4_AFFINE_GROUP32 && d->quant_group_size==32;
+    const bool is_i6 = d->quant_flags==MF_GEMM_QUANT_I6_AFFINE_GROUP16 && d->quant_group_size==16 && !d->quant_zero_address;
     if (d->schema_version!=1 || d->algorithm_hint!=MF_GEMM_ALGO_DEFAULT ||
-        d->quant_flags!=MF_GEMM_QUANT_I8_AFFINE_GROUP16 || d->quant_group_size!=16 ||
+        !(is_i8 || is_u4 || is_i6) ||
         d->alpha!=1 || d->beta!=0 || d->trans_a || d->trans_b || d->epilogue_op_id ||
         d->epilogue_aux_address || d->c.device_address || d->reserved ||
         d->m>4096 || d->n>262144 || d->k>65536 || d->k%256 || d->n%4 ||
@@ -77,12 +159,14 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         d->b.shape[1]!=d->n || d->d.shape[0]!=d->m || d->d.shape[1]!=d->n)
         return MF_BACKEND_INVALID_ARGUMENT;
     const uint32_t m=(uint32_t)d->m,n=(uint32_t)d->n,k=(uint32_t)d->k;
+    const size_t weight_bytes = is_u4 ? (size_t)(k/8)*n*4U : (is_i6 ? (size_t)(k/16)*3U*n*4U : (size_t)k*n);
+    const size_t group_bytes = (size_t)(k/(is_u4 ? 32U : 16U))*n*4U;
     void *destination=NULL,*checked=NULL;
     if (mf_kfd_bridge_resolve_host(ctx->generation,d->d.device_address,(size_t)m*n*4,&destination) ||
         mf_kfd_bridge_resolve_host(ctx->generation,d->a.device_address,(size_t)m*k*4,&checked) ||
-        mf_kfd_bridge_resolve_host(ctx->generation,d->b.device_address,(size_t)k*n,&checked) ||
-        mf_kfd_bridge_resolve_host(ctx->generation,d->quant_scale_address,(size_t)(k/16)*n*4,&checked) ||
-        (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,(size_t)(k/16)*n*4,&checked)))
+        mf_kfd_bridge_resolve_host(ctx->generation,d->b.device_address,weight_bytes,&checked) ||
+        mf_kfd_bridge_resolve_host(ctx->generation,d->quant_scale_address,group_bytes,&checked) ||
+        (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,group_bytes,&checked)))
         return MF_BACKEND_INVALID_ARGUMENT;
     if (!mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
     if (generation!=ctx->generation) {
@@ -90,21 +174,45 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         partial_capacity=output_capacity=0; partial_va=output_va=0;
     }
     const uint32_t split=n<8192 ? 8 : (n<32768 ? 4 : 1);
-    /* The measured output projection uses scale-only weights and full eight-row tiles. */
-    const bool rows8 = (m == 8 || m == 16) && n == 152064 && k == 3584 && !d->quant_zero_address;
-    /* Within each K partition, one row group can share decoded weights across
-     * every live row. The reducer still consumes [row][split][column]. */
-    const bool tail = m >= 5 && m <= 8 &&
-        (split > 1 || (m < 8 && !d->quant_zero_address));
-    const uint32_t row_groups = tail ? 1 : (rows8 ? m / 8 : (m + 3) / 4);
-    const char *name = m == 1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
-    if (tail) {
-        static const char *const kernels[] = {
-            "gemm_affine_i8_f32_m5", "gemm_affine_i8_f32_m6",
-            "gemm_affine_i8_f32_m7", "gemm_affine_i8_f32_m8"
+    uint32_t row_groups = 1U;
+    const char *name = NULL;
+    if (is_u4) {
+        static const char *const u4_kernels[8] = {
+            "gemm_affine_u4_f32_m1", "gemm_affine_u4_f32_m2",
+            "gemm_affine_u4_f32_m3", "gemm_affine_u4_f32_m4",
+            "gemm_affine_u4_f32_m5", "gemm_affine_u4_f32_m6",
+            "gemm_affine_u4_f32_m7", "gemm_affine_u4_f32_m8"
         };
-        name = kernels[m - 5];
-    } else if (rows8) name = "gemm_affine_i8_f32_m8";
+        if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
+        else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_u4_f32_m8"; }
+        else { row_groups = (m + 3U) / 4U; name = "gemm_affine_u4_f32_m4_dyn"; }
+    } else if (is_i6) {
+        static const char *const i6_kernels[8] = {
+            "gemm_affine_i6_f32_m1", "gemm_affine_i6_f32_m2",
+            "gemm_affine_i6_f32_m3", "gemm_affine_i6_f32_m4",
+            "gemm_affine_i6_f32_m5", "gemm_affine_i6_f32_m6",
+            "gemm_affine_i6_f32_m7", "gemm_affine_i6_f32_m8"
+        };
+        if (m <= 8U) { row_groups = 1U; name = i6_kernels[m - 1U]; }
+        else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_i6_f32_m8"; }
+        else { row_groups = (m + 3U) / 4U; name = "gemm_affine_i6_f32_m4_dyn"; }
+    } else {
+        /* The measured output projection uses scale-only weights and full eight-row tiles. */
+        const bool rows8 = (m == 8 || m == 16) && n == 152064 && k == 3584 && !d->quant_zero_address;
+        /* Within each K partition, one row group can share decoded weights across
+         * every live row. The reducer still consumes [row][split][column]. */
+        const bool tail = m >= 5 && m <= 8 &&
+            (split > 1 || (m < 8 && !d->quant_zero_address));
+        row_groups = tail ? 1 : (rows8 ? m / 8 : (m + 3) / 4);
+        name = m == 1 ? "gemm_affine_i8_f32" : "gemm_affine_i8_f32_m4";
+        if (tail) {
+            static const char *const kernels[] = {
+                "gemm_affine_i8_f32_m5", "gemm_affine_i8_f32_m6",
+                "gemm_affine_i8_f32_m7", "gemm_affine_i8_f32_m8"
+            };
+            name = kernels[m - 5];
+        } else if (rows8) name = "gemm_affine_i8_f32_m8";
+    }
     const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
     const uint64_t reduce=mf_kfd_bridge_get_kernel_object("affine_reduce");
     if (!kernel || !reduce || !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4) ||
@@ -113,11 +221,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     struct { uint64_t out,a,q,s,o; uint32_t m,n,k,split; } args={
         split>1?partial_va:output_va,d->a.device_address,d->b.device_address,
         d->quant_scale_address,d->quant_zero_address,m,n,k,split};
-    bool ok=mf_queue_launch(kernel,&args,sizeof(args),((n/4+255)/256)*256,
+    bool ok=mf_queue_enqueue(kernel,&args,sizeof(args),((n/4+255)/256)*256,
         row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name));
     if (ok && split>1) {
         struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={output_va,partial_va,m,n,split,0};
-        ok=mf_queue_launch(reduce,&r,sizeof(r),((m*n+255)/256)*256,1,1,256,1,1,0);
+        ok=mf_queue_enqueue(reduce,&r,sizeof(r),((m*n+255)/256)*256,1,1,256,1,1,0);
     }
     const bool drained=mf_queue_flush();
     if (!ok || !drained) return MF_BACKEND_INTERNAL_ERROR;

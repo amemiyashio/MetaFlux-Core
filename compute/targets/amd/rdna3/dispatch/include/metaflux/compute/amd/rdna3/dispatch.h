@@ -12,6 +12,10 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context*, const mf_comput
 bool mf_compute_weights_are_w4(void);
 bool mf_compute_pack_affine(const void *,size_t,uint32_t,uint32_t,bool,
                            mf_compute_decode_affine_row,mf_compute_affine_weight *);
+bool mf_compute_pack_affine_u4(const void *,size_t,uint32_t,uint32_t,bool,
+                               mf_compute_decode_affine_row,mf_compute_affine_weight *);
+bool mf_compute_pack_affine_i6(const void *,size_t,uint32_t,uint32_t,
+                               mf_compute_decode_affine_row,mf_compute_affine_weight *);
 void mf_compute_release_affine(mf_compute_affine_weight *);
 mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *,const mf_gemm_descriptor_t *);
 bool mf_compute_pack_weight(const void *, size_t row_stride, uint32_t k, uint32_t n,

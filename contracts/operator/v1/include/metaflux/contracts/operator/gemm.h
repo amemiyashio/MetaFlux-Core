@@ -35,6 +35,12 @@ typedef enum mf_gemm_algorithm {
  * quant_zero_address denotes the additive offset for this flag only.
  * Activations/output are compact F32. No weight or activation requantization. */
 #define MF_GEMM_QUANT_I8_AFFINE_GROUP16 UINT32_C(2)
+/* Compact unsigned 4-bit codes (0..15), eight K values per uint32 in [K/8][N]
+ * order, with F32 scale and optional additive offset in [K/32][N] order. */
+#define MF_GEMM_QUANT_U4_AFFINE_GROUP32 UINT32_C(3)
+/* Compact biased 6-bit codes (code = q + 32 in 0..63), sixteen K values per
+ * three uint32 words in [(K/16)*3][N] order, with F32 scale in [K/16][N] order. */
+#define MF_GEMM_QUANT_I6_AFFINE_GROUP16 UINT32_C(4)
 
 
 

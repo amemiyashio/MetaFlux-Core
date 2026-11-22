@@ -87,6 +87,29 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (!request || !request->out || !request->q || !request->k || !request->v ||
       !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
       !request->n_kv || !isfinite(request->scale)) return false;
+  const char *gqa_env = getenv("MF_METAFLUX_ATTN_GQA");
+  const bool gqa_allowed = !gqa_env || strcmp(gqa_env, "0") != 0;
+  const bool gqa_eligible = gqa_allowed &&
+      request->dv == 128U &&
+      (request->n_head % request->n_head_kv) == 0U &&
+      (request->n_head / request->n_head_kv) >= 2U &&
+      (request->q & 15ULL) == 0ULL && (request->out & 15ULL) == 0ULL &&
+      (request->k & 15ULL) == 0ULL && (request->v & 15ULL) == 0ULL &&
+      (request->q_st_t & 3U) == 0U && (request->q_st_h & 3U) == 0U &&
+      (request->out_st_t & 3U) == 0U && (request->out_st_h & 3U) == 0U &&
+      (request->kv_st_k & 7U) == 0U && (request->kv_st_g & 7U) == 0U;
+  if (gqa_eligible) {
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128");
+    if (kernel) {
+      const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32_gqa128");
+      const uint32_t group = request->n_head / request->n_head_kv;
+      const uint32_t q_chunks = (group + 7U) >> 3;
+      const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
+      if (!mf_queue_launch(kernel, request, sizeof(*request), groups * 256U,
+                           1, 1, 256, 1, 1, lds)) return false;
+      return mf_queue_flush();
+    }
+  }
   const char *wave8 = request->n_kv <= 2048U ? getenv("MF_METAFLUX_ATTN_WAVE8") : NULL;
   const char *name = wave8 && strcmp(wave8, "1") == 0 ? "flash_attn_f32_wave8" : "flash_attn_f32";
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
@@ -144,8 +167,8 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
     struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
       table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
         request->freq_base,request->freq_scale,request->attn_factor,0};
-    if (!table_kernel || !mf_queue_launch(table_kernel,&table_args,sizeof(table_args),
-        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0) || !mf_queue_flush()) return false;
+    if (!table_kernel || !mf_queue_enqueue(table_kernel,&table_args,sizeof(table_args),
+        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0)) return false;
     if (version) { saved=*request; saved_version=version; }
   } else if (!reuse) {
     const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
@@ -164,7 +187,10 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
     uint32_t rows,n_head,head_dim,n_dims;
   } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
   const uint32_t work=request->rows*pairs;
-  return mf_queue_launch(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0);
+  const bool ok = mf_queue_enqueue(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0);
+  const bool drained = mf_queue_flush();
+  if (!ok || !drained) { saved_version = 0; return false; }
+  return true;
 }
 bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
   if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||

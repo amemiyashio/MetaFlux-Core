@@ -51,31 +51,54 @@ bool mf_decode_affine_q6k(const void *src,int8_t *q,float *s,float *o,uint32_t k
     }
     return true;
 }
-typedef struct { const void *data; enum ggml_type type; mf_compute_affine_weight weight; } entry;
+typedef struct { const void *data; enum ggml_type type; uint32_t quant_flags, group_size; mf_compute_affine_weight weight; } entry;
 static entry cache[16];
 static unsigned count;
 static uint64_t generation;
-static mf_compute_affine_weight *get_weight(const struct ggml_tensor *t) {
+static bool affine_compact_enabled(void) {
+    const char *s = getenv("MF_METAFLUX_AFFINE_COMPACT");
+    return !s || strcmp(s, "0") != 0;
+}
+static entry *get_weight_entry(const struct ggml_tensor *t) {
     const uint64_t gen=mf_kfd_bridge_generation();
     if (!gen || !t->data) return NULL;
     if (generation!=gen) { memset(cache,0,sizeof(cache));count=0;generation=gen; }
     for (unsigned i=0;i<count;++i)
         if (cache[i].data==t->data && cache[i].type==t->type &&
-            cache[i].weight.k==t->ne[0] && cache[i].weight.n==t->ne[1]) return &cache[i].weight;
+            cache[i].weight.k==t->ne[0] && cache[i].weight.n==t->ne[1]) return &cache[i];
     if (count==16) return NULL;
     mf_compute_decode_affine_row decode=t->type==GGML_TYPE_Q4_K ? mf_decode_affine_q4k :
         (t->type==GGML_TYPE_Q6_K ? mf_decode_affine_q6k : NULL);
-    if (!decode || !mf_compute_pack_affine(t->data,t->nb[1],t->ne[0],t->ne[1],
-        t->type==GGML_TYPE_Q4_K,decode,&cache[count].weight)) return NULL;
+    if (!decode) return NULL;
+    bool packed = false;
+    uint32_t qflags = MF_GEMM_QUANT_I8_AFFINE_GROUP16;
+    uint32_t gsize = 16U;
+    if (affine_compact_enabled()) {
+        if (t->type==GGML_TYPE_Q4_K) {
+            packed = mf_compute_pack_affine_u4(t->data,t->nb[1],t->ne[0],t->ne[1],true,decode,&cache[count].weight);
+            qflags = MF_GEMM_QUANT_U4_AFFINE_GROUP32;
+            gsize = 32U;
+        } else if (t->type==GGML_TYPE_Q6_K) {
+            packed = mf_compute_pack_affine_i6(t->data,t->nb[1],t->ne[0],t->ne[1],decode,&cache[count].weight);
+            qflags = MF_GEMM_QUANT_I6_AFFINE_GROUP16;
+            gsize = 16U;
+        }
+    } else {
+        packed = mf_compute_pack_affine(t->data,t->nb[1],t->ne[0],t->ne[1],
+            t->type==GGML_TYPE_Q4_K,decode,&cache[count].weight);
+    }
+    if (!packed) return NULL;
     cache[count].data=t->data;cache[count].type=t->type;
-    return &cache[count++].weight;
+    cache[count].quant_flags=qflags;cache[count].group_size=gsize;
+    return &cache[count++];
 }
 bool mf_affine_matmul(struct ggml_tensor *node) {
-    mf_compute_affine_weight *w=get_weight(node->src[0]);
-    if (!w) return false;
+    entry *e=get_weight_entry(node->src[0]);
+    if (!e) return false;
+    mf_compute_affine_weight *w=&e->weight;
     mf_gemm_descriptor_t d={0};
     d.schema_version=1;d.m=node->ne[1];d.n=w->n;d.k=w->k;d.alpha=1;
-    d.quant_flags=MF_GEMM_QUANT_I8_AFFINE_GROUP16;d.quant_group_size=16;
+    d.quant_flags=e->quant_flags;d.quant_group_size=e->group_size;
     d.quant_scale_address=w->scales_va;d.quant_zero_address=w->offsets_va;
     d.b.device_address=w->packed_va;
     if (!mf_tensor_address(node->src[1],&d.a.device_address) ||

@@ -28,6 +28,7 @@ uint64_t mf_kfd_bridge_get_kernel_object(const char *name) {
   if (missing_kernel) return 0;
   if (!strcmp(name,"cast_f32_to_f16")) return 1;
   if (!strcmp(name,"rope_table_f32")) return 6;
+  if (!strcmp(name,"gemm_wmma_w4a16_64x128")) return 7;
   if (!strncmp(name,"gemm_wmma_",10)) return 2;
   if (!strncmp(name,"gemv_w",6)) return 3;
   if (!strcmp(name,"split_k_reduce")) return 4;
@@ -77,10 +78,11 @@ bool mf_queue_launch(uint64_t kernel,const void *data,size_t size,uint32_t gx,ui
     const float *input=(const float *)(uintptr_t)a->src;
     uint16_t *output=(uint16_t *)(uintptr_t)a->dst;
     for (uint32_t i=0;i<a->n;++i) { _Float16 value=(_Float16)input[i];memcpy(output+i,&value,2); }
-  } else if (kernel==2) {
+  } else if (kernel==2 || kernel==7) {
     struct args {uint64_t c,a,b,scales;uint32_t m,n,k,group;};const struct args *a=data;
     float *output=(float *)(uintptr_t)a->c;const uint16_t *input=(const uint16_t *)(uintptr_t)a->a;
-    assert(a->m%128U==0 && gy==a->m/128U);
+    const uint32_t tile=kernel==7 ? 64U : 128U;
+    assert(a->m%tile==0 && gy==a->m/tile);
     for (uint32_t row=0;row<a->m;++row) for (uint32_t col=0;col<a->n;++col) {
       float sum=0;
       for (uint32_t k=0;k<a->k;++k) sum+=half_value(input[(size_t)row*a->k+k])*packed_weight(a->b,a->scales,a->n,k,col,a->group);
@@ -106,6 +108,10 @@ bool mf_queue_launch(uint64_t kernel,const void *data,size_t size,uint32_t gx,ui
     }
   }
   return true;
+}
+bool mf_queue_enqueue(uint64_t kernel,const void *data,size_t size,uint32_t gx,uint32_t gy,
+    uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds) {
+  return mf_queue_launch(kernel,data,size,gx,gy,gz,bx,by,bz,lds);
 }
 
 static void decode_float_row(const void *source,float *output,int64_t count) {
