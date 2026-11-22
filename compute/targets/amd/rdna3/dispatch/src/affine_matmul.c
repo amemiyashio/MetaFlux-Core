@@ -185,6 +185,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_u4_f32_m7", "gemm_affine_u4_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
+        else if ((m % 16U) == 0U) { row_groups = m / 16U; name = "gemm_affine_u4_f32_m16"; }
         else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_u4_f32_m8"; }
         else { row_groups = (m + 3U) / 4U; name = "gemm_affine_u4_f32_m4_dyn"; }
     } else if (is_i6) {
@@ -195,6 +196,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_i6_f32_m7", "gemm_affine_i6_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = i6_kernels[m - 1U]; }
+        else if ((m % 16U) == 0U) { row_groups = m / 16U; name = "gemm_affine_i6_f32_m16"; }
         else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_i6_f32_m8"; }
         else { row_groups = (m + 3U) / 4U; name = "gemm_affine_i6_f32_m4_dyn"; }
     } else {

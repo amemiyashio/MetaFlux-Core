@@ -77,9 +77,69 @@ static void drain_pending_timeout_pins_locked(
   }
 }
 
+template <typename T, std::size_t InlineCap>
+struct SmallVec final {
+  std::array<T, InlineCap> inline_buf{};
+  std::size_t count = 0;
+  std::vector<T> heap_buf;
+
+  bool using_heap() const noexcept { return !heap_buf.empty(); }
+  std::size_t size() const noexcept { return using_heap() ? heap_buf.size() : count; }
+  bool empty() const noexcept { return size() == 0; }
+  T* data() noexcept { return using_heap() ? heap_buf.data() : inline_buf.data(); }
+  const T* data() const noexcept { return using_heap() ? heap_buf.data() : inline_buf.data(); }
+  T& operator[](std::size_t i) noexcept { return data()[i]; }
+  const T& operator[](std::size_t i) const noexcept { return data()[i]; }
+  std::span<const T> span() const noexcept { return {data(), size()}; }
+
+  void assign(std::span<const T> src) {
+    heap_buf.clear();
+    if (src.size() <= InlineCap) {
+      for (std::size_t i = 0; i < src.size(); ++i) inline_buf[i] = src[i];
+      count = src.size();
+    } else {
+      count = 0;
+      heap_buf.assign(src.begin(), src.end());
+    }
+  }
+
+  void resize_zero(std::size_t n) {
+    heap_buf.clear();
+    if (n <= InlineCap) {
+      for (std::size_t i = 0; i < n; ++i) inline_buf[i] = T{};
+      count = n;
+    } else {
+      count = 0;
+      heap_buf.assign(n, T{});
+    }
+  }
+
+  void push_back(const T& value) {
+    if (using_heap()) {
+      heap_buf.push_back(value);
+    } else if (count < InlineCap) {
+      inline_buf[count++] = value;
+    } else {
+      heap_buf.reserve(InlineCap * 2U);
+      heap_buf.assign(inline_buf.begin(), inline_buf.begin() + count);
+      count = 0;
+      heap_buf.push_back(value);
+    }
+  }
+
+  std::vector<T> to_vector() {
+    if (using_heap()) {
+      return std::move(heap_buf);
+    }
+    std::vector<T> out(inline_buf.begin(), inline_buf.begin() + count);
+    count = 0;
+    return out;
+  }
+};
+
 struct PinScopeGuard final {
   Session::State* state = nullptr;
-  std::vector<void*> pinned_ptrs;
+  SmallVec<void*, 8> pinned_ptrs;
   bool active = true;
 
   void dismiss() noexcept { active = false; }
@@ -87,8 +147,8 @@ struct PinScopeGuard final {
   ~PinScopeGuard() {
     if (active && state != nullptr && !pinned_ptrs.empty()) {
       std::lock_guard<std::mutex> lock(state->pinned_cache_mutex);
-      for (void* ptr : pinned_ptrs) {
-        auto it = state->pinned_cache.find(ptr);
+      for (std::size_t i = 0; i < pinned_ptrs.size(); ++i) {
+        auto it = state->pinned_cache.find(pinned_ptrs[i]);
         if (it != state->pinned_cache.end() && it->second.pin_count > 0) {
           it->second.pin_count--;
         }
@@ -388,15 +448,15 @@ struct Launch::Impl {
   PinScopeGuard pins;
   std::unique_lock<std::mutex> queue_lock;
   QueueSlot* slot = nullptr;
-  std::vector<Buffer> buffers;
-  std::vector<Placement> placements;
-  std::vector<std::uint64_t> addresses;
+  SmallVec<Buffer, 8> buffers;
+  SmallVec<Placement, 8> placements;
+  SmallVec<std::uint64_t, 8> addresses;
   bool submitted = false;
   bool completion_submitted = false;
   bool completed = false;
-  explicit Impl(Session::State* state) : owner(state), pins{state, {}} {}
+  explicit Impl(Session::State* state) : owner(state), pins{state, {}, true} {}
   void retain() {
-    if (!pins.pinned_ptrs.empty()) slot->pending_timeout_pins.push_back(std::move(pins.pinned_ptrs));
+    if (!pins.pinned_ptrs.empty()) slot->pending_timeout_pins.push_back(pins.pinned_ptrs.to_vector());
     pins.dismiss();
     slot->timed_out_in_flight = true;
   }
@@ -417,7 +477,7 @@ Launch::~Launch() {
     state.retain();
   }
 }
-std::span<const std::uint64_t> Launch::addresses() const noexcept { return impl_->addresses; }
+std::span<const std::uint64_t> Launch::addresses() const noexcept { return impl_->addresses.span(); }
 mf_backend_binding_v1 Launch::binding() noexcept {
   static const mf_backend_api_v1 api=[] {
     mf_backend_api_v1 table{};
@@ -456,16 +516,16 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
   auto launch=std::unique_ptr<Launch>(new Launch);
   launch->impl_=std::make_unique<Launch::Impl>(state_.get());
   auto& frame=*launch->impl_;
-  frame.buffers.assign(buffers.begin(),buffers.end());
-  frame.placements.assign(placements.begin(),placements.end());
+  frame.buffers.assign(buffers);
+  frame.placements.assign(placements);
+  frame.addresses.resize_zero(buffers.size());
   auto& pin_guard=frame.pins;
   // Phase 1: Resolve and register/pin input buffers without holding any queue locks.
   // This establishes a strict lock hierarchy: pinned_cache_mutex (Level 1) is never
   // acquired while holding any queue mutex (Level 2), completely eliminating AB-BA deadlocks.
-  std::vector<std::uint64_t> pinned_gpu_vas(buffers.size(), 0U);
   for (std::size_t i = 0; i < buffers.size(); ++i) {
     if (buffers[i].gpu_va != 0U) {
-      pinned_gpu_vas[i] = buffers[i].gpu_va;
+      frame.addresses[i] = buffers[i].gpu_va;
       continue;
     }
 
@@ -479,7 +539,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
           if (it->second.size_bytes >= buffers[i].size_bytes) {
             it->second.pin_count++;
             pin_guard.pinned_ptrs.push_back(buffers[i].bytes);
-            pinned_gpu_vas[i] = it->second.gpu_va;
+            frame.addresses[i] = it->second.gpu_va;
             continue;
           } else {
             // Buffer expanded: unpin previous registration only if not in use
@@ -503,7 +563,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
       ptr_info.size = sizeof(ptr_info);
       if (hsa_amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) == HSA_STATUS_SUCCESS &&
           ptr_info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && ptr_info.agentBaseAddress != nullptr) {
-        pinned_gpu_vas[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr_info.agentBaseAddress));
+        frame.addresses[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr_info.agentBaseAddress));
         continue;
       }
 
@@ -513,7 +573,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
       if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
           locked_gpu_ptr != nullptr) {
         const auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
-        pinned_gpu_vas[i] = gpu_va;
+        frame.addresses[i] = gpu_va;
 
         std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
         state_->unpinnable_cache.erase(buffers[i].bytes);
@@ -621,7 +681,6 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
 
   frame.queue_lock=std::move(slot_lock);
   frame.slot=&slot;
-  frame.addresses=pinned_gpu_vas;
   slot.staging_buffers.resize(std::max(slot.staging_buffers.size(),buffers.size()));
   slot.staging_local.resize(std::max(slot.staging_local.size(),buffers.size()),false);
   for (std::size_t i=0;i<buffers.size();++i) {
