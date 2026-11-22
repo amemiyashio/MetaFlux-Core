@@ -67,6 +67,9 @@ The Skill at `.agents/skills/repo-agent-conformance/SKILL.md` guides the same CL
 4. `handoff` preserves the full attempt for another agent.
 5. `settle` performs candidate challenge or parent integration.
 6. `deliver` requires a clean root, fresh evidence, and a verified parent.
+7. If an optional local, Git-excluded [GEMINI.md](../GEMINI.md) exists at the
+   repository root, read and follow its local operator rules before committing
+   or publishing.
 
 `repo-goal.json` is the product objective and accepted-progress authority.
 `repo_project/repo-plan.json` is the recursive orchestration graph. Git history

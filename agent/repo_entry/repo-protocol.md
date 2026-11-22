@@ -109,7 +109,9 @@ Goal; no parallel progress ledger is created.
 
 `deliver` fast-forwards the verified parent integration into the clean project
 root and writes the delivery identity. Publication can remain local, create a
-commit, or invoke the configured canonical transport.
+commit, or invoke the configured canonical transport. Before committing or
+publishing, also read and follow any optional local, Git-excluded `GEMINI.md`
+present at the repository root.
 
 Task states are only `ready`, `implementing`, `checking`, `blocked`, and
 `delivered`. Dependency waiting is derived from the graph. Agent, lease, attempt,
