@@ -2,12 +2,14 @@
 
 #include "metaflux/client/protocol.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <pthread.h>
 
 #include <unistd.h>
 
@@ -266,12 +268,40 @@ mf_shared_status_v1 RegistryView::required_legacy_mapping_size(std::uint32_t dev
   return MF_SHARED_SUCCESS;
 }
 
+namespace {
+std::atomic<std::uint32_t> g_cached_owner_pid{0U};
+std::atomic<std::uint64_t> g_cached_owner_start_time{0U};
+std::atomic<bool> g_owner_atfork_registered{false};
+
+void reset_cached_owner_after_fork() noexcept {
+  g_cached_owner_pid.store(0U, std::memory_order_relaxed);
+  g_cached_owner_start_time.store(0U, std::memory_order_relaxed);
+}
+} // namespace
+
 mf_shared_status_v1 RegistryView::current_owner_identity(mf_owner_identity_v1& out_owner) noexcept {
+  const std::uint32_t cached_pid = g_cached_owner_pid.load(std::memory_order_acquire);
+  if (cached_pid != 0U) {
+    const std::uint64_t start_time = g_cached_owner_start_time.load(std::memory_order_relaxed);
+    if (start_time != 0U) {
+      out_owner = {.start_time_ticks = start_time, .pid = cached_pid, .reserved = 0U};
+      return MF_SHARED_SUCCESS;
+    }
+  }
+  bool expected = false;
+  if (g_owner_atfork_registered.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    (void)::pthread_atfork(nullptr, nullptr, &reset_cached_owner_after_fork);
+  }
   const auto pid = static_cast<std::uint32_t>(::getpid());
-  std::uint64_t start_time = 0;
-  if (pid == 0U || !read_process_start_time(pid, start_time)) {
+  if (pid == 0U) {
     return MF_SHARED_SYSTEM_ERROR;
   }
+  std::uint64_t start_time = 0;
+  if (!read_process_start_time(pid, start_time)) {
+    return MF_SHARED_SYSTEM_ERROR;
+  }
+  g_cached_owner_start_time.store(start_time, std::memory_order_relaxed);
+  g_cached_owner_pid.store(pid, std::memory_order_release);
   out_owner = {.start_time_ticks = start_time, .pid = pid, .reserved = 0U};
   return MF_SHARED_SUCCESS;
 }

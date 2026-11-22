@@ -9,6 +9,7 @@
 
 static _Thread_local uint64_t g_queued;
 static _Thread_local bool g_failed;
+static _Thread_local bool g_graph_async;
 static _Thread_local mf_runtime_execution execution_context;
 static _Thread_local uint32_t queue_depth;
 static atomic_uint_fast64_t g_queued_total, g_flushes, g_wait_ns;
@@ -50,8 +51,27 @@ bool mf_queue_flush(void) {
     if (!ok) g_failed = true; /* No reuse of scratch or submissions after a failed drain. */
     return ok;
 }
+void mf_queue_set_graph_async(bool enabled) {
+    if (!enabled) {
+        g_graph_async = false;
+        return;
+    }
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("MF_METAFLUX_GRAPH_ASYNC");
+        cached = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    g_graph_async = cached != 0;
+}
+bool mf_queue_is_graph_async(void) {
+    return g_graph_async;
+}
 bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
                      uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds) {
+    if (g_graph_async) {
+        return mf_queue_enqueue_flags(kernel, args, size, gx, gy, gz, bx, by, bz, lds,
+                                      MF_BACKEND_LAUNCH_AGENT_COHERENCE);
+    }
     mf_runtime_execution *context = bound_context();
     if (!context) return false;
     const char *value = getenv("MF_METAFLUX_ASYNC");
@@ -76,11 +96,24 @@ bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gx
     if (queued) atomic_fetch_add_explicit(&g_queued_total, 1, memory_order_relaxed);
     return queued || mf_queue_flush();
 }
-bool mf_queue_enqueue(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
-                      uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds) {
-    const char *pipe = getenv("MF_METAFLUX_INTRA_PIPE");
-    if (pipe && strcmp(pipe, "0") == 0) {
+bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
+                            uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds,
+                            uint32_t launch_flags) {
+    static int pipe_cached = -1;
+    if (pipe_cached < 0) {
+        const char *pipe = getenv("MF_METAFLUX_INTRA_PIPE");
+        pipe_cached = (!pipe || strcmp(pipe, "0") != 0) ? 1 : 0;
+    }
+    if (pipe_cached == 0) {
         return mf_queue_launch(kernel, args, size, gx, gy, gz, bx, by, bz, lds);
+    }
+    static int flags_cached = -1;
+    if (flags_cached < 0) {
+        const char *flags_env = getenv("MF_METAFLUX_AQL_FLAGS");
+        flags_cached = (!flags_env || strcmp(flags_env, "0") != 0) ? 1 : 0;
+    }
+    if (flags_cached == 0) {
+        launch_flags = 0U;
     }
     mf_runtime_execution *context = bound_context();
     if (!context) return false;
@@ -94,6 +127,7 @@ bool mf_queue_enqueue(uint64_t kernel, const void *args, size_t size, uint32_t g
     request.grid[0] = gx; request.grid[1] = gy; request.grid[2] = gz;
     request.block[0] = bx; request.block[1] = by; request.block[2] = bz;
     request.dynamic_shared_bytes = lds;
+    request.flags = launch_flags;
     const uint64_t started = mf_repo_measurement_start();
     const bool submitted = mf_runtime_submit(context, &request, 1) == MF_BACKEND_SUCCESS;
     mf_repo_measurement_queue(started, false);
@@ -101,6 +135,10 @@ bool mf_queue_enqueue(uint64_t kernel, const void *args, size_t size, uint32_t g
     ++g_queued;
     atomic_fetch_add_explicit(&g_queued_total, 1, memory_order_relaxed);
     return true;
+}
+bool mf_queue_enqueue(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
+                      uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds) {
+    return mf_queue_enqueue_flags(kernel, args, size, gx, gy, gz, bx, by, bz, lds, 0U);
 }
 uint64_t mf_queue_queued(void) { return atomic_load_explicit(&g_queued_total, memory_order_relaxed); }
 uint64_t mf_queue_flushes(void) { return atomic_load_explicit(&g_flushes, memory_order_relaxed); }

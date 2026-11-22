@@ -458,22 +458,63 @@ static mf_shared_status_v1 mf_client_ring_register_waiter(uint32_t* waiter_count
   }
 }
 
+static inline void mf_client_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t* waiter_count,
                                                uint32_t* wake_sequence, uint64_t timeout_ns,
                                                int (*ready)(const mf_client_ring_v1*)) {
+  /* Pure performance hint (no TLS to keep libcuda.so DT_NEEDED strictly libc.so.6). */
+  static uint64_t g_idle_ring = UINT64_C(0);
+  static uint64_t g_idle_position = UINT64_C(0);
   struct timespec timeout = {0, 0};
   const struct timespec* timeout_pointer = &timeout;
+  const uint64_t ring_key = (uint64_t)(uintptr_t)ring;
   uint32_t observed_sequence = 0;
+  uint64_t current_position = UINT64_C(0);
   long result = 0;
 
   if (!mf_client_ring_handle_valid(ring)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
   if (ready != (int (*)(const mf_client_ring_v1*))0 && ready(ring) != 0) {
+    if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+      mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
+    }
     return MF_SHARED_SUCCESS;
   }
   if (timeout_ns == UINT64_C(0)) {
     return MF_SHARED_WOULD_BLOCK;
+  }
+
+  /* Adaptive bounded userspace spin (zero clock_gettime syscalls): catch hot
+   * cross-process completions and bursts without kernel futex round-trips,
+   * while skipping spin immediately after an idle timeout on an unchanged ring. */
+  if (ready != (int (*)(const mf_client_ring_v1*))0) {
+    current_position = (ready == mf_client_ring_is_readable)
+                           ? mf_atomic_load_u64_relaxed(&ring->header->consumer.position)
+                           : mf_atomic_load_u64_relaxed(&ring->header->producer.position);
+    const int ring_idle =
+        (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key &&
+         mf_atomic_load_u64_relaxed(&g_idle_position) == current_position);
+    if (!ring_idle && timeout_ns >= UINT64_C(10000)) {
+      const uint32_t max_spins = timeout_ns >= UINT64_C(50000) ? UINT32_C(2048) : UINT32_C(512);
+      uint32_t spin = 0;
+      for (spin = 0; spin < max_spins; ++spin) {
+        if (ready(ring) != 0) {
+          if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+            mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
+          }
+          return MF_SHARED_SUCCESS;
+        }
+        mf_client_cpu_relax();
+      }
+    }
   }
 
   observed_sequence = mf_atomic_load_u32_acquire(wake_sequence);
@@ -487,6 +528,9 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
       (ready == (int (*)(const mf_client_ring_v1*))0 &&
        mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
     (void)mf_atomic_fetch_sub_u32_acq_rel(waiter_count, UINT32_C(1));
+    if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+      mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
+    }
     return MF_SHARED_SUCCESS;
   }
 
@@ -503,12 +547,19 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
   if ((ready != (int (*)(const mf_client_ring_v1*))0 && ready(ring) != 0) ||
       (ready == (int (*)(const mf_client_ring_v1*))0 &&
        mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
+    if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+      mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
+    }
     return MF_SHARED_SUCCESS;
   }
   if (result == 0 || errno == EAGAIN) {
     return MF_SHARED_RETRY;
   }
   if (errno == ETIMEDOUT) {
+    if (ready != (int (*)(const mf_client_ring_v1*))0) {
+      mf_atomic_store_u64_relaxed(&g_idle_position, current_position);
+      mf_atomic_store_u64_relaxed(&g_idle_ring, ring_key);
+    }
     return MF_SHARED_TIMEOUT;
   }
   if (errno == EINTR) {

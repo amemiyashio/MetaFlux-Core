@@ -150,6 +150,9 @@ static bool mf_ensure_scratch(void ** cpu, uint64_t * va, size_t * capacity, siz
         alloc_bytes = min_scratch;
     }
     if (*cpu != NULL) {
+        if (!mf_queue_flush()) {
+            return false;
+        }
         mf_kfd_bridge_free(*cpu, *capacity);
         *cpu = NULL;
         *capacity = 0;
@@ -311,9 +314,9 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
         !weight->packed_va || !weight->scales_va ||
         request->output_row_stride != (size_t)n * sizeof(float)) return false;
     memset(result, 0, sizeof(*result));
-    /* Drain before touching or resizing scratch, including diagnostic async
-     * work left by a previous operation. Failed drains quarantine the binding. */
-    if (!mf_queue_flush()) return false;
+    const bool graph_async = mf_queue_is_graph_async();
+    /* Drain before touching or resizing scratch when outside a graph-chained region. */
+    if (!graph_async && !mf_queue_flush()) return false;
     bind_scratch_generation(generation);
     /* M16-31 would fill a 128-row WMMA tile mostly with padding. Reuse the
      * existing four-row GEMV groups; W8 and M>=32 retain their WMMA route. */
@@ -326,15 +329,22 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
                                       (k == 1536U && (n == k || n == 256U));
     const bool wide_shape = (m >= 5U && m <= 7U) || ((m == 8U || m == 16U) &&
                              (gate_up || down || small_ffn || attention_projection));
-    const char *wide_mode = shared_rows && wide_shape ? getenv("MF_METAFLUX_W4_ROWS8") : NULL;
-    const bool wide_rows = wide_mode &&
-        (strcmp(wide_mode, "1") == 0 || (m == 16U && strcmp(wide_mode, "m16") == 0));
+    static int wide_env_cached = -1;
+    if (wide_env_cached < 0) {
+        const char *wm = getenv("MF_METAFLUX_W4_ROWS8");
+        wide_env_cached = !wm ? 0 : (strcmp(wm, "1") == 0 ? 1 : (strcmp(wm, "m16") == 0 ? 2 : 0));
+    }
+    const bool wide_rows = shared_rows && wide_shape &&
+        (wide_env_cached == 1 || (m == 16U && wide_env_cached == 2));
     const uint32_t m1_split = mf_choose_split_k(n, k);
     const bool lds_cast_fits = (k + m1_split - 1U) / m1_split <= 2368U;
-    const char *fused_mode = weight->w4 && m == 1U && lds_cast_fits
-        ? getenv("MF_METAFLUX_W4_M1_FUSED_CAST") : NULL;
-    const bool fused_cast = fused_mode &&
-        (strcmp(fused_mode, "1") == 0 || ((gate_up || down) && strcmp(fused_mode, gate_up ? "gate-up" : "down") == 0));
+    static int fused_env_cached = -1;
+    if (fused_env_cached < 0) {
+        const char *fm = getenv("MF_METAFLUX_W4_M1_FUSED_CAST");
+        fused_env_cached = !fm ? 0 : (strcmp(fm, "1") == 0 ? 1 : (strcmp(fm, "gate-up") == 0 ? 2 : (strcmp(fm, "down") == 0 ? 3 : 0)));
+    }
+    const bool fused_cast = weight->w4 && m == 1U && lds_cast_fits &&
+        (fused_env_cached == 1 || (gate_up && fused_env_cached == 2) || (down && fused_env_cached == 3));
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows;
     const struct projection_plan *plan = prepare_projection(generation, m, n, k, weight->w4,
                                                             shared_rows, batched, wide_rows, fused_cast);
@@ -347,43 +357,60 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
                        generation == saved_generation &&
                        request->activation_va == saved_source && m == saved_m && k == saved_k;
     saved_version = 0;
+    static int direct_cached = -1;
+    if (direct_cached < 0) {
+        const char *direct_env = getenv("MF_METAFLUX_DIRECT_OUT");
+        direct_cached = (!direct_env || strcmp(direct_env, "0") != 0) ? 1 : 0;
+    }
+    static int route_trace_cached = -1;
+    if (route_trace_cached < 0) {
+        route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
+    }
+    const bool direct_out = (direct_cached != 0) && request->output_va != request->activation_va &&
+                            (shared_rows || (batched && tiled_m == m));
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
     /* Resolve kernels and allocate all resources before the first dispatch. */
     if ((!fused_cast && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
                                          activation_bytes)) ||
-        ((batched || shared_rows) && !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity,
-                                                       (size_t)tiled_m * n * sizeof(float))) ||
+        ((batched || shared_rows) && !direct_out &&
+         !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity, (size_t)tiled_m * n * sizeof(float))) ||
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
                                            (size_t)split_k * n * m * sizeof(float)))) return false;
     /* GEMV reads only its actual rows. WMMA requires zero-filled tail rows. */
-    if (zero_rows > m)
+    if (zero_rows > m) {
+        if (!mf_queue_flush()) return false;
         memset((uint16_t *)g_a_cpu + (size_t)m * k, 0, (size_t)(zero_rows - m) * k * sizeof(uint16_t));
+    }
+    const uint32_t tail_flags = (graph_async && (direct_out || !(batched || shared_rows)))
+        ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
     const double started = mf_now();
     struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; };
     struct mf_cast_args cast_args = {g_a_va, request->activation_va, m * k, 0};
     const uint32_t cast_groups = (m * k + 1023U) / 1024U;
-    bool ok = fused_cast || reuse || mf_queue_enqueue(plan->cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
-                                            1U, 1U, 256U, 1U, 1U, 0U);
+    bool ok = fused_cast || reuse || mf_queue_enqueue_flags(plan->cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                                            1U, 1U, 256U, 1U, 1U, 0U, inter_flags);
+    const uint64_t out_dst_va = direct_out ? request->output_va : g_c_va;
     if (ok && batched) {
-        struct mf_wmma_args args = {g_c_va,
+        struct mf_wmma_args args = {out_dst_va,
             g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
-        ok = mf_queue_enqueue(plan->kernel, &args, sizeof(args), plan->grid_x,
-                             plan->grid_y, plan->grid_z, MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds);
+        ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x,
+                             plan->grid_y, plan->grid_z, MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, tail_flags);
     } else if (ok && shared_rows) {
         /* A weight vector serves one activation-row group. Partials use
          * [split][row][column], so the existing reducer handles all rows. */
         struct {
             uint64_t out,a,b,scales;
             uint32_t n,k,split,group,m,pad;
-        } args={split_k>1U ? g_partials_va : g_c_va,g_a_va,
+        } args={split_k>1U ? g_partials_va : out_dst_va,g_a_va,
             weight->packed_va,weight->scales_va,n,k,split_k,MF_W_GROUP_SIZE,m,0};
-        ok=mf_queue_enqueue(plan->kernel,&args,sizeof(args),plan->grid_x,plan->grid_y,plan->grid_z,
-            MF_W_GEMV_THREADS,1U,1U,plan->kernel_lds);
-        if (ok && wide_rows && getenv("MF_REPO_ROUTE_TRACE"))
+        ok=mf_queue_enqueue_flags(plan->kernel,&args,sizeof(args),plan->grid_x,plan->grid_y,plan->grid_z,
+            MF_W_GEMV_THREADS,1U,1U,plan->kernel_lds, split_k>1U ? inter_flags : tail_flags);
+        if (ok && wide_rows && route_trace_cached)
             fprintf(stderr, "MF_ROWS8_DISPATCH m=%u n=%u k=%u\n", m, n, k);
         if (ok && split_k>1U) {
-            struct mf_reduce_args reduction={g_c_va,g_partials_va,0,m*n,n,split_k,0};
-            ok=mf_queue_enqueue(plan->reduce,&reduction,sizeof(reduction),plan->reduce_x,1U,1U,
-                MF_W_GEMV_THREADS,1U,1U,plan->reduce_lds);
+            struct mf_reduce_args reduction={out_dst_va,g_partials_va,0,m*n,n,split_k,0};
+            ok=mf_queue_enqueue_flags(plan->reduce,&reduction,sizeof(reduction),plan->reduce_x,1U,1U,
+                MF_W_GEMV_THREADS,1U,1U,plan->reduce_lds, tail_flags);
         }
     } else if (ok) {
         for (uint32_t r = 0; r < m && ok; ++r) {
@@ -392,25 +419,26 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
                 ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float) : row_out;
             const uint64_t activation = fused_cast ? request->activation_va :
                 g_a_va + (uint64_t)r * k * sizeof(uint16_t);
+            const bool is_last_row = (r + 1U == m);
             struct mf_gemv_args args = {row_partials, activation,
                 weight->packed_va, weight->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
-            ok = mf_queue_enqueue(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
-                                 MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds);
-            if (ok && fused_cast && getenv("MF_REPO_ROUTE_TRACE"))
+            ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
+                                 MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
+                                 (split_k > 1U || !is_last_row) ? inter_flags : tail_flags);
+            if (ok && fused_cast && route_trace_cached)
                 fprintf(stderr, "MF_M1_FUSED_CAST n=%u k=%u\n", n, k);
             if (ok && split_k > 1U) {
                 struct mf_reduce_args reduction = {row_out, row_partials, 0, n, n, split_k, 0};
-                ok = mf_queue_enqueue(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
-                                     MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds);
+                ok = mf_queue_enqueue_flags(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
+                                     MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds,
+                                     is_last_row ? tail_flags : inter_flags);
             }
         }
     }
-    /* Production keeps each launch synchronous and multirow output in scratch.
-     * Direct-output/chaining candidates failed full-model repeatability.
-     * Drain successful earlier launches even after a later diagnostic submit fails. */
-    const bool drained = mf_queue_flush();
+    const bool need_host_copy = (batched || shared_rows) && !direct_out;
+    const bool drained = (!ok || need_host_copy || !graph_async) ? mf_queue_flush() : true;
     if (!ok || !drained) return false;
-    if (batched || shared_rows) {
+    if (need_host_copy) {
         const uint64_t copy_started = mf_repo_measurement_start();
         memcpy(request->output_cpu, g_c_cpu, (size_t)m * n * sizeof(float));
         mf_repo_measurement_transfer(copy_started);

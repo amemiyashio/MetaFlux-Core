@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <fcntl.h>
 #include <iostream>
@@ -578,9 +579,13 @@ private:
     std::uint64_t start_ns;
     std::uint64_t end_ns;
   };
+  struct IntervalWindow final {
+    std::deque<WorkInterval> intervals;
+    std::uint64_t total_ns = 0U;
+  };
 
-  static void insert_interval_locked(std::vector<WorkInterval>& intervals, WorkInterval interval);
-  static std::uint64_t window_active_time_locked(std::vector<WorkInterval>& intervals,
+  static void insert_interval_locked(IntervalWindow& window, WorkInterval interval);
+  static std::uint64_t window_active_time_locked(IntervalWindow& window,
                                                  std::uint64_t window_start,
                                                  std::uint64_t now_ns) noexcept;
   [[nodiscard]] mf_shared_status_v1 publish_locked(std::uint64_t now_ns) noexcept;
@@ -597,8 +602,8 @@ private:
   std::uint64_t lifecycle_sequence_ = 1U;
   std::optional<runtime::lifecycle::Coordinator> lifecycle_;
   std::optional<runtime::lifecycle::ProducerIngress> lifecycle_ingress_;
-  std::vector<WorkInterval> compute_intervals_;
-  std::vector<WorkInterval> memory_intervals_;
+  IntervalWindow compute_intervals_;
+  IntervalWindow memory_intervals_;
   bool initialized_ = false;
 };
 
@@ -734,8 +739,25 @@ mf_shared_status_v1 RegistryAuthority::report_cdev_loss() noexcept {
 }
 #endif
 
-void RegistryAuthority::insert_interval_locked(std::vector<WorkInterval>& intervals,
-                                               WorkInterval interval) {
+void RegistryAuthority::insert_interval_locked(IntervalWindow& window, WorkInterval interval) {
+  auto& intervals = window.intervals;
+  if (intervals.empty()) {
+    intervals.push_back(interval);
+    window.total_ns = interval.end_ns - interval.start_ns;
+    return;
+  }
+  if (interval.start_ns >= intervals.back().start_ns) {
+    if (intervals.back().end_ns >= interval.start_ns) {
+      if (interval.end_ns > intervals.back().end_ns) {
+        window.total_ns += interval.end_ns - intervals.back().end_ns;
+        intervals.back().end_ns = interval.end_ns;
+      }
+      return;
+    }
+    intervals.push_back(interval);
+    window.total_ns += interval.end_ns - interval.start_ns;
+    return;
+  }
   auto position = std::lower_bound(intervals.begin(), intervals.end(), interval.start_ns,
                                    [](const WorkInterval& existing, std::uint64_t start_ns) {
                                      return existing.start_ns < start_ns;
@@ -744,27 +766,36 @@ void RegistryAuthority::insert_interval_locked(std::vector<WorkInterval>& interv
     --position;
     interval.start_ns = std::min(interval.start_ns, position->start_ns);
     interval.end_ns = std::max(interval.end_ns, position->end_ns);
+    window.total_ns -= position->end_ns - position->start_ns;
     position = intervals.erase(position);
   }
   while (position != intervals.end() && position->start_ns <= interval.end_ns) {
     interval.end_ns = std::max(interval.end_ns, position->end_ns);
+    window.total_ns -= position->end_ns - position->start_ns;
     position = intervals.erase(position);
   }
   intervals.insert(position, interval);
+  window.total_ns += interval.end_ns - interval.start_ns;
 }
 
-std::uint64_t RegistryAuthority::window_active_time_locked(std::vector<WorkInterval>& intervals,
+std::uint64_t RegistryAuthority::window_active_time_locked(IntervalWindow& window,
                                                            std::uint64_t window_start,
                                                            std::uint64_t now_ns) noexcept {
-  std::erase_if(intervals, [window_start](const WorkInterval& interval) {
-    return interval.end_ns <= window_start;
-  });
-  std::uint64_t active_time_ns = 0U;
-  for (const WorkInterval& interval : intervals) {
-    const std::uint64_t start = std::max(interval.start_ns, window_start);
-    const std::uint64_t end = std::min(interval.end_ns, now_ns);
-    if (end > start) {
-      active_time_ns += end - start;
+  auto& intervals = window.intervals;
+  while (!intervals.empty() && intervals.front().end_ns <= window_start) {
+    window.total_ns -= intervals.front().end_ns - intervals.front().start_ns;
+    intervals.pop_front();
+  }
+  std::uint64_t active_time_ns = window.total_ns;
+  if (!intervals.empty() && intervals.front().start_ns < window_start) {
+    active_time_ns -= window_start - intervals.front().start_ns;
+  }
+  for (auto it = intervals.rbegin(); it != intervals.rend() && it->end_ns > now_ns; ++it) {
+    const std::uint64_t clamped_start = std::max(it->start_ns, window_start);
+    if (now_ns < clamped_start) {
+      active_time_ns -= it->end_ns - clamped_start;
+    } else {
+      active_time_ns -= it->end_ns - now_ns;
     }
   }
   return std::min(active_time_ns, kUtilizationWindowNs);
@@ -828,10 +859,6 @@ mf_shared_status_v1 RegistryAuthority::record_work(std::uint64_t start_ns, std::
     ++end_ns;
   }
   try {
-    compute_intervals_.reserve(compute_intervals_.size() + 1U);
-    if (memory_active) {
-      memory_intervals_.reserve(memory_intervals_.size() + 1U);
-    }
     insert_interval_locked(compute_intervals_, {start_ns, end_ns});
     if (memory_active) {
       insert_interval_locked(memory_intervals_, {start_ns, end_ns});
@@ -1608,6 +1635,7 @@ private:
   mf_client_ring_v1 submission_{};
   mf_client_ring_v1 completion_{};
   std::vector<std::unique_ptr<Object>> objects_;
+  std::vector<backend::cpu::Argument> launch_arguments_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<ReceivedPacket> deferred_control_;
   std::uint64_t next_object_id_ = kFirstObjectId;
@@ -3065,7 +3093,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (header->flags == MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  std::vector<backend::cpu::Argument> arguments;
+  auto& arguments = launch_arguments_;
+  arguments.clear();
   arguments.reserve(header->entry_count);
   std::uint32_t launch_count = 1U;
   for (std::uint32_t index = 0; index < header->entry_count; ++index) {
@@ -3579,6 +3608,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
 #if METAFLUX_DAEMON_CDEV_BACKEND
   CdevDataPlaneWorker cdev_worker(*this);
 #endif
+  std::uint32_t hot_ring_streak = 0U;
   while (shutdown_requested == 0 && !stop_token.stop_requested()) {
     if (tombstone_deadline_expired()) {
       return;
@@ -3622,14 +3652,28 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       continue;
     }
 
+    const bool can_ring_wait = !observer_ && !pending_completion_.has_value() && !tombstoned
+#if METAFLUX_DAEMON_CDEV_BACKEND
+                               && !cdev_worker_
+#endif
+                               ;
+    if (can_ring_wait && did_work && hot_ring_streak < 32U) {
+      ++hot_ring_streak;
+      if (mf_client_ring_wait_readable_v1(&submission_, UINT64_C(50000)) == MF_SHARED_SUCCESS) {
+        continue;
+      }
+    }
+    hot_ring_streak = 0U;
+
     const bool draining_completion = tombstoned && pending_completion_.has_value();
     pollfd descriptor{.fd = peer_.get(),
                       .events = static_cast<short>(draining_completion ? 0 : POLLIN),
                       .revents = 0};
     int poll_result = -1;
-    const int poll_timeout = draining_completion
-                                 ? tombstone_poll_timeout_ms()
-                                 : (tombstoned ? 0 : (did_work ? 0 : kSessionPollMilliseconds));
+    const int poll_timeout =
+        draining_completion
+            ? tombstone_poll_timeout_ms()
+            : ((tombstoned || can_ring_wait) ? 0 : kSessionPollMilliseconds);
     do {
       poll_result = poll(&descriptor, 1U, poll_timeout);
     } while (poll_result < 0 && errno == EINTR && shutdown_requested == 0);
@@ -3646,14 +3690,11 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       if (tombstoned) {
         return;
       }
-      // After completing a request the next producer publication can wake us.
-      // Bound the wait so socket control and shutdown remain responsive.
-      if (did_work && !observer_ && !pending_completion_.has_value()
-#if METAFLUX_DAEMON_CDEV_BACKEND
-          && !cdev_worker_
-#endif
-      ) {
-        (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(50000));
+      // Wait on the submission ring so both hot bursts and cold-idle requests
+      // wake directly on producer publication without a 2 ms poll blindspot.
+      if (can_ring_wait) {
+        const std::uint64_t wait_ns = did_work ? UINT64_C(50000) : UINT64_C(500000);
+        (void)mf_client_ring_wait_readable_v1(&submission_, wait_ns);
       }
       continue;
     }

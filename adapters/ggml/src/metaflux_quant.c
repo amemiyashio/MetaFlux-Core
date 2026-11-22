@@ -11,8 +11,8 @@ bool mf_gpu_compute_enabled(void) {
     return s && strcmp(s,"1")==0;
 }
 bool mf_affine_weight_selected(const struct ggml_tensor *w) {
-    return w && mf_gpu_compute_enabled() &&
-        (!strcmp(w->name,"output.weight") || !strncmp(w->name,"blk.0.",6));
+    return w && (!strcmp(w->name,"output.weight") || !strncmp(w->name,"blk.0.",6)) &&
+        mf_gpu_compute_enabled();
 }
 static float half_float(ggml_half h) {
     _Float16 f;memcpy(&f,&h,2);return (float)f;
@@ -111,7 +111,9 @@ bool mf_affine_matmul(struct ggml_tensor *node) {
     mf_compute_context context=mf_runtime_amd_context();
     const bool ok=mf_compute_invoke_format(&context,MF_COMPUTE_GEMM,MF_COMPUTE_ARGUMENTS_DESCRIPTOR,
         &d,sizeof(d),NULL,0)==MF_BACKEND_SUCCESS;
-    if (ok && getenv("MF_REPO_ROUTE_TRACE"))
+    static int route_trace_cached = -1;
+    if (route_trace_cached < 0) route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
+    if (ok && route_trace_cached)
         fprintf(stderr,"MF_ROUTE_AFFINE weight=%s m=%u n=%u k=%u\n",node->src[0]->name,(unsigned)d.m,w->n,w->k);
     return ok;
 }

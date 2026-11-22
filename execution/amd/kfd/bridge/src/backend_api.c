@@ -7,12 +7,14 @@ static mf_backend_status_v1 submit(mf_backend_instance_v1 instance,
     mf_backend_queue_v1 queue,const mf_backend_launch_v1* request,mf_backend_event_v1 event) {
   if (!request || queue!=1 || event!=1) return MF_BACKEND_INVALID_ARGUMENT;
   if (instance!=mf_kfd_bridge_generation()) return MF_BACKEND_DEVICE_LOST;
-  if (request->flags) return MF_BACKEND_UNSUPPORTED;
-  const uint64_t ticket=mf_kfd_bridge_launch_bound(instance,request->kernel_id,
+  if (request->flags & ~MF_BACKEND_LAUNCH_AGENT_COHERENCE) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const uint64_t ticket=mf_kfd_bridge_launch_bound_flags(instance,request->kernel_id,
       request->argument_bytes,(size_t)request->argument_size,
       request->grid[0],request->grid[1],request->grid[2],
       (uint16_t)request->block[0],(uint16_t)request->block[1],(uint16_t)request->block[2],
-      request->dynamic_shared_bytes,0);
+      request->dynamic_shared_bytes,0,request->flags);
   if (ticket) return MF_BACKEND_SUCCESS;
   return instance!=mf_kfd_bridge_generation() || mf_kfd_bridge_is_wedged()
       ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_BUSY;

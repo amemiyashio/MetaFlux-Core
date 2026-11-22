@@ -387,7 +387,9 @@ bool mf_mul_mat_dispatch_versioned(struct ggml_tensor *node, uint64_t version) {
     mf_gemv_audit(node,weight,request.m);
     if (result.batched) ++g_prefill_dispatches; else ++g_decode_dispatches;
     g_gpu_seconds+=result.gpu_seconds;
-    if (getenv("MF_REPO_ROUTE_TRACE")) fprintf(stderr,"MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n",
+    static int route_trace_cached = -1;
+    if (route_trace_cached < 0) route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
+    if (route_trace_cached) fprintf(stderr,"MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n",
         mf_compute_weights_are_w4(),request.m,weight->math.n,weight->math.k);
     return true;
 }

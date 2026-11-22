@@ -14,6 +14,12 @@ static inline __attribute__((always_inline)) mf_f16x2 mf_u32_to_f16x2(uint bits)
     return conv.h;
 }
 
+static inline __attribute__((always_inline)) uint mf_f16x2_to_u32(mf_f16x2 val) {
+    union { uint u; mf_f16x2 h; } conv;
+    conv.h = val;
+    return conv.u;
+}
+
 static inline __attribute__((always_inline)) mf_f16x2 mf_unpack_w4_pair_f16x2(uint word, uint shift) {
     const uint w = word >> shift;
     const uint bits = ((w & 0x0000000FU) | ((w & 0x000000F0U) << 12)) | 0x64006400U;
@@ -1208,46 +1214,81 @@ void gemm_wmma_128_bias_gelu(
 
 
 // 9. Native RMSNorm (Root Mean Square Normalization with optional affine gamma)
+// Vectorized float4 loads/stores + Wave32 ds_bpermute reduction (2 barriers total).
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void rmsnorm_f32(
     __global float* y,
     __global const float* x,
     __global const float* gamma,
     uint rows, uint hidden, float eps) {
-    __local float partial[256];
-    uint row = __builtin_amdgcn_workgroup_id_x();
-    uint tid = __builtin_amdgcn_workitem_id_x();
+    __local float wave_sums[8];
+    const uint row = __builtin_amdgcn_workgroup_id_x();
+    const uint tid = __builtin_amdgcn_workitem_id_x();
     if (row >= rows) return;
 
     __global const float* row_x = x + (ulong)row * (ulong)hidden;
     __global float* row_y = y + (ulong)row * (ulong)hidden;
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((((ulong)row_x | (ulong)row_y | (ulong)gamma) & 15UL) == 0UL);
 
     float ssq = 0.0f;
-    for (uint i = tid; i < hidden; i += 256) {
-        float val = row_x[i];
-        ssq += val * val;
+    if (vec4_ok) {
+        const uint hidden4 = hidden >> 2;
+        __global const float4* vx = (__global const float4*)row_x;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            const float4 v = vx[i];
+            ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            const float val = row_x[i];
+            ssq = fma(val, val, ssq);
+        }
     }
-    /* Cross-wave reduction needs both execution rendezvous and LDS visibility.
-     * A raw s_barrier does not drain outstanding local-memory stores. */
-    partial[tid] = ssq;
+
+    const uint lane = tid & 31U;
+    const uint wave = tid >> 5;
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 16U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 8U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 4U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 2U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 1U) << 2), as_int(ssq)));
+    if (lane == 0U) {
+        wave_sums[wave] = ssq;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            partial[tid] += partial[tid + s];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid == 0U) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint w = 0U; w < 8U; ++w) total += wave_sums[w];
+        wave_sums[0] = __builtin_amdgcn_rsqf(total / (float)hidden + eps);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    float mean_ssq = partial[0] / (float)hidden;
-    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
-
-    for (uint i = tid; i < hidden; i += 256) {
-        float val = row_x[i] * scale;
+    const float scale = wave_sums[0];
+    if (vec4_ok) {
+        const uint hidden4 = hidden >> 2;
+        __global const float4* vx = (__global const float4*)row_x;
+        __global float4* vy = (__global float4*)row_y;
         if (gamma != 0) {
-            val *= gamma[i];
+            __global const float4* vg = (__global const float4*)gamma;
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = (vx[i] * scale) * vg[i];
+            }
+        } else {
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = vx[i] * scale;
+            }
         }
-        row_y[i] = val;
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            float val = row_x[i] * scale;
+            if (gamma != 0) {
+                val *= gamma[i];
+            }
+            row_y[i] = val;
+        }
     }
 }
 
@@ -1625,6 +1666,11 @@ void gemv_w8a16_split_k(
 }
 
 // 16. Native RDNA3 WMMA W4A16 GEMM with On-Chip Dequantization (64 or 128 rows by 128 columns)
+// Transposed LDS B layout [128][40] (80 bytes/row) enables conflict-free 128-bit
+// ds_store_b128 writes and ds_load_b128 WMMA fragment loads, while packed FP16
+// bit-unpacking eliminates the 16-entry LUT and register prefetch overlaps VMEM with WMMA.
+#define LDS_B_T_STRIDE_128 40U
+
 static inline __attribute__((always_inline))
 void gemm_wmma_w4a16_core(
     __global float *c,
@@ -1668,9 +1714,9 @@ void gemm_wmma_w4a16_core(
     const uint block_col = swizzled_x * BN128;
 
     const uint warp = tid >> 5;
-    const uint lane = tid & 31;
+    const uint lane = tid & 31U;
     const uint warp_m = (warp >> 2) * (tile_rows / 2U);
-    const uint warp_n = (warp & 3) * 32;
+    const uint warp_n = (warp & 3U) * 32U;
 
     float8 acc[4][2];
     #pragma unroll
@@ -1681,74 +1727,76 @@ void gemm_wmma_w4a16_core(
         }
     }
 
-    const uint a_sub_row = (lane < 16) ? (lane >> 1) : (8 + ((lane - 16) >> 1));
-    const uint b_sub_col = lane & 15;
+    const uint a_sub_row = (lane < 16U) ? (lane >> 1) : (8U + ((lane - 16U) >> 1));
+    const uint b_sub_col = lane & 15U;
     const uint ktiles = k / BK128;
+
+    const uint sub_col = tid & 127U;
+    const uint cur_col = block_col + sub_col;
+    const uint sub_k0 = (tid >> 7) * 8U;
+    const uint sub_k1 = ((tid >> 7) + 2U) * 8U;
+
+    // Prefetch first K-tile's weights and scale into registers.
+    _Float16 h_sc = (_Float16)1.0f;
+    if (scales != 0) {
+        h_sc = *(__global const _Float16 *)(scales + (ulong)cur_col);
+    }
+    uint val0 = b_packed[(ulong)(sub_k0 >> 3) * (ulong)n + (ulong)cur_col];
+    uint val1 = b_packed[(ulong)(sub_k1 >> 3) * (ulong)n + (ulong)cur_col];
 
     for (uint t = 0; t < ktiles; ++t) {
         #pragma unroll
-        for (int pass = 0; pass < (tile_rows * BK128 / (8U * 256U)); ++pass) {
-            const uint load_idx = tid + pass * 256;
-            const uint load_row = load_idx / (BK128 / 8);
-            const uint load_col = (load_idx % (BK128 / 8)) << 3;
+        for (int pass = 0; pass < (int)(tile_rows * BK128 / (8U * 256U)); ++pass) {
+            const uint load_idx = tid + (uint)pass * 256U;
+            const uint load_row = load_idx >> 2;
+            const uint load_col = (load_idx & 3U) << 3;
             const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(t * BK128 + load_col);
             *(__local short8*)(&lds_a[load_row * LDS_A_STRIDE_128 + load_col]) = *(__global const short8*)(a + global_a_idx);
         }
 
         {
-            const uint sub_col = tid % 128;
-            const uint cur_col = block_col + sub_col;
-            _Float16 h_sc = (_Float16)1.0f;
-            if (scales != 0) {
-                ulong s_idx = (group_size > 0U) ?
-                    ((ulong)((t * BK128) / group_size) * (ulong)n + (ulong)cur_col) : (ulong)cur_col;
-                h_sc = *(__global const _Float16*)(scales + s_idx);
-            }
+            const mf_f16x2 sc2 = (mf_f16x2)(h_sc, h_sc);
+            uint4 w0;
+            w0.x = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 0U) * sc2);
+            w0.y = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 8U) * sc2);
+            w0.z = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 16U) * sc2);
+            w0.w = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val0, 24U) * sc2);
+            *(__local uint4 *)(&lds_b[sub_col * LDS_B_T_STRIDE_128 + sub_k0]) = w0;
 
-            _Float16 lut[16];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                lut[i] = ((_Float16)i - (_Float16)8.0f) * h_sc;
-            }
-
-            const uint sub_k0 = (tid / 128) * 8;
-            const uint cur_k0 = t * BK128 + sub_k0;
-            const uint val0 = b_packed[(ulong)(cur_k0 / 8U) * (ulong)n + (ulong)cur_col];
-            #pragma unroll
-            for (uint bit = 0; bit < 8U; ++bit) {
-                uint nib = (val0 >> (bit * 4U)) & 0x0FU;
-                lds_b[(sub_k0 + bit) * LDS_B_STRIDE_128 + sub_col] = as_short(lut[nib]);
-            }
-
-            const uint sub_k1 = (tid / 128 + 2) * 8;
-            const uint cur_k1 = t * BK128 + sub_k1;
-            const uint val1 = b_packed[(ulong)(cur_k1 / 8U) * (ulong)n + (ulong)cur_col];
-            #pragma unroll
-            for (uint bit = 0; bit < 8U; ++bit) {
-                uint nib = (val1 >> (bit * 4U)) & 0x0FU;
-                lds_b[(sub_k1 + bit) * LDS_B_STRIDE_128 + sub_col] = as_short(lut[nib]);
-            }
+            uint4 w1;
+            w1.x = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 0U) * sc2);
+            w1.y = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 8U) * sc2);
+            w1.z = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 16U) * sc2);
+            w1.w = mf_f16x2_to_u32(mf_unpack_w4_pair_f16x2(val1, 24U) * sc2);
+            *(__local uint4 *)(&lds_b[sub_col * LDS_B_T_STRIDE_128 + sub_k1]) = w1;
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Issue next K-tile's global weight/scale loads while WMMA executes on current LDS tile.
+        const uint next_t = t + 1U;
+        if (next_t < ktiles) {
+            if (scales != 0) {
+                ulong s_idx = (group_size > 0U) ?
+                    ((ulong)((next_t * BK128) / group_size) * (ulong)n + (ulong)cur_col) : (ulong)cur_col;
+                h_sc = *(__global const _Float16 *)(scales + s_idx);
+            }
+            val0 = b_packed[(ulong)((next_t * BK128 + sub_k0) >> 3) * (ulong)n + (ulong)cur_col];
+            val1 = b_packed[(ulong)((next_t * BK128 + sub_k1) >> 3) * (ulong)n + (ulong)cur_col];
+        }
 
         // kf = 0
         {
             short16 a_frag[4];
             #pragma unroll
             for (uint i = 0; i < row_fragments; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0]);
+                const uint r = warp_m + i * 16U + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 0U]);
             }
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                /* Typed LDS loads let the compiler track asynchronous reads
-                 * and their register dependencies before each WMMA consumes them. */
-                short16 b_frag;
-                #pragma unroll
-                for (int r = 0; r < 16; ++r) {
-                    b_frag[r] = lds_b[(0 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
-                }
+            for (uint j = 0; j < 2U; ++j) {
+                const uint b_row = warp_n + j * 16U + b_sub_col;
+                const short16 b_frag = *(__local const short16*)(&lds_b[b_row * LDS_B_T_STRIDE_128 + 0U]);
                 #pragma unroll
                 for (uint i = 0; i < row_fragments; ++i) {
                     __asm__ volatile (
@@ -1765,18 +1813,13 @@ void gemm_wmma_w4a16_core(
             short16 a_frag[4];
             #pragma unroll
             for (uint i = 0; i < row_fragments; ++i) {
-                const uint r = warp_m + i * 16 + a_sub_row;
-                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16]);
+                const uint r = warp_m + i * 16U + a_sub_row;
+                a_frag[i] = *(__local const short16*)(&lds_a[r * LDS_A_STRIDE_128 + 16U]);
             }
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                /* Typed LDS loads let the compiler track asynchronous reads
-                 * and their register dependencies before each WMMA consumes them. */
-                short16 b_frag;
-                #pragma unroll
-                for (int r = 0; r < 16; ++r) {
-                    b_frag[r] = lds_b[(16 + r) * LDS_B_STRIDE_128 + warp_n + j * 16 + b_sub_col];
-                }
+            for (uint j = 0; j < 2U; ++j) {
+                const uint b_row = warp_n + j * 16U + b_sub_col;
+                const short16 b_frag = *(__local const short16*)(&lds_b[b_row * LDS_B_T_STRIDE_128 + 16U]);
                 #pragma unroll
                 for (uint i = 0; i < row_fragments; ++i) {
                     __asm__ volatile (
@@ -1819,8 +1862,8 @@ void gemm_wmma_w4a16(
     __global const short *scales,
     uint m, uint n, uint k,
     uint group_size) {
-    __local short lds_a[BM128 * LDS_A_STRIDE_128];
-    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    __local short lds_a[BM128 * LDS_A_STRIDE_128] __attribute__((aligned(16)));
+    __local short lds_b[BN128 * LDS_B_T_STRIDE_128] __attribute__((aligned(16)));
     gemm_wmma_w4a16_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b, BM128);
 }
 
@@ -1832,8 +1875,8 @@ void gemm_wmma_w4a16_64x128(
     __global const short *scales,
     uint m, uint n, uint k,
     uint group_size) {
-    __local short lds_a[64U * LDS_A_STRIDE_128];
-    __local short lds_b[BK128 * LDS_B_STRIDE_128];
+    __local short lds_a[64U * LDS_A_STRIDE_128] __attribute__((aligned(16)));
+    __local short lds_b[BN128 * LDS_B_T_STRIDE_128] __attribute__((aligned(16)));
     gemm_wmma_w4a16_core(c, a, b_packed, scales, m, n, k, group_size, lds_a, lds_b, 64U);
 }
 
@@ -3223,6 +3266,206 @@ void flash_attn_f32_gqa128(
     }
 }
 
+// Split-KV GQA FlashDecoding for long-context small-batch decode on gfx1103:
+// partitions KV tiles across workgroup_id_y so all CUs stay busy even when
+// n_q * n_head_kv < CU count.
+#define MFA_SPLIT_STRIDE 132U
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void flash_attn_f32_gqa128_split(
+    __global float *split_out,
+    __global const float *q,
+    __global const short *k,
+    __global const short *v,
+    __global const short *mask,
+    uint dv,
+    uint n_kv,
+    uint n_head,
+    uint n_head_kv,
+    uint n_q,
+    float scale,
+    uint q_st_t,
+    uint q_st_h,
+    uint kv_st_k,
+    uint kv_st_g,
+    uint mask_st_t,
+    uint num_splits,
+    uint mask_pass) {
+    if (dv != 128U) return;
+    const uint lid = __builtin_amdgcn_workitem_id_x();
+    const uint wave = lid >> 5;
+    const uint lane = lid & 31U;
+    const uint group = n_head / n_head_kv;
+    const uint q_chunks = (group + 7U) >> 3;
+    const uint wg = __builtin_amdgcn_workgroup_id_x();
+    const uint split = __builtin_amdgcn_workgroup_id_y();
+    const uint kv_groups = n_head_kv * q_chunks;
+    const uint token = wg / kv_groups;
+    const uint rem = wg - token * kv_groups;
+    const uint kv_head = rem / q_chunks;
+    const uint chunk_idx = rem - kv_head * q_chunks;
+    const uint head_in_group = chunk_idx * 8U + wave;
+    const bool active_wave = (head_in_group < group);
+    const uint head = kv_head * group + head_in_group;
+
+    float4 qv = (float4)(0.0f);
+    if (active_wave) {
+        __global const float *q_row = q + (ulong)token * (ulong)q_st_t + (ulong)head * (ulong)q_st_h;
+        qv = *(__global const float4 *)(q_row + lane * 4U);
+    }
+
+    __global const short *k_base = k + (ulong)kv_head * (ulong)kv_st_g;
+    __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
+    __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
+
+    __local ushort lds_k[16U * 128U] __attribute__((aligned(16)));
+    __local ushort lds_v[16U * 128U] __attribute__((aligned(16)));
+    __local float lds_mask[16U];
+    __local uint lds_active_bits;
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float4 acc = (float4)(0.0f);
+
+    const uint total_tiles = (n_kv + 15U) >> 4;
+    const uint tile_begin = (total_tiles * split) / num_splits;
+    const uint tile_end = (total_tiles * (split + 1U)) / num_splits;
+    const uint load_t = lid >> 4;
+    const uint load_d = (lid & 15U) * 8U;
+
+    for (uint tile = tile_begin; tile < tile_end; ++tile) {
+        const uint kv_start = tile << 4;
+        if (lid < 16U) {
+            const uint kv = kv_start + lid;
+            float mv = -INFINITY;
+            if (kv < n_kv) {
+                mv = (mask_pass != 0U) ? (float)as_half((ushort)mask_row[kv]) : 0.0f;
+            }
+            lds_mask[lid] = mv;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lid == 0U) {
+            uint bits = 0U;
+            #pragma unroll
+            for (uint t = 0U; t < 16U; ++t) {
+                if (lds_mask[t] != -INFINITY) bits |= (1U << t);
+            }
+            lds_active_bits = bits;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const uint active_bits = lds_active_bits;
+        if (active_bits == 0U) {
+            continue;
+        }
+
+        if ((active_bits >> load_t) & 1U) {
+            const uint kv = kv_start + load_t;
+            *(__local uint4 *)(&lds_k[load_t * 128U + load_d]) =
+                *(__global const uint4 *)(k_base + (ulong)kv * (ulong)kv_st_k + (ulong)load_d);
+            *(__local uint4 *)(&lds_v[load_t * 128U + load_d]) =
+                *(__global const uint4 *)(v_base + (ulong)kv * (ulong)kv_st_k + (ulong)load_d);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (active_wave) {
+            float scores[16];
+            float m_tile = -INFINITY;
+            uint bits = active_bits;
+            while (bits != 0U) {
+                const uint t = (uint)ctz(bits);
+                bits &= bits - 1U;
+                const ushort4 kh = *(__local const ushort4 *)(&lds_k[t * 128U + lane * 4U]);
+                float dot = fma(qv.x, (float)as_half(kh.x),
+                            fma(qv.y, (float)as_half(kh.y),
+                            fma(qv.z, (float)as_half(kh.z),
+                                qv.w * (float)as_half(kh.w))));
+                dot += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 16U) << 2), as_int(dot)));
+                dot += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 8U) << 2), as_int(dot)));
+                dot += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 4U) << 2), as_int(dot)));
+                dot += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 2U) << 2), as_int(dot)));
+                dot += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 1U) << 2), as_int(dot)));
+                const float s = dot * scale + lds_mask[t];
+                scores[t] = s;
+                m_tile = fmax(m_tile, s);
+            }
+
+            const float m_new = fmax(m_val, m_tile);
+            if (m_new != -INFINITY) {
+                const float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+                acc *= alpha;
+                l_val *= alpha;
+                bits = active_bits;
+                while (bits != 0U) {
+                    const uint t = (uint)ctz(bits);
+                    bits &= bits - 1U;
+                    const float p = exp(scores[t] - m_new);
+                    l_val += p;
+                    const ushort4 vh = *(__local const ushort4 *)(&lds_v[t * 128U + lane * 4U]);
+                    acc.x = fma(p, (float)as_half(vh.x), acc.x);
+                    acc.y = fma(p, (float)as_half(vh.y), acc.y);
+                    acc.z = fma(p, (float)as_half(vh.z), acc.z);
+                    acc.w = fma(p, (float)as_half(vh.w), acc.w);
+                }
+                m_val = m_new;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (active_wave) {
+        const ulong base_slot = ((ulong)token * (ulong)n_head + (ulong)head) * (ulong)num_splits + (ulong)split;
+        __global float *dst = split_out + base_slot * (ulong)MFA_SPLIT_STRIDE;
+        *(__global float4 *)(dst + lane * 4U) = acc;
+        if (lane == 0U) {
+            dst[128U] = m_val;
+            dst[129U] = l_val;
+        }
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 32)))
+void flash_attn_f32_gqa128_combine(
+    __global float *out,
+    __global const float *split_out,
+    uint n_q,
+    uint n_head,
+    uint num_splits,
+    uint out_st_h,
+    uint out_st_t) {
+    const uint wg = __builtin_amdgcn_workgroup_id_x();
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint token = wg / n_head;
+    const uint head = wg - token * n_head;
+    if (token >= n_q) return;
+
+    const ulong head_base = ((ulong)token * (ulong)n_head + (ulong)head) * (ulong)num_splits;
+    float m_global = -INFINITY;
+    for (uint s = 0U; s < num_splits; ++s) {
+        const float ms = split_out[(head_base + (ulong)s) * (ulong)MFA_SPLIT_STRIDE + 128U];
+        m_global = fmax(m_global, ms);
+    }
+
+    float4 acc_total = (float4)(0.0f);
+    float l_total = 0.0f;
+    if (m_global != -INFINITY) {
+        for (uint s = 0U; s < num_splits; ++s) {
+            __global const float *src = split_out + (head_base + (ulong)s) * (ulong)MFA_SPLIT_STRIDE;
+            const float ms = src[128U];
+            const float ls = src[129U];
+            if (ms != -INFINITY && ls > 0.0f) {
+                const float w = exp(ms - m_global);
+                l_total = fma(w, ls, l_total);
+                acc_total = fma((float4)(w), *(__global const float4 *)(src + lane * 4U), acc_total);
+            }
+        }
+    }
+    const float inv = (l_total == 0.0f) ? 0.0f : (1.0f / l_total);
+    __global float *out_row = out + (ulong)token * (ulong)out_st_t + (ulong)head * (ulong)out_st_h;
+    *(__global float4 *)(out_row + lane * 4U) = acc_total * inv;
+}
+
 // 10. Rotary Position Embedding (RoPE)
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void rope_f32(
@@ -4094,6 +4337,19 @@ __kernel void affine_reduce(__global float *out,__global const float *partials,
     float sum=0;
     for (uint s=0;s<splits;++s) sum+=partials[((size_t)row*splits+s)*n+col];
     out[i]=sum;
+}
+__kernel void affine_reduce_f4(__global float *out,__global const float *partials,
+    uint m,uint n,uint splits,uint pad) {
+    const uint n4 = n >> 2;
+    const uint idx = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (idx >= m * n4) return;
+    const uint row = idx / n4;
+    const uint col4 = (idx - row * n4) << 2;
+    float4 sum = (float4)(0.0f);
+    for (uint s = 0U; s < splits; ++s) {
+        sum += vload4(0, partials + ((size_t)row * splits + s) * n + col4);
+    }
+    vstore4(sum, 0, out + (size_t)row * n + col4);
 }
 __kernel void rope_table_f32(__global float *table,__global const int *positions,
     uint tokens,uint dims,float base,float scale,float factor,uint pad) {

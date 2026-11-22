@@ -132,7 +132,7 @@ static _Thread_local void *partial_host,*output_host;
 static _Thread_local size_t partial_capacity,output_capacity;
 static bool reserve(void **host,uint64_t *va,size_t *capacity,size_t bytes) {
     if (*host && *capacity>=bytes) return true;
-    if (*host) { mf_kfd_bridge_free(*host,*capacity); *host=NULL; *capacity=0; }
+    if (*host) { if (!mf_queue_flush()) return false; mf_kfd_bridge_free(*host,*capacity); *host=NULL; *capacity=0; }
     if (mf_kfd_bridge_alloc(bytes,host,va)) return false;
     *capacity=bytes;return true;
 }
@@ -168,7 +168,8 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         mf_kfd_bridge_resolve_host(ctx->generation,d->quant_scale_address,group_bytes,&checked) ||
         (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,group_bytes,&checked)))
         return MF_BACKEND_INVALID_ARGUMENT;
-    if (!mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
+    const bool graph_async = mf_queue_is_graph_async();
+    if (!graph_async && !mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
     if (generation!=ctx->generation) {
         generation=ctx->generation; partial_host=output_host=NULL;
         partial_capacity=output_capacity=0; partial_va=output_va=0;
@@ -213,24 +214,39 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             name = kernels[m - 5];
         } else if (rows8) name = "gemm_affine_i8_f32_m8";
     }
+    static int direct_cached = -1;
+    if (direct_cached < 0) {
+        const char *direct_env = getenv("MF_METAFLUX_DIRECT_OUT");
+        direct_cached = (!direct_env || strcmp(direct_env, "0") != 0) ? 1 : 0;
+    }
+    const bool direct_out = (direct_cached != 0) &&
+                            d->d.device_address != d->a.device_address;
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
     const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
-    const uint64_t reduce=mf_kfd_bridge_get_kernel_object("affine_reduce");
-    if (!kernel || !reduce || !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4) ||
+    const uint64_t reduce=mf_kfd_bridge_get_kernel_object("affine_reduce_f4");
+    if (!kernel || !reduce ||
+        (!direct_out && !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4)) ||
         (split>1 && !reserve(&partial_host,&partial_va,&partial_capacity,(size_t)m*split*n*4)))
         return MF_BACKEND_INTERNAL_ERROR;
+    const uint64_t out_dst_va = direct_out ? d->d.device_address : output_va;
+    const uint32_t tail_flags = (graph_async && direct_out) ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
     struct { uint64_t out,a,q,s,o; uint32_t m,n,k,split; } args={
-        split>1?partial_va:output_va,d->a.device_address,d->b.device_address,
+        split>1?partial_va:out_dst_va,d->a.device_address,d->b.device_address,
         d->quant_scale_address,d->quant_zero_address,m,n,k,split};
-    bool ok=mf_queue_enqueue(kernel,&args,sizeof(args),((n/4+255)/256)*256,
-        row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name));
+    bool ok=mf_queue_enqueue_flags(kernel,&args,sizeof(args),((n/4+255)/256)*256,
+        row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name),
+        split>1 ? inter_flags : tail_flags);
     if (ok && split>1) {
-        struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={output_va,partial_va,m,n,split,0};
-        ok=mf_queue_enqueue(reduce,&r,sizeof(r),((m*n+255)/256)*256,1,1,256,1,1,0);
+        struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={out_dst_va,partial_va,m,n,split,0};
+        const uint32_t vec4_elems = m * (n >> 2);
+        ok=mf_queue_enqueue_flags(reduce,&r,sizeof(r),((vec4_elems+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
     }
-    const bool drained=mf_queue_flush();
+    const bool drained=(!ok || !direct_out || !graph_async) ? mf_queue_flush() : true;
     if (!ok || !drained) return MF_BACKEND_INTERNAL_ERROR;
-    const uint64_t started=mf_repo_measurement_start();
-    memcpy(destination,output_host,(size_t)m*n*4);
-    mf_repo_measurement_transfer(started);
+    if (!direct_out) {
+        const uint64_t started=mf_repo_measurement_start();
+        memcpy(destination,output_host,(size_t)m*n*4);
+        mf_repo_measurement_transfer(started);
+    }
     return MF_BACKEND_SUCCESS;
 }

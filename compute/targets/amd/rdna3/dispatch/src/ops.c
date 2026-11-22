@@ -87,9 +87,12 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (!request || !request->out || !request->q || !request->k || !request->v ||
       !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
       !request->n_kv || !isfinite(request->scale)) return false;
-  const char *gqa_env = getenv("MF_METAFLUX_ATTN_GQA");
-  const bool gqa_allowed = !gqa_env || strcmp(gqa_env, "0") != 0;
-  const bool gqa_eligible = gqa_allowed &&
+  static int gqa_cached = -1;
+  if (gqa_cached < 0) {
+    const char *gqa_env = getenv("MF_METAFLUX_ATTN_GQA");
+    gqa_cached = (!gqa_env || strcmp(gqa_env, "0") != 0) ? 1 : 0;
+  }
+  const bool gqa_eligible = (gqa_cached != 0) &&
       request->dv == 128U &&
       (request->n_head % request->n_head_kv) == 0U &&
       (request->n_head / request->n_head_kv) >= 2U &&
@@ -99,25 +102,88 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       (request->out_st_t & 3U) == 0U && (request->out_st_h & 3U) == 0U &&
       (request->kv_st_k & 7U) == 0U && (request->kv_st_g & 7U) == 0U;
   if (gqa_eligible) {
+    const uint32_t group = request->n_head / request->n_head_kv;
+    const uint32_t q_chunks = (group + 7U) >> 3;
+    const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
+    static int split_cached = -1;
+    if (split_cached < 0) {
+      const char *split_env = getenv("MF_METAFLUX_ATTN_SPLIT_KV");
+      split_cached = (!split_env || strcmp(split_env, "0") != 0) ? 1 : 0;
+    }
+    if (split_cached != 0 && groups <= 8U && request->n_kv >= 512U) {
+      uint32_t num_splits = (request->n_kv + 255U) / 256U;
+      if (num_splits > 8U) num_splits = 8U;
+      const uint64_t split_k = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128_split");
+      const uint64_t combine_k = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128_combine");
+      if (split_k && combine_k && num_splits > 1U) {
+        static _Thread_local void *split_cpu;
+        static _Thread_local uint64_t split_va;
+        static _Thread_local size_t split_cap;
+        static _Thread_local uint64_t split_gen;
+        const uint64_t gen = mf_kfd_bridge_generation();
+        if (!gen) return false;
+        if (split_gen != gen) { split_cpu = NULL; split_va = 0; split_cap = 0; split_gen = gen; }
+        const size_t needed = (size_t)request->n_q * request->n_head * num_splits * 132U * sizeof(float);
+        if (!split_cpu || split_cap < needed) {
+          if (split_cpu) {
+            if (!mf_queue_flush()) return false;
+            (void)mf_kfd_bridge_free(split_cpu, split_cap);
+            split_cpu = NULL; split_cap = 0;
+          }
+          size_t bytes = needed < (256U * 1024U) ? (256U * 1024U) : needed;
+          if (mf_kfd_bridge_alloc(bytes, &split_cpu, &split_va) != 0) return false;
+          split_cap = bytes;
+        }
+        const uint32_t split_lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32_gqa128_split");
+        struct {
+          uint64_t split_out, q, k, v, mask;
+          uint32_t dv, n_kv, n_head, n_head_kv, n_q;
+          float scale;
+          uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, num_splits, mask_pass;
+        } sargs = {
+          split_va, request->q, request->k, request->v, request->mask,
+          request->dv, request->n_kv, request->n_head, request->n_head_kv, request->n_q,
+          request->scale, request->q_st_t, request->q_st_h, request->kv_st_k, request->kv_st_g,
+          request->mask_st_t, num_splits, request->mask_pass
+        };
+        struct {
+          uint64_t out, split_out;
+          uint32_t n_q, n_head, num_splits, out_st_h, out_st_t;
+        } cargs = {
+          request->out, split_va, request->n_q, request->n_head, num_splits,
+          request->out_st_h, request->out_st_t
+        };
+        const bool graph_async = mf_queue_is_graph_async();
+        const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
+        if (!mf_queue_enqueue_flags(split_k, &sargs, sizeof(sargs), groups * 256U, num_splits, 1U,
+                                    256U, 1U, 1U, split_lds, MF_BACKEND_LAUNCH_AGENT_COHERENCE)) return false;
+        const bool ok = mf_queue_enqueue_flags(combine_k, &cargs, sizeof(cargs),
+                                               request->n_q * request->n_head * 32U, 1U, 1U,
+                                               32U, 1U, 1U, 0U, tail_flags);
+        const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+        return ok && drained;
+      }
+    }
     const uint64_t kernel = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128");
     if (kernel) {
       const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32_gqa128");
-      const uint32_t group = request->n_head / request->n_head_kv;
-      const uint32_t q_chunks = (group + 7U) >> 3;
-      const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
       if (!mf_queue_launch(kernel, request, sizeof(*request), groups * 256U,
                            1, 1, 256, 1, 1, lds)) return false;
-      return mf_queue_flush();
+      return mf_queue_is_graph_async() || mf_queue_flush();
     }
   }
-  const char *wave8 = request->n_kv <= 2048U ? getenv("MF_METAFLUX_ATTN_WAVE8") : NULL;
-  const char *name = wave8 && strcmp(wave8, "1") == 0 ? "flash_attn_f32_wave8" : "flash_attn_f32";
+  static int wave8_cached = -1;
+  if (wave8_cached < 0) {
+    const char *wave8 = getenv("MF_METAFLUX_ATTN_WAVE8");
+    wave8_cached = (wave8 && strcmp(wave8, "1") == 0) ? 1 : 0;
+  }
+  const char *name = (request->n_kv <= 2048U && wave8_cached != 0) ? "flash_attn_f32_wave8" : "flash_attn_f32";
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
   if (!kernel) return false;
   const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size(name);
   if (!mf_queue_launch(kernel,request,sizeof(*request),request->n_q*request->n_head*256U,
                        1,1,256,1,1,lds)) return false;
-  return mf_queue_flush();
+  return mf_queue_is_graph_async() || mf_queue_flush();
 }
 
 bool mf_compute_rope(const mf_compute_rope_request *request) {
@@ -132,7 +198,8 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
       !request->head_dim || request->n_dims>request->head_dim || !request->n_head ||
       !isfinite(request->freq_base) || request->freq_base<=0 ||
       !isfinite(request->freq_scale) || !isfinite(request->attn_factor)) return false;
-  if (!mf_queue_flush()) return false;
+  const bool graph_async = mf_queue_is_graph_async();
+  if (!graph_async && !mf_queue_flush()) return false;
   const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rope_neox_f32");
   if (!kernel) return false;
   static _Thread_local float *table_cpu;
@@ -146,6 +213,7 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
   if (!table_cpu || table_capacity<needed) {
     saved_version=0;
     if (table_cpu) {
+      if (!mf_queue_flush()) return false;
       (void)mf_kfd_bridge_free(table_cpu,table_capacity);
       table_cpu=NULL; table_capacity=0;
     }
@@ -167,10 +235,12 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
     struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
       table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
         request->freq_base,request->freq_scale,request->attn_factor,0};
-    if (!table_kernel || !mf_queue_enqueue(table_kernel,&table_args,sizeof(table_args),
-        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0)) return false;
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    if (!table_kernel || !mf_queue_enqueue_flags(table_kernel,&table_args,sizeof(table_args),
+        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0,inter_flags)) return false;
     if (version) { saved=*request; saved_version=version; }
   } else if (!reuse) {
+    if (!mf_queue_flush()) return false;
     const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
     for (uint32_t token=0;token<request->n_tokens;++token) {
       float theta=(float)request->positions[token];
@@ -187,8 +257,9 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
     uint32_t rows,n_head,head_dim,n_dims;
   } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
   const uint32_t work=request->rows*pairs;
-  const bool ok = mf_queue_enqueue(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0);
-  const bool drained = mf_queue_flush();
+  const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
+  const bool ok = mf_queue_enqueue_flags(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
+  const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
   if (!ok || !drained) { saved_version = 0; return false; }
   return true;
 }

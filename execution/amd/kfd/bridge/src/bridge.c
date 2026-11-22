@@ -74,7 +74,9 @@ typedef struct __attribute__((aligned(64))) AqlBarrierPacket {
 #define AQL_PACKET_TYPE_KERNEL_DISPATCH 2
 #define AQL_PACKET_TYPE_BARRIER_AND 3
 #define AQL_HEADER_BARRIER_BIT (1U << 8)
+#define AQL_HEADER_SCACQUIRE_AGENT (1U << 9)
 #define AQL_HEADER_SCACQUIRE_SYSTEM (2U << 9)
+#define AQL_HEADER_SCRELEASE_AGENT (1U << 11)
 #define AQL_HEADER_SCRELEASE_SYSTEM (2U << 11)
 
 typedef struct HsaFunctions {
@@ -1390,6 +1392,18 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
     uint16_t block_x, uint16_t block_y, uint16_t block_z,
     uint32_t group_segment_size,
     int wait_completion) {
+  return mf_kfd_bridge_launch_bound_flags(expected_generation, kernel_object,
+      kernarg_data, kernarg_size, grid_x, grid_y, grid_z,
+      block_x, block_y, block_z, group_segment_size, wait_completion, 0U);
+}
+
+uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
+    uint64_t kernel_object,
+    const void* kernarg_data, size_t kernarg_size,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint16_t block_x, uint16_t block_y, uint16_t block_z,
+    uint32_t group_segment_size,
+    int wait_completion, uint32_t launch_flags) {
   /* Fast sanity and bounds validation before admission or registration */
   if (kernel_object == 0) return 0;
   if ((kernarg_data == NULL && kernarg_size > 0) ||
@@ -1612,10 +1626,12 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t expected_generation,
   /* Mark slot as assigned to my_ticket AFTER resetting the signal */
   __atomic_store_n(&s_signal_slots[slot_idx].assigned_ticket, my_ticket, __ATOMIC_RELEASE);
 
+  const uint16_t scope_bits = (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE)
+      ? (uint16_t)(AQL_HEADER_SCACQUIRE_AGENT | AQL_HEADER_SCRELEASE_AGENT)
+      : (uint16_t)(AQL_HEADER_SCACQUIRE_SYSTEM | AQL_HEADER_SCRELEASE_SYSTEM);
   const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
                                      AQL_HEADER_BARRIER_BIT |
-                                     AQL_HEADER_SCACQUIRE_SYSTEM |
-                                     AQL_HEADER_SCRELEASE_SYSTEM);
+                                     scope_bits);
 
   mf_kfd_aql_publish(pkt, header);
 

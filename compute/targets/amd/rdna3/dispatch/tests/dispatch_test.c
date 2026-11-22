@@ -57,6 +57,8 @@ int mf_kfd_bridge_resolve_host(uint64_t owner,uint64_t address,size_t bytes,void
 }
 double mf_queue_now(void) { return 0.0; }
 bool mf_queue_flush(void) { return !fail_wait; }
+void mf_queue_set_graph_async(bool enabled) { (void)enabled; }
+bool mf_queue_is_graph_async(void) { return false; }
 
 static float half_value(uint16_t bits) { _Float16 value;memcpy(&value,&bits,2);return (float)value; }
 static float packed_weight(uint64_t packed,uint64_t scales,uint32_t n,uint32_t k,uint32_t col,uint32_t group) {
@@ -108,6 +110,11 @@ bool mf_queue_launch(uint64_t kernel,const void *data,size_t size,uint32_t gx,ui
     }
   }
   return true;
+}
+bool mf_queue_enqueue_flags(uint64_t kernel,const void *data,size_t size,uint32_t gx,uint32_t gy,
+    uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds,uint32_t flags) {
+  (void)flags;
+  return mf_queue_launch(kernel,data,size,gx,gy,gz,bx,by,bz,lds);
 }
 bool mf_queue_enqueue(uint64_t kernel,const void *data,size_t size,uint32_t gx,uint32_t gy,
     uint32_t gz,uint16_t bx,uint16_t by,uint16_t bz,uint32_t lds) {

@@ -42,6 +42,7 @@ struct Session::State final {
 
   std::mutex pinned_cache_mutex;
   std::unordered_map<void*, PinnedBufferEntry> pinned_cache;
+  std::unordered_map<void*, std::size_t> unpinnable_cache;
 
   PreLaunchHook pre_launch_hook = nullptr;
   void* pre_launch_hook_user_data = nullptr;
@@ -469,6 +470,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
 
     if (placements[i].allow_pin && buffers[i].bytes != nullptr && buffers[i].size_bytes > 0) {
       // Step A: Check pinned memory cache (zero-syscall hot path for reused host pointers)
+      bool known_unpinnable = false;
       {
         std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
         auto it = state_->pinned_cache.find(buffers[i].bytes);
@@ -486,6 +488,13 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
             }
           }
         }
+        auto uit = state_->unpinnable_cache.find(buffers[i].bytes);
+        if (uit != state_->unpinnable_cache.end() && uit->second == buffers[i].size_bytes) {
+          known_unpinnable = true;
+        }
+      }
+      if (known_unpinnable) {
+        continue;
       }
 
       // Step B: Check if pointer is already registered in HSA runtime
@@ -506,6 +515,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
         pinned_gpu_vas[i] = gpu_va;
 
         std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        state_->unpinnable_cache.erase(buffers[i].bytes);
         if (state_->pinned_cache.size() >= State::MAX_PINNED_CACHE_ENTRIES) {
           // Evict only an entry that has pin_count == 0 (not in use by any in-flight launch)
           auto evict_it = state_->pinned_cache.end();
@@ -523,6 +533,14 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
         state_->pinned_cache[buffers[i].bytes] = PinnedBufferEntry{
             buffers[i].bytes, buffers[i].size_bytes, gpu_va, 1};
         pin_guard.pinned_ptrs.push_back(buffers[i].bytes);
+      } else {
+        // Cache unpinnable mappings (e.g. MAP_SHARED memfd) so subsequent launches
+        // go straight to reusable staging buffers instead of repeating failed KFD ioctls.
+        std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
+        if (state_->unpinnable_cache.size() >= 256U) {
+          state_->unpinnable_cache.clear();
+        }
+        state_->unpinnable_cache[buffers[i].bytes] = buffers[i].size_bytes;
       }
     }
   }

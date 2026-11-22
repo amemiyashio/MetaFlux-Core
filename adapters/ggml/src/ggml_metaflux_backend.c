@@ -361,12 +361,14 @@ static enum ggml_status metaflux_buffer_init_tensor(ggml_backend_buffer_t buffer
 static void metaflux_buffer_memset(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value,
                                    size_t offset, size_t size) {
     (void) buffer;
+    (void) mf_queue_flush();
     memset((char *) tensor->data + offset, value, size);
 }
 
 static void metaflux_buffer_set(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
                                 size_t offset, size_t size) {
     (void) buffer;
+    (void) mf_queue_flush();
     const uint64_t started = mf_repo_measurement_start();
     memcpy((char *) tensor->data + offset, data, size);
     mf_repo_measurement_transfer(started);
@@ -375,12 +377,14 @@ static void metaflux_buffer_set(ggml_backend_buffer_t buffer, struct ggml_tensor
 static void metaflux_buffer_get(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
                                 size_t offset, size_t size) {
     (void) buffer;
+    (void) mf_queue_flush();
     const uint64_t started = mf_repo_measurement_start();
     memcpy(data, (const char *) tensor->data + offset, size);
     mf_repo_measurement_transfer(started);
 }
 
 static void metaflux_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    (void) mf_queue_flush();
     memset(buffer->context, value, buffer->size);
 }
 
@@ -480,16 +484,36 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         return GGML_STATUS_FAILED;
     }
     struct prepared_input positions={0}, activation={0};
-    const char *mode=getenv("MF_GRAPH_REUSE");
-    const bool rope_enabled=!mode || strcmp(mode,"both")==0 || strcmp(mode,"rope")==0;
-    const bool cast_enabled=!mode || strcmp(mode,"both")==0 || strcmp(mode,"cast")==0;
+    static int reuse_cached = -1;
+    if (reuse_cached < 0) {
+        const char *mode = getenv("MF_GRAPH_REUSE");
+        reuse_cached = (!mode || strcmp(mode,"both")==0) ? 3 :
+                       (strcmp(mode,"rope")==0 ? 1 : (strcmp(mode,"cast")==0 ? 2 : 0));
+    }
+    const bool rope_enabled = (reuse_cached & 1) != 0;
+    const bool cast_enabled = (reuse_cached & 2) != 0;
     const int n_nodes = ggml_graph_n_nodes(cgraph);
+    int last_exec = -1;
+    for (int i = n_nodes - 1; i >= 0; --i) {
+        struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        if (!ggml_is_empty(node) && !mf_meta_op(node) && node->op != GGML_OP_NONE) {
+            last_exec = i;
+            break;
+        }
+    }
+    if (last_exec > 0) {
+        mf_queue_set_graph_async(true);
+    }
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         /* Microbatches without requested logits can contain zero-row nodes.
          * Like the client CPU backend, skip them without touching storage. */
         if (ggml_is_empty(node)) {
             continue;
+        }
+        /* Final compute node releases SYSTEM coherence and drains before host readback. */
+        if (i == last_exec) {
+            mf_queue_set_graph_async(false);
         }
         uint64_t rope_version=0, cast_version=0;
         if (rope_enabled && node->op==GGML_OP_ROPE)
@@ -506,6 +530,8 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             last_gpu_node=node;
             continue;
         }
+        mf_queue_set_graph_async(false);
+        (void)mf_queue_flush();
         /* The client routed a node this backend does not execute. Saying so is
          * the honest answer: silence would leave the tensor stale. */
         if (getenv("MF_BACKEND_TRACE_OPS") != NULL) {
@@ -520,6 +546,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         return GGML_STATUS_FAILED;
     }
+    mf_queue_set_graph_async(false);
     /* One wait per graph: the queue runs its packets in order, so waiting for the
      * last of them proves every dispatch of this graph finished. */
     return mf_queue_flush() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

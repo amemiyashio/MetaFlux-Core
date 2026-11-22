@@ -20,6 +20,10 @@ uint64_t mf_kfd_bridge_launch_bound(uint64_t generation,
     uint64_t kernel, const void* args, size_t bytes,
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds, int wait);
+uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t generation,
+    uint64_t kernel, const void* args, size_t bytes,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds, int wait, uint32_t flags);
 int mf_kfd_bridge_sync_bound(uint64_t generation, uint64_t timeout_ns);
 
 /* Checks whether KFD direct hardware execution is currently initialized and active */
