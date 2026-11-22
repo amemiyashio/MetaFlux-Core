@@ -247,8 +247,8 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         split>1 ? inter_flags : tail_flags);
     if (ok && split>1) {
         struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={out_dst_va,partial_va,m,n,split,0};
-        const uint32_t vec4_elems = m * (n >> 2);
-        ok=mf_queue_enqueue_flags(reduce,&r,sizeof(r),((vec4_elems+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
+        const uint32_t n4 = n >> 2;
+        ok=mf_queue_enqueue_flags(reduce,&r,sizeof(r),((n4+255U)/256U)*256U,m,1,256,1,1,0,tail_flags);
     }
     const bool drained=(!ok || !direct_out || !graph_async) ? mf_queue_flush() : true;
     if (!ok || !drained) return MF_BACKEND_INTERNAL_ERROR;

@@ -190,6 +190,7 @@ static SignalPoolSlot s_signal_slots[MF_KFD_SIGNAL_POOL];
 static uint32_t s_signal_pool_count = 0;
 static uint64_t s_dispatch_ticket = 0;
 static uint64_t s_highest_submitted_ticket = 0;
+static uint64_t s_last_doorbell_ticket = 0;
 static uint64_t s_lowest_uncompleted_ticket = 1;
 static pthread_mutex_t s_sync_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -756,6 +757,7 @@ int mf_kfd_bridge_init(const void* code, size_t code_size) {
   __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_last_doorbell_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
   s_kernel_cache_count = 0;
   if (s_fn.signal_create(1, 0, NULL, &s_completion_signal) != HSA_STATUS_SUCCESS) {
@@ -1023,6 +1025,7 @@ static int internal_shutdown_locked(void) {
   __atomic_store_n(&s_kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_dispatch_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_highest_submitted_ticket, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_last_doorbell_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
   s_host_region.handle = 0;
   s_kernarg_region.handle = 0;
@@ -1555,6 +1558,14 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
 
   if (my_ticket > s_signal_pool_count) {
     const uint64_t prev_ticket = my_ticket - s_signal_pool_count;
+    const uint64_t db_now = __atomic_load_n(&s_last_doorbell_ticket, __ATOMIC_ACQUIRE);
+    if (prev_ticket > db_now) {
+      s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)(prev_ticket - 1U));
+      uint64_t cur_db = db_now;
+      while (prev_ticket > cur_db &&
+             !__atomic_compare_exchange_n(&s_last_doorbell_ticket, &cur_db, prev_ticket,
+                                          0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+    }
 
     if (s_test_slot_wait_hook) {
       s_test_slot_wait_hook(my_ticket, prev_ticket, s_test_slot_wait_user_data);
@@ -1629,24 +1640,37 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
   const uint16_t scope_bits = (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE)
       ? (uint16_t)(AQL_HEADER_SCACQUIRE_AGENT | AQL_HEADER_SCRELEASE_AGENT)
       : (uint16_t)(AQL_HEADER_SCACQUIRE_SYSTEM | AQL_HEADER_SCRELEASE_SYSTEM);
+  const uint16_t barrier_bit = (launch_flags & MF_BACKEND_LAUNCH_NO_BARRIER)
+      ? (uint16_t)0U
+      : (uint16_t)AQL_HEADER_BARRIER_BIT;
   const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_KERNEL_DISPATCH & 0x00FF) |
-                                     AQL_HEADER_BARRIER_BIT |
+                                     barrier_bit |
                                      scope_bits);
 
   mf_kfd_aql_publish(pkt, header);
 
-  /* Trigger MMIO doorbell write (0 syscalls). */
-  s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
-
-  /* Record highest submitted ticket BEFORE decrementing in-flight reservation.
-   * Ensures any concurrent thread wrapping kernargs and calling sync() will
-   * observe this ticket in s_highest_submitted_ticket and wait for it. */
+  /* Record highest submitted ticket BEFORE doorbell / releasing kernarg reservation. */
   uint64_t cur_sub = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
   while (my_ticket > cur_sub &&
          !__atomic_compare_exchange_n(&s_highest_submitted_ticket, &cur_sub, my_ticket,
                                       0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
 
-  /* This dispatch has rung the doorbell and recorded its ticket: release kernarg in-flight reservation */
+  const uint64_t last_db = __atomic_load_n(&s_last_doorbell_ticket, __ATOMIC_ACQUIRE);
+  const int defer_db = (launch_flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL) != 0 &&
+                       !wait_completion &&
+                       last_db > 0 &&
+                       (my_ticket > last_db) &&
+                       ((my_ticket - last_db) < 16U);
+  if (!defer_db) {
+    /* Trigger MMIO doorbell write (0 syscalls). */
+    s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)index);
+    uint64_t cur_db = last_db;
+    while (my_ticket > cur_db &&
+           !__atomic_compare_exchange_n(&s_last_doorbell_ticket, &cur_db, my_ticket,
+                                        0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+  }
+
+  /* This dispatch has recorded its ticket: release kernarg in-flight reservation */
   if (has_kernarg) {
     __atomic_fetch_sub(&s_kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
   }
@@ -1684,6 +1708,18 @@ static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_
   if (target < start) {
     pthread_mutex_unlock(&s_sync_mutex);
     return 0;
+  }
+  {
+    const uint64_t sub_now = __atomic_load_n(&s_highest_submitted_ticket, __ATOMIC_ACQUIRE);
+    const uint64_t db_now = __atomic_load_n(&s_last_doorbell_ticket, __ATOMIC_ACQUIRE);
+    const uint64_t flush_target = sub_now > target ? sub_now : target;
+    if (flush_target > db_now) {
+      s_fn.signal_store_screlease(s_hsa_queue->doorbell_signal, (int64_t)(flush_target - 1U));
+      uint64_t cur_db = db_now;
+      while (flush_target > cur_db &&
+             !__atomic_compare_exchange_n(&s_last_doorbell_ticket, &cur_db, flush_target,
+                                          0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+    }
   }
   for (uint64_t t = start; t <= target; ++t) {
     if (s_signal_pool_count == 0) {

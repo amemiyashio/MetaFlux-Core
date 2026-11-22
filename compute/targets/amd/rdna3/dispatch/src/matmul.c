@@ -200,6 +200,28 @@ struct mf_wmma_args {
     uint32_t group_size;
 };
 
+struct mf_wmma_bias_args {
+    uint64_t c;
+    uint64_t a;
+    uint64_t b_packed;
+    uint64_t scales;
+    uint64_t bias;
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t group_size;
+};
+
+struct mf_reduce_f4_args {
+    uint64_t c;
+    uint64_t c_partial;
+    uint64_t bias;
+    uint32_t m;
+    uint32_t n;
+    uint32_t split_k;
+    uint32_t pad;
+};
+
 struct mf_reduce_args {
     uint64_t c;
     uint64_t c_partial;
@@ -222,7 +244,12 @@ static void bind_scratch_generation(uint64_t generation) {
 }
 
 bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matmul_result *result) {
-    return mf_compute_matmul_prepared(request,result,0);
+    return mf_compute_matmul_fused(request,result,0,0);
+}
+
+bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_compute_matmul_result *result,
+                                uint64_t version) {
+    return mf_compute_matmul_fused(request,result,version,0);
 }
 
 /* Only immutable launch metadata is shared across matching projections.
@@ -231,14 +258,15 @@ struct projection_plan {
     uint64_t generation, cast, kernel, reduce;
     uint32_t m, n, k, split, tiled_m, kernel_lds, reduce_lds;
     uint32_t grid_x, grid_y, grid_z, reduce_x;
-    bool w4, batched, wmma16, wide_rows, fused_cast;
+    bool w4, batched, wmma16, wide_rows, fused_cast, has_bias, reduce_2d;
 };
 
 static const struct projection_plan *prepare_projection(uint64_t generation, uint32_t m, uint32_t n,
-        uint32_t k, bool w4, bool shared_rows, bool batched, bool wmma16, bool wide_rows, bool fused_cast) {
-    enum { plan_slots = 32, probe_limit = 4 };
+        uint32_t k, bool w4, bool shared_rows, bool batched, bool wmma16, bool wide_rows, bool fused_cast,
+        bool has_bias) {
+    enum { plan_slots = 64, probe_limit = 8 };
     static _Thread_local struct projection_plan plans[plan_slots];
-    const uint32_t shape = (n / MF_W_ROW_TILE) * 31U + (k / 256U) * 17U + m;
+    const uint32_t shape = (n / MF_W_ROW_TILE) * 31U + (k / 256U) * 17U + m + (has_bias ? 1021U : 0U);
     const uint32_t first = (shape ^ (shape >> 5)) % plan_slots;
     struct projection_plan *slot = &plans[first];
     for (unsigned i = 0; i < probe_limit; ++i) {
@@ -249,11 +277,12 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         }
         if (entry->m == m && entry->n == n && entry->k == k && entry->w4 == w4 &&
             entry->batched == batched && entry->wmma16 == wmma16 && entry->wide_rows == wide_rows &&
-            entry->fused_cast == fused_cast) return entry;
+            entry->fused_cast == fused_cast && entry->has_bias == has_bias) return entry;
     }
 
     struct projection_plan plan = {.generation=generation, .m=m, .n=n, .k=k, .w4=w4,
-                                   .batched=batched, .wmma16=wmma16, .wide_rows=wide_rows, .fused_cast=fused_cast};
+                                   .batched=batched, .wmma16=wmma16, .wide_rows=wide_rows,
+                                   .fused_cast=fused_cast, .has_bias=has_bias};
     plan.tiled_m = m;
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
@@ -270,8 +299,12 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         const bool prefill64 = w4 && m <= 64U;
         const uint32_t tile_rows = prefill64 ? 64U : MF_W_ROW_TILE;
         plan.tiled_m = ((m + tile_rows - 1U) / tile_rows) * tile_rows;
-        name = w4 ? "gemm_wmma_w4a16" : "gemm_wmma_w8a16";
-        if (prefill64) name = "gemm_wmma_w4a16_64x128";
+        if (w4) {
+            if (prefill64) name = has_bias ? "gemm_wmma_w4a16_64x128_bias" : "gemm_wmma_w4a16_64x128";
+            else name = has_bias ? "gemm_wmma_w4a16_bias" : "gemm_wmma_w4a16";
+        } else {
+            name = "gemm_wmma_w8a16";
+        }
         plan.grid_x = (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS;
         plan.grid_y = plan.tiled_m / tile_rows;
         plan.grid_z = 1;
@@ -298,20 +331,33 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     plan.kernel = mf_kfd_bridge_get_kernel_object(name);
     if (!plan.kernel || mf_kfd_bridge_query_kernel_group_segment_size(name, &plan.kernel_lds)) return NULL;
     if (plan.split > 1U) {
-        plan.reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce");
-        if (!plan.reduce || mf_kfd_bridge_query_kernel_group_segment_size("split_k_reduce", &plan.reduce_lds))
-            return NULL;
-        const uint32_t elements = (shared_rows || wmma16) ? m * n : n;
-        plan.reduce_x = ((elements / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        if (has_bias && (n & 3U) == 0U) {
+            plan.reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce_f4_2d");
+            if (!plan.reduce || mf_kfd_bridge_query_kernel_group_segment_size("split_k_reduce_f4_2d", &plan.reduce_lds))
+                return NULL;
+            plan.reduce_2d = true;
+            plan.reduce_x = ((n / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        } else {
+            plan.reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce");
+            if (!plan.reduce || mf_kfd_bridge_query_kernel_group_segment_size("split_k_reduce", &plan.reduce_lds))
+                return NULL;
+            const uint32_t elements = (shared_rows || wmma16) ? m * n : n;
+            plan.reduce_x = ((elements / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        }
     }
     *slot = plan;
     return slot;
 }
 
-bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_compute_matmul_result *result,
-                                uint64_t version) {
+bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_compute_matmul_result *result,
+                             uint64_t version, uint64_t bias_va) {
     static _Thread_local uint64_t saved_version, saved_generation, saved_source;
     static _Thread_local uint32_t saved_m, saved_k;
+    static _Thread_local bool saved_cast_valid;
+    static _Thread_local uint64_t saved_out_va[4];
+    static _Thread_local size_t saved_out_bytes[4];
+    static _Thread_local uint32_t saved_out_count;
+    static _Thread_local uint32_t partials_slot;
     if (!request || !result || !request->weight || !request->m || !request->activation_va ||
         !request->output_va || !request->output_cpu) return false;
     const mf_compute_weight *weight = request->weight;
@@ -362,17 +408,25 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
     const bool fused_cast = weight->w4 && m == 1U && lds_cast_fits &&
         (fused_env_cached == 1 || (gate_up && fused_env_cached == 2) || (down && fused_env_cached == 3));
     const bool batched = m >= MF_W_WMMA_MIN_M && !shared_rows && !wmma16;
+    const bool has_bias = bias_va != 0U;
     const struct projection_plan *plan = prepare_projection(generation, m, n, k, weight->w4,
-                                                            shared_rows, batched, wmma16, wide_rows, fused_cast);
+                                                            shared_rows, batched, wmma16, wide_rows, fused_cast,
+                                                            has_bias);
     if (!plan) return false;
     const uint32_t tiled_m = plan->tiled_m, split_k = plan->split;
     const uint32_t zero_rows = batched && tiled_m == 64U && m < MF_W_ROW_TILE
         ? MF_W_ROW_TILE : tiled_m;
     const size_t activation_bytes = (size_t)zero_rows * k * sizeof(uint16_t);
-    const bool reuse = g_a_capacity >= activation_bytes && version && version == saved_version &&
-                       generation == saved_generation &&
-                       request->activation_va == saved_source && m == saved_m && k == saved_k;
+    const bool same_input = version && version == saved_version &&
+                            generation == saved_generation &&
+                            request->activation_va == saved_source && m == saved_m && k == saved_k;
+    const bool reuse = saved_cast_valid && g_a_capacity >= activation_bytes && same_input;
+    if (!same_input || !graph_async) {
+        saved_out_count = 0;
+        partials_slot = 0;
+    }
     saved_version = 0;
+    saved_cast_valid = false;
     static int direct_cached = -1;
     if (direct_cached < 0) {
         const char *direct_env = getenv("MF_METAFLUX_DIRECT_OUT");
@@ -382,16 +436,48 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
     if (route_trace_cached < 0) {
         route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
     }
+    static int no_barrier_cached = -1;
+    if (no_barrier_cached < 0) {
+        const char *nb_env = getenv("MF_METAFLUX_SIBLING_CONCUR");
+        no_barrier_cached = (!nb_env || strcmp(nb_env, "0") != 0) ? 1 : 0;
+    }
     const bool direct_out = (direct_cached != 0) && request->output_va != request->activation_va &&
                             (shared_rows || wmma16 || (batched && tiled_m == m));
     const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    const bool need_post_bias = has_bias && !(batched && weight->w4) && (split_k == 1U);
+    const size_t out_bytes = (size_t)m * n * sizeof(float);
+    const size_t partials_bytes = ((size_t)split_k * n * m * sizeof(float) + 255ULL) & ~255ULL;
+    /* Reserve 2 alternating partial slices when small so sibling split-K matmuls can overlap
+     * with the preceding sibling's reduction without colliding in scratch. */
+    const size_t partials_alloc = (split_k > 1U && partials_bytes <= (8ULL * 1024ULL * 1024ULL))
+        ? (partials_bytes * 2ULL) : partials_bytes;
     /* Resolve kernels and allocate all resources before the first dispatch. */
     if ((!fused_cast && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
                                          activation_bytes)) ||
         ((batched || shared_rows || wmma16) && !direct_out &&
          !mf_ensure_scratch(&g_c_cpu, &g_c_va, &g_c_capacity, (size_t)tiled_m * n * sizeof(float))) ||
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
-                                           (size_t)split_k * n * m * sizeof(float)))) return false;
+                                           partials_alloc))) return false;
+    bool sibling_disjoint = no_barrier_cached != 0 && graph_async && same_input &&
+                            (reuse || fused_cast) &&
+                            (direct_out || !(batched || shared_rows || wmma16)) &&
+                            (split_k == 1U || partials_bytes * 2ULL <= g_partials_capacity);
+    if (sibling_disjoint) {
+        for (uint32_t si = 0; si < saved_out_count; ++si) {
+            if (!(request->output_va + out_bytes <= saved_out_va[si] ||
+                  saved_out_va[si] + saved_out_bytes[si] <= request->output_va)) {
+                sibling_disjoint = false;
+                break;
+            }
+        }
+    }
+    const uint32_t sibling_flag = sibling_disjoint ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+    if (sibling_disjoint && split_k > 1U) {
+        partials_slot ^= 1U;
+    } else {
+        partials_slot = 0U;
+    }
+    const uint64_t active_partials_va = g_partials_va + (uint64_t)partials_slot * (uint64_t)partials_bytes;
     /* GEMV and WMMA16 bounds-check actual rows. Full WMMA requires zero-filled tail rows. */
     if (zero_rows > m) {
         if (!mf_queue_flush()) return false;
@@ -399,6 +485,7 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
     }
     const uint32_t tail_flags = (graph_async && (direct_out || !(batched || shared_rows || wmma16)))
         ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
+    const uint32_t matmul_tail_flags = need_post_bias ? inter_flags : tail_flags;
     const double started = mf_now();
     struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; };
     struct mf_cast_args cast_args = {g_a_va, request->activation_va, m * k, 0};
@@ -410,43 +497,62 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
         struct {
             uint64_t c, a, b, scales;
             uint32_t m, n, k, group, split, pad;
-        } args = {split_k > 1U ? g_partials_va : out_dst_va, g_a_va,
+        } args = {split_k > 1U ? active_partials_va : out_dst_va, g_a_va,
                   weight->packed_va, weight->scales_va, m, n, k, MF_W_GROUP_SIZE, split_k, 0};
         ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
                                     MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
-                                    split_k > 1U ? inter_flags : tail_flags);
+                                    (split_k > 1U ? inter_flags : matmul_tail_flags) | sibling_flag);
         if (ok && split_k > 1U) {
-            struct mf_reduce_args reduction = {out_dst_va, g_partials_va, 0, m * n, n, split_k, 0};
-            ok = mf_queue_enqueue_flags(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
-                                        MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds, tail_flags);
+            if (plan->reduce_2d) {
+                struct mf_reduce_f4_args r = {out_dst_va, active_partials_va, bias_va, m, n, split_k, 0};
+                ok = mf_queue_enqueue_flags(plan->reduce, &r, sizeof(r), plan->reduce_x, m, 1U,
+                                            MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds, tail_flags);
+            } else {
+                struct mf_reduce_args reduction = {out_dst_va, active_partials_va, bias_va, m * n, n, split_k, has_bias ? 1U : 0U};
+                ok = mf_queue_enqueue_flags(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
+                                            MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds, tail_flags);
+            }
         }
     } else if (ok && batched) {
-        struct mf_wmma_args args = {out_dst_va,
-            g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
-        ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x,
-                             plan->grid_y, plan->grid_z, MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, tail_flags);
+        if (has_bias && weight->w4) {
+            struct mf_wmma_bias_args args = {out_dst_va,
+                g_a_va, weight->packed_va, weight->scales_va, bias_va, tiled_m, n, k, MF_W_GROUP_SIZE};
+            ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x,
+                                 plan->grid_y, plan->grid_z, MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, tail_flags | sibling_flag);
+        } else {
+            struct mf_wmma_args args = {out_dst_va,
+                g_a_va, weight->packed_va, weight->scales_va, tiled_m, n, k, MF_W_GROUP_SIZE};
+            ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x,
+                                 plan->grid_y, plan->grid_z, MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, matmul_tail_flags | sibling_flag);
+        }
     } else if (ok && shared_rows) {
         /* A weight vector serves one activation-row group. Partials use
          * [split][row][column], so the existing reducer handles all rows. */
         struct {
             uint64_t out,a,b,scales;
             uint32_t n,k,split,group,m,pad;
-        } args={split_k>1U ? g_partials_va : out_dst_va,g_a_va,
+        } args={split_k>1U ? active_partials_va : out_dst_va,g_a_va,
             weight->packed_va,weight->scales_va,n,k,split_k,MF_W_GROUP_SIZE,m,0};
         ok=mf_queue_enqueue_flags(plan->kernel,&args,sizeof(args),plan->grid_x,plan->grid_y,plan->grid_z,
-            MF_W_GEMV_THREADS,1U,1U,plan->kernel_lds, split_k>1U ? inter_flags : tail_flags);
+            MF_W_GEMV_THREADS,1U,1U,plan->kernel_lds, (split_k>1U ? inter_flags : matmul_tail_flags) | sibling_flag);
         if (ok && wide_rows && route_trace_cached)
             fprintf(stderr, "MF_ROWS8_DISPATCH m=%u n=%u k=%u\n", m, n, k);
         if (ok && split_k>1U) {
-            struct mf_reduce_args reduction={out_dst_va,g_partials_va,0,m*n,n,split_k,0};
-            ok=mf_queue_enqueue_flags(plan->reduce,&reduction,sizeof(reduction),plan->reduce_x,1U,1U,
-                MF_W_GEMV_THREADS,1U,1U,plan->reduce_lds, tail_flags);
+            if (plan->reduce_2d) {
+                struct mf_reduce_f4_args r={out_dst_va,active_partials_va,bias_va,m,n,split_k,0};
+                ok=mf_queue_enqueue_flags(plan->reduce,&r,sizeof(r),plan->reduce_x,m,1U,
+                    MF_W_GEMV_THREADS,1U,1U,plan->reduce_lds, tail_flags);
+            } else {
+                struct mf_reduce_args reduction={out_dst_va,active_partials_va,bias_va,m*n,n,split_k,has_bias ? 1U : 0U};
+                ok=mf_queue_enqueue_flags(plan->reduce,&reduction,sizeof(reduction),plan->reduce_x,1U,1U,
+                    MF_W_GEMV_THREADS,1U,1U,plan->reduce_lds, tail_flags);
+            }
         }
     } else if (ok) {
         for (uint32_t r = 0; r < m && ok; ++r) {
             const uint64_t row_out = request->output_va + (uint64_t)r * n * sizeof(float);
             const uint64_t row_partials = split_k > 1U
-                ? g_partials_va + (uint64_t)r * split_k * n * sizeof(float) : row_out;
+                ? active_partials_va + (uint64_t)r * split_k * n * sizeof(float) : row_out;
             const uint64_t activation = fused_cast ? request->activation_va :
                 g_a_va + (uint64_t)r * k * sizeof(uint16_t);
             const bool is_last_row = (r + 1U == m);
@@ -454,15 +560,39 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
                 weight->packed_va, weight->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
             ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
                                  MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
-                                 (split_k > 1U || !is_last_row) ? inter_flags : tail_flags);
+                                 ((split_k > 1U || !is_last_row) ? inter_flags : matmul_tail_flags) |
+                                 (r == 0U ? sibling_flag : 0U));
             if (ok && fused_cast && route_trace_cached)
                 fprintf(stderr, "MF_M1_FUSED_CAST n=%u k=%u\n", n, k);
             if (ok && split_k > 1U) {
-                struct mf_reduce_args reduction = {row_out, row_partials, 0, n, n, split_k, 0};
-                ok = mf_queue_enqueue_flags(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
-                                     MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds,
-                                     is_last_row ? tail_flags : inter_flags);
+                if (plan->reduce_2d) {
+                    struct mf_reduce_f4_args red = {row_out, row_partials, bias_va, 1U, n, split_k, 0};
+                    ok = mf_queue_enqueue_flags(plan->reduce, &red, sizeof(red), plan->reduce_x, 1U, 1U,
+                                         MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds,
+                                         is_last_row ? tail_flags : inter_flags);
+                } else {
+                    struct mf_reduce_args reduction = {row_out, row_partials, bias_va, n, n, split_k, has_bias ? 1U : 0U};
+                    ok = mf_queue_enqueue_flags(plan->reduce, &reduction, sizeof(reduction), plan->reduce_x, 1U, 1U,
+                                         MF_W_GEMV_THREADS, 1U, 1U, plan->reduce_lds,
+                                         is_last_row ? tail_flags : inter_flags);
+                }
             }
+        }
+    }
+    if (ok && need_post_bias) {
+        const uint64_t v4 = mf_kfd_bridge_get_kernel_object("binary_row_f32_v4");
+        if (v4 && (n & 3U) == 0U && ((out_dst_va | bias_va) & 15ULL) == 0ULL) {
+            const uint32_t bn4 = n >> 2;
+            struct { uint64_t c, a, b; uint32_t bn4, rows, multiply, pad; } bargs = {
+                out_dst_va, out_dst_va, bias_va, bn4, m, 0U, 0U};
+            ok = mf_queue_enqueue_flags(v4, &bargs, sizeof(bargs), ((bn4 + 255U) / 256U) * 256U, m, 1U,
+                                        256U, 1U, 1U, 0U, tail_flags);
+        } else {
+            const uint64_t br = mf_kfd_bridge_get_kernel_object("binary_row_f32");
+            struct { uint64_t c, a, b; uint32_t total, bn, multiply, pad; } bargs = {
+                out_dst_va, out_dst_va, bias_va, m * n, n, 0U, 0U};
+            ok = br && mf_queue_enqueue_flags(br, &bargs, sizeof(bargs), ((m * n + 255U) / 256U) * 256U, 1U, 1U,
+                                              256U, 1U, 1U, 0U, tail_flags);
         }
     }
     const bool need_host_copy = (batched || shared_rows || wmma16) && !direct_out;
@@ -473,9 +603,14 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *request, mf_com
         memcpy(request->output_cpu, g_c_cpu, (size_t)m * n * sizeof(float));
         mf_repo_measurement_transfer(copy_started);
     }
-    if (!fused_cast && version) {
+    if (version) {
         saved_version=version; saved_generation=generation; saved_source=request->activation_va;
-        saved_m=m; saved_k=k;
+        saved_m=m; saved_k=k; saved_cast_valid=!fused_cast;
+        if (graph_async && saved_out_count < 4U) {
+            saved_out_va[saved_out_count] = request->output_va;
+            saved_out_bytes[saved_out_count] = out_bytes;
+            ++saved_out_count;
+        }
     }
     result->batched = batched || wmma16;
     /* Historical field name: host elapsed time, including cast and final wait. */

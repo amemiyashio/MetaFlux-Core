@@ -15,6 +15,26 @@ bool mf_compute_norm(const mf_compute_norm_request *request) {
   return mf_queue_launch(kernel,&args,sizeof(args),request->rows*256U,1,1,256,1,1,lds);
 }
 
+bool mf_compute_residual_norm(const mf_compute_residual_norm_request *request) {
+  if (!request || !request->norm.rows || !request->norm.hidden ||
+      !request->norm.x || !request->norm.y ||
+      !request->residual_in || !request->residual_out ||
+      !isfinite(request->norm.eps) || request->norm.eps < 0) return false;
+  struct {
+    uint64_t y, res_out, x, res_in, gamma;
+    uint32_t rows, hidden;
+    float eps;
+  } args = {
+    request->norm.y, request->residual_out, request->norm.x,
+    request->residual_in, request->norm.gamma,
+    request->norm.rows, request->norm.hidden, request->norm.eps
+  };
+  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("residual_rmsnorm_f32");
+  if (!kernel) return false;
+  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("residual_rmsnorm_f32");
+  return mf_queue_launch(kernel,&args,sizeof(args),request->norm.rows*256U,1,1,256,1,1,lds);
+}
+
 bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_request *request) {
   if (!request || !request->n || !request->a || !request->b || !request->c) return false;
   if (request->b_elements && request->b_elements!=request->n) {
@@ -221,13 +241,29 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
       }
     }
   }
-  struct {
-    uint64_t dst,src,table;
-    uint32_t rows,n_head,head_dim,n_dims;
-  } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
-  const uint32_t work=request->rows*pairs;
   const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
-  const bool ok = mf_queue_enqueue_flags(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
+  bool ok = false;
+  if (request->rows == request->n_tokens * request->n_head) {
+    const uint64_t kernel3d = mf_kfd_bridge_get_kernel_object("rope_neox_f32_3d");
+    if (kernel3d) {
+      struct {
+        uint64_t dst, src, table;
+        uint32_t n_tokens, n_head, head_dim, n_dims;
+      } args3d = {request->dst, request->src, table_va,
+                  request->n_tokens, request->n_head, request->head_dim, request->n_dims};
+      ok = mf_queue_enqueue_flags(kernel3d, &args3d, sizeof(args3d),
+                                  ((pairs + 63U) / 64U) * 64U, request->n_head, request->n_tokens,
+                                  64, 1, 1, 0, tail_flags);
+    }
+  }
+  if (!ok) {
+    struct {
+      uint64_t dst,src,table;
+      uint32_t rows,n_head,head_dim,n_dims;
+    } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
+    const uint32_t work=request->rows*pairs;
+    ok = mf_queue_enqueue_flags(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
+  }
   const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
   if (!ok || !drained) { saved_version = 0; return false; }
   return true;

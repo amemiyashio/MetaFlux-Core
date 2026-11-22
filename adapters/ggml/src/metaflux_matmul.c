@@ -55,7 +55,9 @@ typedef struct {
     mf_compute_weight math;
 } mf_weight_t;
 
+#define MF_W_HASH_SLOTS 1024U
 static mf_weight_t g_weights[MF_W_MAX_WEIGHTS];
+static uint16_t g_weight_hash[MF_W_HASH_SLOTS]; /* 0 = empty, else index + 1 */
 static size_t g_weight_count = 0;
 static uint64_t g_weight_generation;
 
@@ -114,17 +116,31 @@ static mf_dequant_fn mf_dequant_for(uint32_t type) {
     }
 }
 
+static inline uint32_t mf_weight_hash_key(const void * data) {
+    const uintptr_t p = (uintptr_t) data >> 6;
+    return (uint32_t) ((p * UINT64_C(2654435761)) & (MF_W_HASH_SLOTS - 1U));
+}
+
 /* Half bits, so the scales have the representation the kernel reads. */
 static mf_weight_t * mf_weight_lookup(const struct ggml_tensor * tensor) {
     if (tensor == NULL || tensor->data == NULL) {
         return NULL;
     }
-    for (size_t i = 0; i < g_weight_count; ++i) {
-        const mf_weight_t * entry = &g_weights[i];
-        if (entry->src_data == tensor->data && entry->math.k == (uint32_t) tensor->ne[0] &&
-            entry->math.n == (uint32_t) tensor->ne[1] && entry->type == (uint32_t) tensor->type) {
-            return &g_weights[i];
+    const uint32_t k = (uint32_t) tensor->ne[0];
+    const uint32_t n = (uint32_t) tensor->ne[1];
+    const uint32_t type = (uint32_t) tensor->type;
+    uint32_t slot = mf_weight_hash_key(tensor->data);
+    for (uint32_t probe = 0; probe < MF_W_HASH_SLOTS; ++probe) {
+        const uint16_t tag = g_weight_hash[slot];
+        if (tag == 0U) {
+            return NULL;
         }
+        mf_weight_t * entry = &g_weights[tag - 1U];
+        if (entry->src_data == tensor->data && entry->math.k == k &&
+            entry->math.n == n && entry->type == type) {
+            return entry;
+        }
+        slot = (slot + 1U) & (MF_W_HASH_SLOTS - 1U);
     }
     return NULL;
 }
@@ -156,6 +172,7 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     if (!generation) return NULL;
     if (g_weight_generation!=generation) {
         memset(g_weights,0,sizeof(g_weights));
+        memset(g_weight_hash,0,sizeof(g_weight_hash));
         g_weight_count=0; g_weight_generation=generation;
     }
     if (!mf_weight_packable(tensor) || tensor->data == NULL) {
@@ -174,11 +191,17 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     entry.type = (uint32_t)tensor->type;
     if (!mf_compute_pack_weight(tensor->data, tensor->nb[1], (uint32_t)tensor->ne[0],
         (uint32_t)tensor->ne[1], mf_dequant_for((uint32_t)tensor->type), &entry.math)) return NULL;
-    g_weights[g_weight_count] = entry;
+    const size_t idx = g_weight_count;
+    g_weights[idx] = entry;
+    uint32_t slot = mf_weight_hash_key(entry.src_data);
+    while (g_weight_hash[slot] != 0U) {
+        slot = (slot + 1U) & (MF_W_HASH_SLOTS - 1U);
+    }
+    g_weight_hash[slot] = (uint16_t)(idx + 1U);
     g_weight_count++;
     g_packed_weights++;
     g_pack_seconds += mf_now() - pack_started;
-    return &g_weights[g_weight_count - 1];
+    return &g_weights[idx];
 }
 
 static bool mf_node_in_our_buffer(const struct ggml_tensor * tensor) {
@@ -370,27 +393,42 @@ bool mf_mul_mat_dispatch(struct ggml_tensor *node) {
 }
 
 bool mf_mul_mat_dispatch_versioned(struct ggml_tensor *node, uint64_t version) {
-    if (!mf_mul_mat_supported(node)) return false;
-    if (mf_affine_weight_selected(node->src[0])) return mf_affine_matmul(node);
+    return mf_mul_mat_dispatch_fused_bias(node, version, NULL, node);
+}
+
+bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor *node, uint64_t version,
+                                    struct ggml_tensor *bias, struct ggml_tensor *dst) {
+    if (!mf_mul_mat_supported(node) || dst == NULL) return false;
+    if (mf_affine_weight_selected(node->src[0])) {
+        if (bias != NULL || dst != node) return false;
+        return mf_affine_matmul(node);
+    }
     mf_weight_t *weight=mf_weight_get(node->src[0]);
     if (!weight) return false;
     mf_compute_matmul_request request={0};
     request.weight=&weight->math;
     request.m=(uint32_t)node->src[1]->ne[1];
-    request.output_cpu=node->data;
-    request.output_row_stride=node->nb[1];
+    request.output_cpu=dst->data;
+    request.output_row_stride=dst->nb[1];
+    uint64_t bias_va = 0U;
     if (!mf_tensor_address(node->src[1],&request.activation_va) ||
-        !mf_tensor_address(node,&request.output_va)) return false;
+        !mf_tensor_address(dst,&request.output_va) ||
+        (bias != NULL && !mf_tensor_address(bias, &bias_va))) return false;
     mf_compute_matmul_result result;
-    const mf_compute_versioned_matmul prepared={request,version};
-    if (!mf_adapter_compute(MF_COMPUTE_GEMM,&prepared,sizeof(prepared),&result,sizeof(result))) return false;
-    mf_gemv_audit(node,weight,request.m);
+    if (bias != NULL) {
+        const mf_compute_fused_matmul fused={request,version,bias_va};
+        if (!mf_adapter_compute(MF_COMPUTE_GEMM,&fused,sizeof(fused),&result,sizeof(result))) return false;
+    } else {
+        const mf_compute_versioned_matmul prepared={request,version};
+        if (!mf_adapter_compute(MF_COMPUTE_GEMM,&prepared,sizeof(prepared),&result,sizeof(result))) return false;
+        mf_gemv_audit(node,weight,request.m);
+    }
     if (result.batched) ++g_prefill_dispatches; else ++g_decode_dispatches;
     g_gpu_seconds+=result.gpu_seconds;
     static int route_trace_cached = -1;
     if (route_trace_cached < 0) route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
-    if (route_trace_cached) fprintf(stderr,"MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u\n",
-        mf_compute_weights_are_w4(),request.m,weight->math.n,weight->math.k);
+    if (route_trace_cached) fprintf(stderr,"MF_ROUTE_DISPATCH w4=%d m=%u n=%u k=%u bias=%d\n",
+        mf_compute_weights_are_w4(),request.m,weight->math.n,weight->math.k, bias != NULL ? 1 : 0);
     return true;
 }
 const void *mf_activation_scratch_ptr(size_t *capacity) { return mf_compute_activation_scratch(capacity); }

@@ -22,6 +22,8 @@ const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node);
 /* Executes the node, returning false if it could not be dispatched. */
 bool mf_mul_mat_dispatch(struct ggml_tensor * node);
 bool mf_mul_mat_dispatch_versioned(struct ggml_tensor * node, uint64_t version);
+bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor * node, uint64_t version,
+                                    struct ggml_tensor * bias, struct ggml_tensor * dst);
 
 /* Returns pointer and byte extent of the current activation scratch */
 const void * mf_activation_scratch_ptr(size_t * out_capacity);

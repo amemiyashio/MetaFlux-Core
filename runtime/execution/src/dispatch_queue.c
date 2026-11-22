@@ -121,6 +121,15 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
     if (g_queued >= limit && !mf_queue_flush()) {
         return false;
     }
+    static int defer_db_cached = -1;
+    if (defer_db_cached < 0) {
+        const char *db_env = getenv("MF_METAFLUX_DEFER_DOORBELL");
+        defer_db_cached = (db_env && strcmp(db_env, "1") == 0) ? 1 : 0;
+    }
+    if (g_graph_async && defer_db_cached != 0 && g_queued > 0 &&
+        (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) != 0U) {
+        launch_flags |= MF_BACKEND_LAUNCH_DEFER_DOORBELL;
+    }
     mf_backend_launch_v1 request = {0};
     request.struct_size = sizeof(request); request.module = 1; request.kernel_id = kernel;
     request.argument_bytes = args; request.argument_size = size;

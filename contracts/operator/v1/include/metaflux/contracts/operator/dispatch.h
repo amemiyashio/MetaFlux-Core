@@ -36,6 +36,11 @@ typedef struct mf_compute_versioned_matmul {
   mf_compute_matmul_request request;
   uint64_t input_version;
 } mf_compute_versioned_matmul;
+typedef struct mf_compute_fused_matmul {
+  mf_compute_matmul_request request;
+  uint64_t input_version;
+  uint64_t bias_va;
+} mf_compute_fused_matmul;
 typedef struct mf_compute_matmul_result { bool batched; double gpu_seconds; } mf_compute_matmul_result;
 typedef struct mf_compute_norm_request {
   uint64_t y, x, gamma;
@@ -43,6 +48,11 @@ typedef struct mf_compute_norm_request {
   float eps;
   uint32_t pad;
 } mf_compute_norm_request;
+typedef struct mf_compute_residual_norm_request {
+  mf_compute_norm_request norm;
+  uint64_t residual_in;
+  uint64_t residual_out;
+} mf_compute_residual_norm_request;
 typedef struct mf_compute_binary_request {
   uint64_t c, a, b;
   uint32_t n, pad;
