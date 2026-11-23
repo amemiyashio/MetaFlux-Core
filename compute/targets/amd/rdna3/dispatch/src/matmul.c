@@ -301,7 +301,6 @@ static bool mf_ensure_scratch(void ** cpu, uint64_t * va, size_t * capacity, siz
     if (mf_kfd_bridge_alloc(alloc_bytes, cpu, va) != 0) {
         return false;
     }
-    memset(*cpu, 0, alloc_bytes);
     *capacity = alloc_bytes;
     return true;
 }
@@ -585,10 +584,10 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     static int wmma16_env_cached = -1;
     if (wmma16_env_cached < 0) {
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
-        wmma16_env_cached = !w16 ? 1 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m8") == 0 ? 2 : 1));
+        wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
-    /* Narrow 16x128 WMMA kernel handles M=9..31 in a single weight pass (M<=16)
-     * with low VGPRs and split-K saturation; M=2..8 keep exact shared-row GEMV. */
+    /* Narrow 16x128 WMMA kernel handles M=8..31 in a single weight pass (M<=16)
+     * with low VGPRs and split-K saturation; M=2..7 keep exact shared-row GEMV. */
     const bool wmma16 = weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m < 32U) ||
                                        (wmma16_env_cached == 2 && m >= 8U && m < 32U));
     const bool shared_rows = weight->w4 && m > 1U && m < 32U && !wmma16;
@@ -872,9 +871,16 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     const double started = mf_now();
 
     /* Mode A (Short Prefill 32 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
-     * Mode B (Medium batch M = 9..31, wide N >= 6144): single-pass dual-lds_b 16x128 fused kernel. */
+     * Mode B (Medium batch M = 8..31, wide N >= 6144): single-pass dual-lds_b 16x128 fused kernel. */
+    static int ffn_wmma16_m8 = -1;
+    if (ffn_wmma16_m8 < 0) {
+        const char *e16 = getenv("MF_METAFLUX_FFN_WMMA16_M8");
+        ffn_wmma16_m8 = (!e16 || strcmp(e16, "0") != 0) ? 1 : 0;
+    }
     const bool use_wmma64 = out_f16 && m >= 32U && m <= 64U && k_ffn_64 != 0ULL;
-    const bool use_wmma16 = out_f16 && !use_wmma64 && m >= 9U && m < 32U && (n / 128U) >= 48U && k_ffn_16 != 0ULL;
+    const bool use_wmma16 = out_f16 && !use_wmma64 &&
+                            m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m < 32U &&
+                            (n / 128U) >= 48U && k_ffn_16 != 0ULL;
     if (use_wmma64 || use_wmma16) {
         if ((!reuse && (!k_cast || !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, activation_bytes))) ||
             !mf_ensure_scratch(&g_a_alt_cpu, &g_a_alt_va, &g_a_alt_capacity, out_f16_bytes)) {
@@ -1045,7 +1051,7 @@ bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_reque
     static int wmma16_env_cached = -1;
     if (wmma16_env_cached < 0) {
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
-        wmma16_env_cached = !w16 ? 1 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m8") == 0 ? 2 : 1));
+        wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
     const bool wmma16 = (wmma16_env_cached == 1 && m >= 9U) || (wmma16_env_cached == 2 && m >= 8U);
     const bool shared_rows = m > 1U && !wmma16;

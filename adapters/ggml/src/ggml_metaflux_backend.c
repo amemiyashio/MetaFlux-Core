@@ -981,9 +981,9 @@ static ggml_backend_buffer_t metaflux_buft_alloc_buffer(ggml_backend_buffer_type
     void * base = NULL;
     uint64_t va = 0;
     /* The bridge's arena is host memory the device can address, so a tensor in
-     * this buffer is readable by a kernel without a copy. */
+     * this buffer is readable by a kernel without a copy. mf_kfd_bridge_alloc
+     * already zero-fills the allocation after MADV_HUGEPAGE. */
     if (metaflux_bridge_up() && mf_kfd_bridge_alloc(size, &base, &va) == 0) {
-        memset(base, 0, size);
         return ggml_backend_buffer_init(buft, metaflux_buffer_iface, base, size);
     }
     /* A device buffer must have a live mapping; surface allocation failure. */

@@ -505,7 +505,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     const uint32_t col_groups = affine_wmma ? (n / 128U) : ((n / col_step + 255U) / 256U);
     const uint32_t cu = mf_kfd_bridge_cu_count();
     uint32_t split = n < 8192U ? 8U : (n < 32768U ? 4U : 1U);
-    if (m >= 16U && col_groups * row_groups >= cu * 4U) {
+    if (m >= 8U && col_groups * row_groups >= cu * 4U) {
         split = 1U;
     } else if (m >= 8U && col_groups * row_groups >= cu * 2U && split > 2U) {
         split = 2U;
