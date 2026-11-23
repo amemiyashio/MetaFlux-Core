@@ -384,7 +384,7 @@ struct projection_plan {
     uint64_t generation, cast, kernel, reduce;
     uint32_t m, n, k, split, tiled_m, kernel_lds, reduce_lds;
     uint32_t grid_x, grid_y, grid_z, reduce_x;
-    bool w4, batched, wmma16, wide_rows, fused_cast, has_bias, reduce_2d, tail_safe;
+    bool w4, batched, wmma16, wide_rows, fused_cast, has_bias, reduce_2d, tail_safe, allow_tail;
 };
 
 static const struct projection_plan *prepare_projection(uint64_t generation, uint32_t m, uint32_t n,
@@ -405,12 +405,12 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         if (entry->m == m && entry->n == n && entry->k == k && entry->w4 == w4 &&
             entry->batched == batched && entry->wmma16 == wmma16 && entry->wide_rows == wide_rows &&
             entry->fused_cast == fused_cast && entry->has_bias == has_bias &&
-            entry->tail_safe == (batched && w4 && allow_tail && entry->tiled_m != m)) return entry;
+            entry->allow_tail == allow_tail) return entry;
     }
 
     struct projection_plan plan = {.generation=generation, .m=m, .n=n, .k=k, .w4=w4,
                                    .batched=batched, .wmma16=wmma16, .wide_rows=wide_rows,
-                                   .fused_cast=fused_cast, .has_bias=has_bias};
+                                   .fused_cast=fused_cast, .has_bias=has_bias, .allow_tail=allow_tail};
     plan.tiled_m = m;
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
@@ -478,7 +478,7 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     plan.kernel = mf_kfd_bridge_get_kernel_object(name);
     if (!plan.kernel || mf_kfd_bridge_query_kernel_group_segment_size(name, &plan.kernel_lds)) return NULL;
     if (plan.split > 1U) {
-        if (has_bias && (n & 3U) == 0U) {
+        if ((has_bias || allow_tail) && (n & 3U) == 0U) {
             plan.reduce = mf_kfd_bridge_get_kernel_object("split_k_reduce_f4_2d");
             if (!plan.reduce || mf_kfd_bridge_query_kernel_group_segment_size("split_k_reduce_f4_2d", &plan.reduce_lds))
                 return NULL;

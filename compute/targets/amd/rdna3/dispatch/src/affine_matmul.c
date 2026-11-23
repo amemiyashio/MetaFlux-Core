@@ -354,7 +354,13 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     }
     uint32_t row_groups = 1U;
     uint32_t col_step = 4U;
+    bool affine_wmma = false;
     const char *name = NULL;
+    static int affine_wmma_cached = -1;
+    if (affine_wmma_cached < 0) {
+        const char *aw_env = getenv("MF_METAFLUX_AFFINE_WMMA");
+        affine_wmma_cached = (!aw_env || strcmp(aw_env, "0") != 0) ? 1 : 0;
+    }
     if (is_u4) {
         static const char *const u4_kernels[8] = {
             "gemm_affine_u4_f32_m1", "gemm_affine_u4_f32_m2",
@@ -363,7 +369,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_u4_f32_m7", "gemm_affine_u4_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
-        else { row_groups = (m + 15U) / 16U; name = "gemm_affine_u4_f32_m16"; }
+        else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
+            row_groups = (m + 15U) / 16U;
+            affine_wmma = true;
+            name = "gemm_affine_u4_wmma16";
+        } else { row_groups = (m + 15U) / 16U; name = "gemm_affine_u4_f32_m16"; }
     } else if (is_i6b) {
         static const char *const i6b_kernels[8] = {
             "gemm_affine_i6b_f32_m1", "gemm_affine_i6b_f32_m2",
@@ -372,7 +382,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_i6b_f32_m7", "gemm_affine_i6b_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = i6b_kernels[m - 1U]; }
-        else { row_groups = (m + 15U) / 16U; name = "gemm_affine_i6b_f32_m16"; }
+        else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
+            row_groups = (m + 15U) / 16U;
+            affine_wmma = true;
+            name = "gemm_affine_i6b_wmma16";
+        } else { row_groups = (m + 15U) / 16U; name = "gemm_affine_i6b_f32_m16"; }
     } else if (is_i6) {
         static const char *const i6_kernels[8] = {
             "gemm_affine_i6_f32_m1", "gemm_affine_i6_f32_m2",
@@ -399,12 +413,15 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             name = kernels[m - 5];
         } else if (rows8) name = "gemm_affine_i8_f32_m8";
     }
-    const uint32_t col_groups = (n / col_step + 255U) / 256U;
+    const uint32_t col_groups = affine_wmma ? (n / 128U) : ((n / col_step + 255U) / 256U);
     uint32_t split = n < 8192U ? 8U : (n < 32768U ? 4U : 1U);
     if (m >= 16U && col_groups * row_groups >= 48U) {
         split = 1U;
     } else if (m >= 8U && col_groups * row_groups >= 24U && split > 2U) {
         split = 2U;
+    }
+    if (affine_wmma && (k / 32U) < split) {
+        split = 1U;
     }
     static int direct_cached = -1;
     if (direct_cached < 0) {

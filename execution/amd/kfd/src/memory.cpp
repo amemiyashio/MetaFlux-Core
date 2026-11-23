@@ -297,6 +297,11 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return nullptr;
   }
+#ifdef MADV_HUGEPAGE
+  if (map_cpu && size >= (2U * 1024U * 1024U)) {
+    (void)::madvise(ptr, size, MADV_HUGEPAGE);
+  }
+#endif
 
   auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
   // kfd_fd = -1 signifies HSA-managed allocation

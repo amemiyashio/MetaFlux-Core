@@ -1165,6 +1165,11 @@ static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_g
     st = mf_kfd_allocate(&api, s_fine_region, aligned_bytes, 1, &cpu_ptr);
   }
   if (st != HSA_STATUS_SUCCESS) return -1;
+#ifdef MADV_HUGEPAGE
+  if (aligned_bytes >= (2U * 1024U * 1024U)) {
+    (void)madvise(cpu_ptr, aligned_bytes, MADV_HUGEPAGE);
+  }
+#endif
   void* locked_gpu_va = cpu_ptr;
   *out_cpu_ptr = cpu_ptr;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
