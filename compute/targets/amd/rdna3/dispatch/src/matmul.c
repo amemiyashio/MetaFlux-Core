@@ -161,8 +161,8 @@ bool mf_compute_pack_weight(const void *source, size_t row_stride, uint32_t k, u
     weight->k=k; weight->n=n; weight->w4=mf_compute_weights_are_w4();
     weight->packed_bytes=(size_t)(k / (weight->w4 ? 8U : 4U)) * n * sizeof(uint32_t);
     weight->scales_bytes=(size_t)(k / MF_W_GROUP_SIZE) * n * sizeof(uint16_t);
-    if (mf_kfd_bridge_alloc(weight->packed_bytes, &weight->packed_host, &weight->packed_va) != 0) return false;
-    if (mf_kfd_bridge_alloc(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
+    if (mf_kfd_bridge_alloc_raw(weight->packed_bytes, &weight->packed_host, &weight->packed_va) != 0) return false;
+    if (mf_kfd_bridge_alloc_raw(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
         mf_compute_release_weight(weight); return false;
     }
     enum { MAX_PACK_THREADS = 8U };
@@ -204,6 +204,59 @@ bool mf_compute_pack_weight(const void *source, size_t row_stride, uint32_t k, u
             mf_compute_release_weight(weight);
             return false;
         }
+    }
+    return true;
+}
+
+bool mf_compute_pack_weight_gpu(uint32_t src_format, uint64_t src_va, size_t row_stride,
+                                uint32_t k, uint32_t n, mf_compute_weight *weight) {
+    static int gpu_pack_cached = -1;
+    if (gpu_pack_cached < 0) {
+        const char *env = getenv("MF_METAFLUX_GPU_PACK");
+        gpu_pack_cached = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    if (gpu_pack_cached == 0 || !weight || !src_va || !k || k % 256U ||
+        !n || n % MF_W_ROW_TILE || n > 262144U || !mf_compute_weights_are_w4()) {
+        return false;
+    }
+    const char *kname = (src_format == MF_PACK_SRC_Q4_K) ? "pack_q4k_to_w4"
+                      : (src_format == MF_PACK_SRC_Q6_K) ? "pack_q6k_to_w4" : NULL;
+    if (!kname) return false;
+    const size_t min_stride = (size_t)(k / 256U) * (src_format == MF_PACK_SRC_Q4_K ? 144U : 210U);
+    if (row_stride < min_stride) return false;
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation) return false;
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object(kname);
+    if (!kernel) return false;
+
+    memset(weight, 0, sizeof(*weight));
+    weight->generation = generation;
+    weight->k = k;
+    weight->n = n;
+    weight->w4 = true;
+    weight->packed_bytes = (size_t)(k / 8U) * n * sizeof(uint32_t);
+    weight->scales_bytes = (size_t)(k / MF_W_GROUP_SIZE) * n * sizeof(uint16_t);
+    if (mf_kfd_bridge_alloc_raw(weight->packed_bytes, &weight->packed_host, &weight->packed_va) != 0) {
+        return false;
+    }
+    if (mf_kfd_bridge_alloc_raw(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
+        mf_compute_release_weight(weight);
+        return false;
+    }
+    struct {
+        uint64_t packed, scales_out, src;
+        uint32_t k, n;
+        uint64_t row_stride;
+    } args = {weight->packed_va, weight->scales_va, src_va, k, n, (uint64_t)row_stride};
+    const uint32_t gx = ((n + 255U) / 256U) * 256U;
+    const uint32_t gy = k / 32U;
+    const bool graph_async = mf_queue_is_graph_async();
+    const bool ok = mf_queue_enqueue_flags(kernel, &args, sizeof(args), gx, gy, 1U,
+                                           256U, 1U, 1U, 0U, 0U);
+    const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+    if (!ok || !drained) {
+        mf_compute_release_weight(weight);
+        return false;
     }
     return true;
 }
@@ -420,14 +473,19 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     if (wmma16) {
         const uint32_t wg_x = n / MF_W_ROW_TILE;
         const uint32_t wg_y = (m + 15U) / 16U;
+        const uint32_t cu = mf_kfd_bridge_cu_count();
         plan.split = mf_choose_split_k(n, k);
         static int wmma16_split_cap = -1;
         if (wmma16_split_cap < 0) {
             const char *sc = getenv("MF_METAFLUX_WMMA16_SPLIT_CAP");
-            wmma16_split_cap = sc ? atoi(sc) : 4;
+            wmma16_split_cap = sc ? atoi(sc) : 0;
         }
-        if (wmma16_split_cap >= 2 && wg_x * wg_y >= 24U && plan.split > (uint32_t)wmma16_split_cap) {
-            plan.split = (uint32_t)wmma16_split_cap;
+        const uint32_t wgs = wg_x * wg_y;
+        uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
+                                            : ((cu * 8U + wgs - 1U) / (wgs ? wgs : 1U));
+        if (wmma16_split_cap == 0 && cap < 4U) cap = 4U;
+        if (cap >= 2U && wgs >= cu * 2U && plan.split > cap) {
+            plan.split = cap;
         }
         name = "gemm_wmma_w4a16_16x128_split_k";
         plan.grid_x = wg_x * MF_W_GEMV_THREADS;

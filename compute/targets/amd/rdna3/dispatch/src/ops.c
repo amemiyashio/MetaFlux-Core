@@ -221,8 +221,11 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
     }
     if (split_cached != 0 &&
         ((groups <= 4U && request->n_kv >= 256U) || (groups <= 8U && request->n_kv >= 512U))) {
+      const uint32_t cu = mf_kfd_bridge_cu_count();
       uint32_t num_splits = (request->n_kv + 255U) / 256U;
-      const uint32_t max_splits = (groups <= 4U) ? 12U : 8U;
+      const uint32_t max_lo = cu > 32U ? 32U : cu;
+      const uint32_t max_hi = (cu * 2U / 3U) > 24U ? 24U : ((cu * 2U / 3U) > 4U ? (cu * 2U / 3U) : 4U);
+      const uint32_t max_splits = (groups <= 4U) ? max_lo : max_hi;
       if (groups <= 4U && num_splits < 4U && request->n_kv >= 256U) num_splits = 4U;
       if (num_splits > max_splits) num_splits = max_splits;
       uint32_t split_lds = 0;

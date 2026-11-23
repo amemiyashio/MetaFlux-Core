@@ -97,13 +97,27 @@ static entry *get_weight_entry(const struct ggml_tensor *t) {
     uint32_t qflags = MF_GEMM_QUANT_I8_AFFINE_GROUP16;
     uint32_t gsize = 16U;
     if (affine_compact_enabled()) {
+        uint64_t src_va = 0;
+        const bool have_va = mf_tensor_address(t, &src_va);
         if (t->type==GGML_TYPE_Q4_K) {
-            packed = mf_compute_pack_affine_u4(t->data,t->nb[1],t->ne[0],t->ne[1],true,decode,&cache[count].weight);
+            if (have_va) {
+                packed = mf_compute_pack_affine_u4_gpu(src_va, t->nb[1], (uint32_t)t->ne[0], (uint32_t)t->ne[1],
+                                                       &cache[count].weight);
+            }
+            if (!packed) {
+                packed = mf_compute_pack_affine_u4(t->data,t->nb[1],t->ne[0],t->ne[1],true,decode,&cache[count].weight);
+            }
             qflags = MF_GEMM_QUANT_U4_AFFINE_GROUP32;
             gsize = 32U;
         } else if (t->type==GGML_TYPE_Q6_K) {
-            packed = mf_compute_pack_affine_i6_block256(t->data,t->nb[1],t->ne[0],t->ne[1],
-                                                        mf_decode_affine_q6k_block256,&cache[count].weight);
+            if (have_va) {
+                packed = mf_compute_pack_affine_i6_block256_gpu(src_va, t->nb[1], (uint32_t)t->ne[0], (uint32_t)t->ne[1],
+                                                                &cache[count].weight);
+            }
+            if (!packed) {
+                packed = mf_compute_pack_affine_i6_block256(t->data,t->nb[1],t->ne[0],t->ne[1],
+                                                            mf_decode_affine_q6k_block256,&cache[count].weight);
+            }
             qflags = MF_GEMM_QUANT_I6_BLOCK256_GROUP16;
             gsize = 16U;
         }

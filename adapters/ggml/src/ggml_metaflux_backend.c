@@ -806,7 +806,7 @@ static void metaflux_trace_unclaimed(const struct ggml_tensor * op) {
         const char * value = getenv("MF_BACKEND_TRACE_OPS");
         budget = (value != NULL) ? atol(value) : 0;
     }
-    if (budget <= 0 || op == NULL) {
+    if (budget <= 0 || op == NULL || op->op == GGML_OP_NONE) {
         return;
     }
     budget--;

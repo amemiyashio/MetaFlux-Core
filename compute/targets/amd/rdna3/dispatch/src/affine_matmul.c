@@ -233,9 +233,9 @@ bool mf_compute_pack_affine(const void *src,size_t stride,uint32_t k,uint32_t n,
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)k*n; w->group_bytes=(size_t)(k/16)*n*sizeof(float);
     w->offset_bytes=offsets ? w->group_bytes : 0;
-    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        (offsets && mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I8,src,stride,k,n,offsets,decode,NULL,w)) {
@@ -253,9 +253,9 @@ bool mf_compute_pack_affine_u4(const void *src,size_t stride,uint32_t k,uint32_t
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/8)*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/32)*n*sizeof(float);
     w->offset_bytes=offsets ? w->group_bytes : 0;
-    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        (offsets && mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_U4,src,stride,k,n,offsets,decode,NULL,w)) {
@@ -272,8 +272,8 @@ bool mf_compute_pack_affine_i6(const void *src,size_t stride,uint32_t k,uint32_t
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/16)*n*sizeof(float);
-    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va)) {
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va)) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I6,src,stride,k,n,false,decode,NULL,w)) {
@@ -291,13 +291,102 @@ bool mf_compute_pack_affine_i6_block256(const void *src,size_t stride,uint32_t k
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/16)*n;
     w->offset_bytes=(size_t)(k/256)*n*sizeof(uint16_t);
-    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va)) {
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va)) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I6_BLOCK256,src,stride,k,n,true,NULL,decode,w)) {
         mf_compute_release_affine(w); return false;
+    }
+    return true;
+}
+
+static bool affine_gpu_pack_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("MF_METAFLUX_GPU_PACK");
+        cached = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+bool mf_compute_pack_affine_u4_gpu(uint64_t src_va, size_t stride, uint32_t k, uint32_t n,
+                                   mf_compute_affine_weight *w) {
+    if (!affine_gpu_pack_enabled() || !src_va || !w || !k || k % 256U || !n || n % 4U || n > 262144U) {
+        return false;
+    }
+    if (stride < (size_t)(k / 256U) * 144U) return false;
+    const uint64_t gen = mf_kfd_bridge_generation();
+    if (!gen) return false;
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("pack_q4k_to_affine_u4");
+    if (!kernel) return false;
+    memset(w, 0, sizeof(*w));
+    w->generation = gen;
+    w->k = k; w->n = n;
+    w->packed_bytes = (size_t)(k / 8U) * n * sizeof(uint32_t);
+    w->group_bytes = (size_t)(k / 32U) * n * sizeof(float);
+    w->offset_bytes = w->group_bytes;
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
+        mf_kfd_bridge_alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
+        mf_compute_release_affine(w);
+        return false;
+    }
+    struct {
+        uint64_t packed, scales_out, offsets_out, src;
+        uint32_t k, n;
+        uint64_t row_stride;
+    } args = {w->packed_va, w->scales_va, w->offsets_va, src_va, k, n, (uint64_t)stride};
+    const uint32_t gx = ((n + 255U) / 256U) * 256U;
+    const uint32_t gy = k / 32U;
+    const bool graph_async = mf_queue_is_graph_async();
+    const bool ok = mf_queue_enqueue_flags(kernel, &args, sizeof(args), gx, gy, 1U,
+                                           256U, 1U, 1U, 0U, 0U);
+    const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+    if (!ok || !drained) {
+        mf_compute_release_affine(w);
+        return false;
+    }
+    return true;
+}
+
+bool mf_compute_pack_affine_i6_block256_gpu(uint64_t src_va, size_t stride, uint32_t k, uint32_t n,
+                                            mf_compute_affine_weight *w) {
+    if (!affine_gpu_pack_enabled() || !src_va || !w || !k || k % 256U || !n || n % 4U || n > 262144U) {
+        return false;
+    }
+    if (stride < (size_t)(k / 256U) * 210U) return false;
+    const uint64_t gen = mf_kfd_bridge_generation();
+    if (!gen) return false;
+    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("pack_q6k_to_affine_i6b");
+    if (!kernel) return false;
+    memset(w, 0, sizeof(*w));
+    w->generation = gen;
+    w->k = k; w->n = n;
+    w->packed_bytes = (size_t)(k / 16U) * 3U * n * sizeof(uint32_t);
+    w->group_bytes = (size_t)(k / 16U) * n;
+    w->offset_bytes = (size_t)(k / 256U) * n * sizeof(uint16_t);
+    if (mf_kfd_bridge_alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
+        mf_kfd_bridge_alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
+        mf_kfd_bridge_alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
+        mf_compute_release_affine(w);
+        return false;
+    }
+    struct {
+        uint64_t packed, sub_s_out, super_d_out, src;
+        uint32_t k, n;
+        uint64_t row_stride;
+    } args = {w->packed_va, w->scales_va, w->offsets_va, src_va, k, n, (uint64_t)stride};
+    const uint32_t gx = ((n + 255U) / 256U) * 256U;
+    const uint32_t gy = k / 16U;
+    const bool graph_async = mf_queue_is_graph_async();
+    const bool ok = mf_queue_enqueue_flags(kernel, &args, sizeof(args), gx, gy, 1U,
+                                           256U, 1U, 1U, 0U, 0U);
+    const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+    if (!ok || !drained) {
+        mf_compute_release_affine(w);
+        return false;
     }
     return true;
 }
@@ -414,10 +503,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         } else if (rows8) name = "gemm_affine_i8_f32_m8";
     }
     const uint32_t col_groups = affine_wmma ? (n / 128U) : ((n / col_step + 255U) / 256U);
+    const uint32_t cu = mf_kfd_bridge_cu_count();
     uint32_t split = n < 8192U ? 8U : (n < 32768U ? 4U : 1U);
-    if (m >= 16U && col_groups * row_groups >= 48U) {
+    if (m >= 16U && col_groups * row_groups >= cu * 4U) {
         split = 1U;
-    } else if (m >= 8U && col_groups * row_groups >= 24U && split > 2U) {
+    } else if (m >= 8U && col_groups * row_groups >= cu * 2U && split > 2U) {
         split = 2U;
     }
     if (affine_wmma && (k / 32U) < split) {

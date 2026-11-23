@@ -187,6 +187,7 @@ static hsa_signal_value_t shared_signal_wait(hsa_signal_t signal, hsa_signal_con
 }
 static int s_kfd_active = 0;
 static hsa_agent_t s_gpu_agent = {0};
+static uint32_t s_gpu_cu_count = 0;
 static hsa_agent_t s_cpu_agent = {0};
 static hsa_region_t s_host_region = {0};
 static hsa_region_t s_host_fallback_region = {0};
@@ -855,6 +856,15 @@ int mf_kfd_bridge_init(const void* code, size_t code_size) {
   s_ring_packet_count = q->size;
   s_ring_packets = (AqlKernelDispatchPacket*)q->base_address;
   s_queue_hw = (AmdQueueHw*)q;
+  {
+    uint32_t cu_count = 0;
+    if (s_fn.agent_get_info(s_gpu_agent,
+                            (hsa_agent_info_t)HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
+                            &cu_count) != HSA_STATUS_SUCCESS || cu_count == 0) {
+      cu_count = (s_queue_hw && s_queue_hw->max_cu_id > 0) ? (s_queue_hw->max_cu_id + 1U) : 12U;
+    }
+    __atomic_store_n(&s_gpu_cu_count, cu_count, __ATOMIC_RELEASE);
+  }
 
   /* Create completion signals in pool with explicit ticket tracking */
   for (uint32_t i = 0; i < MF_KFD_SIGNAL_POOL; ++i) {
@@ -1155,6 +1165,7 @@ static int internal_shutdown_locked(void) {
   s_fine_region.handle = 0;
   s_kernarg_region.handle = 0;
   s_cpu_agent.handle = 0;
+  __atomic_store_n(&s_gpu_cu_count, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&s_need_system_acquire, 0, __ATOMIC_RELAXED);
   return 0;
 }
@@ -1175,7 +1186,7 @@ typedef struct OwnedAllocation {
 static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
 static size_t s_owned_count;
 
-static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
+static int bridge_alloc_locked_ex(size_t bytes, int clear, void** out_cpu_ptr, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || bytes == 0 || bytes > SIZE_MAX - 4095U ||
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
     return -1;
@@ -1184,15 +1195,15 @@ static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_g
   void* cpu_ptr = NULL;
   const mf_kfd_hsa_api api = shared_api();
   if (!s_host_region.handle || s_fn.memory_allocate == NULL) return -1;
-  hsa_status_t st = mf_kfd_allocate(&api, s_host_region, aligned_bytes, 1, &cpu_ptr);
+  hsa_status_t st = mf_kfd_allocate(&api, s_host_region, aligned_bytes, 0, &cpu_ptr);
   if (st != HSA_STATUS_SUCCESS && s_host_fallback_region.handle &&
       s_host_fallback_region.handle != s_host_region.handle) {
-    st = mf_kfd_allocate(&api, s_host_fallback_region, aligned_bytes, 1, &cpu_ptr);
+    st = mf_kfd_allocate(&api, s_host_fallback_region, aligned_bytes, 0, &cpu_ptr);
   }
   if (st != HSA_STATUS_SUCCESS && s_fine_region.handle &&
       s_fine_region.handle != s_host_region.handle &&
       s_fine_region.handle != s_host_fallback_region.handle) {
-    st = mf_kfd_allocate(&api, s_fine_region, aligned_bytes, 1, &cpu_ptr);
+    st = mf_kfd_allocate(&api, s_fine_region, aligned_bytes, 0, &cpu_ptr);
   }
   if (st != HSA_STATUS_SUCCESS) return -1;
 #ifdef MADV_HUGEPAGE
@@ -1200,6 +1211,9 @@ static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_g
     (void)madvise(cpu_ptr, aligned_bytes, MADV_HUGEPAGE);
   }
 #endif
+  if (clear) {
+    memset(cpu_ptr, 0, aligned_bytes);
+  }
   void* locked_gpu_va = cpu_ptr;
   *out_cpu_ptr = cpu_ptr;
   *out_gpu_va = (uint64_t)(uintptr_t)locked_gpu_va;
@@ -1207,6 +1221,10 @@ static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_g
   __atomic_fetch_add(&s_mapping_epoch, 1U, __ATOMIC_RELEASE);
   __atomic_store_n(&s_need_system_acquire, 1, __ATOMIC_RELEASE);
   return 0;
+}
+
+static int bridge_alloc_locked(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va) {
+  return bridge_alloc_locked_ex(bytes, 1, out_cpu_ptr, out_gpu_va);
 }
 
 
@@ -2223,6 +2241,16 @@ int mf_kfd_bridge_alloc(size_t bytes,void** cpu,uint64_t* gpu) {
   const int status=bridge_alloc_locked(bytes,cpu,gpu);
   pthread_mutex_unlock(&s_lifecycle_mutex);
   return status;
+}
+int mf_kfd_bridge_alloc_raw(size_t bytes,void** cpu,uint64_t* gpu) {
+  pthread_mutex_lock(&s_lifecycle_mutex);
+  const int status=bridge_alloc_locked_ex(bytes,0,cpu,gpu);
+  pthread_mutex_unlock(&s_lifecycle_mutex);
+  return status;
+}
+uint32_t mf_kfd_bridge_cu_count(void) {
+  const uint32_t cu = __atomic_load_n(&s_gpu_cu_count, __ATOMIC_ACQUIRE);
+  return cu > 0 ? cu : 12U;
 }
 int mf_kfd_bridge_free(void* cpu,size_t bytes) {
   pthread_mutex_lock(&s_lifecycle_mutex);

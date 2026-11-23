@@ -189,7 +189,18 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     memset(&entry, 0, sizeof(entry));
     entry.src_data = tensor->data;
     entry.type = (uint32_t)tensor->type;
-    if (!mf_compute_pack_weight(tensor->data, tensor->nb[1], (uint32_t)tensor->ne[0],
+    bool packed = false;
+    if (mf_compute_weights_are_w4() &&
+        (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q6_K)) {
+        uint64_t src_va = 0;
+        if (mf_tensor_address(tensor, &src_va)) {
+            const uint32_t fmt = (tensor->type == GGML_TYPE_Q4_K) ? MF_PACK_SRC_Q4_K : MF_PACK_SRC_Q6_K;
+            packed = mf_compute_pack_weight_gpu(fmt, src_va, tensor->nb[1],
+                                                (uint32_t)tensor->ne[0], (uint32_t)tensor->ne[1],
+                                                &entry.math);
+        }
+    }
+    if (!packed && !mf_compute_pack_weight(tensor->data, tensor->nb[1], (uint32_t)tensor->ne[0],
         (uint32_t)tensor->ne[1], mf_dequant_for((uint32_t)tensor->type), &entry.math)) return NULL;
     const size_t idx = g_weight_count;
     g_weights[idx] = entry;

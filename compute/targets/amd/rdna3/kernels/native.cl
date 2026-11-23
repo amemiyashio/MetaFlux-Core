@@ -6544,6 +6544,189 @@ void get_rows_f32_i32_v4(__global uchar *dst, __global const uchar *src,
     output[col4] = input[col4];
 }
 
+// Exact IEEE-754 single-precision division helper (FMA residual refinement, <0.5 ULP).
+static inline float mf_exact_div_f32(float a, float b) {
+    const float q = a / b;
+    const float r = fma(-q, b, a);
+    return fma(r, 1.0f / b, q);
+}
+
+// GPU weight repack: GGUF block_q4_K (144B / 256 elems) -> MetaFlux W4 [k/8][n] + F16 scales [k/32][n].
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void pack_q4k_to_w4(__global uint *packed, __global ushort *scales_out,
+                    __global const uchar *src, uint k, uint n, ulong row_stride) {
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint g = __builtin_amdgcn_workgroup_id_y();
+    if (col >= n || g >= (k >> 5)) return;
+
+    const uint blk = g >> 3;
+    const uint sub = g & 7U;
+    __global const uchar *b = src + (ulong)col * row_stride + (ulong)blk * 144UL;
+    const float d = (float)as_half((ushort)((uint)b[0] | ((uint)b[1] << 8)));
+    const float dmin = (float)as_half((ushort)((uint)b[2] | ((uint)b[3] << 8)));
+
+    __global const uchar *p = b + 4;
+    const uint sc = (sub < 4U) ? (uint)(p[sub] & 63U)
+                               : ((uint)(p[sub + 4U] & 15U) | (((uint)p[sub - 4U] >> 6) << 4));
+    const uint mn = (sub < 4U) ? (uint)(p[sub + 4U] & 63U)
+                               : (((uint)p[sub + 4U] >> 4) | (((uint)p[sub] >> 6) << 4));
+    const float d1 = d * (float)sc;
+    const float m1 = dmin * (float)mn;
+
+    __global const uchar *qs = b + 16 + (sub >> 1) * 32U;
+    const uint shift = (sub & 1U) * 4U;
+
+    float vals[32];
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (uint l = 0U; l < 32U; ++l) {
+        const uint q4 = ((uint)qs[l] >> shift) & 15U;
+        const float v = d1 * (float)q4 - m1;
+        vals[l] = v;
+        max_abs = fmax(max_abs, fabs(v));
+    }
+    const float scale = (max_abs == 0.0f) ? 1.0f : fmin(fmax(mf_exact_div_f32(max_abs, 7.0f), 6e-8f), 65504.0f);
+    const _Float16 sc_h = (_Float16)scale;
+    const float sc_f16 = (float)sc_h;
+    scales_out[(ulong)g * (ulong)n + (ulong)col] = as_ushort(sc_h);
+
+    #pragma unroll
+    for (uint w = 0U; w < 4U; ++w) {
+        uint word = 0U;
+        #pragma unroll
+        for (uint p8 = 0U; p8 < 8U; ++p8) {
+            const float qf = rint(fmin(fmax(mf_exact_div_f32(vals[w * 8U + p8], sc_f16), -8.0f), 7.0f));
+            word |= ((uint)((int)qf + 8) & 15U) << (4U * p8);
+        }
+        packed[(ulong)(g * 4U + w) * (ulong)n + (ulong)col] = word;
+    }
+}
+
+// GPU weight repack: GGUF block_q6_K (210B / 256 elems) -> MetaFlux W4 [k/8][n] + F16 scales [k/32][n].
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void pack_q6k_to_w4(__global uint *packed, __global ushort *scales_out,
+                    __global const uchar *src, uint k, uint n, ulong row_stride) {
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint g = __builtin_amdgcn_workgroup_id_y();
+    if (col >= n || g >= (k >> 5)) return;
+
+    const uint blk = g >> 3;
+    const uint h = (g >> 2) & 1U;
+    const uint part = g & 3U;
+    __global const uchar *b = src + (ulong)col * row_stride + (ulong)blk * 210UL;
+    const float d = (float)as_half((ushort)((uint)b[208] | ((uint)b[209] << 8)));
+    __global const uchar *ql = b + h * 64U + (part & 1U) * 32U;
+    __global const uchar *qh = b + 128U + h * 32U;
+    __global const char *sc = (__global const char *)(b + 192U + h * 8U);
+    const uint ql_shift = (part >= 2U) ? 4U : 0U;
+    const uint qh_shift = part * 2U;
+    const float s0 = d * (float)sc[part * 2U + 0U];
+    const float s1 = d * (float)sc[part * 2U + 1U];
+
+    float vals[32];
+    float max_abs = 0.0f;
+    #pragma unroll
+    for (uint l = 0U; l < 32U; ++l) {
+        const int q6 = (int)((((uint)ql[l] >> ql_shift) & 15U) | ((((uint)qh[l] >> qh_shift) & 3U) << 4)) - 32;
+        const float v = ((l < 16U) ? s0 : s1) * (float)q6;
+        vals[l] = v;
+        max_abs = fmax(max_abs, fabs(v));
+    }
+    const float scale = (max_abs == 0.0f) ? 1.0f : fmin(fmax(mf_exact_div_f32(max_abs, 7.0f), 6e-8f), 65504.0f);
+    const _Float16 sc_h = (_Float16)scale;
+    const float sc_f16 = (float)sc_h;
+    scales_out[(ulong)g * (ulong)n + (ulong)col] = as_ushort(sc_h);
+
+    #pragma unroll
+    for (uint w = 0U; w < 4U; ++w) {
+        uint word = 0U;
+        #pragma unroll
+        for (uint p8 = 0U; p8 < 8U; ++p8) {
+            const float qf = rint(fmin(fmax(mf_exact_div_f32(vals[w * 8U + p8], sc_f16), -8.0f), 7.0f));
+            word |= ((uint)((int)qf + 8) & 15U) << (4U * p8);
+        }
+        packed[(ulong)(g * 4U + w) * (ulong)n + (ulong)col] = word;
+    }
+}
+
+// GPU weight repack: GGUF block_q4_K -> affine U4 [k/8][n] + F32 scales/offsets [k/32][n].
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void pack_q4k_to_affine_u4(__global uint *packed, __global float *scales_out,
+                           __global float *offsets_out, __global const uchar *src,
+                           uint k, uint n, ulong row_stride) {
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint g = __builtin_amdgcn_workgroup_id_y();
+    if (col >= n || g >= (k >> 5)) return;
+
+    const uint blk = g >> 3;
+    const uint sub = g & 7U;
+    __global const uchar *b = src + (ulong)col * row_stride + (ulong)blk * 144UL;
+    const float d = (float)as_half((ushort)((uint)b[0] | ((uint)b[1] << 8)));
+    const float dmin = (float)as_half((ushort)((uint)b[2] | ((uint)b[3] << 8)));
+
+    __global const uchar *p = b + 4;
+    const uint sc = (sub < 4U) ? (uint)(p[sub] & 63U)
+                               : ((uint)(p[sub + 4U] & 15U) | (((uint)p[sub - 4U] >> 6) << 4));
+    const uint mn = (sub < 4U) ? (uint)(p[sub + 4U] & 63U)
+                               : (((uint)p[sub + 4U] >> 4) | (((uint)p[sub] >> 6) << 4));
+    scales_out[(ulong)g * (ulong)n + (ulong)col] = d * (float)sc;
+    offsets_out[(ulong)g * (ulong)n + (ulong)col] = -dmin * (float)mn;
+
+    __global const uchar *qs = b + 16 + (sub >> 1) * 32U;
+    const uint shift = (sub & 1U) * 4U;
+    #pragma unroll
+    for (uint w = 0U; w < 4U; ++w) {
+        uint word = 0U;
+        #pragma unroll
+        for (uint p8 = 0U; p8 < 8U; ++p8) {
+            const uint q4 = ((uint)qs[w * 8U + p8] >> shift) & 15U;
+            word |= q4 << (4U * p8);
+        }
+        packed[(ulong)(g * 4U + w) * (ulong)n + (ulong)col] = word;
+    }
+}
+
+// GPU weight repack: GGUF block_q6_K -> affine I6 block256 [k/16*3][n] + i8 sub_s [k/16][n] + F16 super_d [k/256][n].
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void pack_q6k_to_affine_i6b(__global uint *packed, __global char *sub_s_out,
+                            __global ushort *super_d_out, __global const uchar *src,
+                            uint k, uint n, ulong row_stride) {
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint g16 = __builtin_amdgcn_workgroup_id_y();
+    if (col >= n || g16 >= (k >> 4)) return;
+
+    const uint blk = g16 >> 4;
+    const uint in_blk = g16 & 15U;
+    const uint h = in_blk >> 3;
+    const uint in_h = in_blk & 7U;
+    const uint part = in_h >> 1;
+    const uint l0 = (in_h & 1U) * 16U;
+
+    __global const uchar *b = src + (ulong)col * row_stride + (ulong)blk * 210UL;
+    if (in_blk == 0U) {
+        super_d_out[(ulong)blk * (ulong)n + (ulong)col] = (ushort)((uint)b[208] | ((uint)b[209] << 8));
+    }
+    sub_s_out[(ulong)g16 * (ulong)n + (ulong)col] = ((__global const char *)(b + 192U))[in_blk];
+
+    __global const uchar *ql = b + h * 64U + (part & 1U) * 32U + l0;
+    __global const uchar *qh = b + 128U + h * 32U + l0;
+    const uint ql_shift = (part >= 2U) ? 4U : 0U;
+    const uint qh_shift = part * 2U;
+
+    uint w0 = 0U, w1 = 0U, w2 = 0U;
+    #pragma unroll
+    for (uint lane = 0U; lane < 16U; ++lane) {
+        const uint lo = ((uint)ql[lane] >> ql_shift) & 15U;
+        const uint hi = ((uint)qh[lane] >> qh_shift) & 3U;
+        if (lane < 8U) w0 |= lo << (4U * lane);
+        else w1 |= lo << (4U * (lane - 8U));
+        w2 |= hi << (2U * lane);
+    }
+    packed[(ulong)(g16 * 3U + 0U) * (ulong)n + (ulong)col] = w0;
+    packed[(ulong)(g16 * 3U + 1U) * (ulong)n + (ulong)col] = w1;
+    packed[(ulong)(g16 * 3U + 2U) * (ulong)n + (ulong)col] = w2;
+}
+
 // Small decode batches: four columns x up to four rows reuse each weight load.
 // Preserve M1's group accumulation and split reduction order per output.
 __kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))

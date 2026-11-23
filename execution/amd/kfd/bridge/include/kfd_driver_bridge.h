@@ -37,7 +37,11 @@ int mf_kfd_bridge_shutdown(void);
 
 /* Zero-copy host-registered memory allocation and freeing for unified APU memory */
 int mf_kfd_bridge_alloc(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
+/* Uninitialized variant for buffers overwritten immediately (e.g. packed weights). */
+int mf_kfd_bridge_alloc_raw(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_va);
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
+/* Compute unit count reported by the active GPU agent (fallback 12). */
+uint32_t mf_kfd_bridge_cu_count(void);
 int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** out_host);
 /* Loads an additional opaque code object searched after the initial object. */
 int mf_kfd_bridge_load_extra_code_object(const char* path);

@@ -23,6 +23,10 @@ uint64_t mf_kfd_bridge_generation(void) { return generation; }
 int mf_kfd_bridge_alloc(size_t bytes,void **cpu,uint64_t *address) {
   *cpu=calloc(1,bytes);*address=(uint64_t)(uintptr_t)*cpu;return *cpu ? 0 : -1;
 }
+int mf_kfd_bridge_alloc_raw(size_t bytes,void **cpu,uint64_t *address) {
+  return mf_kfd_bridge_alloc(bytes,cpu,address);
+}
+uint32_t mf_kfd_bridge_cu_count(void) { return 12U; }
 int mf_kfd_bridge_free(void *cpu,size_t bytes) { (void)bytes;free(cpu);return 0; }
 uint64_t mf_kfd_bridge_get_kernel_object(const char *name) {
   if (missing_kernel) return 0;
