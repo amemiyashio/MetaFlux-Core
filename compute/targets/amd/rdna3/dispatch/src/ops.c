@@ -34,6 +34,8 @@ enum {
   MF_OPK_ROPE_NEOX_KV_F16,
   MF_OPK_KV_ROWS_V4,
   MF_OPK_KV_ROWS,
+  MF_OPK_GET_ROWS_V4,
+  MF_OPK_GET_ROWS,
   MF_OPK_COUNT
 };
 
@@ -465,4 +467,47 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
   }
   return mf_queue_launch(kernel,r,sizeof(*r),
     ((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0);
+}
+
+bool mf_compute_get_rows(const mf_compute_get_rows_request *r) {
+  if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||
+      !r->src_rows || r->rows > (UINT32_MAX - 255U) / r->columns ||
+      r->src_stride < (uint64_t)r->columns * 4U || r->dst_stride < (uint64_t)r->columns * 4U) {
+    return false;
+  }
+  struct {
+    uint64_t dst, src, indices;
+    uint32_t columns, rows, src_rows, pad;
+    uint64_t src_stride, dst_stride;
+  } args = {
+    r->dst, r->src, r->indices,
+    r->columns, r->rows, r->src_rows, 0U,
+    r->src_stride, r->dst_stride
+  };
+  const bool graph_async = mf_queue_is_graph_async();
+  const bool no_barrier = graph_async && ((r->flags & 1U) != 0U);
+  const uint32_t flags = (graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U) |
+                         (no_barrier ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U);
+  if ((r->columns & 3U) == 0U &&
+      ((r->src | r->src_stride) & 15ULL) == 0ULL &&
+      ((r->dst | r->dst_stride) & 15ULL) == 0ULL) {
+    const uint64_t v4 = mf_ops_kernel(MF_OPK_GET_ROWS_V4, "get_rows_f32_i32_v4", NULL);
+    if (v4) {
+      const uint32_t cols4 = r->columns >> 2;
+      if (no_barrier) {
+        return mf_queue_enqueue_flags(v4, &args, sizeof(args), ((cols4 + 255U) / 256U) * 256U,
+                                      r->rows, 1, 256, 1, 1, 0, flags);
+      }
+      return mf_queue_launch(v4, &args, sizeof(args), ((cols4 + 255U) / 256U) * 256U,
+                             r->rows, 1, 256, 1, 1, 0);
+    }
+  }
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_GET_ROWS, "get_rows_f32_i32", NULL);
+  if (!kernel) return false;
+  if (no_barrier) {
+    return mf_queue_enqueue_flags(kernel, &args, sizeof(args),
+                                  ((r->columns * r->rows + 255U) / 256U) * 256U, 1, 1, 256, 1, 1, 0, flags);
+  }
+  return mf_queue_launch(kernel, &args, sizeof(args),
+                         ((r->columns * r->rows + 255U) / 256U) * 256U, 1, 1, 256, 1, 1, 0);
 }

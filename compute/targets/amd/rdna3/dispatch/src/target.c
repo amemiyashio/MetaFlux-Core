@@ -103,6 +103,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
       if (call->argument_size!=sizeof(mf_compute_attention_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_attention(call->arguments);break;
     case MF_COMPUTE_DIRECT_KV:
+      if (call->argument_size==sizeof(mf_compute_get_rows_request)) {
+        success=mf_compute_get_rows(call->arguments);break;
+      }
       if (call->argument_size!=sizeof(mf_compute_kv_rows_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_kv_rows(call->arguments);break;
     case MF_COMPUTE_FFN:

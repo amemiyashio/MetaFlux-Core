@@ -132,4 +132,11 @@ typedef struct mf_compute_kv_rows_request {
   uint32_t columns,rows,dst_rows,pad;
   uint64_t src_stride,dst_stride;
 } mf_compute_kv_rows_request;
+/* Gather F32 rows by I32 row indices. Strides are bytes. */
+typedef struct mf_compute_get_rows_request {
+  uint64_t dst,src,indices;
+  uint32_t columns,rows,src_rows,flags;
+  uint64_t src_stride,dst_stride;
+  uint64_t reserved;
+} mf_compute_get_rows_request;
 #endif

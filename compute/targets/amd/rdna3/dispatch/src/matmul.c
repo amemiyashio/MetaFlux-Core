@@ -421,6 +421,14 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         const uint32_t wg_x = n / MF_W_ROW_TILE;
         const uint32_t wg_y = (m + 15U) / 16U;
         plan.split = mf_choose_split_k(n, k);
+        static int wmma16_split_cap = -1;
+        if (wmma16_split_cap < 0) {
+            const char *sc = getenv("MF_METAFLUX_WMMA16_SPLIT_CAP");
+            wmma16_split_cap = sc ? atoi(sc) : 4;
+        }
+        if (wmma16_split_cap >= 2 && wg_x * wg_y >= 24U && plan.split > (uint32_t)wmma16_split_cap) {
+            plan.split = (uint32_t)wmma16_split_cap;
+        }
         name = "gemm_wmma_w4a16_16x128_split_k";
         plan.grid_x = wg_x * MF_W_GEMV_THREADS;
         plan.grid_y = wg_y;

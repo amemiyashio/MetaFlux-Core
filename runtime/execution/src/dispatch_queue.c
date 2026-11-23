@@ -10,6 +10,7 @@
 static _Thread_local uint64_t g_queued;
 static _Thread_local bool g_failed;
 static _Thread_local bool g_graph_async;
+static _Thread_local bool g_graph_final;
 static _Thread_local mf_runtime_execution execution_context;
 static _Thread_local uint32_t queue_depth;
 static atomic_uint_fast64_t g_queued_total, g_flushes, g_wait_ns;
@@ -54,6 +55,7 @@ bool mf_queue_flush(void) {
 void mf_queue_set_graph_async(bool enabled) {
     if (!enabled) {
         g_graph_async = false;
+        g_graph_final = false;
         return;
     }
     static int cached = -1;
@@ -62,6 +64,10 @@ void mf_queue_set_graph_async(bool enabled) {
         cached = (!v || strcmp(v, "0") != 0) ? 1 : 0;
     }
     g_graph_async = cached != 0;
+    g_graph_final = false;
+}
+void mf_queue_set_graph_final(bool enabled) {
+    g_graph_final = enabled && g_graph_async;
 }
 bool mf_queue_is_graph_async(void) {
     return g_graph_async;
@@ -132,7 +138,12 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
          * coarse-grained L2-cached allocations observe prior host writes cleanly. */
         launch_flags &= ~MF_BACKEND_LAUNCH_AGENT_COHERENCE;
     }
-    if (g_graph_async && defer_db_cached != 0 && g_queued > 0 &&
+    if (g_graph_final) {
+        /* Final node in a graph releases SYSTEM coherence and rings doorbell immediately
+         * without flushing prior queued dispatches beforehand. */
+        launch_flags &= ~(MF_BACKEND_LAUNCH_AGENT_COHERENCE | MF_BACKEND_LAUNCH_DEFER_DOORBELL);
+    }
+    if (g_graph_async && !g_graph_final && defer_db_cached != 0 && g_queued > 0 &&
         (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) != 0U) {
         launch_flags |= MF_BACKEND_LAUNCH_DEFER_DOORBELL;
     }

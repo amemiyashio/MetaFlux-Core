@@ -161,11 +161,13 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
 typedef struct {
     const struct ggml_tensor * tensor;
     uint32_t count;
+    uint32_t gen;
 } mf_use_entry_t;
 
 typedef struct {
     mf_use_entry_t * entries;
     uint32_t mask;
+    uint32_t gen;
     bool valid;
 } mf_use_table_t;
 
@@ -180,11 +182,13 @@ static inline uint32_t mf_ptr_hash(const void * p) {
 static inline void mf_use_table_inc(mf_use_table_t * tbl, const struct ggml_tensor * t) {
     if (!tbl->valid || t == NULL) return;
     uint32_t slot = mf_ptr_hash(t) & tbl->mask;
+    const uint32_t gen = tbl->gen;
     for (uint32_t probe = 0; probe <= tbl->mask; ++probe) {
         mf_use_entry_t * e = &tbl->entries[slot];
-        if (e->tensor == NULL) {
+        if (e->gen != gen) {
             e->tensor = t;
             e->count = 1U;
+            e->gen = gen;
             return;
         }
         if (e->tensor == t) {
@@ -199,9 +203,10 @@ static inline void mf_use_table_inc(mf_use_table_t * tbl, const struct ggml_tens
 static inline uint32_t mf_use_table_count(const mf_use_table_t * tbl, const struct ggml_tensor * t) {
     if (!tbl || !tbl->valid || t == NULL) return UINT32_MAX;
     uint32_t slot = mf_ptr_hash(t) & tbl->mask;
+    const uint32_t gen = tbl->gen;
     for (uint32_t probe = 0; probe <= tbl->mask; ++probe) {
         const mf_use_entry_t * e = &tbl->entries[slot];
-        if (e->tensor == NULL) return 0U;
+        if (e->gen != gen) return 0U;
         if (e->tensor == t) return e->count;
         slot = (slot + 1U) & tbl->mask;
     }
@@ -1100,9 +1105,14 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     const bool f16_cast_enabled = fuse_f16_cast_cached != 0 && cast_enabled && mf_compute_weights_are_w4();
     const bool f16_cast_allow_m1 = fuse_f16_m1_blocked_cached == 0;
     static _Thread_local mf_use_entry_t tls_use_entries[MF_GRAPH_USE_SLOTS];
-    mf_use_table_t uses = {tls_use_entries, MF_GRAPH_USE_SLOTS - 1U, false};
+    static _Thread_local uint32_t tls_use_gen;
+    mf_use_table_t uses = {tls_use_entries, MF_GRAPH_USE_SLOTS - 1U, 0U, false};
     if (n_nodes > 0 && n_nodes <= (int)(MF_GRAPH_USE_SLOTS / 2U)) {
-        memset(tls_use_entries, 0, sizeof(tls_use_entries));
+        if (++tls_use_gen == 0U) {
+            memset(tls_use_entries, 0, sizeof(tls_use_entries));
+            tls_use_gen = 1U;
+        }
+        uses.gen = tls_use_gen;
         uses.valid = true;
         for (int i = 0; i < n_nodes && uses.valid; ++i) {
             const struct ggml_tensor * cur = ggml_graph_node(cgraph, i);
@@ -1120,9 +1130,10 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         if (ggml_is_empty(node)) {
             continue;
         }
-        /* Final compute node releases SYSTEM coherence and drains before host readback. */
+        /* Final compute node releases SYSTEM coherence and rings doorbell without
+         * forcing an intermediate pre-flush drain before launching it. */
         if (i == last_exec) {
-            mf_queue_set_graph_async(false);
+            mf_queue_set_graph_final(true);
         }
         struct ggml_tensor * fused_gamma = NULL;
         if (fuse_res_norm_cached != 0 && f16_cast_enabled && i + 2 < last_exec &&
@@ -1154,7 +1165,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             struct ggml_tensor * norm_node = ggml_graph_node(cgraph, i + 1);
             struct ggml_tensor * mul_node = ggml_graph_node(cgraph, i + 2);
             if (i + 2 == last_exec) {
-                mf_queue_set_graph_async(false);
+                mf_queue_set_graph_final(true);
             }
             bool dispatched = false;
             if (f16_cast_enabled && i + 2 < last_exec &&
@@ -1195,7 +1206,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             metaflux_can_fuse_norm_mul(cgraph, i, n_nodes, &uses, &fused_gamma)) {
             struct ggml_tensor * mul_node = ggml_graph_node(cgraph, i + 1);
             if (i + 1 == last_exec) {
-                mf_queue_set_graph_async(false);
+                mf_queue_set_graph_final(true);
             }
             bool dispatched = false;
             if (f16_cast_enabled && i + 1 < last_exec &&
@@ -1283,7 +1294,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         if (fuse_rope_kv_cached != 0 &&
             metaflux_can_fuse_rope_kv(cgraph, i, n_nodes, &uses, &rope_view, &rope_kv, &rope_kv_idx)) {
             if (rope_kv_idx == last_exec) {
-                mf_queue_set_graph_async(false);
+                mf_queue_set_graph_final(true);
             }
             const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
             if (mf_ops_dispatch_rope_kv(node, rope_kv, rv, false)) {
@@ -1394,7 +1405,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             metaflux_can_fuse_matmul_bias(cgraph, i, n_nodes, &uses, &fused_bias)) {
             struct ggml_tensor * add_node = ggml_graph_node(cgraph, i + 1);
             if (i + 1 == last_exec) {
-                mf_queue_set_graph_async(false);
+                mf_queue_set_graph_final(true);
             }
             const uint64_t cv = cast_enabled ? input_version(&activation, node->src[1]) : 0;
             if (mf_mul_mat_dispatch_fused_bias(node, cv, fused_bias, add_node)) {

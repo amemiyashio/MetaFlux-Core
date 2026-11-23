@@ -150,10 +150,40 @@ static mf_kfd_hsa_api shared_api(void) {
   return api;
 }
 
+static uint64_t bridge_monotonic_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int bridge_signal_matches(hsa_signal_value_t val, hsa_signal_condition_t condition,
+                                 hsa_signal_value_t expected) {
+  switch (condition) {
+    case HSA_SIGNAL_CONDITION_EQ: return val == expected;
+    case HSA_SIGNAL_CONDITION_NE: return val != expected;
+    case HSA_SIGNAL_CONDITION_LT: return val < expected;
+    case HSA_SIGNAL_CONDITION_GTE: return val >= expected;
+    default: return 0;
+  }
+}
+
 static hsa_signal_value_t shared_signal_wait(hsa_signal_t signal, hsa_signal_condition_t condition,
     hsa_signal_value_t expected, uint64_t timeout, hsa_wait_state_t state) {
-  const mf_kfd_hsa_api api=shared_api();
-  return mf_kfd_signal_wait(&api,signal,condition,expected,0,timeout,state);
+  const mf_kfd_hsa_api api = shared_api();
+  hsa_signal_value_t val = mf_kfd_signal_wait(&api, signal, condition, expected, 0, timeout, state);
+  if (state != HSA_WAIT_STATE_BLOCKED || timeout == 0 || bridge_signal_matches(val, condition, expected)) {
+    return val;
+  }
+  const uint64_t start_ns = bridge_monotonic_ns();
+  while (!bridge_signal_matches(val, condition, expected)) {
+    const uint64_t now_ns = bridge_monotonic_ns();
+    const uint64_t elapsed = now_ns > start_ns ? (now_ns - start_ns) : 0ULL;
+    if (elapsed >= timeout) {
+      break;
+    }
+    val = mf_kfd_signal_wait(&api, signal, condition, expected, 0, timeout - elapsed, state);
+  }
+  return val;
 }
 static int s_kfd_active = 0;
 static hsa_agent_t s_gpu_agent = {0};
@@ -1859,6 +1889,51 @@ static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_
                                           0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
     }
   }
+  static int sync_wait_blocked = -1;
+  if (sync_wait_blocked < 0) {
+    const char* w = getenv("MF_KFD_SYNC_WAIT");
+    sync_wait_blocked = (w && strcmp(w, "active") == 0) ? 0 : 1;
+  }
+  const hsa_wait_state_t wait_state =
+      (sync_wait_blocked != 0 && !s_test_sync_device_wait_hook)
+          ? HSA_WAIT_STATE_BLOCKED : HSA_WAIT_STATE_ACTIVE;
+  if (target > start && !s_test_gpu_gate_hook && !s_test_sync_device_wait_hook &&
+      s_signal_pool_count > 0) {
+    const uint32_t tail_slot = (uint32_t)((target - 1U) % s_signal_pool_count);
+    if (__atomic_load_n(&s_signal_slots[tail_slot].completed_ticket, __ATOMIC_ACQUIRE) < target) {
+      uint32_t tail_assign_spins = 0;
+      while (__atomic_load_n(&s_signal_slots[tail_slot].assigned_ticket, __ATOMIC_ACQUIRE) < target) {
+        if (++tail_assign_spins > 20000000) {
+          __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
+          pthread_mutex_unlock(&s_sync_mutex);
+          return -1;
+        }
+        if ((tail_assign_spins & 0x7F) == 0) {
+          sched_yield();
+        } else {
+          __builtin_ia32_pause();
+        }
+      }
+      if (__atomic_load_n(&s_signal_slots[tail_slot].completed_ticket, __ATOMIC_ACQUIRE) < target) {
+        const hsa_signal_t tail_sig = s_signal_slots[tail_slot].signal;
+        if (tail_sig.handle != 0 &&
+            !mf_kfd_completion_verified(1, 1, s_fn.signal_load_scacquire(tail_sig))) {
+          uint64_t wait_timeout = __atomic_load_n(&s_sync_timeout_ns, __ATOMIC_ACQUIRE);
+          if (requested_timeout_ns < wait_timeout) wait_timeout = requested_timeout_ns;
+          if (wait_timeout == 0) wait_timeout = 5000000000ULL;
+          __atomic_store_n(&s_sync_at_device_wait, 1, __ATOMIC_RELEASE);
+          hsa_signal_value_t val = shared_signal_wait(
+              tail_sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, wait_state);
+          __atomic_store_n(&s_sync_at_device_wait, 0, __ATOMIC_RELEASE);
+          if (!mf_kfd_completion_verified(1, 1, val)) {
+            __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&s_sync_mutex);
+            return -1;
+          }
+        }
+      }
+    }
+  }
   uint64_t newly_completed = 0;
   uint64_t lowest_cursor = start;
   for (uint64_t t = start; t <= target; ++t) {
@@ -1936,7 +2011,7 @@ static int internal_sync_ticket_with_timeout(uint64_t target,uint64_t requested_
         s_test_sync_device_wait_hook(t, s_test_sync_device_wait_user_data);
       }
       hsa_signal_value_t val = shared_signal_wait(
-          sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, HSA_WAIT_STATE_ACTIVE);
+          sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, wait_state);
       __atomic_store_n(&s_sync_at_device_wait, 0, __ATOMIC_RELEASE);
       if (!mf_kfd_completion_verified(1,sig.handle!=0,val)) {
         __atomic_store_n(&s_queue_wedged, 1, __ATOMIC_RELEASE);

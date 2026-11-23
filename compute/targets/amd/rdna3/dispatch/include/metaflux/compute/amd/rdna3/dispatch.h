@@ -43,6 +43,7 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *, uint64_t input_ve
 bool mf_compute_rope_kv(const mf_compute_rope_kv_request *);
 bool mf_compute_attention(const mf_compute_attention_request *);
 bool mf_compute_kv_rows(const mf_compute_kv_rows_request *);
+bool mf_compute_get_rows(const mf_compute_get_rows_request *);
 #ifdef __cplusplus
 }
 #endif
