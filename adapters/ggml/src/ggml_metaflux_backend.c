@@ -155,10 +155,81 @@ static bool metaflux_dispatch_norm(struct ggml_tensor * node) {
     return mf_adapter_compute(MF_COMPUTE_NORM,&request,sizeof(request),NULL,0);
 }
 
+/* O(N) consumer-reference table built once per graph_compute to replace O(N^2)
+ * forward scans during fusion eligibility checks. */
+#define MF_GRAPH_USE_SLOTS 4096U
+typedef struct {
+    const struct ggml_tensor * tensor;
+    uint32_t count;
+} mf_use_entry_t;
+
+typedef struct {
+    mf_use_entry_t * entries;
+    uint32_t mask;
+    bool valid;
+} mf_use_table_t;
+
+static inline uint32_t mf_ptr_hash(const void * p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static inline void mf_use_table_inc(mf_use_table_t * tbl, const struct ggml_tensor * t) {
+    if (!tbl->valid || t == NULL) return;
+    uint32_t slot = mf_ptr_hash(t) & tbl->mask;
+    for (uint32_t probe = 0; probe <= tbl->mask; ++probe) {
+        mf_use_entry_t * e = &tbl->entries[slot];
+        if (e->tensor == NULL) {
+            e->tensor = t;
+            e->count = 1U;
+            return;
+        }
+        if (e->tensor == t) {
+            e->count++;
+            return;
+        }
+        slot = (slot + 1U) & tbl->mask;
+    }
+    tbl->valid = false;
+}
+
+static inline uint32_t mf_use_table_count(const mf_use_table_t * tbl, const struct ggml_tensor * t) {
+    if (!tbl || !tbl->valid || t == NULL) return UINT32_MAX;
+    uint32_t slot = mf_ptr_hash(t) & tbl->mask;
+    for (uint32_t probe = 0; probe <= tbl->mask; ++probe) {
+        const mf_use_entry_t * e = &tbl->entries[slot];
+        if (e->tensor == NULL) return 0U;
+        if (e->tensor == t) return e->count;
+        slot = (slot + 1U) & tbl->mask;
+    }
+    return UINT32_MAX;
+}
+
+static bool metaflux_has_later_consumer(const struct ggml_cgraph * cgraph, int start_index, int n_nodes,
+                                        const struct ggml_tensor * target, const mf_use_table_t * uses,
+                                        uint32_t expected_total_uses) {
+    if (uses != NULL && uses->valid) {
+        return mf_use_table_count(uses, target) != expected_total_uses;
+    }
+    for (int j = start_index; j < n_nodes; ++j) {
+        const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
+        if (later == NULL) continue;
+        if (later->view_src == target) return true;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (later->src[s] == target) return true;
+        }
+    }
+    return false;
+}
+
 /* Fuse GGML_OP_RMS_NORM(x, gamma=NULL) + GGML_OP_MUL(norm, weight) into one rmsnorm_f32 launch
  * when the intermediate norm tensor has no other consumer in the graph. Bit-exact with unfused
  * execution because rmsnorm_f32 computes (x * inv_rms) * gamma in the exact same order. */
 static bool metaflux_can_fuse_norm_mul(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                       const mf_use_table_t * uses,
                                        struct ggml_tensor ** out_gamma) {
     if (index + 1 >= n_nodes) {
         return false;
@@ -204,13 +275,8 @@ static bool metaflux_can_fuse_norm_mul(const struct ggml_cgraph * cgraph, int in
     if (!((dst == pg && gbytes == bytes) || dst + bytes <= pg || pg + gbytes <= dst)) {
         return false;
     }
-    for (int j = index + 2; j < n_nodes; ++j) {
-        const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
-        if (later == NULL) continue;
-        if (later->view_src == norm) return false;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (later->src[s] == norm) return false;
-        }
+    if (metaflux_has_later_consumer(cgraph, index + 2, n_nodes, norm, uses, 1U)) {
+        return false;
     }
     *out_gamma = gamma;
     return true;
@@ -223,6 +289,7 @@ static bool metaflux_ranges_disjoint(const void * a, size_t a_bytes, const void 
 }
 
 static bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                           const mf_use_table_t * uses,
                                            struct ggml_tensor ** out_gamma) {
     if (index + 2 >= n_nodes) {
         return false;
@@ -241,7 +308,7 @@ static bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, in
         return false;
     }
     struct ggml_tensor * gamma = NULL;
-    if (!metaflux_can_fuse_norm_mul(cgraph, index + 1, n_nodes, &gamma)) {
+    if (!metaflux_can_fuse_norm_mul(cgraph, index + 1, n_nodes, uses, &gamma)) {
         return false;
     }
     const size_t bytes = ggml_nbytes(mul);
@@ -255,6 +322,100 @@ static bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, in
     }
     *out_gamma = gamma;
     return true;
+}
+
+static bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int next_index,
+                                              int n_nodes, int last_exec,
+                                              const struct ggml_tensor * out_tensor,
+                                              const mf_use_table_t * uses) {
+    if (!uses || !uses->valid || !out_tensor || !out_tensor->data || next_index > last_exec) {
+        return false;
+    }
+    if (out_tensor->type != GGML_TYPE_F32 || out_tensor->ne[2] != 1 || out_tensor->ne[3] != 1 ||
+        out_tensor->ne[0] <= 0 || out_tensor->ne[1] <= 0 || (out_tensor->ne[0] % 256) != 0) {
+        return false;
+    }
+    const int64_t m_rows = out_tensor->ne[1];
+    if (m_rows >= 32 && m_rows != 64 && (m_rows % 128) != 0) {
+        return false;
+    }
+    if ((size_t)out_tensor->nb[0] != sizeof(float) ||
+        (size_t)out_tensor->nb[1] != (size_t)out_tensor->ne[0] * sizeof(float)) {
+        return false;
+    }
+    const uint32_t total = mf_use_table_count(uses, out_tensor);
+    if (total < 1U || total > 4U) {
+        return false;
+    }
+    uint32_t matched = 0U;
+    const int scan_end = (next_index + 12 < n_nodes) ? (next_index + 12) : n_nodes;
+    for (int j = next_index; j < scan_end; ++j) {
+        const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
+        if (later == NULL || ggml_is_empty(later)) continue;
+        if (later->view_src == out_tensor) return false;
+        if (later->op == GGML_OP_MUL_MAT) {
+            if (later->src[1] == out_tensor) {
+                if (later->src[0] == out_tensor || !mf_mul_mat_supported(later) ||
+                    mf_affine_weight_selected(later->src[0]) ||
+                    later->src[0]->ne[0] != out_tensor->ne[0]) {
+                    return false;
+                }
+                ++matched;
+                if (matched == total) return true;
+            } else {
+                /* Another matmul runs before all consumers read g_a_va, so it would clobber scratch. */
+                return false;
+            }
+        } else {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (later->src[s] == out_tensor) return false;
+            }
+        }
+    }
+    return false;
+}
+
+static bool metaflux_dispatch_add_norm_mul_f16(struct ggml_tensor * add, struct ggml_tensor * norm,
+                                               struct ggml_tensor * mul, struct ggml_tensor * gamma,
+                                               uint64_t f16_va) {
+    uint32_t rows = 0, hidden = 0;
+    float eps = 0.0f;
+    if (!f16_va || !metaflux_norm_shape(norm, &rows, &hidden, &eps)) {
+        return false;
+    }
+    mf_compute_residual_norm_f16_request request = {0};
+    request.res.norm.rows = rows;
+    request.res.norm.hidden = hidden;
+    request.res.norm.eps = eps;
+    request.y_f16 = f16_va;
+    if (!mf_tensor_address(mul, &request.res.norm.y) ||
+        !mf_tensor_address(add->src[0], &request.res.norm.x) ||
+        !mf_tensor_address(gamma, &request.res.norm.gamma) ||
+        !mf_tensor_address(add->src[1], &request.res.residual_in) ||
+        !mf_tensor_address(add, &request.res.residual_out)) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_NORM, &request, sizeof(request), NULL, 0);
+}
+
+static bool metaflux_dispatch_norm_fused_mul_f16(struct ggml_tensor * norm, struct ggml_tensor * mul,
+                                                 struct ggml_tensor * gamma, uint64_t f16_va) {
+    uint32_t rows = 0, hidden = 0;
+    float eps = 0.0f;
+    if (!f16_va || !metaflux_norm_shape(norm, &rows, &hidden, &eps)) {
+        return false;
+    }
+    mf_compute_norm_f16_request request = {0};
+    request.norm.rows = rows;
+    request.norm.hidden = hidden;
+    request.norm.eps = eps;
+    request.y_f16 = f16_va;
+    if (!mf_tensor_address(mul, &request.norm.y) ||
+        !mf_tensor_address(norm->src[0], &request.norm.x) ||
+        !mf_tensor_address(gamma, &request.norm.gamma)) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_NORM, &request, sizeof(request), NULL, 0);
 }
 
 static bool metaflux_dispatch_add_norm_mul(struct ggml_tensor * add, struct ggml_tensor * norm,
@@ -279,6 +440,7 @@ static bool metaflux_dispatch_add_norm_mul(struct ggml_tensor * add, struct ggml
 }
 
 static bool metaflux_can_fuse_matmul_bias(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                          const mf_use_table_t * uses,
                                           struct ggml_tensor ** out_bias) {
     if (index + 1 >= n_nodes) {
         return false;
@@ -316,13 +478,8 @@ static bool metaflux_can_fuse_matmul_bias(const struct ggml_cgraph * cgraph, int
     if (!metaflux_ranges_disjoint(add->data, ggml_nbytes(add), bias->data, ggml_nbytes(bias))) {
         return false;
     }
-    for (int j = index + 2; j < n_nodes; ++j) {
-        const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
-        if (later == NULL) continue;
-        if (later->view_src == mm) return false;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (later->src[s] == mm) return false;
-        }
+    if (metaflux_has_later_consumer(cgraph, index + 2, n_nodes, mm, uses, 1U)) {
+        return false;
     }
     *out_bias = bias;
     return true;
@@ -711,6 +868,30 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         const char *bias_env = getenv("MF_METAFLUX_FUSE_MM_BIAS");
         fuse_mm_bias_cached = (!bias_env || strcmp(bias_env, "0") != 0) ? 1 : 0;
     }
+    static int fuse_f16_cast_cached = -1;
+    if (fuse_f16_cast_cached < 0) {
+        const char *f16_env = getenv("MF_METAFLUX_FUSE_F16_CAST");
+        const char *audit_env = getenv("MF_GEMV_AUDIT");
+        const char *m1_cast_env = getenv("MF_METAFLUX_W4_M1_FUSED_CAST");
+        const bool audit_on = audit_env != NULL && atol(audit_env) > 0;
+        const bool m1_cast_on = m1_cast_env != NULL && m1_cast_env[0] != '\0' && strcmp(m1_cast_env, "0") != 0;
+        fuse_f16_cast_cached = (!audit_on && !m1_cast_on && (!f16_env || strcmp(f16_env, "0") != 0)) ? 1 : 0;
+    }
+    const bool f16_cast_enabled = fuse_f16_cast_cached != 0 && cast_enabled && mf_compute_weights_are_w4();
+    static _Thread_local mf_use_entry_t tls_use_entries[MF_GRAPH_USE_SLOTS];
+    mf_use_table_t uses = {tls_use_entries, MF_GRAPH_USE_SLOTS - 1U, false};
+    if (n_nodes > 0 && n_nodes <= (int)(MF_GRAPH_USE_SLOTS / 2U)) {
+        memset(tls_use_entries, 0, sizeof(tls_use_entries));
+        uses.valid = true;
+        for (int i = 0; i < n_nodes && uses.valid; ++i) {
+            const struct ggml_tensor * cur = ggml_graph_node(cgraph, i);
+            if (cur == NULL) continue;
+            if (cur->view_src != NULL) mf_use_table_inc(&uses, cur->view_src);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (cur->src[s] != NULL) mf_use_table_inc(&uses, cur->src[s]);
+            }
+        }
+    }
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         /* Microbatches without requested logits can contain zero-row nodes.
@@ -724,13 +905,31 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         struct ggml_tensor * fused_gamma = NULL;
         if (fuse_res_norm_cached != 0 &&
-            metaflux_can_fuse_add_norm_mul(cgraph, i, n_nodes, &fused_gamma)) {
+            metaflux_can_fuse_add_norm_mul(cgraph, i, n_nodes, &uses, &fused_gamma)) {
             struct ggml_tensor * norm_node = ggml_graph_node(cgraph, i + 1);
             struct ggml_tensor * mul_node = ggml_graph_node(cgraph, i + 2);
             if (i + 2 == last_exec) {
                 mf_queue_set_graph_async(false);
             }
-            if (metaflux_dispatch_add_norm_mul(node, norm_node, mul_node, fused_gamma)) {
+            bool dispatched = false;
+            if (f16_cast_enabled && i + 2 < last_exec &&
+                metaflux_sole_w4_matmul_consumers(cgraph, i + 3, n_nodes, last_exec, mul_node, &uses)) {
+                uint64_t f16_va = 0, src_va = 0;
+                const uint32_t m_rows = (uint32_t)mul_node->ne[1];
+                const uint32_t k_cols = (uint32_t)mul_node->ne[0];
+                if (mf_tensor_address(mul_node, &src_va) &&
+                    mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
+                    metaflux_dispatch_add_norm_mul_f16(node, norm_node, mul_node, fused_gamma, f16_va)) {
+                    const size_t add_bytes = ggml_nbytes(node);
+                    retire_written_input(&positions, (uintptr_t) node->data, add_bytes);
+                    retire_written_input(&positions, (uintptr_t) mul_node->data, ggml_nbytes(mul_node));
+                    activation.tensor = NULL;
+                    const uint64_t v = input_version(&activation, mul_node);
+                    mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
+                    dispatched = true;
+                }
+            }
+            if (!dispatched && metaflux_dispatch_add_norm_mul(node, norm_node, mul_node, fused_gamma)) {
                 if (positions.tensor || activation.tensor) {
                     const size_t add_bytes = ggml_nbytes(node);
                     const size_t mul_bytes = ggml_nbytes(mul_node);
@@ -739,31 +938,69 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
                     retire_written_input(&positions, (uintptr_t) mul_node->data, mul_bytes);
                     retire_written_input(&activation, (uintptr_t) mul_node->data, mul_bytes);
                 }
+                dispatched = true;
+            }
+            if (dispatched) {
                 last_gpu_node = mul_node;
                 i += 2;
                 continue;
             }
         }
         if (fuse_norm_mul_cached != 0 &&
-            metaflux_can_fuse_norm_mul(cgraph, i, n_nodes, &fused_gamma)) {
+            metaflux_can_fuse_norm_mul(cgraph, i, n_nodes, &uses, &fused_gamma)) {
             struct ggml_tensor * mul_node = ggml_graph_node(cgraph, i + 1);
             if (i + 1 == last_exec) {
                 mf_queue_set_graph_async(false);
             }
-            if (metaflux_dispatch_norm_fused_mul(node, mul_node, fused_gamma)) {
+            bool dispatched = false;
+            if (f16_cast_enabled && i + 1 < last_exec &&
+                metaflux_sole_w4_matmul_consumers(cgraph, i + 2, n_nodes, last_exec, mul_node, &uses)) {
+                uint64_t f16_va = 0, src_va = 0;
+                const uint32_t m_rows = (uint32_t)mul_node->ne[1];
+                const uint32_t k_cols = (uint32_t)mul_node->ne[0];
+                if (mf_tensor_address(mul_node, &src_va) &&
+                    mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
+                    metaflux_dispatch_norm_fused_mul_f16(node, mul_node, fused_gamma, f16_va)) {
+                    retire_written_input(&positions, (uintptr_t) mul_node->data, ggml_nbytes(mul_node));
+                    activation.tensor = NULL;
+                    const uint64_t v = input_version(&activation, mul_node);
+                    mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
+                    dispatched = true;
+                }
+            }
+            if (!dispatched && metaflux_dispatch_norm_fused_mul(node, mul_node, fused_gamma)) {
                 if (positions.tensor || activation.tensor) {
                     const size_t bytes = ggml_nbytes(mul_node);
                     retire_written_input(&positions, (uintptr_t) mul_node->data, bytes);
                     retire_written_input(&activation, (uintptr_t) mul_node->data, bytes);
                 }
+                dispatched = true;
+            }
+            if (dispatched) {
                 last_gpu_node = mul_node;
                 ++i;
                 continue;
             }
         }
+        if (f16_cast_enabled && node->op == GGML_OP_GLU && i < last_exec &&
+            metaflux_sole_w4_matmul_consumers(cgraph, i + 1, n_nodes, last_exec, node, &uses)) {
+            uint64_t f16_va = 0, src_va = 0;
+            const uint32_t m_rows = (uint32_t)node->ne[1];
+            const uint32_t k_cols = (uint32_t)node->ne[0];
+            if (mf_tensor_address(node, &src_va) &&
+                mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
+                mf_ops_dispatch_glu_f16(node, f16_va)) {
+                retire_written_input(&positions, (uintptr_t) node->data, ggml_nbytes(node));
+                activation.tensor = NULL;
+                const uint64_t v = input_version(&activation, node);
+                mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
+                last_gpu_node = node;
+                continue;
+            }
+        }
         struct ggml_tensor * fused_bias = NULL;
         if (fuse_mm_bias_cached != 0 &&
-            metaflux_can_fuse_matmul_bias(cgraph, i, n_nodes, &fused_bias)) {
+            metaflux_can_fuse_matmul_bias(cgraph, i, n_nodes, &uses, &fused_bias)) {
             struct ggml_tensor * add_node = ggml_graph_node(cgraph, i + 1);
             if (i + 1 == last_exec) {
                 mf_queue_set_graph_async(false);

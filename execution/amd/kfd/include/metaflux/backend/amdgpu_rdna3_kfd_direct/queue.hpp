@@ -49,7 +49,8 @@ public:
       KfdFence* completion_fence = nullptr,
       std::uint32_t group_segment_size = 0,
       AqlCoherenceScope coherence = AqlCoherenceScope::System,
-      bool ring_doorbell = true);
+      bool ring_doorbell = true,
+      bool barrier = true);
 
   [[nodiscard]] std::uint64_t submit_kernel(
       const class KfdKernel& kernel,
@@ -58,7 +59,8 @@ public:
       std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
       KfdFence* completion_fence = nullptr,
       AqlCoherenceScope coherence = AqlCoherenceScope::System,
-      bool ring_doorbell = true);
+      bool ring_doorbell = true,
+      bool barrier = true);
 
   void flush_doorbell() noexcept;
 

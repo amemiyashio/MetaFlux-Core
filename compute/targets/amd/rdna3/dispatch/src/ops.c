@@ -5,14 +5,76 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+  uint64_t obj;
+  uint32_t lds;
+  bool resolved;
+} mf_cached_kernel;
+
+enum {
+  MF_OPK_RMSNORM = 0,
+  MF_OPK_RMSNORM_F16_OUT,
+  MF_OPK_RESIDUAL_RMSNORM,
+  MF_OPK_RESIDUAL_RMSNORM_F16_OUT,
+  MF_OPK_BINARY_ROW_V4,
+  MF_OPK_BINARY_ROW,
+  MF_OPK_ADD_F32,
+  MF_OPK_MUL_F32,
+  MF_OPK_GLU_F32,
+  MF_OPK_GLU_F16_OUT,
+  MF_OPK_ATTN_GQA128,
+  MF_OPK_ATTN_GQA128_SPLIT,
+  MF_OPK_ATTN_GQA128_COMBINE,
+  MF_OPK_ATTN_F32,
+  MF_OPK_ATTN_WAVE8,
+  MF_OPK_ROPE_TABLE,
+  MF_OPK_ROPE_NEOX,
+  MF_OPK_ROPE_NEOX_3D,
+  MF_OPK_KV_ROWS_V4,
+  MF_OPK_KV_ROWS,
+  MF_OPK_COUNT
+};
+
+static _Thread_local uint64_t g_ops_kgen;
+static _Thread_local mf_cached_kernel g_ops_kernels[MF_OPK_COUNT];
+
+static inline uint64_t mf_ops_kernel(unsigned slot, const char *name, uint32_t *out_lds) {
+  const uint64_t gen = mf_kfd_bridge_generation();
+  if (!gen) return 0;
+  if (g_ops_kgen != gen) {
+    memset(g_ops_kernels, 0, sizeof(g_ops_kernels));
+    g_ops_kgen = gen;
+  }
+  mf_cached_kernel *entry = &g_ops_kernels[slot];
+  if (!entry->resolved) {
+    entry->obj = mf_kfd_bridge_get_kernel_object(name);
+    entry->lds = entry->obj ? mf_kfd_bridge_get_kernel_group_segment_size(name) : 0U;
+    entry->resolved = true;
+  }
+  if (out_lds) *out_lds = entry->lds;
+  return entry->obj;
+}
+
 bool mf_compute_norm(const mf_compute_norm_request *request) {
   if (!request || !request->rows || !request->hidden || !request->x || !request->y ||
       !isfinite(request->eps) || request->eps < 0) return false;
   mf_compute_norm_request args=*request;
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rmsnorm_f32");
+  uint32_t lds=0;
+  const uint64_t kernel=mf_ops_kernel(MF_OPK_RMSNORM,"rmsnorm_f32",&lds);
   if (!kernel) return false;
-  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("rmsnorm_f32");
   return mf_queue_launch(kernel,&args,sizeof(args),request->rows*256U,1,1,256,1,1,lds);
+}
+
+bool mf_compute_norm_f16(const mf_compute_norm_f16_request *request) {
+  if (!request || !request->norm.rows || !request->norm.hidden ||
+      !request->norm.x || !request->y_f16 ||
+      !isfinite(request->norm.eps) || request->norm.eps < 0) return false;
+  mf_compute_norm_request args = request->norm;
+  args.y = request->y_f16;
+  uint32_t lds = 0;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_RMSNORM_F16_OUT, "rmsnorm_f32_to_f16", &lds);
+  if (!kernel) return false;
+  return mf_queue_launch(kernel, &args, sizeof(args), request->norm.rows * 256U, 1, 1, 256, 1, 1, lds);
 }
 
 bool mf_compute_residual_norm(const mf_compute_residual_norm_request *request) {
@@ -29,10 +91,42 @@ bool mf_compute_residual_norm(const mf_compute_residual_norm_request *request) {
     request->residual_in, request->norm.gamma,
     request->norm.rows, request->norm.hidden, request->norm.eps
   };
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("residual_rmsnorm_f32");
+  uint32_t lds=0;
+  const uint64_t kernel=mf_ops_kernel(MF_OPK_RESIDUAL_RMSNORM,"residual_rmsnorm_f32",&lds);
   if (!kernel) return false;
-  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size("residual_rmsnorm_f32");
   return mf_queue_launch(kernel,&args,sizeof(args),request->norm.rows*256U,1,1,256,1,1,lds);
+}
+
+bool mf_compute_residual_norm_f16(const mf_compute_residual_norm_f16_request *request) {
+  if (!request || !request->res.norm.rows || !request->res.norm.hidden ||
+      !request->res.norm.x || !request->y_f16 ||
+      !request->res.residual_in || !request->res.residual_out ||
+      !isfinite(request->res.norm.eps) || request->res.norm.eps < 0) return false;
+  struct {
+    uint64_t y_f16, res_out, x, res_in, gamma;
+    uint32_t rows, hidden;
+    float eps;
+  } args = {
+    request->y_f16, request->res.residual_out, request->res.norm.x,
+    request->res.residual_in, request->res.norm.gamma,
+    request->res.norm.rows, request->res.norm.hidden, request->res.norm.eps
+  };
+  uint32_t lds = 0;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_RESIDUAL_RMSNORM_F16_OUT, "residual_rmsnorm_f32_to_f16", &lds);
+  if (!kernel) return false;
+  return mf_queue_launch(kernel, &args, sizeof(args), request->res.norm.rows * 256U, 1, 1, 256, 1, 1, lds);
+}
+
+bool mf_compute_glu_f16(const mf_compute_glu_f16_request *request) {
+  if (!request || !request->binary.n || !request->binary.a || !request->binary.b ||
+      !request->c_f16) return false;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_GLU_F16_OUT, "glu_silu_mul_f32_to_f16", NULL);
+  if (!kernel) return false;
+  mf_compute_binary_request args = request->binary;
+  args.c = request->c_f16;
+  const uint32_t work = (request->binary.n + 3U) / 4U;
+  const uint32_t groups = (work + 255U) / 256U;
+  return mf_queue_launch(kernel, &args, sizeof(args), groups * 256U, 1, 1, 256, 1, 1, 0);
 }
 
 bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_request *request) {
@@ -42,7 +136,7 @@ bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_requ
         (kind!=MF_COMPUTE_ADD_F32 && kind!=MF_COMPUTE_MUL_F32)) return false;
     if ((request->b_elements & 3U) == 0U &&
         ((request->a | request->b | request->c) & 15ULL) == 0ULL) {
-      const uint64_t v4=mf_kfd_bridge_get_kernel_object("binary_row_f32_v4");
+      const uint64_t v4=mf_ops_kernel(MF_OPK_BINARY_ROW_V4,"binary_row_f32_v4",NULL);
       if (v4) {
         const uint32_t bn4=request->b_elements>>2;
         const uint32_t rows=request->n/request->b_elements;
@@ -52,20 +146,21 @@ bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_requ
           ((bn4+255U)/256U)*256U,rows,1,256,1,1,0);
       }
     }
-    const uint64_t kernel=mf_kfd_bridge_get_kernel_object("binary_row_f32");
+    const uint64_t kernel=mf_ops_kernel(MF_OPK_BINARY_ROW,"binary_row_f32",NULL);
     struct {uint64_t c,a,b;uint32_t n,bn,multiply,pad;} args={
       request->c,request->a,request->b,request->n,request->b_elements,kind==MF_COMPUTE_MUL_F32,0};
     return kernel && mf_queue_launch(kernel,&args,sizeof(args),
       ((request->n+255U)/256U)*256U,1,1,256,1,1,0);
   }
   const char *name;
+  unsigned slot;
   switch (kind) {
-    case MF_COMPUTE_ADD_F32: name="elementwise_add_f32"; break;
-    case MF_COMPUTE_MUL_F32: name="elementwise_mul_f32"; break;
-    case MF_COMPUTE_GLU_F32: name="glu_silu_mul_f32"; break;
+    case MF_COMPUTE_ADD_F32: name="elementwise_add_f32"; slot=MF_OPK_ADD_F32; break;
+    case MF_COMPUTE_MUL_F32: name="elementwise_mul_f32"; slot=MF_OPK_MUL_F32; break;
+    case MF_COMPUTE_GLU_F32: name="glu_silu_mul_f32"; slot=MF_OPK_GLU_F32; break;
     default: return false;
   }
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
+  const uint64_t kernel=mf_ops_kernel(slot,name,NULL);
   if (!kernel) return false;
   const uint32_t work = (request->n + 3U) / 4U;
   const uint32_t groups=(work+255U)/256U;
@@ -99,11 +194,15 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       const char *split_env = getenv("MF_METAFLUX_ATTN_SPLIT_KV");
       split_cached = (!split_env || strcmp(split_env, "0") != 0) ? 1 : 0;
     }
-    if (split_cached != 0 && groups <= 8U && request->n_kv >= 512U) {
+    if (split_cached != 0 &&
+        ((groups <= 4U && request->n_kv >= 256U) || (groups <= 8U && request->n_kv >= 512U))) {
       uint32_t num_splits = (request->n_kv + 255U) / 256U;
-      if (num_splits > 8U) num_splits = 8U;
-      const uint64_t split_k = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128_split");
-      const uint64_t combine_k = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128_combine");
+      const uint32_t max_splits = (groups <= 4U) ? 12U : 8U;
+      if (groups <= 4U && num_splits < 4U && request->n_kv >= 256U) num_splits = 4U;
+      if (num_splits > max_splits) num_splits = max_splits;
+      uint32_t split_lds = 0;
+      const uint64_t split_k = mf_ops_kernel(MF_OPK_ATTN_GQA128_SPLIT, "flash_attn_f32_gqa128_split", &split_lds);
+      const uint64_t combine_k = mf_ops_kernel(MF_OPK_ATTN_GQA128_COMBINE, "flash_attn_f32_gqa128_combine", NULL);
       if (split_k && combine_k && num_splits > 1U) {
         static _Thread_local void *split_cpu;
         static _Thread_local uint64_t split_va;
@@ -123,7 +222,6 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
           if (mf_kfd_bridge_alloc(bytes, &split_cpu, &split_va) != 0) return false;
           split_cap = bytes;
         }
-        const uint32_t split_lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32_gqa128_split");
         struct {
           uint64_t split_out, q, k, v, mask;
           uint32_t dv, n_kv, n_head, n_head_kv, n_q;
@@ -153,9 +251,9 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
         return ok && drained;
       }
     }
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("flash_attn_f32_gqa128");
+    uint32_t lds = 0;
+    const uint64_t kernel = mf_ops_kernel(MF_OPK_ATTN_GQA128, "flash_attn_f32_gqa128", &lds);
     if (kernel) {
-      const uint32_t lds = mf_kfd_bridge_get_kernel_group_segment_size("flash_attn_f32_gqa128");
       if (!mf_queue_launch(kernel, request, sizeof(*request), groups * 256U,
                            1, 1, 256, 1, 1, lds)) return false;
       return mf_queue_is_graph_async() || mf_queue_flush();
@@ -166,10 +264,11 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
     const char *wave8 = getenv("MF_METAFLUX_ATTN_WAVE8");
     wave8_cached = (wave8 && strcmp(wave8, "1") == 0) ? 1 : 0;
   }
-  const char *name = (request->n_kv <= 2048U && wave8_cached != 0) ? "flash_attn_f32_wave8" : "flash_attn_f32";
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
+  const bool use_wave8 = (request->n_kv <= 2048U && wave8_cached != 0);
+  uint32_t lds = 0;
+  const uint64_t kernel = mf_ops_kernel(use_wave8 ? MF_OPK_ATTN_WAVE8 : MF_OPK_ATTN_F32,
+                                        use_wave8 ? "flash_attn_f32_wave8" : "flash_attn_f32", &lds);
   if (!kernel) return false;
-  const uint32_t lds=mf_kfd_bridge_get_kernel_group_segment_size(name);
   if (!mf_queue_launch(kernel,request,sizeof(*request),request->n_q*request->n_head*256U,
                        1,1,256,1,1,lds)) return false;
   return mf_queue_is_graph_async() || mf_queue_flush();
@@ -189,7 +288,7 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
       !isfinite(request->freq_scale) || !isfinite(request->attn_factor)) return false;
   const bool graph_async = mf_queue_is_graph_async();
   if (!graph_async && !mf_queue_flush()) return false;
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("rope_neox_f32");
+  const uint64_t kernel=mf_ops_kernel(MF_OPK_ROPE_NEOX,"rope_neox_f32",NULL);
   if (!kernel) return false;
   static _Thread_local float *table_cpu;
   static _Thread_local uint64_t table_va;
@@ -220,13 +319,13 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
       !memcmp(&request->attn_factor,&saved.attn_factor,sizeof(float));
   if (!reuse) saved_version=0;
   if (!reuse && request->positions_va) {
-    const uint64_t table_kernel=mf_kfd_bridge_get_kernel_object("rope_table_f32");
     struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
       table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
         request->freq_base,request->freq_scale,request->attn_factor,0};
     const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    const uint64_t table_kernel=mf_ops_kernel(MF_OPK_ROPE_TABLE,"rope_table_f32",NULL);
     if (!table_kernel || !mf_queue_enqueue_flags(table_kernel,&table_args,sizeof(table_args),
-        ((request->n_tokens+63U)/64U)*64U,1,1,64,1,1,0,inter_flags)) return false;
+        ((pairs+63U)/64U)*64U,request->n_tokens,1,64,1,1,0,inter_flags)) return false;
     if (version) { saved=*request; saved_version=version; }
   } else if (!reuse) {
     if (!mf_queue_flush()) return false;
@@ -244,7 +343,7 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
   const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
   bool ok = false;
   if (request->rows == request->n_tokens * request->n_head) {
-    const uint64_t kernel3d = mf_kfd_bridge_get_kernel_object("rope_neox_f32_3d");
+    const uint64_t kernel3d = mf_ops_kernel(MF_OPK_ROPE_NEOX_3D,"rope_neox_f32_3d",NULL);
     if (kernel3d) {
       struct {
         uint64_t dst, src, table;
@@ -275,13 +374,13 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
   if ((r->columns & 3U) == 0U &&
       ((r->src | r->src_stride) & 15ULL) == 0ULL &&
       ((r->dst | r->dst_stride) & 7ULL) == 0ULL) {
-    const uint64_t v4=mf_kfd_bridge_get_kernel_object("kv_set_rows_f32_f16_v4");
+    const uint64_t v4=mf_ops_kernel(MF_OPK_KV_ROWS_V4,"kv_set_rows_f32_f16_v4",NULL);
     if (v4) {
       const uint32_t cols4=r->columns>>2;
       return mf_queue_launch(v4,r,sizeof(*r),((cols4+255U)/256U)*256U,r->rows,1,256,1,1,0);
     }
   }
-  const uint64_t kernel=mf_kfd_bridge_get_kernel_object("kv_set_rows_f32_f16");
+  const uint64_t kernel=mf_ops_kernel(MF_OPK_KV_ROWS,"kv_set_rows_f32_f16",NULL);
   return kernel && mf_queue_launch(kernel,r,sizeof(*r),
     ((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0);
 }

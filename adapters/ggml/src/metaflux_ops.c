@@ -214,6 +214,22 @@ static bool mf_glu_dispatch(struct ggml_tensor * node) {
     return mf_adapter_compute(MF_COMPUTE_GLU,&request,sizeof(request),NULL,0);
 }
 
+bool mf_ops_dispatch_glu_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
+    uint32_t elements = 0;
+    if (!dst_f16_va || !mf_glu_shape(node, &elements) || elements == 0 || !mf_glu_ranges_ok(node)) {
+        return false;
+    }
+    mf_compute_glu_f16_request request = {0};
+    request.binary.n = elements;
+    request.c_f16 = dst_f16_va;
+    if (!mf_tensor_address(node, &request.binary.c) ||
+        !mf_tensor_address(node->src[0], &request.binary.a) ||
+        !mf_tensor_address(node->src[1], &request.binary.b)) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_GLU, &request, sizeof(request), NULL, 0);
+}
+
 /* -------------------------------------------------------------- attention */
 
 static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_t * n_kv,
@@ -251,7 +267,11 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
     if (q->ne[2] < 1 || k->ne[1] < 1 || k->ne[2] < 1 || (q->ne[2] % k->ne[2]) != 0) {
         return false;
     }
-    if (k->ne[1] > (int64_t) MF_ATTN_MAX_KV) {
+    const bool gqa128_streaming = (dk == 128) && ((q->ne[2] / k->ne[2]) >= 2) &&
+        ((q->nb[1] % 16) == 0) && ((q->nb[2] % 16) == 0) &&
+        ((node->nb[1] % 16) == 0) && ((node->nb[2] % 16) == 0) &&
+        ((k->nb[1] % 16) == 0) && ((k->nb[2] % 16) == 0);
+    if (!gqa128_streaming && k->ne[1] > (int64_t) MF_ATTN_MAX_KV) {
         return false;
     }
     /* No attention sink, no bias and no softcap, and f32 score precision. */

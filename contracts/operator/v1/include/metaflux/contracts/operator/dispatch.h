@@ -48,17 +48,29 @@ typedef struct mf_compute_norm_request {
   float eps;
   uint32_t pad;
 } mf_compute_norm_request;
+typedef struct mf_compute_norm_f16_request {
+  mf_compute_norm_request norm;
+  uint64_t y_f16;
+} mf_compute_norm_f16_request;
 typedef struct mf_compute_residual_norm_request {
   mf_compute_norm_request norm;
   uint64_t residual_in;
   uint64_t residual_out;
 } mf_compute_residual_norm_request;
+typedef struct mf_compute_residual_norm_f16_request {
+  mf_compute_residual_norm_request res;
+  uint64_t y_f16;
+} mf_compute_residual_norm_f16_request;
 typedef struct mf_compute_binary_request {
   uint64_t c, a, b;
   uint32_t n, pad;
   /* 0 or n means flat B; otherwise repeat this contiguous B row. */
   uint32_t b_elements;
 } mf_compute_binary_request;
+typedef struct mf_compute_glu_f16_request {
+  mf_compute_binary_request binary;
+  uint64_t c_f16;
+} mf_compute_glu_f16_request;
 typedef enum mf_compute_binary_kind {
   MF_COMPUTE_ADD_F32, MF_COMPUTE_MUL_F32, MF_COMPUTE_GLU_F32
 } mf_compute_binary_kind;

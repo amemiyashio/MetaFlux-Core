@@ -3,6 +3,7 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +97,60 @@ bool mf_compute_weights_are_w4(void) {
     return cached == 1;
 }
 
+typedef struct {
+    const char *source;
+    size_t row_stride;
+    uint32_t k, n;
+    uint32_t col_begin, col_end;
+    bool w4;
+    mf_compute_decode_row decode;
+    uint32_t *packed;
+    uint16_t *scales;
+    bool ok;
+} mf_pack_task;
+
+static void *mf_pack_worker(void *arg) {
+    mf_pack_task *t = (mf_pack_task *)arg;
+    const uint32_t k = t->k, n = t->n;
+    const uint32_t groups = k / MF_W_GROUP_SIZE;
+    const uint32_t words_per_col = k / (t->w4 ? 8U : 4U);
+    enum { TILE_C = 32U };
+    float *rows = malloc((size_t)TILE_C * k * sizeof(float));
+    uint32_t *tile_packed = malloc((size_t)words_per_col * TILE_C * sizeof(uint32_t));
+    uint16_t *tile_scales = malloc((size_t)groups * TILE_C * sizeof(uint16_t));
+    if (!rows || !tile_packed || !tile_scales) {
+        free(rows); free(tile_packed); free(tile_scales);
+        t->ok = false;
+        return NULL;
+    }
+    bool ok = true;
+    for (uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += TILE_C) {
+        const uint32_t cnt = (cb + TILE_C <= t->col_end) ? TILE_C : (t->col_end - cb);
+        for (uint32_t c = 0; c < cnt; ++c) {
+            t->decode(t->source + (size_t)(cb + c) * t->row_stride, rows + (size_t)c * k, k);
+        }
+        if (t->w4) {
+            for (uint32_t c = 0; ok && c < cnt; ++c) {
+                ok = mf_pack_column_w4(rows + (size_t)c * k, k, cnt, c, tile_packed, tile_scales);
+            }
+        } else {
+            for (uint32_t c = 0; c < cnt; ++c) {
+                mf_pack_column(rows + (size_t)c * k, k, cnt, c, tile_packed, tile_scales);
+            }
+        }
+        if (!ok) break;
+        for (uint32_t g = 0; g < groups; ++g) {
+            memcpy(t->scales + (size_t)g * n + cb, tile_scales + (size_t)g * cnt, cnt * sizeof(uint16_t));
+        }
+        for (uint32_t w = 0; w < words_per_col; ++w) {
+            memcpy(t->packed + (size_t)w * n + cb, tile_packed + (size_t)w * cnt, cnt * sizeof(uint32_t));
+        }
+    }
+    free(rows); free(tile_packed); free(tile_scales);
+    t->ok = ok;
+    return NULL;
+}
+
 bool mf_compute_pack_weight(const void *source, size_t row_stride, uint32_t k, uint32_t n,
                             mf_compute_decode_row decode, mf_compute_weight *weight) {
     if (!weight || !source || !decode || !k || k % 256U || !n || n % MF_W_ROW_TILE || n > 262144U) return false;
@@ -110,17 +165,47 @@ bool mf_compute_pack_weight(const void *source, size_t row_stride, uint32_t k, u
     if (mf_kfd_bridge_alloc(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
         mf_compute_release_weight(weight); return false;
     }
-    float *row=malloc((size_t)k * sizeof(float));
-    if (!row) { mf_compute_release_weight(weight); return false; }
-    for (uint32_t col=0; col<n; ++col) {
-        decode((const char *)source+(size_t)col*row_stride, row, k);
-        if (weight->w4) {
-            if (!mf_pack_column_w4(row,k,n,col,weight->packed_host,weight->scales_host)) {
-                free(row); mf_compute_release_weight(weight); return false;
-            }
-        } else mf_pack_column(row,k,n,col,weight->packed_host,weight->scales_host);
+    enum { MAX_PACK_THREADS = 8U };
+    uint32_t n_threads = (n >= 512U && k >= 1024U) ? MAX_PACK_THREADS : 1U;
+    const uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
+    if (cols_per == 0U) n_threads = 1U;
+    mf_pack_task tasks[MAX_PACK_THREADS];
+    pthread_t tids[MAX_PACK_THREADS];
+    uint32_t active = 0U;
+    for (uint32_t t = 0; t < n_threads; ++t) {
+        const uint32_t cb = t * cols_per;
+        if (cb >= n) break;
+        const uint32_t ce = (t + 1U == n_threads || cb + cols_per > n) ? n : (cb + cols_per);
+        tasks[active] = (mf_pack_task){
+            (const char *)source, row_stride, k, n, cb, ce, weight->w4, decode,
+            (uint32_t *)weight->packed_host, (uint16_t *)weight->scales_host, false
+        };
+        ++active;
     }
-    free(row); return true;
+    if (active <= 1U) {
+        mf_pack_worker(&tasks[0]);
+    } else {
+        uint32_t spawned = 0U;
+        for (uint32_t t = 1U; t < active; ++t) {
+            if (pthread_create(&tids[t], NULL, mf_pack_worker, &tasks[t]) == 0) {
+                ++spawned;
+            } else {
+                mf_pack_worker(&tasks[t]);
+                tids[t] = (pthread_t)0;
+            }
+        }
+        mf_pack_worker(&tasks[0]);
+        for (uint32_t t = 1U; t < active; ++t) {
+            if (spawned && tids[t]) pthread_join(tids[t], NULL);
+        }
+    }
+    for (uint32_t t = 0; t < active; ++t) {
+        if (!tasks[t].ok) {
+            mf_compute_release_weight(weight);
+            return false;
+        }
+    }
+    return true;
 }
 void mf_compute_release_weight(mf_compute_weight *weight) {
     if (!weight) return;
@@ -233,6 +318,14 @@ struct mf_reduce_args {
 };
 
 static _Thread_local uint64_t scratch_generation;
+static _Thread_local uint64_t g_saved_version, g_saved_generation, g_saved_source;
+static _Thread_local uint32_t g_saved_m, g_saved_k;
+static _Thread_local bool g_saved_cast_valid;
+static _Thread_local uint64_t g_saved_out_va[4];
+static _Thread_local size_t g_saved_out_bytes[4];
+static _Thread_local uint32_t g_saved_out_count;
+static _Thread_local uint32_t g_partials_slot;
+
 static void bind_scratch_generation(uint64_t generation) {
     if (scratch_generation==generation) return;
     /* Execution retains ownership through timeout/drain and frees an old
@@ -240,7 +333,38 @@ static void bind_scratch_generation(uint64_t generation) {
     g_a_cpu=g_c_cpu=g_partials_cpu=NULL;
     g_a_va=g_c_va=g_partials_va=0;
     g_a_capacity=g_c_capacity=g_partials_capacity=0;
+    g_saved_version=0; g_saved_generation=0; g_saved_source=0;
+    g_saved_m=0; g_saved_k=0; g_saved_cast_valid=false;
+    g_saved_out_count=0; g_partials_slot=0;
     scratch_generation=generation;
+}
+
+bool mf_compute_reserve_activation_f16(uint32_t m, uint32_t k, uint64_t *out_f16_va) {
+    if (!m || !k || !out_f16_va || m > (UINT32_MAX - 1023U) / k) return false;
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation) return false;
+    bind_scratch_generation(generation);
+    const size_t bytes = (size_t)m * (size_t)k * sizeof(uint16_t);
+    if (!mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, bytes)) return false;
+    g_saved_version = 0;
+    g_saved_cast_valid = false;
+    g_saved_out_count = 0;
+    g_partials_slot = 0;
+    *out_f16_va = g_a_va;
+    return true;
+}
+
+void mf_compute_commit_activation_f16(uint64_t source_va, uint64_t version, uint32_t m, uint32_t k) {
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation || !version || !source_va) return;
+    g_saved_version = version;
+    g_saved_generation = generation;
+    g_saved_source = source_va;
+    g_saved_m = m;
+    g_saved_k = k;
+    g_saved_cast_valid = true;
+    g_saved_out_count = 0;
+    g_partials_slot = 0;
 }
 
 bool mf_compute_matmul(const mf_compute_matmul_request *request, mf_compute_matmul_result *result) {
@@ -310,6 +434,11 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         plan.grid_z = 1;
     } else {
         plan.split = mf_choose_split_k(n,k);
+        /* Avoid CU starvation on narrow-N decode projections (e.g. N<=1024 -> 1 WG in X). */
+        if (w4 && m <= 8U && n <= 1024U && k >= 2048U &&
+            (k % (16U * MF_W_GROUP_SIZE)) == 0U && plan.split < 16U) {
+            plan.split = 16U;
+        }
         if (shared_rows) {
             static const char *const row_kernels[] = {
                 "gemv_w4a16_rows5", "gemv_w4a16_rows6", "gemv_w4a16_rows7", "gemv_w4a16_rows8"
@@ -351,13 +480,6 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
 
 bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_compute_matmul_result *result,
                              uint64_t version, uint64_t bias_va) {
-    static _Thread_local uint64_t saved_version, saved_generation, saved_source;
-    static _Thread_local uint32_t saved_m, saved_k;
-    static _Thread_local bool saved_cast_valid;
-    static _Thread_local uint64_t saved_out_va[4];
-    static _Thread_local size_t saved_out_bytes[4];
-    static _Thread_local uint32_t saved_out_count;
-    static _Thread_local uint32_t partials_slot;
     if (!request || !result || !request->weight || !request->m || !request->activation_va ||
         !request->output_va || !request->output_cpu) return false;
     const mf_compute_weight *weight = request->weight;
@@ -417,16 +539,16 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     const uint32_t zero_rows = batched && tiled_m == 64U && m < MF_W_ROW_TILE
         ? MF_W_ROW_TILE : tiled_m;
     const size_t activation_bytes = (size_t)zero_rows * k * sizeof(uint16_t);
-    const bool same_input = version && version == saved_version &&
-                            generation == saved_generation &&
-                            request->activation_va == saved_source && m == saved_m && k == saved_k;
-    const bool reuse = saved_cast_valid && g_a_capacity >= activation_bytes && same_input;
+    const bool same_input = version && version == g_saved_version &&
+                            generation == g_saved_generation &&
+                            request->activation_va == g_saved_source && m == g_saved_m && k == g_saved_k;
+    const bool reuse = g_saved_cast_valid && g_a_capacity >= activation_bytes && same_input;
     if (!same_input || !graph_async) {
-        saved_out_count = 0;
-        partials_slot = 0;
+        g_saved_out_count = 0;
+        g_partials_slot = 0;
     }
-    saved_version = 0;
-    saved_cast_valid = false;
+    g_saved_version = 0;
+    g_saved_cast_valid = false;
     static int direct_cached = -1;
     if (direct_cached < 0) {
         const char *direct_env = getenv("MF_METAFLUX_DIRECT_OUT");
@@ -459,13 +581,14 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         (split_k > 1U && !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity,
                                            partials_alloc))) return false;
     bool sibling_disjoint = no_barrier_cached != 0 && graph_async && same_input &&
+                            g_saved_out_count > 0U &&
                             (reuse || fused_cast) &&
                             (direct_out || !(batched || shared_rows || wmma16)) &&
                             (split_k == 1U || partials_bytes * 2ULL <= g_partials_capacity);
     if (sibling_disjoint) {
-        for (uint32_t si = 0; si < saved_out_count; ++si) {
-            if (!(request->output_va + out_bytes <= saved_out_va[si] ||
-                  saved_out_va[si] + saved_out_bytes[si] <= request->output_va)) {
+        for (uint32_t si = 0; si < g_saved_out_count; ++si) {
+            if (!(request->output_va + out_bytes <= g_saved_out_va[si] ||
+                  g_saved_out_va[si] + g_saved_out_bytes[si] <= request->output_va)) {
                 sibling_disjoint = false;
                 break;
             }
@@ -473,12 +596,12 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     }
     const uint32_t sibling_flag = sibling_disjoint ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
     if (sibling_disjoint && split_k > 1U) {
-        partials_slot ^= 1U;
+        g_partials_slot ^= 1U;
     } else {
-        partials_slot = 0U;
+        g_partials_slot = 0U;
     }
-    const uint64_t active_partials_va = g_partials_va + (uint64_t)partials_slot * (uint64_t)partials_bytes;
-    /* GEMV and WMMA16 bounds-check actual rows. Full WMMA requires zero-filled tail rows. */
+    const uint64_t active_partials_va = g_partials_va + (uint64_t)g_partials_slot * (uint64_t)partials_bytes;
+    /* W4 kernels bounds-check actual rows; legacy W8 WMMA still requires zero-filled tail rows. */
     if (zero_rows > m) {
         if (!mf_queue_flush()) return false;
         memset((uint16_t *)g_a_cpu + (size_t)m * k, 0, (size_t)(zero_rows - m) * k * sizeof(uint16_t));
@@ -604,12 +727,12 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         mf_repo_measurement_transfer(copy_started);
     }
     if (version) {
-        saved_version=version; saved_generation=generation; saved_source=request->activation_va;
-        saved_m=m; saved_k=k; saved_cast_valid=!fused_cast;
-        if (graph_async && saved_out_count < 4U) {
-            saved_out_va[saved_out_count] = request->output_va;
-            saved_out_bytes[saved_out_count] = out_bytes;
-            ++saved_out_count;
+        g_saved_version=version; g_saved_generation=generation; g_saved_source=request->activation_va;
+        g_saved_m=m; g_saved_k=k; g_saved_cast_valid=!fused_cast;
+        if (graph_async && g_saved_out_count < 4U) {
+            g_saved_out_va[g_saved_out_count] = request->output_va;
+            g_saved_out_bytes[g_saved_out_count] = out_bytes;
+            ++g_saved_out_count;
         }
     }
     result->batched = batched || wmma16;

@@ -185,9 +185,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_u4_f32_m7", "gemm_affine_u4_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
-        else if ((m % 16U) == 0U) { row_groups = m / 16U; name = "gemm_affine_u4_f32_m16"; }
-        else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_u4_f32_m8"; }
-        else { row_groups = (m + 3U) / 4U; name = "gemm_affine_u4_f32_m4_dyn"; }
+        else { row_groups = (m + 15U) / 16U; name = "gemm_affine_u4_f32_m16"; }
     } else if (is_i6) {
         static const char *const i6_kernels[8] = {
             "gemm_affine_i6_f32_m1", "gemm_affine_i6_f32_m2",
@@ -196,9 +194,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             "gemm_affine_i6_f32_m7", "gemm_affine_i6_f32_m8"
         };
         if (m <= 8U) { row_groups = 1U; name = i6_kernels[m - 1U]; }
-        else if ((m % 16U) == 0U) { row_groups = m / 16U; name = "gemm_affine_i6_f32_m16"; }
-        else if ((m % 8U) == 0U) { row_groups = m / 8U; name = "gemm_affine_i6_f32_m8"; }
-        else { row_groups = (m + 3U) / 4U; name = "gemm_affine_i6_f32_m4_dyn"; }
+        else { row_groups = (m + 15U) / 16U; name = "gemm_affine_i6_f32_m16"; }
     } else {
         /* The measured output projection uses scale-only weights and full eight-row tiles. */
         const bool rows8 = (m == 8 || m == 16) && n == 152064 && k == 3584 && !d->quant_zero_address;
@@ -231,8 +227,38 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     const bool direct_out = (direct_cached != 0) &&
                             d->d.device_address != d->a.device_address;
     const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
-    const uint64_t kernel=mf_kfd_bridge_get_kernel_object(name);
-    const uint64_t reduce=mf_kfd_bridge_get_kernel_object("affine_reduce_f4");
+    static _Thread_local uint64_t kcache_gen;
+    static _Thread_local struct { const char *name; uint64_t obj; uint32_t lds; } kcache[32];
+    static _Thread_local uint32_t kcache_count;
+    static _Thread_local uint64_t reduce_cached;
+    if (kcache_gen != ctx->generation) {
+        kcache_gen = ctx->generation;
+        kcache_count = 0;
+        reduce_cached = 0;
+    }
+    uint64_t kernel = 0;
+    uint32_t kernel_lds = 0;
+    for (uint32_t ci = 0; ci < kcache_count; ++ci) {
+        if (kcache[ci].name == name) {
+            kernel = kcache[ci].obj;
+            kernel_lds = kcache[ci].lds;
+            break;
+        }
+    }
+    if (!kernel) {
+        kernel = mf_kfd_bridge_get_kernel_object(name);
+        if (kernel) {
+            kernel_lds = mf_kfd_bridge_get_kernel_group_segment_size(name);
+            if (kcache_count < 32U) {
+                kcache[kcache_count].name = name;
+                kcache[kcache_count].obj = kernel;
+                kcache[kcache_count].lds = kernel_lds;
+                ++kcache_count;
+            }
+        }
+    }
+    if (!reduce_cached) reduce_cached = mf_kfd_bridge_get_kernel_object("affine_reduce_f4");
+    const uint64_t reduce = reduce_cached;
     if (!kernel || !reduce ||
         (!direct_out && !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4)) ||
         (split>1 && !reserve(&partial_host,&partial_va,&partial_capacity,(size_t)m*split*n*4)))
@@ -243,7 +269,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         split>1?partial_va:out_dst_va,d->a.device_address,d->b.device_address,
         d->quant_scale_address,d->quant_zero_address,m,n,k,split};
     bool ok=mf_queue_enqueue_flags(kernel,&args,sizeof(args),col_groups*256U,
-        row_groups,split,256,1,1,mf_kfd_bridge_get_kernel_group_segment_size(name),
+        row_groups,split,256,1,1,kernel_lds,
         split>1 ? inter_flags : tail_flags);
     if (ok && split>1) {
         struct { uint64_t out,partials; uint32_t m,n,split,pad; } r={out_dst_va,partial_va,m,n,split,0};

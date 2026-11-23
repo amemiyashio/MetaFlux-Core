@@ -7,8 +7,12 @@
 #include <stdio.h>
 
 bool mf_gpu_compute_enabled(void) {
-    const char *s=getenv("MF_METAFLUX_GPU_COMPUTE");
-    return s && strcmp(s,"1")==0;
+    static int cached = -1;
+    if (cached < 0) {
+        const char *s=getenv("MF_METAFLUX_GPU_COMPUTE");
+        cached = (s && strcmp(s,"1")==0) ? 1 : 0;
+    }
+    return cached != 0;
 }
 bool mf_affine_weight_selected(const struct ggml_tensor *w) {
     return w && (!strcmp(w->name,"output.weight") || !strncmp(w->name,"blk.0.",6)) &&
@@ -56,8 +60,12 @@ static entry cache[16];
 static unsigned count;
 static uint64_t generation;
 static bool affine_compact_enabled(void) {
-    const char *s = getenv("MF_METAFLUX_AFFINE_COMPACT");
-    return !s || strcmp(s, "0") != 0;
+    static int cached = -1;
+    if (cached < 0) {
+        const char *s = getenv("MF_METAFLUX_AFFINE_COMPACT");
+        cached = (!s || strcmp(s, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
 }
 static entry *get_weight_entry(const struct ggml_tensor *t) {
     const uint64_t gen=mf_kfd_bridge_generation();

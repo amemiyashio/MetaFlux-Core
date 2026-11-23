@@ -430,7 +430,8 @@ struct Launch::Impl {
         static_cast<std::uint16_t>(request->block[2]),
         completion ? state->slot->launch_fence.get() : nullptr,request->dynamic_shared_bytes,
         (request->flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) ? native::AqlCoherenceScope::Agent : native::AqlCoherenceScope::System,
-        (request->flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL)==0);
+        (request->flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL)==0,
+        (request->flags & MF_BACKEND_LAUNCH_NO_BARRIER)==0);
     if (!ticket) return MF_BACKEND_BUSY;
     state->slot->inflight_kernels.push_back(std::move(module));
     state->submitted=true;state->completion_submitted|=completion;
@@ -674,7 +675,7 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
     slot.timed_out_in_flight = false;
     slot.launch_fence = std::make_unique<backend::amdgpu_rdna3_kfd_direct::KfdFence>(*state_->pool);
     slot.launch_fence->set_timing_enabled(false);
-  } else {
+  } else if (!slot.pending_timeout_pins.empty() || !slot.inflight_kernels.empty()) {
     drain_pending_timeout_pins_locked(state_.get(), slot, false);
   }
 

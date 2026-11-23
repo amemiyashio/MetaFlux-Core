@@ -162,7 +162,8 @@ std::uint64_t KfdQueue::submit_kernel(
     KfdFence* completion_fence,
     std::uint32_t group_segment_size,
     AqlCoherenceScope coherence,
-    bool ring_doorbell) {
+    bool ring_doorbell,
+    bool barrier) {
   if (!is_valid() || kernel_object == 0) return 0;
 
   std::uint64_t index = 0;
@@ -179,8 +180,9 @@ std::uint64_t KfdQueue::submit_kernel(
                                     ? AQL_HEADER_SCRELEASE_AGENT
                                     : AQL_HEADER_SCRELEASE_SYSTEM;
 
+  const std::uint16_t barrier_bit = barrier ? AQL_HEADER_BARRIER_BIT : 0U;
   const std::uint16_t header = (AQL_PACKET_TYPE_KERNEL_DISPATCH & AQL_HEADER_TYPE_MASK) |
-                               AQL_HEADER_BARRIER_BIT | acquire | release;
+                               barrier_bit | acquire | release;
 
   mf_kfd_dispatch dispatch{};
   dispatch.kernel_object = kernel_object;
@@ -212,7 +214,8 @@ std::uint64_t KfdQueue::submit_kernel(
     std::uint16_t block_x, std::uint16_t block_y, std::uint16_t block_z,
     KfdFence* completion_fence,
     AqlCoherenceScope coherence,
-    bool ring_doorbell) {
+    bool ring_doorbell,
+    bool barrier) {
   if (!kernel.is_valid()) return 0;
   return submit_kernel(
       kernel.kernel_object(),
@@ -222,7 +225,8 @@ std::uint64_t KfdQueue::submit_kernel(
       completion_fence,
       kernel.group_segment_size(),
       coherence,
-      ring_doorbell);
+      ring_doorbell,
+      barrier);
 }
 
 void KfdQueue::flush_doorbell() noexcept {

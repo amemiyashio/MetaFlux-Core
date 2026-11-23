@@ -26,9 +26,14 @@ bool mf_compute_matmul_prepared(const mf_compute_matmul_request *, mf_compute_ma
 bool mf_compute_matmul_fused(const mf_compute_matmul_request *, mf_compute_matmul_result *, uint64_t input_version, uint64_t bias_va);
 const void *mf_compute_activation_scratch(size_t *capacity);
 uint64_t mf_compute_activation_scratch_va(void);
+bool mf_compute_reserve_activation_f16(uint32_t m, uint32_t k, uint64_t *out_f16_va);
+void mf_compute_commit_activation_f16(uint64_t source_va, uint64_t version, uint32_t m, uint32_t k);
 bool mf_compute_norm(const mf_compute_norm_request *);
+bool mf_compute_norm_f16(const mf_compute_norm_f16_request *);
 bool mf_compute_residual_norm(const mf_compute_residual_norm_request *);
+bool mf_compute_residual_norm_f16(const mf_compute_residual_norm_f16_request *);
 bool mf_compute_binary(mf_compute_binary_kind, const mf_compute_binary_request *);
+bool mf_compute_glu_f16(const mf_compute_glu_f16_request *);
 bool mf_compute_rope(const mf_compute_rope_request *);
 bool mf_compute_rope_prepared(const mf_compute_rope_request *, uint64_t input_version);
 bool mf_compute_attention(const mf_compute_attention_request *);
