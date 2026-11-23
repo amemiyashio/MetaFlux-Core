@@ -8,11 +8,12 @@
  * resources. Decoder and source bytes are borrowed only during packing. */
 typedef void (*mf_compute_decode_row)(const void *, float *, int64_t);
 typedef bool (*mf_compute_decode_affine_row)(const void *, int8_t *, float *, float *, uint32_t);
+typedef bool (*mf_compute_decode_i6_block256_row)(const void *, int8_t *, int8_t *, uint16_t *, uint32_t);
 typedef struct mf_compute_affine_weight {
   uint32_t k, n;
   uint64_t generation, packed_va, scales_va, offsets_va;
   void *packed_host, *scales_host, *offsets_host;
-  size_t packed_bytes, group_bytes;
+  size_t packed_bytes, group_bytes, offset_bytes;
 } mf_compute_affine_weight;
 typedef struct mf_compute_weight {
   uint32_t k, n;

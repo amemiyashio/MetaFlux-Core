@@ -41,6 +41,11 @@ typedef enum mf_gemm_algorithm {
 /* Compact biased 6-bit codes (code = q + 32 in 0..63), sixteen K values per
  * three uint32 words in [(K/16)*3][N] order, with F32 scale in [K/16][N] order. */
 #define MF_GEMM_QUANT_I6_AFFINE_GROUP16 UINT32_C(4)
+/* Exact block-factored 6-bit codes (code = q + 32 in 0..63), sixteen K values
+ * per three uint32 words in [(K/16)*3][N] order, with int8 sub-scales in
+ * [K/16][N] order (quant_scale_address) and IEEE FP16 super-scales in [K/256][N]
+ * order (quant_zero_address). Effective scale = (float)super_d * (float)sub_s. */
+#define MF_GEMM_QUANT_I6_BLOCK256_GROUP16 UINT32_C(5)
 
 
 

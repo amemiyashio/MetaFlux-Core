@@ -6,7 +6,8 @@
 static mf_backend_status_v1 execute_gemm(mf_compute_context* context,const mf_gemm_descriptor_t* desc) {
   if (desc->quant_flags==MF_GEMM_QUANT_I8_AFFINE_GROUP16 ||
       desc->quant_flags==MF_GEMM_QUANT_U4_AFFINE_GROUP32 ||
-      desc->quant_flags==MF_GEMM_QUANT_I6_AFFINE_GROUP16)
+      desc->quant_flags==MF_GEMM_QUANT_I6_AFFINE_GROUP16 ||
+      desc->quant_flags==MF_GEMM_QUANT_I6_BLOCK256_GROUP16)
     return mf_compute_affine_gemm(context,desc);
   if (!desc->m || !desc->n || !desc->k || !desc->a.device_address ||
       !desc->b.device_address || !desc->d.device_address || !desc->quant_scale_address)

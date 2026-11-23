@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -102,6 +104,8 @@ struct KfdMemoryPool::Impl {
   static constexpr std::size_t KERNARG_RING_SIZE = 1024 * 1024; // 1 MB ring buffer
   hsa_agent_t gpu_agent{0};
   hsa_region_t host_region{0};
+  hsa_region_t host_coarse_region{0};
+  hsa_region_t sys_coarse_region{0};
   hsa_region_t gpu_region{0};
   hsa_region_t kernarg_region{0};
   std::uint32_t gpu_id = 0;
@@ -110,6 +114,56 @@ struct KfdMemoryPool::Impl {
   std::atomic<std::size_t> kernarg_ring_head{0};
   std::mutex mutex;
 };
+
+namespace {
+struct CpuAgentFindCtx {
+  hsa_agent_t cpu_agent{0};
+};
+
+hsa_status_t find_cpu_agent_cb(hsa_agent_t agent, void* data) {
+  auto* ctx = static_cast<CpuAgentFindCtx*>(data);
+  if (ctx->cpu_agent.handle != 0) return HSA_STATUS_SUCCESS;
+  hsa_device_type_t dev_type{};
+  if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) == HSA_STATUS_SUCCESS &&
+      dev_type == HSA_DEVICE_TYPE_CPU) {
+    ctx->cpu_agent = agent;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+
+struct SysCoarseFindCtx {
+  hsa_agent_t gpu_agent{0};
+  hsa_region_t sys_coarse{0};
+};
+
+hsa_status_t find_sys_coarse_cb(hsa_region_t region, void* data) {
+  auto* ctx = static_cast<SysCoarseFindCtx*>(data);
+  if (ctx->sys_coarse.handle != 0) return HSA_STATUS_SUCCESS;
+  hsa_region_segment_t seg{};
+  uint32_t flags = 0;
+  bool alloc_allowed = false;
+  if (hsa_region_get_info(region, HSA_REGION_INFO_SEGMENT, &seg) != HSA_STATUS_SUCCESS ||
+      seg != HSA_REGION_SEGMENT_GLOBAL) {
+    return HSA_STATUS_SUCCESS;
+  }
+  if (hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS ||
+      !(flags & HSA_REGION_GLOBAL_FLAG_COARSE_GRAINED)) {
+    return HSA_STATUS_SUCCESS;
+  }
+  if (hsa_region_get_info(region, HSA_REGION_INFO_RUNTIME_ALLOC_ALLOWED, &alloc_allowed) != HSA_STATUS_SUCCESS ||
+      !alloc_allowed) {
+    return HSA_STATUS_SUCCESS;
+  }
+  hsa_amd_memory_pool_t pool = {region.handle};
+  hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
+  if (hsa_amd_agent_memory_pool_get_info(ctx->gpu_agent, pool, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) ==
+          HSA_STATUS_SUCCESS &&
+      access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
+    ctx->sys_coarse = region;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+} // namespace
 
 KfdMemoryPool::KfdMemoryPool() : impl_(std::make_unique<Impl>()) {}
 
@@ -133,6 +187,31 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
   impl_->host_region = regions.fine;
   impl_->gpu_region = regions.coarse;
   impl_->kernarg_region = regions.kernarg;
+  impl_->host_coarse_region = {0};
+  impl_->sys_coarse_region = {0};
+
+  // Probe host-accessible COARSE_GRAINED pools so large shared host buffers can use
+  // GPU L2 caching (synchronized at System-scope AQL boundaries) with portable fallback.
+  const char* region_env = std::getenv("MF_METAFLUX_MEM_REGION");
+  const bool force_fine = (region_env != nullptr && std::strcmp(region_env, "fine") == 0);
+  if (!force_fine) {
+    CpuAgentFindCtx cpu_ctx{};
+    (void)hsa_iterate_agents(find_cpu_agent_cb, &cpu_ctx);
+    if (cpu_ctx.cpu_agent.handle != 0) {
+      if (regions.coarse.handle != 0) {
+        hsa_amd_memory_pool_t gpool = {regions.coarse.handle};
+        hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
+        if (hsa_amd_agent_memory_pool_get_info(
+                cpu_ctx.cpu_agent, gpool, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) == HSA_STATUS_SUCCESS &&
+            access != HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) {
+          impl_->host_coarse_region = regions.coarse;
+        }
+      }
+      SysCoarseFindCtx sys_ctx{impl_->gpu_agent, {0}};
+      (void)hsa_agent_iterate_regions(cpu_ctx.cpu_agent, find_sys_coarse_cb, &sys_ctx);
+      impl_->sys_coarse_region = sys_ctx.sys_coarse;
+    }
+  }
 
   if (impl_->gpu_region.handle == 0) {
     impl_->gpu_region = impl_->host_region;
@@ -168,6 +247,8 @@ void KfdMemoryPool::shutdown() noexcept {
     }
     impl_->gpu_agent = {0};
     impl_->host_region = {0};
+    impl_->host_coarse_region = {0};
+    impl_->sys_coarse_region = {0};
     impl_->gpu_region = {0};
     impl_->kernarg_region = {0};
     impl_->gpu_id = 0;
@@ -181,6 +262,13 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
   }
 
   hsa_region_t target_region = map_cpu ? impl_->host_region : impl_->gpu_region;
+  if (map_cpu && size >= 4096) {
+    if (impl_->host_coarse_region.handle != 0) {
+      target_region = impl_->host_coarse_region;
+    } else if (impl_->sys_coarse_region.handle != 0) {
+      target_region = impl_->sys_coarse_region;
+    }
+  }
   if (target_region.handle == 0) {
     target_region = impl_->host_region;
   }
@@ -192,6 +280,20 @@ std::shared_ptr<KfdBuffer> KfdMemoryPool::allocate_buffer(
 
   void* ptr = nullptr;
   hsa_status_t status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
+  if (map_cpu && (status != HSA_STATUS_SUCCESS || ptr == nullptr)) {
+    if (impl_->sys_coarse_region.handle != 0 && impl_->sys_coarse_region.handle != target_region.handle) {
+      target_region = impl_->sys_coarse_region;
+      status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
+    }
+    if ((status != HSA_STATUS_SUCCESS || ptr == nullptr) &&
+        impl_->host_region.handle != 0 && impl_->host_region.handle != target_region.handle) {
+      target_region = impl_->host_region;
+      status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
+    }
+    if (status == HSA_STATUS_SUCCESS && ptr != nullptr) {
+      (void)hsa_region_get_info(target_region, HSA_REGION_INFO_GLOBAL_FLAGS, &region_flags);
+    }
+  }
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return nullptr;
   }

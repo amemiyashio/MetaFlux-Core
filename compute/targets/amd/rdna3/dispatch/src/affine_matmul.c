@@ -1,6 +1,7 @@
 #include "metaflux/compute/amd/rdna3/dispatch.h"
 #include "kfd_driver_bridge.h"
 #include "metaflux_queue.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,9 +10,219 @@ void mf_compute_release_affine(mf_compute_affine_weight *w) {
     if (w->generation==mf_kfd_bridge_generation()) {
         if (w->packed_host) mf_kfd_bridge_free(w->packed_host,w->packed_bytes);
         if (w->scales_host) mf_kfd_bridge_free(w->scales_host,w->group_bytes);
-        if (w->offsets_host) mf_kfd_bridge_free(w->offsets_host,w->group_bytes);
+        if (w->offsets_host) mf_kfd_bridge_free(w->offsets_host,w->offset_bytes ? w->offset_bytes : w->group_bytes);
     }
     memset(w,0,sizeof(*w));
+}
+
+typedef enum {
+    MF_APACK_I8 = 0,
+    MF_APACK_U4 = 1,
+    MF_APACK_I6 = 2,
+    MF_APACK_I6_BLOCK256 = 3
+} mf_affine_pack_kind;
+
+typedef struct {
+    mf_affine_pack_kind kind;
+    const char *src;
+    size_t stride;
+    uint32_t k, n, col_begin, col_end;
+    bool offsets;
+    mf_compute_decode_affine_row decode;
+    mf_compute_decode_i6_block256_row decode_b256;
+    uint32_t *packed;
+    void *scales;
+    void *offsets_dst;
+    bool ok;
+} mf_affine_pack_task;
+
+static void *mf_affine_pack_worker(void *arg) {
+    mf_affine_pack_task *t = (mf_affine_pack_task *)arg;
+    enum { TILE_COLS = 32U };
+    const uint32_t k = t->k, n = t->n;
+    int8_t *q = (int8_t *)malloc(k);
+    if (!q) { t->ok = false; return NULL; }
+
+    bool ok = true;
+    if (t->kind == MF_APACK_I6_BLOCK256) {
+        const uint32_t groups = k / 16U;
+        const uint32_t super_groups = k / 256U;
+        const uint32_t words_per_col = groups * 3U;
+        int8_t *sub_s = (int8_t *)malloc(groups);
+        uint16_t *sup_d = (uint16_t *)malloc((size_t)super_groups * sizeof(uint16_t));
+        uint32_t *tp = (uint32_t *)malloc((size_t)words_per_col * TILE_COLS * sizeof(uint32_t));
+        int8_t *ts = (int8_t *)malloc((size_t)groups * TILE_COLS);
+        uint16_t *td = (uint16_t *)malloc((size_t)super_groups * TILE_COLS * sizeof(uint16_t));
+        if (!sub_s || !sup_d || !tp || !ts || !td) {
+            free(q); free(sub_s); free(sup_d); free(tp); free(ts); free(td);
+            t->ok = false; return NULL;
+        }
+        int8_t *scales_out = (int8_t *)t->scales;
+        uint16_t *super_out = (uint16_t *)t->offsets_dst;
+        for (uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += TILE_COLS) {
+            const uint32_t cnt = (cb + TILE_COLS <= t->col_end) ? TILE_COLS : (t->col_end - cb);
+            for (uint32_t j = 0; ok && j < cnt; ++j) {
+                ok = t->decode_b256(t->src + (size_t)(cb + j) * t->stride, q, sub_s, sup_d, k);
+                if (!ok) break;
+                for (uint32_t sg = 0; sg < super_groups; ++sg) {
+                    td[(size_t)sg * cnt + j] = sup_d[sg];
+                }
+                for (uint32_t g = 0; ok && g < groups; ++g) {
+                    uint32_t w0 = 0, w1 = 0, w2 = 0;
+                    const int8_t *qg = q + (size_t)g * 16U;
+                    for (unsigned lane = 0; lane < 16U; ++lane) {
+                        const int v = (int)qg[lane] + 32;
+                        if (v < 0 || v > 63) { ok = false; break; }
+                        const uint32_t u = (uint32_t)v;
+                        if (lane < 8U) w0 |= (u & 15U) << (4U * lane);
+                        else w1 |= (u & 15U) << (4U * (lane - 8U));
+                        w2 |= ((u >> 4U) & 3U) << (2U * lane);
+                    }
+                    if (!ok) break;
+                    tp[(size_t)(g * 3U + 0U) * cnt + j] = w0;
+                    tp[(size_t)(g * 3U + 1U) * cnt + j] = w1;
+                    tp[(size_t)(g * 3U + 2U) * cnt + j] = w2;
+                    ts[(size_t)g * cnt + j] = sub_s[g];
+                }
+            }
+            if (!ok) break;
+            for (uint32_t sg = 0; sg < super_groups; ++sg) {
+                memcpy(super_out + (size_t)sg * n + cb, td + (size_t)sg * cnt, cnt * sizeof(uint16_t));
+            }
+            for (uint32_t g = 0; g < groups; ++g) {
+                memcpy(scales_out + (size_t)g * n + cb, ts + (size_t)g * cnt, cnt);
+            }
+            for (uint32_t w = 0; w < words_per_col; ++w) {
+                memcpy(t->packed + (size_t)w * n + cb, tp + (size_t)w * cnt, cnt * sizeof(uint32_t));
+            }
+        }
+        free(sub_s); free(sup_d); free(tp); free(ts); free(td);
+    } else {
+        const uint32_t dec_groups = k / 16U;
+        const uint32_t out_groups = (t->kind == MF_APACK_U4) ? (k / 32U) : dec_groups;
+        const uint32_t words_per_col = (t->kind == MF_APACK_I8) ? (k / 4U)
+                                     : ((t->kind == MF_APACK_U4) ? (k / 8U) : (dec_groups * 3U));
+        float *sc = (float *)malloc((size_t)dec_groups * sizeof(float));
+        float *off = (float *)calloc(dec_groups, sizeof(float));
+        uint32_t *tp = (uint32_t *)malloc((size_t)words_per_col * TILE_COLS * sizeof(uint32_t));
+        float *ts = (float *)malloc((size_t)out_groups * TILE_COLS * sizeof(float));
+        float *to = t->offsets ? (float *)malloc((size_t)out_groups * TILE_COLS * sizeof(float)) : NULL;
+        if (!sc || !off || !tp || !ts || (t->offsets && !to)) {
+            free(q); free(sc); free(off); free(tp); free(ts); free(to);
+            t->ok = false; return NULL;
+        }
+        float *scales_out = (float *)t->scales;
+        float *offsets_out = (float *)t->offsets_dst;
+        for (uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += TILE_COLS) {
+            const uint32_t cnt = (cb + TILE_COLS <= t->col_end) ? TILE_COLS : (t->col_end - cb);
+            for (uint32_t j = 0; ok && j < cnt; ++j) {
+                ok = t->decode(t->src + (size_t)(cb + j) * t->stride, q, sc, off, k);
+                if (!ok) break;
+                if (t->kind == MF_APACK_I8) {
+                    for (uint32_t i = 0; i < k; i += 4U) {
+                        uint32_t word = 0;
+                        for (unsigned lane = 0; lane < 4U; ++lane) word |= (uint32_t)(uint8_t)q[i + lane] << (8U * lane);
+                        tp[(size_t)(i / 4U) * cnt + j] = word;
+                    }
+                    for (uint32_t g = 0; g < out_groups; ++g) {
+                        ts[(size_t)g * cnt + j] = sc[g];
+                        if (t->offsets) to[(size_t)g * cnt + j] = off[g];
+                    }
+                } else if (t->kind == MF_APACK_U4) {
+                    for (uint32_t i = 0; i < k; i += 8U) {
+                        uint32_t word = 0;
+                        for (unsigned lane = 0; lane < 8U; ++lane) {
+                            if (q[i + lane] < 0 || q[i + lane] > 15) { ok = false; break; }
+                            word |= (uint32_t)(uint8_t)q[i + lane] << (4U * lane);
+                        }
+                        if (!ok) break;
+                        tp[(size_t)(i / 8U) * cnt + j] = word;
+                    }
+                    for (uint32_t g = 0; ok && g < out_groups; ++g) {
+                        if (sc[g * 2U] != sc[g * 2U + 1U] || (t->offsets && off[g * 2U] != off[g * 2U + 1U])) {
+                            ok = false; break;
+                        }
+                        ts[(size_t)g * cnt + j] = sc[g * 2U];
+                        if (t->offsets) to[(size_t)g * cnt + j] = off[g * 2U];
+                    }
+                } else {
+                    for (uint32_t g = 0; ok && g < dec_groups; ++g) {
+                        uint32_t w0 = 0, w1 = 0, w2 = 0;
+                        for (unsigned lane = 0; lane < 16U; ++lane) {
+                            const int v = (int)q[g * 16U + lane] + 32;
+                            if (v < 0 || v > 63) { ok = false; break; }
+                            const uint32_t u = (uint32_t)v;
+                            if (lane < 8U) w0 |= (u & 15U) << (4U * lane);
+                            else w1 |= (u & 15U) << (4U * (lane - 8U));
+                            w2 |= ((u >> 4U) & 3U) << (2U * lane);
+                        }
+                        if (!ok) break;
+                        tp[(size_t)(g * 3U + 0U) * cnt + j] = w0;
+                        tp[(size_t)(g * 3U + 1U) * cnt + j] = w1;
+                        tp[(size_t)(g * 3U + 2U) * cnt + j] = w2;
+                        ts[(size_t)g * cnt + j] = sc[g];
+                    }
+                }
+            }
+            if (!ok) break;
+            for (uint32_t g = 0; g < out_groups; ++g) {
+                memcpy(scales_out + (size_t)g * n + cb, ts + (size_t)g * cnt, cnt * sizeof(float));
+                if (t->offsets) memcpy(offsets_out + (size_t)g * n + cb, to + (size_t)g * cnt, cnt * sizeof(float));
+            }
+            for (uint32_t w = 0; w < words_per_col; ++w) {
+                memcpy(t->packed + (size_t)w * n + cb, tp + (size_t)w * cnt, cnt * sizeof(uint32_t));
+            }
+        }
+        free(sc); free(off); free(tp); free(ts); free(to);
+    }
+    free(q);
+    t->ok = ok;
+    return NULL;
+}
+
+static bool mf_run_affine_pack(mf_affine_pack_kind kind, const void *src, size_t stride,
+                               uint32_t k, uint32_t n, bool offsets,
+                               mf_compute_decode_affine_row decode,
+                               mf_compute_decode_i6_block256_row decode_b256,
+                               mf_compute_affine_weight *w) {
+    enum { MAX_PACK_THREADS = 8U };
+    uint32_t n_threads = (n >= 512U && k >= 256U) ? MAX_PACK_THREADS : 1U;
+    const uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
+    if (cols_per == 0U) n_threads = 1U;
+    mf_affine_pack_task tasks[MAX_PACK_THREADS];
+    pthread_t tids[MAX_PACK_THREADS];
+    uint32_t active = 0U;
+    for (uint32_t ti = 0; ti < n_threads; ++ti) {
+        const uint32_t cb = ti * cols_per;
+        if (cb >= n) break;
+        const uint32_t ce = (ti + 1U == n_threads || cb + cols_per > n) ? n : (cb + cols_per);
+        tasks[active] = (mf_affine_pack_task){
+            kind, (const char *)src, stride, k, n, cb, ce, offsets,
+            decode, decode_b256, (uint32_t *)w->packed_host, w->scales_host, w->offsets_host, false
+        };
+        ++active;
+    }
+    if (active <= 1U) {
+        mf_affine_pack_worker(&tasks[0]);
+    } else {
+        uint32_t spawned = 0U;
+        for (uint32_t ti = 1U; ti < active; ++ti) {
+            if (pthread_create(&tids[ti], NULL, mf_affine_pack_worker, &tasks[ti]) == 0) {
+                ++spawned;
+            } else {
+                mf_affine_pack_worker(&tasks[ti]);
+                tids[ti] = (pthread_t)0;
+            }
+        }
+        mf_affine_pack_worker(&tasks[0]);
+        for (uint32_t ti = 1U; ti < active; ++ti) {
+            if (spawned && tids[ti]) pthread_join(tids[ti], NULL);
+        }
+    }
+    for (uint32_t ti = 0; ti < active; ++ti) {
+        if (!tasks[ti].ok) return false;
+    }
+    return true;
 }
 
 bool mf_compute_pack_affine(const void *src,size_t stride,uint32_t k,uint32_t n,
@@ -21,30 +232,16 @@ bool mf_compute_pack_affine(const void *src,size_t stride,uint32_t k,uint32_t n,
     w->generation=mf_kfd_bridge_generation();
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)k*n; w->group_bytes=(size_t)(k/16)*n*sizeof(float);
+    w->offset_bytes=offsets ? w->group_bytes : 0;
     if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
         mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc(w->group_bytes,&w->offsets_host,&w->offsets_va))) {
+        (offsets && mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
-    int8_t *q=malloc(k);
-    float *sc=malloc((size_t)(k/16)*sizeof(float)),*off=calloc(k/16,sizeof(float));
-    bool ok=q && sc && off;
-    for (uint32_t c=0;ok && c<n;++c) {
-        ok=decode((const char *)src+(size_t)c*stride,q,sc,off,k);
-        if (!ok) break;
-        for (uint32_t i=0;i<k;i+=4) {
-            uint32_t word=0;
-            for (unsigned j=0;j<4;++j) word|=(uint32_t)(uint8_t)q[i+j]<<(8*j);
-            ((uint32_t *)w->packed_host)[(size_t)(i/4)*n+c]=word;
-        }
-        for (uint32_t g=0;g<k/16;++g) {
-            ((float *)w->scales_host)[(size_t)g*n+c]=sc[g];
-            if (offsets) ((float *)w->offsets_host)[(size_t)g*n+c]=off[g];
-        }
+    if (!mf_run_affine_pack(MF_APACK_I8,src,stride,k,n,offsets,decode,NULL,w)) {
+        mf_compute_release_affine(w); return false;
     }
-    free(q);free(sc);free(off);
-    if (!ok) mf_compute_release_affine(w);
-    return ok;
+    return true;
 }
 
 bool mf_compute_pack_affine_u4(const void *src,size_t stride,uint32_t k,uint32_t n,
@@ -55,35 +252,16 @@ bool mf_compute_pack_affine_u4(const void *src,size_t stride,uint32_t k,uint32_t
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/8)*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/32)*n*sizeof(float);
+    w->offset_bytes=offsets ? w->group_bytes : 0;
     if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
         mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc(w->group_bytes,&w->offsets_host,&w->offsets_va))) {
+        (offsets && mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
-    int8_t *q=malloc(k);
-    float *sc=malloc((size_t)(k/16)*sizeof(float)),*off=calloc(k/16,sizeof(float));
-    bool ok=q && sc && off;
-    for (uint32_t c=0;ok && c<n;++c) {
-        ok=decode((const char *)src+(size_t)c*stride,q,sc,off,k);
-        if (!ok) break;
-        for (uint32_t i=0;i<k;i+=8) {
-            uint32_t word=0;
-            for (unsigned j=0;j<8;++j) {
-                if (q[i+j]<0 || q[i+j]>15) { ok=false; break; }
-                word|=(uint32_t)(uint8_t)q[i+j]<<(4*j);
-            }
-            if (!ok) break;
-            ((uint32_t *)w->packed_host)[(size_t)(i/8)*n+c]=word;
-        }
-        for (uint32_t g=0;ok && g<k/32;++g) {
-            if (sc[g*2]!=sc[g*2+1] || (offsets && off[g*2]!=off[g*2+1])) { ok=false; break; }
-            ((float *)w->scales_host)[(size_t)g*n+c]=sc[g*2];
-            if (offsets) ((float *)w->offsets_host)[(size_t)g*n+c]=off[g*2];
-        }
+    if (!mf_run_affine_pack(MF_APACK_U4,src,stride,k,n,offsets,decode,NULL,w)) {
+        mf_compute_release_affine(w); return false;
     }
-    free(q);free(sc);free(off);
-    if (!ok) mf_compute_release_affine(w);
-    return ok;
+    return true;
 }
 
 bool mf_compute_pack_affine_i6(const void *src,size_t stride,uint32_t k,uint32_t n,
@@ -98,32 +276,30 @@ bool mf_compute_pack_affine_i6(const void *src,size_t stride,uint32_t k,uint32_t
         mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va)) {
         mf_compute_release_affine(w); return false;
     }
-    int8_t *q=malloc(k);
-    float *sc=malloc((size_t)(k/16)*sizeof(float)),*off=calloc(k/16,sizeof(float));
-    bool ok=q && sc && off;
-    for (uint32_t c=0;ok && c<n;++c) {
-        ok=decode((const char *)src+(size_t)c*stride,q,sc,off,k);
-        if (!ok) break;
-        for (uint32_t g=0;ok && g<k/16;++g) {
-            uint32_t w0=0,w1=0,w2=0;
-            for (unsigned j=0;j<16;++j) {
-                const int v=(int)q[g*16+j]+32;
-                if (v<0 || v>63) { ok=false; break; }
-                const uint32_t u=(uint32_t)v;
-                if (j<8) w0|=(u&15U)<<(4*j);
-                else w1|=(u&15U)<<(4*(j-8));
-                w2|=((u>>4)&3U)<<(2*j);
-            }
-            if (!ok) break;
-            ((uint32_t *)w->packed_host)[(size_t)(g*3U+0U)*n+c]=w0;
-            ((uint32_t *)w->packed_host)[(size_t)(g*3U+1U)*n+c]=w1;
-            ((uint32_t *)w->packed_host)[(size_t)(g*3U+2U)*n+c]=w2;
-            ((float *)w->scales_host)[(size_t)g*n+c]=sc[g];
-        }
+    if (!mf_run_affine_pack(MF_APACK_I6,src,stride,k,n,false,decode,NULL,w)) {
+        mf_compute_release_affine(w); return false;
     }
-    free(q);free(sc);free(off);
-    if (!ok) mf_compute_release_affine(w);
-    return ok;
+    return true;
+}
+
+bool mf_compute_pack_affine_i6_block256(const void *src,size_t stride,uint32_t k,uint32_t n,
+        mf_compute_decode_i6_block256_row decode,mf_compute_affine_weight *w) {
+    if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
+    memset(w,0,sizeof(*w));
+    w->generation=mf_kfd_bridge_generation();
+    if (!w->generation) return false;
+    w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
+    w->group_bytes=(size_t)(k/16)*n;
+    w->offset_bytes=(size_t)(k/256)*n*sizeof(uint16_t);
+    if (mf_kfd_bridge_alloc(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_kfd_bridge_alloc(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        mf_kfd_bridge_alloc(w->offset_bytes,&w->offsets_host,&w->offsets_va)) {
+        mf_compute_release_affine(w); return false;
+    }
+    if (!mf_run_affine_pack(MF_APACK_I6_BLOCK256,src,stride,k,n,true,NULL,decode,w)) {
+        mf_compute_release_affine(w); return false;
+    }
+    return true;
 }
 
 /* Scratch belongs to execution. No live view survives its generation. */
@@ -143,8 +319,9 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     const bool is_i8 = d->quant_flags==MF_GEMM_QUANT_I8_AFFINE_GROUP16 && d->quant_group_size==16;
     const bool is_u4 = d->quant_flags==MF_GEMM_QUANT_U4_AFFINE_GROUP32 && d->quant_group_size==32;
     const bool is_i6 = d->quant_flags==MF_GEMM_QUANT_I6_AFFINE_GROUP16 && d->quant_group_size==16 && !d->quant_zero_address;
+    const bool is_i6b = d->quant_flags==MF_GEMM_QUANT_I6_BLOCK256_GROUP16 && d->quant_group_size==16 && d->quant_zero_address!=0;
     if (d->schema_version!=1 || d->algorithm_hint!=MF_GEMM_ALGO_DEFAULT ||
-        !(is_i8 || is_u4 || is_i6) ||
+        !(is_i8 || is_u4 || is_i6 || is_i6b) ||
         d->alpha!=1 || d->beta!=0 || d->trans_a || d->trans_b || d->epilogue_op_id ||
         d->epilogue_aux_address || d->c.device_address || d->reserved ||
         d->m>4096 || d->n>262144 || d->k>65536 || d->k%256 || d->n%4 ||
@@ -159,14 +336,15 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         d->b.shape[1]!=d->n || d->d.shape[0]!=d->m || d->d.shape[1]!=d->n)
         return MF_BACKEND_INVALID_ARGUMENT;
     const uint32_t m=(uint32_t)d->m,n=(uint32_t)d->n,k=(uint32_t)d->k;
-    const size_t weight_bytes = is_u4 ? (size_t)(k/8)*n*4U : (is_i6 ? (size_t)(k/16)*3U*n*4U : (size_t)k*n);
-    const size_t group_bytes = (size_t)(k/(is_u4 ? 32U : 16U))*n*4U;
+    const size_t weight_bytes = is_u4 ? (size_t)(k/8)*n*4U : ((is_i6 || is_i6b) ? (size_t)(k/16)*3U*n*4U : (size_t)k*n);
+    const size_t group_bytes = is_i6b ? (size_t)(k/16)*n : (size_t)(k/(is_u4 ? 32U : 16U))*n*4U;
+    const size_t zero_bytes = is_i6b ? (size_t)(k/256)*n*sizeof(uint16_t) : group_bytes;
     void *destination=NULL,*checked=NULL;
     if (mf_kfd_bridge_resolve_host(ctx->generation,d->d.device_address,(size_t)m*n*4,&destination) ||
         mf_kfd_bridge_resolve_host(ctx->generation,d->a.device_address,(size_t)m*k*4,&checked) ||
         mf_kfd_bridge_resolve_host(ctx->generation,d->b.device_address,weight_bytes,&checked) ||
         mf_kfd_bridge_resolve_host(ctx->generation,d->quant_scale_address,group_bytes,&checked) ||
-        (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,group_bytes,&checked)))
+        (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,zero_bytes,&checked)))
         return MF_BACKEND_INVALID_ARGUMENT;
     const bool graph_async = mf_queue_is_graph_async();
     if (!graph_async && !mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
@@ -186,6 +364,15 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
         else { row_groups = (m + 15U) / 16U; name = "gemm_affine_u4_f32_m16"; }
+    } else if (is_i6b) {
+        static const char *const i6b_kernels[8] = {
+            "gemm_affine_i6b_f32_m1", "gemm_affine_i6b_f32_m2",
+            "gemm_affine_i6b_f32_m3", "gemm_affine_i6b_f32_m4",
+            "gemm_affine_i6b_f32_m5", "gemm_affine_i6b_f32_m6",
+            "gemm_affine_i6b_f32_m7", "gemm_affine_i6b_f32_m8"
+        };
+        if (m <= 8U) { row_groups = 1U; name = i6b_kernels[m - 1U]; }
+        else { row_groups = (m + 15U) / 16U; name = "gemm_affine_i6b_f32_m16"; }
     } else if (is_i6) {
         static const char *const i6_kernels[8] = {
             "gemm_affine_i6_f32_m1", "gemm_affine_i6_f32_m2",

@@ -55,6 +55,21 @@ bool mf_decode_affine_q6k(const void *src,int8_t *q,float *s,float *o,uint32_t k
     }
     return true;
 }
+static bool mf_decode_affine_q6k_block256(const void *src,int8_t *q,int8_t *sub_s,uint16_t *super_d,uint32_t k) {
+    if (!src || !q || !sub_s || !super_d || !k || k%256) return false;
+    const block_q6_K *b=src;
+    for (uint32_t i=0;i<k/256;++i) {
+        memcpy(&super_d[i], &b[i].d, sizeof(uint16_t));
+        memcpy(&sub_s[i*16], b[i].scales, 16);
+        for (unsigned h=0;h<2;++h) for (unsigned j=0;j<32;++j)
+            for (unsigned part=0;part<4;++part) {
+                const unsigned low=b[i].ql[h*64+(part%2)*32+j]>>(part>=2?4:0);
+                const unsigned high=(b[i].qh[h*32+j]>>(part*2))&3;
+                q[i*256+h*128+part*32+j]=(int)((low&15)|(high<<4))-32;
+            }
+    }
+    return true;
+}
 typedef struct { const void *data; enum ggml_type type; uint32_t quant_flags, group_size; mf_compute_affine_weight weight; } entry;
 static entry cache[16];
 static unsigned count;
@@ -87,8 +102,9 @@ static entry *get_weight_entry(const struct ggml_tensor *t) {
             qflags = MF_GEMM_QUANT_U4_AFFINE_GROUP32;
             gsize = 32U;
         } else if (t->type==GGML_TYPE_Q6_K) {
-            packed = mf_compute_pack_affine_i6(t->data,t->nb[1],t->ne[0],t->ne[1],decode,&cache[count].weight);
-            qflags = MF_GEMM_QUANT_I6_AFFINE_GROUP16;
+            packed = mf_compute_pack_affine_i6_block256(t->data,t->nb[1],t->ne[0],t->ne[1],
+                                                        mf_decode_affine_q6k_block256,&cache[count].weight);
+            qflags = MF_GEMM_QUANT_I6_BLOCK256_GROUP16;
             gsize = 16U;
         }
     } else {

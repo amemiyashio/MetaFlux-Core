@@ -23,6 +23,7 @@ enum {
   MF_OPK_GLU_F32,
   MF_OPK_GLU_F16_OUT,
   MF_OPK_ATTN_GQA128,
+  MF_OPK_ATTN_GQA128_WMMA,
   MF_OPK_ATTN_GQA128_SPLIT,
   MF_OPK_ATTN_GQA128_COMBINE,
   MF_OPK_ATTN_F32,
@@ -187,6 +188,23 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       (request->kv_st_k & 7U) == 0U && (request->kv_st_g & 7U) == 0U;
   if (gqa_eligible) {
     const uint32_t group = request->n_head / request->n_head_kv;
+    static int attn_wmma_cached = -1;
+    if (attn_wmma_cached < 0) {
+      const char *wmma_env = getenv("MF_METAFLUX_ATTN_WMMA");
+      attn_wmma_cached = (!wmma_env || strcmp(wmma_env, "0") != 0) ? 1 : 0;
+    }
+    if (attn_wmma_cached != 0 && request->n_q >= 32U) {
+      uint32_t wmma_lds = 0;
+      const uint64_t wmma_k = mf_ops_kernel(MF_OPK_ATTN_GQA128_WMMA, "flash_attn_f32_gqa128_wmma", &wmma_lds);
+      if (wmma_k) {
+        const uint32_t q_blocks = (request->n_q + 15U) >> 4;
+        const uint32_t h_pairs = (group + 1U) >> 1;
+        const uint32_t wmma_groups = q_blocks * request->n_head_kv * h_pairs;
+        if (!mf_queue_launch(wmma_k, request, sizeof(*request), wmma_groups * 256U,
+                             1, 1, 256, 1, 1, wmma_lds)) return false;
+        return mf_queue_is_graph_async() || mf_queue_flush();
+      }
+    }
     const uint32_t q_chunks = (group + 7U) >> 3;
     const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
     static int split_cached = -1;

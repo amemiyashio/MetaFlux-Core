@@ -327,7 +327,8 @@ static bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, in
 static bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int next_index,
                                               int n_nodes, int last_exec,
                                               const struct ggml_tensor * out_tensor,
-                                              const mf_use_table_t * uses) {
+                                              const mf_use_table_t * uses,
+                                              bool allow_m1) {
     if (!uses || !uses->valid || !out_tensor || !out_tensor->data || next_index > last_exec) {
         return false;
     }
@@ -336,7 +337,7 @@ static bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph,
         return false;
     }
     const int64_t m_rows = out_tensor->ne[1];
-    if (m_rows >= 32 && m_rows != 64 && (m_rows % 128) != 0) {
+    if (m_rows == 1 && !allow_m1) {
         return false;
     }
     if ((size_t)out_tensor->nb[0] != sizeof(float) ||
@@ -869,15 +870,18 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         fuse_mm_bias_cached = (!bias_env || strcmp(bias_env, "0") != 0) ? 1 : 0;
     }
     static int fuse_f16_cast_cached = -1;
+    static int fuse_f16_m1_blocked_cached = -1;
     if (fuse_f16_cast_cached < 0) {
         const char *f16_env = getenv("MF_METAFLUX_FUSE_F16_CAST");
         const char *audit_env = getenv("MF_GEMV_AUDIT");
         const char *m1_cast_env = getenv("MF_METAFLUX_W4_M1_FUSED_CAST");
         const bool audit_on = audit_env != NULL && atol(audit_env) > 0;
         const bool m1_cast_on = m1_cast_env != NULL && m1_cast_env[0] != '\0' && strcmp(m1_cast_env, "0") != 0;
-        fuse_f16_cast_cached = (!audit_on && !m1_cast_on && (!f16_env || strcmp(f16_env, "0") != 0)) ? 1 : 0;
+        fuse_f16_cast_cached = (!audit_on && (!f16_env || strcmp(f16_env, "0") != 0)) ? 1 : 0;
+        fuse_f16_m1_blocked_cached = m1_cast_on ? 1 : 0;
     }
     const bool f16_cast_enabled = fuse_f16_cast_cached != 0 && cast_enabled && mf_compute_weights_are_w4();
+    const bool f16_cast_allow_m1 = fuse_f16_m1_blocked_cached == 0;
     static _Thread_local mf_use_entry_t tls_use_entries[MF_GRAPH_USE_SLOTS];
     mf_use_table_t uses = {tls_use_entries, MF_GRAPH_USE_SLOTS - 1U, false};
     if (n_nodes > 0 && n_nodes <= (int)(MF_GRAPH_USE_SLOTS / 2U)) {
@@ -913,7 +917,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             }
             bool dispatched = false;
             if (f16_cast_enabled && i + 2 < last_exec &&
-                metaflux_sole_w4_matmul_consumers(cgraph, i + 3, n_nodes, last_exec, mul_node, &uses)) {
+                metaflux_sole_w4_matmul_consumers(cgraph, i + 3, n_nodes, last_exec, mul_node, &uses, f16_cast_allow_m1)) {
                 uint64_t f16_va = 0, src_va = 0;
                 const uint32_t m_rows = (uint32_t)mul_node->ne[1];
                 const uint32_t k_cols = (uint32_t)mul_node->ne[0];
@@ -954,7 +958,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             }
             bool dispatched = false;
             if (f16_cast_enabled && i + 1 < last_exec &&
-                metaflux_sole_w4_matmul_consumers(cgraph, i + 2, n_nodes, last_exec, mul_node, &uses)) {
+                metaflux_sole_w4_matmul_consumers(cgraph, i + 2, n_nodes, last_exec, mul_node, &uses, f16_cast_allow_m1)) {
                 uint64_t f16_va = 0, src_va = 0;
                 const uint32_t m_rows = (uint32_t)mul_node->ne[1];
                 const uint32_t k_cols = (uint32_t)mul_node->ne[0];
@@ -983,7 +987,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             }
         }
         if (f16_cast_enabled && node->op == GGML_OP_GLU && i < last_exec &&
-            metaflux_sole_w4_matmul_consumers(cgraph, i + 1, n_nodes, last_exec, node, &uses)) {
+            metaflux_sole_w4_matmul_consumers(cgraph, i + 1, n_nodes, last_exec, node, &uses, f16_cast_allow_m1)) {
             uint64_t f16_va = 0, src_va = 0;
             const uint32_t m_rows = (uint32_t)node->ne[1];
             const uint32_t k_cols = (uint32_t)node->ne[0];
