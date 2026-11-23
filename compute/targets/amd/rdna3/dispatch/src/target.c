@@ -55,6 +55,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
   switch (call->operation) {
     case MF_COMPUTE_GEMM:
       if (call->result_size!=sizeof(mf_compute_matmul_result)) return MF_BACKEND_INVALID_ARGUMENT;
+      if (call->argument_size==sizeof(mf_compute_matmul_residual_norm_request)) {
+        success=mf_compute_matmul_residual_norm(call->arguments,call->result);break;
+      }
       if (call->argument_size==sizeof(mf_compute_fused_matmul)) {
         const mf_compute_fused_matmul *args=call->arguments;
         success=mf_compute_matmul_fused(&args->request,call->result,args->input_version,args->bias_va);break;
@@ -87,6 +90,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
       success=mf_compute_binary(kind,call->arguments);break;
     }
     case MF_COMPUTE_ROPE:
+      if (call->argument_size==sizeof(mf_compute_rope_kv_request)) {
+        success=mf_compute_rope_kv(call->arguments);break;
+      }
       if (call->argument_size==sizeof(mf_compute_versioned_rope)) {
         const mf_compute_versioned_rope *args=call->arguments;
         success=mf_compute_rope_prepared(&args->request,args->input_version);break;

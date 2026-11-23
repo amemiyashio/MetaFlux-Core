@@ -26,6 +26,7 @@ void mf_compute_release_weight(mf_compute_weight *);
 bool mf_compute_matmul(const mf_compute_matmul_request *, mf_compute_matmul_result *);
 bool mf_compute_matmul_prepared(const mf_compute_matmul_request *, mf_compute_matmul_result *, uint64_t input_version);
 bool mf_compute_matmul_fused(const mf_compute_matmul_request *, mf_compute_matmul_result *, uint64_t input_version, uint64_t bias_va);
+bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_request *, mf_compute_matmul_result *);
 bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *, mf_compute_matmul_result *);
 const void *mf_compute_activation_scratch(size_t *capacity);
 uint64_t mf_compute_activation_scratch_va(void);
@@ -39,6 +40,7 @@ bool mf_compute_binary(mf_compute_binary_kind, const mf_compute_binary_request *
 bool mf_compute_glu_f16(const mf_compute_glu_f16_request *);
 bool mf_compute_rope(const mf_compute_rope_request *);
 bool mf_compute_rope_prepared(const mf_compute_rope_request *, uint64_t input_version);
+bool mf_compute_rope_kv(const mf_compute_rope_kv_request *);
 bool mf_compute_attention(const mf_compute_attention_request *);
 bool mf_compute_kv_rows(const mf_compute_kv_rows_request *);
 #ifdef __cplusplus

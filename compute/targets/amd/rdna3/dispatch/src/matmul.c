@@ -806,7 +806,7 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     const double started = mf_now();
 
     /* Mode A (Short Prefill 32 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
-     * Mode B (Medium batch M = 9..31, wide N >= 6144): single-pass 16x128 fused kernel. */
+     * Mode B (Medium batch M = 9..31, wide N >= 6144): single-pass dual-lds_b 16x128 fused kernel. */
     const bool use_wmma64 = out_f16 && m >= 32U && m <= 64U && k_ffn_64 != 0ULL;
     const bool use_wmma16 = out_f16 && !use_wmma64 && m >= 9U && m < 32U && (n / 128U) >= 48U && k_ffn_16 != 0ULL;
     if (use_wmma64 || use_wmma16) {
@@ -938,6 +938,146 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     g_saved_out_count = 0;
     g_partials_slot = 0;
     result->batched = false;
+    result->gpu_seconds = mf_now() - started;
+    return true;
+}
+
+bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_request *req,
+                                     mf_compute_matmul_result *result) {
+    if (!req || !result || !req->request.weight || !req->request.m ||
+        !req->request.activation_va || !req->residual_in || !req->residual_out ||
+        !isfinite(req->eps) || req->eps < 0.0f) return false;
+    const bool graph_async = mf_queue_is_graph_async();
+    if (!graph_async) return false;
+    const mf_compute_weight *weight = req->request.weight;
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation || weight->generation != generation || !weight->w4) return false;
+    const uint32_t k = weight->k, n = weight->n, m = req->request.m;
+    const bool out_f16 = req->output_f16 != 0U;
+    if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 4096U || (n & 3U) != 0U ||
+        m >= 32U || m > (UINT32_MAX - 1023U) / k ||
+        !weight->packed_va || !weight->scales_va || (!out_f16 && !req->norm_out)) return false;
+    if (((req->residual_in | req->residual_out | req->gamma | (out_f16 ? 0ULL : req->norm_out)) & 15ULL) != 0ULL)
+        return false;
+    memset(result, 0, sizeof(*result));
+    bind_scratch_generation(generation);
+
+    static _Thread_local uint64_t mrn_kgen;
+    static _Thread_local uint64_t k_red_rn_f16, k_red_rn_f32;
+    static _Thread_local uint32_t lds_red_rn_f16, lds_red_rn_f32;
+    if (mrn_kgen != generation) {
+        mrn_kgen = generation;
+        k_red_rn_f16 = mf_kfd_bridge_get_kernel_object("split_k_reduce_residual_rmsnorm_f16");
+        lds_red_rn_f16 = k_red_rn_f16 ? mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce_residual_rmsnorm_f16") : 0U;
+        k_red_rn_f32 = mf_kfd_bridge_get_kernel_object("split_k_reduce_residual_rmsnorm_f32");
+        lds_red_rn_f32 = k_red_rn_f32 ? mf_kfd_bridge_get_kernel_group_segment_size("split_k_reduce_residual_rmsnorm_f32") : 0U;
+    }
+    const uint64_t red_kernel = out_f16 ? k_red_rn_f16 : k_red_rn_f32;
+    const uint32_t red_lds = out_f16 ? lds_red_rn_f16 : lds_red_rn_f32;
+    if (!red_kernel) return false;
+
+    static int wmma16_env_cached = -1;
+    if (wmma16_env_cached < 0) {
+        const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
+        wmma16_env_cached = !w16 ? 1 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m8") == 0 ? 2 : 1));
+    }
+    const bool wmma16 = (wmma16_env_cached == 1 && m >= 9U) || (wmma16_env_cached == 2 && m >= 8U);
+    const bool shared_rows = m > 1U && !wmma16;
+    const bool down = (n == 3584U && k == 18944U);
+    const bool small_ffn = (n == 1536U && k == 8960U);
+    const bool attention_projection = (k == 3584U && n == 3584U) || (k == 1536U && n == 1536U);
+    const bool wide_shape = (m >= 5U && m <= 7U) || ((m == 8U || m == 16U) && (down || small_ffn || attention_projection));
+    static int wide_env_cached = -1;
+    if (wide_env_cached < 0) {
+        const char *wm = getenv("MF_METAFLUX_W4_ROWS8");
+        wide_env_cached = !wm ? 0 : (strcmp(wm, "1") == 0 ? 1 : (strcmp(wm, "m16") == 0 ? 2 : 0));
+    }
+    const bool wide_rows = shared_rows && wide_shape && (wide_env_cached == 1 || (m == 16U && wide_env_cached == 2));
+    const uint32_t m1_split = mf_choose_split_k(n, k);
+    const bool lds_cast_fits = (k + m1_split - 1U) / m1_split <= 2368U;
+    static int fused_env_cached = -1;
+    if (fused_env_cached < 0) {
+        const char *fm = getenv("MF_METAFLUX_W4_M1_FUSED_CAST");
+        fused_env_cached = !fm ? 0 : (strcmp(fm, "1") == 0 ? 1 : (strcmp(fm, "down") == 0 ? 3 : 0));
+    }
+    const bool fused_cast = (m == 1U) && lds_cast_fits &&
+        (fused_env_cached == 1 || (down && fused_env_cached == 3));
+    const struct projection_plan *plan = prepare_projection(generation, m, n, k, true,
+                                                            shared_rows, false, wmma16, wide_rows, fused_cast,
+                                                            false, graph_async);
+    if (!plan || plan->split <= 1U) return false;
+    const uint32_t split_k = plan->split;
+    const size_t activation_bytes = (size_t)m * (size_t)k * sizeof(uint16_t);
+    const size_t out_f16_bytes = (size_t)m * (size_t)n * sizeof(uint16_t);
+    const size_t need_a_bytes = (out_f16 && out_f16_bytes > activation_bytes) ? out_f16_bytes : activation_bytes;
+    const size_t partials_bytes = ((size_t)split_k * (size_t)m * (size_t)n * sizeof(float) + 255ULL) & ~255ULL;
+    const bool same_input = req->input_version && req->input_version == g_saved_version &&
+                            generation == g_saved_generation &&
+                            req->request.activation_va == g_saved_source && m == g_saved_m && k == g_saved_k;
+    const bool reuse = g_saved_cast_valid && g_a_capacity >= need_a_bytes && same_input;
+    if (((!fused_cast || out_f16) && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, need_a_bytes)) ||
+        !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity, partials_bytes)) {
+        return false;
+    }
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    const double started = mf_now();
+    bool ok = true;
+    if (!fused_cast && !reuse) {
+        struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; } cast_args = {g_a_va, req->request.activation_va, m * k, 0};
+        const uint32_t cast_groups = (m * k + 1023U) / 1024U;
+        ok = mf_queue_enqueue_flags(plan->cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                                    1U, 1U, 256U, 1U, 1U, 0U, inter_flags);
+    }
+    if (ok && wmma16) {
+        struct {
+            uint64_t c, a, b, scales, bias;
+            uint32_t m, n, k, group, split, pad;
+        } args = {g_partials_va, g_a_va, weight->packed_va, weight->scales_va, 0ULL,
+                  m, n, k, MF_W_GROUP_SIZE, split_k, 0};
+        ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, inter_flags);
+    } else if (ok && shared_rows) {
+        struct {
+            uint64_t out, a, b, scales;
+            uint32_t n, k, split, group, m, pad;
+        } args = {g_partials_va, g_a_va, weight->packed_va, weight->scales_va,
+                  n, k, split_k, MF_W_GROUP_SIZE, m, 0};
+        ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, inter_flags);
+    } else if (ok) {
+        const uint64_t act = fused_cast ? req->request.activation_va : g_a_va;
+        struct mf_gemv_args args = {g_partials_va, act, weight->packed_va, weight->scales_va,
+                                    n, k, split_k, MF_W_GROUP_SIZE};
+        ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, inter_flags);
+    }
+    if (ok) {
+        struct {
+            uint64_t y_out, res_out, c_partial, res_in, gamma;
+            uint32_t m, n, split_k;
+            float eps;
+        } rargs = {
+            out_f16 ? g_a_va : req->norm_out, req->residual_out, g_partials_va,
+            req->residual_in, req->gamma, m, n, split_k, req->eps
+        };
+        ok = mf_queue_enqueue_flags(red_kernel, &rargs, sizeof(rargs), 256U, m, 1U,
+                                    256U, 1U, 1U, red_lds, inter_flags);
+    }
+    if (!ok) return false;
+    if (out_f16) {
+        g_saved_version = req->output_version;
+        g_saved_generation = generation;
+        g_saved_source = req->norm_out;
+        g_saved_m = m;
+        g_saved_k = n;
+        g_saved_cast_valid = (req->output_version != 0ULL);
+    } else {
+        g_saved_version = 0;
+        g_saved_cast_valid = false;
+    }
+    g_saved_out_count = 0;
+    g_partials_slot = 0;
+    result->batched = wmma16;
     result->gpu_seconds = mf_now() - started;
     return true;
 }

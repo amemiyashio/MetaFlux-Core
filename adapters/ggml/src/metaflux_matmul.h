@@ -27,6 +27,10 @@ bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor * node, uint64_t version,
 bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor * gate_node, struct ggml_tensor * up_node,
                                     struct ggml_tensor * glu_node, uint64_t in_version,
                                     uint64_t out_version, bool output_f16);
+bool mf_mul_mat_dispatch_residual_norm(struct ggml_tensor * mm_node, struct ggml_tensor * add_node,
+                                       struct ggml_tensor * norm_node, struct ggml_tensor * mul_node,
+                                       struct ggml_tensor * residual_in, struct ggml_tensor * gamma,
+                                       uint64_t in_version, uint64_t out_version, bool output_f16);
 
 /* Returns pointer and byte extent of the current activation scratch */
 const void * mf_activation_scratch_ptr(size_t * out_capacity);

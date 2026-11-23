@@ -42,6 +42,17 @@ typedef struct mf_compute_fused_matmul {
   uint64_t input_version;
   uint64_t bias_va;
 } mf_compute_fused_matmul;
+typedef struct mf_compute_matmul_residual_norm_request {
+  mf_compute_matmul_request request;
+  uint64_t input_version;
+  uint64_t residual_in;
+  uint64_t residual_out;
+  uint64_t gamma;
+  uint64_t norm_out;
+  uint64_t output_version;
+  float eps;
+  uint32_t output_f16;
+} mf_compute_matmul_residual_norm_request;
 typedef struct mf_compute_ffn_swiglu_request {
   const mf_compute_weight *gate_weight;
   const mf_compute_weight *up_weight;
@@ -99,6 +110,15 @@ typedef struct mf_compute_versioned_rope {
   mf_compute_rope_request request;
   uint64_t input_version;
 } mf_compute_versioned_rope;
+typedef struct mf_compute_rope_kv_request {
+  mf_compute_rope_request rope;
+  uint64_t input_version;
+  uint64_t kv_dst;
+  uint64_t kv_indices;
+  uint32_t kv_dst_rows;
+  uint32_t flags;
+  uint64_t kv_dst_stride;
+} mf_compute_rope_kv_request;
 typedef struct mf_compute_attention_request {
   uint64_t out, q, k, v, mask;
   uint32_t dv, n_kv, n_head, n_head_kv, n_q;

@@ -31,6 +31,7 @@ enum {
   MF_OPK_ROPE_TABLE,
   MF_OPK_ROPE_NEOX,
   MF_OPK_ROPE_NEOX_3D,
+  MF_OPK_ROPE_NEOX_KV_F16,
   MF_OPK_KV_ROWS_V4,
   MF_OPK_KV_ROWS,
   MF_OPK_COUNT
@@ -177,15 +178,19 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
     const char *gqa_env = getenv("MF_METAFLUX_ATTN_GQA");
     gqa_cached = (!gqa_env || strcmp(gqa_env, "0") != 0) ? 1 : 0;
   }
+  const bool out_f16 = (request->mask_pass & 2U) != 0U;
   const bool gqa_eligible = (gqa_cached != 0) &&
       request->dv == 128U &&
       (request->n_head % request->n_head_kv) == 0U &&
       (request->n_head / request->n_head_kv) >= 2U &&
-      (request->q & 15ULL) == 0ULL && (request->out & 15ULL) == 0ULL &&
+      (request->q & 15ULL) == 0ULL &&
+      ((request->out & (out_f16 ? 7ULL : 15ULL)) == 0ULL) &&
       (request->k & 15ULL) == 0ULL && (request->v & 15ULL) == 0ULL &&
       (request->q_st_t & 3U) == 0U && (request->q_st_h & 3U) == 0U &&
       (request->out_st_t & 3U) == 0U && (request->out_st_h & 3U) == 0U &&
+      (!out_f16 || (request->out_st_h == 128U && request->out_st_t == request->n_head * 128U)) &&
       (request->kv_st_k & 7U) == 0U && (request->kv_st_g & 7U) == 0U;
+  if (out_f16 && !gqa_eligible) return false;
   if (gqa_eligible) {
     const uint32_t group = request->n_head / request->n_head_kv;
     static int attn_wmma_cached = -1;
@@ -253,10 +258,10 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
         };
         struct {
           uint64_t out, split_out;
-          uint32_t n_q, n_head, num_splits, out_st_h, out_st_t;
+          uint32_t n_q, n_head, num_splits, out_st_h, out_st_t, out_f16;
         } cargs = {
           request->out, split_va, request->n_q, request->n_head, num_splits,
-          request->out_st_h, request->out_st_t
+          request->out_st_h, request->out_st_t, out_f16 ? 1U : 0U
         };
         const bool graph_async = mf_queue_is_graph_async();
         const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
@@ -296,9 +301,68 @@ bool mf_compute_rope(const mf_compute_rope_request *request) {
   return mf_compute_rope_prepared(request,0);
 }
 
+static _Thread_local uint64_t g_rope_saved_version;
+static _Thread_local mf_compute_rope_request g_rope_saved;
+static _Thread_local float *g_rope_table_cpu;
+static _Thread_local uint64_t g_rope_table_va;
+static _Thread_local size_t g_rope_table_capacity;
+static _Thread_local uint64_t g_rope_table_generation;
+
+static bool mf_rope_prepare_table(const mf_compute_rope_request *request, uint64_t version, bool *out_reused) {
+  const uint64_t generation = mf_kfd_bridge_generation();
+  if (!generation) return false;
+  if (g_rope_table_generation != generation) {
+    g_rope_table_cpu = NULL; g_rope_table_va = 0; g_rope_table_capacity = 0;
+    g_rope_table_generation = generation; g_rope_saved_version = 0;
+  }
+  const size_t needed = (size_t)request->n_tokens * request->n_dims * sizeof(float);
+  if (!g_rope_table_cpu || g_rope_table_capacity < needed) {
+    g_rope_saved_version = 0;
+    if (g_rope_table_cpu) {
+      if (!mf_queue_flush()) return false;
+      (void)mf_kfd_bridge_free(g_rope_table_cpu, g_rope_table_capacity);
+      g_rope_table_cpu = NULL; g_rope_table_capacity = 0;
+    }
+    size_t bytes = needed;
+    const size_t minimum = 512U * 128U * sizeof(float);
+    if (bytes < minimum) bytes = minimum;
+    if (mf_kfd_bridge_alloc(bytes, (void **)&g_rope_table_cpu, &g_rope_table_va) != 0) return false;
+    g_rope_table_capacity = bytes;
+  }
+  const uint32_t pairs = request->n_dims / 2U;
+  const bool reuse = version && version == g_rope_saved_version && request->positions_va &&
+      request->positions_va == g_rope_saved.positions_va && request->n_tokens == g_rope_saved.n_tokens &&
+      request->n_dims == g_rope_saved.n_dims && !memcmp(&request->freq_base, &g_rope_saved.freq_base, sizeof(float)) &&
+      !memcmp(&request->freq_scale, &g_rope_saved.freq_scale, sizeof(float)) &&
+      !memcmp(&request->attn_factor, &g_rope_saved.attn_factor, sizeof(float));
+  if (!reuse) g_rope_saved_version = 0;
+  if (!reuse && request->positions_va) {
+    struct { uint64_t table, positions; uint32_t tokens, dims; float base, scale, factor; uint32_t pad; }
+      table_args = {g_rope_table_va, request->positions_va, request->n_tokens, request->n_dims,
+        request->freq_base, request->freq_scale, request->attn_factor, 0};
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    const uint64_t table_kernel = mf_ops_kernel(MF_OPK_ROPE_TABLE, "rope_table_f32", NULL);
+    if (!table_kernel || !mf_queue_enqueue_flags(table_kernel, &table_args, sizeof(table_args),
+        ((pairs + 63U) / 64U) * 64U, request->n_tokens, 1, 64, 1, 1, 0, inter_flags)) return false;
+    if (version) { g_rope_saved = *request; g_rope_saved_version = version; }
+  } else if (!reuse) {
+    if (!mf_queue_flush()) return false;
+    const float theta_scale = powf(request->freq_base, -2.0f / (float)request->n_dims);
+    for (uint32_t token = 0; token < request->n_tokens; ++token) {
+      float theta = (float)request->positions[token];
+      for (uint32_t j = 0; j < pairs; ++j) {
+        const float theta_interp = request->freq_scale * theta;
+        g_rope_table_cpu[(size_t)token * request->n_dims + 2U * j] = cosf(theta_interp) * request->attn_factor;
+        g_rope_table_cpu[(size_t)token * request->n_dims + 2U * j + 1U] = sinf(theta_interp) * request->attn_factor;
+        theta *= theta_scale;
+      }
+    }
+  }
+  if (out_reused) *out_reused = reuse;
+  return true;
+}
+
 bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t version) {
-  static _Thread_local uint64_t saved_version;
-  static _Thread_local mf_compute_rope_request saved;
   if (!request || !request->dst || !request->src || !request->positions ||
       !request->rows || !request->n_dims || request->n_dims%2U || !request->n_tokens ||
       !request->head_dim || request->n_dims>request->head_dim || !request->n_head ||
@@ -306,67 +370,19 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
       !isfinite(request->freq_scale) || !isfinite(request->attn_factor)) return false;
   const bool graph_async = mf_queue_is_graph_async();
   if (!graph_async && !mf_queue_flush()) return false;
-  const uint64_t kernel=mf_ops_kernel(MF_OPK_ROPE_NEOX,"rope_neox_f32",NULL);
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_ROPE_NEOX, "rope_neox_f32", NULL);
   if (!kernel) return false;
-  static _Thread_local float *table_cpu;
-  static _Thread_local uint64_t table_va;
-  static _Thread_local size_t table_capacity;
-  static _Thread_local uint64_t table_generation;
-  const uint64_t generation=mf_kfd_bridge_generation();
-  if (!generation) return false;
-  if (table_generation!=generation) { table_cpu=NULL; table_va=0; table_capacity=0; table_generation=generation; saved_version=0; }
-  const size_t needed=(size_t)request->n_tokens*request->n_dims*sizeof(float);
-  if (!table_cpu || table_capacity<needed) {
-    saved_version=0;
-    if (table_cpu) {
-      if (!mf_queue_flush()) return false;
-      (void)mf_kfd_bridge_free(table_cpu,table_capacity);
-      table_cpu=NULL; table_capacity=0;
-    }
-    size_t bytes=needed;
-    const size_t minimum=512U*128U*sizeof(float);
-    if (bytes<minimum) bytes=minimum;
-    if (mf_kfd_bridge_alloc(bytes,(void **)&table_cpu,&table_va)!=0) return false;
-    table_capacity=bytes;
-  }
-  const uint32_t pairs=request->n_dims/2U;
-  const bool reuse=version && version==saved_version && request->positions_va &&
-      request->positions_va==saved.positions_va && request->n_tokens==saved.n_tokens &&
-      request->n_dims==saved.n_dims && !memcmp(&request->freq_base,&saved.freq_base,sizeof(float)) &&
-      !memcmp(&request->freq_scale,&saved.freq_scale,sizeof(float)) &&
-      !memcmp(&request->attn_factor,&saved.attn_factor,sizeof(float));
-  if (!reuse) saved_version=0;
-  if (!reuse && request->positions_va) {
-    struct { uint64_t table,positions;uint32_t tokens,dims;float base,scale,factor;uint32_t pad; }
-      table_args={table_va,request->positions_va,request->n_tokens,request->n_dims,
-        request->freq_base,request->freq_scale,request->attn_factor,0};
-    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
-    const uint64_t table_kernel=mf_ops_kernel(MF_OPK_ROPE_TABLE,"rope_table_f32",NULL);
-    if (!table_kernel || !mf_queue_enqueue_flags(table_kernel,&table_args,sizeof(table_args),
-        ((pairs+63U)/64U)*64U,request->n_tokens,1,64,1,1,0,inter_flags)) return false;
-    if (version) { saved=*request; saved_version=version; }
-  } else if (!reuse) {
-    if (!mf_queue_flush()) return false;
-    const float theta_scale=powf(request->freq_base,-2.0f/(float)request->n_dims);
-    for (uint32_t token=0;token<request->n_tokens;++token) {
-      float theta=(float)request->positions[token];
-      for (uint32_t j=0;j<pairs;++j) {
-        const float theta_interp=request->freq_scale*theta;
-        table_cpu[(size_t)token*request->n_dims+2U*j]=cosf(theta_interp)*request->attn_factor;
-        table_cpu[(size_t)token*request->n_dims+2U*j+1U]=sinf(theta_interp)*request->attn_factor;
-        theta*=theta_scale;
-      }
-    }
-  }
+  if (!mf_rope_prepare_table(request, version, NULL)) return false;
+  const uint32_t pairs = request->n_dims / 2U;
   const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
   bool ok = false;
   if (request->rows == request->n_tokens * request->n_head) {
-    const uint64_t kernel3d = mf_ops_kernel(MF_OPK_ROPE_NEOX_3D,"rope_neox_f32_3d",NULL);
+    const uint64_t kernel3d = mf_ops_kernel(MF_OPK_ROPE_NEOX_3D, "rope_neox_f32_3d", NULL);
     if (kernel3d) {
       struct {
         uint64_t dst, src, table;
         uint32_t n_tokens, n_head, head_dim, n_dims;
-      } args3d = {request->dst, request->src, table_va,
+      } args3d = {request->dst, request->src, g_rope_table_va,
                   request->n_tokens, request->n_head, request->head_dim, request->n_dims};
       ok = mf_queue_enqueue_flags(kernel3d, &args3d, sizeof(args3d),
                                   ((pairs + 63U) / 64U) * 64U, request->n_head, request->n_tokens,
@@ -375,30 +391,78 @@ bool mf_compute_rope_prepared(const mf_compute_rope_request *request, uint64_t v
   }
   if (!ok) {
     struct {
-      uint64_t dst,src,table;
-      uint32_t rows,n_head,head_dim,n_dims;
-    } args={request->dst,request->src,table_va,request->rows,request->n_head,request->head_dim,request->n_dims};
-    const uint32_t work=request->rows*pairs;
-    ok = mf_queue_enqueue_flags(kernel,&args,sizeof(args),((work+255U)/256U)*256U,1,1,256,1,1,0,tail_flags);
+      uint64_t dst, src, table;
+      uint32_t rows, n_head, head_dim, n_dims;
+    } args = {request->dst, request->src, g_rope_table_va, request->rows, request->n_head, request->head_dim, request->n_dims};
+    const uint32_t work = request->rows * pairs;
+    ok = mf_queue_enqueue_flags(kernel, &args, sizeof(args), ((work + 255U) / 256U) * 256U, 1, 1, 256, 1, 1, 0, tail_flags);
   }
   const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
-  if (!ok || !drained) { saved_version = 0; return false; }
+  if (!ok || !drained) { g_rope_saved_version = 0; return false; }
   return true;
 }
+
+bool mf_compute_rope_kv(const mf_compute_rope_kv_request *req) {
+  if (!req || !req->kv_dst || !req->kv_indices || !req->kv_dst_rows ||
+      req->kv_dst_stride < (uint64_t)req->rope.n_head * req->rope.head_dim * 2U) return false;
+  const mf_compute_rope_request *request = &req->rope;
+  if (!request->src || !request->positions || !request->rows || !request->n_dims ||
+      request->n_dims % 2U || !request->n_tokens || !request->head_dim ||
+      request->n_dims != request->head_dim || !request->n_head ||
+      request->rows != request->n_tokens * request->n_head ||
+      !isfinite(request->freq_base) || request->freq_base <= 0 ||
+      !isfinite(request->freq_scale) || !isfinite(request->attn_factor)) return false;
+  const bool graph_async = mf_queue_is_graph_async();
+  if (!graph_async && !mf_queue_flush()) return false;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_ROPE_NEOX_KV_F16, "rope_neox_f32_to_kv_f16", NULL);
+  if (!kernel) return false;
+  bool reused = false;
+  if (!mf_rope_prepare_table(request, req->input_version, &reused)) return false;
+  const uint32_t pairs = request->n_dims / 2U;
+  const uint32_t nb_flag = (graph_async && reused && (req->flags & 1U)) ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+  const uint32_t tail_flags = (graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U) | nb_flag;
+  struct {
+    uint64_t dst_kv, src, table, indices;
+    uint32_t n_tokens, n_head, head_dim, n_dims, dst_rows, pad;
+    uint64_t dst_stride;
+  } args = {
+    req->kv_dst, request->src, g_rope_table_va, req->kv_indices,
+    request->n_tokens, request->n_head, request->head_dim, request->n_dims,
+    req->kv_dst_rows, 0U, req->kv_dst_stride
+  };
+  const bool ok = mf_queue_enqueue_flags(kernel, &args, sizeof(args),
+                                         ((pairs + 63U) / 64U) * 64U, request->n_head, request->n_tokens,
+                                         64, 1, 1, 0, tail_flags);
+  const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+  if (!ok || !drained) { g_rope_saved_version = 0; return false; }
+  return true;
+}
+
 bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
   if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||
       !r->dst_rows || r->rows>(UINT32_MAX-255U)/r->columns ||
       r->src_stride<(uint64_t)r->columns*4 || r->dst_stride<(uint64_t)r->columns*2) return false;
+  const bool graph_async = mf_queue_is_graph_async();
+  const bool no_barrier = graph_async && ((r->pad & 1U) != 0U);
+  const uint32_t flags = (graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U) |
+                         (no_barrier ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U);
   if ((r->columns & 3U) == 0U &&
       ((r->src | r->src_stride) & 15ULL) == 0ULL &&
       ((r->dst | r->dst_stride) & 7ULL) == 0ULL) {
     const uint64_t v4=mf_ops_kernel(MF_OPK_KV_ROWS_V4,"kv_set_rows_f32_f16_v4",NULL);
     if (v4) {
       const uint32_t cols4=r->columns>>2;
+      if (no_barrier) {
+        return mf_queue_enqueue_flags(v4,r,sizeof(*r),((cols4+255U)/256U)*256U,r->rows,1,256,1,1,0,flags);
+      }
       return mf_queue_launch(v4,r,sizeof(*r),((cols4+255U)/256U)*256U,r->rows,1,256,1,1,0);
     }
   }
   const uint64_t kernel=mf_ops_kernel(MF_OPK_KV_ROWS,"kv_set_rows_f32_f16",NULL);
-  return kernel && mf_queue_launch(kernel,r,sizeof(*r),
+  if (!kernel) return false;
+  if (no_barrier) {
+    return mf_queue_enqueue_flags(kernel,r,sizeof(*r),((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0,flags);
+  }
+  return mf_queue_launch(kernel,r,sizeof(*r),
     ((r->columns*r->rows+255U)/256U)*256U,1,1,256,1,1,0);
 }

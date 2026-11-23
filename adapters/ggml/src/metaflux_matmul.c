@@ -455,5 +455,37 @@ bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor *gate_node, struct ggml_t
     g_gpu_seconds += result.gpu_seconds;
     return true;
 }
+
+bool mf_mul_mat_dispatch_residual_norm(struct ggml_tensor *mm_node, struct ggml_tensor *add_node,
+                                       struct ggml_tensor *norm_node, struct ggml_tensor *mul_node,
+                                       struct ggml_tensor *residual_in, struct ggml_tensor *gamma,
+                                       uint64_t in_version, uint64_t out_version, bool output_f16) {
+    if (!mf_mul_mat_supported(mm_node) || !add_node || !norm_node || !mul_node || !residual_in || !gamma) return false;
+    if (mf_affine_weight_selected(mm_node->src[0])) return false;
+    mf_weight_t *weight = mf_weight_get(mm_node->src[0]);
+    if (!weight || !weight->math.w4) return false;
+    mf_compute_matmul_residual_norm_request req = {0};
+    req.request.weight = &weight->math;
+    req.request.m = (uint32_t)mm_node->src[1]->ne[1];
+    req.request.output_cpu = add_node->data;
+    req.request.output_row_stride = add_node->nb[1];
+    req.input_version = in_version;
+    req.output_version = out_version;
+    memcpy(&req.eps, &norm_node->op_params[0], sizeof(req.eps));
+    req.output_f16 = output_f16 ? 1U : 0U;
+    if (!mf_tensor_address(mm_node->src[1], &req.request.activation_va) ||
+        !mf_tensor_address(add_node, &req.request.output_va) ||
+        !mf_tensor_address(residual_in, &req.residual_in) ||
+        !mf_tensor_address(add_node, &req.residual_out) ||
+        !mf_tensor_address(gamma, &req.gamma) ||
+        !mf_tensor_address(mul_node, &req.norm_out)) {
+        return false;
+    }
+    mf_compute_matmul_result result;
+    if (!mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), &result, sizeof(result))) return false;
+    if (result.batched) ++g_prefill_dispatches; else ++g_decode_dispatches;
+    g_gpu_seconds += result.gpu_seconds;
+    return true;
+}
 const void *mf_activation_scratch_ptr(size_t *capacity) { return mf_compute_activation_scratch(capacity); }
 uint64_t mf_activation_scratch_va(void) { return mf_compute_activation_scratch_va(); }

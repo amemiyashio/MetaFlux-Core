@@ -18,5 +18,9 @@ bool mf_ops_supported(const struct ggml_tensor * node);
 bool mf_ops_dispatch(struct ggml_tensor * node);
 bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version);
 bool mf_ops_dispatch_glu_f16(struct ggml_tensor * node, uint64_t dst_f16_va);
+bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va);
+bool mf_ops_dispatch_rope_kv(struct ggml_tensor * rope_node, struct ggml_tensor * kv_node,
+                             uint64_t version, bool no_barrier);
+bool mf_ops_dispatch_kv_rows_flags(struct ggml_tensor * node, bool no_barrier);
 
 #endif /* METAFLUX_LLAMA_OPS_H */
