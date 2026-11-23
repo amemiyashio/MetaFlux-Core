@@ -459,9 +459,15 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
         else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
-            row_groups = (m + 15U) / 16U;
-            affine_wmma = true;
-            name = "gemm_affine_u4_wmma16";
+            if (m > 16U) {
+                row_groups = (m + 31U) / 32U;
+                affine_wmma = true;
+                name = "gemm_affine_u4_wmma32";
+            } else {
+                row_groups = (m + 15U) / 16U;
+                affine_wmma = true;
+                name = "gemm_affine_u4_wmma16";
+            }
         } else { row_groups = (m + 15U) / 16U; name = "gemm_affine_u4_f32_m16"; }
     } else if (is_i6b) {
         static const char *const i6b_kernels[8] = {
@@ -472,9 +478,15 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         };
         if (m <= 8U) { row_groups = 1U; name = i6b_kernels[m - 1U]; }
         else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
-            row_groups = (m + 15U) / 16U;
-            affine_wmma = true;
-            name = "gemm_affine_i6b_wmma16";
+            if (m > 16U) {
+                row_groups = (m + 31U) / 32U;
+                affine_wmma = true;
+                name = "gemm_affine_i6b_wmma32";
+            } else {
+                row_groups = (m + 15U) / 16U;
+                affine_wmma = true;
+                name = "gemm_affine_i6b_wmma16";
+            }
         } else { row_groups = (m + 15U) / 16U; name = "gemm_affine_i6b_f32_m16"; }
     } else if (is_i6) {
         static const char *const i6_kernels[8] = {

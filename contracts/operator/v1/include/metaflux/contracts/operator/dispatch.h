@@ -139,4 +139,9 @@ typedef struct mf_compute_get_rows_request {
   uint64_t src_stride,dst_stride;
   uint64_t reserved;
 } mf_compute_get_rows_request;
+/* Small dense F32 x F32 matmul C[m,n] = A[m,k] * B^T[n,k] (e.g. Hadamard rotation). */
+typedef struct mf_compute_dense_f32_matmul_request {
+  uint64_t c, a, b;
+  uint32_t m, n, k, pad;
+} mf_compute_dense_f32_matmul_request;
 #endif

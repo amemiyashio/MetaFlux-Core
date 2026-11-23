@@ -54,6 +54,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
   bool success=false;
   switch (call->operation) {
     case MF_COMPUTE_GEMM:
+      if (call->argument_size==sizeof(mf_compute_dense_f32_matmul_request) && call->result_size==0) {
+        success=mf_compute_dense_f32_matmul(call->arguments);break;
+      }
       if (call->result_size!=sizeof(mf_compute_matmul_result)) return MF_BACKEND_INVALID_ARGUMENT;
       if (call->argument_size==sizeof(mf_compute_matmul_residual_norm_request)) {
         success=mf_compute_matmul_residual_norm(call->arguments,call->result);break;

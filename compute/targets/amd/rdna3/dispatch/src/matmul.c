@@ -470,8 +470,9 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
     if (wmma16) {
+        const bool use_32 = (m > 16U);
         const uint32_t wg_x = n / MF_W_ROW_TILE;
-        const uint32_t wg_y = (m + 15U) / 16U;
+        const uint32_t wg_y = use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U);
         const uint32_t cu = mf_kfd_bridge_cu_count();
         plan.split = mf_choose_split_k(n, k);
         static int wmma16_split_cap = -1;
@@ -486,7 +487,7 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
             plan.split = cap;
         }
-        name = "gemm_wmma_w4a16_16x128_split_k";
+        name = use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k";
         plan.grid_x = wg_x * MF_W_GEMV_THREADS;
         plan.grid_y = wg_y;
         plan.grid_z = plan.split;
@@ -586,10 +587,10 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
         wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
-    /* Narrow 16x128 WMMA kernel handles M=8..31 in a single weight pass (M<=16)
+    /* Narrow 16x128 / 32x128 WMMA kernels handle M=8..32 in a single weight pass
      * with low VGPRs and split-K saturation; M=2..7 keep exact shared-row GEMV. */
-    const bool wmma16 = weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m < 32U) ||
-                                       (wmma16_env_cached == 2 && m >= 8U && m < 32U));
+    const bool wmma16 = weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
+                                       (wmma16_env_cached == 2 && m >= 8U && m <= 32U));
     const bool shared_rows = weight->w4 && m > 1U && m < 32U && !wmma16;
     // Full tiles retain their qualified shapes. Narrow tails share weights across all live rows.
     const bool gate_up = n == 18944U && k == 3584U;
@@ -847,12 +848,14 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     bind_scratch_generation(generation);
 
     static _Thread_local uint64_t ffn_kgen;
-    static _Thread_local uint64_t k_ffn_64, k_ffn_16, k_red_f16, k_red_f32, k_cast;
-    static _Thread_local uint32_t lds_ffn_64, lds_ffn_16;
+    static _Thread_local uint64_t k_ffn_64, k_ffn_32, k_ffn_16, k_red_f16, k_red_f32, k_cast;
+    static _Thread_local uint32_t lds_ffn_64, lds_ffn_32, lds_ffn_16;
     if (ffn_kgen != generation) {
         ffn_kgen = generation;
         k_ffn_64 = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16");
         lds_ffn_64 = k_ffn_64 ? mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16") : 0U;
+        k_ffn_32 = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16_32x128_gate_up_swiglu_f16");
+        lds_ffn_32 = k_ffn_32 ? mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w4a16_32x128_gate_up_swiglu_f16") : 0U;
         k_ffn_16 = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16_16x128_gate_up_swiglu_f16");
         lds_ffn_16 = k_ffn_16 ? mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w4a16_16x128_gate_up_swiglu_f16") : 0U;
         k_red_f16 = mf_kfd_bridge_get_kernel_object("split_k_reduce_swiglu_f16");
@@ -870,18 +873,20 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
     const double started = mf_now();
 
-    /* Mode A (Short Prefill 32 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
-     * Mode B (Medium batch M = 8..31, wide N >= 6144): single-pass dual-lds_b 16x128 fused kernel. */
+    /* Mode A (Short Prefill 33 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
+     * Mode B (Medium batch M = 8..32, wide N >= 6144): single-pass dual-lds_b 16x128 / 32x128 fused kernel. */
     static int ffn_wmma16_m8 = -1;
     if (ffn_wmma16_m8 < 0) {
         const char *e16 = getenv("MF_METAFLUX_FFN_WMMA16_M8");
         ffn_wmma16_m8 = (!e16 || strcmp(e16, "0") != 0) ? 1 : 0;
     }
-    const bool use_wmma64 = out_f16 && m >= 32U && m <= 64U && k_ffn_64 != 0ULL;
-    const bool use_wmma16 = out_f16 && !use_wmma64 &&
-                            m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m < 32U &&
+    const bool use_wmma64 = out_f16 && m > 32U && m <= 64U && k_ffn_64 != 0ULL;
+    const bool use_wmma32 = out_f16 && !use_wmma64 &&
+                            m > 16U && m <= 32U && (n / 128U) >= 48U && k_ffn_32 != 0ULL;
+    const bool use_wmma16 = out_f16 && !use_wmma64 && !use_wmma32 &&
+                            m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m <= 32U &&
                             (n / 128U) >= 48U && k_ffn_16 != 0ULL;
-    if (use_wmma64 || use_wmma16) {
+    if (use_wmma64 || use_wmma32 || use_wmma16) {
         if ((!reuse && (!k_cast || !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, activation_bytes))) ||
             !mf_ensure_scratch(&g_a_alt_cpu, &g_a_alt_va, &g_a_alt_capacity, out_f16_bytes)) {
             return false;
@@ -900,10 +905,12 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
             } fargs = {g_a_alt_va, g_a_va, wg->packed_va, wg->scales_va, wu->packed_va, wu->scales_va,
                        m, n, k, MF_W_GROUP_SIZE};
             const uint32_t gx = (n / 128U) * 256U;
-            const uint32_t gy = use_wmma64 ? ((m + 63U) / 64U) : ((m + 15U) / 16U);
-            ok = mf_queue_enqueue_flags(use_wmma64 ? k_ffn_64 : k_ffn_16, &fargs, sizeof(fargs),
-                                        gx, gy, 1U, 256U, 1U, 1U,
-                                        use_wmma64 ? lds_ffn_64 : lds_ffn_16, inter_flags);
+            const uint32_t gy = use_wmma64 ? ((m + 63U) / 64U)
+                              : (use_wmma32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
+            const uint64_t fk = use_wmma64 ? k_ffn_64 : (use_wmma32 ? k_ffn_32 : k_ffn_16);
+            const uint32_t flds = use_wmma64 ? lds_ffn_64 : (use_wmma32 ? lds_ffn_32 : lds_ffn_16);
+            ok = mf_queue_enqueue_flags(fk, &fargs, sizeof(fargs),
+                                        gx, gy, 1U, 256U, 1U, 1U, flds, inter_flags);
         }
         if (!ok) return false;
         void *tmp_cpu = g_a_cpu; g_a_cpu = g_a_alt_cpu; g_a_alt_cpu = tmp_cpu;
@@ -1027,7 +1034,7 @@ bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_reque
     const uint32_t k = weight->k, n = weight->n, m = req->request.m;
     const bool out_f16 = req->output_f16 != 0U;
     if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 4096U || (n & 3U) != 0U ||
-        m >= 32U || m > (UINT32_MAX - 1023U) / k ||
+        m > 32U || m > (UINT32_MAX - 1023U) / k ||
         !weight->packed_va || !weight->scales_va || (!out_f16 && !req->norm_out)) return false;
     if (((req->residual_in | req->residual_out | req->gamma | (out_f16 ? 0ULL : req->norm_out)) & 15ULL) != 0ULL)
         return false;

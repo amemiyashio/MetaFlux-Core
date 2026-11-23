@@ -133,6 +133,136 @@ static bool empty_graph_parity(ggml_backend_t backend, ggml_backend_buffer_type_
     return ok;
 }
 
+static void mf_ref_quantize_q8_0(const float * src, uint8_t * dst, int n) {
+    for (int b = 0; b < n / 32; ++b) {
+        const float * x = src + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            float a = fabsf(x[i]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        _Float16 dh = (_Float16) d;
+        uint8_t * blk = dst + (size_t) b * 34U;
+        memcpy(blk, &dh, 2);
+        for (int i = 0; i < 32; ++i) {
+            int q = (int) lroundf(x[i] * id);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            ((int8_t *)(blk + 2))[i] = (int8_t) q;
+        }
+    }
+}
+
+static void mf_ref_dequantize_q8_0(const uint8_t * src, float * dst, int n) {
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t * blk = src + (size_t) b * 34U;
+        _Float16 dh;
+        memcpy(&dh, blk, 2);
+        const float d = (float) dh;
+        for (int i = 0; i < 32; ++i) {
+            dst[b * 32 + i] = (float) ((const int8_t *)(blk + 2))[i] * d;
+        }
+    }
+}
+
+static bool q8_0_kv_attention_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+                                     int nq, int nk, const char * label) {
+    const int d = 128, heads = 4, kv_heads = 2;
+    const float scale = 1.0f / sqrtf((float) d);
+    struct ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true};
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nq, heads);
+    struct ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, d, nk, kv_heads);
+    struct ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, d, nk, kv_heads);
+    struct ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nk, nq);
+    struct ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer || !ggml_backend_supports_op(backend, out)) {
+        printf("backend_parity: q8_0 attn (%s) UNSUPPORTED\n", label);
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        return false;
+    }
+
+    float * q_host = (float *) malloc((size_t) d * (size_t) nq * (size_t) heads * sizeof(float));
+    float * k_f32 = (float *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(float));
+    float * v_f32 = (float *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(float));
+    float * k_deq = (float *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(float));
+    float * v_deq = (float *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(float));
+    uint8_t * k_q8 = (uint8_t *) malloc(ggml_nbytes(k));
+    uint8_t * v_q8 = (uint8_t *) malloc(ggml_nbytes(v));
+    _Float16 * m_host = (_Float16 *) malloc((size_t) nk * (size_t) nq * sizeof(_Float16));
+    for (int i = 0; i < d * nq * heads; ++i) q_host[i] = pattern((uint32_t) i);
+    for (int i = 0; i < d * nk * kv_heads; ++i) {
+        k_f32[i] = 0.6f * sinf(0.19f * (float) i) - 0.1f;
+        v_f32[i] = 0.5f * cosf(0.23f * (float) i) + 0.15f;
+    }
+    mf_ref_quantize_q8_0(k_f32, k_q8, d * nk * kv_heads);
+    mf_ref_quantize_q8_0(v_f32, v_q8, d * nk * kv_heads);
+    mf_ref_dequantize_q8_0(k_q8, k_deq, d * nk * kv_heads);
+    mf_ref_dequantize_q8_0(v_q8, v_deq, d * nk * kv_heads);
+    for (int r = 0; r < nq; ++r) {
+        for (int c = 0; c < nk; ++c) {
+            m_host[r * nk + c] = (c <= (nk - nq + r)) ? (_Float16) 0.0f : (_Float16) (-INFINITY);
+        }
+    }
+    ggml_backend_tensor_set(q, q_host, 0, ggml_nbytes(q));
+    ggml_backend_tensor_set(k, k_q8, 0, ggml_nbytes(k));
+    ggml_backend_tensor_set(v, v_q8, 0, ggml_nbytes(v));
+    ggml_backend_tensor_set(mask, m_host, 0, ggml_nbytes(mask));
+
+    bool ok = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    float worst = 0.0f;
+    if (ok) {
+        const int group = heads / kv_heads;
+        for (int t = 0; t < nq && ok; ++t) {
+            for (int h = 0; h < heads && ok; ++h) {
+                const int kvh = h / group;
+                const float * qr = q_host + ((size_t) h * (size_t) nq + (size_t) t) * (size_t) d;
+                float m_max = -INFINITY;
+                for (int kv = 0; kv < nk; ++kv) {
+                    if ((float) m_host[t * nk + kv] == -INFINITY) continue;
+                    const float * kr = k_deq + ((size_t) kvh * (size_t) nk + (size_t) kv) * (size_t) d;
+                    float s = 0.0f;
+                    for (int i = 0; i < d; ++i) s += qr[i] * kr[i];
+                    s = s * scale + (float) m_host[t * nk + kv];
+                    if (s > m_max) m_max = s;
+                }
+                float lsum = 0.0f;
+                float acc[128] = {0};
+                for (int kv = 0; kv < nk; ++kv) {
+                    if ((float) m_host[t * nk + kv] == -INFINITY) continue;
+                    const float * kr = k_deq + ((size_t) kvh * (size_t) nk + (size_t) kv) * (size_t) d;
+                    const float * vr = v_deq + ((size_t) kvh * (size_t) nk + (size_t) kv) * (size_t) d;
+                    float s = 0.0f;
+                    for (int i = 0; i < d; ++i) s += qr[i] * kr[i];
+                    const float p = expf(s * scale + (float) m_host[t * nk + kv] - m_max);
+                    lsum += p;
+                    for (int i = 0; i < d; ++i) acc[i] += p * vr[i];
+                }
+                float got_row[128];
+                ggml_backend_tensor_get(out, got_row, (size_t) t * out->nb[2] + (size_t) h * out->nb[1], sizeof(got_row));
+                for (int i = 0; i < d; ++i) {
+                    const float want = (lsum == 0.0f) ? 0.0f : (acc[i] / lsum);
+                    const float err = fabsf(got_row[i] - want);
+                    if (!isfinite(got_row[i]) || err > 2e-3f) ok = false;
+                    if (err > worst) worst = err;
+                }
+            }
+        }
+    }
+    printf("backend_parity: q8_0 attn (%s, nq=%d nk=%d) worst=%.4g %s\n",
+           label, nq, nk, (double) worst, ok ? "PASS" : "FAIL");
+    free(q_host); free(k_f32); free(v_f32); free(k_deq); free(v_deq); free(k_q8); free(v_q8); free(m_host);
+    ggml_backend_buffer_free(buffer); ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -259,6 +389,9 @@ int main(int argc, char ** argv) {
            (double) host_scale, (double) (fabsf(device_scale - host_scale) / host_scale));
     const int ok = worst_abs < 1e-5f && attention_mask_parity(backend, buft, 512) &&
                    attention_mask_parity(backend, buft, 2048) && attention_mask_parity(backend, buft, 2050) &&
+                   q8_0_kv_attention_parity(backend, buft, 8, 64, "gqa128") &&
+                   q8_0_kv_attention_parity(backend, buft, 1, 320, "split-kv") &&
+                   q8_0_kv_attention_parity(backend, buft, 32, 64, "wmma-prefill") &&
                    empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
