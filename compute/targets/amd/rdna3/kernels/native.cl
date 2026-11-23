@@ -2127,6 +2127,7 @@ void gemm_wmma_w4a16_core(
     const uint cur_col = block_col + sub_col;
     const uint b_xor = (sub_col & 2U) << 3;
 
+    const uint m_rem = (m > block_row) ? (m - block_row) : 0U;
     // Prefetch first K-tile's activations, weights, and scale into registers.
     short8 a_pref[2];
     #pragma unroll
@@ -2134,9 +2135,8 @@ void gemm_wmma_w4a16_core(
         const uint load_idx = tid + (uint)pass * 256U;
         const uint load_row = load_idx >> 2;
         const uint load_col = (load_idx & 3U) << 3;
-        const uint gr = block_row + load_row;
-        if (!tail_safe || gr < m) {
-            const ulong global_a_idx = (ulong)gr * (ulong)k + (ulong)load_col;
+        if (!tail_safe || load_row < m_rem) {
+            const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)load_col;
             a_pref[pass] = *(__global const short8*)(a + global_a_idx);
         } else {
             a_pref[pass] = (short8)(0);
@@ -2187,9 +2187,8 @@ void gemm_wmma_w4a16_core(
                 const uint load_idx = tid + (uint)pass * 256U;
                 const uint load_row = load_idx >> 2;
                 const uint load_col = (load_idx & 3U) << 3;
-                const uint gr = block_row + load_row;
-                if (!tail_safe || gr < m) {
-                    const ulong global_a_idx = (ulong)gr * (ulong)k + (ulong)(next_t * BK128 + load_col);
+                if (!tail_safe || load_row < m_rem) {
+                    const ulong global_a_idx = (ulong)(block_row + load_row) * (ulong)k + (ulong)(next_t * BK128 + load_col);
                     a_pref[pass] = *(__global const short8*)(a + global_a_idx);
                 } else {
                     a_pref[pass] = (short8)(0);
@@ -4532,16 +4531,40 @@ void flash_attn_f32_gqa128(
             const __local ushort *cur_k = lds_k[buf];
             const __local ushort *cur_v = lds_v[buf];
             float my_score = -INFINITY;
-            uint bits = cur_bits;
-            while (bits != 0U) {
-                const uint t = (uint)ctz(bits);
-                bits &= bits - 1U;
-                const uint2 kp = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
-                float dot = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp.x), 0.0f, false);
-                dot = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp.y), dot, false);
-                dot = mf_wave_sum_f32(dot);
-                if (lane == t) {
-                    my_score = dot * scale + cur_mv;
+            if (cur_bits == 0xFFFFU) {
+                #pragma unroll
+                for (uint t = 0U; t < 16U; t += 2U) {
+                    const uint2 kp0 = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
+                    const uint2 kp1 = *(__local const uint2 *)(&cur_k[(t + 1U) * 128U + lane * 4U]);
+                    float d0 = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp0.x), 0.0f, false);
+                    float d1 = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp1.x), 0.0f, false);
+                    d0 = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp0.y), d0, false);
+                    d1 = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp1.y), d1, false);
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0xB1, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0xB1, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x4E, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x4E, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x141, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x141, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x140, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x140, 0xF, 0xF, true));
+                    d0 += mf_swap_half16_f32(d0);
+                    d1 += mf_swap_half16_f32(d1);
+                    if (lane == t) my_score = d0 * scale + cur_mv;
+                    if (lane == t + 1U) my_score = d1 * scale + cur_mv;
+                }
+            } else {
+                uint bits = cur_bits;
+                while (bits != 0U) {
+                    const uint t = (uint)ctz(bits);
+                    bits &= bits - 1U;
+                    const uint2 kp = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
+                    float dot = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp.x), 0.0f, false);
+                    dot = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp.y), dot, false);
+                    dot = mf_wave_sum_f32(dot);
+                    if (lane == t) {
+                        my_score = dot * scale + cur_mv;
+                    }
                 }
             }
 
@@ -4557,16 +4580,34 @@ void flash_attn_f32_gqa128(
                 const float l_tile = mf_broadcast_lo16_f32(mf_half_wave_sum_f32(my_p), lane);
                 l_val += l_tile;
 
-                bits = cur_bits;
-                while (bits != 0U) {
-                    const uint t = (uint)ctz(bits);
-                    bits &= bits - 1U;
-                    const float p = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
-                    const ushort4 vh = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
-                    acc.x = fma(p, (float)as_half(vh.x), acc.x);
-                    acc.y = fma(p, (float)as_half(vh.y), acc.y);
-                    acc.z = fma(p, (float)as_half(vh.z), acc.z);
-                    acc.w = fma(p, (float)as_half(vh.w), acc.w);
+                if (cur_bits == 0xFFFFU) {
+                    #pragma unroll
+                    for (uint t = 0U; t < 16U; t += 2U) {
+                        const float p0 = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
+                        const float p1 = as_float(__builtin_amdgcn_ds_bpermute((t + 1U) << 2, as_int(my_p)));
+                        const ushort4 v0 = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
+                        const ushort4 v1 = *(__local const ushort4 *)(&cur_v[(t + 1U) * 128U + lane * 4U]);
+                        acc.x = fma(p0, (float)as_half(v0.x), acc.x);
+                        acc.y = fma(p0, (float)as_half(v0.y), acc.y);
+                        acc.z = fma(p0, (float)as_half(v0.z), acc.z);
+                        acc.w = fma(p0, (float)as_half(v0.w), acc.w);
+                        acc.x = fma(p1, (float)as_half(v1.x), acc.x);
+                        acc.y = fma(p1, (float)as_half(v1.y), acc.y);
+                        acc.z = fma(p1, (float)as_half(v1.z), acc.z);
+                        acc.w = fma(p1, (float)as_half(v1.w), acc.w);
+                    }
+                } else {
+                    uint bits = cur_bits;
+                    while (bits != 0U) {
+                        const uint t = (uint)ctz(bits);
+                        bits &= bits - 1U;
+                        const float p = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
+                        const ushort4 vh = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
+                        acc.x = fma(p, (float)as_half(vh.x), acc.x);
+                        acc.y = fma(p, (float)as_half(vh.y), acc.y);
+                        acc.z = fma(p, (float)as_half(vh.z), acc.z);
+                        acc.w = fma(p, (float)as_half(vh.w), acc.w);
+                    }
                 }
                 m_val = m_new;
             }
@@ -4983,16 +5024,40 @@ void flash_attn_f32_gqa128_split(
             const __local ushort *cur_k = lds_k[buf];
             const __local ushort *cur_v = lds_v[buf];
             float my_score = -INFINITY;
-            uint bits = cur_bits;
-            while (bits != 0U) {
-                const uint t = (uint)ctz(bits);
-                bits &= bits - 1U;
-                const uint2 kp = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
-                float dot = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp.x), 0.0f, false);
-                dot = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp.y), dot, false);
-                dot = mf_wave_sum_f32(dot);
-                if (lane == t) {
-                    my_score = dot * scale + cur_mv;
+            if (cur_bits == 0xFFFFU) {
+                #pragma unroll
+                for (uint t = 0U; t < 16U; t += 2U) {
+                    const uint2 kp0 = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
+                    const uint2 kp1 = *(__local const uint2 *)(&cur_k[(t + 1U) * 128U + lane * 4U]);
+                    float d0 = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp0.x), 0.0f, false);
+                    float d1 = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp1.x), 0.0f, false);
+                    d0 = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp0.y), d0, false);
+                    d1 = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp1.y), d1, false);
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0xB1, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0xB1, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x4E, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x4E, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x141, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x141, 0xF, 0xF, true));
+                    d0 += as_float(__builtin_amdgcn_mov_dpp(as_int(d0), 0x140, 0xF, 0xF, true));
+                    d1 += as_float(__builtin_amdgcn_mov_dpp(as_int(d1), 0x140, 0xF, 0xF, true));
+                    d0 += mf_swap_half16_f32(d0);
+                    d1 += mf_swap_half16_f32(d1);
+                    if (lane == t) my_score = d0 * scale + cur_mv;
+                    if (lane == t + 1U) my_score = d1 * scale + cur_mv;
+                }
+            } else {
+                uint bits = cur_bits;
+                while (bits != 0U) {
+                    const uint t = (uint)ctz(bits);
+                    bits &= bits - 1U;
+                    const uint2 kp = *(__local const uint2 *)(&cur_k[t * 128U + lane * 4U]);
+                    float dot = __builtin_amdgcn_fdot2(qh0, mf_u32_to_f16x2(kp.x), 0.0f, false);
+                    dot = __builtin_amdgcn_fdot2(qh1, mf_u32_to_f16x2(kp.y), dot, false);
+                    dot = mf_wave_sum_f32(dot);
+                    if (lane == t) {
+                        my_score = dot * scale + cur_mv;
+                    }
                 }
             }
 
@@ -5007,16 +5072,34 @@ void flash_attn_f32_gqa128_split(
                 const float l_tile = mf_broadcast_lo16_f32(mf_half_wave_sum_f32(my_p), lane);
                 l_val += l_tile;
 
-                bits = cur_bits;
-                while (bits != 0U) {
-                    const uint t = (uint)ctz(bits);
-                    bits &= bits - 1U;
-                    const float p = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
-                    const ushort4 vh = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
-                    acc.x = fma(p, (float)as_half(vh.x), acc.x);
-                    acc.y = fma(p, (float)as_half(vh.y), acc.y);
-                    acc.z = fma(p, (float)as_half(vh.z), acc.z);
-                    acc.w = fma(p, (float)as_half(vh.w), acc.w);
+                if (cur_bits == 0xFFFFU) {
+                    #pragma unroll
+                    for (uint t = 0U; t < 16U; t += 2U) {
+                        const float p0 = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
+                        const float p1 = as_float(__builtin_amdgcn_ds_bpermute((t + 1U) << 2, as_int(my_p)));
+                        const ushort4 v0 = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
+                        const ushort4 v1 = *(__local const ushort4 *)(&cur_v[(t + 1U) * 128U + lane * 4U]);
+                        acc.x = fma(p0, (float)as_half(v0.x), acc.x);
+                        acc.y = fma(p0, (float)as_half(v0.y), acc.y);
+                        acc.z = fma(p0, (float)as_half(v0.z), acc.z);
+                        acc.w = fma(p0, (float)as_half(v0.w), acc.w);
+                        acc.x = fma(p1, (float)as_half(v1.x), acc.x);
+                        acc.y = fma(p1, (float)as_half(v1.y), acc.y);
+                        acc.z = fma(p1, (float)as_half(v1.z), acc.z);
+                        acc.w = fma(p1, (float)as_half(v1.w), acc.w);
+                    }
+                } else {
+                    uint bits = cur_bits;
+                    while (bits != 0U) {
+                        const uint t = (uint)ctz(bits);
+                        bits &= bits - 1U;
+                        const float p = as_float(__builtin_amdgcn_ds_bpermute(t << 2, as_int(my_p)));
+                        const ushort4 vh = *(__local const ushort4 *)(&cur_v[t * 128U + lane * 4U]);
+                        acc.x = fma(p, (float)as_half(vh.x), acc.x);
+                        acc.y = fma(p, (float)as_half(vh.y), acc.y);
+                        acc.z = fma(p, (float)as_half(vh.z), acc.z);
+                        acc.w = fma(p, (float)as_half(vh.w), acc.w);
+                    }
                 }
                 m_val = m_new;
             }

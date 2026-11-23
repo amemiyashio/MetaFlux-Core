@@ -1186,6 +1186,60 @@ typedef struct OwnedAllocation {
 static OwnedAllocation s_owned[MAX_OWNED_ALLOCATIONS];
 static size_t s_owned_count;
 
+typedef struct {
+  char* base;
+  size_t bytes;
+} BridgeZeroSlice;
+
+static void* bridge_zero_worker(void* arg) {
+  BridgeZeroSlice* slice = (BridgeZeroSlice*)arg;
+  memset(slice->base, 0, slice->bytes);
+  return NULL;
+}
+
+static void bridge_parallel_zero(void* ptr, size_t bytes) {
+  enum { MAX_ZERO_THREADS = 8U };
+  const size_t min_parallel_bytes = 64ULL * 1024ULL * 1024ULL;
+  if (bytes < min_parallel_bytes) {
+    memset(ptr, 0, bytes);
+    return;
+  }
+  long online = sysconf(_SC_NPROCESSORS_ONLN);
+  uint32_t n_threads = (online > 1) ? (uint32_t)online : 1U;
+  if (n_threads > MAX_ZERO_THREADS) n_threads = MAX_ZERO_THREADS;
+  /* Align per-thread chunks to 2 MiB boundaries so THP page faults stay uncontended. */
+  const size_t chunk_align = 2ULL * 1024ULL * 1024ULL;
+  const size_t raw_chunk = (bytes + n_threads - 1U) / n_threads;
+  const size_t chunk = (raw_chunk + chunk_align - 1U) & ~(chunk_align - 1U);
+  BridgeZeroSlice slices[MAX_ZERO_THREADS];
+  pthread_t tids[MAX_ZERO_THREADS];
+  uint32_t active = 0U;
+  size_t off = 0;
+  for (uint32_t i = 0; i < n_threads && off < bytes; ++i) {
+    const size_t len = (off + chunk < bytes) ? chunk : (bytes - off);
+    slices[active].base = (char*)ptr + off;
+    slices[active].bytes = len;
+    off += len;
+    ++active;
+  }
+  if (active <= 1U) {
+    memset(ptr, 0, bytes);
+    return;
+  }
+  for (uint32_t i = 1U; i < active; ++i) {
+    if (pthread_create(&tids[i], NULL, bridge_zero_worker, &slices[i]) != 0) {
+      tids[i] = (pthread_t)0;
+      memset(slices[i].base, 0, slices[i].bytes);
+    }
+  }
+  memset(slices[0].base, 0, slices[0].bytes);
+  for (uint32_t i = 1U; i < active; ++i) {
+    if (tids[i]) {
+      (void)pthread_join(tids[i], NULL);
+    }
+  }
+}
+
 static int bridge_alloc_locked_ex(size_t bytes, int clear, void** out_cpu_ptr, uint64_t* out_gpu_va) {
   if (!__atomic_load_n(&s_kfd_active, __ATOMIC_ACQUIRE) || bytes == 0 || bytes > SIZE_MAX - 4095U ||
       s_owned_count == MAX_OWNED_ALLOCATIONS || out_cpu_ptr == NULL || out_gpu_va == NULL) {
@@ -1212,7 +1266,7 @@ static int bridge_alloc_locked_ex(size_t bytes, int clear, void** out_cpu_ptr, u
   }
 #endif
   if (clear) {
-    memset(cpu_ptr, 0, aligned_bytes);
+    bridge_parallel_zero(cpu_ptr, aligned_bytes);
   }
   void* locked_gpu_va = cpu_ptr;
   *out_cpu_ptr = cpu_ptr;

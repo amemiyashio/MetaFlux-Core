@@ -481,9 +481,9 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
         }
         const uint32_t wgs = wg_x * wg_y;
         uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
-                                            : ((cu * 8U + wgs - 1U) / (wgs ? wgs : 1U));
-        if (wmma16_split_cap == 0 && cap < 4U) cap = 4U;
-        if (cap >= 2U && wgs >= cu * 2U && plan.split > cap) {
+                                            : ((cu * 7U + wgs - 1U) / (wgs ? wgs : 1U));
+        if (wmma16_split_cap == 0 && cap < 3U) cap = 3U;
+        if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
             plan.split = cap;
         }
         name = "gemm_wmma_w4a16_16x128_split_k";
