@@ -431,5 +431,29 @@ bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor *node, uint64_t version,
         mf_compute_weights_are_w4(),request.m,weight->math.n,weight->math.k, bias != NULL ? 1 : 0);
     return true;
 }
+
+bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor *gate_node, struct ggml_tensor *up_node,
+                                    struct ggml_tensor *glu_node, uint64_t in_version,
+                                    uint64_t out_version, bool output_f16) {
+    if (!mf_mul_mat_supported(gate_node) || !mf_mul_mat_supported(up_node) || !glu_node) return false;
+    if (mf_affine_weight_selected(gate_node->src[0]) || mf_affine_weight_selected(up_node->src[0])) return false;
+    mf_weight_t *w_gate = mf_weight_get(gate_node->src[0]);
+    mf_weight_t *w_up = mf_weight_get(up_node->src[0]);
+    if (!w_gate || !w_up || !w_gate->math.w4 || !w_up->math.w4) return false;
+    mf_compute_ffn_swiglu_request request = {0};
+    request.gate_weight = &w_gate->math;
+    request.up_weight = &w_up->math;
+    request.m = (uint32_t)gate_node->src[1]->ne[1];
+    request.output_f16 = output_f16 ? 1U : 0U;
+    request.input_version = in_version;
+    request.output_version = out_version;
+    if (!mf_tensor_address(gate_node->src[1], &request.activation_va) ||
+        !mf_tensor_address(glu_node, &request.output_va)) return false;
+    mf_compute_matmul_result result;
+    if (!mf_adapter_compute(MF_COMPUTE_FFN, &request, sizeof(request), &result, sizeof(result))) return false;
+    if (result.batched) g_prefill_dispatches += 2; else g_decode_dispatches += 2;
+    g_gpu_seconds += result.gpu_seconds;
+    return true;
+}
 const void *mf_activation_scratch_ptr(size_t *capacity) { return mf_compute_activation_scratch(capacity); }
 uint64_t mf_activation_scratch_va(void) { return mf_compute_activation_scratch_va(); }

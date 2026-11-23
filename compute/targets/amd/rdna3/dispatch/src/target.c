@@ -99,6 +99,10 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
     case MF_COMPUTE_DIRECT_KV:
       if (call->argument_size!=sizeof(mf_compute_kv_rows_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_kv_rows(call->arguments);break;
+    case MF_COMPUTE_FFN:
+      if (call->argument_size!=sizeof(mf_compute_ffn_swiglu_request) ||
+          call->result_size!=sizeof(mf_compute_matmul_result)) return MF_BACKEND_INVALID_ARGUMENT;
+      success=mf_compute_ffn_swiglu(call->arguments,call->result);break;
     default: return MF_BACKEND_UNSUPPORTED;
   }
   return success ? MF_BACKEND_SUCCESS : MF_BACKEND_INTERNAL_ERROR;

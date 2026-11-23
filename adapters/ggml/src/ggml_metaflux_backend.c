@@ -486,6 +486,59 @@ static bool metaflux_can_fuse_matmul_bias(const struct ggml_cgraph * cgraph, int
     return true;
 }
 
+static bool metaflux_can_fuse_gate_up_swiglu(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                             const mf_use_table_t * uses,
+                                             struct ggml_tensor ** out_gate,
+                                             struct ggml_tensor ** out_up,
+                                             struct ggml_tensor ** out_glu) {
+    if (!uses || !uses->valid || index + 2 >= n_nodes) {
+        return false;
+    }
+    struct ggml_tensor * mm0 = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    struct ggml_tensor * mm1 = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 1);
+    struct ggml_tensor * glu = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 2);
+    if (!mm0 || !mm1 || !glu || ggml_is_empty(mm0) || ggml_is_empty(mm1) || ggml_is_empty(glu)) {
+        return false;
+    }
+    if (mm0->op != GGML_OP_MUL_MAT || mm1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (glu->op_params[0] != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0) {
+        return false;
+    }
+    if (mm0->src[1] == NULL || mm0->src[1] != mm1->src[1]) {
+        return false;
+    }
+    struct ggml_tensor * gate = NULL;
+    struct ggml_tensor * up = NULL;
+    if (glu->src[0] == mm0 && glu->src[1] == mm1) {
+        gate = mm0; up = mm1;
+    } else if (glu->src[0] == mm1 && glu->src[1] == mm0) {
+        gate = mm1; up = mm0;
+    } else {
+        return false;
+    }
+    if (mf_use_table_count(uses, gate) != 1U || mf_use_table_count(uses, up) != 1U) {
+        return false;
+    }
+    if (!mf_mul_mat_supported(gate) || !mf_mul_mat_supported(up) ||
+        mf_affine_weight_selected(gate->src[0]) || mf_affine_weight_selected(up->src[0])) {
+        return false;
+    }
+    if (gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] ||
+        glu->ne[0] != gate->ne[0] || glu->ne[1] != gate->ne[1] ||
+        glu->type != GGML_TYPE_F32 || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+        (size_t)glu->nb[0] != sizeof(float) ||
+        (size_t)glu->nb[1] != (size_t)glu->ne[0] * sizeof(float) ||
+        glu->data == NULL) {
+        return false;
+    }
+    *out_gate = gate;
+    *out_up = up;
+    *out_glu = glu;
+    return true;
+}
+
 static bool metaflux_dispatch_norm_fused_mul(struct ggml_tensor * norm, struct ggml_tensor * mul,
                                              struct ggml_tensor * gamma) {
     uint32_t rows = 0, hidden = 0;
@@ -999,6 +1052,41 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
                 const uint64_t v = input_version(&activation, node);
                 mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
                 last_gpu_node = node;
+                continue;
+            }
+        }
+        static int fuse_ffn_cached = -1;
+        if (fuse_ffn_cached < 0) {
+            const char *ffn_env = getenv("MF_METAFLUX_FUSE_FFN");
+            const char *audit_env = getenv("MF_GEMV_AUDIT");
+            const bool audit_on = audit_env != NULL && atol(audit_env) > 0;
+            fuse_ffn_cached = (!audit_on && (!ffn_env || strcmp(ffn_env, "0") != 0)) ? 1 : 0;
+        }
+        struct ggml_tensor * ffn_gate = NULL;
+        struct ggml_tensor * ffn_up = NULL;
+        struct ggml_tensor * ffn_glu = NULL;
+        if (fuse_ffn_cached != 0 && mf_compute_weights_are_w4() && i + 2 < last_exec &&
+            metaflux_can_fuse_gate_up_swiglu(cgraph, i, n_nodes, &uses, &ffn_gate, &ffn_up, &ffn_glu)) {
+            const bool ffn_out_f16 = f16_cast_enabled &&
+                metaflux_sole_w4_matmul_consumers(cgraph, i + 3, n_nodes, last_exec, ffn_glu, &uses, f16_cast_allow_m1);
+            const uint64_t in_v = cast_enabled ? input_version(&activation, ffn_gate->src[1]) : 0;
+            uint64_t out_v = 0;
+            if (ffn_out_f16) {
+                struct prepared_input next_act = {0};
+                out_v = input_version(&next_act, ffn_glu);
+            }
+            if (mf_mul_mat_dispatch_ffn_swiglu(ffn_gate, ffn_up, ffn_glu, in_v, out_v, ffn_out_f16)) {
+                retire_written_input(&positions, (uintptr_t) ffn_glu->data, ggml_nbytes(ffn_glu));
+                if (ffn_out_f16) {
+                    activation.tensor = ffn_glu;
+                    activation.address = (uintptr_t) ffn_glu->data;
+                    activation.bytes = ggml_nbytes(ffn_glu);
+                    activation.version = out_v;
+                } else {
+                    retire_written_input(&activation, (uintptr_t) ffn_glu->data, ggml_nbytes(ffn_glu));
+                }
+                last_gpu_node = ffn_glu;
+                i += 2;
                 continue;
             }
         }

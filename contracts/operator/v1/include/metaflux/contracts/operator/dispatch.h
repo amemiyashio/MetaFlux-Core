@@ -42,6 +42,16 @@ typedef struct mf_compute_fused_matmul {
   uint64_t input_version;
   uint64_t bias_va;
 } mf_compute_fused_matmul;
+typedef struct mf_compute_ffn_swiglu_request {
+  const mf_compute_weight *gate_weight;
+  const mf_compute_weight *up_weight;
+  uint32_t m;
+  uint32_t output_f16;
+  uint64_t activation_va;
+  uint64_t output_va;
+  uint64_t input_version;
+  uint64_t output_version;
+} mf_compute_ffn_swiglu_request;
 typedef struct mf_compute_matmul_result { bool batched; double gpu_seconds; } mf_compute_matmul_result;
 typedef struct mf_compute_norm_request {
   uint64_t y, x, gamma;

@@ -218,6 +218,9 @@ void mf_compute_release_weight(mf_compute_weight *weight) {
 static _Thread_local void * g_a_cpu;
 static _Thread_local uint64_t g_a_va;
 static _Thread_local size_t g_a_capacity;
+static _Thread_local void * g_a_alt_cpu;
+static _Thread_local uint64_t g_a_alt_va;
+static _Thread_local size_t g_a_alt_capacity;
 static _Thread_local void * g_c_cpu;
 static _Thread_local uint64_t g_c_va;
 static _Thread_local size_t g_c_capacity;
@@ -332,9 +335,9 @@ static void bind_scratch_generation(uint64_t generation) {
     if (scratch_generation==generation) return;
     /* Execution retains ownership through timeout/drain and frees an old
      * generation. Compute drops its stale views, never frees a new owner's VA. */
-    g_a_cpu=g_c_cpu=g_partials_cpu=NULL;
-    g_a_va=g_c_va=g_partials_va=0;
-    g_a_capacity=g_c_capacity=g_partials_capacity=0;
+    g_a_cpu=g_a_alt_cpu=g_c_cpu=g_partials_cpu=NULL;
+    g_a_va=g_a_alt_va=g_c_va=g_partials_va=0;
+    g_a_capacity=g_a_alt_capacity=g_c_capacity=g_partials_capacity=0;
     g_saved_version=0; g_saved_generation=0; g_saved_source=0;
     g_saved_m=0; g_saved_k=0; g_saved_cast_valid=false;
     g_saved_out_count=0; g_partials_slot=0;
@@ -587,10 +590,10 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     const bool need_post_bias = has_bias && !(weight->w4 && (batched || wmma16)) && (split_k == 1U);
     const size_t out_bytes = (size_t)m * n * sizeof(float);
     const size_t partials_bytes = ((size_t)split_k * n * m * sizeof(float) + 255ULL) & ~255ULL;
-    /* Reserve 2 alternating partial slices when small so sibling split-K matmuls can overlap
-     * with the preceding sibling's reduction without colliding in scratch. */
+    /* Reserve 3 rotating partial slices when small so Q/K/V sibling split-K matmuls
+     * can overlap without colliding in scratch. */
     const size_t partials_alloc = (split_k > 1U && partials_bytes <= (8ULL * 1024ULL * 1024ULL))
-        ? (partials_bytes * 2ULL) : partials_bytes;
+        ? (partials_bytes * 3ULL) : partials_bytes;
     /* Resolve kernels and allocate all resources before the first dispatch. */
     if ((!fused_cast && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity,
                                          activation_bytes)) ||
@@ -602,7 +605,7 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
                             g_saved_out_count > 0U &&
                             (reuse || fused_cast) &&
                             (direct_out || !(batched || shared_rows || wmma16)) &&
-                            (split_k == 1U || partials_bytes * 2ULL <= g_partials_capacity);
+                            (split_k == 1U || partials_bytes * 3ULL <= g_partials_capacity);
     if (sibling_disjoint) {
         for (uint32_t si = 0; si < g_saved_out_count; ++si) {
             if (!(request->output_va + out_bytes <= g_saved_out_va[si] ||
@@ -614,7 +617,7 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     }
     const uint32_t sibling_flag = sibling_disjoint ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
     if (sibling_disjoint && split_k > 1U) {
-        g_partials_slot ^= 1U;
+        g_partials_slot = (g_partials_slot + 1U) % 3U;
     } else {
         g_partials_slot = 0U;
     }
@@ -757,6 +760,184 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
     }
     result->batched = batched || wmma16;
     /* Historical field name: host elapsed time, including cast and final wait. */
+    result->gpu_seconds = mf_now() - started;
+    return true;
+}
+
+bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_compute_matmul_result *result) {
+    if (!request || !result || !request->gate_weight || !request->up_weight ||
+        !request->m || !request->activation_va || !request->output_va) return false;
+    const bool graph_async = mf_queue_is_graph_async();
+    if (!graph_async) return false;
+    const mf_compute_weight *wg = request->gate_weight;
+    const mf_compute_weight *wu = request->up_weight;
+    const uint64_t generation = mf_kfd_bridge_generation();
+    if (!generation || wg->generation != generation || wu->generation != generation ||
+        !wg->w4 || !wu->w4 || wg->k != wu->k || wg->n != wu->n) return false;
+    const uint32_t m = request->m, n = wg->n, k = wg->k;
+    if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 262144U ||
+        m > UINT32_MAX - MF_W_ROW_TILE || m > (UINT32_MAX - 1023U) / k ||
+        !wg->packed_va || !wg->scales_va || !wu->packed_va || !wu->scales_va) return false;
+    memset(result, 0, sizeof(*result));
+    bind_scratch_generation(generation);
+
+    static _Thread_local uint64_t ffn_kgen;
+    static _Thread_local uint64_t k_ffn_64, k_ffn_16, k_red_f16, k_red_f32, k_cast;
+    static _Thread_local uint32_t lds_ffn_64, lds_ffn_16;
+    if (ffn_kgen != generation) {
+        ffn_kgen = generation;
+        k_ffn_64 = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16");
+        lds_ffn_64 = k_ffn_64 ? mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16") : 0U;
+        k_ffn_16 = mf_kfd_bridge_get_kernel_object("gemm_wmma_w4a16_16x128_gate_up_swiglu_f16");
+        lds_ffn_16 = k_ffn_16 ? mf_kfd_bridge_get_kernel_group_segment_size("gemm_wmma_w4a16_16x128_gate_up_swiglu_f16") : 0U;
+        k_red_f16 = mf_kfd_bridge_get_kernel_object("split_k_reduce_swiglu_f16");
+        k_red_f32 = mf_kfd_bridge_get_kernel_object("split_k_reduce_swiglu_f32");
+        k_cast = mf_kfd_bridge_get_kernel_object("cast_f32_to_f16");
+    }
+
+    const bool out_f16 = request->output_f16 != 0U;
+    const size_t activation_bytes = (size_t)m * (size_t)k * sizeof(uint16_t);
+    const size_t out_f16_bytes = (size_t)m * (size_t)n * sizeof(uint16_t);
+    const bool same_input = request->input_version && request->input_version == g_saved_version &&
+                            generation == g_saved_generation &&
+                            request->activation_va == g_saved_source && m == g_saved_m && k == g_saved_k;
+    const bool reuse = g_saved_cast_valid && g_a_capacity >= activation_bytes && same_input;
+    const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+    const double started = mf_now();
+
+    /* Mode A (Short Prefill 32 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
+     * Mode B (Medium batch M = 9..31, wide N >= 6144): single-pass 16x128 fused kernel. */
+    const bool use_wmma64 = out_f16 && m >= 32U && m <= 64U && k_ffn_64 != 0ULL;
+    const bool use_wmma16 = out_f16 && !use_wmma64 && m >= 9U && m < 32U && (n / 128U) >= 48U && k_ffn_16 != 0ULL;
+    if (use_wmma64 || use_wmma16) {
+        if ((!reuse && (!k_cast || !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, activation_bytes))) ||
+            !mf_ensure_scratch(&g_a_alt_cpu, &g_a_alt_va, &g_a_alt_capacity, out_f16_bytes)) {
+            return false;
+        }
+        bool ok = true;
+        if (!reuse) {
+            struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; } cast_args = {g_a_va, request->activation_va, m * k, 0};
+            const uint32_t cast_groups = (m * k + 1023U) / 1024U;
+            ok = mf_queue_enqueue_flags(k_cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                                        1U, 1U, 256U, 1U, 1U, 0U, inter_flags);
+        }
+        if (ok) {
+            struct {
+                uint64_t c_f16, a, b_gate, s_gate, b_up, s_up;
+                uint32_t m, n, k, group;
+            } fargs = {g_a_alt_va, g_a_va, wg->packed_va, wg->scales_va, wu->packed_va, wu->scales_va,
+                       m, n, k, MF_W_GROUP_SIZE};
+            const uint32_t gx = (n / 128U) * 256U;
+            const uint32_t gy = use_wmma64 ? ((m + 63U) / 64U) : ((m + 15U) / 16U);
+            ok = mf_queue_enqueue_flags(use_wmma64 ? k_ffn_64 : k_ffn_16, &fargs, sizeof(fargs),
+                                        gx, gy, 1U, 256U, 1U, 1U,
+                                        use_wmma64 ? lds_ffn_64 : lds_ffn_16, inter_flags);
+        }
+        if (!ok) return false;
+        void *tmp_cpu = g_a_cpu; g_a_cpu = g_a_alt_cpu; g_a_alt_cpu = tmp_cpu;
+        uint64_t tmp_va = g_a_va; g_a_va = g_a_alt_va; g_a_alt_va = tmp_va;
+        size_t tmp_cap = g_a_capacity; g_a_capacity = g_a_alt_capacity; g_a_alt_capacity = tmp_cap;
+        g_saved_version = request->output_version;
+        g_saved_generation = generation;
+        g_saved_source = request->output_va;
+        g_saved_m = m;
+        g_saved_k = n;
+        g_saved_cast_valid = (request->output_version != 0ULL);
+        g_saved_out_count = 0;
+        g_partials_slot = 0;
+        result->batched = true;
+        result->gpu_seconds = mf_now() - started;
+        return true;
+    }
+
+    /* Mode C (Small batch M = 1..8): concurrent Gate + Up split-K GEMV -> single fused SwiGLU reduce. */
+    if (m > 8U) return false;
+    const uint64_t red_kernel = out_f16 ? k_red_f16 : k_red_f32;
+    if (!red_kernel) return false;
+    const bool shared_rows = (m > 1U);
+    const bool gate_up = (n == 18944U && k == 3584U);
+    const bool small_ffn = (n == 8960U && k == 1536U);
+    const bool wide_shape = (m >= 5U && m <= 7U) || (m == 8U && (gate_up || small_ffn));
+    static int wide_env_cached = -1;
+    if (wide_env_cached < 0) {
+        const char *wm = getenv("MF_METAFLUX_W4_ROWS8");
+        wide_env_cached = !wm ? 0 : (strcmp(wm, "1") == 0 ? 1 : 0);
+    }
+    const bool wide_rows = shared_rows && wide_shape && (wide_env_cached == 1);
+    const uint32_t m1_split = mf_choose_split_k(n, k);
+    const bool lds_cast_fits = (k + m1_split - 1U) / m1_split <= 2368U;
+    static int fused_env_cached = -1;
+    if (fused_env_cached < 0) {
+        const char *fm = getenv("MF_METAFLUX_W4_M1_FUSED_CAST");
+        fused_env_cached = !fm ? 0 : (strcmp(fm, "1") == 0 ? 1 : (strcmp(fm, "gate-up") == 0 ? 2 : 0));
+    }
+    const bool fused_cast = (m == 1U) && lds_cast_fits &&
+        (fused_env_cached == 1 || (gate_up && fused_env_cached == 2));
+    const struct projection_plan *plan = prepare_projection(generation, m, n, k, true,
+                                                            shared_rows, false, false, wide_rows, fused_cast,
+                                                            false, graph_async);
+    if (!plan || plan->split <= 1U) return false;
+    const uint32_t split_k = plan->split;
+    const size_t partials_bytes = ((size_t)split_k * (size_t)m * (size_t)n * sizeof(float) + 255ULL) & ~255ULL;
+    if ((!fused_cast && !reuse && !mf_ensure_scratch(&g_a_cpu, &g_a_va, &g_a_capacity, activation_bytes)) ||
+        !mf_ensure_scratch(&g_partials_cpu, &g_partials_va, &g_partials_capacity, partials_bytes * 2ULL) ||
+        (out_f16 && !mf_ensure_scratch(&g_a_alt_cpu, &g_a_alt_va, &g_a_alt_capacity, out_f16_bytes))) {
+        return false;
+    }
+    const uint64_t p_gate = g_partials_va;
+    const uint64_t p_up = g_partials_va + partials_bytes;
+    bool ok = true;
+    if (!fused_cast && !reuse) {
+        struct mf_cast_args { uint64_t dst, src; uint32_t n, pad; } cast_args = {g_a_va, request->activation_va, m * k, 0};
+        const uint32_t cast_groups = (m * k + 1023U) / 1024U;
+        ok = mf_queue_enqueue_flags(plan->cast, &cast_args, sizeof(cast_args), cast_groups * 256U,
+                                    1U, 1U, 256U, 1U, 1U, 0U, inter_flags);
+    }
+    if (ok && shared_rows) {
+        struct { uint64_t out, a, b, scales; uint32_t n, k, split, group, m, pad; } ag = {
+            p_gate, g_a_va, wg->packed_va, wg->scales_va, n, k, split_k, MF_W_GROUP_SIZE, m, 0};
+        struct { uint64_t out, a, b, scales; uint32_t n, k, split, group, m, pad; } au = {
+            p_up, g_a_va, wu->packed_va, wu->scales_va, n, k, split_k, MF_W_GROUP_SIZE, m, 0};
+        ok = mf_queue_enqueue_flags(plan->kernel, &ag, sizeof(ag), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, inter_flags) &&
+             mf_queue_enqueue_flags(plan->kernel, &au, sizeof(au), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
+                                    inter_flags | MF_BACKEND_LAUNCH_NO_BARRIER);
+    } else if (ok) {
+        const uint64_t act = fused_cast ? request->activation_va : g_a_va;
+        struct mf_gemv_args ag = {p_gate, act, wg->packed_va, wg->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
+        struct mf_gemv_args au = {p_up, act, wu->packed_va, wu->scales_va, n, k, split_k, MF_W_GROUP_SIZE};
+        ok = mf_queue_enqueue_flags(plan->kernel, &ag, sizeof(ag), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds, inter_flags) &&
+             mf_queue_enqueue_flags(plan->kernel, &au, sizeof(au), plan->grid_x, plan->grid_y, plan->grid_z,
+                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
+                                    inter_flags | MF_BACKEND_LAUNCH_NO_BARRIER);
+    }
+    if (ok) {
+        struct { uint64_t c, p_gate, p_up; uint32_t m, n, split_k, pad; } rargs = {
+            out_f16 ? g_a_alt_va : request->output_va, p_gate, p_up, m, n, split_k, 0U};
+        const uint32_t rx = ((n / 4U + MF_W_GEMV_THREADS - 1U) / MF_W_GEMV_THREADS) * MF_W_GEMV_THREADS;
+        ok = mf_queue_enqueue_flags(red_kernel, &rargs, sizeof(rargs), rx, m, 1U,
+                                    MF_W_GEMV_THREADS, 1U, 1U, 0U, inter_flags);
+    }
+    if (!ok) return false;
+    if (out_f16) {
+        void *tmp_cpu = g_a_cpu; g_a_cpu = g_a_alt_cpu; g_a_alt_cpu = tmp_cpu;
+        uint64_t tmp_va = g_a_va; g_a_va = g_a_alt_va; g_a_alt_va = tmp_va;
+        size_t tmp_cap = g_a_capacity; g_a_capacity = g_a_alt_capacity; g_a_alt_capacity = tmp_cap;
+        g_saved_version = request->output_version;
+        g_saved_generation = generation;
+        g_saved_source = request->output_va;
+        g_saved_m = m;
+        g_saved_k = n;
+        g_saved_cast_valid = (request->output_version != 0ULL);
+    } else {
+        g_saved_version = 0;
+        g_saved_cast_valid = false;
+    }
+    g_saved_out_count = 0;
+    g_partials_slot = 0;
+    result->batched = false;
     result->gpu_seconds = mf_now() - started;
     return true;
 }
