@@ -591,9 +591,12 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
         wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
-    /* Narrow 16x128 / 32x128 / 32x256 WMMA kernels handle M=8..32 in a single weight pass,
-     * and 64x128 split-K handles M=33..64 on narrow N<=4096 (K>=1024) with full CU saturation. */
-    const bool wmma64_narrow = weight->w4 && wmma16_env_cached != 0 && m > 32U && m <= 64U && n <= 4096U && k >= 1024U;
+    /* Narrow 16x128 / 32x128 WMMA kernels handle M=8..32 in a single weight pass;
+     * 64x128 split-K saturates CUs on M=33..64 (N<=4096) and starved narrow prefill
+     * M=65..128 (N<=1024, e.g. K/V projections that otherwise launch only 4 WGs on 12 CUs). */
+    const bool wmma64_narrow = weight->w4 && wmma16_env_cached != 0 && k >= 1024U && (
+        (m > 32U && m <= 64U && n <= 4096U) ||
+        (m > 64U && m <= 128U && n <= 1024U));
     const bool wmma16 = wmma64_narrow ||
                         (weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
                                         (wmma16_env_cached == 2 && m >= 8U && m <= 32U)));
