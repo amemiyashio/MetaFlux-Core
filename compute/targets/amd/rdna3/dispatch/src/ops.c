@@ -32,6 +32,8 @@ enum {
   MF_OPK_ATTN_GQA128_Q4_0,
   MF_OPK_ATTN_GQA128_Q4_0_WMMA,
   MF_OPK_ATTN_GQA128_Q4_0_SPLIT,
+  MF_OPK_ATTN_GQA128_Q8_0_DEC_WMMA,
+  MF_OPK_ATTN_GQA128_Q4_0_DEC_WMMA,
   MF_OPK_ATTN_F32,
   MF_OPK_ATTN_WAVE8,
   MF_OPK_ROPE_TABLE,
@@ -241,22 +243,110 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       const char *split_env = getenv("MF_METAFLUX_ATTN_SPLIT_KV");
       split_cached = (!split_env || strcmp(split_env, "0") != 0) ? 1 : 0;
     }
+    static int dec_wmma_cached = -1;
+    if (dec_wmma_cached < 0) {
+      const char *dw_env = getenv("MF_METAFLUX_ATTN_DEC_WMMA");
+      dec_wmma_cached = (!dw_env || strcmp(dw_env, "0") != 0) ? 1 : 0;
+    }
+    const bool use_dec_wmma = (kv_quant && dec_wmma_cached != 0 && group >= 4U && group <= 16U && request->n_kv >= 256U);
+    uint32_t num_splits = 1U;
     if (split_cached != 0 &&
-        ((groups <= 4U && request->n_kv >= 256U) || (groups <= 8U && request->n_kv >= 512U))) {
+        ((groups <= 4U && request->n_kv >= 256U) ||
+         (groups <= 8U && request->n_kv >= 512U) ||
+         (groups <= 32U && request->n_kv >= 1024U))) {
       const uint32_t cu = mf_kfd_bridge_cu_count();
-      uint32_t num_splits = (request->n_kv + 255U) / 256U;
-      const uint32_t max_lo = cu > 32U ? 32U : cu;
-      const uint32_t max_hi = (cu * 2U / 3U) > 24U ? 24U : ((cu * 2U / 3U) > 4U ? (cu * 2U / 3U) : 4U);
-      const uint32_t max_splits = (groups <= 4U) ? max_lo : max_hi;
-      if (groups <= 4U && num_splits < 4U && request->n_kv >= 256U) num_splits = 4U;
-      if (num_splits > max_splits) num_splits = max_splits;
+      num_splits = (request->n_kv + 255U) / 256U;
+      if (groups <= 4U) {
+        const uint32_t max_lo = cu > 32U ? 32U : cu;
+        if (num_splits < 4U) num_splits = 4U;
+        if (num_splits > max_lo) num_splits = max_lo;
+      } else if (groups <= 8U) {
+        const uint32_t max_hi = (cu * 2U / 3U) > 24U ? 24U : ((cu * 2U / 3U) > 4U ? (cu * 2U / 3U) : 4U);
+        if (num_splits > max_hi) num_splits = max_hi;
+      } else if (groups <= 16U) {
+        const uint32_t max_mid = (request->n_kv >= 8192U) ? 8U
+            : ((request->n_kv >= 4096U) ? 6U : ((request->n_kv >= 1024U) ? 3U : 2U));
+        if (num_splits > max_mid) num_splits = max_mid;
+      } else {
+        const uint32_t max_wide = (request->n_kv >= 8192U) ? 4U : ((request->n_kv >= 2048U) ? 3U : 2U);
+        if (num_splits > max_wide) num_splits = max_wide;
+      }
+      if (num_splits < 1U) num_splits = 1U;
+    }
+    if (use_dec_wmma) {
+      uint32_t dw_lds = 0;
+      const uint64_t dw_k = mf_ops_kernel(
+          kv_q4_0 ? MF_OPK_ATTN_GQA128_Q4_0_DEC_WMMA : MF_OPK_ATTN_GQA128_Q8_0_DEC_WMMA,
+          kv_q4_0 ? "flash_attn_f32_gqa128_q4_0_dec_wmma" : "flash_attn_f32_gqa128_q8_0_dec_wmma",
+          &dw_lds);
+      const uint64_t combine_k = (num_splits > 1U) ? mf_ops_kernel(MF_OPK_ATTN_GQA128_COMBINE, "flash_attn_f32_gqa128_combine", NULL) : 0ULL;
+      if (dw_k && (num_splits == 1U || combine_k)) {
+        const uint32_t dw_groups = request->n_q * request->n_head_kv;
+        uint64_t dst_va = request->out;
+        if (num_splits > 1U) {
+          static _Thread_local void *dw_split_cpu;
+          static _Thread_local uint64_t dw_split_va;
+          static _Thread_local size_t dw_split_cap;
+          static _Thread_local uint64_t dw_split_gen;
+          const uint64_t gen = mf_kfd_bridge_generation();
+          if (!gen) return false;
+          if (dw_split_gen != gen) { dw_split_cpu = NULL; dw_split_va = 0; dw_split_cap = 0; dw_split_gen = gen; }
+          const size_t needed = (size_t)request->n_q * request->n_head * num_splits * 132U * sizeof(float);
+          if (!dw_split_cpu || dw_split_cap < needed) {
+            if (dw_split_cpu) {
+              if (!mf_queue_flush()) return false;
+              (void)mf_kfd_bridge_free(dw_split_cpu, dw_split_cap);
+              dw_split_cpu = NULL; dw_split_cap = 0;
+            }
+            size_t bytes = needed < (256U * 1024U) ? (256U * 1024U) : needed;
+            if (mf_kfd_bridge_alloc(bytes, &dw_split_cpu, &dw_split_va) != 0) return false;
+            dw_split_cap = bytes;
+          }
+          dst_va = dw_split_va;
+        }
+        struct {
+          uint64_t out, q, k, v, mask;
+          uint32_t dv, n_kv, n_head, n_head_kv, n_q;
+          float scale;
+          uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, num_splits, mask_pass;
+        } dw_args = {
+          dst_va, request->q, request->k, request->v, request->mask,
+          request->dv, request->n_kv, request->n_head, request->n_head_kv, request->n_q,
+          request->scale, request->q_st_t, request->q_st_h, request->kv_st_k, request->kv_st_g,
+          request->mask_st_t, request->out_st_h, request->out_st_t, num_splits, request->mask_pass
+        };
+        if (num_splits == 1U) {
+          if (!mf_queue_launch(dw_k, &dw_args, sizeof(dw_args), dw_groups * 128U, 1U, 1U, 128U, 1U, 1U, dw_lds)) {
+            return false;
+          }
+          return mf_queue_is_graph_async() || mf_queue_flush();
+        }
+        struct {
+          uint64_t out, split_out;
+          uint32_t n_q, n_head, num_splits, out_st_h, out_st_t, out_f16;
+        } cargs = {
+          request->out, dst_va, request->n_q, request->n_head, num_splits,
+          request->out_st_h, request->out_st_t, out_f16 ? 1U : 0U
+        };
+        const bool graph_async = mf_queue_is_graph_async();
+        const uint32_t tail_flags = graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U;
+        if (!mf_queue_enqueue_flags(dw_k, &dw_args, sizeof(dw_args), dw_groups * 128U, num_splits, 1U,
+                                    128U, 1U, 1U, dw_lds, MF_BACKEND_LAUNCH_AGENT_COHERENCE)) return false;
+        const bool ok = mf_queue_enqueue_flags(combine_k, &cargs, sizeof(cargs),
+                                               request->n_q * request->n_head * 32U, 1U, 1U,
+                                               32U, 1U, 1U, 0U, tail_flags);
+        const bool drained = (!ok || !graph_async) ? mf_queue_flush() : true;
+        return ok && drained;
+      }
+    }
+    if (num_splits > 1U) {
       uint32_t split_lds = 0;
       const uint64_t split_k = mf_ops_kernel(
           kv_q4_0 ? MF_OPK_ATTN_GQA128_Q4_0_SPLIT : (kv_q8_0 ? MF_OPK_ATTN_GQA128_Q8_0_SPLIT : MF_OPK_ATTN_GQA128_SPLIT),
           kv_q4_0 ? "flash_attn_f32_gqa128_q4_0_split" : (kv_q8_0 ? "flash_attn_f32_gqa128_q8_0_split" : "flash_attn_f32_gqa128_split"),
           &split_lds);
       const uint64_t combine_k = mf_ops_kernel(MF_OPK_ATTN_GQA128_COMBINE, "flash_attn_f32_gqa128_combine", NULL);
-      if (split_k && combine_k && num_splits > 1U) {
+      if (split_k && combine_k) {
         static _Thread_local void *split_cpu;
         static _Thread_local uint64_t split_va;
         static _Thread_local size_t split_cap;
