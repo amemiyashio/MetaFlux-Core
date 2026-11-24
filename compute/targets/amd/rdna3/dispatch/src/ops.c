@@ -186,6 +186,44 @@ bool mf_compute_binary(mf_compute_binary_kind kind, const mf_compute_binary_requ
   return mf_queue_launch(kernel,request,sizeof(*request),groups*256U,1,1,256,1,1,0);
 }
 
+static bool mf_attn_mask_prefers_prefill_wmma(const mf_compute_attention_request *request) {
+  if ((request->mask_pass & 1U) == 0U || !request->mask || request->n_q < 2U || request->n_kv < 64U) {
+    return true;
+  }
+  const uint64_t gen = mf_kfd_bridge_generation();
+  if (!gen) return true;
+  const size_t mask_bytes = (size_t)request->n_q * (size_t)request->mask_st_t * sizeof(uint16_t);
+  void *mask_host = NULL;
+  if (mf_kfd_bridge_resolve_host(gen, request->mask, mask_bytes, &mask_host) != 0 || !mask_host) {
+    return true;
+  }
+  const uint16_t *m = (const uint16_t *)mask_host;
+  const uint32_t step = (request->n_kv >= 1024U) ? 8U : 1U;
+  uint32_t pairs_checked = 0U;
+  uint32_t pairs_disjoint = 0U;
+  const uint32_t bases[2] = { 0U, 16U };
+  for (uint32_t bi = 0U; bi < 2U; ++bi) {
+    const uint32_t r0 = bases[bi];
+    if (r0 + 1U >= request->n_q) break;
+    const uint16_t *p0 = m + (size_t)r0 * (size_t)request->mask_st_t;
+    const uint16_t *p1 = m + (size_t)(r0 + 1U) * (size_t)request->mask_st_t;
+    uint32_t a0 = 0U, a1 = 0U, both = 0U;
+    for (uint32_t c = 0U; c < request->n_kv; c += step) {
+      const bool v0 = (p0[c] != 0xFC00U);
+      const bool v1 = (p1[c] != 0xFC00U);
+      a0 += v0 ? 1U : 0U;
+      a1 += v1 ? 1U : 0U;
+      both += (v0 && v1) ? 1U : 0U;
+    }
+    const uint32_t min_a = a0 < a1 ? a0 : a1;
+    if (min_a > 0U) {
+      ++pairs_checked;
+      if (both * 2U < min_a) ++pairs_disjoint;
+    }
+  }
+  return !(pairs_checked > 0U && pairs_disjoint == pairs_checked);
+}
+
 bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (!request || !request->out || !request->q || !request->k || !request->v ||
       !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
@@ -221,7 +259,7 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       const char *wmma_env = getenv("MF_METAFLUX_ATTN_WMMA");
       attn_wmma_cached = (!wmma_env || strcmp(wmma_env, "0") != 0) ? 1 : 0;
     }
-    if (attn_wmma_cached != 0 && request->n_q >= 32U) {
+    if (attn_wmma_cached != 0 && request->n_q >= 32U && mf_attn_mask_prefers_prefill_wmma(request)) {
       uint32_t wmma_lds = 0;
       const uint64_t wmma_k = mf_ops_kernel(
           kv_q4_0 ? MF_OPK_ATTN_GQA128_Q4_0_WMMA : (kv_q8_0 ? MF_OPK_ATTN_GQA128_Q8_0_WMMA : MF_OPK_ATTN_GQA128_WMMA),

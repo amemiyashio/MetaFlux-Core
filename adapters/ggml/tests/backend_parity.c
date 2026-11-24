@@ -711,6 +711,8 @@ int main(int argc, char ** argv) {
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q8_0, 4, 1024, "q8_0-split-sparse") &&
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 4, 1024, "q4_0-split-sparse") &&
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 2, 320, "q4_0-direct-sparse") &&
+                   gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_F16, 48, 2048, "f16-multislot-disjoint") &&
+                   gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 48, 2048, "q4_0-multislot-disjoint") &&
                    argmax_parity(backend, buft) &&
                    empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
