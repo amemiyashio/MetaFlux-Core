@@ -144,4 +144,10 @@ typedef struct mf_compute_dense_f32_matmul_request {
   uint64_t c, a, b;
   uint32_t m, n, k, pad;
 } mf_compute_dense_f32_matmul_request;
+/* Row-wise F32 argmax: dst[row] = argmax_{0<=c<cols} src[row, c] (I32 output). */
+typedef struct mf_compute_argmax_request {
+  uint64_t dst, src;
+  uint32_t cols, rows;
+  uint64_t src_stride;
+} mf_compute_argmax_request;
 #endif

@@ -568,7 +568,7 @@ static bool metaflux_can_fuse_matmul_add_norm_mul(const struct ggml_cgraph * cgr
         !add->src[0] || !add->src[1]) {
         return false;
     }
-    if (mm->ne[1] > 32 || mm->ne[0] > 4096 || (mm->ne[0] & 3) != 0 ||
+    if (mm->ne[1] > 64 || mm->ne[0] > 4096 || (mm->ne[0] & 3) != 0 ||
         mf_use_table_count(uses, mm) != 1U ||
         !mf_mul_mat_supported(mm) || mf_affine_weight_selected(mm->src[0])) {
         return false;
@@ -841,6 +841,7 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
                             : (op->op == GGML_OP_GLU) ? "glu"
                             : (op->op == GGML_OP_ROPE) ? "rope"
                             : (op->op == GGML_OP_FLASH_ATTN_EXT) ? "attn"
+                            : (op->op == GGML_OP_ARGMAX) ? "argmax"
                             : NULL;
         if (family == NULL || strstr(only, family) == NULL) {
             return false;

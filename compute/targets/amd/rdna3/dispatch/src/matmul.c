@@ -470,9 +470,11 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
     if (wmma16) {
-        const bool use_32 = (m > 16U);
+        const bool use_64 = (m > 32U);
+        const bool use_32 = (!use_64 && m > 16U);
         const uint32_t wg_x = n / MF_W_ROW_TILE;
-        const uint32_t wg_y = use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U);
+        const uint32_t wg_y = use_64 ? ((m + 63U) / 64U)
+                            : (use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
         const uint32_t cu = mf_kfd_bridge_cu_count();
         plan.split = mf_choose_split_k(n, k);
         static int wmma16_split_cap = -1;
@@ -481,13 +483,15 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
             wmma16_split_cap = sc ? atoi(sc) : 0;
         }
         const uint32_t wgs = wg_x * wg_y;
+        const uint32_t target_wgs = cu * 7U;
         uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
-                                            : ((cu * 7U + wgs - 1U) / (wgs ? wgs : 1U));
+                                            : ((target_wgs + wgs - 1U) / (wgs ? wgs : 1U));
         if (wmma16_split_cap == 0 && cap < 3U) cap = 3U;
         if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
             plan.split = cap;
         }
-        name = use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k";
+        name = use_64 ? "gemm_wmma_w4a16_64x128_split_k"
+                      : (use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k");
         plan.grid_x = wg_x * MF_W_GEMV_THREADS;
         plan.grid_y = wg_y;
         plan.grid_z = plan.split;
@@ -587,10 +591,12 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
         wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
-    /* Narrow 16x128 / 32x128 WMMA kernels handle M=8..32 in a single weight pass
-     * with low VGPRs and split-K saturation; M=2..7 keep exact shared-row GEMV. */
-    const bool wmma16 = weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
-                                       (wmma16_env_cached == 2 && m >= 8U && m <= 32U));
+    /* Narrow 16x128 / 32x128 / 32x256 WMMA kernels handle M=8..32 in a single weight pass,
+     * and 64x128 split-K handles M=33..64 on narrow N<=4096 (K>=1024) with full CU saturation. */
+    const bool wmma64_narrow = weight->w4 && wmma16_env_cached != 0 && m > 32U && m <= 64U && n <= 4096U && k >= 1024U;
+    const bool wmma16 = wmma64_narrow ||
+                        (weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
+                                        (wmma16_env_cached == 2 && m >= 8U && m <= 32U)));
     const bool shared_rows = weight->w4 && m > 1U && m < 32U && !wmma16;
     // Full tiles retain their qualified shapes. Narrow tails share weights across all live rows.
     const bool gate_up = n == 18944U && k == 3584U;
@@ -1034,7 +1040,7 @@ bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_reque
     const uint32_t k = weight->k, n = weight->n, m = req->request.m;
     const bool out_f16 = req->output_f16 != 0U;
     if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 4096U || (n & 3U) != 0U ||
-        m > 32U || m > (UINT32_MAX - 1023U) / k ||
+        m > 64U || m > (UINT32_MAX - 1023U) / k ||
         !weight->packed_va || !weight->scales_va || (!out_f16 && !req->norm_out)) return false;
     if (((req->residual_in | req->residual_out | req->gamma | (out_f16 ? 0ULL : req->norm_out)) & 15ULL) != 0ULL)
         return false;

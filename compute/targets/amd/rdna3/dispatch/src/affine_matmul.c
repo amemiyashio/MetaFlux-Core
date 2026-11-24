@@ -459,7 +459,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         };
         if (m <= 8U) { row_groups = 1U; name = u4_kernels[m - 1U]; }
         else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
-            if (m > 16U) {
+            if (m > 32U) {
+                row_groups = (m + 63U) / 64U;
+                affine_wmma = true;
+                name = "gemm_affine_u4_wmma64";
+            } else if (m > 16U) {
                 row_groups = (m + 31U) / 32U;
                 affine_wmma = true;
                 name = "gemm_affine_u4_wmma32";
@@ -478,7 +482,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         };
         if (m <= 8U) { row_groups = 1U; name = i6b_kernels[m - 1U]; }
         else if (affine_wmma_cached != 0 && (n % 128U) == 0U) {
-            if (m > 16U) {
+            if (m > 32U) {
+                row_groups = (m + 63U) / 64U;
+                affine_wmma = true;
+                name = "gemm_affine_i6b_wmma64";
+            } else if (m > 16U) {
                 row_groups = (m + 31U) / 32U;
                 affine_wmma = true;
                 name = "gemm_affine_i6b_wmma32";
