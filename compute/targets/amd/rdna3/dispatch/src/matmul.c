@@ -887,7 +887,12 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
         const char *e16 = getenv("MF_METAFLUX_FFN_WMMA16_M8");
         ffn_wmma16_m8 = (!e16 || strcmp(e16, "0") != 0) ? 1 : 0;
     }
-    const bool use_wmma64 = out_f16 && m > 32U && m <= 64U && k_ffn_64 != 0ULL;
+    static int ffn_wmma64_max_m = -1;
+    if (ffn_wmma64_max_m < 0) {
+        const char *em = getenv("MF_METAFLUX_FFN_WMMA64_MAX_M");
+        ffn_wmma64_max_m = em ? atoi(em) : 128;
+    }
+    const bool use_wmma64 = out_f16 && m > 32U && m <= (uint32_t)ffn_wmma64_max_m && k_ffn_64 != 0ULL;
     const bool use_wmma32 = out_f16 && !use_wmma64 &&
                             m > 16U && m <= 32U && (n / 128U) >= 48U && k_ffn_32 != 0ULL;
     const bool use_wmma16 = out_f16 && !use_wmma64 && !use_wmma32 &&

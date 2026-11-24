@@ -34,6 +34,7 @@ enum {
   MF_OPK_ATTN_GQA128_Q4_0_SPLIT,
   MF_OPK_ATTN_GQA128_Q8_0_DEC_WMMA,
   MF_OPK_ATTN_GQA128_Q4_0_DEC_WMMA,
+  MF_OPK_ATTN_GQA128_F16_DEC_WMMA,
   MF_OPK_ATTN_F32,
   MF_OPK_ATTN_WAVE8,
   MF_OPK_ROPE_TABLE,
@@ -286,7 +287,11 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       const char *dw_env = getenv("MF_METAFLUX_ATTN_DEC_WMMA");
       dec_wmma_cached = (!dw_env || strcmp(dw_env, "0") != 0) ? 1 : 0;
     }
-    const bool use_dec_wmma = (kv_quant && dec_wmma_cached != 0 && group >= 4U && group <= 16U && request->n_kv >= 256U);
+    static int f16_dec_wmma_cached = -1;
+    if (f16_dec_wmma_cached < 0) {
+      const char *fdw_env = getenv("MF_METAFLUX_ATTN_F16_DEC_WMMA");
+      f16_dec_wmma_cached = (!fdw_env || strcmp(fdw_env, "0") != 0) ? 1 : 0;
+    }
     uint32_t num_splits = 1U;
     if (split_cached != 0 &&
         ((groups <= 4U && request->n_kv >= 256U) ||
@@ -311,11 +316,14 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
       }
       if (num_splits < 1U) num_splits = 1U;
     }
+    const bool use_dec_wmma = (dec_wmma_cached != 0 && group >= 4U && group <= 16U && request->n_kv >= 256U &&
+                               (kv_quant || (f16_dec_wmma_cached != 0 &&
+                                             ((num_splits > 1U && request->n_kv >= 4096U) || request->n_kv >= 12288U))));
     if (use_dec_wmma) {
       uint32_t dw_lds = 0;
       const uint64_t dw_k = mf_ops_kernel(
-          kv_q4_0 ? MF_OPK_ATTN_GQA128_Q4_0_DEC_WMMA : MF_OPK_ATTN_GQA128_Q8_0_DEC_WMMA,
-          kv_q4_0 ? "flash_attn_f32_gqa128_q4_0_dec_wmma" : "flash_attn_f32_gqa128_q8_0_dec_wmma",
+          kv_q4_0 ? MF_OPK_ATTN_GQA128_Q4_0_DEC_WMMA : (kv_q8_0 ? MF_OPK_ATTN_GQA128_Q8_0_DEC_WMMA : MF_OPK_ATTN_GQA128_F16_DEC_WMMA),
+          kv_q4_0 ? "flash_attn_f32_gqa128_q4_0_dec_wmma" : (kv_q8_0 ? "flash_attn_f32_gqa128_q8_0_dec_wmma" : "flash_attn_f32_gqa128_f16_dec_wmma"),
           &dw_lds);
       const uint64_t combine_k = (num_splits > 1U) ? mf_ops_kernel(MF_OPK_ATTN_GQA128_COMBINE, "flash_attn_f32_gqa128_combine", NULL) : 0ULL;
       if (dw_k && (num_splits == 1U || combine_k)) {
