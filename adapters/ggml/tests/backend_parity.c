@@ -575,6 +575,33 @@ static bool gqa7_dec_wmma_parity(ggml_backend_t backend, ggml_backend_buffer_typ
     return ok;
 }
 
+static bool large_transfer_parity(ggml_backend_buffer_type_t buft) {
+    /* Verify parallel (>= 2 MiB) host<->device tensor transfer with non-multiple-of-64 tail. */
+    const size_t nbytes = (4U * 1024U * 1024U) + 137U;
+    struct ggml_init_params params = { ggml_tensor_overhead() * 4, NULL, true };
+    struct ggml_context * ctx = ggml_init(params);
+    if (!ctx) return false;
+    struct ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) nbytes);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    uint8_t * src = (uint8_t *) malloc(nbytes);
+    uint8_t * dst = (uint8_t *) malloc(nbytes);
+    bool ok = buffer && src && dst;
+    if (ok) {
+        for (size_t i = 0; i < nbytes; ++i) {
+            src[i] = (uint8_t) ((i * 131U + (i >> 11) * 17U + 7U) & 0xFFU);
+        }
+        memset(dst, 0, nbytes);
+        ggml_backend_tensor_set(t, src, 0, nbytes);
+        ggml_backend_tensor_get(t, dst, 0, nbytes);
+        ok = (memcmp(src, dst, nbytes) == 0);
+    }
+    printf("backend_parity: large parallel transfer (%zu bytes) %s\n", nbytes, ok ? "PASS" : "FAIL");
+    free(src); free(dst);
+    if (buffer) ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -714,6 +741,7 @@ int main(int argc, char ** argv) {
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_F16, 48, 2048, "f16-multislot-disjoint") &&
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 48, 2048, "q4_0-multislot-disjoint") &&
                    argmax_parity(backend, buft) &&
+                   large_transfer_parity(buft) &&
                    empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

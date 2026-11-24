@@ -879,7 +879,8 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     const uint32_t inter_flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE;
     const double started = mf_now();
 
-    /* Mode A (Short Prefill 33 <= M <= 64): 64x128 fused kernel (M > 64 keeps 128x128 GEMM's 8 WMMA/barrier).
+    /* Mode A (Short Prefill 33 <= M <= 64): dual-LDS 64x128 fused Gate+Up+SwiGLU -> F16 (2 barriers/tile).
+     * M > 64 keeps 128x128 GEMM's 2x higher compute-to-dequant ratio.
      * Mode B (Medium batch M = 8..32, wide N >= 6144): single-pass dual-lds_b 16x128 / 32x128 fused kernel. */
     static int ffn_wmma16_m8 = -1;
     if (ffn_wmma16_m8 < 0) {
