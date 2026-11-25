@@ -19,38 +19,38 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   # The harness is specified by its CLI and data contracts and tested
   # from the repository root so imports resolve exactly as they do in agentctl.
   foreach(test_name IN ITEMS
-      agent.repo_tests.repo_project.repo_test_contracts
-      agent.repo_tests.repo_project.repo_test_plan
-      agent.repo_tests.repo_adapters.repo_test_contracts
-      agent.repo_tests.repo_adapters.repo_test_runtime
-      agent.repo_tests.repo_core.repo_test_challenge
-      agent.repo_tests.repo_core.repo_test_policy
-      agent.repo_tests.repo_core.repo_test_checks
-      agent.repo_tests.repo_core.repo_test_publish
-      agent.repo_tests.repo_core.repo_test_schemas
-      agent.repo_tests.repo_core.repo_test_scheduler
-      agent.repo_tests.repo_core.repo_test_recursive
-      agent.repo_tests.repo_core.repo_test_write_boundary
-      agent.repo_tests.repo_project.repo_test_namespace
-      agent.repo_tests.repo_entry.repo_test_agentctl
-      agent.repo_tests.repo_entry.repo_test_admission)
-    string(REPLACE "." "-" test_slug "${test_name}")
+      repo_tests.repo_project.repo_test_contracts
+      repo_tests.repo_project.repo_test_plan
+      repo_tests.repo_adapters.repo_test_contracts
+      repo_tests.repo_adapters.repo_test_runtime
+      repo_tests.repo_core.repo_test_challenge
+      repo_tests.repo_core.repo_test_policy
+      repo_tests.repo_core.repo_test_checks
+      repo_tests.repo_core.repo_test_publish
+      repo_tests.repo_core.repo_test_schemas
+      repo_tests.repo_core.repo_test_scheduler
+      repo_tests.repo_core.repo_test_recursive
+      repo_tests.repo_core.repo_test_write_boundary
+      repo_tests.repo_project.repo_test_namespace
+      repo_tests.repo_entry.repo_test_agentctl
+      repo_tests.repo_entry.repo_test_admission)
+    string(REPLACE "." "-" test_slug "agent.${test_name}")
     add_test(
       NAME "metaflux.harness.${test_slug}"
       COMMAND "${Python3_EXECUTABLE}" -B -m unittest "${test_name}"
     )
     set_tests_properties("metaflux.harness.${test_slug}"
-      PROPERTIES LABELS "harness" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+      PROPERTIES ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/.agent" LABELS "harness" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   endforeach()
 
   add_test(
     NAME metaflux.performance-contracts
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest
-      agent.repo_tests.repo_core.repo_test_measurements.RepoPerformanceContractsTests
-      agent.repo_tests.repo_core.repo_test_measurements.RepoComputeThroughputAcceptanceTests
+      repo_tests.repo_core.repo_test_measurements.RepoPerformanceContractsTests
+      repo_tests.repo_core.repo_test_measurements.RepoComputeThroughputAcceptanceTests
   )
   set_tests_properties(metaflux.performance-contracts
-    PROPERTIES LABELS "harness;check:performance-contracts" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    PROPERTIES ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/.agent" LABELS "harness;check:performance-contracts" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
   if(NOT EXISTS "${CMAKE_BINARY_DIR}/metaflux-component-graph.json")
     message(FATAL_ERROR "MetaFlux component graph is missing from the build tree")

@@ -17,7 +17,7 @@ def validate(base,root):
     changed=subprocess.check_output(["git","diff",ids["revision"],"--name-only"],cwd=root,text=True).splitlines()
     untracked=subprocess.check_output(["git","ls-files","--others","--exclude-standard"],cwd=root,text=True).splitlines()
     exempt={"adapters/ggml/tests/gpu_batch_check.py","docs/performance/2026-11-10-gpu-batch.md"}
-    assert all(p in covered or p in exempt or p.startswith("agent/") for p in set(changed+untracked))
+    assert all(p in covered or p in exempt or p.startswith(".agent/") for p in set(changed+untracked))
     for row in ids["files"]:assert sha(Path(row["path"]))==row["sha256"],row["path"]
     assert sha(data.joinpath("baseline.so"))=="4a9760d4aa1f14020bd81d7e644a33e025e3b0d02d36b8fba9b9d3c41e3eb74d"
     executions=read(data.joinpath("executions.json"))

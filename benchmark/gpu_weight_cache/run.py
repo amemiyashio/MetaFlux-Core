@@ -61,7 +61,7 @@ def main():
             for placement in (("fine", "coarse") if repeat % 2 == 0 else ("coarse", "fine")):
                 sequence.append((repeat, placement, m, n, k, count))
     (output / "sequence.json").write_text(json.dumps(sequence, indent=2) + "\n")
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for i, (repeat, placement, m, n, k, count) in enumerate(sequence):
             folder = output / f"{i:02d}-{placement}-m{m}-n{n}-w{count}"

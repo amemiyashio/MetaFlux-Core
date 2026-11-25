@@ -15,19 +15,19 @@ import sys
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / ".agent"))
 sys.path.insert(0, str(ROOT / "adapters/ggml/tests"))
 
 from serving_acceptance import _gpu_lock, _run
-from agent.repo_engine.repo_measurements import (
+from repo_engine.repo_measurements import (
     repo_artifact_record,
     repo_command_digest,
     repo_file_digest,
     repo_policy_digest,
     _percentile,
 )
-from agent.repo_engine.repo_policy import load_repo_acceptance_policy
-from agent.repo_engine.repo_write_boundary import repo_writable_path
+from repo_engine.repo_policy import load_repo_acceptance_policy
+from repo_engine.repo_write_boundary import repo_writable_path
 
 
 def main():
@@ -56,7 +56,7 @@ def main():
         "repo_environment_digest": env_digest,
     }
 
-    directory = repo_writable_path(ROOT / "agent/agent_tmp/acceptance" / run / check, root=ROOT)
+    directory = repo_writable_path(ROOT / ".agent/agent_tmp/acceptance" / run / check, root=ROOT)
     directory.mkdir(parents=True, exist_ok=True)
 
     dest_binary = ROOT / "benchmark/amdgpu_rdna3_kfd_direct/metaflux_kfd_submit_overhead_benchmark"

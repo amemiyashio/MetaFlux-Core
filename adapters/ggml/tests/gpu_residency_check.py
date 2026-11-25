@@ -135,7 +135,7 @@ def verify_inputs(base,root):
     changed=subprocess.check_output(["git","diff",identity["revision"],"--name-only"],cwd=root,text=True).splitlines()
     untracked=subprocess.check_output(["git","ls-files","--others","--exclude-standard"],cwd=root,text=True).splitlines()
     exempt={"adapters/ggml/tests/gpu_residency_check.py","docs/performance/2026-11-09-gpu-residency.md"}
-    assert all(p in covered or p in exempt or p.startswith("agent/") for p in set(changed+untracked))
+    assert all(p in covered or p in exempt or p.startswith(".agent/") for p in set(changed+untracked))
     for name in (GPU_QUALITY,PARITY,CONCURRENT_AUDIT):
         ids=read(base.joinpath(name,"identities.json"))
         for path,digest in ids["binaries"].items():assert sha(Path(path))==digest,path

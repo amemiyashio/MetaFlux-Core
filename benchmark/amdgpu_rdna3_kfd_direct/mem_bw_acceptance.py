@@ -10,12 +10,12 @@ import statistics
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / ".agent"))
 sys.path.insert(0, str(ROOT / "adapters/ggml/tests"))
 from serving_acceptance import _gpu_lock, _run
-from agent.repo_engine.repo_measurements import repo_artifact_record, repo_configuration_order, repo_policy_digest, repo_file_digest
-from agent.repo_engine.repo_policy import load_repo_acceptance_policy
-from agent.repo_engine.repo_write_boundary import repo_writable_path
+from repo_engine.repo_measurements import repo_artifact_record, repo_configuration_order, repo_policy_digest, repo_file_digest
+from repo_engine.repo_policy import load_repo_acceptance_policy
+from repo_engine.repo_write_boundary import repo_writable_path
 
 
 def _json(path, value):
@@ -34,7 +34,7 @@ def collect(args):
                "repo_environment_digest": os.environ["METAFLUX_REPO_ENVIRONMENT_DIGEST"]}
     if binding["repo_policy_digest"] != os.environ["METAFLUX_REPO_POLICY_DIGEST"]:
         raise ValueError("collector policy differs from the current check")
-    directory = repo_writable_path(ROOT / "agent/agent_tmp/acceptance" / run / check / args.operation)
+    directory = repo_writable_path(ROOT / ".agent/agent_tmp/acceptance" / run / check / args.operation)
     directory.mkdir(parents=True, exist_ok=True)
     artifacts = []
     def artifact(path, role):
@@ -96,7 +96,7 @@ def collect(args):
                         "repo_samples": [sample(v, execution, source_id, i, repo_case_id=case_id, repo_round_id=i, repo_order=0) for i, v in enumerate(values)]})
                 observations["memory-matrix"] = rows
             else:
-                saved_path = ROOT / "agent/agent_tmp/serving-baseline/repo-baseline.json"
+                saved_path = ROOT / ".agent/agent_tmp/serving-baseline/repo-baseline.json"
                 saved = json.loads(saved_path.read_text())
                 if saved.get("repo_format") != 2 or saved.get("repo_weights_mode") != "w4":
                     raise ValueError("selection requires the inherited fixed W4 baseline")

@@ -68,7 +68,7 @@ futex 唤醒并返回完成。该轨迹用于定位等待，表中时间来自�
 ## 复现
 
 ```sh
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop . --ignore-environment --keep HOME --keep USER --command \
   python3 -B benchmark/amdgpu_rdna3_kfd_direct/amd_upper_pair.py --check-managed
 ```

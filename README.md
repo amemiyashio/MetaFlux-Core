@@ -138,17 +138,17 @@ the overhead of connecting the upper stack to native execution.
 ## Build and contribute
 
 Start with the
-[Agent entry guide](agent/repo-readme.md) and
-[project-specific guide](agent/repo_project/repo-readme.md).
+[Agent entry guide](.agent/repo-readme.md) and
+[project-specific guide](.agent/repo_project/repo-readme.md).
 Use the repository hook and pinned Nix environment:
 
 ```sh
-python3 -B agent/repo_entry/repo_write_hook.py -- git config core.hooksPath .githooks
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- git config core.hooksPath .githooks
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop . --ignore-environment --keep HOME --keep USER --command cmake --preset dev
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop . --ignore-environment --keep HOME --keep USER --command cmake --build --preset dev
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop . --ignore-environment --keep HOME --keep USER --command ctest --preset dev
 ```
 
@@ -165,16 +165,16 @@ kernel drivers use the target kernel's Kbuild separately.
 
 ## Status and evidence
 
-[Goal](agent/repo-goal.json) owns product objectives and accepted progress.
-The [plan](agent/repo_project/repo-plan.json) orchestrates tasks;
-ignored evidence and delivery receipts live under `agent/agent_tmp/`.
+[Goal](.agent/repo-goal.json) owns product objectives and accepted progress.
+The [plan](.agent/repo_project/repo-plan.json) orchestrates tasks;
+ignored evidence and delivery receipts live under `.agent/agent_tmp/`.
 Generated builds, models and raw measurements live under [tmp](tmp/README.md).
 Git history retains previous source and documentation.
 
 The [capability scan](docs/architecture/module-capabilities.md) distinguishes
 working bounded routes from planning interfaces, experimental passthrough,
 unfinished dynamic packages and pending VFIO/PCI/vroot deployment qualification.
-The [PyTorch roadmap](agent/repo_project/repo_roadmap/repo-readme.md) and
-[product facts](agent/repo_project/repo-product-facts.md) define that separate
+The [PyTorch roadmap](.agent/repo_project/repo_roadmap/repo-readme.md) and
+[product facts](.agent/repo_project/repo-product-facts.md) define that separate
 application profile. [Research references](references/README.md) are pinned
 on-demand source links, not ordinary build dependencies.

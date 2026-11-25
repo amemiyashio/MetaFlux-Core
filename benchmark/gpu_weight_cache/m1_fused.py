@@ -127,7 +127,7 @@ def run(root, output, probe):
         check(folder, mode)
         print(f"Passed {name}", flush=True)
 
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, arm in pairs(3):
             for n, k in SHAPES:

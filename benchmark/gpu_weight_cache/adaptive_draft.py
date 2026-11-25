@@ -59,7 +59,7 @@ def run(root, output):
     write(output / "identities.json", fingerprint(root))
     client = client_path(root)
     _, module, target, _, draft = paths(root)
-    lock_file = root / "agent/agent_tmp/locks/gpu-gfx1103.lock"
+    lock_file = root / ".agent/agent_tmp/locks/gpu-gfx1103.lock"
     with lock_file.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, order in enumerate(ORDERS):

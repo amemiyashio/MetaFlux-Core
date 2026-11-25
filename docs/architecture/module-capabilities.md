@@ -4,7 +4,7 @@
 `ecc6ae84` 补充 ggml/AMD GPU 路径与模型证据。扫描覆盖 adapters、runtime、
 compiler、compute、execution、contracts、transports、services、linux-kernel-drivers
 的源码入口、CMake 注册、测试和说明。本页解释能力，不建立第二份任务进度账本；
-产品目标与正式验收仍由 [Goal](../../agent/repo-goal.json)及其证据管理。
+产品目标与正式验收仍由 [Goal](../../.agent/repo-goal.json)及其证据管理。
 本次文档扫描未重新执行硬件验收。
 
 [W4 并发实测报告](../performance/2026-11-10-gpu-midsize.md)覆盖 W4 M16–31

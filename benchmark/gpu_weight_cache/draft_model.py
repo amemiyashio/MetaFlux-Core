@@ -65,7 +65,7 @@ def run(root, output):
         client_revision="b29c606e28a01b1bc8c1351026a0fa6e616bf6c4"))
     assert os.environ.get("VULKAN_RUNTIME"), "run with the pinned Vulkan runtime shell"
     env = dict(os.environ, LLAMA_ARG_LOG_VERBOSITY="4")
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, order in enumerate(ORDERS):
             for arm in order:

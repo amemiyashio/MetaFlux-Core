@@ -248,7 +248,7 @@ if(
       --output-dir "${CMAKE_CURRENT_BINARY_DIR}/milestone-0.1.0.0-performance-smoke-evidence"
       --repository "${PROJECT_SOURCE_DIR}"
       --milestone-plan
-      "${PROJECT_SOURCE_DIR}/agent/repo_project/repo_roadmap/repo-performance.md"
+      "${PROJECT_SOURCE_DIR}/.agent/repo_project/repo_roadmap/repo-performance.md"
       --ring-benchmark $<TARGET_FILE:metaflux_milestone_0_1_0_0_ring_benchmark>
       --cuda-benchmark $<TARGET_FILE:metaflux_milestone_0_1_0_0_cuda_managed_benchmark>
       --nvml-benchmark $<TARGET_FILE:metaflux_milestone_0_1_0_0_nvml_benchmark>

@@ -39,7 +39,7 @@ def main():
            *sorted(model.parent.glob("*.gguf")),work/"adapters/ggml/tests/gpu_acceptance.py"]
     (out/"identities.json").write_text(json.dumps({str(p):sha(p) for p in files},indent=2)+"\n")
     records=[]
-    with (root/"agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root/".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         for index,(mode,slots) in enumerate((("fine",1),("coarse",1),("coarse",16),("fine",16))):
             name=f"run{index}-{mode}-c{slots}";folder=out/name;folder.mkdir()

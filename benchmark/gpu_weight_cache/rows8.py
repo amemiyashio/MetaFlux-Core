@@ -101,7 +101,7 @@ def run(root, output, probe):
                 "MF_REPO_AUDIT_SERIAL", "GGML_BACKEND_PATH", "LD_PRELOAD"):
         common.pop(key, None)
 
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for name, width, subject in cases():
             directory = output / name

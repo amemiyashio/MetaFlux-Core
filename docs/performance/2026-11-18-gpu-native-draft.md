@@ -67,7 +67,7 @@ SHA256 为 `cb707ea792d5763b6603d01aaae361b550c23382bfeb30cd9e7f68cd21b1821e`。
 ## 复现
 
 ```sh
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
   python3 -B benchmark/gpu_weight_cache/native_draft.py --run --output tmp/bench/qwen-new-native-run
 ```

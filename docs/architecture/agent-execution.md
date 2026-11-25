@@ -5,9 +5,9 @@ updated: 2026-10-05
 
 # Agent Harness Execution
 
-MetaFlux uses the rebuilt harness under `agent/`. The generic engine owns task
+MetaFlux uses the rebuilt harness under `.agent/`. The generic engine owns task
 state, evidence, diagnostics, and Git boundaries. MetaFlux-specific policy
-lives under [`agent/repo_project/`](../../agent/repo_project/). The CLI defines
+lives under [`.agent/repo_project/`](../../.agent/repo_project/). The CLI defines
 public operations and tests exercise those operations directly.
 
 ## Public flow
@@ -27,17 +27,17 @@ successful parent integration and delivery advance the project result.
 
 ## Project authority
 
-- [`agent/repo-goal.json`](../../agent/repo-goal.json) is the single product objective
+- [`.agent/repo-goal.json`](../../.agent/repo-goal.json) is the single product objective
   and accepted-progress authority.
-- [`agent/repo_project/repo-profile.json`](../../agent/repo_project/repo-profile.json) maps source
+- [`.agent/repo_project/repo-profile.json`](../../.agent/repo_project/repo-profile.json) maps source
   boundaries and declares the public flow.
-- [`agent/repo_project/repo_owners/`](../../agent/repo_project/repo_owners/) assigns technical
+- [`.agent/repo_project/repo_owners/`](../../.agent/repo_project/repo_owners/) assigns technical
   responsibility and required evidence to source roots.
-- [`agent/repo_project/repo-risk-profiles.json`](../../agent/repo_project/repo-risk-profiles.json)
+- [`.agent/repo_project/repo-risk-profiles.json`](../../.agent/repo_project/repo-risk-profiles.json)
   selects the challenge plugins used at execution and integration boundaries.
-- [`agent/repo_project/repo-product-facts.md`](../../agent/repo_project/repo-product-facts.md)
+- [`.agent/repo_project/repo-product-facts.md`](../../.agent/repo_project/repo-product-facts.md)
   records stable product context without copying progress state.
-- [`agent/repo_project/repo-plan.json`](../../agent/repo_project/repo-plan.json)
+- [`.agent/repo_project/repo-plan.json`](../../.agent/repo_project/repo-plan.json)
   stores the editable task dependency graph. CRUD edits recompute its execution
   chain but do not advance product acceptance.
 
@@ -122,11 +122,11 @@ changed paths from that candidate. A recorded transport exists for local
 integration tests and does not publish remotely.
 
 The engine stores current-run state, evidence, diagnostics, and delivery
-artifacts only under ignored `agent/agent_tmp/`. Product facts and accepted progress
+artifacts only under ignored `.agent/agent_tmp/`. Product facts and accepted progress
 remain in Goal and Git history.
-[`agent/repo_entry/repo_adapterctl.py`](../../agent/repo_entry/repo_adapterctl.py) provides the
+[`.agent/repo_entry/repo_adapterctl.py`](../../.agent/repo_entry/repo_adapterctl.py) provides the
 JSONL runtime bridge for Generic, Codex, Claude, ZCode, and DeepSeek Harness event shapes.
-Adapters under [`agent/repo_adapters/`](../../agent/repo_adapters/) translate host events
+Adapters under [`.agent/repo_adapters/`](../../.agent/repo_adapters/) translate host events
 and transport fields; they do not contain owner policy, risk policy, acceptance
 state, or Goal updates. All host event names map to the same six internal
 project actions and remain transport metadata.

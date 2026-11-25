@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / ".agent"))
 
 
 def run(argv: list[str]) -> str:
@@ -107,8 +107,8 @@ def provider() -> None:
 
 
 def vulkan() -> None:
-    from agent.repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
-    context = json.loads((ROOT / 'agent/agent_tmp/harness/repo-scheduler.json').read_text())
+    from repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
+    context = json.loads((ROOT / '.agent/agent_tmp/harness/repo-scheduler.json').read_text())
     spec = RepoEnvironmentSpec('vulkan', context['repo_flake_revision'], '')
     build = ROOT / 'tmp/build/module-layout-vulkan'
     options = {

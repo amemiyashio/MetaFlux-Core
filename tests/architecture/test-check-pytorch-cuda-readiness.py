@@ -37,7 +37,7 @@ class ReadinessTests(unittest.TestCase):
 
     def run_check(self):
         self.write(checker.CORPUS, json.dumps(self.corpus))
-        self.write("agent/repo-goal.json", json.dumps(self.goal))
+        self.write(".agent/repo-goal.json", json.dumps(self.goal))
         return checker.validate(self.root)
 
     def test_current_repository(self):

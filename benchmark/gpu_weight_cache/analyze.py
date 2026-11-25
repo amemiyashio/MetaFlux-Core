@@ -187,7 +187,7 @@ def main():
     for source, folder in (("probe-v1.c", "v1"), ("probe-diagnostic.c", "diagnostic")):
         ids = json.loads((out.parent / folder / "identities.json").read_text())
         original = next(p for p in ids if p.endswith("/gpu_weight_cache/probe.c"))
-        saved = root / "agent/agent_tmp/gpu-cache" / source
+        saved = root / ".agent/agent_tmp/gpu-cache" / source
         assert sha(saved) == ids[original]
         retained[str(saved)] = sha(saved)
     model=analyze_model(out.parent/"model-v1",work)

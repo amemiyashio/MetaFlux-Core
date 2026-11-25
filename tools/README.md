@@ -32,23 +32,23 @@ diagnostic layer performs no repair and stores no state.
 
 ## Agent Harness
 
-The rebuilt harness keeps project policy in `agent/repo_project/`, operation
-contracts in `agent/repo_schemas/`, and execution in `agent/repo_engine/`.
+The rebuilt harness keeps project policy in `.agent/repo_project/`, operation
+contracts in `.agent/repo_schemas/`, and execution in `.agent/repo_engine/`.
 Contract tests are registered as architecture gates and run from the repository
 root so their imports and path checks match `agentctl`:
 
 ```sh
 nix develop . --ignore-environment --keep HOME --keep USER --command \
-  python3 -B -m unittest agent.repo_tests.repo_project.repo_test_contracts
+  env PYTHONPATH=.agent python3 -B -m unittest repo_tests.repo_project.repo_test_contracts
 nix develop . --ignore-environment --keep HOME --keep USER --command \
-  python3 -B -m unittest agent.repo_tests.repo_adapters.repo_test_contracts
+  env PYTHONPATH=.agent python3 -B -m unittest repo_tests.repo_adapters.repo_test_contracts
 nix develop . --ignore-environment --keep HOME --keep USER --command \
-  python3 -B -m unittest agent.repo_tests.repo_core.repo_test_harness
+  env PYTHONPATH=.agent python3 -B -m unittest repo_tests.repo_core.repo_test_harness
 ```
 
 `check-pytorch-cuda-readiness.py` remains a product declaration check. It
-validates the compatibility corpus against `agent/repo-goal.json` and
-`agent/repo_project/repo-product-facts.md`; it does not claim device execution evidence.
+validates the compatibility corpus against `.agent/repo-goal.json` and
+`.agent/repo_project/repo-product-facts.md`; it does not claim device execution evidence.
 
 ## Component Dependency Graph
 

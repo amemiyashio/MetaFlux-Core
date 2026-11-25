@@ -47,7 +47,7 @@ def run(output):
     output.mkdir(parents=True, exist_ok=False)
     write(output / "identities.json", identities())
     env = dict(os.environ, MF_LLAMA_ADAPTIVE_DRAFT="0", MF_BACKEND_TRACE="0", LLAMA_ARG_LOG_VERBOSITY="4")
-    with (ROOT / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (ROOT / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, order in enumerate(ORDERS):
             for arm in order:

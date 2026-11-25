@@ -106,8 +106,8 @@ def main() -> None:
     assert by_id["compute.targets.amd.rdna3.worker"]["language"] == "CXX"
     # Rebuild the optional service route as well as the default stub. The Vulkan
     # module-layout build uses the same pinned SDK and independently checks ABI.
-    from agent.repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
-    context = json.loads((ROOT / "agent/agent_tmp/harness/repo-scheduler.json").read_text())
+    from repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
+    context = json.loads((ROOT / ".agent/agent_tmp/harness/repo-scheduler.json").read_text())
     vulkan()
     build = ROOT / "tmp/build/module-layout-vulkan"
     spec = RepoEnvironmentSpec("vulkan", context["repo_flake_revision"], "")

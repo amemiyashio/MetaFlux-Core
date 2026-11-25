@@ -7,7 +7,7 @@ updated: 2026-10-02
 
 The harness does not infer project policy from the executable, model, process
 tree, Git configuration, or prompt text. A host integration presents a
-normalized event to [`agent/repo_adapters/repo-contract.json`](../../agent/repo_adapters/repo-contract.json)
+normalized event to [`.agent/repo_adapters/repo-contract.json`](../../.agent/repo_adapters/repo-contract.json)
 and receives status, diagnostics, evidence, findings, and one `next_action`.
 
 The adapter files for Codex, Claude, ZCode, and generic clients only map
@@ -19,5 +19,5 @@ For the local command line, use:
 
 ```sh
 nix develop . --ignore-environment --keep HOME --keep USER --command \
-  python3 -B agent/repo_entry/repo_agentctl.py --json inspect
+  python3 -B .agent/repo_entry/repo_agentctl.py --json inspect
 ```

@@ -162,7 +162,7 @@ def run(root, output):
         "source": sha(Path(__file__)), "module": sha(module), "inputs": {str(p): sha(p) for p in inputs},
         "client_revision": "b29c606e28a01b1bc8c1351026a0fa6e616bf6c4",
     })
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, arm in pairs(3):
             folder = output / f"pair{pair}-{arm}"

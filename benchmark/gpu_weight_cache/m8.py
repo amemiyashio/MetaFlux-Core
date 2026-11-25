@@ -121,7 +121,7 @@ def run(root, output, probe):
         check(directory, arm)
         print(f"Passed {name}", flush=True)
 
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for pair, arm in pairs(3):
             for n, k in SHAPES:
@@ -196,7 +196,7 @@ def analyze(root, output):
         assert sha(archive / "v2" / name) == digest, name
     failure = archive / "v1/op-0-r16-18944/execution.json"
     assert read(failure)["returncode"] == 1
-    archive_source = root / "agent/agent_tmp/gpu-tile16"
+    archive_source = root / ".agent/agent_tmp/gpu-tile16"
     assert sha(archive_source / "tile16-v2.py") == read(archive / "v2/identities.json")["source"]["benchmark/gpu_weight_cache/tile16.py"]
     return dict(operator=operators, model=model_results(output) if qualified else None,
                 logits_sha256=logits_hash(output) if qualified else None, rejected_m16=rejection["operator"],

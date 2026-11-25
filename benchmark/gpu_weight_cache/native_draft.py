@@ -86,7 +86,7 @@ def run(root, output, reuse_norm=None):
     jobs = [("audit-15", large, "native", 0, True)]
     for pair, order in enumerate(ORDERS):
         jobs.extend((f"pair{pair}-{arm}", large, arm, pair, False) for arm in order)
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse_norm:
             original = read(reuse_norm / "identities.json")

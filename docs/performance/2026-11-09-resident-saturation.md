@@ -124,7 +124,7 @@ submit→fence 是主机侧围住同步提交及等待的累计时间，包含�
 推荐先采用模型常驻的单请求配置，启动参数与本轮已实测完全对应：
 
 ```sh
-python3 -B agent/repo_entry/repo_write_hook.py -- \
+python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop .#rocm --ignore-environment --keep HOME --keep USER \
   --keep TMPDIR --keep TMP --keep TEMP --keep XDG_CACHE_HOME --command env \
   LD_LIBRARY_PATH="$PWD/tmp/bench/20261109-system-baseline/inputs/client" \

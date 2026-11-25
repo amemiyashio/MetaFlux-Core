@@ -68,7 +68,7 @@ The first three components equal the owning product release. The fourth
 component is `0` for a milestone and the positive local work ordinal for a work
 item. The dotted coordinate is authoritative and is never compacted.
 
-The current product objective and plan live in [`agent/repo-goal.json`](../agent/repo-goal.json).
+The current product objective and plan live in [`.agent/repo-goal.json`](../.agent/repo-goal.json).
 That document separates `repo_release` (the product release gate),
 `repo_initiative` (the product direction), `repo_work_items` (executable slices),
 and the product work-item records. Runtime execution state belongs to the

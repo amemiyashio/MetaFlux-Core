@@ -16,7 +16,7 @@ def validate(base,root):
     changed=subprocess.check_output(['git','diff',ids['revision'],'--name-only'],cwd=root,text=True).splitlines()
     changed+=subprocess.check_output(['git','ls-files','--others','--exclude-standard'],cwd=root,text=True).splitlines()
     exempt={'adapters/ggml/tests/gpu_midsize_check.py','docs/performance/2026-11-10-gpu-midsize.md'}
-    assert all(p in covered or p in exempt or p.startswith('agent/') for p in changed)
+    assert all(p in covered or p in exempt or p.startswith('.agent/') for p in changed)
     for row in ids['files']:assert sha(Path(row['path']))==row['sha256'],row['path']
     assert sha(data/'baseline.so')=='315b485c71e406f1f200c9572613ebafbe0a919c5712f36a96b26e1734a59f1d'
     control=read(data/'control/identities.json')

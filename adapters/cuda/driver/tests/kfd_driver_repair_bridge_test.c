@@ -3120,9 +3120,9 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
 
   char acc_dir[1024];
   if (root_dir[0] != '\0') {
-    snprintf(acc_dir, sizeof(acc_dir), "%s/agent/agent_tmp/acceptance/%s", root_dir, run_id);
+    snprintf(acc_dir, sizeof(acc_dir), "%s/.agent/agent_tmp/acceptance/%s", root_dir, run_id);
   } else {
-    snprintf(acc_dir, sizeof(acc_dir), "agent/agent_tmp/acceptance/%s", run_id);
+    snprintf(acc_dir, sizeof(acc_dir), ".agent/agent_tmp/acceptance/%s", run_id);
   }
   char mkdir_cmd[1024];
   snprintf(mkdir_cmd, sizeof(mkdir_cmd), "mkdir -p %s", acc_dir);
@@ -3145,7 +3145,7 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   size_t kernel_file_size = 0;
   if (sha256_file(kernel_path, kernel_digest, &kernel_file_size) != 0) return;
   char kernel_rel[1024];
-  snprintf(kernel_rel, sizeof(kernel_rel), "agent/agent_tmp/acceptance/%s/kfd_kernels.hsaco", run_id);
+  snprintf(kernel_rel, sizeof(kernel_rel), ".agent/agent_tmp/acceptance/%s/kfd_kernels.hsaco", run_id);
 
   char raw_path[1024];
   snprintf(raw_path, sizeof(raw_path), "%s/measurements.json", acc_dir);
@@ -3208,7 +3208,7 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   if (sha256_file(raw_path, raw_digest, &raw_size) != 0) return;
 
   char raw_rel[1024];
-  snprintf(raw_rel, sizeof(raw_rel), "agent/agent_tmp/acceptance/%s/measurements.json", run_id);
+  snprintf(raw_rel, sizeof(raw_rel), ".agent/agent_tmp/acceptance/%s/measurements.json", run_id);
 
   printf("{\"repo_artifacts\": ["
          "{\"repo_check_id\": \"%s\", \"repo_digest\": \"%s\", \"repo_id\": \"kfd-repair-backend-%s\", \"repo_path\": \"%s\", \"repo_role\": \"backend\", \"repo_run_id\": \"%s\", \"repo_size\": %zu}, "

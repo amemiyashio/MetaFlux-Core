@@ -14,7 +14,7 @@ spec.loader.exec_module(acceptance)
 
 class ServingBuildTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=acceptance.ROOT / "agent/agent_tmp")
+        self.temporary = tempfile.TemporaryDirectory(dir=acceptance.ROOT / ".agent/agent_tmp")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         patched = patch.object(acceptance, "ROOT", self.root)
@@ -28,7 +28,7 @@ class ServingBuildTests(unittest.TestCase):
         self.cache.write_text(f"CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_HOME_DIRECTORY:INTERNAL={self.root}\n")
 
     def frozen(self):
-        capsule = self.root / "agent/agent_tmp/serving-baseline/fixed"
+        capsule = self.root / ".agent/agent_tmp/serving-baseline/fixed"
         capsule.mkdir(parents=True)
         backend = capsule / self.module.name
         backend.write_bytes(self.module.read_bytes())

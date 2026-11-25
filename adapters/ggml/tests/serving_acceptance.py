@@ -16,12 +16,12 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / ".agent"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gpu_acceptance import execute
-from agent.repo_engine.repo_measurements import repo_artifact_record, repo_file_digest, repo_policy_digest, repo_serving_workload
-from agent.repo_engine.repo_policy import load_repo_acceptance_policy
-from agent.repo_engine.repo_write_boundary import repo_writable_path
+from repo_engine.repo_measurements import repo_artifact_record, repo_file_digest, repo_policy_digest, repo_serving_workload
+from repo_engine.repo_policy import load_repo_acceptance_policy
+from repo_engine.repo_write_boundary import repo_writable_path
 
 
 def _write(path, document):
@@ -30,10 +30,10 @@ def _write(path, document):
 
 
 def _lock_path():
-    context = ROOT / "agent/agent_tmp/harness/repo-scheduler.json"
+    context = ROOT / ".agent/agent_tmp/harness/repo-scheduler.json"
     owner = Path(json.loads(context.read_text())["repo_scheduler_root"]) if context.exists() else ROOT
     # The scheduler root is a repository directory inside the launcher workspace.
-    return repo_writable_path(owner / "agent/agent_tmp/locks/gpu-gfx1103.lock")
+    return repo_writable_path(owner / ".agent/agent_tmp/locks/gpu-gfx1103.lock")
 
 
 @contextmanager
@@ -115,7 +115,7 @@ def _run(argv, output, *, env=None, stderr_output=None):
 def _state():
     check = os.environ.get("METAFLUX_REPO_CHECK_ID", "w4a16-route")
     run = os.environ.get("METAFLUX_REPO_RUN_ID", uuid.uuid4().hex)
-    directory = ROOT / "agent/agent_tmp/acceptance" / run / check
+    directory = ROOT / ".agent/agent_tmp/acceptance" / run / check
     directory.mkdir(parents=True, exist_ok=True)
     return check, run, directory
 
@@ -226,7 +226,7 @@ def _serving():
     policy = load_repo_acceptance_policy(check, ROOT)
     if not policy:
         raise ValueError("serving check has no project acceptance policy")
-    baseline_dir = ROOT / "agent/agent_tmp/serving-baseline"
+    baseline_dir = ROOT / ".agent/agent_tmp/serving-baseline"
     baseline_manifest = baseline_dir / "repo-baseline.json"
     baseline = check == "serving-baseline"
     previous = json.loads(baseline_manifest.read_text()) if baseline_manifest.is_file() else None

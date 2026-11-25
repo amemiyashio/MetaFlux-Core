@@ -18,7 +18,7 @@ modules while preserving the C17 application closure.
   and the halves of each transport (`client/` into the application closure,
   `worker/` into the daemon) follow the load image, not the function.
 - **By artifact**: `tests/` (cross-component qualification), `cmake/` `nix/`
-  `toolchains/` (build), `packaging/` (release), `docs/` `agent/` (records).
+  `toolchains/` (build), `packaging/` (release), `docs/` `.agent/` (records).
 
 `adapters/` presents application ecosystems. `execution/` owns hardware and OS
 mechanisms; its C17 KFD bridge can be linked into an application, while its C++
@@ -71,7 +71,7 @@ The user-selected vocabulary and full responsibility split are defined in
 `compute`, `execution`, `transports`, `services`, and `contracts`. Its target
 paths and component names describe this source layout. Actual supported shapes,
 ownership rules and shared execution mechanisms are described there. Formal
-acceptance and integrated progress remain owned by `agent/repo-goal.json` and
+acceptance and integrated progress remain owned by `.agent/repo-goal.json` and
 the existing task lifecycle.
 
 Dependency points from volatile to stable. Contracts have no implementation
@@ -109,10 +109,10 @@ link graph alone does not prove all source boundaries are enforced.
 | Physical device (ICD/driver) selection for the Nix toolchain | pinned Nix output ICDs, recipe in [`toolchains/README.md`](../../toolchains/README.md) |
 | Research-only upstream source pointers | `references/` manifests, notes, and on-demand exact submodule gitlinks (decision-0047); never a build or release dependency |
 | Workspace scratch (CMake trees, debug-kernel overlay, measurement dumps, retained work dirs) | `tmp/` under the repository root (decision-0042); gitignored except [`tmp/README.md`](../../tmp/README.md) |
-| Agent project policy and owner cards | `agent/repo_project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
-| Agent operation contracts | `agent/repo_entry/repo_agentctl.py` defines the six public operations; `agent/repo_schemas/` defines data contracts |
-| Shared Agent engine and adapters | `agent/repo_engine/`, `agent/repo_adapters/`, and `agent/repo_schemas/` |
-| Current Agent operation, state, evidence, and diagnostics | Git-ignored `agent/agent_tmp/`; never product authority or tracked content |
+| Agent project policy and owner cards | `.agent/repo_project/`, with Goal, constraints, owners, risk profiles, roadmap views, and product facts |
+| Agent operation contracts | `.agent/repo_entry/repo_agentctl.py` defines the six public operations; `.agent/repo_schemas/` defines data contracts |
+| Shared Agent engine and adapters | `.agent/repo_engine/`, `.agent/repo_adapters/`, and `.agent/repo_schemas/` |
+| Current Agent operation, state, evidence, and diagnostics | Git-ignored `.agent/agent_tmp/`; never product authority or tracked content |
 | Installed compiler/AOT cache | `/var/cache/metaflux/compiler` and `/var/lib/metaflux/aot` (decision-0014); not workspace scratch |
 | Planned-but-unimplemented component | a section in [`docs/roadmap.md`](../roadmap.md), no directory |
 

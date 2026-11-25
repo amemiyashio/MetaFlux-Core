@@ -24,7 +24,7 @@ from typing import Generator
 
 # Repository root discovery
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PRIVILEGE_HELPER = REPO_ROOT / "agent/repo_entry/repo_host_privilege.py"
+PRIVILEGE_HELPER = REPO_ROOT / ".agent/repo_entry/repo_host_privilege.py"
 BUILD_DIR = REPO_ROOT / "tmp/build/dev"
 
 # Import unified CPU+GPU power telemetry module

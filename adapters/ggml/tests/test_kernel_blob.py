@@ -17,7 +17,7 @@ spec.loader.exec_module(generator)
 
 class KernelVerifierTests(unittest.TestCase):
     def run_check(self, committed, version="22.1.8"):
-        temporary_root = ROOT / "agent/agent_tmp/kernel-verifier-tests"
+        temporary_root = ROOT / ".agent/agent_tmp/kernel-verifier-tests"
         temporary_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=temporary_root) as temporary:
             root = Path(temporary)

@@ -1,10 +1,10 @@
 # Roadmap Homes
 
-The current objective and plan in `agent/repo-goal.json` are canonical. The goal
+The current objective and plan in `.agent/repo-goal.json` are canonical. The goal
 separates the product release gate, product initiative, executable work items, and
 epoch/batch/task execution state. Concise roadmap views live under
-`agent/repo_project/repo_roadmap/`, and owner cards under
-`agent/repo_project/repo_owners/` identify source homes. No second progress ledger is
+`.agent/repo_project/repo_roadmap/`, and owner cards under
+`.agent/repo_project/repo_owners/` identify source homes. No second progress ledger is
 maintained here.
 
 The retained `work-item-high-throughput-serving-0001` belongs to
@@ -34,7 +34,7 @@ are open. See the [paired measurements](performance/2026-11-18-amd-managed.md).
 milestone-0.2.0.0 reuses the established component boundaries while making the
 stock client the observable goal. This diagram is the target qualification
 path; the compatibility and backend owner cards in
-[`agent/repo_project/repo_owners/`](../agent/repo_project/repo_owners/) own current implementation
+[`.agent/repo_project/repo_owners/`](../.agent/repo_project/repo_owners/) own current implementation
 and remaining qualification:
 
 ```text
@@ -68,5 +68,5 @@ an existing owner.
 
 `linux-kernel-drivers/compat/` is a future source home, created when a supported target kernel
 requires a real API shim. Until then, keep the requirement in the transport
-owner card in [`agent/repo_project/repo_owners/repo-transport.json`](../agent/repo_project/repo_owners/repo-transport.json)
+owner card in [`.agent/repo_project/repo_owners/repo-transport.json`](../.agent/repo_project/repo_owners/repo-transport.json)
 without a placeholder directory or a claim of implemented shim coverage.

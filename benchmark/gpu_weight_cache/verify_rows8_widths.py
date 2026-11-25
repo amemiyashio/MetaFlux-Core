@@ -124,7 +124,7 @@ def main():
         3584: "ba28fd2881d4561e8af9f7788e1e98b28dae4102cae22d039336fd18411bcd3b",
     }
     observations = {}
-    with (root / "agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
+    with (root / ".agent/agent_tmp/locks/gpu-gfx1103.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if options.i8_split_rows:
             for model, hidden, ffn, kv, vocab, expected in models:

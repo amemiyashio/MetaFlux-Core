@@ -6,7 +6,7 @@ updated: 2026-10-02
 # Host Helper Boundary
 
 Host privilege is a narrow utility, separate from the task state machine. The
-entry point is [`agent/repo_entry/repo_host_privilege.py`](../../agent/repo_entry/repo_host_privilege.py)
+entry point is [`.agent/repo_entry/repo_host_privilege.py`](../../.agent/repo_entry/repo_host_privilege.py)
 and it exposes only the package and driver actions required by existing build
 and qualification tools.
 
