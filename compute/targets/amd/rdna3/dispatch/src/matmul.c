@@ -439,6 +439,7 @@ struct projection_plan {
     uint64_t generation, cast, kernel, reduce;
     uint32_t m, n, k, split, tiled_m, kernel_lds, reduce_lds;
     uint32_t grid_x, grid_y, grid_z, reduce_x;
+    uint16_t wg_threads;
     bool w4, batched, wmma16, wide_rows, fused_cast, has_bias, reduce_2d, tail_safe, allow_tail;
 };
 
@@ -467,34 +468,63 @@ static const struct projection_plan *prepare_projection(uint64_t generation, uin
                                    .batched=batched, .wmma16=wmma16, .wide_rows=wide_rows,
                                    .fused_cast=fused_cast, .has_bias=has_bias, .allow_tail=allow_tail};
     plan.tiled_m = m;
+    plan.wg_threads = MF_W_GEMV_THREADS;
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
     if (wmma16) {
-        const bool use_64 = (m > 32U);
-        const bool use_32 = (!use_64 && m > 16U);
-        const uint32_t wg_x = n / MF_W_ROW_TILE;
-        const uint32_t wg_y = use_64 ? ((m + 63U) / 64U)
-                            : (use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
-        const uint32_t cu = mf_kfd_bridge_cu_count();
-        plan.split = mf_choose_split_k(n, k);
-        static int wmma16_split_cap = -1;
-        if (wmma16_split_cap < 0) {
-            const char *sc = getenv("MF_METAFLUX_WMMA16_SPLIT_CAP");
-            wmma16_split_cap = sc ? atoi(sc) : 0;
+        const bool use_n64 = (n >= 2048U && n <= 4096U && m >= 8U && m <= 64U && k >= 1024U && k <= 4096U);
+        const bool use_128_split = (m > 64U && m <= 128U && n >= 2048U && n <= 4096U && k >= 8192U);
+        if (use_n64) {
+            const uint32_t wg_x = n / 64U;
+            plan.split = 1U;
+            plan.wg_threads = 128U;
+            if (m > 32U) {
+                name = "gemm_wmma_w4a16_64x64";
+                plan.grid_y = (m + 63U) / 64U;
+            } else if (m > 16U) {
+                name = "gemm_wmma_w4a16_32x64";
+                plan.grid_y = (m + 31U) / 32U;
+            } else {
+                name = "gemm_wmma_w4a16_16x64";
+                plan.grid_y = (m + 15U) / 16U;
+            }
+            plan.grid_x = wg_x * plan.wg_threads;
+            plan.grid_z = 1U;
+        } else if (use_128_split) {
+            const uint32_t wg_x = n / MF_W_ROW_TILE;
+            const uint32_t wg_y = (m + 127U) / 128U;
+            plan.split = (k >= 8192U) ? 3U : 2U;
+            name = "gemm_wmma_w4a16_128x128_split_k";
+            plan.grid_x = wg_x * MF_W_GEMV_THREADS;
+            plan.grid_y = wg_y;
+            plan.grid_z = plan.split;
+        } else {
+            const bool use_64 = (m > 32U);
+            const bool use_32 = (!use_64 && m > 16U);
+            const uint32_t wg_x = n / MF_W_ROW_TILE;
+            const uint32_t wg_y = use_64 ? ((m + 63U) / 64U)
+                                : (use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
+            const uint32_t cu = mf_kfd_bridge_cu_count();
+            plan.split = mf_choose_split_k(n, k);
+            static int wmma16_split_cap = -1;
+            if (wmma16_split_cap < 0) {
+                const char *sc = getenv("MF_METAFLUX_WMMA16_SPLIT_CAP");
+                wmma16_split_cap = sc ? atoi(sc) : 0;
+            }
+            const uint32_t wgs = wg_x * wg_y;
+            const uint32_t target_wgs = cu * 7U;
+            uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
+                                                : ((target_wgs + wgs - 1U) / (wgs ? wgs : 1U));
+            if (wmma16_split_cap == 0 && cap < 3U) cap = 3U;
+            if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
+                plan.split = cap;
+            }
+            name = use_64 ? "gemm_wmma_w4a16_64x128_split_k"
+                          : (use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k");
+            plan.grid_x = wg_x * MF_W_GEMV_THREADS;
+            plan.grid_y = wg_y;
+            plan.grid_z = plan.split;
         }
-        const uint32_t wgs = wg_x * wg_y;
-        const uint32_t target_wgs = cu * 7U;
-        uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
-                                            : ((target_wgs + wgs - 1U) / (wgs ? wgs : 1U));
-        if (wmma16_split_cap == 0 && cap < 3U) cap = 3U;
-        if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
-            plan.split = cap;
-        }
-        name = use_64 ? "gemm_wmma_w4a16_64x128_split_k"
-                      : (use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k");
-        plan.grid_x = wg_x * MF_W_GEMV_THREADS;
-        plan.grid_y = wg_y;
-        plan.grid_z = plan.split;
     } else if (batched) {
         plan.split = 1U;
         const bool prefill64 = w4 && (m % MF_W_ROW_TILE) != 0U &&
@@ -596,7 +626,7 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
      * M=65..128 (N<=1024, e.g. K/V projections that otherwise launch only 4 WGs on 12 CUs). */
     const bool wmma64_narrow = weight->w4 && wmma16_env_cached != 0 && k >= 1024U && (
         (m > 32U && m <= 64U && n <= 4096U) ||
-        (m > 64U && m <= 128U && n <= 1024U));
+        (m > 64U && m <= 128U && (n <= 1024U || (n >= 2048U && n <= 4096U && k >= 8192U))));
     const bool wmma16 = wmma64_narrow ||
                         (weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
                                         (wmma16_env_cached == 2 && m >= 8U && m <= 32U)));
@@ -720,7 +750,7 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
                   weight->packed_va, weight->scales_va, split_k == 1U ? bias_va : 0ULL,
                   m, n, k, MF_W_GROUP_SIZE, split_k, 0};
         ok = mf_queue_enqueue_flags(plan->kernel, &args, sizeof(args), plan->grid_x, plan->grid_y, plan->grid_z,
-                                    MF_W_GEMV_THREADS, 1U, 1U, plan->kernel_lds,
+                                    plan->wg_threads, 1U, 1U, plan->kernel_lds,
                                     (split_k > 1U ? inter_flags : matmul_tail_flags) | sibling_flag);
         if (ok && split_k > 1U) {
             if (plan->reduce_2d) {
