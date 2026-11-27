@@ -1013,27 +1013,83 @@ static bool mf_argsort_dispatch(struct ggml_tensor * node) {
 }
 
 bool mf_ops_supported(const struct ggml_tensor * node) {
-    uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0, elements = 0, d = 0, n_kv = 0;
-    uint32_t n_head_kv = 0, n_q = 0, mask_pass = 0;
-    float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f, scale = 0.0f;
-    return mf_meta_supported(node) || mf_kv_rows_supported(node) || mf_get_rows_supported(node) ||
-           mf_small_f32_matmul_supported(node) || mf_argmax_supported(node) ||
-           mf_fill_supported(node) || mf_pad_supported(node) || mf_top_k_supported(node) ||
-           mf_argsort_supported(node) ||
-           mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor) ||
-           mf_glu_shape(node, &elements) ||
-           mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale);
+    if (node == NULL) return false;
+    switch (node->op) {
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return mf_meta_supported(node);
+        case GGML_OP_SET_ROWS:
+            return mf_kv_rows_supported(node);
+        case GGML_OP_GET_ROWS:
+            return mf_get_rows_supported(node);
+        case GGML_OP_MUL_MAT:
+            return mf_small_f32_matmul_supported(node);
+        case GGML_OP_ARGMAX:
+            return mf_argmax_supported(node);
+        case GGML_OP_FILL:
+            return mf_fill_supported(node);
+        case GGML_OP_PAD:
+            return mf_pad_supported(node);
+        case GGML_OP_TOP_K:
+            return mf_top_k_supported(node);
+        case GGML_OP_ARGSORT:
+            return mf_argsort_supported(node);
+        case GGML_OP_ROPE: {
+            uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
+            float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
+            return mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor);
+        }
+        case GGML_OP_GLU: {
+            uint32_t elements = 0;
+            return mf_glu_shape(node, &elements);
+        }
+        case GGML_OP_FLASH_ATTN_EXT: {
+            uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
+            float scale = 0.0f;
+            return mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale);
+        }
+        default:
+            return false;
+    }
 }
 
 bool mf_ops_dispatch(struct ggml_tensor * node) {
-    return mf_ops_dispatch_versioned(node,0);
+    return mf_ops_dispatch_versioned(node, 0);
 }
 
 bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version) {
-    return mf_meta_dispatch(node) || mf_kv_rows_dispatch(node) || mf_get_rows_dispatch(node) ||
-           mf_small_f32_matmul_dispatch(node) || mf_argmax_dispatch(node) ||
-           mf_fill_dispatch(node) || mf_pad_dispatch(node) || mf_top_k_dispatch(node) ||
-           mf_argsort_dispatch(node) ||
-           mf_rope_dispatch(node,version) || mf_glu_dispatch(node) ||
-           mf_attn_dispatch(node);
+    if (node == NULL) return false;
+    switch (node->op) {
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return mf_meta_dispatch(node);
+        case GGML_OP_SET_ROWS:
+            return mf_kv_rows_dispatch(node);
+        case GGML_OP_GET_ROWS:
+            return mf_get_rows_dispatch(node);
+        case GGML_OP_MUL_MAT:
+            return mf_small_f32_matmul_dispatch(node);
+        case GGML_OP_ARGMAX:
+            return mf_argmax_dispatch(node);
+        case GGML_OP_FILL:
+            return mf_fill_dispatch(node);
+        case GGML_OP_PAD:
+            return mf_pad_dispatch(node);
+        case GGML_OP_TOP_K:
+            return mf_top_k_dispatch(node);
+        case GGML_OP_ARGSORT:
+            return mf_argsort_dispatch(node);
+        case GGML_OP_ROPE:
+            return mf_rope_dispatch(node, version);
+        case GGML_OP_GLU:
+            return mf_glu_dispatch(node);
+        case GGML_OP_FLASH_ATTN_EXT:
+            return mf_attn_dispatch(node);
+        default:
+            return false;
+    }
 }
