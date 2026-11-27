@@ -25,6 +25,10 @@ set_tests_properties(
 )
 
 add_executable(metafluxd_process_snapshot_test process_snapshot.c)
+target_include_directories(
+  metafluxd_process_snapshot_test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
 target_link_libraries(metafluxd_process_snapshot_test PRIVATE MetaFlux::ClientFastpath)
 metaflux_configure_target(metafluxd_process_snapshot_test C)
 

@@ -1,6 +1,7 @@
 #ifndef METAFLUX_SERVICE_SERVER_INTERNAL_HPP
 #define METAFLUX_SERVICE_SERVER_INTERNAL_HPP
 
+#include "daemon_limits.h"
 #include "execution.hpp"
 #include "server.hpp"
 
@@ -67,15 +68,15 @@ inline constexpr std::uint64_t kIdentityRecordId = 1U;
 inline constexpr std::uint64_t kDeviceGeneration = 1U;
 inline constexpr std::uint64_t kObjectGeneration = 1U;
 inline constexpr std::uint64_t kFirstObjectId = 1024U;
-inline constexpr std::uint64_t kMemoryCapacity = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr std::uint64_t kMaximumObjectSize = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr std::uint64_t kMaximumMappedBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kMemoryCapacity = MF_DAEMON_MEMORY_CAPACITY_BYTES;
+inline constexpr std::uint64_t kMaximumObjectSize = MF_DAEMON_MAXIMUM_OBJECT_SIZE_BYTES;
+inline constexpr std::uint64_t kMaximumMappedBytes = MF_DAEMON_MAXIMUM_MAPPED_BYTES;
 inline constexpr std::uint64_t kUtilizationWindowNs = 100U * 1000U * 1000U;
-inline constexpr std::size_t kMaximumObjects = 16384U;
+inline constexpr std::size_t kMaximumObjects = MF_DAEMON_MAXIMUM_OBJECTS;
 inline constexpr std::size_t kMaximumSessions = 64U;
 inline constexpr std::size_t kMaximumUidSessions = 16U;
-inline constexpr std::uint64_t kMaximumGlobalMappedBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr std::size_t kMaximumGlobalMappedObjects = 16384U;
+inline constexpr std::uint64_t kMaximumGlobalMappedBytes = MF_DAEMON_MAXIMUM_GLOBAL_MAPPED_BYTES;
+inline constexpr std::size_t kMaximumGlobalMappedObjects = MF_DAEMON_MAXIMUM_GLOBAL_MAPPED_OBJECTS;
 inline constexpr int kSessionPollMilliseconds = 2;
 inline constexpr int kAcceptPollMilliseconds = 25;
 inline constexpr std::uint64_t kHandshakeTimeoutNs = 1000U * 1000U * 1000U;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "daemon_limits.h"
 #include "metaflux/client/fastpath.h"
 
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -23,12 +25,15 @@
 
 #define TEST_MEMORY_BYTES (UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024))
 #define DEAD_PROCESS_MEMORY_BYTES (UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024))
-#define TEST_MAPPING_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define TEST_MAPPING_BYTES MF_DAEMON_MAXIMUM_OBJECT_SIZE_BYTES
 #define LEGACY_TEST_MEMORY_BYTES UINT64_C(4096)
 #define TEST_QUOTA_REPLACEMENT_SESSION_COUNT UINT32_C(14)
-#define TEST_OBJECT_REUSE_COUNT UINT32_C(4100)
+#define TEST_OBJECT_REUSE_COUNT (MF_DAEMON_MAXIMUM_OBJECTS + UINT32_C(16))
 #define TEST_PRUNE_BACKLOG_REQUEST_BASE UINT64_C(0x6600)
 #define TEST_BOUNDED_CLOSE_ATTEMPTS UINT32_C(100)
+
+_Static_assert(UINT64_C(4) * TEST_MAPPING_BYTES == MF_DAEMON_MAXIMUM_MAPPED_BYTES,
+               "four maximum-size mappings must fill the per-UID mapped byte quota");
 
 typedef struct legacy_session {
   mf_registry_view_id_v1 view_id;
@@ -280,6 +285,31 @@ static int send_context_control_no_wait(mf_client_session_v1* session) {
   return 1;
 }
 
+static int create_sparse_readonly_payload(uint64_t byte_count, mf_client_payload_v1* out_payload) {
+  long created_fd = -1;
+  int fd = -1;
+  const int seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL;
+  if (out_payload == (mf_client_payload_v1*)0 || byte_count == UINT64_C(0) ||
+      byte_count > (uint64_t)INT64_MAX) {
+    return 0;
+  }
+  (void)memset(out_payload, 0, sizeof(*out_payload));
+  out_payload->owned_fd = -1;
+  created_fd =
+      syscall(SYS_memfd_create, "metaflux-quota-payload-v1", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (created_fd < 0 || created_fd > INT_MAX) {
+    return 0;
+  }
+  fd = (int)created_fd;
+  if (ftruncate(fd, (off_t)byte_count) != 0 || fcntl(fd, F_ADD_SEALS, seals) != 0) {
+    (void)close(fd);
+    return 0;
+  }
+  out_payload->owned_fd = fd;
+  out_payload->mapping_size = byte_count;
+  return 1;
+}
+
 static int register_host_memory(mf_client_session_v1* session, const mf_client_payload_v1* payload,
                                 uint32_t expected_status, uint64_t* out_id,
                                 uint64_t* out_generation) {
@@ -354,7 +384,7 @@ static int read_memory_used(mf_client_session_v1* observer, uint64_t expected_by
     if (mf_client_registry_read_telemetry_v1(&observer->registry, &handle, &telemetry) ==
             MF_SHARED_SUCCESS &&
         telemetry.memory_used_bytes == expected_bytes &&
-        telemetry.memory_capacity_bytes == UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024)) {
+        telemetry.memory_capacity_bytes == MF_DAEMON_MEMORY_CAPACITY_BYTES) {
       return 1;
     }
     short_pause();
@@ -716,8 +746,7 @@ int main(int argc, char** argv) {
     goto cleanup;
   }
   second_compute_connected = 1;
-  if (mf_client_payload_create_v1((const uint8_t*)0, TEST_MAPPING_BYTES, UINT32_C(0),
-                                  &shared_payload) != MF_SHARED_SUCCESS ||
+  if (!create_sparse_readonly_payload(TEST_MAPPING_BYTES, &shared_payload) ||
       !register_host_memory(&compute, &shared_payload, MF_CLIENT_CONTROL_OK, &mapped_ids[0],
                             &mapped_generations[0]) ||
       !register_host_memory(&compute, &shared_payload, MF_CLIENT_CONTROL_OK, &mapped_ids[1],
@@ -731,6 +760,7 @@ int main(int argc, char** argv) {
       !release_host_memory(&compute, mapped_ids[0], mapped_generations[0]) ||
       !register_host_memory(&second_compute, &shared_payload, MF_CLIENT_CONTROL_OK, &mapped_ids[4],
                             &mapped_generations[4])) {
+    (void)fprintf(stderr, "mapped-byte quota check failed\n");
     goto cleanup;
   }
   if (!allocate_memory(&compute, TEST_MEMORY_BYTES, &object_id, &object_generation) ||
