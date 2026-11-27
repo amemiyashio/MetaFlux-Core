@@ -7,8 +7,8 @@ static mf_backend_status_v1 submit(mf_backend_instance_v1 instance,
     mf_backend_queue_v1 queue,const mf_backend_launch_v1* request,mf_backend_event_v1 event) {
   if (!request || queue!=1 || event!=1) return MF_BACKEND_INVALID_ARGUMENT;
   if (instance!=mf_kfd_bridge_generation()) return MF_BACKEND_DEVICE_LOST;
-  if (request->flags & ~(MF_BACKEND_LAUNCH_AGENT_COHERENCE | MF_BACKEND_LAUNCH_DEFER_DOORBELL |
-                         MF_BACKEND_LAUNCH_NO_BARRIER)) {
+  if (request->flags & ~(MF_BACKEND_LAUNCH_NO_COMPLETION | MF_BACKEND_LAUNCH_AGENT_COHERENCE |
+                         MF_BACKEND_LAUNCH_DEFER_DOORBELL | MF_BACKEND_LAUNCH_NO_BARRIER)) {
     return MF_BACKEND_UNSUPPORTED;
   }
   const uint64_t ticket=mf_kfd_bridge_launch_bound_flags(instance,request->kernel_id,

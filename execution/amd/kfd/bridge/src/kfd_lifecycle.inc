@@ -466,6 +466,8 @@ int mf_kfd_bridge_init(const void* code, size_t code_size) {
     g_kfd.signal_slots[i].signal = sig;
     __atomic_store_n(&g_kfd.signal_slots[i].assigned_ticket, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_kfd.signal_slots[i].completed_ticket, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_kfd.signal_slots[i].no_completion_ticket, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_kfd.signal_slots[i].no_barrier_ticket, 0, __ATOMIC_RELAXED);
     g_kfd.signal_pool_count = i + 1U;
   }
   if (g_kfd.signal_pool_count == 0) {
@@ -680,6 +682,8 @@ static int mf_kfd_bridge_internal_shutdown_locked(void) {
       }
       __atomic_store_n(&g_kfd.signal_slots[i].assigned_ticket, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&g_kfd.signal_slots[i].completed_ticket, 0, __ATOMIC_RELAXED);
+      __atomic_store_n(&g_kfd.signal_slots[i].no_completion_ticket, 0, __ATOMIC_RELAXED);
+      __atomic_store_n(&g_kfd.signal_slots[i].no_barrier_ticket, 0, __ATOMIC_RELAXED);
     }
     g_kfd.signal_pool_count = 0;
   }

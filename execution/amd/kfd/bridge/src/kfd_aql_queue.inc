@@ -336,87 +336,114 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
 
   const uint32_t slot_idx = (uint32_t)((my_ticket - 1U) % g_kfd.signal_pool_count);
   const hsa_signal_t completion = g_kfd.signal_slots[slot_idx].signal;
+  const int no_completion = (launch_flags & MF_BACKEND_LAUNCH_NO_COMPLETION) != 0 &&
+                            !wait_completion &&
+                            !g_kfd.test_pre_assign_hook &&
+                            !g_kfd.test_slot_wait_hook &&
+                            !g_kfd.test_gpu_gate_hook;
 
   if (my_ticket > g_kfd.signal_pool_count) {
     const uint64_t prev_ticket = my_ticket - g_kfd.signal_pool_count;
-    const uint64_t db_now = __atomic_load_n(&g_kfd.last_doorbell_ticket, __ATOMIC_ACQUIRE);
-    if (prev_ticket > db_now) {
-      g_kfd.fn.signal_store_screlease(g_kfd.hsa_queue->doorbell_signal, (int64_t)(prev_ticket - 1U));
-      uint64_t cur_db = db_now;
-      while (prev_ticket > cur_db &&
-             !__atomic_compare_exchange_n(&g_kfd.last_doorbell_ticket, &cur_db, prev_ticket,
-                                          0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-    }
-
-    if (g_kfd.test_slot_wait_hook) {
-      g_kfd.test_slot_wait_hook(my_ticket, prev_ticket, g_kfd.test_slot_wait_user_data);
-    }
-
-    /* Step 1: Wait until prev_ticket is genuinely assigned to this slot.
-     * Prevents observing an unreset signal (value 0 from a 2-generations-prior dispatch)
-     * as proof of prev_ticket completion. */
-    uint32_t assign_spins = 0;
-    while (__atomic_load_n(&g_kfd.signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
-      if (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
-        break;
-      }
-      if (++assign_spins > 20000000) {
-        __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
-        if (has_kernarg) {
-          __atomic_fetch_sub(&g_kfd.kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
-        }
-        LAUNCH_RETURN(0);
-      }
-      if ((assign_spins & 0x7F) == 0) {
-        sched_yield();
-      } else {
-        __builtin_ia32_pause();
-      }
-    }
-
-    /* Step 2: Now that prev_ticket has reset the signal to 1 and assigned the slot,
-     * wait for prev_ticket to genuinely finish execution on GPU. */
-    uint32_t sig_spins = 0;
-    while (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
-      if (mf_kfd_bridge_completion_ok(1,completion.handle!=0,g_kfd.fn.signal_load_scacquire(completion))) {
-        uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
-        while (prev_ticket > cur_c &&
-               !__atomic_compare_exchange_n(&g_kfd.signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+    if (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+      const uint64_t db_now = __atomic_load_n(&g_kfd.last_doorbell_ticket, __ATOMIC_ACQUIRE);
+      if (prev_ticket > db_now) {
+        g_kfd.fn.signal_store_screlease(g_kfd.hsa_queue->doorbell_signal, (int64_t)(prev_ticket - 1U));
+        uint64_t cur_db = db_now;
+        while (prev_ticket > cur_db &&
+               !__atomic_compare_exchange_n(&g_kfd.last_doorbell_ticket, &cur_db, prev_ticket,
                                             0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-        break;
       }
-      if (++sig_spins > 100000) {
-        const hsa_signal_value_t settled = mf_kfd_bridge_shared_signal_wait(
-            completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
-        if (!mf_kfd_bridge_completion_ok(1,completion.handle!=0,settled)) {
+
+      if (g_kfd.test_slot_wait_hook) {
+        g_kfd.test_slot_wait_hook(my_ticket, prev_ticket, g_kfd.test_slot_wait_user_data);
+      }
+
+      /* Step 1: Wait until prev_ticket is genuinely assigned to this slot.
+       * Prevents observing an unreset signal (value 0 from a 2-generations-prior dispatch)
+       * as proof of prev_ticket completion. */
+      uint32_t assign_spins = 0;
+      while (__atomic_load_n(&g_kfd.signal_slots[slot_idx].assigned_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+        if (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
+          break;
+        }
+        if (++assign_spins > 20000000) {
           __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
           if (has_kernarg) {
             __atomic_fetch_sub(&g_kfd.kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
           }
           LAUNCH_RETURN(0);
         }
-        uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
-        while (prev_ticket > cur_c &&
-               !__atomic_compare_exchange_n(&g_kfd.signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
-                                            0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-        break;
+        if ((assign_spins & 0x7F) == 0) {
+          sched_yield();
+        } else {
+          __builtin_ia32_pause();
+        }
       }
-      if ((sig_spins & 0x7F) == 0) {
-        sched_yield();
-      } else {
-        __builtin_ia32_pause();
+
+      if (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket &&
+          __atomic_load_n(&g_kfd.signal_slots[slot_idx].no_completion_ticket, __ATOMIC_ACQUIRE) >= prev_ticket) {
+        if (mf_kfd_bridge_internal_sync_ticket_locked(prev_ticket) != 0) {
+          __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+          if (has_kernarg) {
+            __atomic_fetch_sub(&g_kfd.kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+          }
+          LAUNCH_RETURN(0);
+        }
+      }
+
+      /* Step 2: Now that prev_ticket has reset the signal to 1 and assigned the slot,
+       * wait for prev_ticket to genuinely finish execution on GPU. */
+      uint32_t sig_spins = 0;
+      while (__atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE) < prev_ticket) {
+        if (mf_kfd_bridge_completion_ok(1,completion.handle!=0,g_kfd.fn.signal_load_scacquire(completion))) {
+          uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+          while (prev_ticket > cur_c &&
+                 !__atomic_compare_exchange_n(&g_kfd.signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+                                              0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+          break;
+        }
+        if (++sig_spins > 100000) {
+          const hsa_signal_value_t settled = mf_kfd_bridge_shared_signal_wait(
+              completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
+          if (!mf_kfd_bridge_completion_ok(1,completion.handle!=0,settled)) {
+            __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+            if (has_kernarg) {
+              __atomic_fetch_sub(&g_kfd.kernarg_in_flight_allocations, 1U, __ATOMIC_RELEASE);
+            }
+            LAUNCH_RETURN(0);
+          }
+          uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+          while (prev_ticket > cur_c &&
+                 !__atomic_compare_exchange_n(&g_kfd.signal_slots[slot_idx].completed_ticket, &cur_c, prev_ticket,
+                                              0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+          break;
+        }
+        if ((sig_spins & 0x7F) == 0) {
+          sched_yield();
+        } else {
+          __builtin_ia32_pause();
+        }
       }
     }
   }
 
-  pkt->completion_signal = completion.handle;
-  if (g_kfd.test_pre_assign_hook) {
-    g_kfd.test_pre_assign_hook(my_ticket, g_kfd.test_pre_assign_user_data);
+  if (launch_flags & MF_BACKEND_LAUNCH_NO_BARRIER) {
+    __atomic_store_n(&g_kfd.signal_slots[slot_idx].no_barrier_ticket, my_ticket, __ATOMIC_RELEASE);
   }
-  /* Reset the signal while the packet is still invalid, before publication. */
-  g_kfd.fn.signal_store_screlease(completion, 1);
-  /* Mark slot as assigned to my_ticket AFTER resetting the signal */
-  __atomic_store_n(&g_kfd.signal_slots[slot_idx].assigned_ticket, my_ticket, __ATOMIC_RELEASE);
+  if (no_completion) {
+    pkt->completion_signal = 0ULL;
+    __atomic_store_n(&g_kfd.signal_slots[slot_idx].no_completion_ticket, my_ticket, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_kfd.signal_slots[slot_idx].assigned_ticket, my_ticket, __ATOMIC_RELEASE);
+  } else {
+    pkt->completion_signal = completion.handle;
+    if (g_kfd.test_pre_assign_hook) {
+      g_kfd.test_pre_assign_hook(my_ticket, g_kfd.test_pre_assign_user_data);
+    }
+    /* Reset the signal while the packet is still invalid, before publication. */
+    g_kfd.fn.signal_store_screlease(completion, 1);
+    /* Mark slot as assigned to my_ticket AFTER resetting the signal */
+    __atomic_store_n(&g_kfd.signal_slots[slot_idx].assigned_ticket, my_ticket, __ATOMIC_RELEASE);
+  }
 
   uint16_t scope_bits = (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE)
       ? (uint16_t)(AQL_HEADER_SCACQUIRE_AGENT | AQL_HEADER_SCRELEASE_AGENT)
@@ -470,6 +497,65 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
 #undef LAUNCH_RETURN
 }
 
+static int mf_kfd_bridge_sync_barrier_locked(uint64_t wait_timeout, hsa_wait_state_t wait_state) {
+  if (g_kfd.hsa_queue == NULL || g_kfd.queue_hw == NULL || g_kfd.ring_packets == NULL ||
+      g_kfd.completion_signal.handle == 0 || g_kfd.signal_pool_count == 0) {
+    return -1;
+  }
+  uint64_t index = 0;
+  if (!mf_kfd_aql_reserve(&g_kfd.queue_hw->write_dispatch_id, &g_kfd.queue_hw->read_dispatch_id,
+                          g_kfd.ring_packet_count, 50000000, 128, &index)) {
+    __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+    return -1;
+  }
+  const uint32_t ring_idx = (uint32_t)(index % g_kfd.ring_packet_count);
+  AqlBarrierPacket* pkt = (AqlBarrierPacket*)&g_kfd.ring_packets[ring_idx];
+  __atomic_store_n(&pkt->header, (uint16_t)AQL_PACKET_TYPE_INVALID, __ATOMIC_RELEASE);
+  pkt->reserved0 = 0;
+  pkt->reserved1 = 0;
+  pkt->dep_signal[0] = 0;
+  pkt->dep_signal[1] = 0;
+  pkt->dep_signal[2] = 0;
+  pkt->dep_signal[3] = 0;
+  pkt->dep_signal[4] = 0;
+  pkt->reserved2 = 0;
+  pkt->completion_signal = g_kfd.completion_signal.handle;
+  g_kfd.fn.signal_store_screlease(g_kfd.completion_signal, 1);
+
+  const uint16_t header = (uint16_t)((AQL_PACKET_TYPE_BARRIER_AND & 0x00FF) |
+                                     AQL_HEADER_BARRIER_BIT |
+                                     AQL_HEADER_SCACQUIRE_SYSTEM |
+                                     AQL_HEADER_SCRELEASE_SYSTEM);
+  mf_kfd_aql_publish(pkt, header);
+  const uint64_t barrier_ticket = index + 1U;
+  const uint32_t b_slot = (uint32_t)((barrier_ticket - 1U) % g_kfd.signal_pool_count);
+  __atomic_store_n(&g_kfd.signal_slots[b_slot].no_completion_ticket, barrier_ticket, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_kfd.signal_slots[b_slot].assigned_ticket, barrier_ticket, __ATOMIC_RELEASE);
+  uint64_t cur_sub = __atomic_load_n(&g_kfd.highest_submitted_ticket, __ATOMIC_ACQUIRE);
+  while (barrier_ticket > cur_sub &&
+         !__atomic_compare_exchange_n(&g_kfd.highest_submitted_ticket, &cur_sub, barrier_ticket,
+                                      0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+  g_kfd.fn.signal_store_screlease(g_kfd.hsa_queue->doorbell_signal, (int64_t)index);
+  uint64_t cur_db = __atomic_load_n(&g_kfd.last_doorbell_ticket, __ATOMIC_ACQUIRE);
+  while (barrier_ticket > cur_db &&
+         !__atomic_compare_exchange_n(&g_kfd.last_doorbell_ticket, &cur_db, barrier_ticket,
+                                      0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+
+  __atomic_store_n(&g_kfd.sync_at_device_wait, 1, __ATOMIC_RELEASE);
+  hsa_signal_value_t val = mf_kfd_bridge_shared_signal_wait(
+      g_kfd.completion_signal, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, wait_state);
+  __atomic_store_n(&g_kfd.sync_at_device_wait, 0, __ATOMIC_RELEASE);
+  if (!mf_kfd_bridge_completion_ok(1, 1, val)) {
+    __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+    return -1;
+  }
+  uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[b_slot].completed_ticket, __ATOMIC_ACQUIRE);
+  while (barrier_ticket > cur_c &&
+         !__atomic_compare_exchange_n(&g_kfd.signal_slots[b_slot].completed_ticket, &cur_c, barrier_ticket,
+                                      0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+  return 0;
+}
+
 /* Internal ticket synchronization under g_kfd.sync_mutex.
  * Correctly increments g_kfd.total_completed_dispatches by newly completed dispatches. */
 static int mf_kfd_bridge_internal_sync_ticket_locked(uint64_t target) {
@@ -514,7 +600,8 @@ static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target,uint6
   const hsa_wait_state_t wait_state =
       (sync_wait_blocked != 0 && !g_kfd.test_sync_device_wait_hook)
           ? HSA_WAIT_STATE_BLOCKED : HSA_WAIT_STATE_ACTIVE;
-  if (target > start && !g_kfd.test_gpu_gate_hook && !g_kfd.test_sync_device_wait_hook &&
+  int all_settled = 0;
+  if (target >= start && !g_kfd.test_gpu_gate_hook && !g_kfd.test_sync_device_wait_hook &&
       g_kfd.signal_pool_count > 0) {
     const uint32_t tail_slot = (uint32_t)((target - 1U) % g_kfd.signal_pool_count);
     if (__atomic_load_n(&g_kfd.signal_slots[tail_slot].completed_ticket, __ATOMIC_ACQUIRE) < target) {
@@ -532,20 +619,32 @@ static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target,uint6
         }
       }
       if (__atomic_load_n(&g_kfd.signal_slots[tail_slot].completed_ticket, __ATOMIC_ACQUIRE) < target) {
-        const hsa_signal_t tail_sig = g_kfd.signal_slots[tail_slot].signal;
-        if (tail_sig.handle != 0 &&
-            !mf_kfd_bridge_completion_ok(1, 1, g_kfd.fn.signal_load_scacquire(tail_sig))) {
-          uint64_t wait_timeout = __atomic_load_n(&g_kfd.sync_timeout_ns, __ATOMIC_ACQUIRE);
-          if (requested_timeout_ns < wait_timeout) wait_timeout = requested_timeout_ns;
-          if (wait_timeout == 0) wait_timeout = 5000000000ULL;
-          __atomic_store_n(&g_kfd.sync_at_device_wait, 1, __ATOMIC_RELEASE);
-          hsa_signal_value_t val = mf_kfd_bridge_shared_signal_wait(
-              tail_sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, wait_state);
-          __atomic_store_n(&g_kfd.sync_at_device_wait, 0, __ATOMIC_RELEASE);
-          if (!mf_kfd_bridge_completion_ok(1, 1, val)) {
-            __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+        uint64_t wait_timeout = __atomic_load_n(&g_kfd.sync_timeout_ns, __ATOMIC_ACQUIRE);
+        if (requested_timeout_ns < wait_timeout) wait_timeout = requested_timeout_ns;
+        if (wait_timeout == 0) wait_timeout = 5000000000ULL;
+        if (__atomic_load_n(&g_kfd.signal_slots[tail_slot].no_completion_ticket, __ATOMIC_ACQUIRE) >= target) {
+          if (mf_kfd_bridge_sync_barrier_locked(wait_timeout, wait_state) != 0) {
             pthread_mutex_unlock(&g_kfd.sync_mutex);
             return -1;
+          }
+          all_settled = 1;
+        } else {
+          const hsa_signal_t tail_sig = g_kfd.signal_slots[tail_slot].signal;
+          if (tail_sig.handle != 0) {
+            if (!mf_kfd_bridge_completion_ok(1, 1, g_kfd.fn.signal_load_scacquire(tail_sig))) {
+              __atomic_store_n(&g_kfd.sync_at_device_wait, 1, __ATOMIC_RELEASE);
+              hsa_signal_value_t val = mf_kfd_bridge_shared_signal_wait(
+                  tail_sig, HSA_SIGNAL_CONDITION_LT, 1, wait_timeout, wait_state);
+              __atomic_store_n(&g_kfd.sync_at_device_wait, 0, __ATOMIC_RELEASE);
+              if (!mf_kfd_bridge_completion_ok(1, 1, val)) {
+                __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&g_kfd.sync_mutex);
+                return -1;
+              }
+            }
+            if (__atomic_load_n(&g_kfd.signal_slots[tail_slot].no_barrier_ticket, __ATOMIC_ACQUIRE) < target) {
+              all_settled = 1;
+            }
           }
         }
       }
@@ -594,6 +693,31 @@ static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target,uint6
       if (t == lowest_cursor) lowest_cursor = t + 1U;
       continue;
     }
+    if (__atomic_load_n(&g_kfd.signal_slots[slot_idx].no_completion_ticket, __ATOMIC_ACQUIRE) >= t) {
+      if (!all_settled) {
+        uint64_t wait_timeout = __atomic_load_n(&g_kfd.sync_timeout_ns, __ATOMIC_ACQUIRE);
+        if (requested_timeout_ns < wait_timeout) wait_timeout = requested_timeout_ns;
+        if (wait_timeout == 0) wait_timeout = 5000000000ULL;
+        if (mf_kfd_bridge_sync_barrier_locked(wait_timeout, wait_state) != 0) {
+          if (lowest_cursor > start) {
+            __atomic_store_n(&g_kfd.lowest_uncompleted_ticket, lowest_cursor, __ATOMIC_RELEASE);
+          }
+          if (newly_completed > 0) {
+            __atomic_fetch_add(&g_kfd.total_completed_dispatches, newly_completed, __ATOMIC_RELEASE);
+          }
+          pthread_mutex_unlock(&g_kfd.sync_mutex);
+          return -1;
+        }
+        all_settled = 1;
+      }
+      uint64_t cur_c = __atomic_load_n(&g_kfd.signal_slots[slot_idx].completed_ticket, __ATOMIC_ACQUIRE);
+      while (t > cur_c &&
+             !__atomic_compare_exchange_n(&g_kfd.signal_slots[slot_idx].completed_ticket, &cur_c, t,
+                                          0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+      if (t == lowest_cursor) lowest_cursor = t + 1U;
+      ++newly_completed;
+      continue;
+    }
     const hsa_signal_t sig = g_kfd.signal_slots[slot_idx].signal;
     if (sig.handle == 0) {
       if (lowest_cursor > start) {
@@ -619,7 +743,7 @@ static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target,uint6
       }
     }
 
-    if (!mf_kfd_bridge_completion_ok(1,sig.handle!=0,g_kfd.fn.signal_load_scacquire(sig))) {
+    if (!all_settled && !mf_kfd_bridge_completion_ok(1,sig.handle!=0,g_kfd.fn.signal_load_scacquire(sig))) {
       uint64_t wait_timeout = __atomic_load_n(&g_kfd.sync_timeout_ns, __ATOMIC_ACQUIRE);
       if (requested_timeout_ns<wait_timeout) wait_timeout=requested_timeout_ns;
       if (wait_timeout == 0) wait_timeout = 5000000000ULL;

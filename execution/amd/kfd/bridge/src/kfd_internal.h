@@ -130,6 +130,8 @@ typedef struct SignalPoolSlot {
   hsa_signal_t signal;
   uint64_t assigned_ticket;
   uint64_t completed_ticket;
+  uint64_t no_completion_ticket;
+  uint64_t no_barrier_ticket;
 } SignalPoolSlot;
 
 #define KFD_KERNARG_RING_SIZE (4ULL * 1024ULL * 1024ULL)

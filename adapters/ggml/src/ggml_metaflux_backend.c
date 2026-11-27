@@ -314,6 +314,8 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     mf_use_table_build(&uses, cgraph, n_nodes);
 
     bool prev_was_topk = false;
+    const void * prev_rope_dst = NULL;
+    size_t prev_rope_bytes = 0;
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (ggml_is_empty(node)) continue;
@@ -324,6 +326,11 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         if (i == last_exec) {
             mf_queue_set_graph_final(true);
+        }
+
+        if (op != GGML_OP_ROPE) {
+            prev_rope_dst = NULL;
+            prev_rope_bytes = 0;
         }
 
         if (op == GGML_OP_FILL || op == GGML_OP_TOP_K) {
@@ -498,7 +505,15 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
                     metaflux_can_fuse_rope_kv(cgraph, i, n_nodes, &uses, &rope_view, &rope_kv, &rope_kv_idx)) {
                     if (rope_kv_idx == last_exec) mf_queue_set_graph_final(true);
                     const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
-                    if (mf_ops_dispatch_rope_kv(node, rope_kv, rv, false)) {
+                    const bool rope_kv_nb = prev_rope_dst != NULL && rope_kv_idx < last_exec &&
+                        node->src[0] && node->src[0]->data && rope_kv->data &&
+                        metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
+                                                 node->src[0]->data, ggml_nbytes(node->src[0])) &&
+                        metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
+                                                 rope_kv->data, ggml_nbytes(rope_kv));
+                    if (mf_ops_dispatch_rope_kv(node, rope_kv, rv, rope_kv_nb)) {
+                        prev_rope_dst = NULL;
+                        prev_rope_bytes = 0;
                         if (positions.tensor || activation.tensor) {
                             const size_t kv_bytes = ggml_nbytes(rope_kv);
                             retire_written_input(&positions, (uintptr_t)rope_kv->data, kv_bytes);
@@ -535,6 +550,13 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
                 }
                 const uint64_t rope_version = rope_enabled ? input_version(&positions, node->src[1]) : 0;
                 dispatched = mf_ops_dispatch_versioned(node, rope_version);
+                if (dispatched && node->data != NULL) {
+                    prev_rope_dst = node->data;
+                    prev_rope_bytes = ggml_nbytes(node);
+                } else {
+                    prev_rope_dst = NULL;
+                    prev_rope_bytes = 0;
+                }
                 break;
             }
             case GGML_OP_MUL_MAT: {

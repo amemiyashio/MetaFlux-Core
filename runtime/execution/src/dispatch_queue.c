@@ -142,6 +142,11 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
         const char *db_env = getenv("MF_METAFLUX_DEFER_DOORBELL");
         defer_db_cached = (!db_env || strcmp(db_env, "0") != 0) ? 1 : 0;
     }
+    static int no_comp_cached = -1;
+    if (no_comp_cached < 0) {
+        const char *nc_env = getenv("MF_METAFLUX_NO_COMPLETION");
+        no_comp_cached = (!nc_env || strcmp(nc_env, "0") != 0) ? 1 : 0;
+    }
     if (g_queued == 0 || g_graph_start) {
         /* First dispatch after any host/queue sync or new graph boundary must acquire
          * system coherence so coarse-grained L2-cached allocations observe host writes. */
@@ -149,13 +154,19 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
         g_graph_start = false;
     }
     if (g_graph_final) {
-        /* Final node in a graph releases SYSTEM coherence and rings doorbell immediately
-         * without flushing prior queued dispatches beforehand. */
-        launch_flags &= ~(MF_BACKEND_LAUNCH_AGENT_COHERENCE | MF_BACKEND_LAUNCH_DEFER_DOORBELL);
+        /* Final node in a graph enforces a full AQL barrier, releases SYSTEM coherence,
+         * arms a real completion signal, and rings doorbell immediately. */
+        launch_flags &= ~(MF_BACKEND_LAUNCH_NO_COMPLETION | MF_BACKEND_LAUNCH_AGENT_COHERENCE |
+                          MF_BACKEND_LAUNCH_DEFER_DOORBELL | MF_BACKEND_LAUNCH_NO_BARRIER);
     }
-    if (g_graph_async && !g_graph_final && defer_db_cached != 0 && g_queued > 0 &&
-        (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) != 0U) {
-        launch_flags |= MF_BACKEND_LAUNCH_DEFER_DOORBELL;
+    if (g_graph_async && !g_graph_final) {
+        if (defer_db_cached != 0 && g_queued > 0 &&
+            (launch_flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) != 0U) {
+            launch_flags |= MF_BACKEND_LAUNCH_DEFER_DOORBELL;
+        }
+        if (no_comp_cached != 0 && (g_queued + 1U) < limit) {
+            launch_flags |= MF_BACKEND_LAUNCH_NO_COMPLETION;
+        }
     }
     mf_backend_launch_v1 request = {0};
     request.struct_size = sizeof(request); request.module = 1; request.kernel_id = kernel;
