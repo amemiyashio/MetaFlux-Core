@@ -4,7 +4,7 @@
 #include <span>
 #include <variant>
 namespace metaflux::backend {
-enum class BackendKind : std::uint32_t { Cpu=1,Vulkan=2,AmdgpuRdna3KfdDirect=3 };
+enum class BackendKind : std::uint32_t { Cpu=1,Vulkan=2,AmdgpuRdna3KfdDirect=3,Plugin=4 };
 struct BufferArgument {
   std::span<std::uint32_t> words;
   bool writable = false;

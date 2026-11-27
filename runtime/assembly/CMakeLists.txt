@@ -1,9 +1,9 @@
 if(METAFLUX_BUILD_DAEMON)
-add_library(metaflux_runtime_assembly STATIC src/native.cpp)
+add_library(metaflux_runtime_assembly STATIC src/native.cpp src/plugin_provider.cpp)
 add_library(MetaFlux::RuntimeAssembly ALIAS metaflux_runtime_assembly)
 target_include_directories(metaflux_runtime_assembly PUBLIC include)
 target_link_libraries(metaflux_runtime_assembly PUBLIC MetaFlux::RuntimeSession
-  PRIVATE MetaFlux::RuntimeExecution MetaFlux::CompilerCore)
+  PRIVATE MetaFlux::RuntimeExecution MetaFlux::RuntimePluginLoader MetaFlux::CompilerCore)
 if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION AND METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND)
   target_compile_definitions(metaflux_runtime_assembly PRIVATE METAFLUX_RUNTIME_AMD=1)
   target_link_libraries(metaflux_runtime_assembly PRIVATE MetaFlux::ComputeAmdRdna3Worker MetaFlux::ExecutionAmdKfd)

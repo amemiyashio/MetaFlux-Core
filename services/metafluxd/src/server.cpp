@@ -118,7 +118,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (result.ok() && trace_execution_) {
     const char* trace=result.backend==runtime::BackendKind::AmdgpuRdna3KfdDirect
         ? "MF_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION"
-        : result.backend==runtime::BackendKind::Vulkan ? "MF_VULKAN_EXECUTION" : "MF_CPU_EXECUTION";
+        : result.backend==runtime::BackendKind::Vulkan ? "MF_VULKAN_EXECUTION"
+        : result.backend==runtime::BackendKind::Plugin ? "MF_PLUGIN_EXECUTION" : "MF_CPU_EXECUTION";
     const std::string executor=result.backend==runtime::BackendKind::Cpu
         ? std::string(" executor=")+result.executor_name : std::string{};
     std::fprintf(stderr,"%s pid=%ld session=%llu request=%llu module=%llu generation=%llu operation=%u%s status=complete\n",

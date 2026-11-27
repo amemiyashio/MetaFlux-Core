@@ -55,8 +55,9 @@ out of this contract. Target-private preparation retains supported native
 operator geometry. The compiler proves recognized AddU32 semantics from IR;
 near-matches continue through generic interpreter/JIT/AOT or Vulkan artifacts.
 
-The registered C++ GEMM executor can execute the supported W4 descriptor through
-the same C17 compute context. Other unimplemented modes return Unsupported;
+The registered C++ GEMM and FlashAttention executors can execute the supported
+W4/Affine GEMM and causal GQA128 FlashAttention descriptors through the same
+C17 compute context. Other unimplemented modes return Unsupported;
 planning APIs report plans separately from actual computation. CUDA resource
 copies and execution use the worker path; ggml retains the in-process C17 path.
 

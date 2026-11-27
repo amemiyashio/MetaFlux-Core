@@ -195,6 +195,8 @@ std::string_view backend_kind_name(BackendKind kind) noexcept {
     return "vulkan";
   case BackendKind::AmdgpuRdna3KfdDirect:
     return "amdgpu_rdna3_kfd_direct";
+  case BackendKind::Plugin:
+    return "plugin";
   }
   return "unknown";
 }

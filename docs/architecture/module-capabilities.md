@@ -74,7 +74,7 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 | [adapters/cuda](../../adapters/cuda/README.md) | 有界 Driver、NVML、cuBLAS/cuBLASLt；C17 应用闭包；独立 vendor 模式 | API 导出与行为覆盖分开；新增功能需参数、错误、生命周期及真实应用回归 |
 | [adapters/ggml](../../adapters/ggml/README.md) | AMD 原生执行的临时整模验证入口；固定客户端 ABI，按 shape/dtype 认领 matmul、norm、add/mul、GLU、RoPE、attention 等 | 模型、长序列与吞吐各自验收，旧性能失败证据保留。上层接入性能需要同负载独立对照 |
 | [runtime/session](../../runtime/session/README.md) | 注册快照、能力选择、prepare/launch、取消/跨会话检查、owner 保活 | 同工具链 C++ 接缝；顺序选择不是通用多设备优化器，shared_ptr 不构成并发保证 |
-| [runtime/assembly](../../runtime/assembly/README.md) | 静态 CPU/AMD/Vulkan 原生组合；C ABI 显式加载、独立 SDK 消费及 `libmetaflux_passthrough_backend.so` 动态插件生命周期回归 | 原生 CPU/AMD/Vulkan 提供者尚非统一动态包；外部 backend 需产物/参数/资源适配，无自动发现和热升级 |
+| [runtime/assembly](../../runtime/assembly/README.md) | 静态 CPU/AMD/Vulkan 原生组合；C ABI 显式加载、独立 SDK 消费、`make_plugin_provider()` 动态插件→Session 适配，以及 `libmetaflux_passthrough_backend.so` 端到端生命周期回归 | 原生 CPU/AMD/Vulkan 提供者尚非统一动态包；无自动发现、热升级和进程隔离 |
 | runtime/core、client、execution | 有界共享视图、代际/租约、消息和执行绑定 | 宿主负责策略；所有 transport 的生产替换/恢复不因核心模型通过而完成 |
 | [compiler](../../compiler/README.md) | PTX→Kernel IR、CPU 编译、有界 SPIR-V、已证明语义转数学路径 | 通用 Graph IR/全图优化尚非完整产品能力；manifest/profile 不等于完整 PTX/CUDA |
 | [compute/core、CPU](../../compute/targets/cpu/README.md) | 注册、tiling、pipeline 模型；executor 可转交 context | 无 context 的多个 executor 校验后返回 Unsupported；CPU IR 执行与 CPU 算子库完备性分开 |
@@ -143,8 +143,9 @@ H2D/D2H/D2D `copy`、PTX `.entry` 解析与 11 参数 `cuLaunchKernel`、`cuEven
 ### 插件化剩余工作
 
 [Provider 与 backend C ABI](plugin-architecture.md)已分离。除独立 C fixture 与 SDK
-消费测试外，`libmetaflux_passthrough_backend.so` 已通过 `BackendPlugin::load()` 闭合真实动态插件的
-能力校验、实例保活（早释放 plugin 句柄不提前 `dlclose`）、数值执行与有序回收回归。
+消费测试外，`libmetaflux_passthrough_backend.so` 已通过 `BackendPlugin::load()` 与
+`make_plugin_provider()` 闭合真实动态插件的能力校验、接入 `runtime::Session`、实例保活
+（早释放 plugin 句柄不提前 `dlclose`）、数值执行、启动失败不回退与有序回收回归。
 原生 CPU/AMD/Vulkan 提供者目前仍静态装配；独立发布打包、物理设备部署验收以及是否需要自动发现/
 热升级/进程隔离属于后续独立工作。frontend、transport、应用 adapter 各有输入与 ABI，不必都继承 Provider。
 

@@ -117,6 +117,35 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       PROPERTIES LABELS "architecture;backend;plugin"
     )
   endif()
+
+  if(
+    TARGET metaflux_runtime_assembly
+    AND TARGET metaflux_execution_passthrough_plugin
+    AND TARGET metaflux_mock_cuda_driver
+  )
+    add_executable(metaflux_session_plugin_test architecture/session_plugin.cpp)
+    add_dependencies(
+      metaflux_session_plugin_test
+      metaflux_execution_passthrough_plugin
+      metaflux_mock_cuda_driver
+    )
+    target_link_libraries(
+      metaflux_session_plugin_test
+      PRIVATE MetaFlux::RuntimeAssembly MetaFlux::CompilerCore ${CMAKE_DL_LIBS}
+    )
+    metaflux_configure_target(metaflux_session_plugin_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.session-plugin
+      COMMAND
+        metaflux_session_plugin_test
+        $<TARGET_FILE:metaflux_execution_passthrough_plugin>
+        $<TARGET_FILE:metaflux_mock_cuda_driver>
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.session-plugin
+      PROPERTIES LABELS "architecture;backend;plugin"
+    )
+  endif()
 endif()
 
 # Source relocation checks are product acceptance, separate from the Harness
