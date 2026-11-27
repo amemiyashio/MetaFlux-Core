@@ -334,27 +334,123 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
 
         if (op == GGML_OP_FILL || op == GGML_OP_TOP_K) {
-            struct ggml_tensor * tk_node = NULL;
-            struct ggml_tensor * tk_vals = NULL;
-            const struct ggml_tensor * tk_logits = NULL;
-            const struct ggml_tensor * tk_bvals = NULL;
-            const struct ggml_tensor * tk_bidxs = NULL;
+            mf_top_k_fused_item tk_batch[64];
             int tk_end = -1;
             if (metaflux_can_fuse_sampling_top_k(cgraph, i, n_nodes, &uses,
-                                                 &tk_node, &tk_vals, &tk_logits,
-                                                 &tk_bvals, &tk_bidxs, &tk_end)) {
-                if (tk_end >= last_exec) mf_queue_set_graph_final(true);
-                const bool tk_nb = prev_was_topk && (tk_end < last_exec);
-                if (mf_ops_dispatch_top_k_fused(tk_node, tk_vals, tk_logits, tk_bvals, tk_bidxs, tk_nb)) {
-                    if (positions.tensor || activation.tensor) {
-                        retire_written_input(&positions, (uintptr_t) tk_node->data, ggml_nbytes(tk_node));
-                        retire_written_input(&activation, (uintptr_t) tk_node->data, ggml_nbytes(tk_node));
-                        if (tk_vals) {
-                            retire_written_input(&positions, (uintptr_t) tk_vals->data, ggml_nbytes(tk_vals));
-                            retire_written_input(&activation, (uintptr_t) tk_vals->data, ggml_nbytes(tk_vals));
+                                                 &tk_batch[0].top_k_node, &tk_batch[0].vals_node,
+                                                 &tk_batch[0].logits_src, &tk_batch[0].bias_vals,
+                                                 &tk_batch[0].bias_idxs, &tk_end)) {
+                uint32_t tk_count = 1U;
+                int batch_end = tk_end;
+                const int64_t cols0 = tk_batch[0].logits_src->ne[0];
+                const int64_t k0 = tk_batch[0].top_k_node->ne[0];
+                while (tk_count < 64U) {
+                    int nxt = batch_end + 1;
+                    while (nxt < n_nodes) {
+                        struct ggml_tensor * cand = ggml_graph_node(cgraph, nxt);
+                        if (ggml_is_empty(cand) || metaflux_is_meta_op(cand->op)) ++nxt;
+                        else break;
+                    }
+                    if (nxt >= n_nodes) break;
+                    struct ggml_tensor * cn = ggml_graph_node(cgraph, nxt);
+                    if (cn->op != GGML_OP_FILL && cn->op != GGML_OP_TOP_K) break;
+                    mf_top_k_fused_item item = {0};
+                    int next_end = -1;
+                    if (!metaflux_can_fuse_sampling_top_k(cgraph, nxt, n_nodes, &uses,
+                                                          &item.top_k_node, &item.vals_node,
+                                                          &item.logits_src, &item.bias_vals,
+                                                          &item.bias_idxs, &next_end)) {
+                        break;
+                    }
+                    if (item.logits_src->ne[0] != cols0 || item.top_k_node->ne[0] != k0) break;
+                    const size_t new_i_b = ggml_nbytes(item.top_k_node);
+                    const size_t new_v_b = item.vals_node ? ggml_nbytes(item.vals_node) : 0;
+                    const size_t new_l_b = ggml_nbytes(item.logits_src);
+                    const size_t new_bv_b = item.bias_vals ? ggml_nbytes(item.bias_vals) : 0;
+                    const size_t new_bi_b = item.bias_idxs ? ggml_nbytes(item.bias_idxs) : 0;
+                    bool disjoint = true;
+                    for (uint32_t pi = 0U; pi < tk_count; ++pi) {
+                        const size_t pi_b = ggml_nbytes(tk_batch[pi].top_k_node);
+                        const void * pi_p = tk_batch[pi].top_k_node->data;
+                        const size_t pv_b = tk_batch[pi].vals_node ? ggml_nbytes(tk_batch[pi].vals_node) : 0;
+                        const void * pv_p = tk_batch[pi].vals_node ? tk_batch[pi].vals_node->data : NULL;
+                        if (!metaflux_ranges_disjoint(item.top_k_node->data, new_i_b, pi_p, pi_b) ||
+                            (pv_p && !metaflux_ranges_disjoint(item.top_k_node->data, new_i_b, pv_p, pv_b)) ||
+                            !metaflux_ranges_disjoint(item.top_k_node->data, new_i_b, tk_batch[pi].logits_src->data, ggml_nbytes(tk_batch[pi].logits_src)) ||
+                            !metaflux_ranges_disjoint(item.logits_src->data, new_l_b, pi_p, pi_b) ||
+                            (pv_p && !metaflux_ranges_disjoint(item.logits_src->data, new_l_b, pv_p, pv_b))) {
+                            disjoint = false;
+                            break;
+                        }
+                        if (item.vals_node &&
+                            (!metaflux_ranges_disjoint(item.vals_node->data, new_v_b, pi_p, pi_b) ||
+                             (pv_p && !metaflux_ranges_disjoint(item.vals_node->data, new_v_b, pv_p, pv_b)) ||
+                             !metaflux_ranges_disjoint(item.vals_node->data, new_v_b, tk_batch[pi].logits_src->data, ggml_nbytes(tk_batch[pi].logits_src)))) {
+                            disjoint = false;
+                            break;
+                        }
+                        if (item.bias_vals &&
+                            (!metaflux_ranges_disjoint(item.bias_vals->data, new_bv_b, pi_p, pi_b) ||
+                             (pv_p && !metaflux_ranges_disjoint(item.bias_vals->data, new_bv_b, pv_p, pv_b)))) {
+                            disjoint = false;
+                            break;
+                        }
+                        if (item.bias_idxs &&
+                            (!metaflux_ranges_disjoint(item.bias_idxs->data, new_bi_b, pi_p, pi_b) ||
+                             (pv_p && !metaflux_ranges_disjoint(item.bias_idxs->data, new_bi_b, pv_p, pv_b)))) {
+                            disjoint = false;
+                            break;
+                        }
+                        if (tk_batch[pi].bias_vals &&
+                            (!metaflux_ranges_disjoint(item.top_k_node->data, new_i_b, tk_batch[pi].bias_vals->data, ggml_nbytes(tk_batch[pi].bias_vals)) ||
+                             (item.vals_node && !metaflux_ranges_disjoint(item.vals_node->data, new_v_b, tk_batch[pi].bias_vals->data, ggml_nbytes(tk_batch[pi].bias_vals))))) {
+                            disjoint = false;
+                            break;
+                        }
+                        if (tk_batch[pi].bias_idxs &&
+                            (!metaflux_ranges_disjoint(item.top_k_node->data, new_i_b, tk_batch[pi].bias_idxs->data, ggml_nbytes(tk_batch[pi].bias_idxs)) ||
+                             (item.vals_node && !metaflux_ranges_disjoint(item.vals_node->data, new_v_b, tk_batch[pi].bias_idxs->data, ggml_nbytes(tk_batch[pi].bias_idxs))))) {
+                            disjoint = false;
+                            break;
                         }
                     }
-                    last_gpu_node = tk_vals ? tk_vals : tk_node;
+                    if (!disjoint) break;
+                    tk_batch[tk_count++] = item;
+                    batch_end = next_end;
+                }
+                if (tk_count > 1U) {
+                    if (batch_end >= last_exec) mf_queue_set_graph_final(true);
+                    if (mf_ops_dispatch_top_k_batch(tk_batch, tk_count)) {
+                        if (positions.tensor || activation.tensor) {
+                            for (uint32_t bi = 0U; bi < tk_count; ++bi) {
+                                retire_written_input(&positions, (uintptr_t) tk_batch[bi].top_k_node->data, ggml_nbytes(tk_batch[bi].top_k_node));
+                                retire_written_input(&activation, (uintptr_t) tk_batch[bi].top_k_node->data, ggml_nbytes(tk_batch[bi].top_k_node));
+                                if (tk_batch[bi].vals_node) {
+                                    retire_written_input(&positions, (uintptr_t) tk_batch[bi].vals_node->data, ggml_nbytes(tk_batch[bi].vals_node));
+                                    retire_written_input(&activation, (uintptr_t) tk_batch[bi].vals_node->data, ggml_nbytes(tk_batch[bi].vals_node));
+                                }
+                            }
+                        }
+                        last_gpu_node = tk_batch[tk_count - 1U].vals_node ? tk_batch[tk_count - 1U].vals_node : tk_batch[tk_count - 1U].top_k_node;
+                        prev_was_topk = true;
+                        i = batch_end;
+                        continue;
+                    }
+                }
+                if (tk_end >= last_exec) mf_queue_set_graph_final(true);
+                const bool tk_nb = prev_was_topk && (tk_end < last_exec);
+                if (mf_ops_dispatch_top_k_fused(tk_batch[0].top_k_node, tk_batch[0].vals_node,
+                                                tk_batch[0].logits_src, tk_batch[0].bias_vals,
+                                                tk_batch[0].bias_idxs, tk_nb)) {
+                    if (positions.tensor || activation.tensor) {
+                        retire_written_input(&positions, (uintptr_t) tk_batch[0].top_k_node->data, ggml_nbytes(tk_batch[0].top_k_node));
+                        retire_written_input(&activation, (uintptr_t) tk_batch[0].top_k_node->data, ggml_nbytes(tk_batch[0].top_k_node));
+                        if (tk_batch[0].vals_node) {
+                            retire_written_input(&positions, (uintptr_t) tk_batch[0].vals_node->data, ggml_nbytes(tk_batch[0].vals_node));
+                            retire_written_input(&activation, (uintptr_t) tk_batch[0].vals_node->data, ggml_nbytes(tk_batch[0].vals_node));
+                        }
+                    }
+                    last_gpu_node = tk_batch[0].vals_node ? tk_batch[0].vals_node : tk_batch[0].top_k_node;
                     prev_was_topk = true;
                     i = tk_end;
                     continue;

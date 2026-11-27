@@ -848,29 +848,17 @@ float mf_apply_sparse_bias(float v, uint col, uint n_bias, uint bmin, uint bmax,
     return v;
 }
 
-// Exact single-WG (256-thread) row-wise F32 top-k (1 <= k <= 256) with optional sparse
-// logit-bias fusion and optional gathered F32 output values. Uses 2048-bin radix-select
-// over IEEE-754 sortable keys + 512-element LDS bitonic sort (0 spills, deterministic ties).
-__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void top_k_f32(
-    __global uchar *dst_idx, __global uchar *dst_vals,
-    __global const uchar *src,
+// Exact single-WG (256-thread) row-wise F32 top-k (1 <= k <= 256) core with optional sparse
+// logit-bias fusion (O(1) LDS bitmap) and optional gathered F32 output values.
+static inline __attribute__((always_inline))
+void mf_top_k_f32_row(
+    __global int *out_i, __global float *out_v,
+    __global const float *row_ptr,
     __global const float *bias_vals, __global const int *bias_idxs,
-    uint cols, uint rows, uint k, uint n_bias,
-    uint flags, uint pad,
-    ulong src_stride, ulong dst_idx_stride, ulong dst_vals_stride) {
-    (void)flags; (void)pad;
-    __local uint hist[2048U];
-    __local uint lds_key[512U];
-    __local uint lds_idx[512U];
-    __local uint lds_meta[8U]; /* [0]=cnt, [1]=b_cut, [2]=gt_cnt, [3]=cut_cnt, [4]=bmin, [5]=bmax */
-    __local int lds_bidx[64U];
-    __local float lds_bval[64U];
-
+    uint cols, uint k, uint n_bias,
+    __local uint *hist, __local uint *lds_key, __local uint *lds_idx,
+    __local uint *lds_meta, __local int *lds_bidx, __local float *lds_bval) {
     const uint lid = __builtin_amdgcn_workitem_id_x();
-    const uint row = __builtin_amdgcn_workgroup_id_y();
-    if (row >= rows || cols == 0U || k == 0U || k > 256U || k > cols) return;
-
     const uint nb = (n_bias > 64U) ? 64U : n_bias;
     if (lid < nb) {
         lds_bidx[lid] = bias_idxs[lid];
@@ -882,7 +870,15 @@ void top_k_f32(
         lds_meta[5] = 0U;
     }
     if (nb > 0U) {
+        for (uint i = lid; i < 2048U; i += 256U) hist[i] = 0U;
         barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < nb) {
+            const int bi = lds_bidx[lid];
+            if (bi >= 0 && (uint)bi < cols) {
+                const uint i4_b = ((uint)bi >> 2) & 65535U;
+                atomic_or(&hist[i4_b >> 5], 1U << (i4_b & 31U));
+            }
+        }
         if (lid == 0U) {
             uint mn = 0xFFFFFFFFU, mx = 0U;
             for (uint j = 0U; j < nb; ++j) {
@@ -900,15 +896,9 @@ void top_k_f32(
 
     const uint bmin = lds_meta[4];
     const uint bmax = lds_meta[5];
-    __global const float *row_ptr = (__global const float *)(src + (ulong)row * src_stride);
     const bool a16 = ((((ulong)row_ptr) & 15UL) == 0UL);
     const uint cols4 = cols >> 2;
 
-    // Single-Pass Pigeonhole Top-2 + 3rd-Max Guard (ZERO atomics):
-    // Track each thread's top-2 (t0,c0), (t1,c1) and 3rd-largest key t2.
-    // The k-th largest of the 256 per-thread maxima t0 is an exact lower bound T_lb.
-    // For T_lb > 0 and t2 < T_lb (true for >99.5% of threads), (t0,c0) and (t1,c1) already
-    // capture ALL elements >= T_lb in this thread, eliminating the second DRAM read!
     uint t0 = 0U, t1 = 0U, t2 = 0U;
     uint c0 = 0xFFFFFFFFU, c1 = 0xFFFFFFFFU;
 #define MF_TOPK_UPD(kv_, ci_) do { \
@@ -921,18 +911,41 @@ void top_k_f32(
     } while (0)
     if (a16) {
         __global const float4 *p4 = (__global const float4 *)row_ptr;
-        for (uint i4 = lid; i4 < cols4; i4 += 256U) {
-            const float4 v = p4[i4];
-            const uint base = i4 << 2;
-            const uint q0 = mf_f32_sort_key(mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval));
-            const uint q1 = mf_f32_sort_key(mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval));
-            const uint q2 = mf_f32_sort_key(mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval));
-            const uint q3 = mf_f32_sort_key(mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval));
-            if (max(max(q0, q1), max(q2, q3)) > t2) {
-                MF_TOPK_UPD(q0, base + 0U);
-                MF_TOPK_UPD(q1, base + 1U);
-                MF_TOPK_UPD(q2, base + 2U);
-                MF_TOPK_UPD(q3, base + 3U);
+        if (nb == 0U) {
+            for (uint i4 = lid; i4 < cols4; i4 += 256U) {
+                const float4 v = p4[i4];
+                const uint base = i4 << 2;
+                const uint q0 = mf_f32_sort_key(v.x);
+                const uint q1 = mf_f32_sort_key(v.y);
+                const uint q2 = mf_f32_sort_key(v.z);
+                const uint q3 = mf_f32_sort_key(v.w);
+                if (max(max(q0, q1), max(q2, q3)) > t2) {
+                    MF_TOPK_UPD(q0, base + 0U);
+                    MF_TOPK_UPD(q1, base + 1U);
+                    MF_TOPK_UPD(q2, base + 2U);
+                    MF_TOPK_UPD(q3, base + 3U);
+                }
+            }
+        } else {
+            for (uint i4 = lid; i4 < cols4; i4 += 256U) {
+                float4 v = p4[i4];
+                const uint base = i4 << 2;
+                if (((hist[(i4 >> 5) & 2047U] >> (i4 & 31U)) & 1U) != 0U) {
+                    v.x = mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.y = mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.z = mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.w = mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval);
+                }
+                const uint q0 = mf_f32_sort_key(v.x);
+                const uint q1 = mf_f32_sort_key(v.y);
+                const uint q2 = mf_f32_sort_key(v.z);
+                const uint q3 = mf_f32_sort_key(v.w);
+                if (max(max(q0, q1), max(q2, q3)) > t2) {
+                    MF_TOPK_UPD(q0, base + 0U);
+                    MF_TOPK_UPD(q1, base + 1U);
+                    MF_TOPK_UPD(q2, base + 2U);
+                    MF_TOPK_UPD(q3, base + 3U);
+                }
             }
         }
         for (uint c = (cols4 << 2) + lid; c < cols; c += 256U) {
@@ -949,7 +962,6 @@ void top_k_f32(
     lds_key[lid] = t0;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // 256-element descending bitonic sort of per-thread maxima to find exact lower bound T_lb = lds_key[k - 1].
     for (uint size = 2U; size <= 256U; size <<= 1) {
         for (uint stride = size >> 1; stride > 0U; stride >>= 1) {
             if (lid < 128U) {
@@ -970,9 +982,6 @@ void top_k_f32(
     const uint t_lb = lds_key[k - 1U];
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Collect exact candidates >= t_lb:
-    // Fast path (t_lb > 0 && t2 < t_lb): emit directly from registers (zero DRAM traffic!).
-    // Rare path (t_lb == 0 || t2 >= t_lb): re-scan only this thread's elements.
     if (t_lb > 0U && t2 < t_lb) {
         if (t0 >= t_lb && c0 != 0xFFFFFFFFU) {
             const uint p = atomic_inc(&lds_meta[0]);
@@ -986,15 +995,21 @@ void top_k_f32(
         if (a16) {
             __global const float4 *p4 = (__global const float4 *)row_ptr;
             for (uint i4 = lid; i4 < cols4; i4 += 256U) {
-                const float4 v = p4[i4];
+                float4 v = p4[i4];
                 const uint base = i4 << 2;
-                const uint q0 = mf_f32_sort_key(mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (nb > 0U && ((hist[(i4 >> 5) & 2047U] >> (i4 & 31U)) & 1U) != 0U) {
+                    v.x = mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.y = mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.z = mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval);
+                    v.w = mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval);
+                }
+                const uint q0 = mf_f32_sort_key(v.x);
                 if (q0 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q0; lds_idx[p] = base + 0U; } }
-                const uint q1 = mf_f32_sort_key(mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval));
+                const uint q1 = mf_f32_sort_key(v.y);
                 if (q1 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q1; lds_idx[p] = base + 1U; } }
-                const uint q2 = mf_f32_sort_key(mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval));
+                const uint q2 = mf_f32_sort_key(v.z);
                 if (q2 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q2; lds_idx[p] = base + 2U; } }
-                const uint q3 = mf_f32_sort_key(mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval));
+                const uint q3 = mf_f32_sort_key(v.w);
                 if (q3 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q3; lds_idx[p] = base + 3U; } }
             }
             for (uint c = (cols4 << 2) + lid; c < cols; c += 256U) {
@@ -1011,7 +1026,6 @@ void top_k_f32(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (lds_meta[0] > 512U) {
-        // Fallback for degenerate heavy-tie rows (>512 elements >= t_lb): exact 3-stage radix select.
         if (lid == 0U) lds_meta[0] = 0U;
         for (uint i = lid; i < 2048U; i += 256U) hist[i] = 0U;
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1153,7 +1167,6 @@ void top_k_f32(
         }
     }
 
-    // Pad unused slots up to 512 with sentinels, then 512-element LDS bitonic sort (desc key, asc idx).
     const uint total_n = lds_meta[0];
     if (lid >= total_n) { lds_key[lid] = 0U; lds_idx[lid] = 0xFFFFFFFFU; }
     if (lid + 256U >= total_n) { lds_key[lid + 256U] = 0U; lds_idx[lid + 256U] = 0xFFFFFFFFU; }
@@ -1178,13 +1191,63 @@ void top_k_f32(
 
     if (lid < k) {
         const uint best_c = lds_idx[lid];
-        __global int *out_i = (__global int *)(dst_idx + (ulong)row * dst_idx_stride);
         out_i[lid] = (int)best_c;
-        if (dst_vals != 0) {
-            __global float *out_v = (__global float *)(dst_vals + (ulong)row * dst_vals_stride);
+        if (out_v != 0) {
             out_v[lid] = mf_apply_sparse_bias(row_ptr[best_c], best_c, nb, bmin, bmax, lds_bidx, lds_bval);
         }
     }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void top_k_f32(
+    __global uchar *dst_idx, __global uchar *dst_vals,
+    __global const uchar *src,
+    __global const float *bias_vals, __global const int *bias_idxs,
+    uint cols, uint rows, uint k, uint n_bias,
+    uint flags, uint pad,
+    ulong src_stride, ulong dst_idx_stride, ulong dst_vals_stride) {
+    (void)flags; (void)pad;
+    __local uint hist[2048U];
+    __local uint lds_key[512U];
+    __local uint lds_idx[512U];
+    __local uint lds_meta[8U];
+    __local int lds_bidx[64U];
+    __local float lds_bval[64U];
+
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= rows || cols == 0U || k == 0U || k > 256U || k > cols) return;
+    __global int *out_i = (__global int *)(dst_idx + (ulong)row * dst_idx_stride);
+    __global float *out_v = dst_vals ? (__global float *)(dst_vals + (ulong)row * dst_vals_stride) : 0;
+    __global const float *row_ptr = (__global const float *)(src + (ulong)row * src_stride);
+    mf_top_k_f32_row(out_i, out_v, row_ptr, bias_vals, bias_idxs, cols, k, n_bias,
+                     hist, lds_key, lds_idx, lds_meta, lds_bidx, lds_bval);
+}
+
+// Batched multi-slot F32 top-k: each workgroup y processes one independent item from
+// the descriptor array (6 x ulong per item: dst_idx, dst_vals, src, bias_vals, bias_idxs, n_bias).
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void top_k_f32_batch(
+    __global const ulong *items,
+    uint cols, uint rows, uint k, uint flags) {
+    (void)flags;
+    __local uint hist[2048U];
+    __local uint lds_key[512U];
+    __local uint lds_idx[512U];
+    __local uint lds_meta[8U];
+    __local int lds_bidx[64U];
+    __local float lds_bval[64U];
+
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= rows || cols == 0U || k == 0U || k > 256U || k > cols) return;
+    __global const ulong *it = items + (ulong)row * 6UL;
+    __global int *out_i = (__global int *)it[0];
+    __global float *out_v = (__global float *)it[1];
+    __global const float *row_ptr = (__global const float *)it[2];
+    __global const float *bvals = (__global const float *)it[3];
+    __global const int *bidxs = (__global const int *)it[4];
+    const uint n_bias = (uint)it[5];
+    mf_top_k_f32_row(out_i, out_v, row_ptr, bvals, bidxs, cols, k, n_bias,
+                     hist, lds_key, lds_idx, lds_meta, lds_bidx, lds_bval);
 }
 
 // Row-wise F32 argsort (1 <= cols <= 2048) via LDS bitonic sort.

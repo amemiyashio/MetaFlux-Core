@@ -63,6 +63,7 @@ enum {
   MF_OPK_FILL_F32,
   MF_OPK_PAD_F32_2D,
   MF_OPK_TOP_K_F32,
+  MF_OPK_TOP_K_F32_BATCH,
   MF_OPK_ARGSORT_F32,
   MF_OPK_COUNT
 };
@@ -205,6 +206,16 @@ static bool mf_attn_mask_prefers_prefill_wmma(const mf_compute_attention_request
   }
   const uint64_t gen = mf_rdna3_get_device_ops()->generation();
   if (!gen) return true;
+  static _Thread_local uint64_t mp_gen, mp_epoch, mp_mask;
+  static _Thread_local uint32_t mp_nq, mp_nkv, mp_st;
+  static _Thread_local bool mp_valid, mp_result;
+  const bool graph_async = mf_queue_is_graph_async();
+  const uint64_t epoch = mf_queue_flushes() ^ (mf_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
+  if (graph_async && mp_valid && mp_gen == gen && mp_epoch == epoch &&
+      mp_mask == request->mask && mp_nq == request->n_q &&
+      mp_nkv == request->n_kv && mp_st == request->mask_st_t) {
+    return mp_result;
+  }
   const size_t mask_bytes = (size_t)request->n_q * (size_t)request->mask_st_t * sizeof(uint16_t);
   void *mask_host = NULL;
   if (mf_rdna3_get_device_ops()->resolve_host(gen, request->mask, mask_bytes, &mask_host) != 0 || !mask_host) {
@@ -234,7 +245,11 @@ static bool mf_attn_mask_prefers_prefill_wmma(const mf_compute_attention_request
       if (both * 2U < min_a) ++pairs_disjoint;
     }
   }
-  return !(pairs_checked > 0U && pairs_disjoint == pairs_checked);
+  const bool pref = !(pairs_checked > 0U && pairs_disjoint == pairs_checked);
+  mp_gen = gen; mp_epoch = epoch; mp_mask = request->mask;
+  mp_nq = request->n_q; mp_nkv = request->n_kv; mp_st = request->mask_st_t;
+  mp_result = pref; mp_valid = graph_async;
+  return pref;
 }
 
 static bool mf_attn_get_mask_ranges(const mf_compute_attention_request *request,
@@ -918,8 +933,26 @@ bool mf_compute_pad(const mf_compute_pad_request *r) {
 }
 
 bool mf_compute_top_k(const mf_compute_top_k_request *r) {
-  if (!r || !r->dst_idx || !r->src || !r->cols || !r->rows ||
-      !r->k || r->k > 256U || r->k > r->cols || r->n_bias > 64U ||
+  if (!r || !r->src || !r->cols || !r->rows ||
+      !r->k || r->k > 256U || r->k > r->cols) {
+    return false;
+  }
+  if ((r->flags & 2U) != 0U) {
+    uint32_t lds = 0U;
+    const uint64_t kernel = mf_ops_kernel(MF_OPK_TOP_K_F32_BATCH, "top_k_f32_batch", &lds);
+    if (!kernel) return false;
+    struct {
+      uint64_t items;
+      uint32_t cols, rows, k, flags;
+    } bargs = { r->src, r->cols, r->rows, r->k, r->flags };
+    /* Descriptor table is host-written during graph construction; acquire SYSTEM coherence. */
+    const bool graph_async = mf_queue_is_graph_async();
+    if (graph_async) {
+      return mf_queue_enqueue_flags(kernel, &bargs, sizeof(bargs), 256U, r->rows, 1U, 256U, 1U, 1U, lds, 0U);
+    }
+    return mf_queue_launch(kernel, &bargs, sizeof(bargs), 256U, r->rows, 1U, 256U, 1U, 1U, lds);
+  }
+  if (!r->dst_idx || r->n_bias > 64U ||
       (r->n_bias > 0U && (!r->bias_vals || !r->bias_idxs)) ||
       r->src_stride < (uint64_t)r->cols * 4ULL || (r->src_stride & 3ULL) != 0ULL ||
       r->dst_idx_stride < (uint64_t)r->k * 4ULL ||
