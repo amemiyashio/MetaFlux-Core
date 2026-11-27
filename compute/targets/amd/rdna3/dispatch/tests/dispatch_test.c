@@ -59,8 +59,10 @@ bool mf_queue_bind(const mf_backend_binding_v1* binding,uint32_t depth) {
 int mf_kfd_bridge_resolve_host(uint64_t owner,uint64_t address,size_t bytes,void** host) {
   (void)owner;(void)address;(void)bytes;(void)host;return -1;
 }
+static uint64_t flush_count;
 double mf_queue_now(void) { return 0.0; }
-bool mf_queue_flush(void) { return !fail_wait; }
+bool mf_queue_flush(void) { ++flush_count; return !fail_wait; }
+uint64_t mf_queue_flushes(void) { return flush_count; }
 void mf_queue_set_graph_async(bool enabled) { (void)enabled; }
 bool mf_queue_is_graph_async(void) { return false; }
 

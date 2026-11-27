@@ -37,6 +37,7 @@ enum {
   MF_OPK_ATTN_GQA128_F16_DEC_WMMA,
   MF_OPK_ATTN_F32,
   MF_OPK_ATTN_WAVE8,
+  MF_OPK_ATTN_MASK_RANGES,
   MF_OPK_ROPE_TABLE,
   MF_OPK_ROPE_NEOX,
   MF_OPK_ROPE_NEOX_3D,
@@ -235,6 +236,66 @@ static bool mf_attn_mask_prefers_prefill_wmma(const mf_compute_attention_request
   return !(pairs_checked > 0U && pairs_disjoint == pairs_checked);
 }
 
+static bool mf_attn_get_mask_ranges(const mf_compute_attention_request *request,
+                                    int mask_ranges_cached,
+                                    uint64_t *out_va) {
+  *out_va = 0ULL;
+  if (mask_ranges_cached == 0 || (request->mask_pass & 1U) == 0U ||
+      request->mask == 0ULL || request->n_kv < 256U) {
+    return true;
+  }
+  const uint64_t gen = mf_kfd_bridge_generation();
+  uint32_t ranges_lds = 0U;
+  const uint64_t ranges_k = gen ? mf_ops_kernel(MF_OPK_ATTN_MASK_RANGES, "attn_mask_ranges_f16", &ranges_lds) : 0ULL;
+  if (!ranges_k) return true;
+  static _Thread_local void *mr_cpu;
+  static _Thread_local uint64_t mr_va;
+  static _Thread_local size_t mr_cap;
+  static _Thread_local uint64_t mr_gen;
+  static _Thread_local uint64_t mr_epoch;
+  static _Thread_local uint64_t mr_mask;
+  static _Thread_local uint32_t mr_nq, mr_nkv, mr_st;
+  static _Thread_local bool mr_valid;
+  if (mr_gen != gen) {
+    mr_cpu = NULL; mr_va = 0ULL; mr_cap = 0; mr_gen = gen; mr_valid = false;
+  }
+  const size_t needed = (size_t)request->n_q * 2U * sizeof(uint32_t);
+  if (!mr_cpu || mr_cap < needed) {
+    mr_valid = false;
+    if (mr_cpu) {
+      if (!mf_queue_flush()) return false;
+      (void)mf_kfd_bridge_free(mr_cpu, mr_cap);
+      mr_cpu = NULL; mr_cap = 0;
+    }
+    size_t bytes = needed < 4096U ? 4096U : needed;
+    if (mf_kfd_bridge_alloc(bytes, &mr_cpu, &mr_va) != 0) return false;
+    mr_cap = bytes;
+  }
+  const uint64_t epoch = mf_queue_flushes();
+  const bool graph_async = mf_queue_is_graph_async();
+  const bool hit = graph_async && mr_valid && mr_epoch == epoch &&
+                   mr_mask == request->mask && mr_nq == request->n_q &&
+                   mr_nkv == request->n_kv && mr_st == request->mask_st_t;
+  if (!hit) {
+    struct {
+      uint64_t out_ranges, mask;
+      uint32_t n_q, n_kv, mask_st_t, pad;
+    } rargs = { mr_va, request->mask, request->n_q, request->n_kv, request->mask_st_t, 0U };
+    if (!mf_queue_enqueue_flags(ranges_k, &rargs, sizeof(rargs), 256U, request->n_q, 1U,
+                                256U, 1U, 1U, ranges_lds, MF_BACKEND_LAUNCH_AGENT_COHERENCE)) {
+      return false;
+    }
+    mr_epoch = epoch;
+    mr_mask = request->mask;
+    mr_nq = request->n_q;
+    mr_nkv = request->n_kv;
+    mr_st = request->mask_st_t;
+    mr_valid = graph_async;
+  }
+  *out_va = mr_va;
+  return true;
+}
+
 bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (!request || !request->out || !request->q || !request->k || !request->v ||
       !request->dv || !request->n_head || !request->n_head_kv || !request->n_q ||
@@ -266,9 +327,24 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
   if (gqa_eligible) {
     const uint32_t group = request->n_head / request->n_head_kv;
     static int attn_wmma_cached = -1;
+    static int split_cached = -1;
+    static int dec_wmma_cached = -1;
+    static int f16_dec_wmma_cached = -1;
+    static int f16_dec_wmma_min_kv = -1;
+    static int mask_ranges_cached = -1;
     if (attn_wmma_cached < 0) {
       const char *wmma_env = getenv("MF_METAFLUX_ATTN_WMMA");
       attn_wmma_cached = (!wmma_env || strcmp(wmma_env, "0") != 0) ? 1 : 0;
+      const char *split_env = getenv("MF_METAFLUX_ATTN_SPLIT_KV");
+      split_cached = (!split_env || strcmp(split_env, "0") != 0) ? 1 : 0;
+      const char *dw_env = getenv("MF_METAFLUX_ATTN_DEC_WMMA");
+      dec_wmma_cached = (!dw_env || strcmp(dw_env, "0") != 0) ? 1 : 0;
+      const char *fdw_env = getenv("MF_METAFLUX_ATTN_F16_DEC_WMMA");
+      f16_dec_wmma_cached = (!fdw_env || strcmp(fdw_env, "0") != 0) ? 1 : 0;
+      const char *mk_env = getenv("MF_METAFLUX_ATTN_F16_DEC_WMMA_MIN_KV");
+      f16_dec_wmma_min_kv = mk_env ? atoi(mk_env) : 12288;
+      const char *mr_env = getenv("MF_METAFLUX_ATTN_MASK_RANGES");
+      mask_ranges_cached = (!mr_env || strcmp(mr_env, "0") != 0) ? 1 : 0;
     }
     if (attn_wmma_cached != 0 && request->n_q >= 32U && mf_attn_mask_prefers_prefill_wmma(request)) {
       uint32_t wmma_lds = 0;
@@ -277,31 +353,29 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
           kv_q4_0 ? "flash_attn_f32_gqa128_q4_0_wmma" : (kv_q8_0 ? "flash_attn_f32_gqa128_q8_0_wmma" : "flash_attn_f32_gqa128_wmma"),
           &wmma_lds);
       if (wmma_k) {
+        uint64_t mask_ranges_va = 0ULL;
+        if (!mf_attn_get_mask_ranges(request, mask_ranges_cached, &mask_ranges_va)) return false;
         const uint32_t q_blocks = (request->n_q + 15U) >> 4;
         const uint32_t h_pairs = (group + 1U) >> 1;
         const uint32_t wmma_groups = q_blocks * request->n_head_kv * h_pairs;
-        if (!mf_queue_launch(wmma_k, request, sizeof(*request), wmma_groups * 256U,
+        struct {
+          uint64_t out, q, k, v, mask, mask_ranges;
+          uint32_t dv, n_kv, n_head, n_head_kv, n_q;
+          float scale;
+          uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
+        } wargs = {
+          request->out, request->q, request->k, request->v, request->mask, mask_ranges_va,
+          request->dv, request->n_kv, request->n_head, request->n_head_kv, request->n_q,
+          request->scale, request->q_st_t, request->q_st_h, request->kv_st_k, request->kv_st_g,
+          request->mask_st_t, request->out_st_h, request->out_st_t, request->mask_pass
+        };
+        if (!mf_queue_launch(wmma_k, &wargs, sizeof(wargs), wmma_groups * 256U,
                              1, 1, 256, 1, 1, wmma_lds)) return false;
         return mf_queue_is_graph_async() || mf_queue_flush();
       }
     }
     const uint32_t q_chunks = (group + 7U) >> 3;
     const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
-    static int split_cached = -1;
-    if (split_cached < 0) {
-      const char *split_env = getenv("MF_METAFLUX_ATTN_SPLIT_KV");
-      split_cached = (!split_env || strcmp(split_env, "0") != 0) ? 1 : 0;
-    }
-    static int dec_wmma_cached = -1;
-    if (dec_wmma_cached < 0) {
-      const char *dw_env = getenv("MF_METAFLUX_ATTN_DEC_WMMA");
-      dec_wmma_cached = (!dw_env || strcmp(dw_env, "0") != 0) ? 1 : 0;
-    }
-    static int f16_dec_wmma_cached = -1;
-    if (f16_dec_wmma_cached < 0) {
-      const char *fdw_env = getenv("MF_METAFLUX_ATTN_F16_DEC_WMMA");
-      f16_dec_wmma_cached = (!fdw_env || strcmp(fdw_env, "0") != 0) ? 1 : 0;
-    }
     uint32_t num_splits = 1U;
     if (split_cached != 0 &&
         ((groups <= 4U && request->n_kv >= 256U) ||
@@ -328,7 +402,8 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
     }
     const bool use_dec_wmma = (dec_wmma_cached != 0 && group >= 4U && group <= 16U && request->n_kv >= 256U &&
                                (kv_quant || (f16_dec_wmma_cached != 0 &&
-                                             ((num_splits > 1U && request->n_kv >= 4096U) || request->n_kv >= 12288U))));
+                                             ((num_splits > 1U && request->n_kv >= 4096U) ||
+                                              request->n_kv >= (uint32_t)f16_dec_wmma_min_kv))));
     if (use_dec_wmma) {
       uint32_t dw_lds = 0;
       const uint64_t dw_k = mf_ops_kernel(
@@ -360,13 +435,17 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
           }
           dst_va = dw_split_va;
         }
+        uint64_t mask_ranges_va = 0ULL;
+        if (num_splits > 1U || request->n_q <= 16U) {
+          if (!mf_attn_get_mask_ranges(request, mask_ranges_cached, &mask_ranges_va)) return false;
+        }
         struct {
-          uint64_t out, q, k, v, mask;
+          uint64_t out, q, k, v, mask, mask_ranges;
           uint32_t dv, n_kv, n_head, n_head_kv, n_q;
           float scale;
           uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, num_splits, mask_pass;
         } dw_args = {
-          dst_va, request->q, request->k, request->v, request->mask,
+          dst_va, request->q, request->k, request->v, request->mask, mask_ranges_va,
           request->dv, request->n_kv, request->n_head, request->n_head_kv, request->n_q,
           request->scale, request->q_st_t, request->q_st_h, request->kv_st_k, request->kv_st_g,
           request->mask_st_t, request->out_st_h, request->out_st_t, num_splits, request->mask_pass
@@ -421,13 +500,15 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
           if (mf_kfd_bridge_alloc(bytes, &split_cpu, &split_va) != 0) return false;
           split_cap = bytes;
         }
+        uint64_t mask_ranges_va = 0ULL;
+        if (!mf_attn_get_mask_ranges(request, mask_ranges_cached, &mask_ranges_va)) return false;
         struct {
-          uint64_t split_out, q, k, v, mask;
+          uint64_t split_out, q, k, v, mask, mask_ranges;
           uint32_t dv, n_kv, n_head, n_head_kv, n_q;
           float scale;
           uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, num_splits, mask_pass;
         } sargs = {
-          split_va, request->q, request->k, request->v, request->mask,
+          split_va, request->q, request->k, request->v, request->mask, mask_ranges_va,
           request->dv, request->n_kv, request->n_head, request->n_head_kv, request->n_q,
           request->scale, request->q_st_t, request->q_st_h, request->kv_st_k, request->kv_st_g,
           request->mask_st_t, num_splits, request->mask_pass
