@@ -20,6 +20,10 @@ add_executable(
   src/execution.cpp
   src/main.cpp
   src/server.cpp
+  src/server_authority.cpp
+  src/server_cdev.cpp
+  src/server_ipc.cpp
+  src/server_session.cpp
 )
 target_compile_definitions(
   metafluxd

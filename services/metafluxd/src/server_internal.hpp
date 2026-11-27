@@ -1,0 +1,708 @@
+#ifndef METAFLUX_SERVICE_SERVER_INTERNAL_HPP
+#define METAFLUX_SERVICE_SERVER_INTERNAL_HPP
+
+#include "execution.hpp"
+#include "server.hpp"
+
+#include "metaflux/backend/cpu.h"
+#include "metaflux/client/fastpath.h"
+#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/runtime/assembly.hpp"
+#include "metaflux/runtime/core.hpp"
+#include "metaflux/runtime/lifecycle_dispatch.hpp"
+#include "metaflux/runtime/session.hpp"
+#include "metaflux/transport/cdev_worker.hpp"
+#include "metaflux/uapi/transport.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <fcntl.h>
+#include <iostream>
+#include <limits>
+#include <linux/magic.h>
+#include <linux/memfd.h>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <poll.h>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/vfs.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifndef METAFLUX_DAEMON_CDEV_BACKEND
+#define METAFLUX_DAEMON_CDEV_BACKEND 0
+#endif
+
+namespace metaflux::service::detail {
+
+inline constexpr std::uint32_t kRingCapacity = 256U;
+inline constexpr std::uint64_t kIdentityRecordId = 1U;
+inline constexpr std::uint64_t kDeviceGeneration = 1U;
+inline constexpr std::uint64_t kObjectGeneration = 1U;
+inline constexpr std::uint64_t kFirstObjectId = 1024U;
+inline constexpr std::uint64_t kMemoryCapacity = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kMaximumObjectSize = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kMaximumMappedBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kUtilizationWindowNs = 100U * 1000U * 1000U;
+inline constexpr std::size_t kMaximumObjects = 16384U;
+inline constexpr std::size_t kMaximumSessions = 64U;
+inline constexpr std::size_t kMaximumUidSessions = 16U;
+inline constexpr std::uint64_t kMaximumGlobalMappedBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kMaximumGlobalMappedObjects = 16384U;
+inline constexpr int kSessionPollMilliseconds = 2;
+inline constexpr int kAcceptPollMilliseconds = 25;
+inline constexpr std::uint64_t kHandshakeTimeoutNs = 1000U * 1000U * 1000U;
+inline constexpr std::uint64_t kPrunedSessionDrainTimeoutNs = 100U * 1000U * 1000U;
+inline constexpr std::uint64_t kRuntimeCapabilities =
+    MF_CLIENT_CAP_SHARED_DEVICE_V1 | MF_CLIENT_CAP_MEMFD_RING_V1 | MF_CLIENT_CAP_FUTEX_DOORBELL_V1 |
+    MF_CLIENT_CAP_TIMELINE_V1 | MF_CLIENT_CAP_TELEMETRY_V1 | MF_CLIENT_CAP_PROCESS_SNAPSHOT_V1 |
+    MF_CLIENT_CAP_LIVE_CONTEXT_ACCOUNTING_V1 | MF_CLIENT_CAP_COPY_REGION_V1 |
+    MF_CLIENT_CAP_POLICY_SETTERS_V1 | MF_CLIENT_CAP_DIRECT_HOST_COPY_V1 |
+    MF_CLIENT_CAP_KERNEL_REQUEST_V1
+#if METAFLUX_DAEMON_CDEV_BACKEND
+    | MF_CLIENT_CAP_CDEV_BINDING_V1
+#endif
+    ;
+
+extern volatile std::sig_atomic_t shutdown_requested;
+
+#if METAFLUX_DAEMON_CDEV_BACKEND
+[[nodiscard]] inline mf_shared_status_v1 cdev_backend_status(mf_backend_status_v1 status) noexcept {
+  switch (status) {
+  case MF_BACKEND_SUCCESS:
+    return MF_SHARED_SUCCESS;
+  case MF_BACKEND_INVALID_ARGUMENT:
+    return MF_SHARED_INVALID_ARGUMENT;
+  case MF_BACKEND_UNSUPPORTED:
+    return MF_SHARED_NOT_SUPPORTED;
+  case MF_BACKEND_OUT_OF_MEMORY:
+    return MF_SHARED_RESOURCE_EXHAUSTED;
+  case MF_BACKEND_DEVICE_LOST:
+    return MF_SHARED_DEVICE_LOST;
+  case MF_BACKEND_TIMEOUT:
+    return MF_SHARED_TIMEOUT;
+  case MF_BACKEND_BUSY:
+    return MF_SHARED_WOULD_BLOCK;
+  default:
+    return MF_SHARED_SYSTEM_ERROR;
+  }
+}
+
+[[nodiscard]] inline mf_shared_status_v1
+cdev_retain_reference(const metaflux::transport::cdev::CdevBackendMemoryReference& reference) noexcept {
+  if (reference.handle == 0U || reference.retain == nullptr || reference.release == nullptr) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  return reference.retain(reference.context, reference.handle);
+}
+
+inline void cdev_release_reference(
+    const metaflux::transport::cdev::CdevBackendMemoryReference& reference) noexcept {
+  if (reference.handle != 0U && reference.release != nullptr) {
+    reference.release(reference.context, reference.handle);
+  }
+}
+#endif
+
+[[nodiscard]] std::uint64_t monotonic_time_ns() noexcept;
+void signal_handler(int signal_number);
+
+class UniqueFd final {
+public:
+  UniqueFd() = default;
+  explicit UniqueFd(int fd) noexcept : fd_(fd) {}
+  ~UniqueFd() { reset(); }
+
+  UniqueFd(const UniqueFd&) = delete;
+  UniqueFd& operator=(const UniqueFd&) = delete;
+
+  UniqueFd(UniqueFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+  UniqueFd& operator=(UniqueFd&& other) noexcept {
+    if (this != &other) {
+      reset(std::exchange(other.fd_, -1));
+    }
+    return *this;
+  }
+
+  [[nodiscard]] int get() const noexcept { return fd_; }
+  [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+  [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
+
+  void reset(int replacement = -1) noexcept {
+    if (fd_ >= 0) {
+      (void)close(fd_);
+    }
+    fd_ = replacement;
+  }
+
+private:
+  int fd_ = -1;
+};
+
+[[nodiscard]] bool is_peer_memory_descriptor(int fd, pid_t peer_pid) noexcept;
+[[nodiscard]] mf_shared_status_v1 copy_peer_memory(int fd, std::uint64_t address,
+                                                   std::uint8_t* bytes, std::uint64_t byte_count,
+                                                   bool read_from_peer) noexcept;
+
+enum class PacketStatus { kOk, kEof, kSystemError, kMalformed };
+
+struct ReceivedPacket final {
+  std::array<std::uint8_t, MF_CLIENT_PROTOCOL_WIRE_SIZE_V1> bytes{};
+  std::array<UniqueFd, 3> descriptors{};
+  std::uint32_t descriptor_count = 0;
+};
+
+[[nodiscard]] PacketStatus receive_packet(int socket_fd, std::uint32_t maximum_descriptors,
+                                          ReceivedPacket& out_packet) noexcept;
+[[nodiscard]] bool send_packet(int socket_fd, std::span<const std::uint8_t> bytes,
+                               std::span<const int> descriptors) noexcept;
+
+class PayloadMapping final {
+public:
+  PayloadMapping() = default;
+  ~PayloadMapping() { reset(); }
+  PayloadMapping(const PayloadMapping&) = delete;
+  PayloadMapping& operator=(const PayloadMapping&) = delete;
+
+  PayloadMapping(PayloadMapping&& other) noexcept
+      : fd_(std::move(other.fd_)), mapping_(std::exchange(other.mapping_, nullptr)),
+        size_(std::exchange(other.size_, 0U)), writable_(other.writable_) {}
+
+  PayloadMapping& operator=(PayloadMapping&& other) noexcept {
+    if (this != &other) {
+      reset();
+      fd_ = std::move(other.fd_);
+      mapping_ = std::exchange(other.mapping_, nullptr);
+      size_ = std::exchange(other.size_, 0U);
+      writable_ = other.writable_;
+    }
+    return *this;
+  }
+
+  [[nodiscard]] static mf_shared_status_v1 map(UniqueFd fd, std::uint64_t expected_size,
+                                               bool writable, bool immutable,
+                                               PayloadMapping& out_mapping) noexcept;
+
+  [[nodiscard]] int fd() const noexcept { return fd_.get(); }
+  [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+  [[nodiscard]] const std::uint8_t* data() const noexcept {
+    return static_cast<const std::uint8_t*>(mapping_);
+  }
+  [[nodiscard]] std::uint8_t* mutable_data() noexcept {
+    return writable_ ? static_cast<std::uint8_t*>(mapping_) : nullptr;
+  }
+
+  void reset() noexcept;
+
+private:
+  UniqueFd fd_;
+  void* mapping_ = nullptr;
+  std::uint64_t size_ = 0;
+  bool writable_ = false;
+};
+
+struct ProcessSnapshotPayload final {
+  UniqueFd fd;
+  std::uint64_t revision = 0;
+  std::uint64_t size = 0;
+};
+
+struct ProcessAdmission final {
+  std::atomic_bool admitted{true};
+  std::atomic<std::uint64_t> tombstone_deadline_ns{0U};
+  std::stop_source cancellation;
+
+  [[nodiscard]] bool tombstone() noexcept {
+    const std::uint64_t now = monotonic_time_ns();
+    const std::uint64_t deadline =
+        now > std::numeric_limits<std::uint64_t>::max() - kPrunedSessionDrainTimeoutNs
+            ? std::numeric_limits<std::uint64_t>::max()
+            : now + kPrunedSessionDrainTimeoutNs;
+    std::uint64_t expected = 0U;
+    if (!tombstone_deadline_ns.compare_exchange_strong(expected, deadline,
+                                                       std::memory_order_acq_rel)) {
+      return false;
+    }
+    admitted.store(false, std::memory_order_release);
+    (void)cancellation.request_stop();
+    return true;
+  }
+};
+
+struct ProcessSessionRecord final {
+  std::uint64_t session_id = 0;
+  std::uint32_t pid = 0;
+  std::uint64_t start_time_ticks = 0;
+  std::uint64_t used_memory_bytes = 0;
+  std::uint32_t live_contexts = 0;
+  std::shared_ptr<ProcessAdmission> admission;
+  std::uint32_t name_length = 0;
+  std::array<std::uint8_t, MF_CLIENT_PROCESS_NAME_SIZE_V1> name{};
+};
+
+[[nodiscard]] std::optional<std::uint64_t> process_start_time(std::uint32_t pid) noexcept;
+[[nodiscard]] bool process_name(std::uint32_t pid,
+                                std::array<std::uint8_t, MF_CLIENT_PROCESS_NAME_SIZE_V1>& out_name,
+                                std::uint32_t& out_length) noexcept;
+
+class RegistryAuthority final {
+public:
+  ~RegistryAuthority();
+
+  [[nodiscard]] mf_shared_status_v1 initialize(mf_registry_view_id_v1 view_id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 adjust_memory(std::uint64_t byte_count, bool allocate) noexcept;
+  [[nodiscard]] mf_shared_status_v1 record_work(std::uint64_t start_ns, std::uint64_t end_ns,
+                                                bool memory_active) noexcept;
+  [[nodiscard]] mf_shared_status_v1 refresh_telemetry() noexcept;
+  [[nodiscard]] mf_shared_status_v1 update_policy(std::uint64_t identity_record_id,
+                                                  std::uint64_t policy_mask,
+                                                  std::uint64_t policy_value,
+                                                  std::uint64_t& out_lifecycle_sequence) noexcept;
+  [[nodiscard]] int borrow_fd() const noexcept { return fd_.get(); }
+  [[nodiscard]] mf_registry_view_id_v1 view_id() const noexcept { return view_id_; }
+  [[nodiscard]] std::uint64_t device_generation() const noexcept;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  [[nodiscard]] bool attach_cdev_worker(
+      metaflux::transport::cdev::CdevWorker& worker) noexcept;
+  [[nodiscard]] bool detach_cdev_worker(
+      metaflux::transport::cdev::CdevWorker& worker) noexcept;
+  [[nodiscard]] mf_shared_status_v1 report_cdev_loss() noexcept;
+#endif
+
+private:
+  struct WorkInterval final {
+    std::uint64_t start_ns;
+    std::uint64_t end_ns;
+  };
+  struct IntervalWindow final {
+    std::deque<WorkInterval> intervals;
+    std::uint64_t total_ns = 0U;
+  };
+
+  static void insert_interval_locked(IntervalWindow& window, WorkInterval interval);
+  static std::uint64_t window_active_time_locked(IntervalWindow& window,
+                                                 std::uint64_t window_start,
+                                                 std::uint64_t now_ns) noexcept;
+  [[nodiscard]] mf_shared_status_v1 publish_locked(std::uint64_t now_ns) noexcept;
+
+  mutable std::mutex mutex_;
+  UniqueFd fd_;
+  void* mapping_ = nullptr;
+  std::uint64_t mapping_size_ = 0;
+  mf_registry_view_id_v1 view_id_{};
+  runtime::RegistryView view_;
+  std::uint64_t memory_used_ = 0;
+  std::uint64_t committed_work_items_ = 0;
+  std::uint64_t completed_work_items_ = 0;
+  std::uint64_t lifecycle_sequence_ = 1U;
+  std::optional<runtime::lifecycle::Coordinator> lifecycle_;
+  std::optional<runtime::lifecycle::ProducerIngress> lifecycle_ingress_;
+  IntervalWindow compute_intervals_;
+  IntervalWindow memory_intervals_;
+  bool initialized_ = false;
+};
+
+class ResourceAuthority final {
+public:
+  [[nodiscard]] mf_shared_status_v1 reserve_session(std::uint32_t uid) noexcept;
+  void release_session(std::uint32_t uid) noexcept;
+  [[nodiscard]] mf_shared_status_v1 reserve_mapping(std::uint32_t uid,
+                                                    std::uint64_t byte_count) noexcept;
+  void release_mapping(std::uint32_t uid, std::uint64_t byte_count) noexcept;
+
+private:
+  struct UidUsage final {
+    std::uint32_t uid = 0;
+    std::size_t sessions = 0;
+    std::uint64_t mapped_bytes = 0;
+    std::size_t mapped_objects = 0;
+  };
+
+  void erase_empty_locked() {
+    std::erase_if(by_uid_, [](const UidUsage& usage) {
+      return usage.sessions == 0U && usage.mapped_bytes == 0U && usage.mapped_objects == 0U;
+    });
+  }
+
+  std::mutex mutex_;
+  std::vector<UidUsage> by_uid_;
+  std::size_t global_sessions_ = 0;
+  std::uint64_t global_mapped_bytes_ = 0;
+  std::size_t global_mapped_objects_ = 0;
+};
+
+class SessionLease final {
+public:
+  SessionLease() = default;
+  ~SessionLease() { reset(); }
+
+  SessionLease(const SessionLease&) = delete;
+  SessionLease& operator=(const SessionLease&) = delete;
+
+  SessionLease(SessionLease&& other) noexcept
+      : authority_(std::move(other.authority_)), uid_(std::exchange(other.uid_, 0U)) {}
+  SessionLease& operator=(SessionLease&& other) noexcept {
+    if (this != &other) {
+      reset();
+      authority_ = std::move(other.authority_);
+      uid_ = std::exchange(other.uid_, 0U);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] static std::optional<SessionLease>
+  acquire(std::shared_ptr<ResourceAuthority> authority, std::uint32_t uid) noexcept {
+    if (authority == nullptr || authority->reserve_session(uid) != MF_SHARED_SUCCESS) {
+      return std::nullopt;
+    }
+    return SessionLease(std::move(authority), uid);
+  }
+
+  [[nodiscard]] bool valid_for(std::uint32_t uid) const noexcept {
+    return authority_ != nullptr && uid_ == uid;
+  }
+
+private:
+  SessionLease(std::shared_ptr<ResourceAuthority> authority, std::uint32_t uid) noexcept
+      : authority_(std::move(authority)), uid_(uid) {}
+
+  void reset() noexcept {
+    if (authority_ != nullptr) {
+      authority_->release_session(uid_);
+      authority_.reset();
+      uid_ = 0U;
+    }
+  }
+
+  std::shared_ptr<ResourceAuthority> authority_;
+  std::uint32_t uid_ = 0;
+};
+
+class ProcessAuthority final {
+public:
+  explicit ProcessAuthority(std::shared_ptr<RegistryAuthority> registry_authority) noexcept
+      : registry_authority_(std::move(registry_authority)) {}
+
+  [[nodiscard]] mf_shared_status_v1
+  register_session(std::uint32_t pid, bool live_context_accounting, std::uint64_t& out_session_id,
+                   std::shared_ptr<ProcessAdmission>& out_admission) noexcept;
+  void unregister_session(std::uint64_t session_id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 allocate(std::uint64_t session_id,
+                                             std::uint64_t byte_count) noexcept;
+  [[nodiscard]] mf_shared_status_v1 release(std::uint64_t session_id,
+                                            std::uint64_t byte_count) noexcept;
+  [[nodiscard]] mf_shared_status_v1 context_acquire(std::uint64_t session_id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 context_release(std::uint64_t session_id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 snapshot(ProcessSnapshotPayload& out_payload) noexcept;
+
+private:
+  void advance_revision_locked() noexcept {
+    if (revision_ != std::numeric_limits<std::uint64_t>::max()) {
+      ++revision_;
+    }
+  }
+  void prune_dead_locked() noexcept;
+
+  std::mutex mutex_;
+  std::shared_ptr<RegistryAuthority> registry_authority_;
+  std::vector<ProcessSessionRecord> sessions_;
+  std::uint64_t revision_ = 1U;
+  std::uint64_t next_session_id_ = 1U;
+};
+
+enum class ObjectKind : std::uint32_t {
+  kDeviceMemory = MF_OBJECT_TYPE_DEVICE_MEMORY,
+  kHostMemory = MF_OBJECT_TYPE_HOST_MEMORY,
+  kArtifact = MF_OBJECT_TYPE_ARTIFACT,
+  kArgumentBlock = MF_OBJECT_TYPE_ARGUMENT_BLOCK,
+  kModule = MF_OBJECT_TYPE_MODULE,
+};
+
+struct ArtifactSourceRange final {
+  std::uint64_t offset = 0U;
+  std::uint64_t size = 0U;
+};
+
+struct Object final {
+  std::uint64_t id = 0;
+  std::uint64_t generation = 0;
+  ObjectKind kind = ObjectKind::kDeviceMemory;
+  bool alive = false;
+  std::uint32_t access_flags = 0;
+  ArtifactSourceRange artifact_source{};
+  std::vector<std::uint8_t> owned_bytes;
+  PayloadMapping mapped_bytes;
+  std::shared_ptr<PreparedModule> prepared_module;
+  std::unique_ptr<runtime::Kernel> runtime_kernel;
+  uint32_t kernel_operation = 0U;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  mf_backend_memory_v1 cdev_backend_memory = 0U;
+  mf_backend_module_v1 cdev_backend_module = 0U;
+#endif
+
+  [[nodiscard]] std::uint64_t byte_size() const noexcept {
+    return mapped_bytes.size() != 0U ? mapped_bytes.size()
+                                     : static_cast<std::uint64_t>(owned_bytes.size());
+  }
+  [[nodiscard]] const std::uint8_t* data() const noexcept {
+    return mapped_bytes.size() != 0U ? mapped_bytes.data() : owned_bytes.data();
+  }
+  [[nodiscard]] std::uint8_t* mutable_data() noexcept {
+    return mapped_bytes.size() != 0U ? mapped_bytes.mutable_data() : owned_bytes.data();
+  }
+};
+
+struct ControlReply final {
+  mf_client_control_response_v1 response{};
+  int payload_fd = -1;
+  UniqueFd owned_payload;
+};
+
+struct CopyPathStatistics final {
+  std::atomic<std::uint64_t> address_space_registrations{0U};
+  std::atomic<std::uint64_t> direct_host_source_operations{0U};
+  std::atomic<std::uint64_t> direct_host_source_bytes{0U};
+  std::atomic<std::uint64_t> direct_host_destination_operations{0U};
+  std::atomic<std::uint64_t> direct_host_destination_bytes{0U};
+  std::atomic<std::uint64_t> staged_host_source_operations{0U};
+  std::atomic<std::uint64_t> staged_host_source_bytes{0U};
+  std::atomic<std::uint64_t> staged_host_destination_operations{0U};
+  std::atomic<std::uint64_t> staged_host_destination_bytes{0U};
+};
+
+class Session;
+
+class DataPlaneWorker {
+public:
+  virtual ~DataPlaneWorker() = default;
+  [[nodiscard]] virtual mf_shared_status_v1 pump_once() noexcept = 0;
+};
+
+class EmbeddedCpuWorker final : public DataPlaneWorker {
+public:
+  explicit EmbeddedCpuWorker(Session& session) noexcept : session_(session) {}
+  [[nodiscard]] mf_shared_status_v1 pump_once() noexcept override;
+
+private:
+  Session& session_;
+};
+
+#if METAFLUX_DAEMON_CDEV_BACKEND
+class CdevDataPlaneWorker final : public DataPlaneWorker {
+public:
+  explicit CdevDataPlaneWorker(Session& session) noexcept : session_(session) {}
+  [[nodiscard]] mf_shared_status_v1 pump_once() noexcept override;
+
+private:
+  Session& session_;
+};
+#endif
+
+[[nodiscard]] mf_shared_status_v1 launch_cpu_artifact(void* owner,
+                                                      std::span<const backend::Argument> arguments,
+                                                      backend::LaunchDimensions dimensions,
+                                                      std::stop_token cancellation);
+
+class Session final {
+public:
+  Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEngine> execution,
+          std::shared_ptr<RegistryAuthority> registry_authority,
+          std::shared_ptr<ProcessAuthority> process_authority,
+          std::shared_ptr<ResourceAuthority> resource_authority,
+          std::shared_ptr<CopyPathStatistics> copy_path_statistics, SessionLease session_lease,
+          bool observer) noexcept;
+  ~Session();
+
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+
+  [[nodiscard]] mf_shared_status_v1 initialize() noexcept;
+  void serve(const mf_client_negotiation_request_v1& request, std::stop_token stop_token) noexcept;
+
+private:
+  friend class EmbeddedCpuWorker;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  friend class CdevDataPlaneWorker;
+#endif
+  [[nodiscard]] Object* find(std::uint64_t id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 resolve(std::uint64_t id, std::uint64_t generation,
+                                            ObjectKind kind, Object*& out_object) noexcept;
+  [[nodiscard]] mf_shared_status_v1 resolve_memory(std::uint64_t id, std::uint64_t generation,
+                                                   bool for_write, Object*& out_object) noexcept;
+  [[nodiscard]] mf_shared_status_v1 add_owned_object(ObjectKind kind, std::uint64_t byte_count,
+                                                     std::uint64_t& out_id,
+                                                     std::uint64_t& out_generation) noexcept;
+  [[nodiscard]] mf_shared_status_v1 add_mapped_object(ObjectKind kind, std::uint32_t access_flags,
+                                                      PayloadMapping mapping,
+                                                      ArtifactSourceRange artifact_source,
+                                                      std::uint64_t& out_id,
+                                                      std::uint64_t& out_generation) noexcept;
+  [[nodiscard]] mf_shared_status_v1 add_module(std::unique_ptr<PreparedModule> module,
+                                               std::uint64_t& out_id,
+                                               std::uint64_t& out_generation) noexcept;
+  [[nodiscard]] mf_shared_status_v1 release_object(std::uint64_t id, std::uint64_t generation,
+                                                   ObjectKind kind) noexcept;
+  [[nodiscard]] bool handle_control_packet(ReceivedPacket packet) noexcept;
+  [[nodiscard]] ControlReply control(const mf_client_control_request_v1& request, UniqueFd payload,
+                                     bool process_was_admitted) noexcept;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  [[nodiscard]] static mf_shared_status_v1
+  cdev_object_lookup(void* context, std::uint64_t object_id, std::uint64_t object_generation,
+                     std::uint32_t expected_kind, bool for_write,
+                     metaflux::transport::cdev::CdevObjectTableView* out) noexcept;
+  [[nodiscard]] static mf_shared_status_v1
+  cdev_memory_import(void* context, mf_backend_instance_v1 instance,
+                     mf_backend_context_v1 backend_context, void* address, std::uint64_t byte_count,
+                     metaflux::transport::cdev::CdevBackendMemoryReference* out) noexcept;
+  [[nodiscard]] static mf_shared_status_v1
+  cdev_launch_resolve(void* context, const mf_ring_descriptor_v1* request,
+                      metaflux::transport::cdev::CdevLaunchResolution* out) noexcept;
+  [[nodiscard]] static mf_shared_status_v1 cdev_memory_retain(void* context,
+                                                              mf_backend_memory_v1 memory) noexcept;
+  static void cdev_memory_release(void* context, mf_backend_memory_v1 memory) noexcept;
+  [[nodiscard]] static mf_shared_status_v1 cdev_worker_lease_acquire(void* context) noexcept;
+  static void cdev_worker_lease_release(void* context) noexcept;
+  [[nodiscard]] static bool cdev_worker_rebind(void* context, std::uint64_t generation,
+                                                metaflux::transport::cdev::WorkerQueueView* out_view,
+                                                metaflux::transport::cdev::CdevBackendBinding* out_backend) noexcept;
+  static void cdev_worker_retire(void* context) noexcept;
+  [[nodiscard]] mf_shared_status_v1 initialize_cdev_backend() noexcept;
+  [[nodiscard]] mf_shared_status_v1 bind_cdev_worker() noexcept;
+  [[nodiscard]] mf_shared_status_v1 report_cdev_loss() noexcept;
+  [[nodiscard]] mf_shared_status_v1 ensure_cdev_object_memory(
+      Object& object, metaflux::transport::cdev::CdevBackendMemoryReference* out) noexcept;
+  void release_cdev_payload_memory() noexcept;
+  void retire_cdev_object_memory(Object& object) noexcept;
+  void retire_cdev_module(Object& object) noexcept;
+  void release_all_cdev_memories() noexcept;
+  void destroy_cdev_backend() noexcept;
+#endif
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
+#endif
+  [[nodiscard]] mf_shared_status_v1 pump_once() noexcept;
+  [[nodiscard]] mf_shared_status_v1 process_command(const mf_ring_descriptor_v1& command,
+                                                    std::uint64_t& result_id,
+                                                    std::uint64_t& result_generation,
+                                                    std::uint64_t& timeline, std::uint64_t& detail,
+                                                    bool& memory_active);
+  [[nodiscard]] mf_shared_status_v1 process_launch(const mf_ring_descriptor_v1& command,
+                                                   bool& memory_active);
+  [[nodiscard]] bool process_admitted() const noexcept {
+    return process_registered_ && process_admission_ != nullptr &&
+           process_admission_->admitted.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool process_tombstoned() const noexcept {
+    return process_registered_ && process_admission_ != nullptr && !process_admitted();
+  }
+  [[nodiscard]] std::stop_token process_stop_token() const noexcept {
+    return process_admission_ == nullptr ? std::stop_token{}
+                                         : process_admission_->cancellation.get_token();
+  }
+  [[nodiscard]] std::uint64_t tombstone_deadline_ns() const noexcept {
+    return process_tombstoned()
+               ? process_admission_->tombstone_deadline_ns.load(std::memory_order_relaxed)
+               : UINT64_C(0);
+  }
+  [[nodiscard]] bool tombstone_deadline_expired() const noexcept {
+    const std::uint64_t deadline = tombstone_deadline_ns();
+    return deadline != UINT64_C(0) && monotonic_time_ns() >= deadline;
+  }
+  [[nodiscard]] int tombstone_poll_timeout_ms() const noexcept {
+    const std::uint64_t deadline = tombstone_deadline_ns();
+    const std::uint64_t now = monotonic_time_ns();
+    if (deadline == UINT64_C(0) || now >= deadline) {
+      return 0;
+    }
+    constexpr std::uint64_t nanoseconds_per_millisecond = UINT64_C(1000000);
+    const std::uint64_t remaining = deadline - now;
+    const std::uint64_t rounded =
+        remaining / nanoseconds_per_millisecond +
+        (remaining % nanoseconds_per_millisecond != UINT64_C(0) ? 1U : 0U);
+    return static_cast<int>(std::min<std::uint64_t>(rounded, kSessionPollMilliseconds));
+  }
+  [[nodiscard]] std::uint64_t device_generation() const noexcept {
+    return registry_authority_->device_generation();
+  }
+
+  UniqueFd peer_;
+  ucred credentials_{};
+  mf_registry_view_id_v1 view_id_{};
+  std::shared_ptr<CpuExecutionEngine> execution_;
+  runtime::Session runtime_session_;
+  BackendKind backend_kind_ = BackendKind::Cpu;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  const mf_backend_api_v1* cdev_backend_api_ = nullptr;
+  mf_backend_instance_v1 cdev_backend_instance_ = 0U;
+  mf_backend_context_v1 cdev_backend_context_ = 0U;
+  mf_backend_queue_v1 cdev_backend_queue_ = 0U;
+  metaflux::transport::cdev::CdevWorkerSession cdev_worker_session_;
+  metaflux::transport::cdev::CdevObjectTableResolver cdev_resolver_;
+  std::unique_ptr<metaflux::transport::cdev::CdevWorker> cdev_worker_;
+  mf_backend_memory_v1 cdev_payload_backend_memory_ = 0U;
+  bool cdev_lifecycle_attached_ = false;
+#endif
+  std::shared_ptr<RegistryAuthority> registry_authority_;
+  std::shared_ptr<ProcessAuthority> process_authority_;
+  std::shared_ptr<ResourceAuthority> resource_authority_;
+  std::shared_ptr<CopyPathStatistics> copy_path_statistics_;
+  SessionLease session_lease_;
+  bool process_registered_ = false;
+  bool observer_ = false;
+  bool trace_execution_ = false;
+  bool terminate_after_response_ = false;
+  std::uint64_t negotiated_capabilities_ = 0;
+  UniqueFd host_address_space_;
+  mf_client_ring_v1 submission_{};
+  mf_client_ring_v1 completion_{};
+  std::vector<std::unique_ptr<Object>> objects_;
+  std::vector<backend::cpu::Argument> launch_arguments_;
+  std::optional<mf_ring_descriptor_v1> pending_completion_;
+  std::optional<ReceivedPacket> deferred_control_;
+  std::uint64_t next_object_id_ = kFirstObjectId;
+  std::uint64_t event_timeline_ = 0;
+  std::uint64_t process_session_id_ = 0;
+  std::shared_ptr<ProcessAdmission> process_admission_;
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  // Persistent object entries outlive resolver calls; temporary imports are
+  // reclaimed when their last operation reference is released.
+  struct CdevMemoryEntry final {
+    bool persistent = false;
+    bool retired = false;
+    std::uint64_t active_references = 0U;
+    metaflux::transport::cdev::CdevRegisteredMemory registered{};
+  };
+  std::unordered_map<mf_backend_memory_v1, CdevMemoryEntry> cdev_memories_;
+#endif
+};
+
+} // namespace metaflux::service::detail
+
+#endif

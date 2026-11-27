@@ -135,13 +135,25 @@ string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#endif\n")
 metaflux_write_if_different("${cuda_pytorch_cpu_kernels}" "${cuda_pytorch_cpu_kernels_content}")
 
+set(
+  METAFLUX_CUDA_PROVIDER_SOURCES
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_state.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_queue.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_device.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_context.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_module.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_memory_stream.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_launch.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_stubs.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_gap_stubs.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/dispatch.c"
+)
+
 add_library(
   metaflux_adapter_cuda_driver
   SHARED
-    src/provider.c
-    src/provider_stubs.c
-    src/provider_gap_stubs.c
-    src/dispatch.c
+    ${METAFLUX_CUDA_PROVIDER_SOURCES}
     "${cuda_symbol_manifest}"
     "${cuda_managed_renames}"
     "${cuda_pytorch_cpu_kernels}"

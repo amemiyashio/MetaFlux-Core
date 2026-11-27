@@ -1,10 +1,7 @@
 add_executable(
   metaflux_adapter_cuda_driver_semantics_test
   provider_test.c
-  ../src/provider.c
-  ../src/provider_stubs.c
-  ../src/provider_gap_stubs.c
-  ../src/dispatch.c
+  ${METAFLUX_CUDA_PROVIDER_SOURCES}
   "${cuda_managed_renames}"
 )
 target_compile_definitions(
@@ -33,11 +30,8 @@ metaflux_configure_target(metaflux_adapter_cuda_driver_semantics_test C)
 add_library(
   metaflux_adapter_cuda_driver_mode_fixture
   SHARED
-    ../src/provider.c
-    ../src/provider_stubs.c
-    ../src/provider_gap_stubs.c
-    ../src/dispatch.c
-      "${cuda_managed_renames}"
+    ${METAFLUX_CUDA_PROVIDER_SOURCES}
+    "${cuda_managed_renames}"
 )
 target_compile_definitions(
   metaflux_adapter_cuda_driver_mode_fixture

@@ -1,0 +1,846 @@
+#include "provider_internal.h"
+
+CUresult cuMemAlloc_v2(CUdeviceptr* device_pointer, size_t bytes) {
+  uint32_t context_index = 0;
+  uint32_t memory_index = 0;
+  uint64_t aligned_bytes = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_client_completion_v1 completion = {0};
+  mf_cuda_command command = {MF_CUDA_COMMAND_ALLOC, 0, {0, 0, 0, 0}, 0};
+  CUresult result = CUDA_SUCCESS;
+  if (device_pointer == (CUdeviceptr*)0 || bytes == (size_t)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if ((uint64_t)bytes > UINT64_MAX - UINT64_C(255)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  aligned_bytes = ((uint64_t)bytes + UINT64_C(255)) & ~UINT64_C(255);
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  memory_index = mf_cuda_free_slot(mf_cuda_global.memories);
+  if (result == CUDA_SUCCESS && memory_index == MF_CUDA_OBJECT_CAPACITY) {
+    result = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (result == CUDA_SUCCESS &&
+      mf_cuda_global.next_address > UINT64_MAX - aligned_bytes - MF_CUDA_ADDRESS_GUARD) {
+    result = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (result == CUDA_SUCCESS) {
+    command.target = mf_cuda_global.transport.runtime_context_id;
+    command.arguments[0] = (uint64_t)bytes;
+    command.arguments[1] = UINT64_C(256);
+    result = mf_cuda_submit_locked(&command, &completion);
+  }
+  if (result == CUDA_SUCCESS &&
+      (completion.result_id == UINT64_C(0) || completion.result_generation == UINT64_C(0))) {
+    result = CUDA_ERROR_UNKNOWN;
+  }
+  if (result == CUDA_SUCCESS) {
+    mf_cuda_object* record = &mf_cuda_global.memories[memory_index];
+    result = mf_cuda_activate_locked(record, MF_CUDA_OBJECT_MEMORY, context->device_index,
+                                     context_index);
+    if (result == CUDA_SUCCESS) {
+      record->remote_id = completion.result_id;
+      record->remote_generation = completion.result_generation;
+      record->address = mf_cuda_global.next_address;
+      record->size = (uint64_t)bytes;
+      mf_cuda_global.next_address += aligned_bytes + MF_CUDA_ADDRESS_GUARD;
+      if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
+        mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
+      }
+      *device_pointer = (CUdeviceptr)record->address;
+    }
+  }
+  if (result != CUDA_SUCCESS && completion.result_id != UINT64_C(0) &&
+      completion.result_generation != UINT64_C(0)) {
+    mf_client_completion_v1 cleanup_completion;
+    const mf_cuda_command cleanup_command = {
+        MF_CUDA_COMMAND_FREE, completion.result_id, {completion.result_generation, 0, 0, 0}, 0};
+    (void)mf_cuda_submit_locked(&cleanup_command, &cleanup_completion);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuMemAlloc(CUdeviceptr_v1* device_pointer, unsigned int bytes) {
+  CUdeviceptr wide_pointer = (CUdeviceptr)0;
+  CUresult result = CUDA_SUCCESS;
+  if (device_pointer == (CUdeviceptr_v1*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  result = cuMemAlloc_v2(&wide_pointer, (size_t)bytes);
+  if (result == CUDA_SUCCESS && wide_pointer > (CUdeviceptr)UINT32_MAX) {
+    (void)cuMemFree_v2(wide_pointer);
+    result = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (result == CUDA_SUCCESS) {
+    *device_pointer = (CUdeviceptr_v1)wide_pointer;
+  }
+  return result;
+}
+
+CUresult cuMemFree_v2(CUdeviceptr device_pointer) {
+  MF_ENTRY_TRACE();
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = 0;
+  CUresult result = CUDA_SUCCESS;
+  /* cudart uses cuMemFree(NULL)/cudaFree(0) as a context-init probe; a real
+     driver returns SUCCESS without requiring a current context. */
+  if (device_pointer == (CUdeviceptr)0) {
+    return CUDA_SUCCESS;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_memory_locked(device_pointer, (size_t)0, &memory, &offset);
+  }
+  if (result == CUDA_SUCCESS && memory->owner_context != context_index) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS && offset != UINT64_C(0)) {
+    result = CUDA_ERROR_INVALID_VALUE;
+  }
+  if (result == CUDA_SUCCESS) {
+    const uint32_t memory_index = (uint32_t)(memory - mf_cuda_global.memories);
+    result = mf_cuda_release_memory_locked(memory_index, memory);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuMemFree(CUdeviceptr_v1 device_pointer) {
+  return cuMemFree_v2((CUdeviceptr)device_pointer);
+}
+
+static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
+                             void* destination_host, CUdeviceptr source_device,
+                             const void* source_host, size_t bytes, CUstream stream,
+                             uint32_t asynchronous, uint32_t per_thread_default) {
+  uint32_t context_index = 0;
+  uint64_t destination_offset = 0;
+  uint64_t source_offset = 0;
+  uint64_t host_id = 0;
+  uint64_t host_generation = 0;
+  uint64_t argument_id = 0;
+  uint64_t argument_generation = 0;
+  uint32_t argument_cached = UINT32_C(0);
+  uint32_t direct_host_copy = UINT32_C(0);
+  uint32_t region_copy = UINT32_C(0);
+  uint32_t must_drain = UINT32_C(0);
+  uint32_t memory_indices[2] = {MF_CUDA_INDEX_NONE, MF_CUDA_INDEX_NONE};
+  uint32_t memory_generations[2] = {UINT32_C(0), UINT32_C(0)};
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* destination_memory = (mf_cuda_object*)0;
+  mf_cuda_object* source_memory = (mf_cuda_object*)0;
+  mf_client_completion_v1 completion = {0};
+  mf_client_payload_v1 host_payload;
+  mf_cuda_copy_argument_block arguments;
+  mf_cuda_pending pending;
+  mf_cuda_command command = {MF_CUDA_COMMAND_COPY, 0, {0, 0, 0, 0}, 0};
+  uint64_t request_id = UINT64_C(0);
+  uint64_t stream_last_request = UINT64_C(0);
+  CUresult completion_result = CUDA_SUCCESS;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_payload_initialize_empty(&host_payload);
+  mf_cuda_pending_initialize(&pending);
+  if (bytes == (size_t)0) {
+    return CUDA_SUCCESS;
+  }
+  if ((direction == MF_CUDA_COPY_H2D && source_host == (const void*)0) ||
+      (direction == MF_CUDA_COPY_D2H && destination_host == (void*)0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &pending.stream_index, &pending.stream_generation,
+                                         &stream_last_request);
+  }
+  if (result == CUDA_SUCCESS && direction != MF_CUDA_COPY_D2H) {
+    result =
+        mf_cuda_memory_locked(destination_device, bytes, &destination_memory, &destination_offset);
+  }
+  if (result == CUDA_SUCCESS && direction != MF_CUDA_COPY_H2D) {
+    result = mf_cuda_memory_locked(source_device, bytes, &source_memory, &source_offset);
+  }
+  if (result == CUDA_SUCCESS &&
+      ((destination_memory != (mf_cuda_object*)0 &&
+        destination_memory->owner_context != context_index) ||
+       (source_memory != (mf_cuda_object*)0 && source_memory->owner_context != context_index))) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS && mf_cuda_global.cdev_active == UINT32_C(0) &&
+      direction != MF_CUDA_COPY_D2D &&
+      mf_cuda_global.direct_host_copy_ready != UINT32_C(0) &&
+      (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_DIRECT_HOST_COPY_V1) !=
+          UINT64_C(0)) {
+    direct_host_copy = UINT32_C(1);
+  }
+  region_copy = (mf_cuda_global.cdev_active != UINT32_C(0) ||
+                 destination_offset != UINT64_C(0) || source_offset != UINT64_C(0))
+                    ? UINT32_C(1)
+                    : UINT32_C(0);
+  if (result == CUDA_SUCCESS &&
+      region_copy != UINT32_C(0) &&
+      direct_host_copy == UINT32_C(0) &&
+      (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_COPY_REGION_V1) ==
+          UINT64_C(0)) {
+    result = CUDA_ERROR_NOT_SUPPORTED;
+  }
+  if (result == CUDA_SUCCESS && direct_host_copy == UINT32_C(0)) {
+    if (direction == MF_CUDA_COPY_H2D) {
+      result =
+          mf_cuda_control_locked(MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                                 MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ,
+                                 mf_cuda_global.transport.runtime_context_id, (uint64_t)bytes,
+                                 source_host, (uint64_t)bytes, &host_id, &host_generation);
+    } else if (direction == MF_CUDA_COPY_D2H) {
+      result = mf_cuda_control_payload_locked(
+          MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+          MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_WRITE,
+          mf_cuda_global.transport.runtime_context_id, (uint64_t)bytes, destination_host,
+          (uint64_t)bytes, &host_id, &host_generation, &host_payload);
+    }
+  }
+  (void)memset(&arguments, 0, sizeof(arguments));
+  if (result == CUDA_SUCCESS && direct_host_copy == UINT32_C(0) && region_copy != UINT32_C(0)) {
+    arguments.header.magic = MF_SHARED_ARGUMENT_BLOCK_MAGIC;
+    arguments.header.abi_version = MF_SHARED_DEVICE_ABI_VERSION_1;
+    arguments.header.header_size = (uint32_t)sizeof(arguments.header);
+    arguments.header.entry_size = (uint32_t)sizeof(arguments.entries[0]);
+    arguments.header.entry_count = MF_COPY_REGION_ARGUMENT_ENTRY_COUNT_V1;
+    arguments.header.flags = MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1;
+    arguments.header.total_size = (uint64_t)MF_CUDA_COPY_ARGUMENT_SIZE;
+    arguments.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].kind = MF_ARGUMENT_KIND_BUFFER;
+    arguments.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].flags = MF_ARGUMENT_BUFFER_WRITE;
+    arguments.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].object_id =
+        direction == MF_CUDA_COPY_D2H ? host_id : destination_memory->remote_id;
+    arguments.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].object_generation =
+        direction == MF_CUDA_COPY_D2H ? host_generation : destination_memory->remote_generation;
+    arguments.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].value = destination_offset;
+    arguments.entries[MF_COPY_REGION_SOURCE_INDEX_V1].kind = MF_ARGUMENT_KIND_BUFFER;
+    arguments.entries[MF_COPY_REGION_SOURCE_INDEX_V1].flags = MF_ARGUMENT_BUFFER_READ;
+    arguments.entries[MF_COPY_REGION_SOURCE_INDEX_V1].object_id =
+        direction == MF_CUDA_COPY_H2D ? host_id : source_memory->remote_id;
+    arguments.entries[MF_COPY_REGION_SOURCE_INDEX_V1].object_generation =
+        direction == MF_CUDA_COPY_H2D ? host_generation : source_memory->remote_generation;
+    arguments.entries[MF_COPY_REGION_SOURCE_INDEX_V1].value = source_offset;
+    arguments.entries[MF_COPY_REGION_BYTE_COUNT_INDEX_V1].kind = MF_ARGUMENT_KIND_U64;
+    arguments.entries[MF_COPY_REGION_BYTE_COUNT_INDEX_V1].value = (uint64_t)bytes;
+    result = mf_cuda_status(mf_client_copy_region_argument_block_validate_v1(
+        (const uint8_t*)&arguments, (uint64_t)MF_CUDA_COPY_ARGUMENT_SIZE));
+  }
+  if (result == CUDA_SUCCESS && direct_host_copy == UINT32_C(0) && region_copy != UINT32_C(0)) {
+    if (destination_memory != (mf_cuda_object*)0) {
+      memory_indices[0] = (uint32_t)(destination_memory - mf_cuda_global.memories);
+      memory_generations[0] = destination_memory->generation;
+    }
+    if (source_memory != (mf_cuda_object*)0) {
+      memory_indices[1] = (uint32_t)(source_memory - mf_cuda_global.memories);
+      memory_generations[1] = source_memory->generation;
+    }
+    result = mf_cuda_copy_cache_acquire_locked(
+        &arguments, context_index, context->generation, memory_indices, memory_generations,
+        direction == MF_CUDA_COPY_D2D ? UINT32_C(1) : UINT32_C(0), &argument_id,
+        &argument_generation, &argument_cached);
+  }
+  if (result == CUDA_SUCCESS) {
+    if (direct_host_copy != UINT32_C(0)) {
+      mf_cuda_object* device_memory =
+          direction == MF_CUDA_COPY_H2D ? destination_memory : source_memory;
+      const void* host_pointer =
+          direction == MF_CUDA_COPY_H2D ? source_host : (const void*)destination_host;
+      command.target = device_memory->remote_id;
+      command.arguments[0] = device_memory->remote_generation;
+      command.arguments[1] = (uint64_t)(uintptr_t)host_pointer;
+      command.arguments[2] = direction == MF_CUDA_COPY_H2D ? destination_offset : source_offset;
+      command.arguments[3] = (uint64_t)bytes;
+      command.flags = direction == MF_CUDA_COPY_H2D ? MF_RING_COPY_FLAG_DIRECT_HOST_SOURCE_V1
+                                                    : MF_RING_COPY_FLAG_DIRECT_HOST_DESTINATION_V1;
+    } else if (argument_id != UINT64_C(0)) {
+      command.target = argument_id;
+      command.arguments[0] = argument_generation;
+      command.arguments[1] = UINT64_C(0);
+      command.arguments[2] = UINT64_C(0);
+      command.arguments[3] = UINT64_C(0);
+      command.flags = MF_RING_COPY_FLAG_REGION_ARGUMENT_BLOCK_V1;
+    } else {
+      command.target = direction == MF_CUDA_COPY_D2H ? host_id : destination_memory->remote_id;
+      command.arguments[0] =
+          direction == MF_CUDA_COPY_D2H ? host_generation : destination_memory->remote_generation;
+      command.arguments[1] = direction == MF_CUDA_COPY_H2D ? host_id : source_memory->remote_id;
+      command.arguments[2] =
+          direction == MF_CUDA_COPY_H2D ? host_generation : source_memory->remote_generation;
+      command.arguments[3] = (uint64_t)bytes;
+      command.flags = UINT32_C(0);
+    }
+    pending.kind = (uint32_t)MF_CUDA_PENDING_COPY;
+    must_drain = asynchronous == UINT32_C(0) ||
+                         (direct_host_copy != UINT32_C(0) && direction == MF_CUDA_COPY_H2D)
+                     ? UINT32_C(1)
+                     : UINT32_C(0);
+    pending.defer_error = must_drain != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1);
+    pending.context_index = context_index;
+    pending.context_generation = context->generation;
+    if (destination_memory != (mf_cuda_object*)0) {
+      pending.memory_indices[0] = (uint32_t)(destination_memory - mf_cuda_global.memories);
+      pending.memory_generations[0] = destination_memory->generation;
+    }
+    if (source_memory != (mf_cuda_object*)0) {
+      const uint32_t reference_index =
+          destination_memory == (mf_cuda_object*)0 ? UINT32_C(0) : UINT32_C(1);
+      pending.memory_indices[reference_index] = (uint32_t)(source_memory - mf_cuda_global.memories);
+      pending.memory_generations[reference_index] = source_memory->generation;
+    }
+    pending.host_id = host_id;
+    pending.host_generation = host_generation;
+    pending.host_destination = direct_host_copy == UINT32_C(0) && direction == MF_CUDA_COPY_D2H
+                                   ? destination_host
+                                   : (void*)0;
+    pending.host_byte_count = direct_host_copy == UINT32_C(0) && direction == MF_CUDA_COPY_D2H
+                                  ? (uint64_t)bytes
+                                  : UINT64_C(0);
+    pending.host_payload = host_payload;
+    pending.argument_id = argument_id;
+    pending.argument_generation = argument_generation;
+    pending.argument_cached = argument_cached;
+    result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+    if (result == CUDA_SUCCESS) {
+      mf_cuda_payload_initialize_empty(&host_payload);
+    }
+  }
+  if (result == CUDA_SUCCESS && must_drain != UINT32_C(0)) {
+    result = mf_cuda_drain_request_locked(request_id, &completion, &completion_result);
+    if (result == CUDA_SUCCESS) {
+      result = completion_result;
+    }
+  }
+  if (result != CUDA_SUCCESS && request_id == UINT64_C(0) && argument_id != UINT64_C(0) &&
+      argument_cached == UINT32_C(0)) {
+    const CUresult release_result = mf_cuda_control_locked(
+        MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0), argument_id, argument_generation,
+        (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+    if (result == CUDA_SUCCESS) {
+      result = release_result;
+    }
+  }
+  if (result != CUDA_SUCCESS && request_id == UINT64_C(0) && host_id != UINT64_C(0)) {
+    const CUresult release_result = mf_cuda_control_locked(
+        MF_CLIENT_CONTROL_HOST_MEMORY_RELEASE_V1, UINT16_C(0), host_id, host_generation,
+        (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+    if (result == CUDA_SUCCESS) {
+      result = release_result;
+    }
+  }
+  mf_client_payload_close_v1(&host_payload);
+  (void)stream_last_request;
+  mf_cuda_queue_unlock();
+  return result;
+}
+
+CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void* source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_H2D, destination, (void*)0, (CUdeviceptr)0, source, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(0));
+}
+
+CUresult cuMemcpyHtoD(CUdeviceptr_v1 destination, const void* source, unsigned int bytes) {
+  return cuMemcpyHtoD_v2((CUdeviceptr)destination, source, (size_t)bytes);
+}
+
+CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr destination, const void* source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_H2D, destination, (void*)0, (CUdeviceptr)0, source, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(1));
+}
+
+CUresult cuMemcpyDtoH_v2(void* destination, CUdeviceptr source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2H, (CUdeviceptr)0, destination, source, (const void*)0, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(0));
+}
+
+CUresult cuMemcpyDtoH(void* destination, CUdeviceptr_v1 source, unsigned int bytes) {
+  return cuMemcpyDtoH_v2(destination, (CUdeviceptr)source, (size_t)bytes);
+}
+
+CUresult cuMemcpyDtoH_v2_ptds(void* destination, CUdeviceptr source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2H, (CUdeviceptr)0, destination, source, (const void*)0, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(1));
+}
+
+CUresult cuMemcpyDtoD_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2D, destination, (void*)0, source, (const void*)0, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(0));
+}
+
+CUresult cuMemcpyDtoD(CUdeviceptr_v1 destination, CUdeviceptr_v1 source, unsigned int bytes) {
+  return cuMemcpyDtoD_v2((CUdeviceptr)destination, (CUdeviceptr)source, (size_t)bytes);
+}
+
+CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr destination, CUdeviceptr source, size_t bytes) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2D, destination, (void*)0, source, (const void*)0, bytes,
+                      (CUstream)0, UINT32_C(0), UINT32_C(1));
+}
+
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr destination, const void* source, size_t bytes,
+                              CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_H2D, destination, (void*)0, (CUdeviceptr)0, source, bytes,
+                      stream, UINT32_C(1), UINT32_C(0));
+}
+
+CUresult cuMemcpyHtoDAsync(CUdeviceptr_v1 destination, const void* source, unsigned int bytes,
+                           CUstream stream) {
+  return cuMemcpyHtoDAsync_v2((CUdeviceptr)destination, source, (size_t)bytes, stream);
+}
+
+CUresult cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr destination, const void* source, size_t bytes,
+                                   CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_H2D, destination, (void*)0, (CUdeviceptr)0, source, bytes,
+                      stream, UINT32_C(1), UINT32_C(1));
+}
+
+CUresult cuMemcpyDtoHAsync_v2(void* destination, CUdeviceptr source, size_t bytes,
+                              CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2H, (CUdeviceptr)0, destination, source, (const void*)0, bytes,
+                      stream, UINT32_C(1), UINT32_C(0));
+}
+
+CUresult cuMemcpyDtoHAsync(void* destination, CUdeviceptr_v1 source, unsigned int bytes,
+                           CUstream stream) {
+  return cuMemcpyDtoHAsync_v2(destination, (CUdeviceptr)source, (size_t)bytes, stream);
+}
+
+CUresult cuMemcpyDtoHAsync_v2_ptsz(void* destination, CUdeviceptr source, size_t bytes,
+                                   CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2H, (CUdeviceptr)0, destination, source, (const void*)0, bytes,
+                      stream, UINT32_C(1), UINT32_C(1));
+}
+
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr destination, CUdeviceptr source, size_t bytes,
+                              CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2D, destination, (void*)0, source, (const void*)0, bytes,
+                      stream, UINT32_C(1), UINT32_C(0));
+}
+
+CUresult cuMemcpyDtoDAsync(CUdeviceptr_v1 destination, CUdeviceptr_v1 source, unsigned int bytes,
+                           CUstream stream) {
+  return cuMemcpyDtoDAsync_v2((CUdeviceptr)destination, (CUdeviceptr)source, (size_t)bytes, stream);
+}
+
+CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr destination, CUdeviceptr source, size_t bytes,
+                                   CUstream stream) {
+  return mf_cuda_copy(MF_CUDA_COPY_D2D, destination, (void*)0, source, (const void*)0, bytes,
+                      stream, UINT32_C(1), UINT32_C(1));
+}
+
+CUresult cuStreamCreate(CUstream* stream, unsigned int flags) {
+  uint32_t context_index = 0;
+  uint32_t stream_index = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (stream == (CUstream*)0 || (flags & ~(unsigned int)CU_STREAM_NON_BLOCKING) != UINT32_C(0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  stream_index = mf_cuda_free_slot(mf_cuda_global.streams);
+  if (result == CUDA_SUCCESS && stream_index == MF_CUDA_OBJECT_CAPACITY) {
+    result = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_activate_locked(&mf_cuda_global.streams[stream_index], MF_CUDA_OBJECT_STREAM,
+                                     context->device_index, context_index);
+  }
+  if (result == CUDA_SUCCESS) {
+    mf_cuda_object* record = &mf_cuda_global.streams[stream_index];
+    record->remote_id = mf_cuda_global.transport.submission_queue_id;
+    record->remote_generation = mf_cuda_global.transport.submission_queue_generation;
+    record->flags = flags;
+    *stream =
+        (CUstream)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_STREAM, stream_index, record->generation);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+static CUresult mf_cuda_stream_query(CUstream stream, uint32_t per_thread_default) {
+  uint32_t context_index = 0;
+  uint32_t stream_index = MF_CUDA_INDEX_NONE;
+  uint32_t stream_generation = UINT32_C(0);
+  uint64_t target_request = UINT64_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &stream_index, &stream_generation, &target_request);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_poll_locked();
+    if (result == CUDA_SUCCESS &&
+        mf_cuda_has_pending_stream_locked(context_index, context->generation, stream_index,
+                                          stream_generation) != 0) {
+      result = CUDA_ERROR_NOT_READY;
+    }
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_take_async_error_locked(context_index, context->generation, UINT32_C(1),
+                                               stream_index, stream_generation, target_request);
+    }
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuStreamQuery(CUstream stream) { return mf_cuda_stream_query(stream, UINT32_C(0)); }
+
+CUresult cuStreamQuery_ptsz(CUstream stream) { return mf_cuda_stream_query(stream, UINT32_C(1)); }
+
+static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_default) {
+  uint32_t context_index = 0;
+  uint32_t stream_index = MF_CUDA_INDEX_NONE;
+  uint32_t stream_generation = UINT32_C(0);
+  uint64_t target_request = UINT64_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &stream_index, &stream_generation, &target_request);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_drain_through_locked(target_request);
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_take_async_error_locked(context_index, context->generation, UINT32_C(1),
+                                               stream_index, stream_generation, target_request);
+    }
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuStreamSynchronize(CUstream stream) {
+  return mf_cuda_stream_synchronize(stream, UINT32_C(0));
+}
+
+CUresult cuStreamSynchronize_ptsz(CUstream stream) {
+  return mf_cuda_stream_synchronize(stream, UINT32_C(1));
+}
+
+CUresult cuStreamDestroy_v2(CUstream stream) {
+  uint32_t context_index = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (stream == (CUstream)0) {
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    const uint32_t stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+    result = mf_cuda_clear_async_errors_locked(context_index, context->generation, UINT32_C(1),
+                                               stream_index, stream_record->generation,
+                                               stream_record->last_request);
+    stream_record->active = UINT32_C(0);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuStreamDestroy(CUstream stream) { return cuStreamDestroy_v2(stream); }
+
+CUresult cuEventCreate(CUevent* event, unsigned int flags) {
+  const unsigned int valid_flags =
+      CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING | CU_EVENT_INTERPROCESS;
+  uint32_t context_index = 0;
+  uint32_t event_index = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (event == (CUevent*)0 || (flags & ~valid_flags) != UINT32_C(0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  event_index = mf_cuda_free_slot(mf_cuda_global.events);
+  if (result == CUDA_SUCCESS && event_index == MF_CUDA_OBJECT_CAPACITY) {
+    result = CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_activate_locked(&mf_cuda_global.events[event_index], MF_CUDA_OBJECT_EVENT,
+                                     context->device_index, context_index);
+  }
+  if (result == CUDA_SUCCESS) {
+    mf_cuda_object* record = &mf_cuda_global.events[event_index];
+    record->remote_id = mf_cuda_global.transport.runtime_event_id;
+    record->remote_generation = mf_cuda_global.transport.runtime_event_generation;
+    record->flags = flags;
+    record->aux = UINT32_C(0);
+    record->size = UINT64_C(0);
+    *event = (CUevent)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_EVENT, event_index, record->generation);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+static CUresult mf_cuda_event_record(CUevent event, CUstream stream, uint32_t per_thread_default) {
+  uint32_t context_index = 0;
+  uint64_t stream_last_request = UINT64_C(0);
+  uint64_t timeline = UINT64_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* event_record = (mf_cuda_object*)0;
+  mf_cuda_pending pending;
+  mf_cuda_command command = {MF_CUDA_COMMAND_EVENT_RECORD, 0, {0, 0, 0, 0}, 0};
+  uint64_t request_id = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_pending_initialize(&pending);
+  result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(event, &event_record);
+  }
+  if (result == CUDA_SUCCESS && event_record->owner_context != context_index) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &pending.stream_index, &pending.stream_generation,
+                                         &stream_last_request);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_next_timeline_locked(&timeline);
+  }
+  if (result == CUDA_SUCCESS) {
+    command.target = event_record->remote_id;
+    command.arguments[0] = event_record->remote_generation;
+    command.arguments[1] = timeline;
+    pending.kind = (uint32_t)MF_CUDA_PENDING_EVENT_RECORD;
+    pending.defer_error = UINT32_C(1);
+    pending.context_index = context_index;
+    pending.context_generation = context->generation;
+    pending.event_index = (uint32_t)(event_record - mf_cuda_global.events);
+    pending.event_generation = event_record->generation;
+    result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+  }
+  if (result == CUDA_SUCCESS) {
+    event_record->size = timeline;
+    event_record->aux = UINT32_C(1);
+    event_record->last_request = request_id;
+    event_record->record_stream_index = pending.stream_index;
+    event_record->record_stream_generation = pending.stream_generation;
+    event_record->completion_status = (int32_t)CUDA_ERROR_NOT_READY;
+  }
+  (void)stream_last_request;
+  mf_cuda_queue_unlock();
+  return result;
+}
+
+CUresult cuEventRecord(CUevent event, CUstream stream) {
+  return mf_cuda_event_record(event, stream, UINT32_C(0));
+}
+
+CUresult cuEventRecord_ptsz(CUevent event, CUstream stream) {
+  return mf_cuda_event_record(event, stream, UINT32_C(1));
+}
+
+static CUresult mf_cuda_stream_wait_event(CUstream stream, CUevent event, unsigned int flags,
+                                          uint32_t per_thread_default) {
+  uint32_t context_index = 0;
+  uint64_t stream_last_request = UINT64_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* event_record = (mf_cuda_object*)0;
+  mf_cuda_pending pending;
+  mf_cuda_command command = {MF_CUDA_COMMAND_EVENT_WAIT, 0, {0, 0, 0, 0}, 0};
+  uint64_t request_id = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_pending_initialize(&pending);
+  if (flags != UINT32_C(0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(event, &event_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &pending.stream_index, &pending.stream_generation,
+                                         &stream_last_request);
+  }
+  if (result == CUDA_SUCCESS && event_record->aux != UINT32_C(0)) {
+    command.target = event_record->remote_id;
+    command.arguments[0] = event_record->remote_generation;
+    command.arguments[1] = event_record->size;
+    pending.kind = (uint32_t)MF_CUDA_PENDING_EVENT_WAIT;
+    pending.defer_error = UINT32_C(1);
+    pending.context_index = context_index;
+    pending.context_generation = context->generation;
+    pending.event_index = (uint32_t)(event_record - mf_cuda_global.events);
+    pending.event_generation = event_record->generation;
+    result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+  }
+  (void)request_id;
+  (void)stream_last_request;
+  mf_cuda_queue_unlock();
+  return result;
+}
+
+CUresult cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int flags) {
+  return mf_cuda_stream_wait_event(stream, event, flags, UINT32_C(0));
+}
+
+CUresult cuStreamWaitEvent_ptsz(CUstream stream, CUevent event, unsigned int flags) {
+  return mf_cuda_stream_wait_event(stream, event, flags, UINT32_C(1));
+}
+
+CUresult cuEventQuery(CUevent event) {
+  mf_cuda_object* record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(event, &record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_poll_locked();
+  }
+  if (result == CUDA_SUCCESS && record->aux == UINT32_C(1)) {
+    result = CUDA_ERROR_NOT_READY;
+  }
+  if (result == CUDA_SUCCESS && record->aux == UINT32_C(2)) {
+    result = mf_cuda_take_async_error_locked(
+        record->owner_context, mf_cuda_global.contexts[record->owner_context].generation,
+        UINT32_C(1), record->record_stream_index, record->record_stream_generation,
+        record->last_request);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuEventSynchronize(CUevent event) {
+  mf_cuda_object* record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(event, &record);
+  }
+  if (result == CUDA_SUCCESS && record->aux != UINT32_C(0)) {
+    result = mf_cuda_drain_through_locked(record->last_request);
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_take_async_error_locked(
+          record->owner_context, mf_cuda_global.contexts[record->owner_context].generation,
+          UINT32_C(1), record->record_stream_index, record->record_stream_generation,
+          record->last_request);
+    }
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuEventDestroy_v2(CUevent event) {
+  mf_cuda_object* record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(event, &record);
+  }
+  if (result == CUDA_SUCCESS) {
+    if (record->aux != UINT32_C(0) && record->owner_context < MF_CUDA_OBJECT_CAPACITY &&
+        mf_cuda_global.contexts[record->owner_context].active != UINT32_C(0)) {
+      result = mf_cuda_clear_async_errors_locked(
+          record->owner_context, mf_cuda_global.contexts[record->owner_context].generation,
+          UINT32_C(1), record->record_stream_index, record->record_stream_generation,
+          record->last_request);
+    }
+    record->active = UINT32_C(0);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuEventDestroy(CUevent event) { return cuEventDestroy_v2(event); }
+
+CUresult cuEventElapsedTime(float* milliseconds, CUevent start, CUevent end) {
+  mf_cuda_object* start_record = (mf_cuda_object*)0;
+  mf_cuda_object* end_record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (milliseconds == (float*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(start, &start_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_event_locked(end, &end_record);
+  }
+  mf_cuda_unlock();
+  return result == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : result;
+}

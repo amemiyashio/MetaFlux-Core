@@ -1,0 +1,500 @@
+#ifndef METAFLUX_CUDA_PROVIDER_INTERNAL_H
+#define METAFLUX_CUDA_PROVIDER_INTERNAL_H
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "managed-renames.h"
+
+#ifndef METAFLUX_CUDA_ABI_INTERNAL
+#define METAFLUX_CUDA_ABI_INTERNAL 1
+#endif
+
+#include "metaflux/cuda/provider.h"
+
+#include "metaflux/client/fastpath.h"
+#include "metaflux/client/protocol.h"
+#ifndef METAFLUX_PROVIDER_CDEV
+#define METAFLUX_PROVIDER_CDEV 0
+#endif
+#if METAFLUX_PROVIDER_CDEV
+#include "metaflux/transport/cdev.h"
+#endif
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+int mf_cuda_entry_trace_enabled(void);
+
+#define MF_ENTRY_TRACE()                                                                           \
+  do {                                                                                             \
+    if (mf_cuda_entry_trace_enabled() != 0) {                                                      \
+      fprintf(stderr, "MF_ENTRY %s\n", __func__);                                                  \
+    }                                                                                              \
+  } while (0)
+
+#define MF_ENTRY_RET(expr)                                                                         \
+  do {                                                                                             \
+    CUresult _mf_entry_rc = (expr);                                                                \
+    if (mf_cuda_entry_trace_enabled() != 0) {                                                      \
+      fprintf(stderr, "MF_ENTRY_RET %s -> %d\n", __func__, (int)_mf_entry_rc);                     \
+    }                                                                                              \
+    return _mf_entry_rc;                                                                           \
+  } while (0)
+
+#define MF_CUDA_OBJECT_CAPACITY UINT32_C(128)
+/* Framework clients (torch) register hundreds of fatbins through the CUDA 12
+   library intake; each deferred module needs a record. The token index field
+   is 16-bit, so 4096 stays well inside the encoding. */
+#define MF_CUDA_MODULE_CAPACITY UINT32_C(4096)
+
+#define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
+#define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
+#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(64)
+#define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
+#define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
+#define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
+#define MF_CUDA_NORMALIZED_KIND_U32 UINT32_C(1)
+#define MF_CUDA_NORMALIZED_KIND_F32 UINT32_C(2)
+#define MF_CUDA_NORMALIZED_KIND_F64 UINT32_C(3)
+/* One destination, N sources, N lengths, and one total must fit in 64 entries. */
+#define MF_CUDA_CONCAT_SOURCE_CAPACITY (MF_CUDA_LAUNCH_BUFFER_CAPACITY - UINT32_C(1))
+#define MF_CUDA_COPY_ARGUMENT_SIZE                                                                 \
+  (sizeof(mf_argument_block_header_v1) +                                                           \
+   ((size_t)MF_COPY_REGION_ARGUMENT_ENTRY_COUNT_V1 * sizeof(mf_argument_entry_v1)))
+#define MF_CUDA_WAIT_NS UINT64_C(5000000000)
+#define MF_CUDA_WAIT_SLICE_NS UINT64_C(1000000)
+#define MF_CUDA_ADDRESS_BASE UINT64_C(0x10000000)
+#define MF_CUDA_ADDRESS_GUARD UINT64_C(4096)
+#define MF_CUDA_INDEX_NONE UINT32_MAX
+
+#define MF_CUDA_CONSUME_NONBLOCKING UINT32_C(0)
+#define MF_CUDA_CONSUME_BLOCKING_LOCKED UINT32_C(1)
+#define MF_CUDA_CONSUME_BLOCKING_COOPERATIVE UINT32_C(2)
+
+#define MF_CUDA_OBJECT_DEVICE MF_OBJECT_TYPE_CONTEXT
+#define MF_CUDA_OBJECT_CONTEXT MF_OBJECT_TYPE_CONTEXT
+#define MF_CUDA_OBJECT_MODULE MF_OBJECT_TYPE_MODULE
+#define MF_CUDA_OBJECT_FUNCTION MF_OBJECT_TYPE_MODULE
+#define MF_CUDA_OBJECT_MEMORY MF_OBJECT_TYPE_DEVICE_MEMORY
+#define MF_CUDA_OBJECT_STREAM MF_OBJECT_TYPE_QUEUE
+#define MF_CUDA_OBJECT_EVENT MF_OBJECT_TYPE_EVENT
+
+#define MF_CUDA_TAG_CONTEXT UINT64_C(0x4355000000000000)
+#define MF_CUDA_TAG_MODULE UINT64_C(0x4d4f000000000000)
+#define MF_CUDA_TAG_FUNCTION UINT64_C(0x4655000000000000)
+#define MF_CUDA_TAG_STREAM UINT64_C(0x5354000000000000)
+#define MF_CUDA_TAG_EVENT UINT64_C(0x4556000000000000)
+#define MF_CUDA_TAG_MASK UINT64_C(0xffff000000000000)
+#define MF_CUDA_INDEX_MASK UINT64_C(0x0000ffff00000000)
+#define MF_CUDA_GENERATION_MASK UINT64_C(0x00000000ffffffff)
+
+#define MF_CUDA_COPY_H2D UINT32_C(1)
+#define MF_CUDA_COPY_D2H UINT32_C(2)
+#define MF_CUDA_COPY_D2D UINT32_C(3)
+#define MF_CUDA_MATERIALIZED_POINTER UINT32_C(0x80000000)
+
+#define MF_CUDA_SUBMISSION_UNIX UINT32_C(0)
+#define MF_CUDA_SUBMISSION_CDEV UINT32_C(1)
+
+#define MF_CUDA_PENDING_STATE_FREE UINT32_C(0)
+#define MF_CUDA_PENDING_STATE_PREPARING UINT32_C(1)
+#define MF_CUDA_PENDING_STATE_SUBMITTED UINT32_C(2)
+#define MF_CUDA_PENDING_STATE_COMPLETING UINT32_C(3)
+#define MF_CUDA_PENDING_STATE_COMPLETION_READY UINT32_C(4)
+#define MF_CUDA_PENDING_STATE_FINALIZING UINT32_C(5)
+#define MF_CUDA_PENDING_STATE_COMPLETED UINT32_C(6)
+#define MF_CUDA_PENDING_TAG_MAX (UINT64_MAX >> 8U)
+
+#define MF_CUDA_ASYNC_ERROR_FREE UINT32_C(0)
+#define MF_CUDA_ASYNC_ERROR_WRITING UINT32_C(1)
+#define MF_CUDA_ASYNC_ERROR_READY UINT32_C(2)
+
+#define MF_CUDA_CACHE_FREE UINT32_C(0)
+#define MF_CUDA_CACHE_WRITING UINT32_C(1)
+#define MF_CUDA_CACHE_READY UINT32_C(2)
+
+typedef struct mf_cuda_object {
+  uint64_t id;
+  uint64_t remote_id;
+  uint64_t remote_generation;
+  uint64_t materialized_id;
+  uint64_t materialized_generation;
+  uint64_t address;
+  uint64_t size;
+  uint32_t generation;
+  uint32_t active;
+  uint32_t type;
+  uint32_t device_index;
+  uint32_t owner_context;
+  uint32_t flags;
+  uint32_t aux;
+  uint32_t reserved;
+  uint64_t last_request;
+  uint64_t default_stream_last_request;
+  uint32_t record_stream_index;
+  uint32_t record_stream_generation;
+  int32_t completion_status;
+  uint32_t completion_reserved;
+  mf_generation_handle_v1 handle;
+} mf_cuda_object;
+
+typedef enum mf_cuda_pending_kind {
+  MF_CUDA_PENDING_GENERIC,
+  MF_CUDA_PENDING_COPY,
+  MF_CUDA_PENDING_LAUNCH,
+  MF_CUDA_PENDING_EVENT_RECORD,
+  MF_CUDA_PENDING_EVENT_WAIT
+} mf_cuda_pending_kind;
+
+typedef struct mf_cuda_pending {
+  mf_client_payload_v1 host_payload;
+  void* host_destination;
+  uint64_t host_byte_count;
+  uint64_t host_id;
+  uint64_t host_generation;
+  uint64_t argument_id;
+  uint64_t argument_generation;
+  uint64_t request_id;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t stream_index;
+  uint32_t stream_generation;
+  uint32_t event_index;
+  uint32_t event_generation;
+  uint32_t module_index;
+  uint32_t module_generation;
+  uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  uint32_t kind;
+  uint32_t defer_error;
+  uint32_t argument_cached;
+  uint32_t synchronous;
+  uint32_t submission_transport;
+} mf_cuda_pending;
+
+typedef struct mf_cuda_pending_slot {
+  uint64_t tagged_state;
+  uint64_t request_id;
+  uint64_t context_key;
+  mf_cuda_pending pending;
+  mf_client_completion_v1 completion;
+  int32_t completion_result;
+  uint32_t reserved;
+} mf_cuda_pending_slot;
+
+typedef struct mf_cuda_add_argument_block {
+  mf_argument_block_header_v1 header;
+  mf_argument_entry_v1 entries[MF_CUDA_LAUNCH_ARGUMENT_CAPACITY];
+} mf_cuda_add_argument_block;
+
+typedef struct mf_cuda_copy_argument_block {
+  mf_argument_block_header_v1 header;
+  mf_argument_entry_v1 entries[4];
+} mf_cuda_copy_argument_block;
+
+typedef struct mf_cuda_argument_cache_entry {
+  mf_cuda_add_argument_block block;
+  uint64_t id;
+  uint64_t generation;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t module_index;
+  uint32_t module_generation;
+  uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  uint32_t active;
+} mf_cuda_argument_cache_entry;
+
+typedef struct mf_cuda_copy_cache_entry {
+  mf_cuda_copy_argument_block block;
+  uint64_t id;
+  uint64_t generation;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t memory_indices[2];
+  uint32_t memory_generations[2];
+  uint32_t active;
+} mf_cuda_copy_cache_entry;
+
+typedef struct mf_cuda_async_error {
+  uint64_t request_id;
+  int32_t result;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t stream_index;
+  uint32_t stream_generation;
+  uint32_t active;
+  uint32_t reserved;
+  uint64_t context_key;
+} mf_cuda_async_error;
+
+typedef struct mf_cuda_transport {
+  int32_t registry_fd;
+  int32_t submission_fd;
+  int32_t completion_fd;
+  mf_registry_view_id_v1 view_id;
+  uint64_t submission_queue_id;
+  uint64_t submission_queue_generation;
+  uint64_t completion_queue_id;
+  uint64_t completion_queue_generation;
+  uint64_t runtime_context_id;
+  uint64_t runtime_event_id;
+  uint64_t runtime_event_generation;
+  uint64_t runtime_add_kernel_id;
+  uint64_t negotiated_capabilities;
+  void* control_context;
+  mf_shared_status_v1 (*control)(void*, const mf_client_control_request_v1*, const uint8_t*,
+                                 uint64_t, mf_client_control_response_v1*);
+  mf_shared_status_v1 (*read_object)(const void*, uint64_t, uint64_t, uint64_t, uint8_t*, uint64_t);
+  uint32_t configured;
+} mf_cuda_transport;
+
+typedef struct mf_cuda_state {
+  atomic_flag lock;
+  atomic_uint active_waiters;
+  atomic_uint_fast64_t global_lock_acquisitions;
+  atomic_uint_fast64_t queue_gate_acquisitions;
+  atomic_uint_fast64_t heap_allocation_attempts;
+  mf_cuda_transport transport;
+  mf_client_session_v1 session;
+  mf_client_registry_v1 registry;
+  mf_client_ring_v1 submission;
+  mf_client_ring_v1 completion;
+#if METAFLUX_PROVIDER_CDEV
+  mf_cdev_session_v0 cdev_session;
+  mf_cdev_memory_v0 cdev_payload;
+#endif
+  mf_cuda_object contexts[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object modules[MF_CUDA_MODULE_CAPACITY];
+  mf_cuda_object functions[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object memories[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object streams[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object events[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_pending_slot pending[MF_CUDA_PENDING_CAPACITY];
+  mf_cuda_async_error async_errors[MF_CUDA_PENDING_CAPACITY];
+  mf_cuda_argument_cache_entry argument_cache[MF_CUDA_ARGUMENT_CACHE_CAPACITY];
+  mf_cuda_copy_cache_entry copy_cache[MF_CUDA_COPY_CACHE_CAPACITY];
+  uint64_t next_id;
+  uint64_t next_request;
+  uint64_t next_address;
+  uint64_t next_timeline;
+  uint32_t next_ptds_stream_generation;
+  uint32_t pending_count;
+  _Atomic(uint32_t) pending_bound;
+  _Atomic(uint32_t) argument_cache_bound;
+  _Atomic(uint32_t) copy_cache_bound;
+  _Atomic(uint32_t) async_error_count;
+  uint32_t memory_bound;
+  uint32_t transport_error;
+  uint32_t* visible_devices;
+  uint32_t visible_count;
+  uint64_t process_view_revision;
+  uint32_t initialized;
+  uint32_t closing;
+  uint32_t direct_host_copy_ready;
+  uint32_t cdev_active;
+  uint32_t control_gate;
+  uint32_t context_gate_bound;
+  uint32_t locked_gate_bound;
+  uint32_t context_gates[MF_CUDA_OBJECT_CAPACITY];
+} mf_cuda_state;
+
+typedef struct mf_cuda_tls_default_stream {
+  uint64_t last_request;
+  uint32_t context_generation;
+  uint32_t stream_generation;
+} mf_cuda_tls_default_stream;
+
+typedef struct mf_cuda_tls_state {
+  CUcontext current;
+  CUcontext stack[MF_CUDA_CONTEXT_STACK_CAPACITY];
+  mf_cuda_tls_default_stream default_streams[MF_CUDA_OBJECT_CAPACITY];
+  uint32_t depth;
+  uint32_t lock_depth;
+  uint32_t queue_depth;
+  uint32_t queue_context_index;
+} mf_cuda_tls_state;
+
+typedef enum mf_cuda_command_kind {
+  MF_CUDA_COMMAND_ALLOC,
+  MF_CUDA_COMMAND_FREE,
+  MF_CUDA_COMMAND_MODULE_LOAD,
+  MF_CUDA_COMMAND_MODULE_UNLOAD,
+  MF_CUDA_COMMAND_COPY,
+  MF_CUDA_COMMAND_LAUNCH,
+  MF_CUDA_COMMAND_EVENT_RECORD,
+  MF_CUDA_COMMAND_EVENT_WAIT,
+  MF_CUDA_COMMAND_QUEUE_SYNC
+} mf_cuda_command_kind;
+
+typedef struct mf_cuda_command {
+  mf_cuda_command_kind kind;
+  uint64_t target;
+  uint64_t arguments[4];
+  uint32_t flags;
+} mf_cuda_command;
+
+typedef enum mf_cuda_direct_registration_result {
+  MF_CUDA_DIRECT_REGISTRATION_READY,
+  MF_CUDA_DIRECT_REGISTRATION_FALLBACK,
+  MF_CUDA_DIRECT_REGISTRATION_FATAL
+} mf_cuda_direct_registration_result;
+
+typedef enum mf_cuda_argument_cache_scope {
+  MF_CUDA_ARGUMENT_CACHE_ALL,
+  MF_CUDA_ARGUMENT_CACHE_CONTEXT,
+  MF_CUDA_ARGUMENT_CACHE_MODULE,
+  MF_CUDA_ARGUMENT_CACHE_MEMORY
+} mf_cuda_argument_cache_scope;
+
+typedef enum mf_cuda_reference_kind {
+  MF_CUDA_REFERENCE_CONTEXT,
+  MF_CUDA_REFERENCE_STREAM,
+  MF_CUDA_REFERENCE_EVENT,
+  MF_CUDA_REFERENCE_MODULE,
+  MF_CUDA_REFERENCE_MEMORY
+} mf_cuda_reference_kind;
+
+#if defined(METAFLUX_PROVIDER_TESTING)
+typedef struct mf_cuda_direct_registration_override {
+  mf_shared_status_v1 transport_status;
+  uint32_t control_status;
+  uint32_t local_unavailable;
+  uint32_t active;
+} mf_cuda_direct_registration_override;
+#endif
+
+/* Shared provider state (defined in provider_state.c). */
+extern mf_cuda_state mf_cuda_global;
+#if defined(METAFLUX_PROVIDER_TESTING)
+extern mf_cuda_direct_registration_override mf_cuda_test_direct_registration;
+#endif
+
+/* Shared module/function metadata tables (defined in provider_module.c). */
+extern uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
+extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
+extern uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
+extern uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
+extern char mf_function_names[MF_CUDA_OBJECT_CAPACITY][512];
+extern const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
+extern size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
+extern uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
+
+/* Core state, locking, control channel, caches, and transport (provider_state.c). */
+mf_cuda_tls_state* mf_cuda_thread_state(uint32_t create);
+void mf_cuda_gate_lock(uint32_t* gate);
+CUresult mf_cuda_queue_lock(uint32_t create_thread_state);
+void mf_cuda_queue_unlock(void);
+void mf_cuda_lock(void);
+void mf_cuda_unlock(void);
+mf_shared_status_v1 mf_cuda_wait_deadline(uint64_t timeout_ns, uint64_t* out_deadline_ns);
+mf_shared_status_v1 mf_cuda_wait_ring_locked(mf_client_ring_v1* ring, uint32_t readable,
+                                             uint64_t deadline_ns);
+uint32_t mf_cuda_next_generation(uint32_t generation);
+uint64_t mf_cuda_next_id_locked(void);
+CUresult mf_cuda_next_request_locked(uint64_t* out_request_id);
+CUresult mf_cuda_next_timeline_locked(uint64_t* out_timeline);
+uint64_t mf_cuda_token(uint64_t tag, uint32_t index, uint32_t generation);
+int mf_cuda_decode(const void* token, uint64_t tag, uint32_t* index, uint32_t* generation);
+CUresult mf_cuda_status(mf_shared_status_v1 status);
+void mf_cuda_payload_initialize_empty(mf_client_payload_v1* payload);
+CUresult mf_cuda_control_payload_locked(uint16_t opcode, uint16_t flags, uint64_t object_id,
+                                        uint64_t argument, const void* payload,
+                                        uint64_t payload_size, uint64_t* out_id,
+                                        uint64_t* out_generation,
+                                        mf_client_payload_v1* retained_payload);
+CUresult mf_cuda_control_locked(uint16_t opcode, uint16_t flags, uint64_t object_id,
+                                uint64_t argument, const void* payload, uint64_t payload_size,
+                                uint64_t* out_id, uint64_t* out_generation);
+int mf_cuda_command_uses_cdev_locked(const mf_cuda_command* command);
+mf_client_ring_v1* mf_cuda_submission_ring_locked(const mf_cuda_command* command);
+mf_client_ring_v1* mf_cuda_completion_ring_for_transport_locked(uint32_t transport);
+void mf_cuda_pending_initialize(mf_cuda_pending* pending);
+void mf_cuda_raise_bound(_Atomic(uint32_t)* bound, uint32_t needed);
+CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scope, uint32_t index,
+                                               uint32_t generation);
+int mf_cuda_argument_cache_is_empty_locked(void);
+CUresult mf_cuda_argument_cache_acquire_locked(
+    const mf_cuda_add_argument_block* block, uint32_t context_index, uint32_t context_generation,
+    uint32_t module_index, uint32_t module_generation,
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY],
+    const uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint64_t* out_id,
+    uint64_t* out_generation, uint32_t* out_cached);
+CUresult mf_cuda_copy_cache_release_locked(mf_cuda_argument_cache_scope scope, uint32_t index,
+                                           uint32_t generation);
+int mf_cuda_copy_cache_is_empty_locked(void);
+CUresult mf_cuda_copy_cache_acquire_locked(
+    const mf_cuda_copy_argument_block* block, uint32_t context_index, uint32_t context_generation,
+    const uint32_t memory_indices[2], const uint32_t memory_generations[2], uint32_t cacheable,
+    uint64_t* out_id, uint64_t* out_generation, uint32_t* out_cached);
+CUresult mf_cuda_registry_index_locked(CUdevice device, uint32_t* out_registry_index);
+CUresult mf_cuda_visible_ordinal_locked(uint32_t registry_index, CUdevice* out_device);
+void mf_cuda_close_locked(void);
+CUresult mf_cuda_initialize_locked(void);
+CUresult mf_cuda_require_locked(void);
+
+/* Queueing, pending ring, async errors, and object lookups (provider_queue.c). */
+void mf_cuda_abandon_pending_locked(void);
+CUresult mf_cuda_take_async_error_locked(uint32_t context_index, uint32_t context_generation,
+                                         uint32_t match_stream, uint32_t stream_index,
+                                         uint32_t stream_generation, uint64_t target_request);
+CUresult mf_cuda_clear_async_errors_locked(uint32_t context_index, uint32_t context_generation,
+                                           uint32_t match_stream, uint32_t stream_index,
+                                           uint32_t stream_generation, uint64_t target_request);
+CUresult mf_cuda_poll_locked(void);
+CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending* pending,
+                                uint64_t* out_request_id);
+CUresult mf_cuda_drain_request_locked(uint64_t request_id, mf_client_completion_v1* out_completion,
+                                      CUresult* out_completion_result);
+CUresult mf_cuda_submit_locked(const mf_cuda_command* command, mf_client_completion_v1* completion);
+CUresult mf_cuda_drain_reference_locked(mf_cuda_reference_kind kind, uint32_t index,
+                                        uint32_t generation);
+CUresult mf_cuda_drain_through_locked(uint64_t request_id);
+int mf_cuda_has_pending_stream_locked(uint32_t context_index, uint32_t context_generation,
+                                      uint32_t stream_index, uint32_t stream_generation);
+uint32_t mf_cuda_free_slot(mf_cuda_object* objects);
+uint32_t mf_cuda_free_module_slot(void);
+CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type, uint32_t device_index,
+                                 uint32_t owner_context);
+CUresult mf_cuda_validate_locked(const mf_cuda_object* object, uint32_t generation, uint32_t type);
+CUresult mf_cuda_lookup_token_locked(void* token, uint64_t tag, uint32_t type,
+                                     mf_cuda_object* objects, uint32_t* out_index,
+                                     mf_cuda_object** out_object);
+CUresult mf_cuda_context_locked(CUcontext token, uint32_t* index, mf_cuda_object** context);
+CUresult mf_cuda_current_locked(uint32_t* index, mf_cuda_object** context);
+CUresult mf_cuda_stream_scope_locked(uint32_t context_index, const mf_cuda_object* context,
+                                     mf_cuda_object* stream_record, uint32_t per_thread_default,
+                                     uint32_t* stream_index, uint32_t* stream_generation,
+                                     uint64_t* last_request);
+CUresult mf_cuda_stream_locked(CUstream token, uint32_t owner_context, mf_cuda_object** stream);
+CUresult mf_cuda_event_locked(CUevent token, mf_cuda_object** event);
+CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object** memory,
+                               uint64_t* offset);
+size_t mf_cuda_string_length(const char* text, size_t limit);
+
+/* Context resource release helpers (provider_context.c). */
+CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_object* record);
+CUresult mf_cuda_retire_materialized_variant_locked(uint32_t module_index,
+                                                    uint32_t module_generation, uint64_t remote_id,
+                                                    uint64_t remote_generation,
+                                                    uint64_t artifact_id,
+                                                    uint64_t artifact_generation);
+CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* record);
+
+/* Module/fatbin test reset helper (provider_module.c). */
+#if defined(METAFLUX_PROVIDER_TESTING)
+void mf_cuda_module_reset_test_state_locked(void);
+#endif
+
+#endif
