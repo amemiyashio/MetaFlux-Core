@@ -127,6 +127,8 @@ void test_plugin_descriptors(const char* nvidia_plugin_path, const char* cpu_plu
   assert(nv_desc.has_value());
   assert(nv_desc->backend_id == "nvidia-cuda");
   assert(nv_desc->backend_class == rt::BackendClass::NativeHardware);
+  assert(nv_desc->device_kind == rt::BackendDeviceKind::Gpu);
+  assert(nv_desc->target_arch == rt::BackendTargetArch::NvidiaCuda);
   assert(nv_desc->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B);
   assert((nv_desc->artifact_formats & MF_BACKEND_ARTIFACT_PTX) != 0U);
 
@@ -138,6 +140,8 @@ void test_plugin_descriptors(const char* nvidia_plugin_path, const char* cpu_plu
   assert(cpu_desc.has_value());
   assert(cpu_desc->backend_id == "cpu-reference");
   assert(cpu_desc->backend_class == rt::BackendClass::HostReference);
+  assert(cpu_desc->device_kind == rt::BackendDeviceKind::Cpu);
+  assert(cpu_desc->target_arch == rt::BackendTargetArch::Generic);
   assert(cpu_desc->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1);
   assert((cpu_desc->artifact_formats & MF_BACKEND_ARTIFACT_KERNEL_IR) != 0U);
 }

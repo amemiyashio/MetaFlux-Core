@@ -1,18 +1,25 @@
-# Execution
+# Execution (Layer 3 — Execution Model Engines)
 
-Execution owns devices, contexts, memory, opaque code loading, queues, events,
-completion and reclamation. Compute owns math; compiler owns source lowering.
+Execution owns execution-model engines and target API stacks (native hardware
+dispatch, CUDA Driver execution, Vulkan Compute execution). Hardware-specific
+device drivers (CPU, AMD KFD GPU, future ARM/RISC-V/FPGA/NPU) live below this
+layer in [drivers](../drivers/README.md). Compute owns math; compiler owns
+source lowering.
 
-Every execution backend implements the uniform `mf_backend_api_v1` dynamic plugin
-contract and declares its architectural role via `mf_backend_descriptor_ext_v1`
-(`BackendClass` + `ArtifactFormat`):
+Every execution engine implements the uniform `mf_backend_api_v1` dynamic
+plugin contract and self-describes via `mf_backend_descriptor_ext_v1`
+(`BackendClass`, `DeviceKind`, `TargetArch`, `ArtifactFormat`):
 
 | Backend class | Plugin library (`backend_id`) | Source directory | Artifact format | Remaining boundary |
 | --- | --- | --- | --- | --- |
-| `NATIVE_HARDWARE` | `libmetaflux_backend_amd_kfd.so` (`amd-kfd`) | `amd/kfd` | `AMD_HSACO` | Live `gfx1103` plugin + C17 bridge (`symbol_cache_mutex` guarded); C17 bridge retains single process-global `g_kfd` owner |
-| `NATIVE_HARDWARE` | `libmetaflux_backend_nvidia_cuda.so` (`nvidia-cuda`) | [passthrough](passthrough/README.md) | `PTX` | Mock-driver & Session multi-plugin tests passing; physical NVIDIA GPU/driver qualification remains separate |
-| `PORTABLE_API` | `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so` (`vulkan-portable`) | [vulkan](vulkan/README.md) | `SPIRV` | Built under `vulkan` profile; fixed-backend framework, import and multi-vendor matrices remain separate |
-| `HOST_REFERENCE` | `libmetaflux_backend_cpu.so` (`cpu-reference`) | [cpu](cpu/README.md) | `KERNEL_IR` | Accepted Kernel IR / ABI subset |
+| `NATIVE_HARDWARE` | `libmetaflux_exec_native.so` (`exec-native`) | [native](native/README.md) | `AMD_HSACO \| KERNEL_IR \| PTX` | Zero compile-time link to `drivers/`; dynamically loads Layer 2 driver plugins via `METAFLUX_NATIVE_DRIVERS` (`session-native-exec` live `gfx1103` + CPU verified) |
+| `NATIVE_HARDWARE` | `libmetaflux_exec_cuda.so` (`nvidia-cuda`) | [cuda](cuda/README.md) | `PTX` | Mock-driver & Session multi-plugin tests passing; physical NVIDIA GPU/driver qualification remains separate |
+| `PORTABLE_API` | `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so` (`vulkan-portable`) | [vulkan](vulkan/README.md) | `SPIRV` | Built under `vulkan` profile; fixed-backend framework, import and multi-vendor matrices remain separate |
+
+Layer 2 hardware device driver plugins (`libmetaflux_driver_amd_kfd.so` and
+`libmetaflux_driver_cpu.so`) live in [drivers](../drivers/README.md) and can be
+plugged into `exec-native` via `METAFLUX_NATIVE_DRIVERS` or loaded directly by
+`runtime/assembly`.
 
 Hosts can assemble backends either via explicit dynamic plugin paths
 (`METAFLUX_BACKEND_PLUGINS` / `make_registry_from_plugins()`) or via the default

@@ -26,7 +26,7 @@ metaflux_configure_target(metaflux_execution_cpu CXX)
 add_library(metaflux_execution_cpu_plugin SHARED src/plugin_entry.cpp)
 set_target_properties(
   metaflux_execution_cpu_plugin
-  PROPERTIES OUTPUT_NAME "metaflux_backend_cpu"
+  PROPERTIES OUTPUT_NAME "metaflux_driver_cpu"
 )
 target_link_libraries(
   metaflux_execution_cpu_plugin

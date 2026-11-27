@@ -31,7 +31,7 @@ python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop .#rocm --ignore-environment --keep HOME --keep USER \
   --keep TMPDIR --keep TMP --keep TEMP --keep XDG_CACHE_HOME --command \
   clang -O3 -std=c17 -I contracts/operator/v1/include \
-  -I contracts/plugin/backend/v1/include -I execution/amd/kfd/core/include \
+  -I contracts/plugin/backend/v1/include -I drivers/gpu/amd-kfd/core/include \
   benchmark/gpu_weight_cache/probe.c -lm -ldl -o .agent/agent_tmp/gpu-cache-probe
 ```
 
@@ -68,7 +68,7 @@ The extra fine copy makes this unsuitable as a production memory policy.
 
 Compile with the same hook/Nix prefix:
 `clang -O3 -std=c17 -shared -fPIC -I contracts/operator/v1/include
--I execution/amd/kfd/core/include benchmark/gpu_weight_cache/weight_shim.c
+-I drivers/gpu/amd-kfd/core/include benchmark/gpu_weight_cache/weight_shim.c
 -ldl -lpthread -o .agent/agent_tmp/weight-shim.so`.
 Then run `run_model.py --root ABS_REPOSITORY --output NEW_OUTPUT_DIR
 --shim ABS_SHIM` with read-only telemetry path declarations. It freezes the

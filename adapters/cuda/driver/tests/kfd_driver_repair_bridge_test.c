@@ -3101,7 +3101,7 @@ static void emit_acceptance_records(const KfdMeasurementSnapshot* snap) {
   if (sha256_file(backend_abs, backend_digest, &backend_size) != 0) return;
 
   char native_abs[1024];
-  snprintf(native_abs, sizeof(native_abs), "%s/execution/amd/kfd/tests/metaflux_kfd_driver_repair_native_test", build_dir);
+  snprintf(native_abs, sizeof(native_abs), "%s/drivers/gpu/amd-kfd/tests/metaflux_kfd_driver_repair_native_test", build_dir);
   const char* native_rel = strstr(native_abs, "tmp/build/");
   if (!native_rel) return;
 

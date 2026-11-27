@@ -176,7 +176,40 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     )
     set_tests_properties(
       metaflux.architecture-integration.session-amd-plugin
-      PROPERTIES LABELS "architecture;backend;plugin;amd"
+      PROPERTIES LABELS "architecture;backend;plugin;amd" RESOURCE_LOCK "metaflux-gfx1103"
+    )
+  endif()
+
+  if(
+    TARGET metaflux_runtime_assembly
+    AND TARGET metaflux_execution_native_plugin
+    AND TARGET metaflux_execution_amd_kfd_plugin
+    AND TARGET metaflux_execution_cpu_plugin
+    AND TARGET metaflux_compute_amd_rdna3_kernels
+  )
+    add_executable(metaflux_session_native_exec_test architecture/session_native_exec.cpp)
+    add_dependencies(
+      metaflux_session_native_exec_test
+      metaflux_execution_native_plugin
+      metaflux_execution_amd_kfd_plugin
+      metaflux_execution_cpu_plugin
+    )
+    target_link_libraries(
+      metaflux_session_native_exec_test
+      PRIVATE MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::ComputeAmdRdna3Kernels
+    )
+    metaflux_configure_target(metaflux_session_native_exec_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.session-native-exec
+      COMMAND
+        metaflux_session_native_exec_test
+        $<TARGET_FILE:metaflux_execution_native_plugin>
+        $<TARGET_FILE:metaflux_execution_amd_kfd_plugin>
+        $<TARGET_FILE:metaflux_execution_cpu_plugin>
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.session-native-exec
+      PROPERTIES LABELS "architecture;backend;plugin;amd;native" RESOURCE_LOCK "metaflux-gfx1103"
     )
   endif()
 endif()

@@ -62,6 +62,49 @@ std::optional<BackendPluginDescriptor> BackendPlugin::descriptor() const {
     desc.backend_class = BackendClass::Unknown;
     break;
   }
+  switch (ext->device_kind) {
+  case MF_BACKEND_DEVICE_KIND_CPU:
+    desc.device_kind = BackendDeviceKind::Cpu;
+    break;
+  case MF_BACKEND_DEVICE_KIND_GPU:
+    desc.device_kind = BackendDeviceKind::Gpu;
+    break;
+  case MF_BACKEND_DEVICE_KIND_FPGA:
+    desc.device_kind = BackendDeviceKind::Fpga;
+    break;
+  case MF_BACKEND_DEVICE_KIND_NPU:
+    desc.device_kind = BackendDeviceKind::Npu;
+    break;
+  default:
+    desc.device_kind = BackendDeviceKind::Unknown;
+    break;
+  }
+  switch (ext->target_arch) {
+  case MF_BACKEND_ARCH_X86_64:
+    desc.target_arch = BackendTargetArch::X86_64;
+    break;
+  case MF_BACKEND_ARCH_ARM64:
+    desc.target_arch = BackendTargetArch::Arm64;
+    break;
+  case MF_BACKEND_ARCH_RISCV64:
+    desc.target_arch = BackendTargetArch::Riscv64;
+    break;
+  case MF_BACKEND_ARCH_AMD_RDNA3:
+    desc.target_arch = BackendTargetArch::AmdRdna3;
+    break;
+  case MF_BACKEND_ARCH_NVIDIA_CUDA:
+    desc.target_arch = BackendTargetArch::NvidiaCuda;
+    break;
+  case MF_BACKEND_ARCH_VULKAN_SPIRV:
+    desc.target_arch = BackendTargetArch::VulkanSpirv;
+    break;
+  case MF_BACKEND_ARCH_FPGA:
+    desc.target_arch = BackendTargetArch::Fpga;
+    break;
+  default:
+    desc.target_arch = BackendTargetArch::Generic;
+    break;
+  }
   desc.argument_format = ext->argument_format;
   desc.artifact_formats = ext->artifact_formats;
   return desc;

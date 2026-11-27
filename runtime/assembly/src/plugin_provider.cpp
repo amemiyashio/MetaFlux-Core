@@ -69,10 +69,11 @@ mf_shared_status_v1 map_backend_status(mf_backend_status_v1 status) noexcept {
   }
 }
 
-void pack_48b_arg(std::uint8_t* dst, std::uint32_t kind, std::uint32_t size_bytes,
-                  std::uint64_t value) noexcept {
+void pack_48b_arg(std::uint8_t* dst, std::uint32_t kind, std::uint32_t subkind,
+                  std::uint32_t size_bytes, std::uint64_t value) noexcept {
   std::memset(dst, 0, kPackedArgBytes);
   std::memcpy(dst, &kind, sizeof(kind));
+  std::memcpy(dst + 4U, &subkind, sizeof(subkind));
   std::memcpy(dst + 8U, &size_bytes, sizeof(size_bytes));
   std::memcpy(dst + 24U, &value, sizeof(value));
 }
@@ -225,7 +226,7 @@ public:
           outputs.push_back({dev_mem, buffer->words});
 
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 1U, 8U, dev_mem);
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 1U, 0U, 8U, dev_mem);
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
               .kind = kCpuArgKindBufferV1,
@@ -242,7 +243,7 @@ public:
         }
       } else if (const auto* u32 = std::get_if<std::uint32_t>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 4U,
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 0U, 4U,
                        static_cast<std::uint64_t>(*u32));
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
@@ -259,7 +260,7 @@ public:
         }
       } else if (const auto* f32 = std::get_if<backend::Float32Argument>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 4U,
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 1U, 4U,
                        static_cast<std::uint64_t>(f32->bits));
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
@@ -276,7 +277,7 @@ public:
         }
       } else if (const auto* f64 = std::get_if<backend::Float64Argument>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 8U, f64->bits);
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 2U, 8U, f64->bits);
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
               .kind = kCpuArgKindF64V1,

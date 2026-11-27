@@ -56,15 +56,21 @@ host API 表由实例复制并稳定保存；host_context 和 extensions 指向�
 所有设备资源包装器保留 shared_ptr<BackendInstance>，销毁资源后才释放它。
 实例销毁回调发生在 dlclose 之前。仅丢弃最初的 plugin 变量不会卸载在用代码。
 
-该入口加载宿主选择的本地代码，不提供隔离。每个执行后端插件通过 `api->header.extensions`
-上的 `mf_backend_descriptor_ext_v1` 自描述其 `backend_id`、后端类别（`NATIVE_HARDWARE` /
-`PORTABLE_API` / `HOST_REFERENCE`）、参数编码与可接受产物格式（`PTX` / `SPIRV` /
-`AMD_HSACO` / `KERNEL_IR`）：
+该入口加载宿主选择的本地代码，不提供隔离。每个执行引擎和硬件驱动插件均通过
+`api->header.extensions` 上的 `mf_backend_descriptor_ext_v1` 自描述其 `backend_id`、
+后端类别（`NATIVE_HARDWARE` / `PORTABLE_API` / `HOST_REFERENCE`）、设备类型
+（`device_kind`: `CPU` / `GPU` / `FPGA` / `NPU`）、目标架构（`target_arch`:
+`GENERIC` / `X86_64` / `ARM64` / `RISCV64` / `AMD_RDNA3` / `NVIDIA_CUDA` /
+`VULKAN_SPIRV` / `FPGA`）、参数编码与可接受产物格式：
 
-- `[NATIVE_HARDWARE]` `libmetaflux_backend_amd_kfd.so`（`amd-kfd`，`AMD_HSACO`）
-- `[NATIVE_HARDWARE]` `libmetaflux_backend_nvidia_cuda.so`（`nvidia-cuda`，`PTX`）
-- `[PORTABLE_API]` `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`SPIRV`）
-- `[HOST_REFERENCE]` `libmetaflux_backend_cpu.so`（`cpu-reference`，`KERNEL_IR`）
+- **Layer 3 执行模型插件（`execution/`）**：
+  - `[NATIVE_HARDWARE]` `libmetaflux_exec_native.so`（`exec-native`，零编译期驱动耦合；通过 `METAFLUX_NATIVE_DRIVERS=/path/a.so:/path/b.so` 动态加载并聚合任意 Layer 2 驱动插件，自动完成 `PACKED_48B`/`CPU_BLOCK_V1` 参数翻译与事件模拟）
+  - `[NATIVE_HARDWARE · GPU/NVIDIA_CUDA]` `libmetaflux_exec_cuda.so`（`nvidia-cuda`，`PTX`）
+  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`SPIRV`）
+- **Layer 2 硬件驱动插件（`drivers/`）**：
+  - `[NATIVE_HARDWARE · GPU/AMD_RDNA3]` `libmetaflux_driver_amd_kfd.so`（`amd-kfd`，`AMD_HSACO`）
+  - `[HOST_REFERENCE · CPU/GENERIC]` `libmetaflux_driver_cpu.so`（`cpu-reference`，`KERNEL_IR`）
+  - 未来新增 `drivers/cpu/{x86,arm,riscv}`、`drivers/fpga/`、`drivers/npu/` 仅需导出同一 `mf_backend_api_v1`，无需改动 `execution/` 或 `runtime/`。
 
 `make_plugin_provider()` 与 `make_registry_from_plugins()` 可按显式插件列表组装
 `ProviderRegistry` 并接入 `runtime::Session`；宿主（包括 `metafluxd`）可通过环境变量
@@ -85,10 +91,12 @@ MetaFlux::RuntimeSession 与 MetaFlux::RuntimePluginLoader 可随 Runtime 安装
 - plugin-loader：独立 C 动态库、错误版本/缺少符号/缺少回调/能力不匹配、
   实例创建失败、不同实例身份、真实回调输出及库对象保活。
 - passthrough-plugin / session-plugin：通过 `BackendPlugin::load()`、`make_registry_from_plugins()`
-  与 `METAFLUX_BACKEND_PLUGINS` 加载 `libmetaflux_backend_nvidia_cuda.so` + `libmetaflux_backend_cpu.so`，
-  验证自描述元数据、能力过滤、多插件顺序回退、启动失败不重试与依赖逆序回收（mock 驱动回归）。
+  与 `METAFLUX_BACKEND_PLUGINS` 加载 `libmetaflux_exec_cuda.so` + `libmetaflux_driver_cpu.so`，
+  验证自描述元数据（含 `device_kind` / `target_arch`）、能力过滤、多插件顺序回退、启动失败不重试与依赖逆序回收（mock 驱动回归）。
 - session-amd-plugin：在真实 `gfx1103` 硬件上通过 `make_registry_from_plugins()` 动态加载
-  `libmetaflux_backend_amd_kfd.so` + `libmetaflux_backend_cpu.so`，验证 HSACO 真机执行与 CPU 回退。
+  `libmetaflux_driver_amd_kfd.so` + `libmetaflux_driver_cpu.so`，验证 HSACO 真机执行与 CPU 回退。
+- session-native-exec：在真实 `gfx1103` 硬件上验证 2 层零编译耦合插件链
+  `runtime::Session -> libmetaflux_exec_native.so -> METAFLUX_NATIVE_DRIVERS (libmetaflux_driver_amd_kfd.so : libmetaflux_driver_cpu.so)` 的多设备聚合、双目标执行与逆序卸载。
 - session-cpu / session-amd / session-vulkan：现有真实执行路径的输出和生命周期。
 - 构建图及 provider-only ABI：防止核心反向依赖目标实现，防止 C17 应用引入 C++。
 - plugin-sdk：关闭 daemon、编译器和 GPU 后端后构建安装 Runtime，

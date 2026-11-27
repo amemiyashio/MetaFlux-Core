@@ -42,6 +42,21 @@ typedef uint64_t mf_backend_event_v1;
 #define MF_BACKEND_CLASS_PORTABLE_API UINT32_C(2)
 #define MF_BACKEND_CLASS_HOST_REFERENCE UINT32_C(3)
 
+#define MF_BACKEND_DEVICE_KIND_UNKNOWN UINT32_C(0)
+#define MF_BACKEND_DEVICE_KIND_CPU UINT32_C(1)
+#define MF_BACKEND_DEVICE_KIND_GPU UINT32_C(2)
+#define MF_BACKEND_DEVICE_KIND_FPGA UINT32_C(3)
+#define MF_BACKEND_DEVICE_KIND_NPU UINT32_C(4)
+
+#define MF_BACKEND_ARCH_GENERIC UINT32_C(0)
+#define MF_BACKEND_ARCH_X86_64 UINT32_C(1)
+#define MF_BACKEND_ARCH_ARM64 UINT32_C(2)
+#define MF_BACKEND_ARCH_RISCV64 UINT32_C(3)
+#define MF_BACKEND_ARCH_AMD_RDNA3 UINT32_C(4)
+#define MF_BACKEND_ARCH_NVIDIA_CUDA UINT32_C(5)
+#define MF_BACKEND_ARCH_VULKAN_SPIRV UINT32_C(6)
+#define MF_BACKEND_ARCH_FPGA UINT32_C(7)
+
 #define MF_BACKEND_ARTIFACT_PTX (UINT64_C(1) << 0U)
 #define MF_BACKEND_ARTIFACT_SPIRV (UINT64_C(1) << 1U)
 #define MF_BACKEND_ARTIFACT_AMD_HSACO (UINT64_C(1) << 2U)
@@ -67,7 +82,9 @@ typedef struct mf_backend_descriptor_ext_v1 {
   uint32_t argument_format;
   uint64_t artifact_formats;
   uint8_t backend_id[64];
-  uint64_t reserved[4];
+  uint32_t device_kind;
+  uint32_t target_arch;
+  uint64_t reserved[3];
 } mf_backend_descriptor_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {

@@ -11,9 +11,28 @@ enum class BackendClass : std::uint32_t {
   PortableApi = MF_BACKEND_CLASS_PORTABLE_API,
   HostReference = MF_BACKEND_CLASS_HOST_REFERENCE,
 };
+enum class BackendDeviceKind : std::uint32_t {
+  Unknown = MF_BACKEND_DEVICE_KIND_UNKNOWN,
+  Cpu = MF_BACKEND_DEVICE_KIND_CPU,
+  Gpu = MF_BACKEND_DEVICE_KIND_GPU,
+  Fpga = MF_BACKEND_DEVICE_KIND_FPGA,
+  Npu = MF_BACKEND_DEVICE_KIND_NPU,
+};
+enum class BackendTargetArch : std::uint32_t {
+  Generic = MF_BACKEND_ARCH_GENERIC,
+  X86_64 = MF_BACKEND_ARCH_X86_64,
+  Arm64 = MF_BACKEND_ARCH_ARM64,
+  Riscv64 = MF_BACKEND_ARCH_RISCV64,
+  AmdRdna3 = MF_BACKEND_ARCH_AMD_RDNA3,
+  NvidiaCuda = MF_BACKEND_ARCH_NVIDIA_CUDA,
+  VulkanSpirv = MF_BACKEND_ARCH_VULKAN_SPIRV,
+  Fpga = MF_BACKEND_ARCH_FPGA,
+};
 struct BackendPluginDescriptor {
   std::string backend_id;
   BackendClass backend_class = BackendClass::Unknown;
+  BackendDeviceKind device_kind = BackendDeviceKind::Unknown;
+  BackendTargetArch target_arch = BackendTargetArch::Generic;
   std::uint32_t argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
   std::uint64_t artifact_formats = 0;
 };

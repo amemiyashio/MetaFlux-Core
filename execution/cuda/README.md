@@ -1,10 +1,11 @@
-# GPU Passthrough Backend
+# CUDA Execution Engine (`execution/cuda`)
 
-**State: bounded C ABI v1 backend (`MF_BACKEND_CAP_LAUNCH | MF_BACKEND_CAP_COPY | MF_BACKEND_CAP_EVENTS`); not added to the default native Provider registry.**
+**State: bounded C ABI v1 execution plugin (`MF_BACKEND_CAP_LAUNCH | MF_BACKEND_CAP_COPY | MF_BACKEND_CAP_EVENTS`); not added to the default native Provider registry.**
 
 `METAFLUX_BUILD_GPU_BACKEND_PASSTHROUGH` builds both the static library
 `metaflux_execution_passthrough` and the dynamically loadable plugin
-`libmetaflux_passthrough_backend.so` exporting `mf_backend_get_api_v1`.
+`libmetaflux_exec_cuda.so` (`backend_id = "nvidia-cuda"`, `GPU / NVIDIA_CUDA`)
+exporting `mf_backend_get_api_v1`.
 
 ## Implemented semantics
 

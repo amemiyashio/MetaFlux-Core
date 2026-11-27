@@ -33,7 +33,7 @@ def graph(build: Path) -> dict[str, dict]:
     for item in by_id.values():
         identity, directory = item['id'], item['source_dir']
         assert not directory.startswith(('plugins/', 'operators/')), item
-        if identity.startswith(('adapters.', 'compiler.', 'compute.', 'execution.')):
+        if identity.startswith(('adapters.', 'compiler.', 'compute.', 'drivers.', 'execution.')):
             assert directory.startswith(identity.split('.')[0] + '/'), item
     edges: dict[str, set[str]] = {identity: set() for identity in by_id}
     for source, target in document['edges']:
@@ -61,8 +61,9 @@ def source_graph(build: Path) -> None:
     required = {
         'adapters.cuda.driver', 'adapters.cuda.cublas', 'adapters.cuda.nvml',
         'adapters.cuda.cublas.abi', 'adapters.cuda.cublaslt.abi', 'adapters.ggml',
-        'compiler.frontends.ptx', 'compiler.targets.cpu', 'execution.cpu',
-        'execution.amd.kfd', 'execution.amd.kfd.bridge', 'compute.core',
+        'compiler.frontends.ptx', 'compiler.targets.cpu', 'drivers.cpu',
+        'drivers.gpu.amd-kfd', 'drivers.gpu.amd-kfd.bridge', 'execution.native',
+        'compute.core',
         'compute.targets.amd.rdna3', 'compute.targets.amd.rdna3.kernels',
     }
     assert required <= by_id.keys(), sorted(required - by_id.keys())
@@ -73,7 +74,7 @@ def source_graph(build: Path) -> None:
         relative = source.relative_to(ROOT).as_posix()
         assert not relative.startswith(('plugins/', 'operators/')), relative
         assert source.is_file(), source
-        if relative == 'execution/amd/kfd/bridge/src/bridge.c':
+        if relative == 'drivers/gpu/amd-kfd/bridge/src/bridge.c':
             bridge_commands.append(command['command'])
         if '/metaflux_adapter_' in command['command'] or relative.startswith('adapters/ggml/src/'):
             assert '-std=c17' in command['command'], command
@@ -85,9 +86,9 @@ def source_graph(build: Path) -> None:
     assert 'metaflux_execution_amd_kfd_bridge.dir' in production[0], production
     for relative, expected in {
         'compute/targets/amd/rdna3/kernels/native.cl':
-            '2e60367b0f594d4e05fef6bfe4d3191c52e12861b9b42287193ed4e230db32f8',
+            '1ee82d16d8dec103dd8d7c0155b6c6e5460cab93bdb1e908de2a602054511a66',
         'compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp':
-            '143f01b55693a8f45f613cb5e66e7d945d8686da5f1f5fd76fc8396d46974158',
+            'e1ec0c18f4732e7839680dd394b3b70d8c0e87d78fa29ff89d903473e4167e76',
     }.items():
         assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == expected, relative
     print('Configured ownership, transitive C17 closure and original kernel bytes verified')

@@ -670,7 +670,9 @@ const mf_backend_descriptor_ext_v1 kDescriptor = {
     .argument_format = MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1,
     .artifact_formats = MF_BACKEND_ARTIFACT_KERNEL_IR,
     .backend_id = {'c', 'p', 'u', '-', 'r', 'e', 'f', 'e', 'r', 'e', 'n', 'c', 'e'},
-    .reserved = {0U, 0U, 0U, 0U},
+    .device_kind = MF_BACKEND_DEVICE_KIND_CPU,
+    .target_arch = MF_BACKEND_ARCH_GENERIC,
+    .reserved = {0U, 0U, 0U},
 };
 
 const mf_backend_api_v1 kApi = {

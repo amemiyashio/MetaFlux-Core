@@ -111,6 +111,8 @@ int main(int argc, char** argv) {
   assert(desc.has_value());
   assert(desc->backend_id == "amd-kfd");
   assert(desc->backend_class == rt::BackendClass::NativeHardware);
+  assert(desc->device_kind == rt::BackendDeviceKind::Gpu);
+  assert(desc->target_arch == rt::BackendTargetArch::AmdRdna3);
   assert(desc->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B);
   assert((desc->artifact_formats & MF_BACKEND_ARTIFACT_AMD_HSACO) != 0U);
   amd_plugin.reset();
@@ -185,7 +187,7 @@ int main(int argc, char** argv) {
     assert(cpu_dst[i] == cpu_lhs[i] + cpu_rhs[i]);
   }
 
-  std::cout << "Live AMD RDNA3 KFD dynamic plugin (libmetaflux_backend_amd_kfd.so) + CPU "
-               "reference plugin Session execution passed\n";
+  std::cout << "Live AMD RDNA3 KFD dynamic driver plugin (libmetaflux_driver_amd_kfd.so) + CPU "
+               "driver plugin Session execution passed\n";
   return 0;
 }

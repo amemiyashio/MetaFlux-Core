@@ -13,7 +13,7 @@
  *    alternating prefill dispatches without steady-state reallocation.
  */
 
-#include "../../../execution/amd/kfd/bridge/src/bridge.c"
+#include "../../../drivers/gpu/amd-kfd/bridge/src/bridge.c"
 #include "../src/metaflux_tensor.h"
 
 #include <assert.h>

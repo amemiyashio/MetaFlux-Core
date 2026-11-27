@@ -57,7 +57,7 @@ if(NOT METAFLUX_VULKAN_BACKEND_SHARED)
   add_library(metaflux_execution_vulkan_plugin SHARED src/plugin_c_api.cpp)
   set_target_properties(
     metaflux_execution_vulkan_plugin
-    PROPERTIES OUTPUT_NAME "metaflux_backend_vulkan"
+    PROPERTIES OUTPUT_NAME "metaflux_exec_vulkan"
   )
   target_include_directories(metaflux_execution_vulkan_plugin PRIVATE src)
   target_link_libraries(

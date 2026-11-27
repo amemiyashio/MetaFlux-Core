@@ -22,8 +22,10 @@ coupling. Discovery, hot upgrade and process isolation remain outside the loader
 [Loader/SDK tests](tests/CMakeLists.txt) and
 [plugin integration tests](../../tests/architecture/registration.cmake)
 cover independent C fixtures, an installed SDK consumer, multi-plugin
-`libmetaflux_backend_nvidia_cuda.so` + `libmetaflux_backend_cpu.so` Session
-routing (`session-plugin`), and live `gfx1103` `libmetaflux_backend_amd_kfd.so`
-+ `libmetaflux_backend_cpu.so` execution (`session-amd-plugin`). See
+`libmetaflux_exec_cuda.so` + `libmetaflux_driver_cpu.so` Session routing
+(`session-plugin`), live `gfx1103` `libmetaflux_driver_amd_kfd.so` +
+`libmetaflux_driver_cpu.so` execution (`session-amd-plugin`), and 2-tier
+zero-link `libmetaflux_exec_native.so` → `METAFLUX_NATIVE_DRIVERS` live
+`gfx1103` + CPU execution (`session-native-exec`). See
 [plugin architecture](../../docs/architecture/plugin-architecture.md) and the
 [capability scan](../../docs/architecture/module-capabilities.md).

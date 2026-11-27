@@ -705,6 +705,8 @@ const mf_backend_api_v1* mf_backend_get_api_v1(void) {
     ext.backend_class = MF_BACKEND_CLASS_PORTABLE_API;
     ext.argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
     ext.artifact_formats = MF_BACKEND_ARTIFACT_SPIRV;
+    ext.device_kind = MF_BACKEND_DEVICE_KIND_GPU;
+    ext.target_arch = MF_BACKEND_ARCH_VULKAN_SPIRV;
     constexpr char kId[] = "vulkan-portable";
     std::memcpy(ext.backend_id, kId, sizeof(kId) - 1U);
     return ext;

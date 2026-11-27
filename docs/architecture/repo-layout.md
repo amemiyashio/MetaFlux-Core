@@ -11,8 +11,8 @@ modules while preserving the C17 application closure.
 
 ## The three axes
 
-- **By function**: what the code is. `contracts/`, `runtime/`, `compiler/`,
-  `compute/`, `execution/`, `adapters/`, `transports/` are functional layers.
+- **By function**: what the code is. `contracts/`, `drivers/`, `execution/`,
+  `runtime/`, `compiler/`, `compute/`, `adapters/`, `transports/` are functional layers.
 - **By deployment image**: what process or package the code ships in.
   `services/` (daemon and workers), `linux-kernel-drivers/` (Linux Kbuild modules),
   and the halves of each transport (`client/` into the application closure,
@@ -20,9 +20,13 @@ modules while preserving the C17 application closure.
 - **By artifact**: `tests/` (cross-component qualification), `cmake/` `nix/`
   `toolchains/` (build), `packaging/` (release), `docs/` `.agent/` (records).
 
-`adapters/` presents application ecosystems. `execution/` owns hardware and OS
-mechanisms; its C17 KFD bridge can be linked into an application, while its C++
-wrappers remain worker-side. Target compilers live under `compiler/targets/`.
+`adapters/` presents application ecosystems. `drivers/` owns hardware-specific
+device driver plugins and OS/hardware HALs (`cpu`, `gpu/amd-kfd`, extensible to
+ARM/RISC-V/FPGA/NPU); its C17 KFD bridge can be linked into an application,
+while its C++ driver wrappers export `mf_backend_api_v1`. `execution/` owns
+execution-model engines (`native`, `cuda`, `vulkan`); `execution/native` loads
+`drivers/*.so` dynamically with zero compile-time driver coupling. Target
+compilers live under `compiler/targets/`.
 
 ## Product execution and direct-path validation
 
@@ -99,7 +103,8 @@ link graph alone does not prove all source boundaries are enforced.
 | Ecosystem ABI presentation (CUDA, NVML, ggml) | `adapters/<ecosystem>/...` |
 | PTX parsing | `compiler/frontends/ptx/` |
 | Target code generation | `compiler/targets/<target>/` |
-| Hardware execution and resources | `execution/<target>/...` |
+| Execution model engine (`native`, `cuda`, `vulkan`) | `execution/<model>/...` |
+| Hardware device driver plugin (CPU, GPU, FPGA, NPU) | `drivers/<kind>/<target>/...` |
 | Transport implementation | `transports/<name>/client/` and `transports/<name>/worker/` |
 | Long-lived process | `services/<name>/` |
 | Linux kernel driver | `linux-kernel-drivers/<name>/` (Kbuild; companion userspace models/tests may use CMake) |

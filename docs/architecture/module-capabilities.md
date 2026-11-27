@@ -79,9 +79,8 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 | [compiler](../../compiler/README.md) | PTX→Kernel IR、CPU 编译、有界 SPIR-V、已证明语义转数学路径 | 通用 Graph IR/全图优化尚非完整产品能力；manifest/profile 不等于完整 PTX/CUDA |
 | [compute/core、CPU](../../compute/targets/cpu/README.md) | 注册、tiling、pipeline 模型；executor 可转交 context | 无 context 的多个 executor 校验后返回 Unsupported；CPU IR 执行与 CPU 算子库完备性分开 |
 | [compute/AMD](../../compute/targets/amd/rdna3/README.md) | 原生 bundle、C17 dispatch、worker prepared 路径；通用 descriptor 已接入 W4/Affine U4/I6B/I8 GEMM 及因果 GQA128 FlashAttention（真机回归通过） | FP8、W2/W3、Direct-LDS、FlashDecoding、speculative 等命名/模型不证明对应入口已运行 |
-| [execution](../../execution/README.md) CPU / AMD | 四大后端全部导出统一 C ABI v1 动态插件（`NATIVE_HARDWARE`：`libmetaflux_backend_amd_kfd.so` 真机 `Session` 回归通过；`HOST_REFERENCE`：`libmetaflux_backend_cpu.so`）；KFD bridge 符号缓存已加互斥保护与自有名称拷贝 | C17 bridge 仍是单进程全局 `g_kfd` 所有者，不等于通用多实例/多卡调度能力 |
-| [execution/vulkan](../../execution/vulkan/README.md) | `PORTABLE_API` 动态插件 `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so` + 有界 SPIR-V/device/queue/timeline | 固定 GPU 上下文的 stock PyTorch、物理导入矩阵、多厂商/驱动变化及失效 soak 需独立验收 |
-| [execution/passthrough](../../execution/passthrough/README.md) | `NATIVE_HARDWARE` NVIDIA 驱动动态插件 `libmetaflux_backend_nvidia_cuda.so`（`backend_id="nvidia-cuda"`）：真实错误/超时传播、H2D/D2H/D2D 拷贝、PTX 解析与启动、严格逆序回收（mock 驱动及 `Session` 多插件回归通过） | 当前通过进程内 mock CUDA 驱动验证契约与数值；真实物理 NVIDIA GPU / 驱动硬件资格仍需在目标硬件上单独验收 |
+| [execution](../../execution/README.md) native / Vulkan / CUDA | Layer 3 执行模型层：`execution/native`（`libmetaflux_exec_native.so`，零编译期驱动链接，通过 `METAFLUX_NATIVE_DRIVERS` 运行时 `dlopen` 聚合 Layer 2 硬件驱动，真机 `session-native-exec` 回归通过）、[execution/vulkan](../../execution/vulkan/README.md)（`libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`）、[execution/cuda](../../execution/cuda/README.md)（`libmetaflux_exec_cuda.so`，mock 驱动与 `session-plugin` 回归通过） | 物理 NVIDIA GPU 硬件资格、固定 GPU 上下文的 stock PyTorch、物理 Vulkan 导入矩阵与多厂商失效 soak 需独立验收 |
+| [drivers](../../drivers/README.md) CPU / AMD KFD | Layer 2 硬件设备驱动插件层：`drivers/gpu/amd-kfd`（`libmetaflux_driver_amd_kfd.so`，`GPU / AMD_RDNA3`，真机 `session-amd-plugin` & `session-native-exec` 回归通过；C17 bridge 符号缓存互斥保护且直连零折损）、[drivers/cpu](../../drivers/cpu/README.md)（`libmetaflux_driver_cpu.so`，`CPU / GENERIC`），可扩展至 ARM/RISC-V/FPGA/NPU | C17 bridge 仍是单进程全局 `g_kfd` 所有者；物理 ARM/RISC-V/FPGA/NPU 驱动随目标硬件按需接入 |
 | [contracts](../../contracts/README.md) | C ABI、编码协议、共享内存、UAPI 分区；生成记录和版本检查 | 版本/字段存在不等于提供者兑现功能；0.x 扩展资格单独判断 |
 | [transports/memfd](../../transports/memfd/README.md) | 实际客户端共享内存路径；worker 生命周期 fixture | 生产生命周期宿主接线、重启/QMP/反复代际切换仍待对应资格 |
 | [transports/cdev](../../transports/cdev/README.md) | cdev/broker、映射/等待、注册内存、COPY/LAUNCH 接缝、daemon CPU region COPY | GPU 导入、物理 DMA master、故障/原生兼容矩阵与资源引用整链资格仍开放 |
@@ -131,24 +130,26 @@ norm、add/mul/GLU、RoPE、attention 等算子。
 ### 两个 passthrough
 
 [adapter vendor helper](../../adapters/cuda/passthrough/README.md)是 C17 库选择和
-防递归机制。[execution/passthrough](../../execution/passthrough/src/gpu_passthrough.cpp)
+防递归机制。[execution/cuda](../../execution/cuda/src/gpu_passthrough.cpp)
 已按 `mf_backend_api_v1` 补齐完整契约：按实例 `dlopen` 探测驱动（缺驱动时诚实返回 0 设备与
 `MF_BACKEND_UNSUPPORTED`），实现 context/queue/memory/module/event 句柄表、越界检查的
 H2D/D2H/D2D `copy`、PTX `.entry` 解析与 11 参数 `cuLaunchKernel`、`cuEventRecord`/等待与
 队列同步、真实错误/超时映射，以及 `events -> queues -> modules -> memories -> contexts -> dlclose`
-依赖逆序销毁。单元测试 [test_gpu_passthrough.cpp](../../execution/passthrough/tests/test_gpu_passthrough.cpp)
+依赖逆序销毁。单元测试 [test_gpu_passthrough.cpp](../../execution/cuda/tests/test_gpu_passthrough.cpp)
 与动态加载测试 [passthrough_plugin.cpp](../../tests/architecture/passthrough_plugin.cpp)
 已通过进程内 mock 驱动完成回归；真实物理 NVIDIA 硬件验证仍需在目标设备单独进行。
 
 ### 插件化剩余工作
 
-[Provider 与 backend C ABI](plugin-architecture.md)已分离。全部 4 类执行后端均已按
-`mf_backend_api_v1` + 自描述 `mf_backend_descriptor_ext_v1`（`NATIVE_HARDWARE` /
-`PORTABLE_API` / `HOST_REFERENCE`）打包为统一动态插件：
-- `libmetaflux_backend_amd_kfd.so`（`amd-kfd`，`gfx1103` 真机 `session-amd-plugin` 回归通过）
-- `libmetaflux_backend_nvidia_cuda.so`（`nvidia-cuda`，mock 驱动 `session-plugin` 回归通过）
-- `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`）
-- `libmetaflux_backend_cpu.so`（`cpu-reference`，自描述 Kernel IR 回归通过）
+[Provider 与 backend C ABI](plugin-architecture.md)已分离，并升级为**双层插件架构**
+（全部导出 `mf_backend_api_v1` + 含 `device_kind` / `target_arch` 的自描述 `mf_backend_descriptor_ext_v1`）：
+- **Layer 3 执行模型插件（`execution/`）**：
+  - `libmetaflux_exec_native.so`（`exec-native`，零编译期驱动链接，通过 `METAFLUX_NATIVE_DRIVERS` 动态加载 Layer 2 硬件驱动，`session-native-exec` 真机 `gfx1103` + CPU 回归通过）
+  - `libmetaflux_exec_cuda.so`（`nvidia-cuda`，`GPU / NVIDIA_CUDA`，mock 驱动 `session-plugin` 回归通过）
+  - `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`GPU / VULKAN_SPIRV`）
+- **Layer 2 硬件驱动插件（`drivers/`）**：
+  - `libmetaflux_driver_amd_kfd.so`（`amd-kfd`，`GPU / AMD_RDNA3`，`gfx1103` 真机回归通过）
+  - `libmetaflux_driver_cpu.so`（`cpu-reference`，`CPU / GENERIC`，自描述 Kernel IR 回归通过）
 
 宿主（含 `metafluxd`）可通过 `METAFLUX_BACKEND_PLUGINS` 或 `make_registry_from_plugins()`
 完全基于显式动态插件列表装配 `runtime::Session`。后续独立工作集中在物理 NVIDIA 硬件验证、
@@ -169,9 +170,9 @@ PCI MSI-X 预留不等于完整队列中断/重置；vroot host model 默认 ON 
 
 | 顺序 | 工作方向 | 所属模块与当前状态 / 剩余条件 |
 | --- | --- | --- |
-| 1 | 消除假成功和声明错配 | execution/passthrough：**已完成契约修复与 mock 驱动回归**；物理 NVIDIA 硬件资格单独验收 |
-| 2 | 固化已运行主路径 | adapters/runtime/compute/execution：**已完成 RDNA3 W4/Affine GEMM 与 FlashAttention 通用描述符接入与真机回归，以及 KFD bridge 符号缓存并发保护**；持续按应用需求补齐其余算子 |
-| 3 | 闭合一个真实动态插件 | assembly + passthrough：**已通过 `RuntimePluginLoader` 闭合 `libmetaflux_passthrough_backend.so` 生命周期与数值回归**；原生 AMD/Vulkan 动态打包与部署验收按需推进 |
+| 1 | 消除假成功和声明错配 | execution/cuda：**已完成契约修复与 mock 驱动回归**；物理 NVIDIA 硬件资格单独验收 |
+| 2 | 固化已运行主路径 | adapters/runtime/compute/drivers：**已完成 RDNA3 W4/Affine GEMM 与 FlashAttention 通用描述符接入与真机回归，以及 KFD bridge 符号缓存并发保护**；持续按应用需求补齐其余算子 |
+| 3 | 闭合真实动态插件体系 | assembly + execution + drivers：**已完成双层插件架构（Layer 3 `libmetaflux_exec_{native,cuda,vulkan}.so` + Layer 2 `libmetaflux_driver_{amd_kfd,cpu}.so`），`exec-native` 零驱动编译耦合动态聚合真机回归通过**；外部发布打包按需推进 |
 | 4 | 按应用需求补数学入口 | compute：逐项实现有用途的 descriptor/native 入口，保持数学职责归属 |
 | 5 | 分别推进部署与性能资格 | transports/services/kernel 完成对应整链；单流 >50 tok/s 与上层 AMD 零开销配对测量按原口径验收 |
 

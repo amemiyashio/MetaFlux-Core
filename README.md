@@ -27,11 +27,12 @@ flowchart TD
     Plugin[Explicit backend C ABI plugin] -. host adaptation .-> Assembly
     Assembly --> Session[runtime session / Provider / PreparedCall]
     Session --> Compute[compute: algorithms and kernels]
-    Session --> Execution[execution: CPU / AMD / Vulkan]
+    Session --> Execution[execution: native / CUDA / Vulkan]
+    Execution -. dlopen via mf_backend_api_v1 .-> Drivers[drivers: CPU / AMD KFD / FPGA / NPU]
     GGML[Pinned llama.cpp / ggml · temporary validation] --> Direct[runtime AMD C17 assembly]
     Direct --> Compute
-    Compute --> Execution
-    Execution --> Device[Device resources, queues and completion]
+    Compute --> Drivers
+    Drivers --> Device[Hardware devices, queues and completion]
 ```
 
 The CUDA service route is part of the product architecture and has bounded CPU
@@ -54,21 +55,28 @@ paired comparison against the integrated upper stack remains open. See the
 | [runtime](runtime/README.md) | Neutral objects, session selection, host assembly and execution binding |
 | [compiler](compiler/README.md) | PTX / Kernel IR, compilation and executable artifacts |
 | [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
-| [execution](execution/README.md) | Device resources, code loading, queues and completion |
+| [execution](execution/README.md) | Execution model engines (`native`, `cuda`, `vulkan`) |
+| [drivers](drivers/README.md) | Hardware device driver plugins (`cpu`, `gpu/amd-kfd`, extensible to ARM/RISC-V/FPGA/NPU) |
 | [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
 | [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
 | [services](services/README.md) | Long-lived hosts, object policy and orchestration |
 | [linux-kernel-drivers](linux-kernel-drivers/README.md) | Kernel transport and PCI/vroot presentation |
 
-Plugins attach at their owning boundary. The same-toolchain C++ Provider
-interface and versioned backend C ABI (`mf_backend_api_v1` + self-describing
-`mf_backend_descriptor_ext_v1`) are separate contracts.
-All four execution backends now build as uniform dynamic C ABI v1 plugins
-classified into three orthogonal roles — `NATIVE_HARDWARE`
-(`libmetaflux_backend_amd_kfd.so`, `libmetaflux_backend_nvidia_cuda.so`),
-`PORTABLE_API` (`libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so`),
-and `HOST_REFERENCE` (`libmetaflux_backend_cpu.so`) — loadable into
-`runtime::Session` via `make_registry_from_plugins()` or
+Plugins attach at their owning boundary using a 2-tier double-plugin model over
+`mf_backend_api_v1` + self-describing `mf_backend_descriptor_ext_v1`
+(`backend_class`, `device_kind`, `target_arch`, `artifact_formats`,
+`argument_format`):
+- **Layer 3 execution model plugins (`execution/`)**:
+  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time driver links;
+  dynamically loads Layer 2 drivers via `METAFLUX_NATIVE_DRIVERS`),
+  `libmetaflux_exec_cuda.so` (`nvidia-cuda`, `GPU / NVIDIA_CUDA`), and
+  `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`
+  (`vulkan-portable`, `GPU / VULKAN_SPIRV`).
+- **Layer 2 hardware driver plugins (`drivers/`)**:
+  `libmetaflux_driver_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`) and
+  `libmetaflux_driver_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
+  either directly into `runtime::Session` or underneath `exec-native`.
+Hosts assemble plugins via `make_registry_from_plugins()` or
 `METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery
 and hot upgrades remain separate work.
 See the [plugin design](docs/architecture/plugin-architecture.md) and

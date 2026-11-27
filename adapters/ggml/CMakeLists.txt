@@ -50,7 +50,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   # CUDA provider: the loading client is meant to have no CUDA library in its
   # path at all.
 
-  set(_kfd_bridge_dir "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include")
+  set(_kfd_bridge_dir "${PROJECT_SOURCE_DIR}/drivers/gpu/amd-kfd/bridge/include")
   # Resolve only the declared Flake ROCm environment, never an arbitrary store match.
   find_path(_hsa_include_dir NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" NO_DEFAULT_PATH)
   find_library(_hsa_runtime NAMES hsa-runtime64 PATHS "$ENV{ROCM_PATH}/lib" NO_DEFAULT_PATH)
@@ -156,7 +156,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
   if(BUILD_TESTING)
     add_executable(metaflux_kfd_bridge_regression tests/kfd_bridge_regression.c)
-    target_include_directories(metaflux_kfd_bridge_regression PRIVATE "${_hsa_include_dir}" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include" "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include")
+    target_include_directories(metaflux_kfd_bridge_regression PRIVATE "${_hsa_include_dir}" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include" "${PROJECT_SOURCE_DIR}/drivers/gpu/amd-kfd/bridge/include")
     target_link_libraries(metaflux_kfd_bridge_regression PRIVATE dl)
     add_test(NAME metaflux.bld
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serving_build.py")
@@ -192,7 +192,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
       "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
       "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
       "${CMAKE_CURRENT_SOURCE_DIR}/src"
-      "${PROJECT_SOURCE_DIR}/execution/amd/kfd/bridge/include"
+      "${PROJECT_SOURCE_DIR}/drivers/gpu/amd-kfd/bridge/include"
     )
     target_compile_features(metaflux_prefill_mapping_regression PRIVATE c_std_17)
     target_link_libraries(metaflux_prefill_mapping_regression PRIVATE
