@@ -1,7 +1,7 @@
 /* Zero-link native execution backend plugin (execution/native).
  * Depends ONLY on contracts/ (MetaFlux::BackendPluginApi) and dlopen.
- * Dynamically loads one or more Layer 2 hardware driver plugins from
- * METAFLUX_NATIVE_DRIVERS=/path/a.so:/path/b.so, aggregates their devices,
+ * Dynamically loads one or more Layer 2 hardware platform plugins from
+ * METAFLUX_NATIVE_PLATFORMS=/path/a.so:/path/b.so, aggregates their devices,
  * translates arguments to each driver's declared argument_format, and enforces
  * strict reverse-dependency teardown before dlclose. */
 #include "metaflux/backend/api.h"
@@ -275,7 +275,7 @@ mf_backend_status_v1 native_create_instance(const mf_backend_host_api_v1* host_a
   try {
     auto inst = std::make_shared<NativeInstance>();
     inst->host_api = *host_api;
-    const char* env = std::getenv("METAFLUX_NATIVE_DRIVERS");
+    const char* env = std::getenv("METAFLUX_NATIVE_PLATFORMS");
     if (env != nullptr && env[0] != '\0') {
       const std::string raw(env);
       std::size_t start = 0U;

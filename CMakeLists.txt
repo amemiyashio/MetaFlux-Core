@@ -85,7 +85,7 @@ if(METAFLUX_BUILD_VULKAN_BACKEND)
 endif()
 
 add_subdirectory(compute)
-add_subdirectory(drivers)
+add_subdirectory(platform)
 add_subdirectory(execution)
 add_subdirectory(compiler)
 add_subdirectory(adapters)

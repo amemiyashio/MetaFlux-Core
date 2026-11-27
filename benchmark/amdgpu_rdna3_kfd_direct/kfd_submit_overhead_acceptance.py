@@ -71,8 +71,8 @@ def main():
     )
     cmd_digest = repo_command_digest(required_command)
     backend_digest = repo_file_digest(dest_binary)
-    client_digest = repo_file_digest(ROOT / "drivers/gpu/amd-kfd/bridge/src/bridge.c")
-    kernel_digest = repo_file_digest(ROOT / "drivers/gpu/amd-kfd/tests/test_kernel_fixture.hpp")
+    client_digest = repo_file_digest(ROOT / "platform/gpu/amd-kfd/bridge/src/bridge.c")
+    kernel_digest = repo_file_digest(ROOT / "platform/gpu/amd-kfd/tests/test_kernel_fixture.hpp")
 
     artifacts = []
     bench_id = f"{run}-benchmark"

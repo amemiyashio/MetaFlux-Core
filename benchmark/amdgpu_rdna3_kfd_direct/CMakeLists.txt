@@ -582,8 +582,8 @@ add_executable(
 target_include_directories(
   metaflux_kfd_submit_overhead_benchmark
   PRIVATE
-    "${CMAKE_SOURCE_DIR}/drivers/gpu/amd-kfd/tests"
-    "${CMAKE_SOURCE_DIR}/drivers/gpu/amd-kfd/include"
+    "${CMAKE_SOURCE_DIR}/platform/gpu/amd-kfd/tests"
+    "${CMAKE_SOURCE_DIR}/platform/gpu/amd-kfd/include"
 )
 
 target_link_libraries(

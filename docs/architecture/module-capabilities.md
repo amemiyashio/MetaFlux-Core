@@ -79,8 +79,8 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 | [compiler](../../compiler/README.md) | PTX→Kernel IR、CPU 编译、有界 SPIR-V、已证明语义转数学路径 | 通用 Graph IR/全图优化尚非完整产品能力；manifest/profile 不等于完整 PTX/CUDA |
 | [compute/core、CPU](../../compute/targets/cpu/README.md) | 注册、tiling、pipeline 模型；executor 可转交 context | 无 context 的多个 executor 校验后返回 Unsupported；CPU IR 执行与 CPU 算子库完备性分开 |
 | [compute/AMD](../../compute/targets/amd/rdna3/README.md) | 原生 bundle、C17 dispatch、worker prepared 路径；通用 descriptor 已接入 W4/Affine U4/I6B/I8 GEMM 及因果 GQA128 FlashAttention（真机回归通过） | FP8、W2/W3、Direct-LDS、FlashDecoding、speculative 等命名/模型不证明对应入口已运行 |
-| [execution](../../execution/README.md) native / Vulkan / CUDA | Layer 3 执行模型层：`execution/native`（`libmetaflux_exec_native.so`，零编译期驱动链接，通过 `METAFLUX_NATIVE_DRIVERS` 运行时 `dlopen` 聚合 Layer 2 硬件驱动，真机 `session-native-exec` 回归通过）、[execution/vulkan](../../execution/vulkan/README.md)（`libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`）、[execution/cuda](../../execution/cuda/README.md)（`libmetaflux_exec_cuda.so`，mock 驱动与 `session-plugin` 回归通过） | 物理 NVIDIA GPU 硬件资格、固定 GPU 上下文的 stock PyTorch、物理 Vulkan 导入矩阵与多厂商失效 soak 需独立验收 |
-| [drivers](../../drivers/README.md) CPU / AMD KFD | Layer 2 硬件设备驱动插件层：`drivers/gpu/amd-kfd`（`libmetaflux_driver_amd_kfd.so`，`GPU / AMD_RDNA3`，真机 `session-amd-plugin` & `session-native-exec` 回归通过；C17 bridge 符号缓存互斥保护且直连零折损）、[drivers/cpu](../../drivers/cpu/README.md)（`libmetaflux_driver_cpu.so`，`CPU / GENERIC`），可扩展至 ARM/RISC-V/FPGA/NPU | C17 bridge 仍是单进程全局 `g_kfd` 所有者；物理 ARM/RISC-V/FPGA/NPU 驱动随目标硬件按需接入 |
+| [execution](../../execution/README.md) native / Vulkan / CUDA | Layer 3 执行模型层：`execution/native`（`libmetaflux_exec_native.so`，零编译期平台链接，通过 `METAFLUX_NATIVE_PLATFORMS` 运行时 `dlopen` 聚合 Layer 2 硬件平台，真机 `session-native-exec` 回归通过）、[execution/vulkan](../../execution/vulkan/README.md)（`libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`）、[execution/cuda](../../execution/cuda/README.md)（`libmetaflux_exec_cuda.so`，mock 驱动与 `session-plugin` 回归通过） | 物理 NVIDIA GPU 硬件资格、固定 GPU 上下文的 stock PyTorch、物理 Vulkan 导入矩阵与多厂商失效 soak 需独立验收 |
+| [platform](../../platform/README.md) CPU / AMD KFD | Layer 2 硬件平台插件层：`platform/gpu/amd-kfd`（`libmetaflux_platform_amd_kfd.so`，`GPU / AMD_RDNA3`，真机 `session-amd-plugin` & `session-native-exec` 回归通过；C17 bridge 符号缓存互斥保护且直连零折损）、[platform/cpu](../../platform/cpu/README.md)（`libmetaflux_platform_cpu.so`，`CPU / GENERIC`），可扩展至 ARM/RISC-V/FPGA/NPU | C17 bridge 仍是单进程全局 `g_kfd` 所有者；物理 ARM/RISC-V/FPGA/NPU 平台随目标硬件按需接入 |
 | [contracts](../../contracts/README.md) | C ABI、编码协议、共享内存、UAPI 分区；生成记录和版本检查 | 版本/字段存在不等于提供者兑现功能；0.x 扩展资格单独判断 |
 | [transports/memfd](../../transports/memfd/README.md) | 实际客户端共享内存路径；worker 生命周期 fixture | 生产生命周期宿主接线、重启/QMP/反复代际切换仍待对应资格 |
 | [transports/cdev](../../transports/cdev/README.md) | cdev/broker、映射/等待、注册内存、COPY/LAUNCH 接缝、daemon CPU region COPY | GPU 导入、物理 DMA master、故障/原生兼容矩阵与资源引用整链资格仍开放 |
@@ -144,12 +144,12 @@ H2D/D2H/D2D `copy`、PTX `.entry` 解析与 11 参数 `cuLaunchKernel`、`cuEven
 [Provider 与 backend C ABI](plugin-architecture.md)已分离，并升级为**双层插件架构**
 （全部导出 `mf_backend_api_v1` + 含 `device_kind` / `target_arch` 的自描述 `mf_backend_descriptor_ext_v1`）：
 - **Layer 3 执行模型插件（`execution/`）**：
-  - `libmetaflux_exec_native.so`（`exec-native`，零编译期驱动链接，通过 `METAFLUX_NATIVE_DRIVERS` 动态加载 Layer 2 硬件驱动，`session-native-exec` 真机 `gfx1103` + CPU 回归通过）
+  - `libmetaflux_exec_native.so`（`exec-native`，零编译期平台链接，通过 `METAFLUX_NATIVE_PLATFORMS` 动态加载 Layer 2 硬件平台，`session-native-exec` 真机 `gfx1103` + CPU 回归通过）
   - `libmetaflux_exec_cuda.so`（`nvidia-cuda`，`GPU / NVIDIA_CUDA`，mock 驱动 `session-plugin` 回归通过）
   - `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`GPU / VULKAN_SPIRV`）
-- **Layer 2 硬件驱动插件（`drivers/`）**：
-  - `libmetaflux_driver_amd_kfd.so`（`amd-kfd`，`GPU / AMD_RDNA3`，`gfx1103` 真机回归通过）
-  - `libmetaflux_driver_cpu.so`（`cpu-reference`，`CPU / GENERIC`，自描述 Kernel IR 回归通过）
+- **Layer 2 硬件平台插件（`platform/`）**：
+  - `libmetaflux_platform_amd_kfd.so`（`amd-kfd`，`GPU / AMD_RDNA3`，`gfx1103` 真机回归通过）
+  - `libmetaflux_platform_cpu.so`（`cpu-reference`，`CPU / GENERIC`，自描述 Kernel IR 回归通过）
 
 宿主（含 `metafluxd`）可通过 `METAFLUX_BACKEND_PLUGINS` 或 `make_registry_from_plugins()`
 完全基于显式动态插件列表装配 `runtime::Session`。后续独立工作集中在物理 NVIDIA 硬件验证、
@@ -171,8 +171,8 @@ PCI MSI-X 预留不等于完整队列中断/重置；vroot host model 默认 ON 
 | 顺序 | 工作方向 | 所属模块与当前状态 / 剩余条件 |
 | --- | --- | --- |
 | 1 | 消除假成功和声明错配 | execution/cuda：**已完成契约修复与 mock 驱动回归**；物理 NVIDIA 硬件资格单独验收 |
-| 2 | 固化已运行主路径 | adapters/runtime/compute/drivers：**已完成 RDNA3 W4/Affine GEMM 与 FlashAttention 通用描述符接入与真机回归，以及 KFD bridge 符号缓存并发保护**；持续按应用需求补齐其余算子 |
-| 3 | 闭合真实动态插件体系 | assembly + execution + drivers：**已完成双层插件架构（Layer 3 `libmetaflux_exec_{native,cuda,vulkan}.so` + Layer 2 `libmetaflux_driver_{amd_kfd,cpu}.so`），`exec-native` 零驱动编译耦合动态聚合真机回归通过**；外部发布打包按需推进 |
+| 2 | 固化已运行主路径 | adapters/runtime/compute/platform：**已完成 RDNA3 W4/Affine GEMM 与 FlashAttention 通用描述符接入与真机回归，以及 KFD bridge 符号缓存并发保护**；持续按应用需求补齐其余算子 |
+| 3 | 闭合真实动态插件体系 | assembly + execution + platform：**已完成双层插件架构（Layer 3 `libmetaflux_exec_{native,cuda,vulkan}.so` + Layer 2 `libmetaflux_platform_{amd_kfd,cpu}.so`），`exec-native` 零平台编译耦合动态聚合真机回归通过**；外部发布打包按需推进 |
 | 4 | 按应用需求补数学入口 | compute：逐项实现有用途的 descriptor/native 入口，保持数学职责归属 |
 | 5 | 分别推进部署与性能资格 | transports/services/kernel 完成对应整链；单流 >50 tok/s 与上层 AMD 零开销配对测量按原口径验收 |
 

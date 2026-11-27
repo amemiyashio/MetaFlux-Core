@@ -116,8 +116,8 @@ int main(int argc, char** argv) {
   const char* cpu_driver_plugin_path = argv[3];
 
   // 1. Verify exec-native descriptor and honest zero-device behavior when
-  //    METAFLUX_NATIVE_DRIVERS is unset (proves zero hardcoded driver links).
-  unsetenv("METAFLUX_NATIVE_DRIVERS");
+  //    METAFLUX_NATIVE_PLATFORMS is unset (proves zero hardcoded platform links).
+  unsetenv("METAFLUX_NATIVE_PLATFORMS");
   std::string diagnostic;
   auto exec_plugin = rt::BackendPlugin::load(
       native_exec_plugin_path,
@@ -145,11 +145,11 @@ int main(int argc, char** argv) {
            MF_BACKEND_UNSUPPORTED);
   }
 
-  // 2. Configure METAFLUX_NATIVE_DRIVERS with both Layer 2 hardware driver
+  // 2. Configure METAFLUX_NATIVE_PLATFORMS with both Layer 2 hardware platform
   //    plugins (AMD RDNA3 KFD GPU + CPU) and verify runtime device aggregation.
   const std::string driver_list =
       std::string(amd_driver_plugin_path) + ":" + std::string(cpu_driver_plugin_path);
-  assert(setenv("METAFLUX_NATIVE_DRIVERS", driver_list.c_str(), 1) == 0);
+  assert(setenv("METAFLUX_NATIVE_PLATFORMS", driver_list.c_str(), 1) == 0);
 
   std::uint32_t amd_dev_idx = 0U;
   std::uint32_t cpu_dev_idx = 0U;
@@ -259,8 +259,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  unsetenv("METAFLUX_NATIVE_DRIVERS");
+  unsetenv("METAFLUX_NATIVE_PLATFORMS");
   std::cout << "2-tier double-plugin Session -> libmetaflux_exec_native.so -> "
-               "(libmetaflux_driver_amd_kfd.so + libmetaflux_driver_cpu.so) live execution passed\n";
+               "(libmetaflux_platform_amd_kfd.so + libmetaflux_platform_cpu.so) live execution passed\n";
   return 0;
 }

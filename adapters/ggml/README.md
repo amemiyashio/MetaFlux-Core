@@ -9,7 +9,7 @@ to compute. Device memory, queues and completion belong to execution.
 ```text
 llama.cpp -> adapters/ggml -> runtime/targets/amd
           -> compute/core/dispatch -> compute/targets/amd/rdna3
-          -> runtime/execution -> drivers/gpu/amd-kfd/bridge
+          -> runtime/execution -> platform/gpu/amd-kfd/bridge
 ```
 
 The harness bypasses metafluxd and the C++ Provider registry. It measures how

@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
     assert(cpu_dst[i] == cpu_lhs[i] + cpu_rhs[i]);
   }
 
-  std::cout << "Live AMD RDNA3 KFD dynamic driver plugin (libmetaflux_driver_amd_kfd.so) + CPU "
-               "driver plugin Session execution passed\n";
+  std::cout << "Live AMD RDNA3 KFD dynamic platform plugin (libmetaflux_platform_amd_kfd.so) + CPU "
+               "platform plugin Session execution passed\n";
   return 0;
 }

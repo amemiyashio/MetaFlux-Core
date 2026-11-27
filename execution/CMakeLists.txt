@@ -1,7 +1,7 @@
 # Layer 3: Execution Backend Engines (execution models / API stacks).
 # Execution backends depend only on contracts/ (and their target API SDK if
-# applicable); execution/native dynamically loads drivers/*.so at runtime with
-# zero compile-time dependency on drivers/.
+# applicable); execution/native dynamically loads platform/*.so at runtime with
+# zero compile-time dependency on platform/.
 
 if(CMAKE_CXX_COMPILER_LOADED)
   add_subdirectory(native)

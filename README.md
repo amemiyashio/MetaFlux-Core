@@ -28,11 +28,11 @@ flowchart TD
     Assembly --> Session[runtime session / Provider / PreparedCall]
     Session --> Compute[compute: algorithms and kernels]
     Session --> Execution[execution: native / CUDA / Vulkan]
-    Execution -. dlopen via mf_backend_api_v1 .-> Drivers[drivers: CPU / AMD KFD / FPGA / NPU]
+    Execution -. dlopen via mf_backend_api_v1 .-> Platform[platform: CPU / AMD KFD / FPGA / NPU]
     GGML[Pinned llama.cpp / ggml · temporary validation] --> Direct[runtime AMD C17 assembly]
     Direct --> Compute
-    Compute --> Drivers
-    Drivers --> Device[Hardware devices, queues and completion]
+    Compute --> Platform
+    Platform --> Device[Hardware devices, queues and completion]
 ```
 
 The CUDA service route is part of the product architecture and has bounded CPU
@@ -56,7 +56,7 @@ paired comparison against the integrated upper stack remains open. See the
 | [compiler](compiler/README.md) | PTX / Kernel IR, compilation and executable artifacts |
 | [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
 | [execution](execution/README.md) | Execution model engines (`native`, `cuda`, `vulkan`) |
-| [drivers](drivers/README.md) | Hardware device driver plugins (`cpu`, `gpu/amd-kfd`, extensible to ARM/RISC-V/FPGA/NPU) |
+| [platform](platform/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, extensible to ARM/RISC-V/FPGA/NPU) |
 | [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
 | [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
 | [services](services/README.md) | Long-lived hosts, object policy and orchestration |
@@ -67,14 +67,14 @@ Plugins attach at their owning boundary using a 2-tier double-plugin model over
 (`backend_class`, `device_kind`, `target_arch`, `artifact_formats`,
 `argument_format`):
 - **Layer 3 execution model plugins (`execution/`)**:
-  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time driver links;
-  dynamically loads Layer 2 drivers via `METAFLUX_NATIVE_DRIVERS`),
+  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time platform links;
+  dynamically loads Layer 2 platforms via `METAFLUX_NATIVE_PLATFORMS`),
   `libmetaflux_exec_cuda.so` (`nvidia-cuda`, `GPU / NVIDIA_CUDA`), and
   `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`
   (`vulkan-portable`, `GPU / VULKAN_SPIRV`).
-- **Layer 2 hardware driver plugins (`drivers/`)**:
-  `libmetaflux_driver_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`) and
-  `libmetaflux_driver_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
+- **Layer 2 hardware platform plugins (`platform/`)**:
+  `libmetaflux_platform_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`) and
+  `libmetaflux_platform_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
   either directly into `runtime::Session` or underneath `exec-native`.
 Hosts assemble plugins via `make_registry_from_plugins()` or
 `METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery

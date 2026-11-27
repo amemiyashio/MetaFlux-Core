@@ -49,7 +49,7 @@ metaflux_configure_target(metaflux_execution_amd_kfd CXX)
 add_library(metaflux_execution_amd_kfd_plugin SHARED src/plugin_c_api.cpp)
 set_target_properties(
   metaflux_execution_amd_kfd_plugin
-  PROPERTIES OUTPUT_NAME "metaflux_driver_amd_kfd"
+  PROPERTIES OUTPUT_NAME "metaflux_platform_amd_kfd"
 )
 target_link_libraries(
   metaflux_execution_amd_kfd_plugin

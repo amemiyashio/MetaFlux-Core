@@ -22,15 +22,15 @@ def main() -> None:
         ("adapters.ggml", "runtime.targets.amd"),
         ("compute.core", "compute.dispatch"),
         ("compiler.core", "contracts.operator"),
-        ("compute.targets.amd.rdna3.dispatch", "drivers.gpu.amd-kfd.bridge"),
+        ("compute.targets.amd.rdna3.dispatch", "platform.gpu.amd-kfd.bridge"),
         ("compute.targets.amd.rdna3.dispatch", "compute.dispatch"),
         ("compute.targets.amd.rdna3.dispatch", "runtime.execution"),
         ("compute.targets.amd.rdna3.worker", "compute.dispatch"),
         ("compute.targets.amd.rdna3.worker", "runtime.execution"),
         ("runtime.execution", "contracts.backend-plugin-api"),
-        ("drivers.gpu.amd-kfd.bridge", "drivers.gpu.amd-kfd.core"),
-        ("drivers.gpu.amd-kfd", "drivers.gpu.amd-kfd.core"),
-        ("compute.targets.amd.rdna3.worker", "drivers.gpu.amd-kfd"),
+        ("platform.gpu.amd-kfd.bridge", "platform.gpu.amd-kfd.core"),
+        ("platform.gpu.amd-kfd", "platform.gpu.amd-kfd.core"),
+        ("compute.targets.amd.rdna3.worker", "platform.gpu.amd-kfd"),
         ("services.metafluxd", "runtime.session"),
         ("runtime.assembly", "compute.targets.amd.rdna3.worker"),
         ("runtime.assembly", "runtime.execution"),
@@ -38,7 +38,7 @@ def main() -> None:
         ("services.metafluxd", "runtime.assembly"),
         ("runtime.plugin-loader", "contracts.backend-plugin-api"),
         ("runtime.targets.amd", "compute.targets.amd.rdna3.dispatch"),
-        ("runtime.targets.amd", "drivers.gpu.amd-kfd.bridge"),
+        ("runtime.targets.amd", "platform.gpu.amd-kfd.bridge"),
     }
     assert required <= edges, sorted(required - edges)
     for source, target in edges:
@@ -46,17 +46,17 @@ def main() -> None:
             assert target in {"contracts.backend-plugin-api", "contracts.shared-device-layout"}, (source,target)
         if source == "runtime.plugin-loader":
             assert target == "contracts.backend-plugin-api", (source,target)
-        if source.startswith(("execution.", "drivers.")):
+        if source.startswith(("execution.", "platform.")):
             assert not target.startswith("runtime."), (source, target)
             assert not target.startswith("compute."), (source, target)
-        if source.startswith("drivers."):
+        if source.startswith("platform."):
             assert not target.startswith("execution."), (source, target)
         if source == "execution.native":
-            assert not target.startswith("drivers."), (source, target)
+            assert not target.startswith("platform."), (source, target)
         if source=="services.metafluxd":
             assert target not in {"compute.targets.amd.rdna3.worker", "execution.vulkan.worker", "runtime.execution"}, (source,target)
         if source.startswith("adapters.cuda."):
-            assert not target.startswith(("execution.", "drivers.", "compute.targets.")), (source, target)
+            assert not target.startswith(("execution.", "platform.", "compute.targets.")), (source, target)
     for path in (ROOT / "services/metafluxd/src").glob("*"):
         if path.suffix not in {".cpp", ".hpp"}:
             continue
@@ -65,7 +65,7 @@ def main() -> None:
         assert "hsa_queue_create(" not in text and "vkCreateComputePipelines(" not in text, path
     for path in (ROOT / "compute/targets/amd/rdna3/dispatch/src").glob("*.c"):
         assert "ggml" not in path.read_text().lower(), path
-    bridge = (ROOT / "drivers/gpu/amd-kfd/bridge/src/bridge.c").read_text()
+    bridge = (ROOT / "platform/gpu/amd-kfd/bridge/src/bridge.c").read_text()
     assert "mf_kernel_aliases" not in bridge
     assert "kfd-kernels-blob.h" not in bridge and "g_kfd_kernels" not in bridge
     public=(ROOT / "contracts/operator/v1/include/metaflux/contracts/operator/compute.h").read_text()
@@ -85,7 +85,7 @@ def main() -> None:
     assert "amd_rdna3::" not in service and "VulkanLaunchBuffer" not in service
     direct=(ROOT / "compute/targets/amd/rdna3/dispatch/src/target.c").read_text()
     assert "mf_queue_bind(" not in direct and "mf_kfd_bridge_begin_operation(" not in direct
-    for owner in ("drivers/gpu/amd-kfd/bridge/src/bridge.c","drivers/gpu/amd-kfd/src/session.cpp"):
+    for owner in ("platform/gpu/amd-kfd/bridge/src/bridge.c","platform/gpu/amd-kfd/src/session.cpp"):
         text=(ROOT / owner).read_text()
         assert "mf_kfd_owner_admits(" in text and "mf_kfd_completion_verified(" in text,owner
     provider = (ROOT / "adapters/cuda/driver/src/provider.c").read_text()
@@ -93,18 +93,18 @@ def main() -> None:
     queue = (ROOT / "runtime/execution/src/dispatch_queue.c").read_text()
     assert "mf_runtime_submit(" in queue and "mf_runtime_wait(" in queue
     assert "mf_kfd_bridge_" not in queue
-    assert not (ROOT / "drivers/gpu/amd-kfd/bridge/src/dispatch_queue.c").exists()
+    assert not (ROOT / "platform/gpu/amd-kfd/bridge/src/dispatch_queue.c").exists()
     for path in (ROOT / "compute/targets/amd/rdna3/worker").rglob("*.cpp"):
         text = path.read_text()
         assert "#include <hsa/" not in text and "hsa_amd_memory_lock(" not in text, path
         assert "mf_compute_invoke_format(" in text and "mf_runtime_submit(" in text, path
-    for root in ("drivers/gpu/amd-kfd/src", "drivers/cpu/src"):
+    for root in ("platform/gpu/amd-kfd/src", "platform/cpu/src"):
         for path in (ROOT / root).glob("*.cpp"):
             assert "register_all_" not in path.read_text(), path
     # This route must compile without the daemon's private headers.
     commands = json.loads((args.build / "compile_commands.json").read_text())
     shared = [item for item in commands
-              if "/drivers/gpu/amd-kfd/core/src/core.c" in item["file"]]
+              if "/platform/gpu/amd-kfd/core/src/core.c" in item["file"]]
     assert len(shared) == 1 and "-std=c17" in shared[0]["command"], shared
     assert by_id["compute.targets.amd.rdna3.dispatch"]["language"] == "C"
     assert by_id["compute.targets.amd.rdna3.worker"]["language"] == "CXX"

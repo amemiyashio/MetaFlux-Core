@@ -33,7 +33,7 @@ def graph(build: Path) -> dict[str, dict]:
     for item in by_id.values():
         identity, directory = item['id'], item['source_dir']
         assert not directory.startswith(('plugins/', 'operators/')), item
-        if identity.startswith(('adapters.', 'compiler.', 'compute.', 'drivers.', 'execution.')):
+        if identity.startswith(('adapters.', 'compiler.', 'compute.', 'platform.', 'execution.')):
             assert directory.startswith(identity.split('.')[0] + '/'), item
     edges: dict[str, set[str]] = {identity: set() for identity in by_id}
     for source, target in document['edges']:
@@ -61,8 +61,8 @@ def source_graph(build: Path) -> None:
     required = {
         'adapters.cuda.driver', 'adapters.cuda.cublas', 'adapters.cuda.nvml',
         'adapters.cuda.cublas.abi', 'adapters.cuda.cublaslt.abi', 'adapters.ggml',
-        'compiler.frontends.ptx', 'compiler.targets.cpu', 'drivers.cpu',
-        'drivers.gpu.amd-kfd', 'drivers.gpu.amd-kfd.bridge', 'execution.native',
+        'compiler.frontends.ptx', 'compiler.targets.cpu', 'platform.cpu',
+        'platform.gpu.amd-kfd', 'platform.gpu.amd-kfd.bridge', 'execution.native',
         'compute.core',
         'compute.targets.amd.rdna3', 'compute.targets.amd.rdna3.kernels',
     }
@@ -74,7 +74,7 @@ def source_graph(build: Path) -> None:
         relative = source.relative_to(ROOT).as_posix()
         assert not relative.startswith(('plugins/', 'operators/')), relative
         assert source.is_file(), source
-        if relative == 'drivers/gpu/amd-kfd/bridge/src/bridge.c':
+        if relative == 'platform/gpu/amd-kfd/bridge/src/bridge.c':
             bridge_commands.append(command['command'])
         if '/metaflux_adapter_' in command['command'] or relative.startswith('adapters/ggml/src/'):
             assert '-std=c17' in command['command'], command

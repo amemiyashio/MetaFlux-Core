@@ -8,7 +8,7 @@ target_include_directories(metaflux_execution_amd_kfd_core SYSTEM PUBLIC "${HSA_
 set_target_properties(metaflux_execution_amd_kfd_core PROPERTIES EXPORT_NAME ExecutionAmdKfdCore)
 metaflux_configure_target(metaflux_execution_amd_kfd_core C)
 metaflux_register_component_graph_entry(
-  metaflux_execution_amd_kfd_core drivers.gpu.amd-kfd.core execution-host C)
+  metaflux_execution_amd_kfd_core platform.gpu.amd-kfd.core execution-host C)
 install(TARGETS metaflux_execution_amd_kfd_core EXPORT MetaFluxKfdTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT KfdExecution)
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT KfdExecution)

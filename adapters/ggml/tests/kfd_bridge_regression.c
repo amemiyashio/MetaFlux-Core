@@ -1,5 +1,5 @@
 /* Exercise registration ownership and packet publication without GPU timing. */
-#include "../../../drivers/gpu/amd-kfd/bridge/src/bridge.c"
+#include "../../../platform/gpu/amd-kfd/bridge/src/bridge.c"
 #include "../src/metaflux_tensor.h"
 
 /* A host backing buffer and tensor extents supplied by the client API. */
