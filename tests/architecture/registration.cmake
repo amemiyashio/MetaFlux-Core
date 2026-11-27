@@ -88,6 +88,35 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/architecture/test-agent-diagnostics.py"
   )
   set_tests_properties(metaflux.architecture.agent-diagnostics-selftest PROPERTIES LABELS "architecture")
+
+  if(
+    TARGET metaflux_runtime_plugin_loader
+    AND TARGET metaflux_execution_passthrough_plugin
+    AND TARGET metaflux_mock_cuda_driver
+  )
+    add_executable(metaflux_passthrough_plugin_test architecture/passthrough_plugin.cpp)
+    add_dependencies(
+      metaflux_passthrough_plugin_test
+      metaflux_execution_passthrough_plugin
+      metaflux_mock_cuda_driver
+    )
+    target_link_libraries(
+      metaflux_passthrough_plugin_test
+      PRIVATE MetaFlux::RuntimePluginLoader ${CMAKE_DL_LIBS}
+    )
+    metaflux_configure_target(metaflux_passthrough_plugin_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.passthrough-plugin
+      COMMAND
+        metaflux_passthrough_plugin_test
+        $<TARGET_FILE:metaflux_execution_passthrough_plugin>
+        $<TARGET_FILE:metaflux_mock_cuda_driver>
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.passthrough-plugin
+      PROPERTIES LABELS "architecture;backend;plugin"
+    )
+  endif()
 endif()
 
 # Source relocation checks are product acceptance, separate from the Harness

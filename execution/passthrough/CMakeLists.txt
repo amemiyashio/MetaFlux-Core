@@ -6,3 +6,6 @@ metaflux_add_component(
   TARGET metaflux_execution_passthrough
   LANGUAGE CXX
 )
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
+  add_subdirectory(tests)
+endif()

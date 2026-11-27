@@ -119,7 +119,7 @@ typedef struct HsaFunctions {
 } HsaFunctions;
 
 typedef struct KernelSymbolEntry {
-  const char* name;
+  char name[256];
   uint64_t kernel_object;
   uint32_t group_segment_size;
   int has_group_segment_size;
@@ -215,6 +215,7 @@ typedef struct mf_kfd_bridge_state_t {
   hsa_code_object_reader_t reader;
   KernelSymbolEntry kernel_cache[MAX_CACHED_KERNELS];
   size_t kernel_cache_count;
+  pthread_mutex_t symbol_cache_mutex;
 
   /* Device/host memory ownership & TLB epoch */
   uint64_t mapping_epoch;
@@ -271,6 +272,7 @@ static mf_kfd_bridge_state_t g_kfd = {
   .producer_cond = PTHREAD_COND_INITIALIZER,
   .sync_drain_mutex = PTHREAD_MUTEX_INITIALIZER,
   .sync_cond = PTHREAD_COND_INITIALIZER,
+  .symbol_cache_mutex = PTHREAD_MUTEX_INITIALIZER,
 };
 
 /* Cross-module internal helpers */

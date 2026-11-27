@@ -62,13 +62,24 @@ paired comparison against the integrated upper stack remains open. See the
 
 Plugins attach at their owning boundary. The same-toolchain C++ Provider
 interface and versioned backend C ABI are separate contracts.
-Assembly supports explicit dynamic-library loading and owner lifetime retention;
-native CPU/AMD/optional Vulkan providers are currently statically assembled.
-Independent production packages, automatic discovery and hot upgrades are
-not established by loader fixtures. See the
-[remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
+Assembly supports explicit dynamic-library loading and owner lifetime retention,
+verified both by loader fixtures and by loading the real
+`libmetaflux_passthrough_backend.so` plugin (mock-driver numerical execution,
+keep-alive and ordered teardown); native CPU/AMD/optional Vulkan providers are
+currently statically assembled. Physical NVIDIA qualification, independent
+production packages, automatic discovery and hot upgrades remain separate work.
+See the [remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
 
 ## Direct-path full-model measurements
+
+In the November 27–28 P0–P2 RDNA3/ggml direct-path optimization waves on Radeon
+780M (`gfx1103`) — introducing O(1) LDS bitmap `top_k_f32` / `top_k_f32_batch`,
+WMMA16/32 Affine I6B GEMM, graph-epoch scan caching and parallel 1 MiB host
+transfers — aggregate throughput on `64way-bsamp1` reached **388.82 tokens/s**
+and `16way-equal` sustained **248.5–249.1 tokens/s**, with 100% SHA-256
+bit-exact outputs and zero kernel spills (`TOTAL_SPILLS_OR_PRIV=0`). The
+single-stream `>50 token/s` goal and paired upper-stack AMD zero-overhead
+comparison remain open.
 
 On November 19, the native KFD path on Radeon 780M delivered **43.90 aggregate
 output tokens/s** for eight Qwen2.5-7B-Instruct Q4_K_M requests generating

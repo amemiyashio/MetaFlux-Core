@@ -483,7 +483,9 @@ int mf_kfd_bridge_init(const void* code, size_t code_size) {
   __atomic_store_n(&g_kfd.highest_submitted_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_kfd.last_doorbell_ticket, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_kfd.lowest_uncompleted_ticket, 1, __ATOMIC_RELAXED);
+  pthread_mutex_lock(&g_kfd.symbol_cache_mutex);
   g_kfd.kernel_cache_count = 0;
+  pthread_mutex_unlock(&g_kfd.symbol_cache_mutex);
   if (g_kfd.fn.signal_create(1, 0, NULL, &g_kfd.completion_signal) != HSA_STATUS_SUCCESS) {
     __atomic_store_n(&g_kfd.active, 1, __ATOMIC_RELEASE);
     mf_kfd_bridge_internal_shutdown_locked();
@@ -655,6 +657,8 @@ static int mf_kfd_bridge_internal_shutdown_locked(void) {
   /* All drained and queue destroyed cleanly: reclaim all remaining resources */
   g_kfd.ring_packet_count = 0;
 
+  pthread_mutex_lock(&g_kfd.symbol_cache_mutex);
+  g_kfd.kernel_cache_count = 0;
   if (g_kfd.executable.handle != 0 && g_kfd.fn.executable_destroy) {
     g_kfd.fn.executable_destroy(g_kfd.executable);
     g_kfd.executable.handle = 0;
@@ -667,6 +671,7 @@ static int mf_kfd_bridge_internal_shutdown_locked(void) {
     g_kfd.fn.code_object_reader_destroy(g_kfd.reader);
     g_kfd.reader.handle = 0;
   }
+  pthread_mutex_unlock(&g_kfd.symbol_cache_mutex);
 
   if (g_kfd.kernarg_cpu != NULL && g_kfd.fn.memory_free) {
     g_kfd.fn.memory_free(g_kfd.kernarg_cpu);
@@ -698,7 +703,9 @@ static int mf_kfd_bridge_internal_shutdown_locked(void) {
   __atomic_store_n(&g_kfd.active, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_kfd.shutting_down, 0, __ATOMIC_RELEASE);
 
+  pthread_mutex_lock(&g_kfd.symbol_cache_mutex);
   g_kfd.kernel_cache_count = 0;
+  pthread_mutex_unlock(&g_kfd.symbol_cache_mutex);
   g_kfd.kernarg_offset = 0;
   __atomic_store_n(&g_kfd.kernarg_in_flight_allocations, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_kfd.dispatch_ticket, 0, __ATOMIC_RELAXED);

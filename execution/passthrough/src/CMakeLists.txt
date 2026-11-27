@@ -13,3 +13,14 @@ target_link_libraries(
   PRIVATE ${CMAKE_DL_LIBS}
 )
 metaflux_configure_target(metaflux_execution_passthrough CXX)
+
+add_library(metaflux_execution_passthrough_plugin SHARED gpu_passthrough.cpp)
+set_target_properties(
+  metaflux_execution_passthrough_plugin
+  PROPERTIES OUTPUT_NAME "metaflux_passthrough_backend"
+)
+target_link_libraries(
+  metaflux_execution_passthrough_plugin
+  PRIVATE MetaFlux::BackendPluginApi ${CMAKE_DL_LIBS}
+)
+metaflux_configure_target(metaflux_execution_passthrough_plugin CXX)
