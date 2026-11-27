@@ -74,14 +74,14 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 | [adapters/cuda](../../adapters/cuda/README.md) | 有界 Driver、NVML、cuBLAS/cuBLASLt；C17 应用闭包；独立 vendor 模式 | API 导出与行为覆盖分开；新增功能需参数、错误、生命周期及真实应用回归 |
 | [adapters/ggml](../../adapters/ggml/README.md) | AMD 原生执行的临时整模验证入口；固定客户端 ABI，按 shape/dtype 认领 matmul、norm、add/mul、GLU、RoPE、attention 等 | 模型、长序列与吞吐各自验收，旧性能失败证据保留。上层接入性能需要同负载独立对照 |
 | [runtime/session](../../runtime/session/README.md) | 注册快照、能力选择、prepare/launch、取消/跨会话检查、owner 保活 | 同工具链 C++ 接缝；顺序选择不是通用多设备优化器，shared_ptr 不构成并发保证 |
-| [runtime/assembly](../../runtime/assembly/README.md) | 静态 CPU/AMD/Vulkan 原生组合；C ABI 显式加载、独立 SDK 消费、`make_plugin_provider()` 动态插件→Session 适配，以及 `libmetaflux_passthrough_backend.so` 端到端生命周期回归 | 原生 CPU/AMD/Vulkan 提供者尚非统一动态包；无自动发现、热升级和进程隔离 |
+| [runtime/assembly](../../runtime/assembly/README.md) | 静态默认组合 + `METAFLUX_BACKEND_PLUGINS` 纯动态插件模式；C ABI 自描述加载、独立 SDK 消费、`make_registry_from_plugins()` 多插件→Session 适配 | 无自动发现、热升级和进程隔离 |
 | runtime/core、client、execution | 有界共享视图、代际/租约、消息和执行绑定 | 宿主负责策略；所有 transport 的生产替换/恢复不因核心模型通过而完成 |
 | [compiler](../../compiler/README.md) | PTX→Kernel IR、CPU 编译、有界 SPIR-V、已证明语义转数学路径 | 通用 Graph IR/全图优化尚非完整产品能力；manifest/profile 不等于完整 PTX/CUDA |
 | [compute/core、CPU](../../compute/targets/cpu/README.md) | 注册、tiling、pipeline 模型；executor 可转交 context | 无 context 的多个 executor 校验后返回 Unsupported；CPU IR 执行与 CPU 算子库完备性分开 |
 | [compute/AMD](../../compute/targets/amd/rdna3/README.md) | 原生 bundle、C17 dispatch、worker prepared 路径；通用 descriptor 已接入 W4/Affine U4/I6B/I8 GEMM 及因果 GQA128 FlashAttention（真机回归通过） | FP8、W2/W3、Direct-LDS、FlashDecoding、speculative 等命名/模型不证明对应入口已运行 |
-| [execution](../../execution/README.md) CPU / AMD | 代码加载、资源、队列、完成处理；C17/C++ KFD 共享低层机制；bridge 符号缓存已加互斥保护与自有名称拷贝 | owner 保留独立资源；C17 bridge 仍是单进程全局 `g_kfd` 所有者，不等于通用多实例/多卡调度能力 |
-| [execution/vulkan](../../execution/vulkan/README.md) | 有界 SPIR-V/device/queue/timeline；可选 Session/worker | 固定 GPU 上下文的 stock PyTorch、物理导入矩阵、多厂商/驱动变化及失效 soak 需独立验收 |
-| [execution/passthrough](../../execution/passthrough/README.md) | 有界 C ABI v1 透传实现与动态插件 `libmetaflux_passthrough_backend.so`：真实错误/超时传播、H2D/D2H/D2D 拷贝、PTX 解析与 11 参数启动、严格依赖逆序回收（mock 驱动及 `RuntimePluginLoader` 回归通过） | 当前通过进程内 mock CUDA 驱动验证契约与数值；真实物理 NVIDIA GPU / 驱动硬件资格仍需在目标硬件上单独验收 |
+| [execution](../../execution/README.md) CPU / AMD | 四大后端全部导出统一 C ABI v1 动态插件（`NATIVE_HARDWARE`：`libmetaflux_backend_amd_kfd.so` 真机 `Session` 回归通过；`HOST_REFERENCE`：`libmetaflux_backend_cpu.so`）；KFD bridge 符号缓存已加互斥保护与自有名称拷贝 | C17 bridge 仍是单进程全局 `g_kfd` 所有者，不等于通用多实例/多卡调度能力 |
+| [execution/vulkan](../../execution/vulkan/README.md) | `PORTABLE_API` 动态插件 `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so` + 有界 SPIR-V/device/queue/timeline | 固定 GPU 上下文的 stock PyTorch、物理导入矩阵、多厂商/驱动变化及失效 soak 需独立验收 |
+| [execution/passthrough](../../execution/passthrough/README.md) | `NATIVE_HARDWARE` NVIDIA 驱动动态插件 `libmetaflux_backend_nvidia_cuda.so`（`backend_id="nvidia-cuda"`）：真实错误/超时传播、H2D/D2H/D2D 拷贝、PTX 解析与启动、严格逆序回收（mock 驱动及 `Session` 多插件回归通过） | 当前通过进程内 mock CUDA 驱动验证契约与数值；真实物理 NVIDIA GPU / 驱动硬件资格仍需在目标硬件上单独验收 |
 | [contracts](../../contracts/README.md) | C ABI、编码协议、共享内存、UAPI 分区；生成记录和版本检查 | 版本/字段存在不等于提供者兑现功能；0.x 扩展资格单独判断 |
 | [transports/memfd](../../transports/memfd/README.md) | 实际客户端共享内存路径；worker 生命周期 fixture | 生产生命周期宿主接线、重启/QMP/反复代际切换仍待对应资格 |
 | [transports/cdev](../../transports/cdev/README.md) | cdev/broker、映射/等待、注册内存、COPY/LAUNCH 接缝、daemon CPU region COPY | GPU 导入、物理 DMA master、故障/原生兼容矩阵与资源引用整链资格仍开放 |
@@ -142,12 +142,18 @@ H2D/D2H/D2D `copy`、PTX `.entry` 解析与 11 参数 `cuLaunchKernel`、`cuEven
 
 ### 插件化剩余工作
 
-[Provider 与 backend C ABI](plugin-architecture.md)已分离。除独立 C fixture 与 SDK
-消费测试外，`libmetaflux_passthrough_backend.so` 已通过 `BackendPlugin::load()` 与
-`make_plugin_provider()` 闭合真实动态插件的能力校验、接入 `runtime::Session`、实例保活
-（早释放 plugin 句柄不提前 `dlclose`）、数值执行、启动失败不回退与有序回收回归。
-原生 CPU/AMD/Vulkan 提供者目前仍静态装配；独立发布打包、物理设备部署验收以及是否需要自动发现/
-热升级/进程隔离属于后续独立工作。frontend、transport、应用 adapter 各有输入与 ABI，不必都继承 Provider。
+[Provider 与 backend C ABI](plugin-architecture.md)已分离。全部 4 类执行后端均已按
+`mf_backend_api_v1` + 自描述 `mf_backend_descriptor_ext_v1`（`NATIVE_HARDWARE` /
+`PORTABLE_API` / `HOST_REFERENCE`）打包为统一动态插件：
+- `libmetaflux_backend_amd_kfd.so`（`amd-kfd`，`gfx1103` 真机 `session-amd-plugin` 回归通过）
+- `libmetaflux_backend_nvidia_cuda.so`（`nvidia-cuda`，mock 驱动 `session-plugin` 回归通过）
+- `libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`）
+- `libmetaflux_backend_cpu.so`（`cpu-reference`，自描述 Kernel IR 回归通过）
+
+宿主（含 `metafluxd`）可通过 `METAFLUX_BACKEND_PLUGINS` 或 `make_registry_from_plugins()`
+完全基于显式动态插件列表装配 `runtime::Session`。后续独立工作集中在物理 NVIDIA 硬件验证、
+外部发布打包，以及按需决定是否引入进程隔离或热升级。frontend、transport、应用 adapter
+各有输入与 ABI，不必都继承 Provider。
 
 ### 设备、模型与部署
 

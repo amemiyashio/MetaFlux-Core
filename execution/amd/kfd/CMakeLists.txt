@@ -45,6 +45,17 @@ if(DEFINED ENV{ROCM_PATH})
 endif()
 set_target_properties(metaflux_execution_amd_kfd PROPERTIES EXPORT_NAME ExecutionAmdKfd)
 metaflux_configure_target(metaflux_execution_amd_kfd CXX)
+
+add_library(metaflux_execution_amd_kfd_plugin SHARED src/plugin_c_api.cpp)
+set_target_properties(
+  metaflux_execution_amd_kfd_plugin
+  PROPERTIES OUTPUT_NAME "metaflux_backend_amd_kfd"
+)
+target_link_libraries(
+  metaflux_execution_amd_kfd_plugin
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::BackendPluginApi
+)
+metaflux_configure_target(metaflux_execution_amd_kfd_plugin CXX)
 install(TARGETS metaflux_execution_amd_kfd EXPORT MetaFluxKfdTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT KfdExecution)
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT KfdExecution)

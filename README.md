@@ -61,14 +61,18 @@ paired comparison against the integrated upper stack remains open. See the
 | [linux-kernel-drivers](linux-kernel-drivers/README.md) | Kernel transport and PCI/vroot presentation |
 
 Plugins attach at their owning boundary. The same-toolchain C++ Provider
-interface and versioned backend C ABI are separate contracts.
-Assembly supports explicit dynamic-library loading and owner lifetime retention,
-verified both by loader fixtures and by loading the real
-`libmetaflux_passthrough_backend.so` plugin (mock-driver numerical execution,
-keep-alive and ordered teardown); native CPU/AMD/optional Vulkan providers are
-currently statically assembled. Physical NVIDIA qualification, independent
-production packages, automatic discovery and hot upgrades remain separate work.
-See the [remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
+interface and versioned backend C ABI (`mf_backend_api_v1` + self-describing
+`mf_backend_descriptor_ext_v1`) are separate contracts.
+All four execution backends now build as uniform dynamic C ABI v1 plugins
+classified into three orthogonal roles — `NATIVE_HARDWARE`
+(`libmetaflux_backend_amd_kfd.so`, `libmetaflux_backend_nvidia_cuda.so`),
+`PORTABLE_API` (`libmetaflux_backend_vulkan.so` / `libmetaflux_vulkan_backend.so`),
+and `HOST_REFERENCE` (`libmetaflux_backend_cpu.so`) — loadable into
+`runtime::Session` via `make_registry_from_plugins()` or
+`METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery
+and hot upgrades remain separate work.
+See the [plugin design](docs/architecture/plugin-architecture.md) and
+[remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
 
 ## Direct-path full-model measurements
 

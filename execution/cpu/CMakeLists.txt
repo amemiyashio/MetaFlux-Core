@@ -23,6 +23,17 @@ target_link_libraries(
 )
 metaflux_configure_target(metaflux_execution_cpu CXX)
 
+add_library(metaflux_execution_cpu_plugin SHARED src/plugin_entry.cpp)
+set_target_properties(
+  metaflux_execution_cpu_plugin
+  PROPERTIES OUTPUT_NAME "metaflux_backend_cpu"
+)
+target_link_libraries(
+  metaflux_execution_cpu_plugin
+  PRIVATE MetaFlux::ExecutionCpu MetaFlux::BackendPluginApi
+)
+metaflux_configure_target(metaflux_execution_cpu_plugin CXX)
+
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(tests)
 endif()

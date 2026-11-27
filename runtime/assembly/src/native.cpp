@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <vector>
 namespace metaflux::runtime {
 namespace {
 #if METAFLUX_RUNTIME_AMD
@@ -156,6 +158,34 @@ std::shared_ptr<Provider> make_vulkan_provider() {
 #endif
 }
 ProviderRegistry make_default_registry() {
+  const char* plugin_list = std::getenv("METAFLUX_BACKEND_PLUGINS");
+  if (plugin_list != nullptr && plugin_list[0] != '\0') {
+    const char* strict_env = std::getenv("METAFLUX_BACKEND_PLUGINS_STRICT");
+    const bool strict =
+        strict_env != nullptr && (strict_env[0] == '1' || strict_env[0] == 'Y' || strict_env[0] == 'y');
+    std::vector<PluginProviderOptions> specs;
+    std::string raw(plugin_list);
+    std::size_t start = 0U;
+    while (start <= raw.size()) {
+      const std::size_t sep = raw.find(':', start);
+      const std::size_t len = (sep == std::string::npos) ? (raw.size() - start) : (sep - start);
+      if (len > 0U) {
+        PluginProviderOptions opt;
+        opt.library_path = raw.substr(start, len);
+        opt.optional = !strict;
+        specs.push_back(std::move(opt));
+      }
+      if (sep == std::string::npos)
+        break;
+      start = sep + 1U;
+    }
+    std::string diagnostic;
+    auto configured = make_registry_from_plugins(specs, diagnostic, !strict);
+    if (!configured.has_value())
+      throw std::runtime_error("METAFLUX_BACKEND_PLUGINS failed: " + diagnostic);
+    return std::move(*configured);
+  }
+
   ProviderRegistry registry;
   std::string diagnostic;
   auto add = [&](std::shared_ptr<Provider> provider) {

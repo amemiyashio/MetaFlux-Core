@@ -1,4 +1,5 @@
 #include "metaflux/runtime/backend_plugin.hpp"
+#include <cstring>
 #include <dlfcn.h>
 namespace metaflux::runtime {
 namespace {
@@ -37,6 +38,33 @@ BackendPlugin::BackendPlugin(void* library, const mf_backend_api_v1* api)
 BackendPlugin::~BackendPlugin() {
   if (library_)
     dlclose(library_);
+}
+const mf_backend_api_v1& BackendPlugin::api() const noexcept { return *api_; }
+std::optional<BackendPluginDescriptor> BackendPlugin::descriptor() const {
+  const auto* ext = mf_backend_find_descriptor_v1(api_);
+  if (ext == nullptr)
+    return std::nullopt;
+  BackendPluginDescriptor desc;
+  const std::size_t len = ::strnlen(reinterpret_cast<const char*>(ext->backend_id),
+                                    sizeof(ext->backend_id));
+  desc.backend_id.assign(reinterpret_cast<const char*>(ext->backend_id), len);
+  switch (ext->backend_class) {
+  case MF_BACKEND_CLASS_NATIVE_HARDWARE:
+    desc.backend_class = BackendClass::NativeHardware;
+    break;
+  case MF_BACKEND_CLASS_PORTABLE_API:
+    desc.backend_class = BackendClass::PortableApi;
+    break;
+  case MF_BACKEND_CLASS_HOST_REFERENCE:
+    desc.backend_class = BackendClass::HostReference;
+    break;
+  default:
+    desc.backend_class = BackendClass::Unknown;
+    break;
+  }
+  desc.argument_format = ext->argument_format;
+  desc.artifact_formats = ext->artifact_formats;
+  return desc;
 }
 std::shared_ptr<BackendPlugin> BackendPlugin::builtin(const mf_backend_api_v1* api,
                                                       std::uint64_t required,

@@ -35,11 +35,40 @@ typedef uint64_t mf_backend_memory_v1;
 typedef uint64_t mf_backend_module_v1;
 typedef uint64_t mf_backend_event_v1;
 
+#define MF_BACKEND_EXT_DESCRIPTOR_V1 UINT32_C(1)
+
+#define MF_BACKEND_CLASS_UNKNOWN UINT32_C(0)
+#define MF_BACKEND_CLASS_NATIVE_HARDWARE UINT32_C(1)
+#define MF_BACKEND_CLASS_PORTABLE_API UINT32_C(2)
+#define MF_BACKEND_CLASS_HOST_REFERENCE UINT32_C(3)
+
+#define MF_BACKEND_ARTIFACT_PTX (UINT64_C(1) << 0U)
+#define MF_BACKEND_ARTIFACT_SPIRV (UINT64_C(1) << 1U)
+#define MF_BACKEND_ARTIFACT_AMD_HSACO (UINT64_C(1) << 2U)
+#define MF_BACKEND_ARTIFACT_KERNEL_IR (UINT64_C(1) << 3U)
+#define MF_BACKEND_ARTIFACT_SEMANTIC_V1 (UINT64_C(1) << 4U)
+
+#define MF_BACKEND_ARG_FORMAT_PACKED_48B UINT32_C(0)
+#define MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1 UINT32_C(1)
+#define MF_BACKEND_ARG_FORMAT_RAW_KERNARG UINT32_C(2)
+
+#define MF_BACKEND_COPY_FLAG_HOST_SOURCE (UINT32_C(1) << 0U)
+#define MF_BACKEND_COPY_FLAG_HOST_DESTINATION (UINT32_C(1) << 1U)
+
 typedef struct mf_backend_extension_header_v1 {
   uint32_t extension_id;
   uint32_t struct_size;
   const void* next;
 } mf_backend_extension_header_v1;
+
+typedef struct mf_backend_descriptor_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  uint32_t backend_class;
+  uint32_t argument_format;
+  uint64_t artifact_formats;
+  uint8_t backend_id[64];
+  uint64_t reserved[4];
+} mf_backend_descriptor_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;
@@ -182,6 +211,24 @@ static inline mf_backend_status_v1 mf_backend_api_validate_v1(const mf_backend_a
     return MF_BACKEND_UNSUPPORTED;
   }
   return MF_BACKEND_SUCCESS;
+}
+
+static inline const mf_backend_descriptor_ext_v1*
+mf_backend_find_descriptor_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_DESCRIPTOR_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_descriptor_ext_v1)) {
+      return (const mf_backend_descriptor_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_descriptor_ext_v1*)0;
 }
 
 #ifdef __cplusplus

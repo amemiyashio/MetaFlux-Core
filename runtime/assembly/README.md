@@ -10,17 +10,20 @@ validates version, size, capabilities and callbacks, and retains code through
 instance lifetime. Resource wrappers retain the instance until resource destruction;
 host-context/extension pointers remain borrowed.
 
-Native providers are statically assembled. `make_plugin_provider()` bridges an
-explicitly loaded C ABI v1 backend plugin plus a host artifact adapter into a
-`runtime::Provider` that registers directly with `runtime::Session`. Discovery,
-hot upgrade and process isolation are outside the current loader. C++ native
-assembly is not an independently stable plugin ABI.
+`make_plugin_provider()` and `make_registry_from_plugins()` bridge explicitly
+loaded C ABI v1 backend plugins (`mf_backend_api_v1` + self-describing
+`mf_backend_descriptor_ext_v1` classifying `NATIVE_HARDWARE`, `PORTABLE_API`,
+and `HOST_REFERENCE` backends) directly into `runtime::Session`. Setting
+`METAFLUX_BACKEND_PLUGINS=/path/a.so:/path/b.so` (with optional
+`METAFLUX_BACKEND_PLUGINS_STRICT=1`) switches `make_default_registry()` — and
+therefore `metafluxd` — to pure dynamic plugin assembly with zero static vendor
+coupling. Discovery, hot upgrade and process isolation remain outside the loader.
 
 [Loader/SDK tests](tests/CMakeLists.txt) and
-[passthrough/session plugin integration tests](../../tests/architecture/registration.cmake)
-cover independent C fixtures, an installed SDK consumer, and real dynamic loading
-of `libmetaflux_passthrough_backend.so` through both `BackendPlugin::load()` and
-`runtime::Session` (with mock-driver numerical execution and ordered teardown);
-native CPU/AMD/Vulkan providers remain statically assembled. See
+[plugin integration tests](../../tests/architecture/registration.cmake)
+cover independent C fixtures, an installed SDK consumer, multi-plugin
+`libmetaflux_backend_nvidia_cuda.so` + `libmetaflux_backend_cpu.so` Session
+routing (`session-plugin`), and live `gfx1103` `libmetaflux_backend_amd_kfd.so`
++ `libmetaflux_backend_cpu.so` execution (`session-amd-plugin`). See
 [plugin architecture](../../docs/architecture/plugin-architecture.md) and the
 [capability scan](../../docs/architecture/module-capabilities.md).

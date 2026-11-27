@@ -13,9 +13,38 @@
 namespace metaflux::runtime {
 namespace {
 
-constexpr std::uint64_t kRequiredPluginCaps =
-    MF_BACKEND_CAP_LAUNCH | MF_BACKEND_CAP_COPY | MF_BACKEND_CAP_EVENTS;
+constexpr std::uint64_t kRequiredPluginCaps = MF_BACKEND_CAP_LAUNCH | MF_BACKEND_CAP_COPY;
 constexpr std::size_t kPackedArgBytes = 48U;
+
+// Mirror of the canonical CPU C ABI argument block layout (stable v1 wire format).
+constexpr std::uint32_t kCpuArgBlockMagicV1 = UINT32_C(0x3141424d);
+constexpr std::uint32_t kCpuArgBlockVersionV1 = UINT32_C(1);
+constexpr std::uint32_t kCpuArgKindBufferV1 = UINT32_C(1);
+constexpr std::uint32_t kCpuArgKindU32V1 = UINT32_C(2);
+constexpr std::uint32_t kCpuArgKindF32V1 = UINT32_C(3);
+constexpr std::uint32_t kCpuArgKindF64V1 = UINT32_C(4);
+constexpr std::uint32_t kCpuArgBufferReadV1 = UINT32_C(1);
+constexpr std::uint32_t kCpuArgBufferWriteV1 = UINT32_C(2);
+
+struct CpuArgBlockHeader {
+  std::uint32_t magic;
+  std::uint32_t version;
+  std::uint32_t header_size;
+  std::uint32_t entry_size;
+  std::uint32_t entry_count;
+  std::uint32_t reserved_word;
+  std::uint64_t total_size;
+  std::uint64_t reserved[2];
+};
+
+struct CpuArgEntry {
+  std::uint32_t kind;
+  std::uint32_t flags;
+  std::uint64_t memory;
+  std::uint64_t offset;
+  std::uint64_t byte_count;
+  std::uint64_t value;
+};
 
 void plugin_host_log(void*, std::uint32_t, const char*, std::uint64_t) {}
 
@@ -40,10 +69,22 @@ mf_shared_status_v1 map_backend_status(mf_backend_status_v1 status) noexcept {
   }
 }
 
-void pack_arg(std::uint8_t* dst, std::uint32_t kind, std::uint64_t value) noexcept {
+void pack_48b_arg(std::uint8_t* dst, std::uint32_t kind, std::uint32_t size_bytes,
+                  std::uint64_t value) noexcept {
   std::memset(dst, 0, kPackedArgBytes);
   std::memcpy(dst, &kind, sizeof(kind));
+  std::memcpy(dst + 8U, &size_bytes, sizeof(size_bytes));
   std::memcpy(dst + 24U, &value, sizeof(value));
+}
+
+void append_bytes(std::vector<std::uint8_t>& out, const void* data, std::size_t bytes) {
+  const auto* ptr = static_cast<const std::uint8_t*>(data);
+  out.insert(out.end(), ptr, ptr + bytes);
+}
+
+void align_up(std::vector<std::uint8_t>& out, std::size_t alignment) {
+  while ((out.size() % alignment) != 0U)
+    out.push_back(0U);
 }
 
 // Retains the dynamic BackendInstance, context and queue in strict teardown order:
@@ -52,6 +93,8 @@ struct PluginContext final {
   std::shared_ptr<BackendInstance> instance;
   std::uint32_t device_index = 0;
   std::uint64_t timeout_ns = UINT64_C(10000000000);
+  std::uint32_t argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
+  bool has_events = false;
   mf_backend_context_v1 context = 0;
   mf_backend_queue_v1 queue = 0;
 
@@ -74,7 +117,7 @@ struct LaunchScratchGuard final {
   mf_backend_event_v1 event = 0U;
 
   ~LaunchScratchGuard() {
-    if (event != 0U)
+    if (event != 0U && api.destroy_event != nullptr)
       api.destroy_event(inst, event);
     for (auto it = memories.rbegin(); it != memories.rend(); ++it) {
       if (*it != 0U)
@@ -82,6 +125,16 @@ struct LaunchScratchGuard final {
     }
   }
 };
+
+PluginArtifactBuilder make_kernel_ir_artifact_builder() {
+  return [](const compiler::Kernel& program, std::uint32_t) -> std::optional<PluginArtifact> {
+    const auto serialized = compiler::serialize_kernel(program);
+    if (!serialized.ok() || serialized.text.empty())
+      return std::nullopt;
+    const auto* begin = reinterpret_cast<const std::uint8_t*>(serialized.text.data());
+    return PluginArtifact{std::vector<std::uint8_t>(begin, begin + serialized.text.size()), 1U};
+  };
+}
 
 class PluginCall final : public PreparedCall {
   std::shared_ptr<PluginContext> ctx_;
@@ -129,11 +182,17 @@ public:
       std::span<std::uint32_t> host_words;
     };
     std::vector<WritableBinding> outputs;
-    std::vector<std::uint8_t> packed(request.arguments.size() * kPackedArgBytes, 0U);
+    std::vector<std::uint8_t> arg_bytes;
+    std::vector<CpuArgEntry> cpu_entries;
+
+    if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+      arg_bytes.assign(request.arguments.size() * kPackedArgBytes, 0U);
+    } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+      cpu_entries.reserve(request.arguments.size());
+    }
 
     for (std::size_t i = 0; i < request.arguments.size(); ++i) {
       const auto& arg = request.arguments[i];
-      std::uint8_t* slot = packed.data() + i * kPackedArgBytes;
       if (const auto* buffer = std::get_if<backend::BufferArgument>(&arg)) {
         const std::uint64_t bytes = buffer->words.size_bytes();
         if (bytes == 0U || buffer->words.data() == nullptr) {
@@ -152,6 +211,7 @@ public:
 
         mf_backend_copy_v1 h2d{};
         h2d.struct_size = sizeof(h2d);
+        h2d.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
         h2d.destination = dev_mem;
         h2d.source = reinterpret_cast<std::uintptr_t>(buffer->words.data());
         h2d.byte_count = bytes;
@@ -163,13 +223,73 @@ public:
         }
         if (buffer->writable)
           outputs.push_back({dev_mem, buffer->words});
-        pack_arg(slot, 1U, dev_mem);
+
+        if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 1U, 8U, dev_mem);
+        } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+          cpu_entries.push_back(CpuArgEntry{
+              .kind = kCpuArgKindBufferV1,
+              .flags = buffer->writable ? (kCpuArgBufferReadV1 | kCpuArgBufferWriteV1)
+                                        : kCpuArgBufferReadV1,
+              .memory = dev_mem,
+              .offset = 0U,
+              .byte_count = bytes,
+              .value = 0U,
+          });
+        } else {
+          align_up(arg_bytes, 8U);
+          append_bytes(arg_bytes, &dev_mem, sizeof(dev_mem));
+        }
       } else if (const auto* u32 = std::get_if<std::uint32_t>(&arg)) {
-        pack_arg(slot, 0U, static_cast<std::uint64_t>(*u32));
+        if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 4U,
+                       static_cast<std::uint64_t>(*u32));
+        } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+          cpu_entries.push_back(CpuArgEntry{
+              .kind = kCpuArgKindU32V1,
+              .flags = 0U,
+              .memory = 0U,
+              .offset = 0U,
+              .byte_count = 0U,
+              .value = static_cast<std::uint64_t>(*u32),
+          });
+        } else {
+          align_up(arg_bytes, 4U);
+          append_bytes(arg_bytes, u32, sizeof(*u32));
+        }
       } else if (const auto* f32 = std::get_if<backend::Float32Argument>(&arg)) {
-        pack_arg(slot, 0U, static_cast<std::uint64_t>(f32->bits));
+        if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 4U,
+                       static_cast<std::uint64_t>(f32->bits));
+        } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+          cpu_entries.push_back(CpuArgEntry{
+              .kind = kCpuArgKindF32V1,
+              .flags = 0U,
+              .memory = 0U,
+              .offset = 0U,
+              .byte_count = 0U,
+              .value = static_cast<std::uint64_t>(f32->bits),
+          });
+        } else {
+          align_up(arg_bytes, 4U);
+          append_bytes(arg_bytes, &f32->bits, sizeof(f32->bits));
+        }
       } else if (const auto* f64 = std::get_if<backend::Float64Argument>(&arg)) {
-        pack_arg(slot, 0U, f64->bits);
+        if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 8U, f64->bits);
+        } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+          cpu_entries.push_back(CpuArgEntry{
+              .kind = kCpuArgKindF64V1,
+              .flags = 0U,
+              .memory = 0U,
+              .offset = 0U,
+              .byte_count = 0U,
+              .value = f64->bits,
+          });
+        } else {
+          align_up(arg_bytes, 8U);
+          append_bytes(arg_bytes, &f64->bits, sizeof(f64->bits));
+        }
       } else {
         result.status = MF_SHARED_INVALID_ARGUMENT;
         result.diagnostic = "unsupported argument variant";
@@ -177,19 +297,39 @@ public:
       }
     }
 
-    const auto ev_st = api.create_event(inst, ctx_->context, &scratch.event);
-    if (ev_st != MF_BACKEND_SUCCESS || scratch.event == 0U) {
-      result.status = map_backend_status(ev_st);
-      result.diagnostic = "plugin create_event failed";
-      return result;
+    if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
+      const std::uint64_t total_size =
+          sizeof(CpuArgBlockHeader) +
+          static_cast<std::uint64_t>(cpu_entries.size()) * sizeof(CpuArgEntry);
+      CpuArgBlockHeader hdr{};
+      hdr.magic = kCpuArgBlockMagicV1;
+      hdr.version = kCpuArgBlockVersionV1;
+      hdr.header_size = static_cast<std::uint32_t>(sizeof(hdr));
+      hdr.entry_size = static_cast<std::uint32_t>(sizeof(CpuArgEntry));
+      hdr.entry_count = static_cast<std::uint32_t>(cpu_entries.size());
+      hdr.total_size = total_size;
+      arg_bytes.reserve(static_cast<std::size_t>(total_size));
+      append_bytes(arg_bytes, &hdr, sizeof(hdr));
+      if (!cpu_entries.empty()) {
+        append_bytes(arg_bytes, cpu_entries.data(), cpu_entries.size() * sizeof(CpuArgEntry));
+      }
+    }
+
+    if (ctx_->has_events) {
+      const auto ev_st = api.create_event(inst, ctx_->context, &scratch.event);
+      if (ev_st != MF_BACKEND_SUCCESS || scratch.event == 0U) {
+        result.status = map_backend_status(ev_st);
+        result.diagnostic = "plugin create_event failed";
+        return result;
+      }
     }
 
     mf_backend_launch_v1 launch_req{};
     launch_req.struct_size = sizeof(launch_req);
     launch_req.module = module_;
     launch_req.kernel_id = kernel_id_;
-    launch_req.argument_bytes = packed.data();
-    launch_req.argument_size = packed.size();
+    launch_req.argument_bytes = arg_bytes.data();
+    launch_req.argument_size = arg_bytes.size();
     launch_req.grid[0] = request.dimensions.grid_x;
     launch_req.grid[1] = request.dimensions.grid_y > 0U ? request.dimensions.grid_y : 1U;
     launch_req.grid[2] = 1U;
@@ -204,11 +344,13 @@ public:
       return result;
     }
 
-    const auto wait_st = api.wait_event(inst, scratch.event, ctx_->timeout_ns);
-    if (wait_st != MF_BACKEND_SUCCESS) {
-      result.status = map_backend_status(wait_st);
-      result.diagnostic = "plugin wait_event failed";
-      return result;
+    if (ctx_->has_events && scratch.event != 0U) {
+      const auto wait_st = api.wait_event(inst, scratch.event, ctx_->timeout_ns);
+      if (wait_st != MF_BACKEND_SUCCESS) {
+        result.status = map_backend_status(wait_st);
+        result.diagnostic = "plugin wait_event failed";
+        return result;
+      }
     }
 
     const auto sync_st = api.synchronize_queue(inst, ctx_->queue, ctx_->timeout_ns);
@@ -221,6 +363,7 @@ public:
     for (const auto& out : outputs) {
       mf_backend_copy_v1 d2h{};
       d2h.struct_size = sizeof(d2h);
+      d2h.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
       d2h.destination = reinterpret_cast<std::uintptr_t>(out.host_words.data());
       d2h.source = out.dev_mem;
       d2h.byte_count = out.host_words.size_bytes();
@@ -283,22 +426,33 @@ public:
 std::shared_ptr<Provider> make_plugin_provider(PluginProviderOptions options,
                                                std::string& diagnostic) {
   diagnostic.clear();
-  if (options.provider_id.empty()) {
-    diagnostic = "plugin provider_id is empty";
-    return {};
-  }
   if (options.library_path.empty()) {
     diagnostic = "plugin library_path is empty";
-    return {};
-  }
-  if (!options.artifact_builder) {
-    diagnostic = "plugin artifact_builder is missing";
     return {};
   }
 
   auto plugin = BackendPlugin::load(options.library_path, kRequiredPluginCaps, diagnostic);
   if (!plugin)
     return {};
+
+  const auto desc = plugin->descriptor();
+  if (options.provider_id.empty()) {
+    if (desc && !desc->backend_id.empty()) {
+      options.provider_id = desc->backend_id;
+    } else {
+      diagnostic = "plugin provider_id is empty and plugin has no descriptor backend_id";
+      return {};
+    }
+  }
+
+  if (!options.artifact_builder) {
+    if (desc && (desc->artifact_formats & MF_BACKEND_ARTIFACT_KERNEL_IR) != 0U) {
+      options.artifact_builder = make_kernel_ir_artifact_builder();
+    } else {
+      diagnostic = "plugin artifact_builder is missing for plugin " + options.provider_id;
+      return {};
+    }
+  }
 
   mf_backend_host_api_v1 host{};
   host.abi_version = MF_BACKEND_ABI_VERSION_1;
@@ -329,6 +483,8 @@ std::shared_ptr<Provider> make_plugin_provider(PluginProviderOptions options,
   ctx->instance = std::move(instance);
   ctx->device_index = options.device_index;
   ctx->timeout_ns = options.timeout_ns;
+  ctx->argument_format = desc ? desc->argument_format : MF_BACKEND_ARG_FORMAT_PACKED_48B;
+  ctx->has_events = (api.header.capabilities & MF_BACKEND_CAP_EVENTS) != 0U;
 
   const auto ctx_st = api.create_context(inst, ctx->device_index, &ctx->context);
   if (ctx_st != MF_BACKEND_SUCCESS || ctx->context == 0U) {
@@ -344,6 +500,30 @@ std::shared_ptr<Provider> make_plugin_provider(PluginProviderOptions options,
 
   return std::make_shared<PluginProvider>(std::move(options.provider_id), std::move(ctx),
                                           std::move(options.artifact_builder));
+}
+
+std::optional<ProviderRegistry>
+make_registry_from_plugins(std::span<const PluginProviderOptions> specs, std::string& diagnostic,
+                           bool append_cpu_fallback) {
+  diagnostic.clear();
+  ProviderRegistry registry;
+  for (const auto& spec : specs) {
+    std::string plugin_diag;
+    auto provider = make_plugin_provider(spec, plugin_diag);
+    if (!provider) {
+      if (spec.optional)
+        continue;
+      diagnostic = plugin_diag;
+      return std::nullopt;
+    }
+    if (!registry.add(std::move(provider), diagnostic))
+      return std::nullopt;
+  }
+  if (append_cpu_fallback) {
+    if (!registry.add(make_cpu_provider(), diagnostic))
+      return std::nullopt;
+  }
+  return registry;
 }
 
 } // namespace metaflux::runtime

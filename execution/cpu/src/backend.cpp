@@ -576,14 +576,35 @@ mf_backend_status_v1 submit(mf_backend_instance_v1 instance, mf_backend_queue_v1
   return map_execution_result(result);
 }
 
+mf_backend_status_v1 synchronize_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                       std::uint64_t timeout_ns) noexcept {
+  (void)timeout_ns;
+  if (instance == 0U || queue == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  auto& shared = state();
+  std::lock_guard lock(shared.mutex);
+  const auto* queue_object = find_handle(shared.queues, queue);
+  if (queue_object == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto* context = find_handle(shared.contexts, queue_object->context);
+  if (context == nullptr || context->instance != instance) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
 mf_backend_status_v1 copy(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
                           const mf_backend_copy_v1* request,
                           mf_backend_event_v1 completion_event) noexcept {
   constexpr std::size_t kRequiredSize =
       offsetof(mf_backend_copy_v1, reserved) + sizeof(((mf_backend_copy_v1*)nullptr)->reserved);
+  constexpr std::uint32_t kKnownCopyFlags =
+      MF_BACKEND_COPY_FLAG_HOST_SOURCE | MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
   if (request == nullptr || !valid_size(request->struct_size, kRequiredSize) ||
-      request->flags != 0U || request->reserved[0] != 0U || request->reserved[1] != 0U ||
-      completion_event != 0U) {
+      (request->flags & ~kKnownCopyFlags) != 0U || request->flags == kKnownCopyFlags ||
+      request->reserved[0] != 0U || request->reserved[1] != 0U || completion_event != 0U) {
     return completion_event == 0U ? MF_BACKEND_INVALID_ARGUMENT : MF_BACKEND_UNSUPPORTED;
   }
   auto& shared = state();
@@ -595,6 +616,34 @@ mf_backend_status_v1 copy(mf_backend_instance_v1 instance, mf_backend_queue_v1 q
   const auto* context = find_handle(shared.contexts, queue_object->context);
   if (context == nullptr || context->instance != instance) {
     return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const bool host_src = (request->flags & MF_BACKEND_COPY_FLAG_HOST_SOURCE) != 0U;
+  const bool host_dst = (request->flags & MF_BACKEND_COPY_FLAG_HOST_DESTINATION) != 0U;
+  if (host_src) {
+    const auto* destination = find_handle(shared.memories, request->destination);
+    if (request->source == 0U || destination == nullptr || destination->instance != instance ||
+        !valid_range(*destination, request->destination_offset, request->byte_count)) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    const auto* src_ptr =
+        reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(request->source)) +
+        request->source_offset;
+    std::memmove(destination->address + request->destination_offset, src_ptr,
+                 static_cast<std::size_t>(request->byte_count));
+    return MF_BACKEND_SUCCESS;
+  }
+  if (host_dst) {
+    const auto* source = find_handle(shared.memories, request->source);
+    if (request->destination == 0U || source == nullptr || source->instance != instance ||
+        !valid_range(*source, request->source_offset, request->byte_count)) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    auto* dst_ptr =
+        reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(request->destination)) +
+        request->destination_offset;
+    std::memmove(dst_ptr, source->address + request->source_offset,
+                 static_cast<std::size_t>(request->byte_count));
+    return MF_BACKEND_SUCCESS;
   }
   const auto* source = find_handle(shared.memories, request->source);
   const auto* destination = find_handle(shared.memories, request->destination);
@@ -610,13 +659,27 @@ mf_backend_status_v1 copy(mf_backend_instance_v1 instance, mf_backend_queue_v1 q
   return MF_BACKEND_SUCCESS;
 }
 
+const mf_backend_descriptor_ext_v1 kDescriptor = {
+    .header =
+        {
+            .extension_id = MF_BACKEND_EXT_DESCRIPTOR_V1,
+            .struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_descriptor_ext_v1)),
+            .next = nullptr,
+        },
+    .backend_class = MF_BACKEND_CLASS_HOST_REFERENCE,
+    .argument_format = MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1,
+    .artifact_formats = MF_BACKEND_ARTIFACT_KERNEL_IR,
+    .backend_id = {'c', 'p', 'u', '-', 'r', 'e', 'f', 'e', 'r', 'e', 'n', 'c', 'e'},
+    .reserved = {0U, 0U, 0U, 0U},
+};
+
 const mf_backend_api_v1 kApi = {
     .header =
         {
             .abi_version = MF_BACKEND_ABI_VERSION_1,
             .struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_api_v1)),
             .capabilities = MF_BACKEND_CAP_COPY | MF_BACKEND_CAP_LAUNCH,
-            .extensions = nullptr,
+            .extensions = &kDescriptor,
         },
     .create_instance = create_instance,
     .destroy_instance = destroy_instance,
@@ -636,7 +699,7 @@ const mf_backend_api_v1 kApi = {
     .destroy_event = nullptr,
     .query_event = nullptr,
     .wait_event = nullptr,
-    .synchronize_queue = nullptr,
+    .synchronize_queue = synchronize_queue,
     .cancel_queue = nullptr,
     .read_metrics = nullptr,
     .set_policy = nullptr,

@@ -1,8 +1,22 @@
 #pragma once
 #include "metaflux/backend/api.h"
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 namespace metaflux::runtime {
+enum class BackendClass : std::uint32_t {
+  Unknown = MF_BACKEND_CLASS_UNKNOWN,
+  NativeHardware = MF_BACKEND_CLASS_NATIVE_HARDWARE,
+  PortableApi = MF_BACKEND_CLASS_PORTABLE_API,
+  HostReference = MF_BACKEND_CLASS_HOST_REFERENCE,
+};
+struct BackendPluginDescriptor {
+  std::string backend_id;
+  BackendClass backend_class = BackendClass::Unknown;
+  std::uint32_t argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
+  std::uint64_t artifact_formats = 0;
+};
 class BackendInstance;
 // A trusted, explicitly chosen backend library. No directory scanning,
 // implicit device selection or process-wide singleton.
@@ -16,6 +30,8 @@ public:
   ~BackendPlugin();
   BackendPlugin(const BackendPlugin&) = delete;
   BackendPlugin& operator=(const BackendPlugin&) = delete;
+  [[nodiscard]] const mf_backend_api_v1& api() const noexcept;
+  [[nodiscard]] std::optional<BackendPluginDescriptor> descriptor() const;
   [[nodiscard]] std::shared_ptr<BackendInstance> create(mf_backend_host_api_v1 host,
                                                         std::string& diagnostic);
 

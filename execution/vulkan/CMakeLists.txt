@@ -48,9 +48,24 @@ target_link_libraries(metaflux_execution_vulkan PRIVATE "${METAFLUX_VULKAN_LIBRA
 if(METAFLUX_VULKAN_BACKEND_SHARED)
   # The packaged shared backend stays within the glibc-2.31 generic artifact
   # policy: no private libstdc++/libgcc runtime dependency.
+  target_sources(metaflux_execution_vulkan PRIVATE src/plugin_c_api.cpp)
   target_link_options(metaflux_execution_vulkan PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 metaflux_configure_target(metaflux_execution_vulkan CXX)
+
+if(NOT METAFLUX_VULKAN_BACKEND_SHARED)
+  add_library(metaflux_execution_vulkan_plugin SHARED src/plugin_c_api.cpp)
+  set_target_properties(
+    metaflux_execution_vulkan_plugin
+    PROPERTIES OUTPUT_NAME "metaflux_backend_vulkan"
+  )
+  target_include_directories(metaflux_execution_vulkan_plugin PRIVATE src)
+  target_link_libraries(
+    metaflux_execution_vulkan_plugin
+    PRIVATE MetaFlux::ExecutionVulkan MetaFlux::BackendPluginApi "${METAFLUX_VULKAN_LIBRARY}"
+  )
+  metaflux_configure_target(metaflux_execution_vulkan_plugin CXX)
+endif()
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_executable(metaflux_vulkan_capability_test tests/capability_test.cpp)

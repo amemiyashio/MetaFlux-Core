@@ -122,12 +122,14 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
     TARGET metaflux_runtime_assembly
     AND TARGET metaflux_execution_passthrough_plugin
     AND TARGET metaflux_mock_cuda_driver
+    AND TARGET metaflux_execution_cpu_plugin
   )
     add_executable(metaflux_session_plugin_test architecture/session_plugin.cpp)
     add_dependencies(
       metaflux_session_plugin_test
       metaflux_execution_passthrough_plugin
       metaflux_mock_cuda_driver
+      metaflux_execution_cpu_plugin
     )
     target_link_libraries(
       metaflux_session_plugin_test
@@ -140,10 +142,41 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         metaflux_session_plugin_test
         $<TARGET_FILE:metaflux_execution_passthrough_plugin>
         $<TARGET_FILE:metaflux_mock_cuda_driver>
+        $<TARGET_FILE:metaflux_execution_cpu_plugin>
     )
     set_tests_properties(
       metaflux.architecture-integration.session-plugin
       PROPERTIES LABELS "architecture;backend;plugin"
+    )
+  endif()
+
+  if(
+    TARGET metaflux_runtime_assembly
+    AND TARGET metaflux_execution_amd_kfd_plugin
+    AND TARGET metaflux_execution_cpu_plugin
+    AND TARGET metaflux_compute_amd_rdna3_kernels
+  )
+    add_executable(metaflux_session_amd_plugin_test architecture/session_amd_plugin.cpp)
+    add_dependencies(
+      metaflux_session_amd_plugin_test
+      metaflux_execution_amd_kfd_plugin
+      metaflux_execution_cpu_plugin
+    )
+    target_link_libraries(
+      metaflux_session_amd_plugin_test
+      PRIVATE MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::ComputeAmdRdna3Kernels
+    )
+    metaflux_configure_target(metaflux_session_amd_plugin_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.session-amd-plugin
+      COMMAND
+        metaflux_session_amd_plugin_test
+        $<TARGET_FILE:metaflux_execution_amd_kfd_plugin>
+        $<TARGET_FILE:metaflux_execution_cpu_plugin>
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.session-amd-plugin
+      PROPERTIES LABELS "architecture;backend;plugin;amd"
     )
   endif()
 endif()

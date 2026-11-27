@@ -907,8 +907,16 @@ mf_gpu_passthrough_copy(mf_backend_instance_v1 instance, mf_backend_queue_v1 que
     return bind;
   }
 
-  auto dst_it = inst->memories.find(copy->destination);
-  auto src_it = inst->memories.find(copy->source);
+  const std::uint32_t known_copy_flags =
+      MF_BACKEND_COPY_FLAG_HOST_SOURCE | MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+  if ((copy->flags & ~known_copy_flags) != 0U || copy->flags == known_copy_flags) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const bool explicit_host_src = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_SOURCE) != 0U;
+  const bool explicit_host_dst = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_DESTINATION) != 0U;
+
+  auto dst_it = explicit_host_dst ? inst->memories.end() : inst->memories.find(copy->destination);
+  auto src_it = explicit_host_src ? inst->memories.end() : inst->memories.find(copy->source);
   const bool dst_is_dev = dst_it != inst->memories.end();
   const bool src_is_dev = src_it != inst->memories.end();
   if (!dst_is_dev && !src_is_dev) {
@@ -1147,11 +1155,24 @@ mf_backend_status_v1 mf_gpu_passthrough_unsupported_cancel(mf_backend_instance_v
 }
 
 const mf_backend_api_v1* mf_backend_get_api_v1(void) {
+  static const mf_backend_descriptor_ext_v1 descriptor = [] {
+    mf_backend_descriptor_ext_v1 ext = {};
+    ext.header.extension_id = MF_BACKEND_EXT_DESCRIPTOR_V1;
+    ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_descriptor_ext_v1));
+    ext.header.next = nullptr;
+    ext.backend_class = MF_BACKEND_CLASS_NATIVE_HARDWARE;
+    ext.argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
+    ext.artifact_formats = MF_BACKEND_ARTIFACT_PTX;
+    constexpr char kId[] = "nvidia-cuda";
+    std::memcpy(ext.backend_id, kId, sizeof(kId) - 1U);
+    return ext;
+  }();
   static const mf_backend_api_v1 api = [] {
     mf_backend_api_v1 table = {};
     table.header.abi_version = MF_BACKEND_ABI_VERSION_1;
     table.header.struct_size = sizeof(mf_backend_api_v1);
     table.header.capabilities = kCapabilities;
+    table.header.extensions = &descriptor;
     table.create_instance = &mf_gpu_passthrough_create_instance;
     table.destroy_instance = &mf_gpu_passthrough_destroy_instance;
     table.enumerate_devices = &mf_gpu_passthrough_enumerate_devices;
