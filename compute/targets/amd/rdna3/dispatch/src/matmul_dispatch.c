@@ -296,10 +296,12 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     mf_matmul_tls_state *tls = mf_matmul_tls();
 
     static _Thread_local uint64_t ffn_kgen;
-    static _Thread_local uint64_t k_ffn_64, k_ffn_32, k_ffn_16, k_red_f16, k_red_f32, k_cast;
-    static _Thread_local uint32_t lds_ffn_64, lds_ffn_32, lds_ffn_16;
+    static _Thread_local uint64_t k_ffn_128x64, k_ffn_64, k_ffn_32, k_ffn_16, k_red_f16, k_red_f32, k_cast;
+    static _Thread_local uint32_t lds_ffn_128x64, lds_ffn_64, lds_ffn_32, lds_ffn_16;
     if (ffn_kgen != generation) {
         ffn_kgen = generation;
+        k_ffn_128x64 = dev->get_kernel_object("gemm_wmma_w4a16_128x64_gate_up_swiglu_f16");
+        lds_ffn_128x64 = k_ffn_128x64 ? dev->get_kernel_group_segment_size("gemm_wmma_w4a16_128x64_gate_up_swiglu_f16") : 0U;
         k_ffn_64 = dev->get_kernel_object("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16");
         lds_ffn_64 = k_ffn_64 ? dev->get_kernel_group_segment_size("gemm_wmma_w4a16_64x128_gate_up_swiglu_f16") : 0U;
         k_ffn_32 = dev->get_kernel_object("gemm_wmma_w4a16_32x128_gate_up_swiglu_f16");
@@ -329,15 +331,18 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
     static int ffn_wmma64_max_m = -1;
     if (ffn_wmma64_max_m < 0) {
         const char *em = getenv("MF_METAFLUX_FFN_WMMA64_MAX_M");
-        ffn_wmma64_max_m = em ? atoi(em) : 128;
+        ffn_wmma64_max_m = em ? atoi(em) : 512;
     }
-    const bool use_wmma64 = out_f16 && m > 32U && m <= (uint32_t)ffn_wmma64_max_m && k_ffn_64 != 0ULL;
-    const bool use_wmma32 = out_f16 && !use_wmma64 &&
+    const bool use_wmma128x64 = out_f16 && m > 64U && m <= (uint32_t)ffn_wmma64_max_m &&
+                                (n % 64U) == 0U && k_ffn_128x64 != 0ULL;
+    const bool use_wmma64 = out_f16 && !use_wmma128x64 &&
+                            m > 32U && m <= (uint32_t)ffn_wmma64_max_m && k_ffn_64 != 0ULL;
+    const bool use_wmma32 = out_f16 && !use_wmma128x64 && !use_wmma64 &&
                             m > 16U && m <= 32U && (n / 128U) >= 48U && k_ffn_32 != 0ULL;
-    const bool use_wmma16 = out_f16 && !use_wmma64 && !use_wmma32 &&
+    const bool use_wmma16 = out_f16 && !use_wmma128x64 && !use_wmma64 && !use_wmma32 &&
                             m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m <= 32U &&
                             (n / 128U) >= 48U && k_ffn_16 != 0ULL;
-    if (use_wmma64 || use_wmma32 || use_wmma16) {
+    if (use_wmma128x64 || use_wmma64 || use_wmma32 || use_wmma16) {
         if ((!reuse && (!k_cast || !mf_matmul_ensure_scratch(&tls->a_cpu, &tls->a_va, &tls->a_capacity, activation_bytes))) ||
             !mf_matmul_ensure_scratch(&tls->a_alt_cpu, &tls->a_alt_va, &tls->a_alt_capacity, out_f16_bytes)) {
             return false;
@@ -355,11 +360,14 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
                 uint32_t m, n, k, group;
             } fargs = {tls->a_alt_va, tls->a_va, wg->packed_va, wg->scales_va, wu->packed_va, wu->scales_va,
                        m, n, k, MF_W_GROUP_SIZE};
-            const uint32_t gx = (n / 128U) * 256U;
-            const uint32_t gy = use_wmma64 ? ((m + 63U) / 64U)
-                              : (use_wmma32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
-            const uint64_t fk = use_wmma64 ? k_ffn_64 : (use_wmma32 ? k_ffn_32 : k_ffn_16);
-            const uint32_t flds = use_wmma64 ? lds_ffn_64 : (use_wmma32 ? lds_ffn_32 : lds_ffn_16);
+            const uint32_t tile_n = use_wmma128x64 ? 64U : 128U;
+            const uint32_t tile_m = use_wmma128x64 ? 128U : (use_wmma64 ? 64U : (use_wmma32 ? 32U : 16U));
+            const uint64_t fk = use_wmma128x64 ? k_ffn_128x64
+                              : (use_wmma64 ? k_ffn_64 : (use_wmma32 ? k_ffn_32 : k_ffn_16));
+            const uint32_t flds = use_wmma128x64 ? lds_ffn_128x64
+                                : (use_wmma64 ? lds_ffn_64 : (use_wmma32 ? lds_ffn_32 : lds_ffn_16));
+            const uint32_t gx = (n / tile_n) * 256U;
+            const uint32_t gy = (m + tile_m - 1U) / tile_m;
             ok = mf_queue_enqueue_flags(fk, &fargs, sizeof(fargs),
                                         gx, gy, 1U, 256U, 1U, 1U, flds, inter_flags);
         }
@@ -484,7 +492,7 @@ bool mf_compute_matmul_residual_norm(const mf_compute_matmul_residual_norm_reque
     const uint32_t k = weight->k, n = weight->n, m = req->request.m;
     const bool out_f16 = req->output_f16 != 0U;
     if (!k || k % 256U || !n || n % MF_W_ROW_TILE || n > 4096U || (n & 3U) != 0U ||
-        m > 64U || m > (UINT32_MAX - 1023U) / k ||
+        (m > 64U && (m > 128U || k < 8192U)) || m > (UINT32_MAX - 1023U) / k ||
         !weight->packed_va || !weight->scales_va || (!out_f16 && !req->norm_out)) return false;
     if (((req->residual_in | req->residual_out | req->gamma | (out_f16 ? 0ULL : req->norm_out)) & 15ULL) != 0ULL)
         return false;
