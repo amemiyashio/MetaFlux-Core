@@ -1,5 +1,5 @@
 #include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "kfd_driver_bridge.h"
+#include "metaflux/compute/amd/rdna3/device_ops.h"
 #include "metaflux_queue.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -7,10 +7,10 @@
 
 void mf_compute_release_affine(mf_compute_affine_weight *w) {
     if (!w) return;
-    if (w->generation==mf_kfd_bridge_generation()) {
-        if (w->packed_host) mf_kfd_bridge_free(w->packed_host,w->packed_bytes);
-        if (w->scales_host) mf_kfd_bridge_free(w->scales_host,w->group_bytes);
-        if (w->offsets_host) mf_kfd_bridge_free(w->offsets_host,w->offset_bytes ? w->offset_bytes : w->group_bytes);
+    if (w->generation==mf_rdna3_get_device_ops()->generation()) {
+        if (w->packed_host) mf_rdna3_get_device_ops()->free(w->packed_host,w->packed_bytes);
+        if (w->scales_host) mf_rdna3_get_device_ops()->free(w->scales_host,w->group_bytes);
+        if (w->offsets_host) mf_rdna3_get_device_ops()->free(w->offsets_host,w->offset_bytes ? w->offset_bytes : w->group_bytes);
     }
     memset(w,0,sizeof(*w));
 }
@@ -229,13 +229,13 @@ bool mf_compute_pack_affine(const void *src,size_t stride,uint32_t k,uint32_t n,
         bool offsets,mf_compute_decode_affine_row decode,mf_compute_affine_weight *w) {
     if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
     memset(w,0,sizeof(*w));
-    w->generation=mf_kfd_bridge_generation();
+    w->generation=mf_rdna3_get_device_ops()->generation();
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)k*n; w->group_bytes=(size_t)(k/16)*n*sizeof(float);
     w->offset_bytes=offsets ? w->group_bytes : 0;
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        (offsets && mf_rdna3_get_device_ops()->alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I8,src,stride,k,n,offsets,decode,NULL,w)) {
@@ -248,14 +248,14 @@ bool mf_compute_pack_affine_u4(const void *src,size_t stride,uint32_t k,uint32_t
         bool offsets,mf_compute_decode_affine_row decode,mf_compute_affine_weight *w) {
     if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
     memset(w,0,sizeof(*w));
-    w->generation=mf_kfd_bridge_generation();
+    w->generation=mf_rdna3_get_device_ops()->generation();
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/8)*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/32)*n*sizeof(float);
     w->offset_bytes=offsets ? w->group_bytes : 0;
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        (offsets && mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        (offsets && mf_rdna3_get_device_ops()->alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va))) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_U4,src,stride,k,n,offsets,decode,NULL,w)) {
@@ -268,12 +268,12 @@ bool mf_compute_pack_affine_i6(const void *src,size_t stride,uint32_t k,uint32_t
         mf_compute_decode_affine_row decode,mf_compute_affine_weight *w) {
     if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
     memset(w,0,sizeof(*w));
-    w->generation=mf_kfd_bridge_generation();
+    w->generation=mf_rdna3_get_device_ops()->generation();
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/16)*n*sizeof(float);
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va)) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va)) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I6,src,stride,k,n,false,decode,NULL,w)) {
@@ -286,14 +286,14 @@ bool mf_compute_pack_affine_i6_block256(const void *src,size_t stride,uint32_t k
         mf_compute_decode_i6_block256_row decode,mf_compute_affine_weight *w) {
     if (!src || !w || !decode || !k || k%256 || !n || n%4 || n>262144) return false;
     memset(w,0,sizeof(*w));
-    w->generation=mf_kfd_bridge_generation();
+    w->generation=mf_rdna3_get_device_ops()->generation();
     if (!w->generation) return false;
     w->k=k; w->n=n; w->packed_bytes=(size_t)(k/16)*3U*n*sizeof(uint32_t);
     w->group_bytes=(size_t)(k/16)*n;
     w->offset_bytes=(size_t)(k/256)*n*sizeof(uint16_t);
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
-        mf_kfd_bridge_alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va)) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes,&w->packed_host,&w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes,&w->scales_host,&w->scales_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->offset_bytes,&w->offsets_host,&w->offsets_va)) {
         mf_compute_release_affine(w); return false;
     }
     if (!mf_run_affine_pack(MF_APACK_I6_BLOCK256,src,stride,k,n,true,NULL,decode,w)) {
@@ -317,9 +317,9 @@ bool mf_compute_pack_affine_u4_gpu(uint64_t src_va, size_t stride, uint32_t k, u
         return false;
     }
     if (stride < (size_t)(k / 256U) * 144U) return false;
-    const uint64_t gen = mf_kfd_bridge_generation();
+    const uint64_t gen = mf_rdna3_get_device_ops()->generation();
     if (!gen) return false;
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("pack_q4k_to_affine_u4");
+    const uint64_t kernel = mf_rdna3_get_device_ops()->get_kernel_object("pack_q4k_to_affine_u4");
     if (!kernel) return false;
     memset(w, 0, sizeof(*w));
     w->generation = gen;
@@ -327,9 +327,9 @@ bool mf_compute_pack_affine_u4_gpu(uint64_t src_va, size_t stride, uint32_t k, u
     w->packed_bytes = (size_t)(k / 8U) * n * sizeof(uint32_t);
     w->group_bytes = (size_t)(k / 32U) * n * sizeof(float);
     w->offset_bytes = w->group_bytes;
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
-        mf_kfd_bridge_alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
         mf_compute_release_affine(w);
         return false;
     }
@@ -357,9 +357,9 @@ bool mf_compute_pack_affine_i6_block256_gpu(uint64_t src_va, size_t stride, uint
         return false;
     }
     if (stride < (size_t)(k / 256U) * 210U) return false;
-    const uint64_t gen = mf_kfd_bridge_generation();
+    const uint64_t gen = mf_rdna3_get_device_ops()->generation();
     if (!gen) return false;
-    const uint64_t kernel = mf_kfd_bridge_get_kernel_object("pack_q6k_to_affine_i6b");
+    const uint64_t kernel = mf_rdna3_get_device_ops()->get_kernel_object("pack_q6k_to_affine_i6b");
     if (!kernel) return false;
     memset(w, 0, sizeof(*w));
     w->generation = gen;
@@ -367,9 +367,9 @@ bool mf_compute_pack_affine_i6_block256_gpu(uint64_t src_va, size_t stride, uint
     w->packed_bytes = (size_t)(k / 16U) * 3U * n * sizeof(uint32_t);
     w->group_bytes = (size_t)(k / 16U) * n;
     w->offset_bytes = (size_t)(k / 256U) * n * sizeof(uint16_t);
-    if (mf_kfd_bridge_alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
-        mf_kfd_bridge_alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
-        mf_kfd_bridge_alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
+    if (mf_rdna3_get_device_ops()->alloc_raw(w->packed_bytes, &w->packed_host, &w->packed_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->group_bytes, &w->scales_host, &w->scales_va) ||
+        mf_rdna3_get_device_ops()->alloc_raw(w->offset_bytes, &w->offsets_host, &w->offsets_va)) {
         mf_compute_release_affine(w);
         return false;
     }
@@ -397,8 +397,8 @@ static _Thread_local void *partial_host,*output_host;
 static _Thread_local size_t partial_capacity,output_capacity;
 static bool reserve(void **host,uint64_t *va,size_t *capacity,size_t bytes) {
     if (*host && *capacity>=bytes) return true;
-    if (*host) { if (!mf_queue_flush()) return false; mf_kfd_bridge_free(*host,*capacity); *host=NULL; *capacity=0; }
-    if (mf_kfd_bridge_alloc(bytes,host,va)) return false;
+    if (*host) { if (!mf_queue_flush()) return false; mf_rdna3_get_device_ops()->free(*host,*capacity); *host=NULL; *capacity=0; }
+    if (mf_rdna3_get_device_ops()->alloc(bytes,host,va)) return false;
     *capacity=bytes;return true;
 }
 mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gemm_descriptor_t *d) {
@@ -429,11 +429,11 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
     const size_t group_bytes = is_i6b ? (size_t)(k/16)*n : (size_t)(k/(is_u4 ? 32U : 16U))*n*4U;
     const size_t zero_bytes = is_i6b ? (size_t)(k/256)*n*sizeof(uint16_t) : group_bytes;
     void *destination=NULL,*checked=NULL;
-    if (mf_kfd_bridge_resolve_host(ctx->generation,d->d.device_address,(size_t)m*n*4,&destination) ||
-        mf_kfd_bridge_resolve_host(ctx->generation,d->a.device_address,(size_t)m*k*4,&checked) ||
-        mf_kfd_bridge_resolve_host(ctx->generation,d->b.device_address,weight_bytes,&checked) ||
-        mf_kfd_bridge_resolve_host(ctx->generation,d->quant_scale_address,group_bytes,&checked) ||
-        (d->quant_zero_address && mf_kfd_bridge_resolve_host(ctx->generation,d->quant_zero_address,zero_bytes,&checked)))
+    if (mf_rdna3_get_device_ops()->resolve_host(ctx->generation,d->d.device_address,(size_t)m*n*4,&destination) ||
+        mf_rdna3_get_device_ops()->resolve_host(ctx->generation,d->a.device_address,(size_t)m*k*4,&checked) ||
+        mf_rdna3_get_device_ops()->resolve_host(ctx->generation,d->b.device_address,weight_bytes,&checked) ||
+        mf_rdna3_get_device_ops()->resolve_host(ctx->generation,d->quant_scale_address,group_bytes,&checked) ||
+        (d->quant_zero_address && mf_rdna3_get_device_ops()->resolve_host(ctx->generation,d->quant_zero_address,zero_bytes,&checked)))
         return MF_BACKEND_INVALID_ARGUMENT;
     const bool graph_async = mf_queue_is_graph_async();
     if (!graph_async && !mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
@@ -523,7 +523,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         } else if (rows8) name = "gemm_affine_i8_f32_m8";
     }
     const uint32_t col_groups = affine_wmma ? (n / 128U) : ((n / col_step + 255U) / 256U);
-    const uint32_t cu = mf_kfd_bridge_cu_count();
+    const uint32_t cu = mf_rdna3_get_device_ops()->cu_count();
     uint32_t split = n < 8192U ? 8U : (n < 32768U ? 4U : 1U);
     if (m >= 8U && col_groups * row_groups >= cu * 4U) {
         split = 1U;
@@ -560,9 +560,9 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
         }
     }
     if (!kernel) {
-        kernel = mf_kfd_bridge_get_kernel_object(name);
+        kernel = mf_rdna3_get_device_ops()->get_kernel_object(name);
         if (kernel) {
-            kernel_lds = mf_kfd_bridge_get_kernel_group_segment_size(name);
+            kernel_lds = mf_rdna3_get_device_ops()->get_kernel_group_segment_size(name);
             if (kcache_count < 32U) {
                 kcache[kcache_count].name = name;
                 kcache[kcache_count].obj = kernel;
@@ -571,7 +571,7 @@ mf_backend_status_v1 mf_compute_affine_gemm(mf_compute_context *ctx,const mf_gem
             }
         }
     }
-    if (!reduce_cached) reduce_cached = mf_kfd_bridge_get_kernel_object("affine_reduce_f4");
+    if (!reduce_cached) reduce_cached = mf_rdna3_get_device_ops()->get_kernel_object("affine_reduce_f4");
     const uint64_t reduce = reduce_cached;
     if (!kernel || !reduce ||
         (!direct_out && !reserve(&output_host,&output_va,&output_capacity,(size_t)m*n*4)) ||

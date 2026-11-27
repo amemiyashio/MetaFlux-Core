@@ -758,6 +758,148 @@ static bool sampling_and_get_rows_parity(ggml_backend_t backend, ggml_backend_bu
     return ok;
 }
 
+static bool argsort_case_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+                                int cols, int rows, enum ggml_sort_order order, const char * label) {
+    struct ggml_init_params params = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true };
+    struct ggml_context * ctx = ggml_init(params);
+    if (!ctx) return false;
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, rows);
+    struct ggml_tensor * out = ggml_argsort(ctx, a, order);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer || !ggml_backend_supports_op(backend, out)) {
+        printf("backend_parity: argsort (%s) UNSUPPORTED\n", label);
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        return false;
+    }
+    float * host = (float *) malloc((size_t) cols * (size_t) rows * sizeof(float));
+    int32_t * got = (int32_t *) malloc((size_t) cols * (size_t) rows * sizeof(int32_t));
+    int32_t * want = (int32_t *) malloc((size_t) cols * (size_t) rows * sizeof(int32_t));
+    bool ok = host && got && want;
+    if (ok) {
+        for (int r = 0; r < rows; ++r) {
+            float * row = host + (size_t) r * (size_t) cols;
+            for (int c = 0; c < cols; ++c) {
+                if (r == 0) {
+                    row[c] = 4.0f * sinf(0.17f * (float) c) - 1.5f * cosf(0.07f * (float) c);
+                } else if (r == 1) {
+                    /* Heavy ties across lanes and waves. */
+                    row[c] = (float) ((c * 7) % 11) - 5.0f;
+                } else if (r == 2) {
+                    /* All equal values -> strictly ascending indices 0..cols-1. */
+                    row[c] = 1.25f;
+                } else {
+                    /* Extremes + negative numbers + sign-zero boundary. */
+                    row[c] = (c == 0) ? -INFINITY : (c == cols - 1) ? INFINITY : ((c & 1) ? -0.0f : 0.0f) - (float) (c % 13);
+                }
+            }
+            /* Deterministic O(cols^2) insertion/selection sort for exact reference with ascending-index tie-break. */
+            int32_t * wrow = want + (size_t) r * (size_t) cols;
+            for (int c = 0; c < cols; ++c) wrow[c] = c;
+            for (int i = 1; i < cols; ++i) {
+                int32_t key = wrow[i];
+                float kv = row[key];
+                int j = i - 1;
+                while (j >= 0) {
+                    int32_t prev = wrow[j];
+                    float pv = row[prev];
+                    const bool swap = (order == GGML_SORT_ORDER_DESC)
+                                      ? (pv < kv || (pv == kv && prev > key))
+                                      : (pv > kv || (pv == kv && prev > key));
+                    if (!swap) break;
+                    wrow[j + 1] = prev;
+                    --j;
+                }
+                wrow[j + 1] = key;
+            }
+        }
+        ggml_backend_tensor_set(a, host, 0, (size_t) cols * (size_t) rows * sizeof(float));
+        ok = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        if (ok) {
+            ggml_backend_tensor_get(out, got, 0, (size_t) cols * (size_t) rows * sizeof(int32_t));
+            for (int r = 0; ok && r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const int idx = r * cols + c;
+                    if (got[idx] != want[idx]) {
+                        fprintf(stderr, "backend_parity: argsort (%s) mismatch r=%d c=%d got=%d (%.6g) want=%d (%.6g)\n",
+                                label, r, c, got[idx], (got[idx] >= 0 && got[idx] < cols) ? (double) host[r * cols + got[idx]] : 0.0,
+                                want[idx], (double) host[r * cols + want[idx]]);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    printf("backend_parity: argsort (%s, rows=%d cols=%d) %s\n", label, rows, cols, ok ? "PASS" : "FAIL");
+    free(host); free(got); free(want);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
+static bool async_graph_and_tensor_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
+                                          ggml_backend_buffer_type_t buft) {
+    struct ggml_backend_dev_props props;
+    memset(&props, 0, sizeof(props));
+    ggml_backend_dev_get_props(dev, &props);
+    const char * env_async = getenv("MF_METAFLUX_ASYNC_BACKEND");
+    const bool expect_async = !(env_async && env_async[0] == '0');
+    if (props.caps.async != expect_async) {
+        fprintf(stderr, "backend_parity: async capability mismatch (got=%d want=%d)\n",
+                (int) props.caps.async, (int) expect_async);
+        return false;
+    }
+
+    const int n = 1024;
+    struct ggml_init_params params = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true };
+    struct ggml_context * ctx = ggml_init(params);
+    if (!ctx) return false;
+    struct ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    struct ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    struct ggml_tensor * sum = ggml_add(ctx, a, b);
+    struct ggml_tensor * prod = ggml_mul(ctx, sum, b);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, prod);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    bool ok = (buffer != NULL);
+    float * ha = (float *) malloc((size_t) n * sizeof(float));
+    float * hb = (float *) malloc((size_t) n * sizeof(float));
+    float * out = (float *) malloc((size_t) n * sizeof(float));
+    if (ok && ha && hb && out) {
+        /* Back-to-back async compute + host-overwrite + async read + synchronize. */
+        for (int iter = 0; ok && iter < 4; ++iter) {
+            for (int i = 0; i < n; ++i) {
+                ha[i] = (float) (iter + 1) * 0.25f + 0.01f * (float) (i & 31);
+                hb[i] = 1.5f - 0.03f * (float) ((i + iter) & 15);
+            }
+            ggml_backend_tensor_set_async(backend, a, ha, 0, (size_t) n * sizeof(float));
+            ggml_backend_tensor_set_async(backend, b, hb, 0, (size_t) n * sizeof(float));
+            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+            ggml_backend_tensor_get_async(backend, prod, out, 0, (size_t) n * sizeof(float));
+            ggml_backend_synchronize(backend);
+            for (int i = 0; i < n; ++i) {
+                const float want = (ha[i] + hb[i]) * hb[i];
+                if (!isfinite(out[i]) || fabsf(out[i] - want) > 1e-4f) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    printf("backend_parity: async graph+tensor+synchronize (async_cap=%d) %s\n",
+           (int) props.caps.async, ok ? "PASS" : "FAIL");
+    free(ha); free(hb); free(out);
+    if (buffer) ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -897,6 +1039,11 @@ int main(int argc, char ** argv) {
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_F16, 48, 2048, "f16-multislot-disjoint") &&
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 48, 2048, "q4_0-multislot-disjoint") &&
                    argmax_parity(backend, buft) &&
+                   argsort_case_parity(backend, buft, 40, 4, GGML_SORT_ORDER_DESC, "desc-40") &&
+                   argsort_case_parity(backend, buft, 40, 4, GGML_SORT_ORDER_ASC, "asc-40") &&
+                   argsort_case_parity(backend, buft, 257, 4, GGML_SORT_ORDER_DESC, "desc-257") &&
+                   argsort_case_parity(backend, buft, 1500, 4, GGML_SORT_ORDER_ASC, "asc-1500") &&
+                   async_graph_and_tensor_parity(backend, dev, buft) &&
                    sampling_and_get_rows_parity(backend, buft) &&
                    large_transfer_parity(buft) &&
                    empty_graph_parity(backend, buft);

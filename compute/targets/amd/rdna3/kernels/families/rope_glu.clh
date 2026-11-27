@@ -1,0 +1,276 @@
+// Gated linear unit, two-source form: dst = silu(a) * b over contiguous rows.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void glu_silu_mul_f32(
+    __global float *c,
+    __global const float *a,
+    __global const float *b,
+    uint n) {
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15UL) == 0UL) && (((ulong)b & 15UL) == 0UL) && (((ulong)c & 15UL) == 0UL)) {
+        const float4 x = *(__global const float4 *)(a + gid);
+        const float4 y = *(__global const float4 *)(b + gid);
+        const float4 r = (float4)(
+            (x.x / (1.0f + exp(-x.x))) * y.x,
+            (x.y / (1.0f + exp(-x.y))) * y.y,
+            (x.z / (1.0f + exp(-x.z))) * y.z,
+            (x.w / (1.0f + exp(-x.w))) * y.w);
+        *(__global float4 *)(c + gid) = r;
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            float x = a[i];
+            c[i] = (x / (1.0f + exp(-x))) * b[i];
+        }
+    }
+}
+
+// Direct F16-output SwiGLU: bit-exact with glu_silu_mul_f32 + cast_f32_to_f16
+// while eliminating both the F32 intermediate write and F32 cast read-back.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void glu_silu_mul_f32_to_f16(
+    __global ushort *c_f16,
+    __global const float *a,
+    __global const float *b,
+    uint n) {
+    uint gid = (__builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x()) * 4U;
+    if (gid + 3U < n && (((ulong)a & 15UL) == 0UL) && (((ulong)b & 15UL) == 0UL) && (((ulong)c_f16 & 7UL) == 0UL)) {
+        const float4 x = *(__global const float4 *)(a + gid);
+        const float4 y = *(__global const float4 *)(b + gid);
+        const float4 r = (float4)(
+            (x.x / (1.0f + exp(-x.x))) * y.x,
+            (x.y / (1.0f + exp(-x.y))) * y.y,
+            (x.z / (1.0f + exp(-x.z))) * y.z,
+            (x.w / (1.0f + exp(-x.w))) * y.w);
+        *(__global ushort4 *)(c_f16 + gid) = (ushort4)(
+            as_ushort((_Float16)r.x), as_ushort((_Float16)r.y),
+            as_ushort((_Float16)r.z), as_ushort((_Float16)r.w));
+    } else {
+        for (uint i = gid; i < n && i < gid + 4U; ++i) {
+            float x = a[i];
+            c_f16[i] = as_ushort((_Float16)((x / (1.0f + exp(-x))) * b[i]));
+        }
+    }
+}
+
+// Rotary position embedding in the halved-pair convention: element j rotates with
+// element j + n_dims/2 inside each head, and the cosine and sine table is indexed
+// by the token, so every head of one token shares it. One workitem handles one
+// (row, pair); a pair is fully read before either element is written, so an
+// in-place rotation is safe.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_neox_f32(
+    __global float *dst,
+    __global const float *src,
+    __global const float *table,
+    uint rows,
+    uint n_head,
+    uint head_dim,
+    uint n_dims) {
+    uint gid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    uint pairs = n_dims / 2U;
+    if (pairs == 0U || gid >= rows * pairs) return;
+
+    uint row = gid / pairs;
+    uint j = gid % pairs;
+    uint token = row / n_head;
+
+    __global const float *row_in = src + (ulong)row * (ulong)head_dim;
+    __global float *row_out = dst + (ulong)row * (ulong)head_dim;
+    __global const float *entry = table + (ulong)token * (ulong)n_dims + (ulong)(2U * j);
+
+    float x0 = row_in[j];
+    float x1 = row_in[j + pairs];
+    float cos_theta = entry[0];
+    float sin_theta = entry[1];
+
+    row_out[j] = x0 * cos_theta - x1 * sin_theta;
+    row_out[j + pairs] = x0 * sin_theta + x1 * cos_theta;
+}
+
+// Division-free 3D RoPE: grid (pairs_padded, n_head, n_tokens), 1 thread per (pair, head, token).
+__kernel __attribute__((amdgpu_flat_work_group_size(64, 64)))
+void rope_neox_f32_3d(
+    __global float *dst,
+    __global const float *src,
+    __global const float *table,
+    uint n_tokens,
+    uint n_head,
+    uint head_dim,
+    uint n_dims) {
+    const uint pairs = n_dims >> 1;
+    const uint j = __builtin_amdgcn_workgroup_id_x() * 64U + __builtin_amdgcn_workitem_id_x();
+    const uint head = __builtin_amdgcn_workgroup_id_y();
+    const uint token = __builtin_amdgcn_workgroup_id_z();
+    if (j >= pairs || head >= n_head || token >= n_tokens) return;
+    const ulong row = (ulong)token * (ulong)n_head + (ulong)head;
+    __global const float *row_in = src + row * (ulong)head_dim;
+    __global float *row_out = dst + row * (ulong)head_dim;
+    const float2 cs = vload2(0, table + (ulong)token * (ulong)n_dims + (ulong)(j << 1));
+    const float x0 = row_in[j];
+    const float x1 = row_in[j + pairs];
+    row_out[j] = x0 * cs.x - x1 * cs.y;
+    row_out[j + pairs] = x0 * cs.y + x1 * cs.x;
+}
+
+// Fused 3D NeoX RoPE + direct F16 KV-cache scatter (bit-exact with rope_neox_f32_3d + kv_set_rows_f32_f16).
+__kernel __attribute__((amdgpu_flat_work_group_size(64, 64)))
+void rope_neox_f32_to_kv_f16(
+    __global uchar *dst_kv,
+    __global const float *src,
+    __global const float *table,
+    __global const long *indices,
+    uint n_tokens,
+    uint n_head,
+    uint head_dim,
+    uint n_dims,
+    uint dst_rows,
+    uint pad,
+    ulong dst_stride) {
+    (void)pad;
+    const uint pairs = n_dims >> 1;
+    const uint j = __builtin_amdgcn_workgroup_id_x() * 64U + __builtin_amdgcn_workitem_id_x();
+    const uint head = __builtin_amdgcn_workgroup_id_y();
+    const uint token = __builtin_amdgcn_workgroup_id_z();
+    if (j >= pairs || head >= n_head || token >= n_tokens) return;
+    const long target = indices[token];
+    if (target < 0 || (ulong)target >= dst_rows) return;
+    const ulong row = (ulong)token * (ulong)n_head + (ulong)head;
+    __global const float *row_in = src + row * (ulong)head_dim;
+    __global ushort *row_out = (__global ushort *)(dst_kv + (size_t)target * dst_stride) + (ulong)head * (ulong)head_dim;
+    const float2 cs = vload2(0, table + (ulong)token * (ulong)n_dims + (ulong)(j << 1));
+    const float x0 = row_in[j];
+    const float x1 = row_in[j + pairs];
+    row_out[j] = as_ushort((_Float16)(x0 * cs.x - x1 * cs.y));
+    row_out[j + pairs] = as_ushort((_Float16)(x0 * cs.y + x1 * cs.x));
+}
+
+// Fused 3D NeoX RoPE + direct Q8_0 KV-cache scatter (head_dim % 64 == 0).
+// One Wave32 computes one 32-element pair-group -> two complete Q8_0 blocks with pure-VALU DPP max.
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 32)))
+void rope_neox_f32_to_kv_q8_0(
+    __global uchar *dst_kv,
+    __global const float *src,
+    __global const float *table,
+    __global const long *indices,
+    uint n_tokens,
+    uint n_head,
+    uint head_dim,
+    uint n_dims,
+    uint dst_rows,
+    uint pad,
+    ulong dst_stride) {
+    (void)pad;
+    const uint pairs = n_dims >> 1;
+    const uint blk_lo = __builtin_amdgcn_workgroup_id_x();
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint j = blk_lo * 32U + lane;
+    const uint head = __builtin_amdgcn_workgroup_id_y();
+    const uint token = __builtin_amdgcn_workgroup_id_z();
+    if (j >= pairs || head >= n_head || token >= n_tokens) return;
+    const long target = indices[token];
+    if (target < 0 || (ulong)target >= dst_rows) return;
+
+    const ulong row = (ulong)token * (ulong)n_head + (ulong)head;
+    __global const float *row_in = src + row * (ulong)head_dim;
+    const float2 cs = vload2(0, table + (ulong)token * (ulong)n_dims + (ulong)(j << 1));
+    const float x0 = row_in[j];
+    const float x1 = row_in[j + pairs];
+    const float y0 = x0 * cs.x - x1 * cs.y;
+    const float y1 = x0 * cs.y + x1 * cs.x;
+
+    const float amax0 = mf_wave_max_f32(fabs(y0));
+    const float d0 = amax0 / 127.0f;
+    const float id0 = (d0 != 0.0f) ? (1.0f / d0) : 0.0f;
+    const int q0 = clamp((int)round(y0 * id0), -127, 127);
+
+    const float amax1 = mf_wave_max_f32(fabs(y1));
+    const float d1 = amax1 / 127.0f;
+    const float id1 = (d1 != 0.0f) ? (1.0f / d1) : 0.0f;
+    const int q1 = clamp((int)round(y1 * id1), -127, 127);
+
+    const uint head_blocks = head_dim >> 5;
+    const uint blk_hi = blk_lo + (pairs >> 5);
+    __global uchar *head_dst = dst_kv + (size_t)target * dst_stride + (size_t)head * (size_t)head_blocks * 34U;
+    __global uchar *b0 = head_dst + (size_t)blk_lo * 34U;
+    __global uchar *b1 = head_dst + (size_t)blk_hi * 34U;
+    if (lane == 0U) {
+        *(__global ushort *)b0 = as_ushort((_Float16)d0);
+        *(__global ushort *)b1 = as_ushort((_Float16)d1);
+    }
+    ((__global signed char *)(b0 + 2U))[lane] = (signed char)q0;
+    ((__global signed char *)(b1 + 2U))[lane] = (signed char)q1;
+}
+
+// Fused 3D NeoX RoPE + direct Q4_0 KV-cache scatter (head_dim % 64 == 0).
+// Matches ggml quantize_row_q4_0_ref sign-preserving d = max_v / -8 and packed nibbles.
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 32)))
+void rope_neox_f32_to_kv_q4_0(
+    __global uchar *dst_kv,
+    __global const float *src,
+    __global const float *table,
+    __global const long *indices,
+    uint n_tokens,
+    uint n_head,
+    uint head_dim,
+    uint n_dims,
+    uint dst_rows,
+    uint pad,
+    ulong dst_stride) {
+    (void)pad;
+    const uint pairs = n_dims >> 1;
+    const uint blk_lo = __builtin_amdgcn_workgroup_id_x();
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint j = blk_lo * 32U + lane;
+    const uint head = __builtin_amdgcn_workgroup_id_y();
+    const uint token = __builtin_amdgcn_workgroup_id_z();
+    if (j >= pairs || head >= n_head || token >= n_tokens) return;
+    const long target = indices[token];
+    if (target < 0 || (ulong)target >= dst_rows) return;
+
+    const ulong row = (ulong)token * (ulong)n_head + (ulong)head;
+    __global const float *row_in = src + row * (ulong)head_dim;
+    const float2 cs = vload2(0, table + (ulong)token * (ulong)n_dims + (ulong)(j << 1));
+    const float x0 = row_in[j];
+    const float x1 = row_in[j + pairs];
+    const float y0 = x0 * cs.x - x1 * cs.y;
+    const float y1 = x0 * cs.y + x1 * cs.x;
+
+    const float ay0 = fabs(y0);
+    const float amax0 = mf_wave_max_f32(ay0);
+    const uint w0 = (uint)ctz(__builtin_amdgcn_ballot_w32(ay0 == amax0));
+    const float mv0 = as_float(__builtin_amdgcn_ds_bpermute(w0 << 2, as_int(y0)));
+    const float d0 = mv0 * (-0.125f);
+    const float id0 = (d0 != 0.0f) ? (1.0f / d0) : 0.0f;
+    const uint xi0 = (uint)clamp((int)(y0 * id0 + 8.5f), 0, 15);
+    const uint hi0 = __builtin_amdgcn_permlanex16(xi0, xi0, 0x76543210U, 0xFEDCBA98U, false, false);
+
+    const float ay1 = fabs(y1);
+    const float amax1 = mf_wave_max_f32(ay1);
+    const uint w1 = (uint)ctz(__builtin_amdgcn_ballot_w32(ay1 == amax1));
+    const float mv1 = as_float(__builtin_amdgcn_ds_bpermute(w1 << 2, as_int(y1)));
+    const float d1 = mv1 * (-0.125f);
+    const float id1 = (d1 != 0.0f) ? (1.0f / d1) : 0.0f;
+    const uint xi1 = (uint)clamp((int)(y1 * id1 + 8.5f), 0, 15);
+    const uint hi1 = __builtin_amdgcn_permlanex16(xi1, xi1, 0x76543210U, 0xFEDCBA98U, false, false);
+
+    const uint head_blocks = head_dim >> 5;
+    const uint blk_hi = blk_lo + (pairs >> 5);
+    __global uchar *head_dst = dst_kv + (size_t)target * dst_stride + (size_t)head * (size_t)head_blocks * 18U;
+    __global uchar *b0 = head_dst + (size_t)blk_lo * 18U;
+    __global uchar *b1 = head_dst + (size_t)blk_hi * 18U;
+    if (lane == 0U) {
+        *(__global ushort *)b0 = as_ushort((_Float16)d0);
+        *(__global ushort *)b1 = as_ushort((_Float16)d1);
+    }
+    if (lane < 16U) {
+        b0[2U + lane] = (uchar)(xi0 | (hi0 << 4U));
+        b1[2U + lane] = (uchar)(xi1 | (hi1 << 4U));
+    }
+}
+
+// Flash attention for grouped-query heads with its own softmax accumulator. One
+// workgroup handles one (query token, query head): the score pass computes each
+// key's dot product once and keeps the scores in local memory, the maximum and
+// the sum are reduced across the workgroup, and the value pass then walks the
+// keys once per output element. A key the mask marks as excluded scores minus
+// infinity and therefore contributes nothing. Values from the f16 cache accumulate
+// in f32, matching the precision accepted by the backend contract.

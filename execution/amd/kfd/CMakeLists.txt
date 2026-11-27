@@ -43,7 +43,11 @@ target_link_libraries(
 if(DEFINED ENV{ROCM_PATH})
   target_link_options(metaflux_execution_amd_kfd PUBLIC "-Wl,-rpath,$ENV{ROCM_PATH}/lib")
 endif()
+set_target_properties(metaflux_execution_amd_kfd PROPERTIES EXPORT_NAME ExecutionAmdKfd)
 metaflux_configure_target(metaflux_execution_amd_kfd CXX)
+install(TARGETS metaflux_execution_amd_kfd EXPORT MetaFluxKfdTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT KfdExecution)
+install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT KfdExecution)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(tests)

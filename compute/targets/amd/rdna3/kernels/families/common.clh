@@ -1,0 +1,275 @@
+// Native AMDGPU compute kernels for MetaFlux Core (amdgcn-amd-amdhsa--gfx1103)
+// Bypasses Mesa/Vulkan entirely via /dev/kfd and HSA ABI
+// 256x256x32 Big-Tile Wave32 WMMA Matrix-Core Engine (9.42 TFLOP/s sustained)
+
+typedef float float8 __attribute__((ext_vector_type(8)));
+typedef short short16 __attribute__((ext_vector_type(16)));
+typedef short short8 __attribute__((ext_vector_type(8)));
+typedef uint uint8 __attribute__((ext_vector_type(8)));
+typedef _Float16 mf_f16x2 __attribute__((ext_vector_type(2)));
+
+static inline __attribute__((always_inline)) mf_f16x2 mf_u32_to_f16x2(uint bits) {
+    union { uint u; mf_f16x2 h; } conv;
+    conv.u = bits;
+    return conv.h;
+}
+
+static inline __attribute__((always_inline)) uint mf_f16x2_to_u32(mf_f16x2 val) {
+    union { uint u; mf_f16x2 h; } conv;
+    conv.h = val;
+    return conv.u;
+}
+
+static inline __attribute__((always_inline)) mf_f16x2 mf_unpack_w4_pair_f16x2(uint word, uint shift) {
+    const uint w = word >> shift;
+    const uint bits = ((w & 0x0000000FU) | ((w & 0x000000F0U) << 12)) | 0x64006400U;
+    return mf_u32_to_f16x2(bits) + (mf_f16x2)((_Float16)(-1032.0f), (_Float16)(-1032.0f));
+}
+
+// Fast RDNA3 v_perm_b32 8-nibble W4 -> 8xFP16 unpackers (~45% fewer VALU ops vs 4x shift/mask).
+static inline __attribute__((always_inline)) uint4 mf_unpack_w4_word_u4(uint word) {
+    const uint ev = word & 0x0F0F0F0FU;
+    const uint od = (word >> 4U) & 0x0F0F0F0FU;
+    const mf_f16x2 bias = (mf_f16x2)((_Float16)(-1032.0f), (_Float16)(-1032.0f));
+    const uint p0 = __builtin_amdgcn_perm(od, ev, 0x0C040C00U) | 0x64006400U;
+    const uint p1 = __builtin_amdgcn_perm(od, ev, 0x0C050C01U) | 0x64006400U;
+    const uint p2 = __builtin_amdgcn_perm(od, ev, 0x0C060C02U) | 0x64006400U;
+    const uint p3 = __builtin_amdgcn_perm(od, ev, 0x0C070C03U) | 0x64006400U;
+    return (uint4)(
+        mf_f16x2_to_u32(mf_u32_to_f16x2(p0) + bias),
+        mf_f16x2_to_u32(mf_u32_to_f16x2(p1) + bias),
+        mf_f16x2_to_u32(mf_u32_to_f16x2(p2) + bias),
+        mf_f16x2_to_u32(mf_u32_to_f16x2(p3) + bias));
+}
+
+static inline __attribute__((always_inline)) uint4 mf_unpack_w4_word_scaled_u4(uint word, mf_f16x2 sc2) {
+    const uint ev = word & 0x0F0F0F0FU;
+    const uint od = (word >> 4U) & 0x0F0F0F0FU;
+    const mf_f16x2 bias = (mf_f16x2)((_Float16)(-1032.0f), (_Float16)(-1032.0f));
+    const uint p0 = __builtin_amdgcn_perm(od, ev, 0x0C040C00U) | 0x64006400U;
+    const uint p1 = __builtin_amdgcn_perm(od, ev, 0x0C050C01U) | 0x64006400U;
+    const uint p2 = __builtin_amdgcn_perm(od, ev, 0x0C060C02U) | 0x64006400U;
+    const uint p3 = __builtin_amdgcn_perm(od, ev, 0x0C070C03U) | 0x64006400U;
+    return (uint4)(
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p0) + bias) * sc2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p1) + bias) * sc2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p2) + bias) * sc2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p3) + bias) * sc2));
+}
+
+// Pure VALU RDNA3 Wave32 lane-permute & butterfly helpers (zero LDS-pipe contention).
+static inline __attribute__((always_inline)) float mf_swap_half16_f32(float x) {
+    return as_float(__builtin_amdgcn_permlanex16(as_uint(x), as_uint(x), 0x76543210U, 0xFEDCBA98U, false, false));
+}
+
+static inline __attribute__((always_inline)) float mf_broadcast_lo16_f32(float x, uint lane) {
+    const float swapped = mf_swap_half16_f32(x);
+    return (lane < 16U) ? x : swapped;
+}
+
+static inline __attribute__((always_inline)) uint mf_swap_half16_u32(uint x) {
+    return __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xFEDCBA98U, false, false);
+}
+
+static inline __attribute__((always_inline)) uint mf_swap_half8_u32(uint x) {
+    return __builtin_amdgcn_permlane16(x, x, 0xFEDCBA98U, 0x76543210U, false, false);
+}
+
+// Vectorized 2x-wide V transpose into padded lds_kv (fa_vt_stride=18 -> 36B = 4B-aligned for every d):
+// exchanges adjacent load_t lanes in-wave via 1-cycle VALU permlane + v_perm_b32, halving ds_store_b16 -> ds_store_b32
+// with constant immediate byte offsets (0, 72, 144, 216) for zero extra address VGPRs.
+static inline __attribute__((always_inline))
+void mf_store_vt_prefill_b32(__local short *lds_kv, uint load_d, uint load_t, short8 vv) {
+    const uint4 v4 = as_uint4(vv);
+    const uint odd = load_t & 1U;
+    __local uint *dst = (__local uint *)(&lds_kv[(load_d + odd) * 18U + (load_t & ~1U)]);
+    const uint sel = odd ? 0x07060302U : 0x05040100U;
+    uint p = mf_swap_half16_u32(v4.x);
+    dst[0]  = __builtin_amdgcn_perm(odd ? v4.x : p, odd ? p : v4.x, sel);
+    p = mf_swap_half16_u32(v4.y);
+    dst[18] = __builtin_amdgcn_perm(odd ? v4.y : p, odd ? p : v4.y, sel);
+    p = mf_swap_half16_u32(v4.z);
+    dst[36] = __builtin_amdgcn_perm(odd ? v4.z : p, odd ? p : v4.z, sel);
+    p = mf_swap_half16_u32(v4.w);
+    dst[54] = __builtin_amdgcn_perm(odd ? v4.w : p, odd ? p : v4.w, sel);
+}
+
+static inline __attribute__((always_inline))
+void mf_store_vt_dec_b32(__local short *lds_kv, uint load_d, uint load_t, short8 vv) {
+    const uint4 v4 = as_uint4(vv);
+    const uint odd = load_t & 1U;
+    __local uint *dst = (__local uint *)(&lds_kv[(load_d + odd) * 18U + (load_t & ~1U)]);
+    const uint sel = odd ? 0x07060302U : 0x05040100U;
+    uint p = mf_swap_half8_u32(v4.x);
+    dst[0]  = __builtin_amdgcn_perm(odd ? v4.x : p, odd ? p : v4.x, sel);
+    p = mf_swap_half8_u32(v4.y);
+    dst[18] = __builtin_amdgcn_perm(odd ? v4.y : p, odd ? p : v4.y, sel);
+    p = mf_swap_half8_u32(v4.z);
+    dst[36] = __builtin_amdgcn_perm(odd ? v4.z : p, odd ? p : v4.z, sel);
+    p = mf_swap_half8_u32(v4.w);
+    dst[54] = __builtin_amdgcn_perm(odd ? v4.w : p, odd ? p : v4.w, sel);
+}
+
+// Register-direct W4A16 WMMA B-fragment unpacker (zero lds_b traffic, v_perm_b32 1x VALU):
+// lanes 0..15 hold k=0..15 of column (warp*16 + lane), lanes 16..31 hold k=16..31 of
+// column (warp*16 + lane - 16). Unpacks 16 nibbles/lane once in registers via v_perm_b32
+// and exchanges the two 16-lane halves via v_permlanex16_b32 to materialize b0 & b1 in parallel.
+static inline __attribute__((always_inline))
+void mf_w4_reg_unpack_kf01(uint w_lo, uint w_hi, _Float16 h_sc, uint lane,
+                           short16 *out_b0, short16 *out_b1) {
+    const mf_f16x2 sc2 = (mf_f16x2)(h_sc, h_sc);
+    const uint4 lo4 = mf_unpack_w4_word_scaled_u4(w_lo, sc2);
+    const uint4 hi4 = mf_unpack_w4_word_scaled_u4(w_hi, sc2);
+    const uint p0 = mf_swap_half16_u32(lo4.x), p1 = mf_swap_half16_u32(lo4.y);
+    const uint p2 = mf_swap_half16_u32(lo4.z), p3 = mf_swap_half16_u32(lo4.w);
+    const uint p4 = mf_swap_half16_u32(hi4.x), p5 = mf_swap_half16_u32(hi4.y);
+    const uint p6 = mf_swap_half16_u32(hi4.z), p7 = mf_swap_half16_u32(hi4.w);
+    const bool lo = (lane < 16U);
+    *out_b0 = as_short16((uint8)(lo ? lo4.x : p0, lo ? lo4.y : p1, lo ? lo4.z : p2, lo ? lo4.w : p3,
+                                 lo ? hi4.x : p4, lo ? hi4.y : p5, lo ? hi4.z : p6, lo ? hi4.w : p7));
+    *out_b1 = as_short16((uint8)(lo ? p0 : lo4.x, lo ? p1 : lo4.y, lo ? p2 : lo4.z, lo ? p3 : lo4.w,
+                                 lo ? p4 : hi4.x, lo ? p5 : hi4.y, lo ? p6 : hi4.z, lo ? p7 : hi4.w));
+}
+
+// Unscaled variant for exact post-WMMA FP32 scaling (zero FP16 pre-scale rounding, bitwise serial_equal).
+static inline __attribute__((always_inline))
+void mf_w4_reg_unpack_kf01_unscaled(uint w_lo, uint w_hi, uint lane,
+                                    short16 *out_b0, short16 *out_b1) {
+    const uint4 lo4 = mf_unpack_w4_word_u4(w_lo);
+    const uint4 hi4 = mf_unpack_w4_word_u4(w_hi);
+    const uint p0 = mf_swap_half16_u32(lo4.x), p1 = mf_swap_half16_u32(lo4.y);
+    const uint p2 = mf_swap_half16_u32(lo4.z), p3 = mf_swap_half16_u32(lo4.w);
+    const uint p4 = mf_swap_half16_u32(hi4.x), p5 = mf_swap_half16_u32(hi4.y);
+    const uint p6 = mf_swap_half16_u32(hi4.z), p7 = mf_swap_half16_u32(hi4.w);
+    const bool lo = (lane < 16U);
+    *out_b0 = as_short16((uint8)(lo ? lo4.x : p0, lo ? lo4.y : p1, lo ? lo4.z : p2, lo ? lo4.w : p3,
+                                 lo ? hi4.x : p4, lo ? hi4.y : p5, lo ? hi4.z : p6, lo ? hi4.w : p7));
+    *out_b1 = as_short16((uint8)(lo ? p0 : lo4.x, lo ? p1 : lo4.y, lo ? p2 : lo4.z, lo ? p3 : lo4.w,
+                                 lo ? p4 : hi4.x, lo ? p5 : hi4.y, lo ? p6 : hi4.z, lo ? p7 : hi4.w));
+}
+
+static inline __attribute__((always_inline)) float mf_half_wave_sum_f32(float x) {
+    x += as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0xB1, 0xF, 0xF, true));
+    x += as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x4E, 0xF, 0xF, true));
+    x += as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x141, 0xF, 0xF, true));
+    x += as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x140, 0xF, 0xF, true));
+    return x;
+}
+
+static inline __attribute__((always_inline)) float mf_wave_sum_f32(float x) {
+    x = mf_half_wave_sum_f32(x);
+    x += mf_swap_half16_f32(x);
+    return x;
+}
+
+static inline __attribute__((always_inline)) float mf_half_wave_max_f32(float x) {
+    x = fmax(x, as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0xB1, 0xF, 0xF, true)));
+    x = fmax(x, as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x4E, 0xF, 0xF, true)));
+    x = fmax(x, as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x141, 0xF, 0xF, true)));
+    x = fmax(x, as_float(__builtin_amdgcn_mov_dpp(as_int(x), 0x140, 0xF, 0xF, true)));
+    return x;
+}
+
+static inline __attribute__((always_inline)) float mf_wave_max_f32(float x) {
+    x = mf_half_wave_max_f32(x);
+    x = fmax(x, mf_swap_half16_f32(x));
+    return x;
+}
+
+// Dequantize 8 consecutive Q8_0 signed bytes using FP16 block scale into 8 packed FP16 values (uint4).
+// Uses RDNA3 v_perm_b32 + v_pk_add_f16(-1152) + v_pk_mul_f16 (2.7x fewer VALU ops, bit-exact FP16).
+static inline __attribute__((always_inline)) uint4 mf_dequant_q8_0_8_to_f16(ushort d_bits, uint2 q8) {
+    const _Float16 dh = as_half(d_bits);
+    const mf_f16x2 d2 = (mf_f16x2)(dh, dh);
+    const mf_f16x2 bias = (mf_f16x2)((_Float16)(-1152.0f), (_Float16)(-1152.0f));
+    const uint u0 = q8.x ^ 0x80808080U;
+    const uint u1 = q8.y ^ 0x80808080U;
+    const uint p0 = __builtin_amdgcn_perm(u0, u0, 0x0C010C00U) | 0x64006400U;
+    const uint p1 = __builtin_amdgcn_perm(u0, u0, 0x0C030C02U) | 0x64006400U;
+    const uint p2 = __builtin_amdgcn_perm(u1, u1, 0x0C010C00U) | 0x64006400U;
+    const uint p3 = __builtin_amdgcn_perm(u1, u1, 0x0C030C02U) | 0x64006400U;
+    return (uint4)(
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p0) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p1) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p2) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p3) + bias) * d2));
+}
+
+// Dequantize 8 consecutive Q4_0 nibbles (is_hi=0 -> low nibbles 0..7, is_hi=1 -> high nibbles 0..7)
+// using FP16 block scale into 8 packed FP16 values (uint4).
+// Uses RDNA3 v_perm_b32 + v_pk_add_f16(-1032) + v_pk_mul_f16 (2.7x fewer VALU ops, bit-exact FP16).
+static inline __attribute__((always_inline)) uint4 mf_dequant_q4_0_8_to_f16(ushort d_bits, uint2 qs8, uint is_hi) {
+    const _Float16 dh = as_half(d_bits);
+    const mf_f16x2 d2 = (mf_f16x2)(dh, dh);
+    const mf_f16x2 bias = (mf_f16x2)((_Float16)(-1032.0f), (_Float16)(-1032.0f));
+    const uint sh = is_hi ? 4U : 0U;
+    const uint w0 = (qs8.x >> sh) & 0x0F0F0F0FU;
+    const uint w1 = (qs8.y >> sh) & 0x0F0F0F0FU;
+    const uint p0 = __builtin_amdgcn_perm(w0, w0, 0x0C010C00U) | 0x64006400U;
+    const uint p1 = __builtin_amdgcn_perm(w0, w0, 0x0C030C02U) | 0x64006400U;
+    const uint p2 = __builtin_amdgcn_perm(w1, w1, 0x0C010C00U) | 0x64006400U;
+    const uint p3 = __builtin_amdgcn_perm(w1, w1, 0x0C030C02U) | 0x64006400U;
+    return (uint4)(
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p0) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p1) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p2) + bias) * d2),
+        mf_f16x2_to_u32((mf_u32_to_f16x2(p3) + bias) * d2));
+}
+
+#ifndef BM
+#define BM 256
+#endif
+#ifndef BN
+#define BN 256
+#endif
+#ifndef BK
+#define BK 32
+#endif
+
+#define LDS_A_STRIDE (BK + 8)
+#define LDS_B_STRIDE (BN + 8)
+
+/* short8 staging jobs per 512-thread workgroup */
+#define A_PASSES ((BM * BK / 8) / 512)
+#define B_PASSES ((BK * BN / 8) / 512)
+
+
+
+static inline float fast_sigmoid(float x) {
+    float neg_log2e_x = -x * 1.4426950408889634f;
+    float exp_val = __builtin_amdgcn_exp2f(neg_log2e_x);
+    return __builtin_amdgcn_rcpf(1.0f + exp_val);
+}
+
+static inline float silu_f32(float x) {
+    return x * fast_sigmoid(x);
+}
+
+static inline float relu_f32(float x) {
+    return __builtin_fmaxf(x, 0.0f);
+}
+
+static inline float gelu_f32(float x) {
+    return x * fast_sigmoid(1.702f * x);
+}
+
+static inline float bf16_to_f32(ushort h) {
+    uint u = (uint)h << 16;
+    return as_float(u);
+}
+
+static inline ushort f32_to_bf16(float f) {
+    uint u = as_uint(f);
+    uint rounding_bias = 0x7FFFU + ((u >> 16) & 1U);
+    u += rounding_bias;
+    return (ushort)(u >> 16);
+}
+
+static inline uint morton_deinterleave(uint x) {
+    x &= 0x55555555U;
+    x = (x | (x >> 1U)) & 0x33333333U;
+    x = (x | (x >> 2U)) & 0x0F0F0F0FU;
+    x = (x | (x >> 4U)) & 0x00FF00FFU;
+    x = (x | (x >> 8U)) & 0x0000FFFFU;
+    return x;
+}

@@ -49,18 +49,18 @@ static hsa_signal_value_t load_signal(hsa_signal_t signal) {
 }
 
 int main(void) {
-    s_kfd_active = 1;
-    s_kfd_session_id = 1;
-    s_fn.memory_lock = lock_memory;
-    s_fn.memory_unlock = unlock_memory;
-    s_fn.memory_allocate = allocate_memory;
-    s_fn.memory_free = free_memory;
-    s_host_region.handle = 11;
+    g_kfd.active = 1;
+    g_kfd.session_id = 1;
+    g_kfd.fn.memory_lock = lock_memory;
+    g_kfd.fn.memory_unlock = unlock_memory;
+    g_kfd.fn.memory_allocate = allocate_memory;
+    g_kfd.fn.memory_free = free_memory;
+    g_kfd.host_region.handle = 11;
     void *host = NULL;
     uint64_t device = 0, view = 0;
     int failures = 0;
     fail_allocation = 1;
-    if (mf_kfd_bridge_alloc(8192, &host, &device) != -1 || s_owned_count != 0 || locks != 0) return 1;
+    if (mf_kfd_bridge_alloc(8192, &host, &device) != -1 || g_kfd.owned_count != 0 || locks != 0) return 1;
     fail_allocation = 0;
     if (mf_kfd_bridge_alloc(8192, &host, &device) != 0 || device != (uintptr_t)host) return 1;
     for (size_t i = 0; i < 8192; ++i) if (((unsigned char *)host)[i] != 0) return 1;
@@ -75,7 +75,7 @@ int main(void) {
         ++failures;
     }
     if (mf_kfd_bridge_lock_fresh((char *)host + 128, 1024, &view) != 0 ||
-        view != device + 128 || locks != 0 || s_fresh_lock_count != 0) {
+        view != device + 128 || locks != 0 || g_kfd.fresh_lock_count != 0) {
         fprintf(stderr, "FAIL: a temporary view must preserve its backing allocation mapping\n");
         ++failures;
     }
@@ -121,17 +121,17 @@ int main(void) {
     AmdQueueHw queue = {0};
     hsa_queue_t hsa_queue = {0};
     hsa_queue.doorbell_signal.handle = 8;
-    s_queue_hw = &queue;
-    s_hsa_queue = &hsa_queue;
-    s_ring_packet_count = 1;
-    s_ring_packets = &packet;
-    s_signal_pool_count = 1;
-    s_signal_slots[0].signal.handle = 7;
-    s_signal_slots[0].completed_ticket = 0;
-    s_dispatch_ticket = 0;
-    s_highest_submitted_ticket = 0;
-    s_fn.signal_store_screlease = store_signal;
-    s_fn.signal_load_scacquire = load_signal;
+    g_kfd.queue_hw = &queue;
+    g_kfd.hsa_queue = &hsa_queue;
+    g_kfd.ring_packet_count = 1;
+    g_kfd.ring_packets = &packet;
+    g_kfd.signal_pool_count = 1;
+    g_kfd.signal_slots[0].signal.handle = 7;
+    g_kfd.signal_slots[0].completed_ticket = 0;
+    g_kfd.dispatch_ticket = 0;
+    g_kfd.highest_submitted_ticket = 0;
+    g_kfd.fn.signal_store_screlease = store_signal;
+    g_kfd.fn.signal_load_scacquire = load_signal;
     if (!mf_kfd_bridge_launch_kernel(1, NULL, 0, 256, 1, 1, 256, 1, 1, 0, 1) ||
         published_before_reset) {
         fprintf(stderr, "FAIL: completion signal must be reset before packet publication\n");
@@ -139,7 +139,7 @@ int main(void) {
     }
     if (mf_kfd_bridge_alloc(4096, &host, &device) != 0) return 1;
     mf_kfd_bridge_shutdown();
-    if (s_owned_count || s_registered_count || unlocks != 1 || allocations != 2 || frees != 2) {
+    if (g_kfd.owned_count || g_kfd.registered_count || unlocks != 1 || allocations != 2 || frees != 2) {
         fprintf(stderr, "FAIL: shutdown must release mappings and clear their cache\n");
         ++failures;
     }

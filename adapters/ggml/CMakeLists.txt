@@ -60,6 +60,8 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
   add_library(metaflux_adapter_ggml MODULE
     src/ggml_metaflux_backend.c
+    src/ggml_metaflux_buffer.c
+    src/ggml_metaflux_fusion.c
     src/metaflux_matmul.c
     src/metaflux_quant.c
     src/metaflux_ops.c
@@ -92,6 +94,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   metaflux_register_component_graph_entry(metaflux_adapter_ggml adapters.ggml application-host C)
   install(TARGETS metaflux_adapter_ggml LIBRARY DESTINATION lib)
 
+  if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   # The parity test loads the module exactly as the client does and checks the
   # values it produced against the same arithmetic written out independently.
   add_executable(metaflux_adapter_ggml_parity tests/backend_parity.c)
@@ -239,6 +242,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
       ENVIRONMENT "METAFLUX_GGML_BACKEND_PATH=$<TARGET_FILE:metaflux_adapter_ggml>;METAFLUX_QUALITY_BINARY=$<TARGET_FILE:metaflux_serving_quality>"
       RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 7200
     )
+  endif()
   endif()
 endif()
 

@@ -1,0 +1,515 @@
+// 9. Native RMSNorm (Root Mean Square Normalization with optional affine gamma)
+// Vectorized float4 loads/stores + Wave32 ds_bpermute reduction (2 barriers total).
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_f32(
+    __global float* y,
+    __global const float* x,
+    __global const float* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float wave_sums[8];
+    const uint row = __builtin_amdgcn_workgroup_id_x();
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const float* row_x = x + (ulong)row * (ulong)hidden;
+    __global float* row_y = y + (ulong)row * (ulong)hidden;
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((((ulong)row_x | (ulong)row_y | (ulong)gamma) & 15UL) == 0UL);
+    const uint hidden4 = hidden >> 2;
+    const bool cached_ok = vec4_ok && (hidden4 <= 1024U);
+
+    float ssq = 0.0f;
+    float4 x_cache[4];
+    if (cached_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                const float4 v = vx[i];
+                x_cache[k] = v;
+                ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            const float4 v = vx[i];
+            ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            const float val = row_x[i];
+            ssq = fma(val, val, ssq);
+        }
+    }
+
+    const uint lane = tid & 31U;
+    const uint wave = tid >> 5;
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 16U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 8U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 4U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 2U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 1U) << 2), as_int(ssq)));
+    if (lane == 0U) {
+        wave_sums[wave] = ssq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid == 0U) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint w = 0U; w < 8U; ++w) total += wave_sums[w];
+        wave_sums[0] = __builtin_amdgcn_rsqf(total / (float)hidden + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float scale = wave_sums[0];
+    if (cached_ok) {
+        __global float4* vy = (__global float4*)row_y;
+        if (gamma != 0) {
+            __global const float4* vg = (__global const float4*)gamma;
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = (x_cache[k] * scale) * vg[i];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = x_cache[k] * scale;
+                }
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global float4* vy = (__global float4*)row_y;
+        if (gamma != 0) {
+            __global const float4* vg = (__global const float4*)gamma;
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = (vx[i] * scale) * vg[i];
+            }
+        } else {
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = vx[i] * scale;
+            }
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            float val = row_x[i] * scale;
+            if (gamma != 0) {
+                val *= gamma[i];
+            }
+            row_y[i] = val;
+        }
+    }
+}
+
+// 9a. Fused Residual Add + RMSNorm + Gamma: writes res_out = x + res_in and
+// y = (res_out * inv_rms) * gamma in a single register-cached pass.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void residual_rmsnorm_f32(
+    __global float* y,
+    __global float* res_out,
+    __global const float* x,
+    __global const float* res_in,
+    __global const float* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float wave_sums[8];
+    const uint row = __builtin_amdgcn_workgroup_id_x();
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const float* row_x = x + (ulong)row * (ulong)hidden;
+    __global const float* row_r = res_in + (ulong)row * (ulong)hidden;
+    __global float* row_h = res_out + (ulong)row * (ulong)hidden;
+    __global float* row_y = y + (ulong)row * (ulong)hidden;
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((((ulong)row_x | (ulong)row_r | (ulong)row_h | (ulong)row_y | (ulong)gamma) & 15UL) == 0UL);
+    const uint hidden4 = hidden >> 2;
+    const bool cached_ok = vec4_ok && (hidden4 <= 1024U);
+
+    float ssq = 0.0f;
+    float4 h_cache[4];
+    if (cached_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global const float4* vr = (__global const float4*)row_r;
+        __global float4* vh = (__global float4*)row_h;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                const float4 v = vx[i] + vr[i];
+                vh[i] = v;
+                h_cache[k] = v;
+                ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global const float4* vr = (__global const float4*)row_r;
+        __global float4* vh = (__global float4*)row_h;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            const float4 v = vx[i] + vr[i];
+            vh[i] = v;
+            ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            const float val = row_x[i] + row_r[i];
+            row_h[i] = val;
+            ssq = fma(val, val, ssq);
+        }
+    }
+
+    const uint lane = tid & 31U;
+    const uint wave = tid >> 5;
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 16U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 8U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 4U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 2U) << 2), as_int(ssq)));
+    ssq += as_float(__builtin_amdgcn_ds_bpermute(((lane ^ 1U) << 2), as_int(ssq)));
+    if (lane == 0U) {
+        wave_sums[wave] = ssq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid == 0U) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint w = 0U; w < 8U; ++w) total += wave_sums[w];
+        wave_sums[0] = __builtin_amdgcn_rsqf(total / (float)hidden + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float scale = wave_sums[0];
+    if (cached_ok) {
+        __global float4* vy = (__global float4*)row_y;
+        if (gamma != 0) {
+            __global const float4* vg = (__global const float4*)gamma;
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = (h_cache[k] * scale) * vg[i];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint k = 0U; k < 4U; ++k) {
+                const uint i = tid + k * 256U;
+                if (i < hidden4) {
+                    vy[i] = h_cache[k] * scale;
+                }
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vh = (__global const float4*)row_h;
+        __global float4* vy = (__global float4*)row_y;
+        if (gamma != 0) {
+            __global const float4* vg = (__global const float4*)gamma;
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = (vh[i] * scale) * vg[i];
+            }
+        } else {
+            for (uint i = tid; i < hidden4; i += 256U) {
+                vy[i] = vh[i] * scale;
+            }
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            float val = row_h[i] * scale;
+            if (gamma != 0) {
+                val *= gamma[i];
+            }
+            row_y[i] = val;
+        }
+    }
+}
+
+// 9a-f16. Direct F16-output RMSNorm (+gamma): bit-exact with rmsnorm_f32 + cast_f32_to_f16
+// when downstream consumers are W4A16 projections reading pre-cast F16 activations.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_f32_to_f16(
+    __global ushort* y_f16,
+    __global const float* x,
+    __global const float* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float wave_sums[8];
+    const uint row = __builtin_amdgcn_workgroup_id_x();
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const float* row_x = x + (ulong)row * (ulong)hidden;
+    __global ushort* row_y = y_f16 + (ulong)row * (ulong)hidden;
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((((ulong)row_x | (ulong)gamma) & 15UL) == 0UL) &&
+                         (((ulong)row_y & 7UL) == 0UL);
+    const uint hidden4 = hidden >> 2;
+    const bool cached_ok = vec4_ok && (hidden4 <= 1024U);
+
+    float ssq = 0.0f;
+    float4 x_cache[4];
+    if (cached_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                const float4 v = vx[i];
+                x_cache[k] = v;
+                ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            const float4 v = vx[i];
+            ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            const float val = row_x[i];
+            ssq = fma(val, val, ssq);
+        }
+    }
+
+    const uint lane = tid & 31U;
+    const uint wave = tid >> 5;
+    ssq = mf_wave_sum_f32(ssq);
+    if (lane == 0U) wave_sums[wave] = ssq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid == 0U) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint w = 0U; w < 8U; ++w) total += wave_sums[w];
+        wave_sums[0] = __builtin_amdgcn_rsqf(total / (float)hidden + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float scale = wave_sums[0];
+    if (cached_ok) {
+        __global ushort4* vy = (__global ushort4*)row_y;
+        __global const float4* vg = (__global const float4*)gamma;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                float4 r = x_cache[k] * scale;
+                if (gamma != 0) r *= vg[i];
+                vy[i] = (ushort4)(as_ushort((_Float16)r.x), as_ushort((_Float16)r.y),
+                                  as_ushort((_Float16)r.z), as_ushort((_Float16)r.w));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global ushort4* vy = (__global ushort4*)row_y;
+        __global const float4* vg = (__global const float4*)gamma;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            float4 r = vx[i] * scale;
+            if (gamma != 0) r *= vg[i];
+            vy[i] = (ushort4)(as_ushort((_Float16)r.x), as_ushort((_Float16)r.y),
+                              as_ushort((_Float16)r.z), as_ushort((_Float16)r.w));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            float val = row_x[i] * scale;
+            if (gamma != 0) val *= gamma[i];
+            row_y[i] = as_ushort((_Float16)val);
+        }
+    }
+}
+
+// 9a-res-f16. Fused Residual Add (FP32 out) + RMSNorm + Gamma directly to F16 activation scratch.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void residual_rmsnorm_f32_to_f16(
+    __global ushort* y_f16,
+    __global float* res_out,
+    __global const float* x,
+    __global const float* res_in,
+    __global const float* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float wave_sums[8];
+    const uint row = __builtin_amdgcn_workgroup_id_x();
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const float* row_x = x + (ulong)row * (ulong)hidden;
+    __global const float* row_r = res_in + (ulong)row * (ulong)hidden;
+    __global float* row_h = res_out + (ulong)row * (ulong)hidden;
+    __global ushort* row_y = y_f16 + (ulong)row * (ulong)hidden;
+    const bool vec4_ok = ((hidden & 3U) == 0U) &&
+                         ((((ulong)row_x | (ulong)row_r | (ulong)row_h | (ulong)gamma) & 15UL) == 0UL) &&
+                         (((ulong)row_y & 7UL) == 0UL);
+    const uint hidden4 = hidden >> 2;
+    const bool cached_ok = vec4_ok && (hidden4 <= 1024U);
+
+    float ssq = 0.0f;
+    float4 h_cache[4];
+    if (cached_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global const float4* vr = (__global const float4*)row_r;
+        __global float4* vh = (__global float4*)row_h;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                const float4 v = vx[i] + vr[i];
+                vh[i] = v;
+                h_cache[k] = v;
+                ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vx = (__global const float4*)row_x;
+        __global const float4* vr = (__global const float4*)row_r;
+        __global float4* vh = (__global float4*)row_h;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            const float4 v = vx[i] + vr[i];
+            vh[i] = v;
+            ssq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ssq))));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            const float val = row_x[i] + row_r[i];
+            row_h[i] = val;
+            ssq = fma(val, val, ssq);
+        }
+    }
+
+    const uint lane = tid & 31U;
+    const uint wave = tid >> 5;
+    ssq = mf_wave_sum_f32(ssq);
+    if (lane == 0U) wave_sums[wave] = ssq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid == 0U) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint w = 0U; w < 8U; ++w) total += wave_sums[w];
+        wave_sums[0] = __builtin_amdgcn_rsqf(total / (float)hidden + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float scale = wave_sums[0];
+    if (cached_ok) {
+        __global ushort4* vy = (__global ushort4*)row_y;
+        __global const float4* vg = (__global const float4*)gamma;
+        #pragma unroll
+        for (uint k = 0U; k < 4U; ++k) {
+            const uint i = tid + k * 256U;
+            if (i < hidden4) {
+                float4 r = h_cache[k] * scale;
+                if (gamma != 0) r *= vg[i];
+                vy[i] = (ushort4)(as_ushort((_Float16)r.x), as_ushort((_Float16)r.y),
+                                  as_ushort((_Float16)r.z), as_ushort((_Float16)r.w));
+            }
+        }
+    } else if (vec4_ok) {
+        __global const float4* vh = (__global const float4*)row_h;
+        __global ushort4* vy = (__global ushort4*)row_y;
+        __global const float4* vg = (__global const float4*)gamma;
+        for (uint i = tid; i < hidden4; i += 256U) {
+            float4 r = vh[i] * scale;
+            if (gamma != 0) r *= vg[i];
+            vy[i] = (ushort4)(as_ushort((_Float16)r.x), as_ushort((_Float16)r.y),
+                              as_ushort((_Float16)r.z), as_ushort((_Float16)r.w));
+        }
+    } else {
+        for (uint i = tid; i < hidden; i += 256U) {
+            float val = row_h[i] * scale;
+            if (gamma != 0) val *= gamma[i];
+            row_y[i] = as_ushort((_Float16)val);
+        }
+    }
+}
+
+// 9b. Native RMSNorm FP16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_f16(
+    __global short* y,
+    __global const short* x,
+    __global const short* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float partial[256];
+    uint row = __builtin_amdgcn_workgroup_id_x();
+    uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const _Float16* row_x = (__global const _Float16*)(x + (ulong)row * (ulong)hidden);
+    __global _Float16* row_y = (__global _Float16*)(y + (ulong)row * (ulong)hidden);
+    __global const _Float16* g = (__global const _Float16*)gamma;
+
+    float ssq = 0.0f;
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = (float)row_x[i];
+        ssq += val * val;
+    }
+    partial[tid] = ssq;
+    __builtin_amdgcn_s_barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    float mean_ssq = partial[0] / (float)hidden;
+    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
+
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = (float)row_x[i] * scale;
+        if (gamma != 0) {
+            val *= (float)g[i];
+        }
+        row_y[i] = (_Float16)val;
+    }
+}
+
+// 9c. Native RMSNorm BF16
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm_bf16(
+    __global ushort* y,
+    __global const ushort* x,
+    __global const ushort* gamma,
+    uint rows, uint hidden, float eps) {
+    __local float partial[256];
+    uint row = __builtin_amdgcn_workgroup_id_x();
+    uint tid = __builtin_amdgcn_workitem_id_x();
+    if (row >= rows) return;
+
+    __global const ushort* row_x = x + (ulong)row * (ulong)hidden;
+    __global ushort* row_y = y + (ulong)row * (ulong)hidden;
+
+    float ssq = 0.0f;
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = bf16_to_f32(row_x[i]);
+        ssq += val * val;
+    }
+    partial[tid] = ssq;
+    __builtin_amdgcn_s_barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    float mean_ssq = partial[0] / (float)hidden;
+    float scale = __builtin_amdgcn_rsqf(mean_ssq + eps);
+
+    for (uint i = tid; i < hidden; i += 256) {
+        float val = bf16_to_f32(row_x[i]) * scale;
+        if (gamma != 0) {
+            val *= bf16_to_f32(gamma[i]);
+        }
+        row_y[i] = f32_to_bf16(val);
+    }
+}

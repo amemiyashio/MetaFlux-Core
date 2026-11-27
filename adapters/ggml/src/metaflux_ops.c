@@ -973,6 +973,45 @@ bool mf_ops_dispatch_top_k_fused(struct ggml_tensor * top_k_node,
     return mf_adapter_compute(MF_COMPUTE_REDUCE, &req, sizeof(req), NULL, 0);
 }
 
+static bool mf_argsort_supported(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_ARGSORT || !node->src[0]) {
+        return false;
+    }
+    const struct ggml_tensor * a = node->src[0];
+    if (node->type != GGML_TYPE_I32 || a->type != GGML_TYPE_F32) return false;
+    const int32_t order = node->op_params[0];
+    if (order != GGML_SORT_ORDER_ASC && order != GGML_SORT_ORDER_DESC) return false;
+    if (a->ne[0] <= 0 || a->ne[0] > 2048 || node->ne[0] != a->ne[0] ||
+        node->ne[1] != a->ne[1] || node->ne[2] != a->ne[2] || node->ne[3] != a->ne[3]) {
+        return false;
+    }
+    const int64_t nrows = ggml_nrows(a);
+    if (nrows <= 0 || nrows > UINT32_MAX) return false;
+    if (a->ne[2] != 1 || a->ne[3] != 1) {
+        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(node)) return false;
+    }
+    return (size_t)a->nb[0] == sizeof(float) &&
+           (size_t)a->nb[1] >= (size_t)a->ne[0] * sizeof(float) && (a->nb[1] & 3U) == 0U &&
+           (size_t)node->nb[0] == sizeof(int32_t) &&
+           (size_t)node->nb[1] >= (size_t)node->ne[0] * sizeof(int32_t) && (node->nb[1] & 3U) == 0U;
+}
+
+static bool mf_argsort_dispatch(struct ggml_tensor * node) {
+    if (!mf_argsort_supported(node) || !node->data || !node->src[0]->data) return false;
+    const struct ggml_tensor * a = node->src[0];
+    const size_t dst_bytes = ggml_nbytes(node), src_bytes = ggml_nbytes(a);
+    const uintptr_t pd = (uintptr_t)node->data, ps = (uintptr_t)a->data;
+    if (!(pd + dst_bytes <= ps || ps + src_bytes <= pd)) return false;
+    mf_compute_argsort_request req = {0};
+    req.cols = (uint32_t)a->ne[0];
+    req.rows = (uint32_t)ggml_nrows(a);
+    req.order = (node->op_params[0] == GGML_SORT_ORDER_DESC) ? 1U : 0U;
+    req.src_stride = a->nb[1];
+    req.dst_stride = node->nb[1];
+    if (!mf_tensor_address(node, &req.dst_idx) || !mf_tensor_address(a, &req.src)) return false;
+    return mf_adapter_compute(MF_COMPUTE_REDUCE, &req, sizeof(req), NULL, 0);
+}
+
 bool mf_ops_supported(const struct ggml_tensor * node) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0, elements = 0, d = 0, n_kv = 0;
     uint32_t n_head_kv = 0, n_q = 0, mask_pass = 0;
@@ -980,6 +1019,7 @@ bool mf_ops_supported(const struct ggml_tensor * node) {
     return mf_meta_supported(node) || mf_kv_rows_supported(node) || mf_get_rows_supported(node) ||
            mf_small_f32_matmul_supported(node) || mf_argmax_supported(node) ||
            mf_fill_supported(node) || mf_pad_supported(node) || mf_top_k_supported(node) ||
+           mf_argsort_supported(node) ||
            mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor) ||
            mf_glu_shape(node, &elements) ||
            mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale);
@@ -993,6 +1033,7 @@ bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version) {
     return mf_meta_dispatch(node) || mf_kv_rows_dispatch(node) || mf_get_rows_dispatch(node) ||
            mf_small_f32_matmul_dispatch(node) || mf_argmax_dispatch(node) ||
            mf_fill_dispatch(node) || mf_pad_dispatch(node) || mf_top_k_dispatch(node) ||
+           mf_argsort_dispatch(node) ||
            mf_rope_dispatch(node,version) || mf_glu_dispatch(node) ||
            mf_attn_dispatch(node);
 }

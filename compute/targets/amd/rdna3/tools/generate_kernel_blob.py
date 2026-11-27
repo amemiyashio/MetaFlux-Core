@@ -24,9 +24,19 @@ import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
-KERNEL_SOURCE = (
-    REPO_ROOT / "compute/targets/amd/rdna3/kernels/native.cl"
-)
+KERNELS_DIR = REPO_ROOT / "compute/targets/amd/rdna3/kernels"
+KERNEL_SOURCE = KERNELS_DIR / "native.cl"
+KERNEL_FAMILIES = [
+    "gemm_dense_and_ew",
+    "norm",
+    "gemm_w4a16",
+    "attention_flash2",
+    "rope_glu",
+    "attention_gqa128",
+    "attention_paged_and_fused",
+    "gemm_affine",
+    "sampling_and_misc",
+]
 BLOB_HEADER = (
     REPO_ROOT
     / "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
@@ -76,7 +86,17 @@ def main() -> int:
     parser.add_argument("--clang", default=None, help="compiler to use for the kernel source")
     parser.add_argument("--check", action="store_true",
                         help="report whether the committed code object matches the source, without writing")
+    parser.add_argument("--list-families", action="store_true",
+                        help="list available modular kernel families and exit")
+    parser.add_argument("--families", default=None,
+                        help="comma-separated kernel families to compile into a standalone HSACO (always includes common)")
+    parser.add_argument("--output", default=None,
+                        help="output HSACO path when using --families (default: tmp/build/kernels-rdna3-custom.hsaco)")
     args = parser.parse_args()
+
+    if args.list_families:
+        print("\n".join(KERNEL_FAMILIES))
+        return 0
 
     clang = find_clang(args.clang)
     if clang is None:
@@ -91,12 +111,29 @@ def main() -> int:
         print(f"missing kernel source: {KERNEL_SOURCE}", file=sys.stderr)
         return 1
 
+    compile_input = KERNEL_SOURCE
     object_path = REPO_ROOT / "tmp/build/kernels-rdna3.hsaco"
+    if args.families:
+        requested = [item.strip() for item in args.families.split(",") if item.strip()]
+        invalid = [item for item in requested if item not in KERNEL_FAMILIES]
+        if not requested or invalid:
+            print(f"unknown kernel families: {', '.join(invalid)} (valid: {', '.join(KERNEL_FAMILIES)})",
+                  file=sys.stderr)
+            return 1
+        wrapper_path = REPO_ROOT / "tmp/build/kernels-rdna3-custom.cl"
+        wrapper_path.parent.mkdir(parents=True, exist_ok=True)
+        includes = ['#include "families/common.clh"\n'] + [
+            f'#include "families/{fam}.clh"\n' for fam in requested
+        ]
+        wrapper_path.write_text("".join(includes))
+        compile_input = wrapper_path
+        object_path = pathlib.Path(args.output) if args.output else (REPO_ROOT / "tmp/build/kernels-rdna3-custom.hsaco")
+
     object_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     for name in ("NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "NIX_CC_WRAPPER_FLAGS_SET"):
         env.pop(name, None)
-    result = subprocess.run([clang, *COMPILE_FLAGS, str(KERNEL_SOURCE), "-o", str(object_path)],
+    result = subprocess.run([clang, *COMPILE_FLAGS, "-I", str(KERNELS_DIR), str(compile_input), "-o", str(object_path)],
                             capture_output=True, text=True, env=env)
     if result.returncode != 0 or not object_path.exists():
         print("the kernel source did not compile:", file=sys.stderr)
@@ -104,6 +141,9 @@ def main() -> int:
         return 1
 
     payload = object_path.read_bytes()
+    if args.families:
+        print(f"compiled standalone HSACO {object_path} for families [{', '.join(requested)}] ({len(payload)} bytes)")
+        return 0
     if args.check:
         try:
             committed = read_existing_payload(BLOB_HEADER)

@@ -23,6 +23,8 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
 void mf_queue_set_graph_async(bool enabled);
 void mf_queue_set_graph_final(bool enabled);
 bool mf_queue_is_graph_async(void);
+void mf_queue_begin_graph(void);
+uint64_t mf_queue_graph_epoch(void);
 bool mf_queue_flush(void);
 double mf_queue_now(void);
 uint64_t mf_queue_queued(void);

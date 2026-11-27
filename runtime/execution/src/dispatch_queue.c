@@ -11,6 +11,8 @@ static _Thread_local uint64_t g_queued;
 static _Thread_local bool g_failed;
 static _Thread_local bool g_graph_async;
 static _Thread_local bool g_graph_final;
+static _Thread_local bool g_graph_start;
+static _Thread_local uint64_t g_graph_epoch;
 static _Thread_local mf_runtime_execution execution_context;
 static _Thread_local uint32_t queue_depth;
 static atomic_uint_fast64_t g_queued_total, g_flushes, g_wait_ns;
@@ -71,6 +73,13 @@ void mf_queue_set_graph_final(bool enabled) {
 }
 bool mf_queue_is_graph_async(void) {
     return g_graph_async;
+}
+void mf_queue_begin_graph(void) {
+    ++g_graph_epoch;
+    g_graph_start = true;
+}
+uint64_t mf_queue_graph_epoch(void) {
+    return g_graph_epoch;
 }
 bool mf_queue_launch(uint64_t kernel, const void *args, size_t size, uint32_t gx, uint32_t gy,
                      uint32_t gz, uint16_t bx, uint16_t by, uint16_t bz, uint32_t lds) {
@@ -133,10 +142,11 @@ bool mf_queue_enqueue_flags(uint64_t kernel, const void *args, size_t size, uint
         const char *db_env = getenv("MF_METAFLUX_DEFER_DOORBELL");
         defer_db_cached = (!db_env || strcmp(db_env, "0") != 0) ? 1 : 0;
     }
-    if (g_queued == 0) {
-        /* First dispatch after any host/queue sync must acquire system coherence so
-         * coarse-grained L2-cached allocations observe prior host writes cleanly. */
+    if (g_queued == 0 || g_graph_start) {
+        /* First dispatch after any host/queue sync or new graph boundary must acquire
+         * system coherence so coarse-grained L2-cached allocations observe host writes. */
         launch_flags &= ~MF_BACKEND_LAUNCH_AGENT_COHERENCE;
+        g_graph_start = false;
     }
     if (g_graph_final) {
         /* Final node in a graph releases SYSTEM coherence and rings doorbell immediately

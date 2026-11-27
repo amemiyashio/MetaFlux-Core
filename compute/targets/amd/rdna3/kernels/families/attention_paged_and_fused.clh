@@ -1,0 +1,643 @@
+#ifndef MF_FAST_EXP_DEFINED
+#define MF_FAST_EXP_DEFINED
+static inline float fast_exp(float x) {
+    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+}
+#endif
+// 10. Rotary Position Embedding (RoPE)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_f32(
+    __global float* destination,
+    __global const float* source,
+    __global const float* cos_table,
+    __global const float* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const float* row = source + (ulong)position * (ulong)head_dim;
+    __global float* out_row = destination + (ulong)position * (ulong)head_dim;
+    __global const float* cos_row = cos_table + (ulong)position * (ulong)pairs;
+    __global const float* sin_row = sin_table + (ulong)position * (ulong)pairs;
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = row[2U * j];
+        float x2 = row[2U * j + 1U];
+        float c = cos_row[j];
+        float s = sin_row[j];
+        out_row[2U * j] = x1 * c - x2 * s;
+        out_row[2U * j + 1U] = x1 * s + x2 * c;
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_f16(
+    __global short* destination,
+    __global const short* source,
+    __global const short* cos_table,
+    __global const short* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const _Float16* row = (__global const _Float16*)(source + (ulong)position * (ulong)head_dim);
+    __global _Float16* out_row = (__global _Float16*)(destination + (ulong)position * (ulong)head_dim);
+    __global const _Float16* cos_row = (__global const _Float16*)(cos_table + (ulong)position * (ulong)pairs);
+    __global const _Float16* sin_row = (__global const _Float16*)(sin_table + (ulong)position * (ulong)pairs);
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = (float)row[2U * j];
+        float x2 = (float)row[2U * j + 1U];
+        float c = (float)cos_row[j];
+        float s = (float)sin_row[j];
+        out_row[2U * j] = (_Float16)(x1 * c - x2 * s);
+        out_row[2U * j + 1U] = (_Float16)(x1 * s + x2 * c);
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rope_bf16(
+    __global ushort* destination,
+    __global const ushort* source,
+    __global const ushort* cos_table,
+    __global const ushort* sin_table,
+    uint seq_len,
+    uint head_dim) {
+    uint position = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    if (position >= seq_len || (head_dim & 1U) != 0U) return;
+
+    uint pairs = head_dim / 2U;
+    __global const ushort* row = source + (ulong)position * (ulong)head_dim;
+    __global ushort* out_row = destination + (ulong)position * (ulong)head_dim;
+    __global const ushort* cos_row = cos_table + (ulong)position * (ulong)pairs;
+    __global const ushort* sin_row = sin_table + (ulong)position * (ulong)pairs;
+
+    for (uint j = 0; j < pairs; ++j) {
+        float x1 = bf16_to_f32(row[2U * j]);
+        float x2 = bf16_to_f32(row[2U * j + 1U]);
+        float c = bf16_to_f32(cos_row[j]);
+        float s = bf16_to_f32(sin_row[j]);
+        out_row[2U * j] = f32_to_bf16(x1 * c - x2 * s);
+        out_row[2U * j + 1U] = f32_to_bf16(x1 * s + x2 * c);
+    }
+}
+
+#ifndef MAX_GQA_RATIO
+#define MAX_GQA_RATIO 16
+#endif
+
+#define LDS_K_STRIDE_64 65
+#define LDS_K_STRIDE_128 129
+
+// PagedAttention Decoding Kernel with Native GQA Head Broadcasting (HEAD_DIM = 64)
+// Workgroup size: (32, gqa_ratio, 1) -> 1 wave in X (32 lanes), G waves in Y.
+// Grid size: (32, num_q_heads, batch_size) -> num_groups_y = num_kv_heads, num_groups_z = batch_size.
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 256)))
+void paged_attention_gqa_f16(
+    __global short *out,                  // [batch_size, num_q_heads, 64]
+    __global const short *q,              // [batch_size, num_q_heads, 64]
+    __global const short *k_cache,        // [num_blocks, num_kv_heads, block_size, 64]
+    __global const short *v_cache,        // [num_blocks, num_kv_heads, block_size, 64]
+    __global const int *block_tables,     // [batch_size, max_num_blocks_per_seq]
+    __global const int *seq_lens,         // [batch_size]
+    uint max_num_blocks_per_seq,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint block_size,
+    float scale) {
+
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint wave_id = __builtin_amdgcn_workitem_id_y();
+    const uint kv_head_idx = __builtin_amdgcn_workgroup_id_y();
+    const uint seq_idx = __builtin_amdgcn_workgroup_id_z();
+
+    const uint gqa_ratio = num_q_heads / num_kv_heads;
+    const uint total_threads = gqa_ratio * 32U;
+    const uint tid = wave_id * 32U + lane;
+    const uint q_head_idx = kv_head_idx * gqa_ratio + wave_id;
+
+    __local _Float16 lds_k[32 * LDS_K_STRIDE_64];
+    __local _Float16 lds_v[32 * LDS_K_STRIDE_64];
+    __local float lds_scores[MAX_GQA_RATIO][32];
+
+    _Float16 q_reg[64];
+    if (q_head_idx < num_q_heads) {
+        ulong q_offset = (ulong)seq_idx * ((ulong)num_q_heads * 64UL) + (ulong)q_head_idx * 64UL;
+        __global const _Float16 *q_ptr = (__global const _Float16*)(q + q_offset);
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) {
+            q_reg[d] = q_ptr[d];
+        }
+    }
+
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+    float acc_o[2];
+    acc_o[0] = 0.0f;
+    acc_o[1] = 0.0f;
+
+    const uint seq_len = (seq_lens != 0) ? (uint)seq_lens[seq_idx] : 0U;
+    const uint num_blocks = (seq_len + block_size - 1U) / block_size;
+
+    for (uint b = 0; b < num_blocks; ++b) {
+        int phys_block = block_tables[(ulong)seq_idx * (ulong)max_num_blocks_per_seq + (ulong)b];
+        if (phys_block >= 0) {
+            ulong kv_head_block_offset = (ulong)phys_block * ((ulong)num_kv_heads * (ulong)block_size * 64UL)
+                                       + (ulong)kv_head_idx * ((ulong)block_size * 64UL);
+            __global const _Float16 *k_block = (__global const _Float16*)(k_cache + kv_head_block_offset);
+            __global const _Float16 *v_block = (__global const _Float16*)(v_cache + kv_head_block_offset);
+            uint total_block_elems = block_size * 64U;
+            for (uint elem = tid; elem < total_block_elems; elem += total_threads) {
+                uint t = elem / 64U;
+                uint d = elem % 64U;
+                lds_k[t * LDS_K_STRIDE_64 + d] = k_block[elem];
+                lds_v[t * LDS_K_STRIDE_64 + d] = v_block[elem];
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (q_head_idx < num_q_heads) {
+            uint block_start_tok = b * block_size;
+            uint tokens_in_block = (block_start_tok < seq_len) ? (seq_len - block_start_tok) : 0U;
+            if (tokens_in_block > block_size) tokens_in_block = block_size;
+
+            float s = -1e30f;
+            if (lane < tokens_in_block) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 64; ++d) {
+                    dot += (float)q_reg[d] * (float)lds_k[lane * LDS_K_STRIDE_64 + d];
+                }
+                s = dot * scale;
+            }
+            lds_scores[wave_id][lane] = s;
+            __asm__ volatile("" ::: "memory");
+
+            float m_block = -1e30f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float val = lds_scores[wave_id][i];
+                if (val > m_block) m_block = val;
+            }
+
+            float m_curr = (m_prev > m_block) ? m_prev : m_block;
+            float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
+            float l_curr = l_prev * alpha;
+
+            float p = (s <= -1e20f) ? 0.0f : fast_exp(s - m_curr);
+            lds_scores[wave_id][lane] = p;
+            __asm__ volatile("" ::: "memory");
+
+            float l_block = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                l_block += lds_scores[wave_id][i];
+            }
+            l_curr += l_block;
+
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint d = lane + (uint)k * 32U;
+                float v_sum = 0.0f;
+                #pragma unroll
+                for (uint t = 0; t < tokens_in_block; ++t) {
+                    float p_t = lds_scores[wave_id][t];
+                    v_sum += p_t * (float)lds_v[t * LDS_K_STRIDE_64 + d];
+                }
+                acc_o[k] = acc_o[k] * alpha + v_sum;
+            }
+
+            m_prev = m_curr;
+            l_prev = l_curr;
+        }
+
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (q_head_idx < num_q_heads) {
+        float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
+        ulong out_offset = (ulong)seq_idx * ((ulong)num_q_heads * 64UL) + (ulong)q_head_idx * 64UL;
+        __global _Float16 *out_ptr = (__global _Float16*)(out + out_offset);
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint d = lane + (uint)k * 32U;
+            out_ptr[d] = (_Float16)(acc_o[k] * inv_l);
+        }
+    }
+}
+
+// PagedAttention Decoding Kernel with Native GQA Head Broadcasting (HEAD_DIM = 128)
+__kernel __attribute__((amdgpu_flat_work_group_size(32, 256)))
+void paged_attention_gqa_f16_hd128(
+    __global short *out,                  // [batch_size, num_q_heads, 128]
+    __global const short *q,              // [batch_size, num_q_heads, 128]
+    __global const short *k_cache,        // [num_blocks, num_kv_heads, block_size, 128]
+    __global const short *v_cache,        // [num_blocks, num_kv_heads, block_size, 128]
+    __global const int *block_tables,     // [batch_size, max_num_blocks_per_seq]
+    __global const int *seq_lens,         // [batch_size]
+    uint max_num_blocks_per_seq,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint block_size,
+    float scale) {
+
+    const uint lane = __builtin_amdgcn_workitem_id_x();
+    const uint wave_id = __builtin_amdgcn_workitem_id_y();
+    const uint kv_head_idx = __builtin_amdgcn_workgroup_id_y();
+    const uint seq_idx = __builtin_amdgcn_workgroup_id_z();
+
+    const uint gqa_ratio = num_q_heads / num_kv_heads;
+    const uint total_threads = gqa_ratio * 32U;
+    const uint tid = wave_id * 32U + lane;
+    const uint q_head_idx = kv_head_idx * gqa_ratio + wave_id;
+
+    __local _Float16 lds_k[32 * LDS_K_STRIDE_128];
+    __local _Float16 lds_v[32 * LDS_K_STRIDE_128];
+    __local float lds_scores[MAX_GQA_RATIO][32];
+
+    _Float16 q_reg[128];
+    if (q_head_idx < num_q_heads) {
+        ulong q_offset = (ulong)seq_idx * ((ulong)num_q_heads * 128UL) + (ulong)q_head_idx * 128UL;
+        __global const _Float16 *q_ptr = (__global const _Float16*)(q + q_offset);
+        #pragma unroll
+        for (int d = 0; d < 128; ++d) {
+            q_reg[d] = q_ptr[d];
+        }
+    }
+
+    float m_prev = -1e30f;
+    float l_prev = 0.0f;
+    float acc_o[4];
+    acc_o[0] = 0.0f;
+    acc_o[1] = 0.0f;
+    acc_o[2] = 0.0f;
+    acc_o[3] = 0.0f;
+
+    const uint seq_len = (seq_lens != 0) ? (uint)seq_lens[seq_idx] : 0U;
+    const uint num_blocks = (seq_len + block_size - 1U) / block_size;
+
+    for (uint b = 0; b < num_blocks; ++b) {
+        int phys_block = block_tables[(ulong)seq_idx * (ulong)max_num_blocks_per_seq + (ulong)b];
+        if (phys_block >= 0) {
+            ulong kv_head_block_offset = (ulong)phys_block * ((ulong)num_kv_heads * (ulong)block_size * 128UL)
+                                       + (ulong)kv_head_idx * ((ulong)block_size * 128UL);
+            __global const _Float16 *k_block = (__global const _Float16*)(k_cache + kv_head_block_offset);
+            __global const _Float16 *v_block = (__global const _Float16*)(v_cache + kv_head_block_offset);
+            uint total_block_elems = block_size * 128U;
+            for (uint elem = tid; elem < total_block_elems; elem += total_threads) {
+                uint t = elem / 128U;
+                uint d = elem % 128U;
+                lds_k[t * LDS_K_STRIDE_128 + d] = k_block[elem];
+                lds_v[t * LDS_K_STRIDE_128 + d] = v_block[elem];
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (q_head_idx < num_q_heads) {
+            uint block_start_tok = b * block_size;
+            uint tokens_in_block = (block_start_tok < seq_len) ? (seq_len - block_start_tok) : 0U;
+            if (tokens_in_block > block_size) tokens_in_block = block_size;
+
+            float s = -1e30f;
+            if (lane < tokens_in_block) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 128; ++d) {
+                    dot += (float)q_reg[d] * (float)lds_k[lane * LDS_K_STRIDE_128 + d];
+                }
+                s = dot * scale;
+            }
+            lds_scores[wave_id][lane] = s;
+            __asm__ volatile("" ::: "memory");
+
+            float m_block = -1e30f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float val = lds_scores[wave_id][i];
+                if (val > m_block) m_block = val;
+            }
+
+            float m_curr = (m_prev > m_block) ? m_prev : m_block;
+            float alpha = (m_prev <= -1e20f) ? 0.0f : fast_exp(m_prev - m_curr);
+            float l_curr = l_prev * alpha;
+
+            float p = (s <= -1e20f) ? 0.0f : fast_exp(s - m_curr);
+            lds_scores[wave_id][lane] = p;
+            __asm__ volatile("" ::: "memory");
+
+            float l_block = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                l_block += lds_scores[wave_id][i];
+            }
+            l_curr += l_block;
+
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint d = lane + (uint)k * 32U;
+                float v_sum = 0.0f;
+                #pragma unroll
+                for (uint t = 0; t < tokens_in_block; ++t) {
+                    float p_t = lds_scores[wave_id][t];
+                    v_sum += p_t * (float)lds_v[t * LDS_K_STRIDE_128 + d];
+                }
+                acc_o[k] = acc_o[k] * alpha + v_sum;
+            }
+
+            m_prev = m_curr;
+            l_prev = l_curr;
+        }
+
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (q_head_idx < num_q_heads) {
+        float inv_l = (l_prev > 0.0f) ? __builtin_amdgcn_rcpf(l_prev) : 0.0f;
+        ulong out_offset = (ulong)seq_idx * ((ulong)num_q_heads * 128UL) + (ulong)q_head_idx * 128UL;
+        __global _Float16 *out_ptr = (__global _Float16*)(out + out_offset);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint d = lane + (uint)k * 32U;
+            out_ptr[d] = (_Float16)(acc_o[k] * inv_l);
+        }
+    }
+}
+
+// 19. Native SwiGLU Fused Gate+Up GEMV (FP16 Decode Phase: M=1, K=hidden_dim, N=intermediate_dim)
+// Evaluates SiLU(X * W_gate) * (X * W_up) in registers, eliminating G and U from DRAM entirely.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_gemv_f16(
+    __global short *out,
+    __global const short *a,
+    __global const short *w_gate,
+    __global const short *w_up,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local _Float16 lds_a[1024];
+
+    float acc_gate = 0.0f;
+    float acc_up = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        const uint a_base_idx = chunk_start + tid * 4U;
+        if (a_base_idx + 3U < k) {
+            *(__local short4*)(&lds_a[tid * 4U]) = *(__global const short4*)(a + a_base_idx);
+        } else {
+            #pragma unroll
+            for (uint p = 0; p < 4U; ++p) {
+                uint a_idx = a_base_idx + p;
+                lds_a[tid * 4U + p] = (a_idx < k) ? *(__global const _Float16*)(a + a_idx) : 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            __global const _Float16 *g_ptr = (__global const _Float16*)w_gate + (ulong)chunk_start * (ulong)n + col;
+            __global const _Float16 *u_ptr = (__global const _Float16*)w_up + (ulong)chunk_start * (ulong)n + col;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                _Float16 g_val = *g_ptr;
+                _Float16 u_val = *u_ptr;
+                g_ptr += n;
+                u_ptr += n;
+                acc_gate += (float)a_val * (float)g_val;
+                acc_up += (float)a_val * (float)u_val;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        float silu_g = silu_f32(acc_gate);
+        float res = silu_g * acc_up;
+        *(__global _Float16*)(out + col) = (_Float16)res;
+    }
+}
+
+// 20. Native SwiGLU Fused Gate+Up GEMV (BF16 Decode Phase: M=1, K=hidden_dim, N=intermediate_dim)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_gemv_bf16(
+    __global ushort *out,
+    __global const ushort *a,
+    __global const ushort *w_gate,
+    __global const ushort *w_up,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local float lds_a[1024];
+
+    float acc_gate = 0.0f;
+    float acc_up = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = bf16_to_f32(a[a_idx]);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col < n) {
+            __global const ushort *g_ptr = w_gate + (ulong)chunk_start * (ulong)n + col;
+            __global const ushort *u_ptr = w_up + (ulong)chunk_start * (ulong)n + col;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                float a_val = lds_a[i];
+                float g_val = bf16_to_f32(*g_ptr);
+                float u_val = bf16_to_f32(*u_ptr);
+                g_ptr += n;
+                u_ptr += n;
+                acc_gate += a_val * g_val;
+                acc_up += a_val * u_val;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col < n) {
+        float silu_g = silu_f32(acc_gate);
+        float res = silu_g * acc_up;
+        out[col] = f32_to_bf16(res);
+    }
+}
+
+// 21. Native Macro-Fused SwiGLU FFN Block Kernel (FP16: X -> SiLU(X*W_gate)*(X*W_up) -> Y = A*W_down)
+// The intermediate activation A is held entirely in on-chip LDS (lds_act), with ZERO bytes written to DRAM!
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void swiglu_ffn_macro_f16(
+    __global short *y,
+    __global const short *x,
+    __global const short *w_gate,
+    __global const short *w_up,
+    __global const short *w_down,
+    uint n,
+    uint k) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col_y = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+
+    __local _Float16 lds_act[2048];
+    __local _Float16 lds_x[1024];
+
+    // Stage 1: Compute intermediate A[0..N-1] into on-chip LDS with staged x vector
+    for (uint act_col = tid; act_col < n && act_col < 2048U; act_col += 256U) {
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+
+        for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+            const uint next_chunk = chunk_start + 1024U;
+            const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+            const uint chunk_len = chunk_end - chunk_start;
+
+            // Coalesced burst load of x vector into LDS
+            const uint x_base_idx = chunk_start + tid * 4U;
+            if (x_base_idx + 3U < chunk_end) {
+                *(__local short4*)(&lds_x[tid * 4U]) = *(__global const short4*)(x + x_base_idx);
+            } else {
+                #pragma unroll
+                for (uint p = 0; p < 4U; ++p) {
+                    uint idx = x_base_idx + p;
+                    lds_x[tid * 4U + p] = (idx < chunk_end) ? *(__global const _Float16*)(x + idx) : 0.0f;
+                }
+            }
+            __builtin_amdgcn_s_barrier();
+
+            __global const _Float16 *g_ptr = (__global const _Float16*)w_gate + (ulong)chunk_start * (ulong)n + act_col;
+            __global const _Float16 *u_ptr = (__global const _Float16*)w_up + (ulong)chunk_start * (ulong)n + act_col;
+
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                float xi = (float)lds_x[i];
+                float gi = (float)(*g_ptr);
+                float ui = (float)(*u_ptr);
+                g_ptr += n;
+                u_ptr += n;
+                g_acc += xi * gi;
+                u_acc += xi * ui;
+            }
+            __builtin_amdgcn_s_barrier();
+        }
+
+        float silu_g = silu_f32(g_acc);
+        lds_act[act_col] = (_Float16)(silu_g * u_acc);
+    }
+    __builtin_amdgcn_s_barrier();
+
+    // Stage 2: Down projection directly from on-chip LDS
+    if (col_y < k) {
+        float y_acc = 0.0f;
+        const uint act_len = (n < 2048U) ? n : 2048U;
+        __global const _Float16 *d_ptr = (__global const _Float16*)w_down + col_y;
+        for (uint j = 0; j < act_len; ++j) {
+            float a_val = (float)lds_act[j];
+            float d_val = (float)(*d_ptr);
+            d_ptr += k;
+            y_acc += a_val * d_val;
+        }
+        *(__global _Float16*)(y + col_y) = (_Float16)y_acc;
+    }
+}
+
+// 22. Native Fused GEMV + RoPE Epilogue (FP16 decode phase: M=1, computes Q/K projection and immediately rotates in registers)
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemv_rope_f16(
+    __global short *out,
+    __global const short *a,
+    __global const short *w,
+    __global const short *cos_table,
+    __global const short *sin_table,
+    uint n,
+    uint k,
+    uint head_dim,
+    uint pos) {
+
+    const uint tid = __builtin_amdgcn_workitem_id_x();
+    const uint col_pair = __builtin_amdgcn_workgroup_id_x() * 256U + tid;
+    const uint col0 = col_pair * 2U;
+    const uint col1 = col0 + 1U;
+
+    __local _Float16 lds_a[1024];
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint chunk_start = 0; chunk_start < k; chunk_start += 1024U) {
+        const uint next_chunk = chunk_start + 1024U;
+        const uint chunk_end = (next_chunk < k) ? next_chunk : k;
+        const uint chunk_len = chunk_end - chunk_start;
+
+        #pragma unroll
+        for (uint p = 0; p < 4U; ++p) {
+            uint a_idx = chunk_start + tid * 4U + p;
+            if (a_idx < k) {
+                lds_a[tid * 4U + p] = *(__global const _Float16*)(a + a_idx);
+            } else {
+                lds_a[tid * 4U + p] = 0.0f;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+
+        if (col1 < n) {
+            __global const _Float16 *w0_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col0;
+            __global const _Float16 *w1_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col1;
+            #pragma unroll 8
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                _Float16 w0_val = *w0_ptr;
+                _Float16 w1_val = *w1_ptr;
+                w0_ptr += n;
+                w1_ptr += n;
+                acc0 += (float)a_val * (float)w0_val;
+                acc1 += (float)a_val * (float)w1_val;
+            }
+        } else if (col0 < n) {
+            __global const _Float16 *w0_ptr = (__global const _Float16*)w + (ulong)chunk_start * (ulong)n + col0;
+            for (uint i = 0; i < chunk_len; ++i) {
+                _Float16 a_val = lds_a[i];
+                acc0 += (float)a_val * (float)(*w0_ptr);
+                w0_ptr += n;
+            }
+        }
+        __builtin_amdgcn_s_barrier();
+    }
+
+    if (col1 < n && head_dim > 0U) {
+        uint pairs = head_dim / 2U;
+        uint pair_idx = (col0 % head_dim) / 2U;
+        ulong table_offset = (ulong)pos * (ulong)pairs + (ulong)pair_idx;
+        float c = (float)(*(__global const _Float16*)(cos_table + table_offset));
+        float s = (float)(*(__global const _Float16*)(sin_table + table_offset));
+
+        float q0_rot = acc0 * c - acc1 * s;
+        float q1_rot = acc0 * s + acc1 * c;
+
+        *(__global _Float16*)(out + col0) = (_Float16)q0_rot;
+        *(__global _Float16*)(out + col1) = (_Float16)q1_rot;
+    } else if (col0 < n) {
+        *(__global _Float16*)(out + col0) = (_Float16)acc0;
+    }
+}

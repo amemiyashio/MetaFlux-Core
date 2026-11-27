@@ -1,3 +1,46 @@
 @PACKAGE_INIT@
 
-include("${CMAKE_CURRENT_LIST_DIR}/MetaFluxRuntimeTargets.cmake")
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/MetaFluxRuntimeTargets.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/MetaFluxRuntimeTargets.cmake")
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/MetaFluxKfdTargets.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/MetaFluxKfdTargets.cmake")
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/MetaFluxRdna3Targets.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/MetaFluxRdna3Targets.cmake")
+endif()
+
+set(MetaFlux_Contracts_FOUND FALSE)
+if(TARGET MetaFlux::Contracts)
+  set(MetaFlux_Contracts_FOUND TRUE)
+endif()
+
+set(MetaFlux_Runtime_FOUND FALSE)
+if(TARGET MetaFlux::RuntimeExecution)
+  set(MetaFlux_Runtime_FOUND TRUE)
+endif()
+
+set(MetaFlux_RuntimeCore_FOUND FALSE)
+if(TARGET MetaFlux::RuntimeCore AND TARGET MetaFlux::RuntimeSession)
+  set(MetaFlux_RuntimeCore_FOUND TRUE)
+endif()
+
+set(MetaFlux_KfdExecution_FOUND FALSE)
+if(TARGET MetaFlux::ExecutionAmdKfdCore AND TARGET MetaFlux::ExecutionAmdKfdBridge)
+  set(MetaFlux_KfdExecution_FOUND TRUE)
+endif()
+
+set(MetaFlux_Rdna3Compute_FOUND FALSE)
+if(TARGET MetaFlux::ComputeAmdRdna3Dispatch AND TARGET MetaFlux::ComputeAmdRdna3Kernels)
+  set(MetaFlux_Rdna3Compute_FOUND TRUE)
+endif()
+
+set(MetaFlux_Transports_FOUND FALSE)
+if(TARGET MetaFlux::TransportMemfdClient OR TARGET MetaFlux::TransportCdevClient OR TARGET MetaFlux::TransportVfioUserGuest)
+  set(MetaFlux_Transports_FOUND TRUE)
+endif()
+
+check_required_components(MetaFlux)

@@ -173,4 +173,12 @@ typedef struct mf_compute_top_k_request {
   uint32_t flags, pad;
   uint64_t src_stride, dst_idx_stride, dst_vals_stride;
 } mf_compute_top_k_request;
+/* Row-wise F32 argsort (1 <= cols <= 2048): dst_idx[row, 0..cols-1] = sorted I32 indices.
+ * order: 0 = ASC, 1 = DESC (deterministic ascending-index tie-break).
+ * flags bit 0: NO_BARRIER. */
+typedef struct mf_compute_argsort_request {
+  uint64_t dst_idx, src;
+  uint64_t src_stride, dst_stride;
+  uint32_t cols, rows, order, flags;
+} mf_compute_argsort_request;
 #endif

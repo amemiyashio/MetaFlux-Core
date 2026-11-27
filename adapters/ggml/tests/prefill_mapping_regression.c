@@ -86,12 +86,12 @@ static hsa_status_t mock_unlock_memory(void * host) {
 }
 
 int main(void) {
-    s_kfd_active = 1;
-    s_fn.memory_lock = mock_lock_memory;
-    s_fn.memory_unlock = mock_unlock_memory;
-    s_fn.memory_allocate = mock_allocate_memory;
-    s_fn.memory_free = mock_free_memory;
-    s_host_region.handle = 1;
+    g_kfd.active = 1;
+    g_kfd.fn.memory_lock = mock_lock_memory;
+    g_kfd.fn.memory_unlock = mock_unlock_memory;
+    g_kfd.fn.memory_allocate = mock_allocate_memory;
+    g_kfd.fn.memory_free = mock_free_memory;
+    g_kfd.host_region.handle = 1;
 
     int failures = 0;
 

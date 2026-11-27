@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "metaflux/compute/amd/rdna3/device_ops.h"
 #include "metaflux/compute/amd/rdna3/dispatch.h"
 #include "metaflux/backend/execution.h"
 #include "metaflux/runtime/amd.h"
@@ -60,9 +61,12 @@ int mf_kfd_bridge_resolve_host(uint64_t owner,uint64_t address,size_t bytes,void
   (void)owner;(void)address;(void)bytes;(void)host;return -1;
 }
 static uint64_t flush_count;
+static uint64_t graph_epoch;
 double mf_queue_now(void) { return 0.0; }
 bool mf_queue_flush(void) { ++flush_count; return !fail_wait; }
 uint64_t mf_queue_flushes(void) { return flush_count; }
+void mf_queue_begin_graph(void) { ++graph_epoch; }
+uint64_t mf_queue_graph_epoch(void) { return graph_epoch; }
 void mf_queue_set_graph_async(bool enabled) { (void)enabled; }
 bool mf_queue_is_graph_async(void) { return false; }
 
@@ -238,5 +242,15 @@ int main(void) {
   assert(!mf_compute_binary((mf_compute_binary_kind)99,&binary));
   mf_compute_norm_request norm={0};assert(!mf_compute_norm(&norm));
   mf_compute_attention_request attention={0};assert(!mf_compute_attention(&attention));
+  /* Verify pluggable device_ops vtable override and restore. */
+  {
+    const mf_rdna3_device_ops *def = mf_rdna3_default_device_ops();
+    assert(mf_rdna3_get_device_ops() == def);
+    mf_rdna3_device_ops custom = *def;
+    mf_rdna3_set_device_ops(&custom);
+    assert(mf_rdna3_get_device_ops() == &custom);
+    mf_rdna3_set_device_ops(NULL);
+    assert(mf_rdna3_get_device_ops() == def);
+  }
   free(weights);return 0;
 }

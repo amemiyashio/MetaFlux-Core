@@ -24,7 +24,7 @@ add_custom_command(
     "${PROJECT_SOURCE_DIR}/contracts/uapi/linux/v1/schema/uapi.json"
   VERBATIM
 )
-add_custom_target(metaflux_transport_schema DEPENDS "${METAFLUX_TRANSPORT_SCHEMA_HEADER}")
+add_custom_target(metaflux_transport_schema ALL DEPENDS "${METAFLUX_TRANSPORT_SCHEMA_HEADER}")
 add_library(metaflux_transport_schema_projection INTERFACE)
 add_library(MetaFlux::TransportSchema ALIAS metaflux_transport_schema_projection)
 add_dependencies(metaflux_transport_schema_projection metaflux_transport_schema)
@@ -48,6 +48,7 @@ add_custom_command(
 )
 add_custom_target(
   metaflux_vfio_user_profile
+  ALL
   DEPENDS "${METAFLUX_VFIO_USER_PROFILE_HEADER}"
 )
 add_dependencies(metaflux_transport_schema_projection metaflux_vfio_user_profile)
@@ -76,6 +77,7 @@ add_custom_command(
 )
 add_custom_target(
   metaflux_pci_guest_profile
+  ALL
   DEPENDS "${METAFLUX_PCI_GUEST_PROFILE_HEADER}"
 )
 add_dependencies(metaflux_transport_schema_projection metaflux_pci_guest_profile)

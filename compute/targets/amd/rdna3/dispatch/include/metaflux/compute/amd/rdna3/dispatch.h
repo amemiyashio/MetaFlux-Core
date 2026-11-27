@@ -56,6 +56,7 @@ bool mf_compute_argmax(const mf_compute_argmax_request *);
 bool mf_compute_fill(const mf_compute_fill_request *);
 bool mf_compute_pad(const mf_compute_pad_request *);
 bool mf_compute_top_k(const mf_compute_top_k_request *);
+bool mf_compute_argsort(const mf_compute_argsort_request *);
 #ifdef __cplusplus
 }
 #endif

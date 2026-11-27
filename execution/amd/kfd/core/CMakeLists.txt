@@ -2,11 +2,16 @@ find_path(HSA_HEADER_DIR NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/ro
 add_library(metaflux_execution_amd_kfd_core STATIC src/core.c)
 add_library(MetaFlux::ExecutionAmdKfdCore ALIAS metaflux_execution_amd_kfd_core)
 target_include_directories(metaflux_execution_amd_kfd_core PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_include_directories(metaflux_execution_amd_kfd_core SYSTEM PUBLIC "${HSA_HEADER_DIR}")
+set_target_properties(metaflux_execution_amd_kfd_core PROPERTIES EXPORT_NAME ExecutionAmdKfdCore)
 metaflux_configure_target(metaflux_execution_amd_kfd_core C)
 metaflux_register_component_graph_entry(
   metaflux_execution_amd_kfd_core execution.amd.kfd.core execution-host C)
+install(TARGETS metaflux_execution_amd_kfd_core EXPORT MetaFluxKfdTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT KfdExecution)
+install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT KfdExecution)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   find_package(Threads REQUIRED)

@@ -1,5 +1,5 @@
+#include "metaflux/compute/amd/rdna3/device_ops.h"
 #include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "kfd_driver_bridge.h"
 #include "metaflux/contracts/operator/gemm.h"
 #include <string.h>
 
@@ -31,7 +31,7 @@ static mf_backend_status_v1 execute_gemm(mf_compute_context* context,const mf_ge
       desc->b.shape[0]!=desc->k || desc->b.shape[1]!=desc->n ||
       desc->d.shape[0]!=desc->m || desc->d.shape[1]!=desc->n) return MF_BACKEND_INVALID_ARGUMENT;
   void* output=NULL;
-  if (mf_kfd_bridge_resolve_host(context->generation,desc->d.device_address,
+  if (mf_rdna3_get_device_ops()->resolve_host(context->generation,desc->d.device_address,
       (size_t)desc->m*(size_t)desc->n*sizeof(float),&output)) return MF_BACKEND_INVALID_ARGUMENT;
   mf_compute_weight weight={0};
   weight.k=(uint32_t)desc->k;weight.n=(uint32_t)desc->n;weight.w4=true;
@@ -44,7 +44,7 @@ static mf_backend_status_v1 execute_gemm(mf_compute_context* context,const mf_ge
 }
 
 mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf_compute_call* call) {
-  if (!context->generation || context->generation!=mf_kfd_bridge_generation()) return MF_BACKEND_DEVICE_LOST;
+  if (!context->generation || context->generation!=mf_rdna3_get_device_ops()->generation()) return MF_BACKEND_DEVICE_LOST;
   if (call->argument_format==MF_COMPUTE_ARGUMENTS_DESCRIPTOR) {
     if (call->operation!=MF_COMPUTE_GEMM) return MF_BACKEND_UNSUPPORTED;
     if (call->argument_size!=sizeof(mf_gemm_descriptor_t)) return MF_BACKEND_INVALID_ARGUMENT;
@@ -124,6 +124,9 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
     case MF_COMPUTE_REDUCE:
       if (call->argument_size==sizeof(mf_compute_top_k_request)) {
         success=mf_compute_top_k(call->arguments);break;
+      }
+      if (call->argument_size==sizeof(mf_compute_argsort_request)) {
+        success=mf_compute_argsort(call->arguments);break;
       }
       if (call->argument_size!=sizeof(mf_compute_argmax_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_argmax(call->arguments);break;
