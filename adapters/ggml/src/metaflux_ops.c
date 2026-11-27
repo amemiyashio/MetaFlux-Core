@@ -427,9 +427,11 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
  * it asked. They move no data: the node's data pointer already describes the view
  * of its source, and only the strides differ from a contiguous tensor. */
 static bool mf_kv_rows_supported(const struct ggml_tensor *node) {
-    if (!mf_gpu_compute_enabled() || !node || node->op!=GGML_OP_SET_ROWS ||
-        !node->src[0] || !node->src[1]) return false;
+    if (!node || node->op!=GGML_OP_SET_ROWS || !node->src[0] || !node->src[1]) return false;
     const struct ggml_tensor *src=node->src[0],*idx=node->src[1];
+    const bool dst_f32 = (node->type == GGML_TYPE_F32 && node->nb[0] == 4 &&
+                          node->nb[1] >= (size_t)node->ne[0] * 4U);
+    if (!dst_f32 && !mf_gpu_compute_enabled()) return false;
     const bool dst_f16 = (node->type == GGML_TYPE_F16 && node->nb[0] == 2 &&
                           node->nb[1] >= (size_t)node->ne[0] * 2U);
     const bool dst_q8_0 = (node->type == GGML_TYPE_Q8_0 && (node->ne[0] % 32) == 0 &&
@@ -438,12 +440,14 @@ static bool mf_kv_rows_supported(const struct ggml_tensor *node) {
     const bool dst_q4_0 = (node->type == GGML_TYPE_Q4_0 && (node->ne[0] % 32) == 0 &&
                            node->nb[0] == 18 &&
                            node->nb[1] >= (size_t)(node->ne[0] / 32) * 18U);
-    return (dst_f16 || dst_q8_0 || dst_q4_0) && src->type==GGML_TYPE_F32 && idx->type==GGML_TYPE_I64 &&
+    const bool idx_ok = (idx->type == GGML_TYPE_I64 && idx->nb[0] == 8) ||
+                        (dst_f32 && idx->type == GGML_TYPE_I32 && idx->nb[0] == 4);
+    return (dst_f16 || dst_q8_0 || dst_q4_0 || dst_f32) && src->type==GGML_TYPE_F32 && idx_ok &&
         src->ne[0]>0 && src->ne[1]>0 && node->ne[1]>0 &&
         src->ne[0]==node->ne[0] && src->ne[1]==idx->ne[0] &&
         src->ne[2]==1 && src->ne[3]==1 && node->ne[2]==1 && node->ne[3]==1 &&
         idx->ne[1]==1 && idx->ne[2]==1 && idx->ne[3]==1 &&
-        src->nb[0]==4 && idx->nb[0]==8 &&
+        src->nb[0]==4 &&
         src->nb[1]>=(size_t)src->ne[0]*4 &&
         (uint64_t)src->ne[0]*(uint64_t)src->ne[1]<=UINT32_MAX-255U && node->ne[1]<=UINT32_MAX;
 }
@@ -451,25 +455,81 @@ static bool mf_kv_rows_dispatch(struct ggml_tensor *node) {
     return mf_ops_dispatch_kv_rows_flags(node, false);
 }
 
+static bool mf_get_rows_src_fmt(const struct ggml_tensor *node, uint32_t *out_fmt) {
+    const struct ggml_tensor *src = node->src[0];
+    if (node->type == GGML_TYPE_I32) {
+        if (src->type != GGML_TYPE_I32 || src->nb[0] != 4 || node->nb[0] != 4 ||
+            src->nb[1] < (size_t)src->ne[0] * 4U || node->nb[1] < (size_t)node->ne[0] * 4U) {
+            return false;
+        }
+        *out_fmt = 0U;
+        return true;
+    }
+    if (node->type != GGML_TYPE_F32 || node->nb[0] != 4 || node->nb[1] < (size_t)node->ne[0] * 4U) {
+        return false;
+    }
+    switch (src->type) {
+        case GGML_TYPE_F32:
+            if (src->nb[0] != 4 || src->nb[1] < (size_t)src->ne[0] * 4U) return false;
+            *out_fmt = 0U;
+            return true;
+        case GGML_TYPE_F16:
+            if (src->nb[0] != 2 || src->nb[1] < (size_t)src->ne[0] * 2U) return false;
+            *out_fmt = 1U;
+            return true;
+        case GGML_TYPE_Q8_0:
+            if ((src->ne[0] % 32) != 0 || src->nb[0] != 34 ||
+                src->nb[1] < (size_t)(src->ne[0] / 32) * 34U) return false;
+            *out_fmt = 2U;
+            return true;
+        case GGML_TYPE_Q4_0:
+            if ((src->ne[0] % 32) != 0 || src->nb[0] != 18 ||
+                src->nb[1] < (size_t)(src->ne[0] / 32) * 18U) return false;
+            *out_fmt = 3U;
+            return true;
+        case GGML_TYPE_Q4_K:
+            if ((src->ne[0] % 256) != 0 || src->nb[0] != 144 ||
+                src->nb[1] < (size_t)(src->ne[0] / 256) * 144U) return false;
+            *out_fmt = 4U;
+            return true;
+        case GGML_TYPE_Q6_K:
+            if ((src->ne[0] % 256) != 0 || src->nb[0] != 210 ||
+                src->nb[1] < (size_t)(src->ne[0] / 256) * 210U) return false;
+            *out_fmt = 5U;
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool mf_get_rows_supported(const struct ggml_tensor *node) {
-    if (!mf_gpu_compute_enabled() || !node || node->op != GGML_OP_GET_ROWS ||
-        !node->src[0] || !node->src[1]) return false;
+    if (!node || node->op != GGML_OP_GET_ROWS || !node->src[0] || !node->src[1]) return false;
     const struct ggml_tensor *src = node->src[0], *idx = node->src[1];
-    return node->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32 && idx->type == GGML_TYPE_I32 &&
-        src->ne[0] > 0 && src->ne[1] > 0 && idx->ne[0] > 0 &&
-        node->ne[0] == src->ne[0] && node->ne[1] == idx->ne[0] &&
-        src->ne[2] == 1 && src->ne[3] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
-        idx->ne[1] == 1 && idx->ne[2] == 1 && idx->ne[3] == 1 &&
-        src->nb[0] == 4 && node->nb[0] == 4 && idx->nb[0] == 4 &&
-        src->nb[1] >= (size_t)src->ne[0] * 4 && node->nb[1] >= (size_t)node->ne[0] * 4 &&
-        (uint64_t)node->ne[0] * (uint64_t)node->ne[1] <= UINT32_MAX - 255U &&
-        src->ne[1] <= UINT32_MAX;
+    /* Do not claim GET_ROWS on CPU-resident weight tables (e.g. mmap token_embd),
+     * otherwise ggml_backend_sched copies the entire table every graph compute. */
+    if (src->buffer != NULL && src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_I32) {
+        const char *bname = ggml_backend_buffer_name(src->buffer);
+        if (!bname || strcmp(bname, "MetaFlux") != 0) return false;
+    }
+    uint32_t fmt = 0U;
+    if (idx->type != GGML_TYPE_I32 || idx->nb[0] != 4 ||
+        src->ne[0] <= 0 || src->ne[1] <= 0 || idx->ne[0] <= 0 ||
+        node->ne[0] != src->ne[0] || node->ne[1] != idx->ne[0] ||
+        src->ne[2] != 1 || src->ne[3] != 1 || node->ne[2] != 1 || node->ne[3] != 1 ||
+        idx->ne[1] != 1 || idx->ne[2] != 1 || idx->ne[3] != 1 ||
+        (uint64_t)node->ne[0] * (uint64_t)node->ne[1] > UINT32_MAX - 255U ||
+        src->ne[1] > UINT32_MAX) {
+        return false;
+    }
+    return mf_get_rows_src_fmt(node, &fmt);
 }
 
 static bool mf_get_rows_dispatch(struct ggml_tensor *node) {
     if (!mf_get_rows_supported(node) || !node->data || !node->src[0]->data || !node->src[1]->data) {
         return false;
     }
+    uint32_t fmt = 0U;
+    if (!mf_get_rows_src_fmt(node, &fmt)) return false;
     const struct ggml_tensor *src = node->src[0];
     const size_t dst_bytes = ggml_nbytes(node);
     const size_t src_bytes = ggml_nbytes(src);
@@ -481,6 +541,7 @@ static bool mf_get_rows_dispatch(struct ggml_tensor *node) {
     r.columns = (uint32_t)node->ne[0];
     r.rows = (uint32_t)node->ne[1];
     r.src_rows = (uint32_t)src->ne[1];
+    r.flags = fmt << 1U;
     r.src_stride = src->nb[1];
     r.dst_stride = node->nb[1];
     if (!mf_tensor_address(node, &r.dst) || !mf_tensor_address(src, &r.src) ||
@@ -491,15 +552,21 @@ static bool mf_get_rows_dispatch(struct ggml_tensor *node) {
 }
 
 bool mf_ops_dispatch_kv_rows_flags(struct ggml_tensor *node, bool no_barrier) {
-    if (!mf_kv_rows_supported(node) || !node->src[1]->data) return false;
-    const int64_t *indices=node->src[1]->data;
-    for (int64_t i=0;i<node->src[1]->ne[0];++i)
-        if (indices[i]<0 || indices[i]>=node->ne[1]) return false;
+    if (!mf_kv_rows_supported(node) || !node->data || !node->src[0]->data || !node->src[1]->data) return false;
+    const bool dst_f32 = (node->type == GGML_TYPE_F32);
+    const bool idx_i32 = (node->src[1]->type == GGML_TYPE_I32);
+    if (!dst_f32 && !idx_i32) {
+        const int64_t *indices = node->src[1]->data;
+        for (int64_t i = 0; i < node->src[1]->ne[0]; ++i)
+            if (indices[i] < 0 || indices[i] >= node->ne[1]) return false;
+    }
     mf_compute_kv_rows_request r={0};
     r.columns=(uint32_t)node->ne[0];r.rows=(uint32_t)node->src[0]->ne[1];r.dst_rows=(uint32_t)node->ne[1];
     r.pad = (no_barrier ? 1U : 0U) |
             (node->type == GGML_TYPE_Q8_0 ? 2U : 0U) |
-            (node->type == GGML_TYPE_Q4_0 ? 4U : 0U);
+            (node->type == GGML_TYPE_Q4_0 ? 4U : 0U) |
+            (dst_f32 ? 8U : 0U) |
+            (idx_i32 ? 16U : 0U);
     r.src_stride=node->src[0]->nb[1];r.dst_stride=node->nb[1];
     if (!mf_tensor_address(node,&r.dst) || !mf_tensor_address(node->src[0],&r.src) ||
         !mf_tensor_address(node->src[1],&r.indices)) return false;
@@ -742,12 +809,177 @@ static bool mf_argmax_dispatch(struct ggml_tensor * node) {
     return mf_adapter_compute(MF_COMPUTE_REDUCE, &req, sizeof(req), NULL, 0);
 }
 
+static bool mf_fill_supported(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_FILL || node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n = ggml_nelements(node);
+    if (n <= 0 || (uint64_t)n > UINT32_MAX - 255U) return false;
+    return (size_t)node->nb[0] == sizeof(float) &&
+           (size_t)node->nb[1] == (size_t)node->ne[0] * sizeof(float) &&
+           (size_t)node->nb[2] == (size_t)node->nb[1] * (size_t)node->ne[1] &&
+           (size_t)node->nb[3] == (size_t)node->nb[2] * (size_t)node->ne[2];
+}
+
+static bool mf_fill_dispatch(struct ggml_tensor * node) {
+    if (!mf_fill_supported(node) || !node->data) return false;
+    mf_compute_fill_request req = {0};
+    req.n = (uint32_t)ggml_nelements(node);
+    req.value = mf_op_param_f32(node, 0);
+    if (!mf_tensor_address(node, &req.dst)) return false;
+    return mf_adapter_compute(MF_COMPUTE_FILL, &req, sizeof(req), NULL, 0);
+}
+
+static bool mf_pad_supported(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_PAD || !node->src[0]) {
+        return false;
+    }
+    const struct ggml_tensor * src = node->src[0];
+    if (node->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32) return false;
+    if (node->ne[2] != 1 || node->ne[3] != 1 || src->ne[2] != 1 || src->ne[3] != 1) return false;
+    if (node->ne[0] <= 0 || node->ne[1] <= 0 || src->ne[0] <= 0 || src->ne[1] <= 0) return false;
+    const int32_t lp0 = node->op_params[0], rp0 = node->op_params[1];
+    const int32_t lp1 = node->op_params[2], rp1 = node->op_params[3];
+    if (lp0 < 0 || rp0 < 0 || lp1 < 0 || rp1 < 0 ||
+        node->op_params[4] != 0 || node->op_params[5] != 0 ||
+        node->op_params[6] != 0 || node->op_params[7] != 0 ||
+        node->op_params[8] != 0) {
+        return false;
+    }
+    if (node->ne[0] != src->ne[0] + lp0 + rp0 || node->ne[1] != src->ne[1] + lp1 + rp1) {
+        return false;
+    }
+    return (size_t)src->nb[0] == sizeof(float) && (size_t)node->nb[0] == sizeof(float) &&
+           (size_t)src->nb[1] >= (size_t)src->ne[0] * sizeof(float) &&
+           (size_t)node->nb[1] >= (size_t)node->ne[0] * sizeof(float) &&
+           (uint64_t)node->ne[0] <= UINT32_MAX - 255U && (uint64_t)node->ne[1] <= UINT32_MAX;
+}
+
+static bool mf_pad_dispatch(struct ggml_tensor * node) {
+    if (!mf_pad_supported(node) || !node->data || !node->src[0]->data) return false;
+    const struct ggml_tensor * src = node->src[0];
+    const size_t dst_bytes = ggml_nbytes(node), src_bytes = ggml_nbytes(src);
+    const uintptr_t pd = (uintptr_t)node->data, ps = (uintptr_t)src->data;
+    if (!(pd + dst_bytes <= ps || ps + src_bytes <= pd)) return false;
+    mf_compute_pad_request req = {0};
+    req.dst_ne0 = (uint32_t)node->ne[0];
+    req.dst_ne1 = (uint32_t)node->ne[1];
+    req.src_ne0 = (uint32_t)src->ne[0];
+    req.src_ne1 = (uint32_t)src->ne[1];
+    req.lp0 = (uint32_t)node->op_params[0];
+    req.lp1 = (uint32_t)node->op_params[2];
+    req.src_stride = src->nb[1];
+    req.dst_stride = node->nb[1];
+    if (!mf_tensor_address(node, &req.dst) || !mf_tensor_address(src, &req.src)) return false;
+    return mf_adapter_compute(MF_COMPUTE_FILL, &req, sizeof(req), NULL, 0);
+}
+
+static bool mf_top_k_supported(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_TOP_K || !node->src[0]) {
+        return false;
+    }
+    const struct ggml_tensor * a = node->src[0];
+    if (node->type != GGML_TYPE_I32 || a->type != GGML_TYPE_F32) return false;
+    if (node->ne[0] <= 0 || node->ne[0] > 256 || a->ne[0] < node->ne[0] || a->ne[0] > INT32_MAX) {
+        return false;
+    }
+    if (a->ne[1] <= 0 || a->ne[1] > UINT32_MAX || node->ne[1] != a->ne[1] ||
+        a->ne[2] != 1 || a->ne[3] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    return (size_t)a->nb[0] == sizeof(float) &&
+           (size_t)a->nb[1] >= (size_t)a->ne[0] * sizeof(float) && (a->nb[1] & 3U) == 0U &&
+           (size_t)node->nb[0] == sizeof(int32_t) &&
+           (size_t)node->nb[1] >= (size_t)node->ne[0] * sizeof(int32_t);
+}
+
+static bool mf_top_k_dispatch(struct ggml_tensor * node) {
+    if (!mf_top_k_supported(node) || !node->data || !node->src[0]->data) return false;
+    const struct ggml_tensor * a = node->src[0];
+    const size_t dst_bytes = ggml_nbytes(node), src_bytes = ggml_nbytes(a);
+    const uintptr_t pd = (uintptr_t)node->data, ps = (uintptr_t)a->data;
+    if (!(pd + dst_bytes <= ps || ps + src_bytes <= pd)) return false;
+    mf_compute_top_k_request req = {0};
+    req.cols = (uint32_t)a->ne[0];
+    req.rows = (uint32_t)a->ne[1];
+    req.k = (uint32_t)node->ne[0];
+    req.src_stride = a->nb[1];
+    req.dst_idx_stride = node->nb[1];
+    if (!mf_tensor_address(node, &req.dst_idx) || !mf_tensor_address(a, &req.src)) return false;
+    return mf_adapter_compute(MF_COMPUTE_REDUCE, &req, sizeof(req), NULL, 0);
+}
+
+bool mf_ops_dispatch_top_k_fused(struct ggml_tensor * top_k_node,
+                                 struct ggml_tensor * vals_node,
+                                 const struct ggml_tensor * logits_src,
+                                 const struct ggml_tensor * bias_vals,
+                                 const struct ggml_tensor * bias_idxs,
+                                 bool no_barrier) {
+    if (!mf_top_k_supported(top_k_node) || !logits_src || !top_k_node->data || !logits_src->data) {
+        return false;
+    }
+    if (logits_src->type != GGML_TYPE_F32 || logits_src->ne[1] != 1 ||
+        logits_src->ne[2] != 1 || logits_src->ne[3] != 1 ||
+        (size_t)logits_src->nb[0] != sizeof(float) ||
+        logits_src->ne[0] != top_k_node->src[0]->ne[0]) {
+        return false;
+    }
+    uint32_t n_bias = 0U;
+    if (bias_vals != NULL || bias_idxs != NULL) {
+        if (!bias_vals || !bias_idxs || !bias_vals->data || !bias_idxs->data ||
+            bias_vals->type != GGML_TYPE_F32 || bias_idxs->type != GGML_TYPE_I32 ||
+            bias_vals->ne[0] != 1 || bias_vals->ne[1] <= 0 || bias_vals->ne[1] > 64 ||
+            bias_idxs->ne[0] != bias_vals->ne[1] ||
+            (size_t)bias_vals->nb[0] != sizeof(float) || (size_t)bias_vals->nb[1] != sizeof(float) ||
+            (size_t)bias_idxs->nb[0] != sizeof(int32_t)) {
+            return false;
+        }
+        n_bias = (uint32_t)bias_vals->ne[1];
+    }
+    if (vals_node != NULL) {
+        if (!vals_node->data || vals_node->type != GGML_TYPE_F32 ||
+            vals_node->ne[0] != 1 || vals_node->ne[1] != top_k_node->ne[0] ||
+            vals_node->ne[2] != 1 || vals_node->ne[3] != 1 ||
+            (size_t)vals_node->nb[0] != sizeof(float) || (size_t)vals_node->nb[1] != sizeof(float)) {
+            return false;
+        }
+    }
+    const size_t idx_bytes = ggml_nbytes(top_k_node), src_bytes = ggml_nbytes(logits_src);
+    const uintptr_t pid = (uintptr_t)top_k_node->data, ps = (uintptr_t)logits_src->data;
+    if (!(pid + idx_bytes <= ps || ps + src_bytes <= pid)) return false;
+    if (vals_node != NULL) {
+        const size_t vb = ggml_nbytes(vals_node);
+        const uintptr_t pv = (uintptr_t)vals_node->data;
+        if (!(pv + vb <= ps || ps + src_bytes <= pv) || !(pv + vb <= pid || pid + idx_bytes <= pv)) {
+            return false;
+        }
+    }
+    mf_compute_top_k_request req = {0};
+    req.cols = (uint32_t)logits_src->ne[0];
+    req.rows = 1U;
+    req.k = (uint32_t)top_k_node->ne[0];
+    req.n_bias = n_bias;
+    req.flags = no_barrier ? 1U : 0U;
+    req.src_stride = logits_src->nb[1];
+    req.dst_idx_stride = top_k_node->nb[1];
+    req.dst_vals_stride = vals_node ? (uint64_t)req.k * sizeof(float) : 0ULL;
+    if (!mf_tensor_address(top_k_node, &req.dst_idx) ||
+        !mf_tensor_address(logits_src, &req.src) ||
+        (vals_node != NULL && !mf_tensor_address(vals_node, &req.dst_vals)) ||
+        (n_bias > 0U && (!mf_tensor_address(bias_vals, &req.bias_vals) ||
+                         !mf_tensor_address(bias_idxs, &req.bias_idxs)))) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_REDUCE, &req, sizeof(req), NULL, 0);
+}
+
 bool mf_ops_supported(const struct ggml_tensor * node) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0, elements = 0, d = 0, n_kv = 0;
     uint32_t n_head_kv = 0, n_q = 0, mask_pass = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f, scale = 0.0f;
     return mf_meta_supported(node) || mf_kv_rows_supported(node) || mf_get_rows_supported(node) ||
            mf_small_f32_matmul_supported(node) || mf_argmax_supported(node) ||
+           mf_fill_supported(node) || mf_pad_supported(node) || mf_top_k_supported(node) ||
            mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor) ||
            mf_glu_shape(node, &elements) ||
            mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale);
@@ -760,6 +992,7 @@ bool mf_ops_dispatch(struct ggml_tensor * node) {
 bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version) {
     return mf_meta_dispatch(node) || mf_kv_rows_dispatch(node) || mf_get_rows_dispatch(node) ||
            mf_small_f32_matmul_dispatch(node) || mf_argmax_dispatch(node) ||
+           mf_fill_dispatch(node) || mf_pad_dispatch(node) || mf_top_k_dispatch(node) ||
            mf_rope_dispatch(node,version) || mf_glu_dispatch(node) ||
            mf_attn_dispatch(node);
 }

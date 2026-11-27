@@ -115,7 +115,16 @@ mf_backend_status_v1 mf_compute_amd_execute(mf_compute_context* context,const mf
       if (call->argument_size!=sizeof(mf_compute_ffn_swiglu_request) ||
           call->result_size!=sizeof(mf_compute_matmul_result)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_ffn_swiglu(call->arguments,call->result);break;
+    case MF_COMPUTE_FILL:
+      if (call->argument_size==sizeof(mf_compute_pad_request)) {
+        success=mf_compute_pad(call->arguments);break;
+      }
+      if (call->argument_size!=sizeof(mf_compute_fill_request)) return MF_BACKEND_INVALID_ARGUMENT;
+      success=mf_compute_fill(call->arguments);break;
     case MF_COMPUTE_REDUCE:
+      if (call->argument_size==sizeof(mf_compute_top_k_request)) {
+        success=mf_compute_top_k(call->arguments);break;
+      }
       if (call->argument_size!=sizeof(mf_compute_argmax_request)) return MF_BACKEND_INVALID_ARGUMENT;
       success=mf_compute_argmax(call->arguments);break;
     default: return MF_BACKEND_UNSUPPORTED;

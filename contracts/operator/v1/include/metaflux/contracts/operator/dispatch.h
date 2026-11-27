@@ -150,4 +150,27 @@ typedef struct mf_compute_argmax_request {
   uint32_t cols, rows;
   uint64_t src_stride;
 } mf_compute_argmax_request;
+/* Flat F32 constant fill: dst[0..n-1] = value. */
+typedef struct mf_compute_fill_request {
+  uint64_t dst;
+  uint32_t n;
+  float value;
+  uint32_t flags, pad;
+} mf_compute_fill_request;
+/* 2D non-circular F32 zero-padding: dst[y, x] = in_bounds ? src[y-lp1, x-lp0] : 0. */
+typedef struct mf_compute_pad_request {
+  uint64_t dst, src;
+  uint32_t dst_ne0, dst_ne1, src_ne0, src_ne1;
+  uint32_t lp0, lp1;
+  uint64_t src_stride, dst_stride;
+} mf_compute_pad_request;
+/* Row-wise F32 top-k (1 <= k <= 256) with optional sparse logit bias & value gather.
+ * If dst_vals != 0, also writes gathered (biased) F32 values at dst_vals[row, 0..k-1].
+ * flags bit 0: NO_BARRIER. */
+typedef struct mf_compute_top_k_request {
+  uint64_t dst_idx, dst_vals, src, bias_vals, bias_idxs;
+  uint32_t cols, rows, k, n_bias;
+  uint32_t flags, pad;
+  uint64_t src_stride, dst_idx_stride, dst_vals_stride;
+} mf_compute_top_k_request;
 #endif

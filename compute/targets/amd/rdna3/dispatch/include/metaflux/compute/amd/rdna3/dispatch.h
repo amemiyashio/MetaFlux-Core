@@ -53,6 +53,9 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *);
 bool mf_compute_get_rows(const mf_compute_get_rows_request *);
 bool mf_compute_dense_f32_matmul(const mf_compute_dense_f32_matmul_request *);
 bool mf_compute_argmax(const mf_compute_argmax_request *);
+bool mf_compute_fill(const mf_compute_fill_request *);
+bool mf_compute_pad(const mf_compute_pad_request *);
+bool mf_compute_top_k(const mf_compute_top_k_request *);
 #ifdef __cplusplus
 }
 #endif

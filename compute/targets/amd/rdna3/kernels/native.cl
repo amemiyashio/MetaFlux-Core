@@ -9964,34 +9964,31 @@ void gemm_affine_u4_wmma32(__global float *out, __global const float *a,
         }
 
         {
+            float8 t0, t1;
             {
-                float8 t;
-                short16 bf = mf_lds_b_swz_load16(lds_b, b_rd_base, 0U);
-                short16 af = *(__local const short16 *)(&lds_ah[a_sub_row * LDS_A_STRIDE_128 + 0U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, 0" : "=&v"(t) : "v"(af), "v"(bf));
-                af = *(__local const short16 *)(&lds_al[a_sub_row * LDS_A_STRIDE_128 + 0U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                bf = mf_lds_b_swz_load16(lds_b, b_rd_base, 2U);
-                af = *(__local const short16 *)(&lds_ah[a_sub_row * LDS_A_STRIDE_128 + 16U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                af = *(__local const short16 *)(&lds_al[a_sub_row * LDS_A_STRIDE_128 + 16U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                acc0 = fma(t, (float8)(sc_cur), acc0);
+                const short16 b0 = mf_lds_b_swz_load16(lds_b, b_rd_base, 0U);
+                const short16 ah0 = *(__local const short16 *)(&lds_ah[a_sub_row * LDS_A_STRIDE_128 + 0U]);
+                const short16 ah1 = *(__local const short16 *)(&lds_ah[(16U + a_sub_row) * LDS_A_STRIDE_128 + 0U]);
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, 0" : "=&v"(t0) : "v"(ah0), "v"(b0));
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, 0" : "=&v"(t1) : "v"(ah1), "v"(b0));
+                const short16 al0 = *(__local const short16 *)(&lds_al[a_sub_row * LDS_A_STRIDE_128 + 0U]);
+                const short16 al1 = *(__local const short16 *)(&lds_al[(16U + a_sub_row) * LDS_A_STRIDE_128 + 0U]);
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t0) : "v"(al0), "v"(b0));
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t1) : "v"(al1), "v"(b0));
             }
             {
-                float8 t;
-                short16 bf = mf_lds_b_swz_load16(lds_b, b_rd_base, 0U);
-                short16 af = *(__local const short16 *)(&lds_ah[(16U + a_sub_row) * LDS_A_STRIDE_128 + 0U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, 0" : "=&v"(t) : "v"(af), "v"(bf));
-                af = *(__local const short16 *)(&lds_al[(16U + a_sub_row) * LDS_A_STRIDE_128 + 0U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                bf = mf_lds_b_swz_load16(lds_b, b_rd_base, 2U);
-                af = *(__local const short16 *)(&lds_ah[(16U + a_sub_row) * LDS_A_STRIDE_128 + 16U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                af = *(__local const short16 *)(&lds_al[(16U + a_sub_row) * LDS_A_STRIDE_128 + 16U]);
-                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t) : "v"(af), "v"(bf));
-                acc1 = fma(t, (float8)(sc_cur), acc1);
+                const short16 b1 = mf_lds_b_swz_load16(lds_b, b_rd_base, 2U);
+                const short16 ah0 = *(__local const short16 *)(&lds_ah[a_sub_row * LDS_A_STRIDE_128 + 16U]);
+                const short16 ah1 = *(__local const short16 *)(&lds_ah[(16U + a_sub_row) * LDS_A_STRIDE_128 + 16U]);
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t0) : "v"(ah0), "v"(b1));
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t1) : "v"(ah1), "v"(b1));
+                const short16 al0 = *(__local const short16 *)(&lds_al[a_sub_row * LDS_A_STRIDE_128 + 16U]);
+                const short16 al1 = *(__local const short16 *)(&lds_al[(16U + a_sub_row) * LDS_A_STRIDE_128 + 16U]);
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t0) : "v"(al0), "v"(b1));
+                __asm__ volatile ("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(t1) : "v"(al1), "v"(b1));
             }
+            acc0 = fma(t0, (float8)(sc_cur), acc0);
+            acc1 = fma(t1, (float8)(sc_cur), acc1);
         }
         if (offsets != 0) {
             const uint r0 = (lane < 16U) ? 0U : 8U;
@@ -11284,4 +11281,552 @@ void gemv_w4a16_rows8(
     __global const uint *packed, __global const short *scales,
     uint n, uint k, uint splits, uint group_size, uint m, uint pad) {
     gemv_w4a16_row_tile(out, a, packed, scales, n, k, splits, group_size, m, 8U);
+}
+
+// Gather quantized/F16 embedding rows into F32 destination rows by I32 row indices.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void get_rows_f16_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint src_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int source = indices[row];
+    if (source < 0 || (uint)source >= src_rows) return;
+    __global const ushort *input = (__global const ushort *)(src + (ulong)source * src_stride);
+    __global float *output = (__global float *)(dst + (ulong)row * dst_stride);
+    output[col] = (float)as_half(input[col]);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void get_rows_q8_0_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint src_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int source = indices[row];
+    if (source < 0 || (uint)source >= src_rows) return;
+    const uint blk = col >> 5;
+    const uint l = col & 31U;
+    __global const uchar *b = src + (ulong)source * src_stride + (ulong)blk * 34UL;
+    const float d = (float)as_half((ushort)((uint)b[0] | ((uint)b[1] << 8)));
+    const int q = (int)((__global const signed char *)(b + 2U))[l];
+    __global float *output = (__global float *)(dst + (ulong)row * dst_stride);
+    output[col] = d * (float)q;
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void get_rows_q4_0_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint src_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int source = indices[row];
+    if (source < 0 || (uint)source >= src_rows) return;
+    const uint blk = col >> 5;
+    const uint l = col & 31U;
+    __global const uchar *b = src + (ulong)source * src_stride + (ulong)blk * 18UL;
+    const float d = (float)as_half((ushort)((uint)b[0] | ((uint)b[1] << 8)));
+    const uint q = (l < 16U) ? ((uint)b[2U + l] & 15U) : ((uint)b[2U + l - 16U] >> 4);
+    __global float *output = (__global float *)(dst + (ulong)row * dst_stride);
+    output[col] = d * (float)((int)q - 8);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void get_rows_q4_k_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint src_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int source = indices[row];
+    if (source < 0 || (uint)source >= src_rows) return;
+    const uint blk = col >> 8;
+    const uint in_blk = col & 255U;
+    const uint sub = in_blk >> 5;
+    const uint l = in_blk & 31U;
+    __global const uchar *b = src + (ulong)source * src_stride + (ulong)blk * 144UL;
+    const float d = (float)as_half((ushort)((uint)b[0] | ((uint)b[1] << 8)));
+    const float dmin = (float)as_half((ushort)((uint)b[2] | ((uint)b[3] << 8)));
+    __global const uchar *p = b + 4U;
+    const uint sc = (sub < 4U) ? (uint)(p[sub] & 63U)
+                               : ((uint)(p[sub + 4U] & 15U) | (((uint)p[sub - 4U] >> 6) << 4));
+    const uint mn = (sub < 4U) ? (uint)(p[sub + 4U] & 63U)
+                               : (((uint)p[sub + 4U] >> 4) | (((uint)p[sub] >> 6) << 4));
+    __global const uchar *qs = b + 16U + (sub >> 1) * 32U;
+    const uint q4 = ((uint)qs[l] >> ((sub & 1U) * 4U)) & 15U;
+    __global float *output = (__global float *)(dst + (ulong)row * dst_stride);
+    output[col] = (d * (float)sc) * (float)q4 - (dmin * (float)mn);
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void get_rows_q6_k_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint src_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int source = indices[row];
+    if (source < 0 || (uint)source >= src_rows) return;
+    const uint blk = col >> 8;
+    const uint in_blk = col & 255U;
+    const uint h = in_blk >> 7;
+    const uint in_h = in_blk & 127U;
+    const uint part = in_h >> 5;
+    const uint l = in_h & 31U;
+    __global const uchar *b = src + (ulong)source * src_stride + (ulong)blk * 210UL;
+    const float d = (float)as_half((ushort)((uint)b[208] | ((uint)b[209] << 8)));
+    __global const uchar *ql = b + h * 64U + (part & 1U) * 32U;
+    __global const uchar *qh = b + 128U + h * 32U;
+    __global const signed char *sc = (__global const signed char *)(b + 192U + h * 8U);
+    const uint ql_shift = (part >= 2U) ? 4U : 0U;
+    const uint qh_shift = part * 2U;
+    const int q6 = (int)((((uint)ql[l] >> ql_shift) & 15U) | ((((uint)qh[l] >> qh_shift) & 3U) << 4)) - 32;
+    const float s = d * (float)sc[part * 2U + (l >> 4)];
+    __global float *output = (__global float *)(dst + (ulong)row * dst_stride);
+    output[col] = s * (float)q6;
+}
+
+// Scatter F32 rows into F32 destination by I32 or I64 row indices.
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void set_rows_f32_i32(__global uchar *dst, __global const uchar *src,
+    __global const int *indices, uint columns, uint rows, uint dst_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const int target = indices[row];
+    if (target < 0 || (uint)target >= dst_rows) return;
+    __global const float *input = (__global const float *)(src + (ulong)row * src_stride);
+    __global float *output = (__global float *)(dst + (ulong)target * dst_stride);
+    output[col] = input[col];
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void set_rows_f32_i64(__global uchar *dst, __global const uchar *src,
+    __global const long *indices, uint columns, uint rows, uint dst_rows, uint pad,
+    ulong src_stride, ulong dst_stride) {
+    (void)pad;
+    const uint col = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (col >= columns || row >= rows) return;
+    const long target = indices[row];
+    if (target < 0 || (ulong)target >= (ulong)dst_rows) return;
+    __global const float *input = (__global const float *)(src + (ulong)row * src_stride);
+    __global float *output = (__global float *)(dst + (ulong)target * dst_stride);
+    output[col] = input[col];
+}
+
+// Flat F32 constant fill (float4 vectorized fast path + scalar tail).
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void fill_f32(__global float *dst, uint n, float value, uint pad0, uint pad1) {
+    (void)pad0; (void)pad1;
+    const uint idx = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const uint base = idx << 2;
+    if (base + 3U < n && (((ulong)dst) & 15UL) == 0UL) {
+        ((__global float4 *)dst)[idx] = (float4)(value, value, value, value);
+    } else {
+        for (uint j = 0U; j < 4U; ++j) {
+            if (base + j < n) dst[base + j] = value;
+        }
+    }
+}
+
+// 2D non-circular F32 zero-padding (vectorized float4 fast path for aligned lp0==0).
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void pad_f32_2d(__global uchar *dst, __global const uchar *src,
+    uint dst_ne0, uint dst_ne1, uint src_ne0, uint src_ne1,
+    uint lp0, uint lp1, ulong src_stride, ulong dst_stride) {
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= dst_ne1) return;
+    const uint tid = __builtin_amdgcn_workgroup_id_x() * 256U + __builtin_amdgcn_workitem_id_x();
+    const bool in_y = (row >= lp1) && ((row - lp1) < src_ne1);
+    __global float *drow = (__global float *)(dst + (ulong)row * dst_stride);
+    if (lp0 == 0U && (dst_ne0 & 3U) == 0U && (src_ne0 & 3U) == 0U &&
+        ((((ulong)drow) | ((ulong)src) | src_stride) & 15UL) == 0UL) {
+        const uint col4 = tid;
+        if (col4 >= (dst_ne0 >> 2)) return;
+        if (in_y && col4 < (src_ne0 >> 2)) {
+            __global const float4 *srow = (__global const float4 *)(src + (ulong)(row - lp1) * src_stride);
+            ((__global float4 *)drow)[col4] = srow[col4];
+        } else {
+            ((__global float4 *)drow)[col4] = (float4)(0.0f);
+        }
+        return;
+    }
+    const uint base = tid << 2;
+    __global const float *srow = in_y ? (__global const float *)(src + (ulong)(row - lp1) * src_stride) : 0;
+    for (uint j = 0U; j < 4U; ++j) {
+        const uint col = base + j;
+        if (col >= dst_ne0) break;
+        const bool in_x = (col >= lp0) && ((col - lp0) < src_ne0);
+        drow[col] = (in_y && in_x) ? srow[col - lp0] : 0.0f;
+    }
+}
+
+static inline __attribute__((always_inline)) uint mf_f32_sort_key(float v) {
+    if (isnan(v)) return 0U;
+    if (v == 0.0f) v = 0.0f;
+    const uint b = as_uint(v);
+    return (b & 0x80000000U) ? (~b) : (b | 0x80000000U);
+}
+
+static inline __attribute__((always_inline))
+float mf_apply_sparse_bias(float v, uint col, uint n_bias, uint bmin, uint bmax,
+                           __local const int *lds_bidx, __local const float *lds_bval) {
+    if (n_bias > 0U && col >= bmin && col <= bmax) {
+        for (int j = (int)n_bias - 1; j >= 0; --j) {
+            if ((uint)lds_bidx[j] == col) {
+                return v + lds_bval[j];
+            }
+        }
+    }
+    return v;
+}
+
+// Exact single-WG (256-thread) row-wise F32 top-k (1 <= k <= 256) with optional sparse
+// logit-bias fusion and optional gathered F32 output values. Uses 2048-bin radix-select
+// over IEEE-754 sortable keys + 512-element LDS bitonic sort (0 spills, deterministic ties).
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void top_k_f32(
+    __global uchar *dst_idx, __global uchar *dst_vals,
+    __global const uchar *src,
+    __global const float *bias_vals, __global const int *bias_idxs,
+    uint cols, uint rows, uint k, uint n_bias,
+    uint flags, uint pad,
+    ulong src_stride, ulong dst_idx_stride, ulong dst_vals_stride) {
+    (void)flags; (void)pad;
+    __local uint hist[2048U];
+    __local uint lds_key[512U];
+    __local uint lds_idx[512U];
+    __local uint lds_meta[8U]; /* [0]=cnt, [1]=b_cut, [2]=gt_cnt, [3]=cut_cnt, [4]=bmin, [5]=bmax */
+    __local int lds_bidx[64U];
+    __local float lds_bval[64U];
+
+    const uint lid = __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= rows || cols == 0U || k == 0U || k > 256U || k > cols) return;
+
+    const uint nb = (n_bias > 64U) ? 64U : n_bias;
+    if (lid < nb) {
+        lds_bidx[lid] = bias_idxs[lid];
+        lds_bval[lid] = bias_vals[lid];
+    }
+    if (lid == 0U) {
+        lds_meta[0] = 0U;
+        lds_meta[4] = 0xFFFFFFFFU;
+        lds_meta[5] = 0U;
+    }
+    if (nb > 0U) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0U) {
+            uint mn = 0xFFFFFFFFU, mx = 0U;
+            for (uint j = 0U; j < nb; ++j) {
+                const int bi = lds_bidx[j];
+                if (bi >= 0 && (uint)bi < cols) {
+                    if ((uint)bi < mn) mn = (uint)bi;
+                    if ((uint)bi > mx) mx = (uint)bi;
+                }
+            }
+            lds_meta[4] = mn;
+            lds_meta[5] = mx;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint bmin = lds_meta[4];
+    const uint bmax = lds_meta[5];
+    __global const float *row_ptr = (__global const float *)(src + (ulong)row * src_stride);
+    const bool a16 = ((((ulong)row_ptr) & 15UL) == 0UL);
+    const uint cols4 = cols >> 2;
+
+    // Single-Pass Pigeonhole Top-2 + 3rd-Max Guard (ZERO atomics):
+    // Track each thread's top-2 (t0,c0), (t1,c1) and 3rd-largest key t2.
+    // The k-th largest of the 256 per-thread maxima t0 is an exact lower bound T_lb.
+    // For T_lb > 0 and t2 < T_lb (true for >99.5% of threads), (t0,c0) and (t1,c1) already
+    // capture ALL elements >= T_lb in this thread, eliminating the second DRAM read!
+    uint t0 = 0U, t1 = 0U, t2 = 0U;
+    uint c0 = 0xFFFFFFFFU, c1 = 0xFFFFFFFFU;
+#define MF_TOPK_UPD(kv_, ci_) do { \
+        const uint _kv = (kv_); \
+        if (_kv > t2) { \
+            if (_kv > t0) { t2 = t1; t1 = t0; c1 = c0; t0 = _kv; c0 = (ci_); } \
+            else if (_kv > t1) { t2 = t1; t1 = _kv; c1 = (ci_); } \
+            else { t2 = _kv; } \
+        } \
+    } while (0)
+    if (a16) {
+        __global const float4 *p4 = (__global const float4 *)row_ptr;
+        for (uint i4 = lid; i4 < cols4; i4 += 256U) {
+            const float4 v = p4[i4];
+            const uint base = i4 << 2;
+            const uint q0 = mf_f32_sort_key(mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval));
+            const uint q1 = mf_f32_sort_key(mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval));
+            const uint q2 = mf_f32_sort_key(mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval));
+            const uint q3 = mf_f32_sort_key(mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval));
+            if (max(max(q0, q1), max(q2, q3)) > t2) {
+                MF_TOPK_UPD(q0, base + 0U);
+                MF_TOPK_UPD(q1, base + 1U);
+                MF_TOPK_UPD(q2, base + 2U);
+                MF_TOPK_UPD(q3, base + 3U);
+            }
+        }
+        for (uint c = (cols4 << 2) + lid; c < cols; c += 256U) {
+            const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+            MF_TOPK_UPD(kv, c);
+        }
+    } else {
+        for (uint c = lid; c < cols; c += 256U) {
+            const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+            MF_TOPK_UPD(kv, c);
+        }
+    }
+#undef MF_TOPK_UPD
+    lds_key[lid] = t0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 256-element descending bitonic sort of per-thread maxima to find exact lower bound T_lb = lds_key[k - 1].
+    for (uint size = 2U; size <= 256U; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0U; stride >>= 1) {
+            if (lid < 128U) {
+                const uint block = lid / stride;
+                const uint pos = (block * 2U) * stride + (lid % stride);
+                const uint partner = pos + stride;
+                const bool desc = ((pos & size) == 0U);
+                const uint ka = lds_key[pos];
+                const uint kb = lds_key[partner];
+                if (desc ? (ka < kb) : (ka > kb)) {
+                    lds_key[pos] = kb;
+                    lds_key[partner] = ka;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    const uint t_lb = lds_key[k - 1U];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Collect exact candidates >= t_lb:
+    // Fast path (t_lb > 0 && t2 < t_lb): emit directly from registers (zero DRAM traffic!).
+    // Rare path (t_lb == 0 || t2 >= t_lb): re-scan only this thread's elements.
+    if (t_lb > 0U && t2 < t_lb) {
+        if (t0 >= t_lb && c0 != 0xFFFFFFFFU) {
+            const uint p = atomic_inc(&lds_meta[0]);
+            if (p < 512U) { lds_key[p] = t0; lds_idx[p] = c0; }
+        }
+        if (t1 >= t_lb && c1 != 0xFFFFFFFFU) {
+            const uint p = atomic_inc(&lds_meta[0]);
+            if (p < 512U) { lds_key[p] = t1; lds_idx[p] = c1; }
+        }
+    } else {
+        if (a16) {
+            __global const float4 *p4 = (__global const float4 *)row_ptr;
+            for (uint i4 = lid; i4 < cols4; i4 += 256U) {
+                const float4 v = p4[i4];
+                const uint base = i4 << 2;
+                const uint q0 = mf_f32_sort_key(mf_apply_sparse_bias(v.x, base + 0U, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (q0 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q0; lds_idx[p] = base + 0U; } }
+                const uint q1 = mf_f32_sort_key(mf_apply_sparse_bias(v.y, base + 1U, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (q1 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q1; lds_idx[p] = base + 1U; } }
+                const uint q2 = mf_f32_sort_key(mf_apply_sparse_bias(v.z, base + 2U, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (q2 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q2; lds_idx[p] = base + 2U; } }
+                const uint q3 = mf_f32_sort_key(mf_apply_sparse_bias(v.w, base + 3U, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (q3 >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = q3; lds_idx[p] = base + 3U; } }
+            }
+            for (uint c = (cols4 << 2) + lid; c < cols; c += 256U) {
+                const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (kv >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = kv; lds_idx[p] = c; } }
+            }
+        } else {
+            for (uint c = lid; c < cols; c += 256U) {
+                const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                if (kv >= t_lb) { const uint p = atomic_inc(&lds_meta[0]); if (p < 512U) { lds_key[p] = kv; lds_idx[p] = c; } }
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lds_meta[0] > 512U) {
+        // Fallback for degenerate heavy-tie rows (>512 elements >= t_lb): exact 3-stage radix select.
+        if (lid == 0U) lds_meta[0] = 0U;
+        for (uint i = lid; i < 2048U; i += 256U) hist[i] = 0U;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint c = lid; c < cols; c += 256U) {
+            const float v = mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval);
+            atomic_inc(&hist[mf_f32_sort_key(v) >> 21]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0U) {
+            uint acc = 0U;
+            for (int b = 2047; b >= 0; --b) {
+                const uint cnt = hist[b];
+                if (acc + cnt >= k) {
+                    lds_meta[1] = (uint)b;
+                    lds_meta[2] = acc;
+                    lds_meta[3] = cnt;
+                    break;
+                }
+                acc += cnt;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const uint b_cut = lds_meta[1];
+        const uint gt_cnt = lds_meta[2];
+        const uint cut_cnt = lds_meta[3];
+        if (gt_cnt + cut_cnt <= 512U) {
+            for (uint c = lid; c < cols; c += 256U) {
+                const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                if ((kv >> 21) >= b_cut) { const uint p = atomic_inc(&lds_meta[0]); lds_key[p] = kv; lds_idx[p] = c; }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        } else {
+            for (uint c = lid; c < cols; c += 256U) {
+                const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                if ((kv >> 21) > b_cut) {
+                    const uint p = atomic_inc(&lds_meta[0]);
+                    lds_key[p] = kv;
+                    lds_idx[p] = c;
+                }
+            }
+            for (uint i = lid; i < 2048U; i += 256U) hist[i] = 0U;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint c = lid; c < cols; c += 256U) {
+                const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                if ((kv >> 21) == b_cut) atomic_inc(&hist[(kv >> 10) & 2047U]);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid == 0U) {
+                uint acc = lds_meta[0];
+                for (int b = 2047; b >= 0; --b) {
+                    const uint cnt = hist[b];
+                    if (acc + cnt >= k) {
+                        lds_meta[1] = (uint)b;
+                        lds_meta[2] = acc;
+                        lds_meta[3] = cnt;
+                        break;
+                    }
+                    acc += cnt;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            const uint m_cut = lds_meta[1];
+            const uint m_gt = lds_meta[2];
+            const uint m_cnt = lds_meta[3];
+            if (m_gt + m_cnt <= 512U) {
+                for (uint c = lid; c < cols; c += 256U) {
+                    const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                    if ((kv >> 21) == b_cut && ((kv >> 10) & 2047U) >= m_cut) {
+                        const uint p = atomic_inc(&lds_meta[0]);
+                        lds_key[p] = kv;
+                        lds_idx[p] = c;
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            } else {
+                for (uint c = lid; c < cols; c += 256U) {
+                    const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                    if ((kv >> 21) == b_cut && ((kv >> 10) & 2047U) > m_cut) {
+                        const uint p = atomic_inc(&lds_meta[0]);
+                        lds_key[p] = kv;
+                        lds_idx[p] = c;
+                    }
+                }
+                for (uint i = lid; i < 1024U; i += 256U) hist[i] = 0U;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                for (uint c = lid; c < cols; c += 256U) {
+                    const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                    if ((kv >> 21) == b_cut && ((kv >> 10) & 2047U) == m_cut) atomic_inc(&hist[kv & 1023U]);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (lid == 0U) {
+                    uint acc = lds_meta[0];
+                    for (int b = 1023; b >= 0; --b) {
+                        const uint cnt = hist[b];
+                        if (acc + cnt >= k) {
+                            lds_meta[1] = (uint)b;
+                            lds_meta[2] = acc;
+                            lds_meta[3] = cnt;
+                            break;
+                        }
+                        acc += cnt;
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                const uint l_cut = lds_meta[1];
+                const uint exact_key = (b_cut << 21) | (m_cut << 10) | l_cut;
+                for (uint c = lid; c < cols; c += 256U) {
+                    const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                    if ((kv >> 21) == b_cut && ((kv >> 10) & 2047U) == m_cut && (kv & 1023U) > l_cut) {
+                        const uint p = atomic_inc(&lds_meta[0]);
+                        lds_key[p] = kv;
+                        lds_idx[p] = c;
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                for (uint base = 0U; base < cols && lds_meta[0] < k; base += 256U) {
+                    const uint c = base + lid;
+                    uint match = 0U;
+                    if (c < cols) {
+                        const uint kv = mf_f32_sort_key(mf_apply_sparse_bias(row_ptr[c], c, nb, bmin, bmax, lds_bidx, lds_bval));
+                        match = (kv == exact_key) ? 1U : 0U;
+                    }
+                    hist[lid] = match;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    if (lid == 0U) {
+                        uint cur_n = lds_meta[0];
+                        for (uint j = 0U; j < 256U && cur_n < k; ++j) {
+                            if (hist[j]) {
+                                lds_key[cur_n] = exact_key;
+                                lds_idx[cur_n] = base + j;
+                                ++cur_n;
+                            }
+                        }
+                        lds_meta[0] = cur_n;
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+            }
+        }
+    }
+
+    // Pad unused slots up to 512 with sentinels, then 512-element LDS bitonic sort (desc key, asc idx).
+    const uint total_n = lds_meta[0];
+    if (lid >= total_n) { lds_key[lid] = 0U; lds_idx[lid] = 0xFFFFFFFFU; }
+    if (lid + 256U >= total_n) { lds_key[lid + 256U] = 0U; lds_idx[lid + 256U] = 0xFFFFFFFFU; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint size = 2U; size <= 512U; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0U; stride >>= 1) {
+            const uint block = lid / stride;
+            const uint pos = (block * 2U) * stride + (lid % stride);
+            const uint partner = pos + stride;
+            const bool desc = ((pos & size) == 0U);
+            const uint ka = lds_key[pos], ia = lds_idx[pos];
+            const uint kb = lds_key[partner], ib = lds_idx[partner];
+            const bool a_better = (ka > kb) || (ka == kb && ia < ib);
+            if (desc ? (!a_better) : a_better) {
+                lds_key[pos] = kb; lds_idx[pos] = ib;
+                lds_key[partner] = ka; lds_idx[partner] = ia;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    if (lid < k) {
+        const uint best_c = lds_idx[lid];
+        __global int *out_i = (__global int *)(dst_idx + (ulong)row * dst_idx_stride);
+        out_i[lid] = (int)best_c;
+        if (dst_vals != 0) {
+            __global float *out_v = (__global float *)(dst_vals + (ulong)row * dst_vals_stride);
+            out_v[lid] = mf_apply_sparse_bias(row_ptr[best_c], best_c, nb, bmin, bmax, lds_bidx, lds_bval);
+        }
+    }
 }

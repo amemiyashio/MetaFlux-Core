@@ -577,7 +577,7 @@ static bool gqa7_dec_wmma_parity(ggml_backend_t backend, ggml_backend_buffer_typ
 
 static bool large_transfer_parity(ggml_backend_buffer_type_t buft) {
     /* Verify parallel (>= 2 MiB) host<->device tensor transfer with non-multiple-of-64 tail. */
-    const size_t nbytes = (4U * 1024U * 1024U) + 137U;
+    const size_t nbytes = (18U * 1024U * 1024U) + 137U;
     struct ggml_init_params params = { ggml_tensor_overhead() * 4, NULL, true };
     struct ggml_context * ctx = ggml_init(params);
     if (!ctx) return false;
@@ -599,6 +599,162 @@ static bool large_transfer_parity(ggml_backend_buffer_type_t buft) {
     free(src); free(dst);
     if (buffer) ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
+    return ok;
+}
+
+static bool sampling_and_get_rows_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    /* 1. PAD + FILL + SET_ROWS(F32, I32) + ADD + TOP_K + GET_ROWS (fused & tie cases). */
+    const int64_t vocab = 4096;
+    const int64_t top_k = 40;
+    const int64_t n_bias = 3;
+    struct ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), NULL, true };
+    struct ggml_context * ctx = ggml_init(params);
+    if (!ctx) return false;
+
+    struct ggml_tensor * raw_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vocab, 2);
+    struct ggml_tensor * padded = ggml_pad(ctx, raw_logits, 0, 1, 0, 0);
+    struct ggml_tensor * row0 = ggml_view_1d(ctx, padded, vocab, 0);
+    struct ggml_tensor * row1 = ggml_view_1d(ctx, padded, vocab, padded->nb[1]);
+    struct ggml_tensor * row2 = ggml_view_1d(ctx, padded, vocab, 2 * padded->nb[1]);
+
+    struct ggml_tensor * bvals = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_bias);
+    struct ggml_tensor * bidxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_bias);
+
+    /* Slot 0: fused logit_bias + top_k + get_rows */
+    struct ggml_tensor * f0 = ggml_fill(ctx, row0, 0.0f);
+    struct ggml_tensor * r1 = ggml_reshape_2d(ctx, f0, 1, vocab);
+    struct ggml_tensor * sr = ggml_set_rows(ctx, r1, bvals, bidxs);
+    struct ggml_tensor * r2 = ggml_reshape_1d(ctx, sr, vocab);
+    struct ggml_tensor * ad = ggml_add(ctx, row0, r2);
+    struct ggml_tensor * r3 = ggml_reshape_1d(ctx, ad, vocab);
+    struct ggml_tensor * tk0 = ggml_top_k(ctx, r3, (int) top_k);
+    struct ggml_tensor * r4 = ggml_reshape_2d(ctx, r3, 1, vocab);
+    struct ggml_tensor * tv0 = ggml_get_rows(ctx, r4, tk0);
+
+    /* Slot 1: plain top_k + get_rows */
+    struct ggml_tensor * tk1 = ggml_top_k(ctx, row1, (int) top_k);
+    struct ggml_tensor * r5 = ggml_reshape_2d(ctx, row1, 1, vocab);
+    struct ggml_tensor * tv1 = ggml_get_rows(ctx, r5, tk1);
+
+    /* Slot 2 (all-zero padded dummy row): exercises exact tie-breaking fallback */
+    struct ggml_tensor * tk2 = ggml_top_k(ctx, row2, (int) top_k);
+
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, tv0);
+    ggml_build_forward_expand(gf, tv1);
+    ggml_build_forward_expand(gf, tk2);
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    bool ok = (buffer != NULL);
+    for (int i = 0; ok && i < ggml_graph_n_nodes(gf); ++i) {
+        struct ggml_tensor * n = ggml_graph_node(gf, i);
+        if (!ggml_backend_supports_op(backend, n)) {
+            fprintf(stderr, "backend_parity: sampling op=%d not supported\n", (int) n->op);
+            ok = false;
+        }
+    }
+    float * h_logits = (float *) malloc((size_t) (vocab * 2) * sizeof(float));
+    if (ok && h_logits) {
+        for (int64_t r = 0; r < 2; ++r) {
+            for (int64_t c = 0; c < vocab; ++c) {
+                h_logits[r * vocab + c] = sinf((float) (c * 13 + r * 37)) * 5.0f + (float) (c % 17) * 0.01f;
+            }
+        }
+        /* Plant known peaks so bias suppresses #0 on row 0 and leaves #0 on row 1. */
+        h_logits[123] = 50.0f;
+        h_logits[777] = 42.0f;
+        h_logits[vocab + 555] = 60.0f;
+        const float h_bvals[3] = { -INFINITY, 100.0f, -10.0f };
+        const int32_t h_bidxs[3] = { 123, 2048, 777 };
+        ggml_backend_tensor_set(raw_logits, h_logits, 0, (size_t) (vocab * 2) * sizeof(float));
+        ggml_backend_tensor_set(bvals, h_bvals, 0, sizeof(h_bvals));
+        ggml_backend_tensor_set(bidxs, h_bidxs, 0, sizeof(h_bidxs));
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ok = false;
+        } else {
+            int32_t got_i0[40], got_i1[40], got_i2[40];
+            float got_v0[40], got_v1[40];
+            ggml_backend_tensor_get(tk0, got_i0, 0, sizeof(got_i0));
+            ggml_backend_tensor_get(tv0, got_v0, 0, sizeof(got_v0));
+            ggml_backend_tensor_get(tk1, got_i1, 0, sizeof(got_i1));
+            ggml_backend_tensor_get(tv1, got_v1, 0, sizeof(got_v1));
+            ggml_backend_tensor_get(tk2, got_i2, 0, sizeof(got_i2));
+            /* Row 0 top-2 must be 2048 (+100 bias) then 777 (42-10=32), and 123 (-INF) must NOT be in top-40. */
+            if (got_i0[0] != 2048 || got_i0[1] != 777 || fabsf(got_v0[1] - 32.0f) > 1e-4f) ok = false;
+            for (int j = 0; j < top_k; ++j) {
+                if (got_i0[j] == 123) ok = false;
+            }
+            /* Row 1 top-1 must be 555 (60.0f). */
+            if (got_i1[0] != 555 || fabsf(got_v1[0] - 60.0f) > 1e-4f) ok = false;
+            /* Row 2 (all zeros) must select indices 0..39 in ascending order. */
+            for (int j = 0; j < top_k; ++j) {
+                if (got_i2[j] != j) ok = false;
+            }
+        }
+    }
+    free(h_logits);
+    if (buffer) ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+
+    /* 2. Quantized GET_ROWS (Q4_K & Q8_0) vs CPU dequantization. */
+    if (ok) {
+        const int64_t cols = 512, src_rows = 4, q_rows = 3;
+        struct ggml_init_params p2 = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true };
+        struct ggml_context * c2 = ggml_init(p2);
+        struct ggml_tensor * tbl = ggml_new_tensor_2d(c2, GGML_TYPE_Q4_K, cols, src_rows);
+        struct ggml_tensor * idx = ggml_new_tensor_1d(c2, GGML_TYPE_I32, q_rows);
+        struct ggml_tensor * out = ggml_get_rows(c2, tbl, idx);
+        struct ggml_cgraph * g2 = ggml_new_graph(c2);
+        ggml_build_forward_expand(g2, out);
+        ggml_backend_buffer_t b2 = ggml_backend_alloc_ctx_tensors_from_buft(c2, buft);
+        if (!b2 || !ggml_backend_supports_op(backend, out)) {
+            ok = false;
+        } else {
+            const size_t row_bytes = (size_t) (cols / 256) * 144U;
+            uint8_t * raw = (uint8_t *) calloc((size_t) src_rows, row_bytes);
+            for (int64_t r = 0; r < src_rows; ++r) {
+                for (int64_t b = 0; b < cols / 256; ++b) {
+                    uint8_t * blk = raw + (size_t) r * row_bytes + (size_t) b * 144U;
+                    /* d = 0.5 (0x3800), dmin = 0.25 (0x3400) */
+                    blk[0] = 0x00; blk[1] = 0x38;
+                    blk[2] = 0x00; blk[3] = 0x34;
+                    for (int s = 0; s < 12; ++s) blk[4 + s] = (uint8_t) ((r * 7 + b * 3 + s + 1) & 0x3F);
+                    for (int q = 0; q < 128; ++q) blk[16 + q] = (uint8_t) ((r * 29 + b * 11 + q * 5) & 0xFF);
+                }
+            }
+            const int32_t h_idx[3] = { 3, 0, 2 };
+            ggml_backend_tensor_set(tbl, raw, 0, (size_t) src_rows * row_bytes);
+            ggml_backend_tensor_set(idx, h_idx, 0, sizeof(h_idx));
+            if (ggml_backend_graph_compute(backend, g2) != GGML_STATUS_SUCCESS) {
+                ok = false;
+            } else {
+                float * got = (float *) malloc((size_t) (q_rows * cols) * sizeof(float));
+                ggml_backend_tensor_get(out, got, 0, (size_t) (q_rows * cols) * sizeof(float));
+                for (int64_t r = 0; ok && r < q_rows; ++r) {
+                    const uint8_t * sr_ptr = raw + (size_t) h_idx[r] * row_bytes;
+                    for (int64_t c = 0; c < cols; ++c) {
+                        const uint8_t * blk = sr_ptr + (size_t) (c / 256) * 144U;
+                        const unsigned sub = (unsigned) ((c & 255) >> 5);
+                        const unsigned l = (unsigned) (c & 31);
+                        const uint8_t * p = blk + 4;
+                        const unsigned sc = sub < 4 ? (p[sub] & 63U) : ((p[sub + 4] & 15U) | ((p[sub - 4] >> 6) << 4));
+                        const unsigned mn = sub < 4 ? (p[sub + 4] & 63U) : ((p[sub + 4] >> 4) | ((p[sub] >> 6) << 4));
+                        const unsigned q4 = (blk[16 + (sub >> 1) * 32 + l] >> ((sub & 1U) * 4U)) & 15U;
+                        const float want = (0.5f * (float) sc) * (float) q4 - (0.25f * (float) mn);
+                        if (fabsf(got[r * cols + c] - want) > 1e-5f) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                free(got);
+            }
+            free(raw);
+        }
+        if (b2) ggml_backend_buffer_free(b2);
+        ggml_free(c2);
+    }
+    printf("backend_parity: sampling (PAD/FILL/SET_ROWS/TOP_K fused) + Q4_K GET_ROWS %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -741,6 +897,7 @@ int main(int argc, char ** argv) {
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_F16, 48, 2048, "f16-multislot-disjoint") &&
                    gqa7_dec_wmma_parity(backend, buft, GGML_TYPE_Q4_0, 48, 2048, "q4_0-multislot-disjoint") &&
                    argmax_parity(backend, buft) &&
+                   sampling_and_get_rows_parity(backend, buft) &&
                    large_transfer_parity(buft) &&
                    empty_graph_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");

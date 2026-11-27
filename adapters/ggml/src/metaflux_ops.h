@@ -22,5 +22,11 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va);
 bool mf_ops_dispatch_rope_kv(struct ggml_tensor * rope_node, struct ggml_tensor * kv_node,
                              uint64_t version, bool no_barrier);
 bool mf_ops_dispatch_kv_rows_flags(struct ggml_tensor * node, bool no_barrier);
+bool mf_ops_dispatch_top_k_fused(struct ggml_tensor * top_k_node,
+                                 struct ggml_tensor * vals_node,
+                                 const struct ggml_tensor * logits_src,
+                                 const struct ggml_tensor * bias_vals,
+                                 const struct ggml_tensor * bias_idxs,
+                                 bool no_barrier);
 
 #endif /* METAFLUX_LLAMA_OPS_H */

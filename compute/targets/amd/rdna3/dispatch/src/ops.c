@@ -47,11 +47,21 @@ enum {
   MF_OPK_KV_ROWS,
   MF_OPK_KV_ROWS_Q8_0,
   MF_OPK_KV_ROWS_Q4_0,
+  MF_OPK_SET_ROWS_F32_I32,
+  MF_OPK_SET_ROWS_F32_I64,
   MF_OPK_GET_ROWS_V4,
   MF_OPK_GET_ROWS,
+  MF_OPK_GET_ROWS_F16,
+  MF_OPK_GET_ROWS_Q8_0,
+  MF_OPK_GET_ROWS_Q4_0,
+  MF_OPK_GET_ROWS_Q4_K,
+  MF_OPK_GET_ROWS_Q6_K,
   MF_OPK_GEMM_F32_SMALL,
   MF_OPK_GEMM_F32_SMALL_M4,
   MF_OPK_ARGMAX_F32,
+  MF_OPK_FILL_F32,
+  MF_OPK_PAD_F32_2D,
+  MF_OPK_TOP_K_F32,
   MF_OPK_COUNT
 };
 
@@ -629,18 +639,34 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
       r->src_stride<(uint64_t)r->columns*4) return false;
   const bool kv_q8_0 = (r->pad & 2U) != 0U;
   const bool kv_q4_0 = (r->pad & 4U) != 0U;
+  const bool dst_f32 = (r->pad & 8U) != 0U;
+  const bool idx_i32 = (r->pad & 16U) != 0U;
   const bool kv_quant = kv_q8_0 || kv_q4_0;
-  if (kv_q8_0 && kv_q4_0) return false;
-  const uint64_t min_dst_stride = kv_q4_0
-      ? ((uint64_t)(r->columns / 32U) * 18ULL)
-      : (kv_q8_0
-          ? ((uint64_t)(r->columns / 32U) * 34ULL)
-          : ((uint64_t)r->columns * 2ULL));
+  if ((kv_q8_0 && kv_q4_0) || (dst_f32 && kv_quant)) return false;
+  const uint64_t min_dst_stride = dst_f32
+      ? ((uint64_t)r->columns * 4ULL)
+      : (kv_q4_0
+          ? ((uint64_t)(r->columns / 32U) * 18ULL)
+          : (kv_q8_0
+              ? ((uint64_t)(r->columns / 32U) * 34ULL)
+              : ((uint64_t)r->columns * 2ULL)));
   if (r->dst_stride < min_dst_stride || (kv_quant && (r->columns & 31U) != 0U)) return false;
   const bool graph_async = mf_queue_is_graph_async();
   const bool no_barrier = graph_async && ((r->pad & 1U) != 0U);
   const uint32_t flags = (graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U) |
                          (no_barrier ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U);
+  if (dst_f32) {
+    const uint64_t kf = mf_ops_kernel(
+        idx_i32 ? MF_OPK_SET_ROWS_F32_I32 : MF_OPK_SET_ROWS_F32_I64,
+        idx_i32 ? "set_rows_f32_i32" : "set_rows_f32_i64", NULL);
+    if (!kf) return false;
+    const uint32_t gx = ((r->columns + 255U) / 256U) * 256U;
+    if (no_barrier) {
+      return mf_queue_enqueue_flags(kf, r, sizeof(*r), gx, r->rows, 1U, 256U, 1U, 1U, 0U, flags);
+    }
+    return mf_queue_launch(kf, r, sizeof(*r), gx, r->rows, 1U, 256U, 1U, 1U, 0U);
+  }
+  if (idx_i32) return false;
   if (kv_quant) {
     const uint64_t kq = mf_ops_kernel(
         kv_q4_0 ? MF_OPK_KV_ROWS_Q4_0 : MF_OPK_KV_ROWS_Q8_0,
@@ -677,9 +703,29 @@ bool mf_compute_kv_rows(const mf_compute_kv_rows_request *r) {
 bool mf_compute_get_rows(const mf_compute_get_rows_request *r) {
   if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows ||
       !r->src_rows || r->rows > (UINT32_MAX - 255U) / r->columns ||
-      r->src_stride < (uint64_t)r->columns * 4U || r->dst_stride < (uint64_t)r->columns * 4U) {
+      r->dst_stride < (uint64_t)r->columns * 4U) {
     return false;
   }
+  const uint32_t src_fmt = (r->flags >> 1U) & 7U;
+  uint64_t min_src_stride = (uint64_t)r->columns * 4ULL;
+  if (src_fmt == 1U) {
+    min_src_stride = (uint64_t)r->columns * 2ULL;
+  } else if (src_fmt == 2U) {
+    if ((r->columns & 31U) != 0U) return false;
+    min_src_stride = (uint64_t)(r->columns / 32U) * 34ULL;
+  } else if (src_fmt == 3U) {
+    if ((r->columns & 31U) != 0U) return false;
+    min_src_stride = (uint64_t)(r->columns / 32U) * 18ULL;
+  } else if (src_fmt == 4U) {
+    if ((r->columns & 255U) != 0U) return false;
+    min_src_stride = (uint64_t)(r->columns / 256U) * 144ULL;
+  } else if (src_fmt == 5U) {
+    if ((r->columns & 255U) != 0U) return false;
+    min_src_stride = (uint64_t)(r->columns / 256U) * 210ULL;
+  } else if (src_fmt != 0U) {
+    return false;
+  }
+  if (r->src_stride < min_src_stride) return false;
   struct {
     uint64_t dst, src, indices;
     uint32_t columns, rows, src_rows, pad;
@@ -693,6 +739,23 @@ bool mf_compute_get_rows(const mf_compute_get_rows_request *r) {
   const bool no_barrier = graph_async && ((r->flags & 1U) != 0U);
   const uint32_t flags = (graph_async ? MF_BACKEND_LAUNCH_AGENT_COHERENCE : 0U) |
                          (no_barrier ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U);
+  if (src_fmt != 0U) {
+    static const unsigned slots[6] = {
+      MF_OPK_GET_ROWS, MF_OPK_GET_ROWS_F16, MF_OPK_GET_ROWS_Q8_0,
+      MF_OPK_GET_ROWS_Q4_0, MF_OPK_GET_ROWS_Q4_K, MF_OPK_GET_ROWS_Q6_K
+    };
+    static const char *const names[6] = {
+      "get_rows_f32_i32", "get_rows_f16_i32", "get_rows_q8_0_i32",
+      "get_rows_q4_0_i32", "get_rows_q4_k_i32", "get_rows_q6_k_i32"
+    };
+    const uint64_t kq = mf_ops_kernel(slots[src_fmt], names[src_fmt], NULL);
+    if (!kq) return false;
+    const uint32_t gx = ((r->columns + 255U) / 256U) * 256U;
+    if (no_barrier) {
+      return mf_queue_enqueue_flags(kq, &args, sizeof(args), gx, r->rows, 1U, 256U, 1U, 1U, 0U, flags);
+    }
+    return mf_queue_launch(kq, &args, sizeof(args), gx, r->rows, 1U, 256U, 1U, 1U, 0U);
+  }
   if ((r->columns & 3U) == 0U &&
       ((r->src | r->src_stride) & 15ULL) == 0ULL &&
       ((r->dst | r->dst_stride) & 15ULL) == 0ULL) {
@@ -741,5 +804,54 @@ bool mf_compute_argmax(const mf_compute_argmax_request *r) {
   uint32_t lds = 0U;
   const uint64_t kernel = mf_ops_kernel(MF_OPK_ARGMAX_F32, "argmax_f32", &lds);
   if (!kernel) return false;
+  return mf_queue_launch(kernel, r, sizeof(*r), 256U, r->rows, 1U, 256U, 1U, 1U, lds);
+}
+
+bool mf_compute_fill(const mf_compute_fill_request *r) {
+  if (!r || !r->dst || !r->n) return false;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_FILL_F32, "fill_f32", NULL);
+  if (!kernel) return false;
+  const uint32_t work = (r->n + 3U) / 4U;
+  const uint32_t gx = ((work + 255U) / 256U) * 256U;
+  const bool graph_async = mf_queue_is_graph_async();
+  const bool no_barrier = graph_async && ((r->flags & 1U) != 0U);
+  if (no_barrier) {
+    const uint32_t flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE | MF_BACKEND_LAUNCH_NO_BARRIER;
+    return mf_queue_enqueue_flags(kernel, r, sizeof(*r), gx, 1U, 1U, 256U, 1U, 1U, 0U, flags);
+  }
+  return mf_queue_launch(kernel, r, sizeof(*r), gx, 1U, 1U, 256U, 1U, 1U, 0U);
+}
+
+bool mf_compute_pad(const mf_compute_pad_request *r) {
+  if (!r || !r->dst || !r->src || !r->dst_ne0 || !r->dst_ne1 || !r->src_ne0 || !r->src_ne1 ||
+      r->lp0 + r->src_ne0 > r->dst_ne0 || r->lp1 + r->src_ne1 > r->dst_ne1 ||
+      r->src_stride < (uint64_t)r->src_ne0 * 4ULL || r->dst_stride < (uint64_t)r->dst_ne0 * 4ULL) {
+    return false;
+  }
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_PAD_F32_2D, "pad_f32_2d", NULL);
+  if (!kernel) return false;
+  const uint32_t work = (r->dst_ne0 + 3U) / 4U;
+  const uint32_t gx = ((work + 255U) / 256U) * 256U;
+  return mf_queue_launch(kernel, r, sizeof(*r), gx, r->dst_ne1, 1U, 256U, 1U, 1U, 0U);
+}
+
+bool mf_compute_top_k(const mf_compute_top_k_request *r) {
+  if (!r || !r->dst_idx || !r->src || !r->cols || !r->rows ||
+      !r->k || r->k > 256U || r->k > r->cols || r->n_bias > 64U ||
+      (r->n_bias > 0U && (!r->bias_vals || !r->bias_idxs)) ||
+      r->src_stride < (uint64_t)r->cols * 4ULL || (r->src_stride & 3ULL) != 0ULL ||
+      r->dst_idx_stride < (uint64_t)r->k * 4ULL ||
+      (r->dst_vals != 0ULL && r->dst_vals_stride < (uint64_t)r->k * 4ULL)) {
+    return false;
+  }
+  uint32_t lds = 0U;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_TOP_K_F32, "top_k_f32", &lds);
+  if (!kernel) return false;
+  const bool graph_async = mf_queue_is_graph_async();
+  const bool no_barrier = graph_async && ((r->flags & 1U) != 0U);
+  if (no_barrier) {
+    const uint32_t flags = MF_BACKEND_LAUNCH_AGENT_COHERENCE | MF_BACKEND_LAUNCH_NO_BARRIER;
+    return mf_queue_enqueue_flags(kernel, r, sizeof(*r), 256U, r->rows, 1U, 256U, 1U, 1U, lds, flags);
+  }
   return mf_queue_launch(kernel, r, sizeof(*r), 256U, r->rows, 1U, 256U, 1U, 1U, lds);
 }
