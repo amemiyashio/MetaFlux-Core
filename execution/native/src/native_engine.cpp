@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -639,24 +640,38 @@ mf_backend_status_v1 native_submit(mf_backend_instance_v1 instance, mf_backend_q
     fwd.argument_bytes = translated.data();
     fwd.argument_size = translated.size();
   } else {
-    translated.assign(launch->argument_bytes,
-                      launch->argument_bytes + static_cast<std::size_t>(launch->argument_size));
-    for (std::size_t i = 0U; i < arg_count; ++i) {
-      std::uint8_t* rec = translated.data() + i * kPackedArgRecordSize;
-      std::uint32_t kind = 0U;
-      std::uint64_t val = 0U;
-      std::memcpy(&kind, rec, sizeof(kind));
-      std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
-      if (kind == kPackedArgKindBuffer) {
-        const auto mem_it = inst->memories.find(val);
-        if (mem_it == inst->memories.end() || mem_it->second.driver_index != drv_idx)
-          return MF_BACKEND_INVALID_ARGUMENT;
-        const std::uint64_t drv_mem = mem_it->second.drv_memory;
-        std::memcpy(rec + kPackedArgValueOffset, &drv_mem, sizeof(drv_mem));
+    // Fast stack buffer for <= 16 packed 48B arguments (zero heap allocation on hot submit path).
+    constexpr std::size_t kStackArgCapacity = 16U;
+    alignas(8) std::array<std::uint8_t, kStackArgCapacity * kPackedArgRecordSize> stack_buf{};
+    std::uint8_t* arg_dst = nullptr;
+    if (arg_count > 0U) {
+      if (arg_count <= kStackArgCapacity) {
+        std::memcpy(stack_buf.data(), launch->argument_bytes,
+                    static_cast<std::size_t>(launch->argument_size));
+        arg_dst = stack_buf.data();
+      } else {
+        translated.assign(launch->argument_bytes,
+                          launch->argument_bytes + static_cast<std::size_t>(launch->argument_size));
+        arg_dst = translated.data();
+      }
+      for (std::size_t i = 0U; i < arg_count; ++i) {
+        std::uint8_t* rec = arg_dst + i * kPackedArgRecordSize;
+        std::uint32_t kind = 0U;
+        std::uint64_t val = 0U;
+        std::memcpy(&kind, rec, sizeof(kind));
+        std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
+        if (kind == kPackedArgKindBuffer) {
+          const auto mem_it = inst->memories.find(val);
+          if (mem_it == inst->memories.end() || mem_it->second.driver_index != drv_idx)
+            return MF_BACKEND_INVALID_ARGUMENT;
+          const std::uint64_t drv_mem = mem_it->second.drv_memory;
+          std::memcpy(rec + kPackedArgValueOffset, &drv_mem, sizeof(drv_mem));
+        }
       }
     }
-    fwd.argument_bytes = translated.empty() ? nullptr : translated.data();
-    fwd.argument_size = translated.size();
+    fwd.argument_bytes = arg_dst;
+    fwd.argument_size = arg_count * kPackedArgRecordSize;
+    return drv.api->submit(drv.instance, q_it->second.drv_queue, &fwd, drv_ev);
   }
 
   return drv.api->submit(drv.instance, q_it->second.drv_queue, &fwd, drv_ev);
@@ -754,8 +769,8 @@ const mf_backend_api_v1* mf_backend_get_api_v1(void) {
     ext.header.next = nullptr;
     ext.backend_class = MF_BACKEND_CLASS_NATIVE_HARDWARE;
     ext.argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
-    ext.artifact_formats =
-        MF_BACKEND_ARTIFACT_AMD_HSACO | MF_BACKEND_ARTIFACT_KERNEL_IR | MF_BACKEND_ARTIFACT_PTX;
+    ext.artifact_formats = MF_BACKEND_ARTIFACT_AMD_HSACO | MF_BACKEND_ARTIFACT_KERNEL_IR |
+                           MF_BACKEND_ARTIFACT_PTX | MF_BACKEND_ARTIFACT_SPIRV;
     ext.device_kind = MF_BACKEND_DEVICE_KIND_UNKNOWN;
     ext.target_arch = MF_BACKEND_ARCH_GENERIC;
     constexpr char kId[] = "exec-native";

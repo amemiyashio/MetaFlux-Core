@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  F32Buf dst;
+  F32Buf src;
+  uint seq_len;
+  uint num_heads;
+  uint head_dim;
+  uint pos_offset;
+  float theta_base;
+} pc;
+
+void main() {
+  const uint half_dim = pc.head_dim >> 1u;
+  const uint total_pairs = pc.seq_len * pc.num_heads * half_dim;
+  const uint gid = gl_GlobalInvocationID.x;
+  if (gid >= total_pairs) {
+    return;
+  }
+
+  const uint pair = gid % half_dim;
+  const uint tmp = gid / half_dim;
+  const uint head = tmp % pc.num_heads;
+  const uint tok = tmp / pc.num_heads;
+
+  const uint base = (tok * pc.num_heads + head) * pc.head_dim;
+  const float exponent = -2.0 * float(pair) / float(pc.head_dim);
+  const float angle = float(pc.pos_offset + tok) * pow(pc.theta_base, exponent);
+  const float c = cos(angle);
+  const float s = sin(angle);
+
+  const float x0 = pc.src.data[base + pair];
+  const float x1 = pc.src.data[base + pair + half_dim];
+  pc.dst.data[base + pair] = x0 * c - x1 * s;
+  pc.dst.data[base + pair + half_dim] = x0 * s + x1 * c;
+}

@@ -36,6 +36,24 @@ typedef uint64_t mf_backend_module_v1;
 typedef uint64_t mf_backend_event_v1;
 
 #define MF_BACKEND_EXT_DESCRIPTOR_V1 UINT32_C(1)
+#define MF_BACKEND_EXT_VULKAN_UNI_V1 UINT32_C(2)
+
+#define MF_VULKAN_UNI_CAP_ASYNC_COMPUTE (UINT64_C(1) << 0U)
+#define MF_VULKAN_UNI_CAP_TRANSFER_QUEUE (UINT64_C(1) << 1U)
+#define MF_VULKAN_UNI_CAP_REBAR_UNIFIED (UINT64_C(1) << 2U)
+#define MF_VULKAN_UNI_CAP_STORAGE_8BIT (UINT64_C(1) << 3U)
+#define MF_VULKAN_UNI_CAP_STORAGE_16BIT (UINT64_C(1) << 4U)
+#define MF_VULKAN_UNI_CAP_FLOAT16 (UINT64_C(1) << 5U)
+#define MF_VULKAN_UNI_CAP_BFLOAT16 (UINT64_C(1) << 6U)
+#define MF_VULKAN_UNI_CAP_INT8 (UINT64_C(1) << 7U)
+#define MF_VULKAN_UNI_CAP_INT8_DOT (UINT64_C(1) << 8U)
+#define MF_VULKAN_UNI_CAP_COOPMAT_FP16 (UINT64_C(1) << 9U)
+#define MF_VULKAN_UNI_CAP_COOPMAT_BF16 (UINT64_C(1) << 10U)
+#define MF_VULKAN_UNI_CAP_COOPMAT_I8 (UINT64_C(1) << 11U)
+#define MF_VULKAN_UNI_CAP_PUSH_DESCRIPTOR (UINT64_C(1) << 12U)
+#define MF_VULKAN_UNI_CAP_EXT_HOST_MEMORY (UINT64_C(1) << 13U)
+#define MF_VULKAN_UNI_CAP_SUBGROUP_SIZE_CONTROL (UINT64_C(1) << 14U)
+#define MF_VULKAN_UNI_CAP_SHADER_BDA (UINT64_C(1) << 15U)
 
 #define MF_BACKEND_CLASS_UNKNOWN UINT32_C(0)
 #define MF_BACKEND_CLASS_NATIVE_HARDWARE UINT32_C(1)
@@ -86,6 +104,36 @@ typedef struct mf_backend_descriptor_ext_v1 {
   uint32_t target_arch;
   uint64_t reserved[3];
 } mf_backend_descriptor_ext_v1;
+
+typedef struct mf_backend_vulkan_uni_device_caps_v1 {
+  uint32_t struct_size;
+  uint32_t vendor_id;
+  uint32_t device_id;
+  uint32_t device_type;
+  uint32_t api_version;
+  uint32_t driver_version;
+  uint32_t subgroup_size_min;
+  uint32_t subgroup_size_max;
+  uint32_t preferred_subgroup_size;
+  uint32_t max_push_constants_bytes;
+  uint32_t max_shared_memory_bytes;
+  uint32_t max_workgroup_invocations;
+  uint32_t compute_queue_count;
+  uint32_t coopmat_m;
+  uint32_t coopmat_n;
+  uint32_t coopmat_k;
+  uint64_t capability_flags;
+  uint64_t device_local_bytes;
+  uint64_t rebar_direct_bytes;
+  uint64_t reserved[2];
+} mf_backend_vulkan_uni_device_caps_v1;
+
+typedef struct mf_backend_vulkan_uni_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  mf_backend_status_v1 (*query_device_caps)(mf_backend_instance_v1 instance, uint32_t device_index,
+                                            mf_backend_vulkan_uni_device_caps_v1* out_caps);
+  mf_backend_status_v1 (*flush_queue)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+} mf_backend_vulkan_uni_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;
@@ -246,6 +294,24 @@ mf_backend_find_descriptor_v1(const mf_backend_api_v1* api) {
     ++hops;
   }
   return (const mf_backend_descriptor_ext_v1*)0;
+}
+
+static inline const mf_backend_vulkan_uni_ext_v1*
+mf_backend_find_vulkan_uni_ext_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_VULKAN_UNI_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_vulkan_uni_ext_v1)) {
+      return (const mf_backend_vulkan_uni_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_vulkan_uni_ext_v1*)0;
 }
 
 #ifdef __cplusplus

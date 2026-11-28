@@ -31,3 +31,7 @@ metaflux_add_component(
   OPTION METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND DIRECTORY gpu/amd-kfd
   TARGET metaflux_execution_amd_kfd LANGUAGE CXX
 )
+
+if(METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
+  add_subdirectory(vulkan-uni)
+endif()

@@ -28,7 +28,7 @@ flowchart TD
     Assembly --> Session[runtime session / Provider / PreparedCall]
     Session --> Compute[compute: algorithms and kernels]
     Session --> Execution[execution: native / CUDA / Vulkan]
-    Execution -. dlopen via mf_backend_api_v1 .-> Platform[platform: CPU / AMD KFD / FPGA / NPU]
+    Execution -. dlopen via mf_backend_api_v1 .-> Platform[platform: CPU / AMD KFD / Vulkan-Uni / FPGA / NPU]
     GGML[Pinned llama.cpp / ggml · temporary validation] --> Direct[runtime AMD C17 assembly]
     Direct --> Compute
     Compute --> Platform
@@ -56,7 +56,7 @@ paired comparison against the integrated upper stack remains open. See the
 | [compiler](compiler/README.md) | PTX / Kernel IR, compilation and executable artifacts |
 | [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
 | [execution](execution/README.md) | Execution model engines (`native`, `cuda`, `vulkan`) |
-| [platform](platform/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, extensible to ARM/RISC-V/FPGA/NPU) |
+| [platform](platform/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `vulkan-uni`, extensible to ARM/RISC-V/FPGA/NPU) |
 | [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
 | [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
 | [services](services/README.md) | Long-lived hosts, object policy and orchestration |
@@ -73,9 +73,13 @@ Plugins attach at their owning boundary using a 2-tier double-plugin model over
   `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`
   (`vulkan-portable`, `GPU / VULKAN_SPIRV`).
 - **Layer 2 hardware platform plugins (`platform/`)**:
-  `libmetaflux_platform_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`) and
+  `libmetaflux_platform_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`),
+  `libmetaflux_platform_vulkan_uni.so` (`vulkan-uni`, `GPU / VULKAN_SPIRV`,
+  pure `dlopen("libvulkan.so.1")` with Async Compute, ReBAR slab pool, BDA +
+  256B push constants, Wave32 CoopMat, and 16-slot command batching), and
   `libmetaflux_platform_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
-  either directly into `runtime::Session` or underneath `exec-native`.
+  either directly into `runtime::Session`, via `execution/vulkan`, or underneath
+  `exec-native`.
 Hosts assemble plugins via `make_registry_from_plugins()` or
 `METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery
 and hot upgrades remain separate work.

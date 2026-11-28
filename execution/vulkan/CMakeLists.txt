@@ -44,7 +44,10 @@ target_include_directories(
 # both the backend and its tests.
 target_compile_options(metaflux_execution_vulkan PUBLIC
                        "SHELL:-isystem ${METAFLUX_VULKAN_INCLUDE_DIR}")
-target_link_libraries(metaflux_execution_vulkan PRIVATE "${METAFLUX_VULKAN_LIBRARY}" Threads::Threads)
+target_link_libraries(
+  metaflux_execution_vulkan
+  PRIVATE MetaFlux::PlatformVulkanUni "${METAFLUX_VULKAN_LIBRARY}" Threads::Threads
+)
 if(METAFLUX_VULKAN_BACKEND_SHARED)
   # The packaged shared backend stays within the glibc-2.31 generic artifact
   # policy: no private libstdc++/libgcc runtime dependency.
@@ -59,10 +62,9 @@ if(NOT METAFLUX_VULKAN_BACKEND_SHARED)
     metaflux_execution_vulkan_plugin
     PROPERTIES OUTPUT_NAME "metaflux_exec_vulkan"
   )
-  target_include_directories(metaflux_execution_vulkan_plugin PRIVATE src)
   target_link_libraries(
     metaflux_execution_vulkan_plugin
-    PRIVATE MetaFlux::ExecutionVulkan MetaFlux::BackendPluginApi "${METAFLUX_VULKAN_LIBRARY}"
+    PRIVATE MetaFlux::PlatformVulkanUni MetaFlux::BackendPluginApi
   )
   metaflux_configure_target(metaflux_execution_vulkan_plugin CXX)
 endif()

@@ -10,6 +10,7 @@ endif()
 add_subdirectory(core)
 add_subdirectory(targets/amd/rdna3)
 add_subdirectory(targets/cpu)
+add_subdirectory(targets/vulkan-uni)
 
 add_library(metaflux_compute INTERFACE)
 add_library(MetaFlux::Compute ALIAS metaflux_compute)
@@ -20,6 +21,7 @@ target_link_libraries(
     MetaFlux::ComputeCore
     MetaFlux::ComputeAmdRdna3
     MetaFlux::ComputeCpu
+    MetaFlux::ComputeVulkanUni
 )
 
 install(

@@ -21,12 +21,14 @@ modules while preserving the C17 application closure.
   `toolchains/` (build), `packaging/` (release), `docs/` `.agent/` (records).
 
 `adapters/` presents application ecosystems. `platform/` owns hardware-specific
-platform plugins and OS/hardware HALs (`cpu`, `gpu/amd-kfd`, extensible to
-ARM/RISC-V/FPGA/NPU); its C17 KFD bridge can be linked into an application,
-while its C++ platform wrappers export `mf_backend_api_v1`. `execution/` owns
-execution-model engines (`native`, `cuda`, `vulkan`); `execution/native` loads
-`platform/*.so` dynamically with zero compile-time platform coupling. Target
-compilers live under `compiler/targets/`.
+platform plugins and OS/hardware HALs (`cpu`, `gpu/amd-kfd`, `vulkan-uni`,
+extensible to ARM/RISC-V/FPGA/NPU); its C17 KFD bridge can be linked into an
+application, while its C++ platform wrappers export `mf_backend_api_v1`.
+`execution/` owns execution-model engines (`native`, `cuda`, `vulkan`);
+`execution/native` loads `platform/*.so` dynamically with zero compile-time
+platform coupling, and `execution/vulkan` delegates its `mf_backend_api_v1`
+plugin execution to `platform/vulkan-uni`. Target compilers live under
+`compiler/targets/`.
 
 ## Product execution and direct-path validation
 

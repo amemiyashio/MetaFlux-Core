@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  F32Buf dst;
+  F32Buf x;
+  F32Buf weight;
+  uint rows;
+  uint cols;
+  float eps;
+} pc;
+
+shared float s_partial[8];
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) {
+    return;
+  }
+  const uint tid = gl_LocalInvocationID.x;
+  const uint base = row * pc.cols;
+
+  float ss = 0.0;
+  for (uint col = tid; col < pc.cols; col += 256u) {
+    const float v = pc.x.data[base + col];
+    ss += v * v;
+  }
+
+  const float sg_sum = subgroupAdd(ss);
+  if (subgroupElect()) {
+    s_partial[gl_SubgroupID] = sg_sum;
+  }
+  barrier();
+
+  float total_ss = 0.0;
+  for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+    total_ss += s_partial[i];
+  }
+  const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+
+  for (uint col = tid; col < pc.cols; col += 256u) {
+    pc.dst.data[base + col] = pc.x.data[base + col] * inv_rms * pc.weight.data[col];
+  }
+}

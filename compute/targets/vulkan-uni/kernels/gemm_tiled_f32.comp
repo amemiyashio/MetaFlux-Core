@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Universal FP32 Tiled GEMM with 4x4 register micro-tiling:
+//   D[M, N] = alpha * A[M, K] * B[K, N]
+// Workgroup: 16x16 = 256 threads, macro-tile 64x64, K_TILE=16.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  F32ReadBuf A;
+  F32ReadBuf B;
+  F32WriteBuf D;
+  uint M;
+  uint N;
+  uint K;
+  float alpha;
+} pc;
+
+shared float smemA[64][17];
+shared float smemB[16][65];
+
+void main() {
+  const uint tx = gl_LocalInvocationID.x;
+  const uint ty = gl_LocalInvocationID.y;
+  const uint tile_row = gl_WorkGroupID.y * 64u;
+  const uint tile_col = gl_WorkGroupID.x * 64u;
+
+  float acc[4][4];
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 4u; ++j) {
+      acc[i][j] = 0.0;
+    }
+  }
+
+  for (uint k_base = 0u; k_base < pc.K; k_base += 16u) {
+    // Each thread loads 4 elements of A (64x16) and 4 elements of B (16x64).
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint ar = ty * 4u + i;
+      const uint ac = tx;
+      const uint gr = tile_row + ar;
+      const uint gc = k_base + ac;
+      smemA[ar][ac] = (gr < pc.M && gc < pc.K) ? pc.A.data[gr * pc.K + gc] : 0.0;
+
+      const uint br = ty;
+      const uint bc = tx * 4u + i;
+      const uint gbr = k_base + br;
+      const uint gbc = tile_col + bc;
+      smemB[br][bc] = (gbr < pc.K && gbc < pc.N) ? pc.B.data[gbr * pc.N + gbc] : 0.0;
+    }
+    barrier();
+
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      float a_reg[4];
+      float b_reg[4];
+      for (uint i = 0u; i < 4u; ++i) {
+        a_reg[i] = smemA[ty * 4u + i][kk];
+        b_reg[i] = smemB[kk][tx * 4u + i];
+      }
+      for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+          acc[i][j] = fma(a_reg[i], b_reg[j], acc[i][j]);
+        }
+      }
+    }
+    barrier();
+  }
+
+  for (uint i = 0u; i < 4u; ++i) {
+    const uint gr = tile_row + ty * 4u + i;
+    if (gr < pc.M) {
+      for (uint j = 0u; j < 4u; ++j) {
+        const uint gc = tile_col + tx * 4u + j;
+        if (gc < pc.N) {
+          pc.D.data[gr * pc.N + gc] = acc[i][j] * pc.alpha;
+        }
+      }
+    }
+  }
+}

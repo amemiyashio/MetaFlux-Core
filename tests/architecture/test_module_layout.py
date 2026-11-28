@@ -133,7 +133,7 @@ def vulkan() -> None:
     run(repo_nix_command(ROOT, spec, ['cmake', '--build', str(build), '--parallel', '2',
                                     '--target', 'metaflux_execution_vulkan', 'metaflux_compiler_vulkan']))
     by_id = graph(build)
-    assert {'execution.vulkan', 'compiler.targets.vulkan'} <= by_id.keys(), by_id
+    assert {'platform.vulkan-uni', 'execution.vulkan', 'compiler.targets.vulkan'} <= by_id.keys(), by_id
     assert (build / 'execution/vulkan/libmetaflux_vulkan_backend.so').is_file()
     print('Vulkan runtime and compiler built and registered with preserved packaged library name')
 

@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Peak FP32 Compute Micro-Benchmark (ILP=16 independent FMA accumulators, 128 FLOPs/iter/thread).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  F32Buf out_buf;
+  uint iters;
+  float alpha;
+  float beta;
+} pc;
+
+void main() {
+  const uint gid = gl_GlobalInvocationID.x;
+  const float a = pc.alpha;
+  const float b = pc.beta;
+
+  vec4 v0 = vec4(1.0, 1.1, 1.2, 1.3) + float(gid & 7u) * 0.001;
+  vec4 v1 = vec4(1.4, 1.5, 1.6, 1.7);
+  vec4 v2 = vec4(1.8, 1.9, 2.0, 2.1);
+  vec4 v3 = vec4(2.2, 2.3, 2.4, 2.5);
+
+  for (uint i = 0u; i < pc.iters; ++i) {
+    v0 = fma(v0, vec4(a), vec4(b));
+    v1 = fma(v1, vec4(a), vec4(b));
+    v2 = fma(v2, vec4(a), vec4(b));
+    v3 = fma(v3, vec4(a), vec4(b));
+    v0 = fma(v0, vec4(a), vec4(b));
+    v1 = fma(v1, vec4(a), vec4(b));
+    v2 = fma(v2, vec4(a), vec4(b));
+    v3 = fma(v3, vec4(a), vec4(b));
+    v0 = fma(v0, vec4(a), vec4(b));
+    v1 = fma(v1, vec4(a), vec4(b));
+    v2 = fma(v2, vec4(a), vec4(b));
+    v3 = fma(v3, vec4(a), vec4(b));
+    v0 = fma(v0, vec4(a), vec4(b));
+    v1 = fma(v1, vec4(a), vec4(b));
+    v2 = fma(v2, vec4(a), vec4(b));
+    v3 = fma(v3, vec4(a), vec4(b));
+  }
+
+  const vec4 s = v0 + v1 + v2 + v3;
+  pc.out_buf.data[gid] = s.x + s.y + s.z + s.w;
+}

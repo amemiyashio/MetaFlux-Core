@@ -64,11 +64,12 @@ host API 表由实例复制并稳定保存；host_context 和 extensions 指向�
 `VULKAN_SPIRV` / `FPGA`）、参数编码与可接受产物格式：
 
 - **Layer 3 执行模型插件（`execution/`）**：
-  - `[NATIVE_HARDWARE]` `libmetaflux_exec_native.so`（`exec-native`，零编译期平台耦合；通过 `METAFLUX_NATIVE_PLATFORMS=/path/a.so:/path/b.so` 动态加载并聚合任意 Layer 2 硬件平台插件，自动完成 `PACKED_48B`/`CPU_BLOCK_V1` 参数翻译与事件模拟）
+  - `[NATIVE_HARDWARE]` `libmetaflux_exec_native.so`（`exec-native`，零编译期平台耦合；通过 `METAFLUX_NATIVE_PLATFORMS=/path/a.so:/path/b.so` 动态加载并聚合任意 Layer 2 硬件平台插件，透传 `AMD_HSACO | KERNEL_IR | PTX | SPIRV` 并自动完成 `PACKED_48B`/`CPU_BLOCK_V1` 参数翻译与事件模拟）
   - `[NATIVE_HARDWARE · GPU/NVIDIA_CUDA]` `libmetaflux_exec_cuda.so`（`nvidia-cuda`，`PTX`）
-  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`SPIRV`）
+  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`SPIRV`，内部直接委托 Layer 2 `platform/vulkan-uni` 并透传 `MF_BACKEND_EXT_VULKAN_UNI_V1`）
 - **Layer 2 硬件平台插件（`platform/`）**：
   - `[NATIVE_HARDWARE · GPU/AMD_RDNA3]` `libmetaflux_platform_amd_kfd.so`（`amd-kfd`，`AMD_HSACO`）
+  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_platform_vulkan_uni.so`（`vulkan-uni`，`SPIRV` / `MFSPV2`，纯 `dlopen("libvulkan.so.1")`、独立 Async Compute 队列、3 层 ReBAR/DeviceLocal Slab 池、BDA+256B PushConst、Wave32 `VK_KHR_cooperative_matrix`、16 槽命令批处理环、持久化 `VkPipelineCache` 与自适应自旋等待）
   - `[HOST_REFERENCE · CPU/GENERIC]` `libmetaflux_platform_cpu.so`（`cpu-reference`，`KERNEL_IR`）
   - 未来新增 `platform/cpu/{x86,arm,riscv}`、`platform/fpga/`、`platform/npu/` 仅需导出同一 `mf_backend_api_v1`，无需改动 `execution/` 或 `runtime/`。
 

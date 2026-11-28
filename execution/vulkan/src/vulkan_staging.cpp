@@ -125,9 +125,17 @@ AllocationStatus VulkanStagingBuffer::allocate(VkDeviceSize size, VkDeviceSize a
   VkPhysicalDeviceMemoryProperties properties{};
   vkGetPhysicalDeviceMemoryProperties(context_->physical_device_handle(), &properties);
   VkMemoryPropertyFlags memory_properties = 0U;
-  const std::uint32_t memory_type = select_memory_type(
-      properties, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &memory_properties);
+  // Prefer Tier A ReBAR/APU direct VRAM (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
+  // when available, falling back to standard HOST_VISIBLE | HOST_COHERENT staging.
+  std::uint32_t memory_type = select_memory_type(
+      properties, requirements.memoryTypeBits,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_properties);
+  if (memory_type == UINT32_MAX) {
+    memory_type = select_memory_type(properties, requirements.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &memory_properties);
+  }
   if (memory_type == UINT32_MAX) {
     vkDestroyBuffer(context_->device_handle(), buffer, nullptr);
     return AllocationStatus::unsupported;

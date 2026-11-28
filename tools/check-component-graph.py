@@ -68,7 +68,8 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     # Worker-side plugins.
     "operator-target": {"operator-core", "backend-plugin-api", "compute-kernels"},
     "backend-compiler": {"compiler-core", "backend-runtime"},
-    "backend-runtime": {"backend-plugin-api", "operator-target", "execution-host"},
+    "platform-runtime": {"backend-plugin-api", "execution-host"},
+    "backend-runtime": {"backend-plugin-api", "operator-target", "execution-host", "platform-runtime"},
     "pci-presentation": set(),
     # A v0.x daemon may embed the local worker. It consumes the canonical C17
     # queue implementation and enabled ecosystem frontends on the worker side;

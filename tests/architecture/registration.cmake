@@ -212,6 +212,45 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       PROPERTIES LABELS "architecture;backend;plugin;amd;native" RESOURCE_LOCK "metaflux-gfx1103"
     )
   endif()
+
+  if(
+    TARGET metaflux_runtime_assembly
+    AND TARGET metaflux_execution_native_plugin
+    AND TARGET metaflux_platform_vulkan_uni_plugin
+    AND TARGET metaflux_execution_vulkan_plugin
+    AND TARGET metaflux_execution_cpu_plugin
+    AND TARGET metaflux_compute_vulkan_uni
+  )
+    add_executable(metaflux_session_vulkan_uni_exec_test architecture/session_vulkan_uni_exec.cpp)
+    add_dependencies(
+      metaflux_session_vulkan_uni_exec_test
+      metaflux_execution_native_plugin
+      metaflux_platform_vulkan_uni_plugin
+      metaflux_execution_vulkan_plugin
+      metaflux_execution_cpu_plugin
+    )
+    target_link_libraries(
+      metaflux_session_vulkan_uni_exec_test
+      PRIVATE MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::ComputeVulkanUni
+    )
+    metaflux_configure_target(metaflux_session_vulkan_uni_exec_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.session-vulkan-uni-exec
+      COMMAND
+        metaflux_session_vulkan_uni_exec_test
+        $<TARGET_FILE:metaflux_execution_native_plugin>
+        $<TARGET_FILE:metaflux_platform_vulkan_uni_plugin>
+        $<TARGET_FILE:metaflux_execution_vulkan_plugin>
+        $<TARGET_FILE:metaflux_execution_cpu_plugin>
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.session-vulkan-uni-exec
+      PROPERTIES
+        LABELS "architecture;backend;plugin;vulkan;vulkan-uni;native"
+        RESOURCE_LOCK "metaflux-gfx1103"
+        ENVIRONMENT "LD_LIBRARY_PATH=${METAFLUX_VULKAN_TEST_LD_LIBRARY_PATH}"
+    )
+  endif()
 endif()
 
 # Source relocation checks are product acceptance, separate from the Harness

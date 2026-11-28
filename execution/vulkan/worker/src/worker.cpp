@@ -114,15 +114,35 @@ struct VulkanLaunch::State final {
       mf_backend_event_v1 event, std::uint64_t timeout_ns) {
     auto& self = *reinterpret_cast<State*>(instance);
     if (event != self.timeline || !self.submitted) return MF_BACKEND_INVALID_ARGUMENT;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
-    // Polling avoids spurious busy from binary-blocked timeline waits on some loaders.
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::nanoseconds(timeout_ns);
+    const auto spin_limit =
+        start + std::chrono::nanoseconds(std::min<std::uint64_t>(timeout_ns, UINT64_C(20000)));
+    // Hybrid wait: ultra-low-latency user-space spin (up to 20us), then kernel timeline wait.
     for (;;) {
       std::uint64_t value = 0U;
       if (self.owner->context->poll(1U, &value) != DeviceStatus::success)
         return MF_BACKEND_DEVICE_LOST;
       if (value >= self.timeline) { self.completed = true; return MF_BACKEND_SUCCESS; }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) return MF_BACKEND_TIMEOUT;
+      if (now >= spin_limit) break;
+      std::this_thread::yield();
+    }
+    for (;;) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) return MF_BACKEND_TIMEOUT;
+      const auto remaining = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+      const auto st = self.owner->context->wait(1U, self.timeline, remaining);
+      if (st == DeviceStatus::success) { self.completed = true; return MF_BACKEND_SUCCESS; }
+      if (st == DeviceStatus::device_lost) return MF_BACKEND_DEVICE_LOST;
+      std::uint64_t value = 0U;
+      if (self.owner->context->poll(1U, &value) != DeviceStatus::success)
+        return MF_BACKEND_DEVICE_LOST;
+      if (value >= self.timeline) { self.completed = true; return MF_BACKEND_SUCCESS; }
       if (std::chrono::steady_clock::now() >= deadline) return MF_BACKEND_TIMEOUT;
-      std::this_thread::sleep_for(std::chrono::microseconds(50U));
+      std::this_thread::sleep_for(std::chrono::microseconds(20U));
     }
   }
 };
