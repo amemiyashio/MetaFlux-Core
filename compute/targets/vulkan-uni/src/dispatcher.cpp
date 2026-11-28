@@ -19,8 +19,12 @@ void pack_arg(std::uint8_t* dst, std::uint32_t kind, std::uint32_t subkind,
   std::memcpy(dst + 24U, &value, sizeof(value));
 }
 
-void pack_buf(std::uint8_t* dst, mf_backend_memory_v1 mem) noexcept {
-  pack_arg(dst, 1U, 0U, 8U, mem);
+void pack_buf_ro(std::uint8_t* dst, mf_backend_memory_v1 mem) noexcept {
+  pack_arg(dst, 1U, MF_BACKEND_ARG_BUFFER_ACCESS_RO, 8U, mem);
+}
+
+void pack_buf_wo(std::uint8_t* dst, mf_backend_memory_v1 mem) noexcept {
+  pack_arg(dst, 1U, MF_BACKEND_ARG_BUFFER_ACCESS_WO, 8U, mem);
 }
 
 void pack_u32(std::uint8_t* dst, std::uint32_t val) noexcept {
@@ -146,9 +150,9 @@ mf_backend_status_v1 VulkanUniDispatcher::elementwise_add_i32(mf_backend_memory_
     return st;
   }
   std::array<std::uint8_t, 4U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, dst);
-  pack_buf(args.data() + 1U * kPackedArgBytes, lhs);
-  pack_buf(args.data() + 2U * kPackedArgBytes, rhs);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, dst);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, lhs);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, rhs);
   pack_u32(args.data() + 3U * kPackedArgBytes, n);
 
   mf_backend_launch_v1 launch{};
@@ -178,9 +182,9 @@ mf_backend_status_v1 VulkanUniDispatcher::silu_mul_f32(mf_backend_memory_v1 dst,
     return st;
   }
   std::array<std::uint8_t, 4U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, dst);
-  pack_buf(args.data() + 1U * kPackedArgBytes, gate);
-  pack_buf(args.data() + 2U * kPackedArgBytes, up);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, dst);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, gate);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, up);
   pack_u32(args.data() + 3U * kPackedArgBytes, n);
 
   mf_backend_launch_v1 launch{};
@@ -211,9 +215,9 @@ mf_backend_status_v1 VulkanUniDispatcher::rmsnorm_f32(mf_backend_memory_v1 dst,
     return st;
   }
   std::array<std::uint8_t, 6U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, dst);
-  pack_buf(args.data() + 1U * kPackedArgBytes, x);
-  pack_buf(args.data() + 2U * kPackedArgBytes, weight);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, dst);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, x);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, weight);
   pack_u32(args.data() + 3U * kPackedArgBytes, rows);
   pack_u32(args.data() + 4U * kPackedArgBytes, cols);
   pack_f32(args.data() + 5U * kPackedArgBytes, eps);
@@ -246,8 +250,8 @@ mf_backend_status_v1 VulkanUniDispatcher::rope_f32(mf_backend_memory_v1 dst,
     return st;
   }
   std::array<std::uint8_t, 7U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, dst);
-  pack_buf(args.data() + 1U * kPackedArgBytes, src);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, dst);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, src);
   pack_u32(args.data() + 2U * kPackedArgBytes, seq_len);
   pack_u32(args.data() + 3U * kPackedArgBytes, num_heads);
   pack_u32(args.data() + 4U * kPackedArgBytes, head_dim);
@@ -287,9 +291,9 @@ mf_backend_status_v1 VulkanUniDispatcher::gemm_coopmat_fp16(mf_backend_memory_v1
     return st;
   }
   std::array<std::uint8_t, 7U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, a_f16);
-  pack_buf(args.data() + 1U * kPackedArgBytes, b_f16);
-  pack_buf(args.data() + 2U * kPackedArgBytes, d_f32);
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f16);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_f16);
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, d_f32);
   pack_u32(args.data() + 3U * kPackedArgBytes, m);
   pack_u32(args.data() + 4U * kPackedArgBytes, n);
   pack_u32(args.data() + 5U * kPackedArgBytes, k);
@@ -324,9 +328,9 @@ mf_backend_status_v1 VulkanUniDispatcher::gemm_tiled_f32(mf_backend_memory_v1 a_
     return st;
   }
   std::array<std::uint8_t, 7U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, a_f32);
-  pack_buf(args.data() + 1U * kPackedArgBytes, b_f32);
-  pack_buf(args.data() + 2U * kPackedArgBytes, d_f32);
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f32);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_f32);
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, d_f32);
   pack_u32(args.data() + 3U * kPackedArgBytes, m);
   pack_u32(args.data() + 4U * kPackedArgBytes, n);
   pack_u32(args.data() + 5U * kPackedArgBytes, k);
@@ -361,10 +365,10 @@ mf_backend_status_v1 VulkanUniDispatcher::gemv_w4_f32(mf_backend_memory_v1 w_q4,
     return st;
   }
   std::array<std::uint8_t, 6U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, w_q4);
-  pack_buf(args.data() + 1U * kPackedArgBytes, scales);
-  pack_buf(args.data() + 2U * kPackedArgBytes, x);
-  pack_buf(args.data() + 3U * kPackedArgBytes, y);
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, w_q4);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, scales);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, x);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, y);
   pack_u32(args.data() + 4U * kPackedArgBytes, n);
   pack_u32(args.data() + 5U * kPackedArgBytes, k);
 
@@ -397,10 +401,10 @@ mf_backend_status_v1 VulkanUniDispatcher::flash_attention_v2(
     return st;
   }
   std::array<std::uint8_t, 12U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, q);
-  pack_buf(args.data() + 1U * kPackedArgBytes, k);
-  pack_buf(args.data() + 2U * kPackedArgBytes, v);
-  pack_buf(args.data() + 3U * kPackedArgBytes, o);
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, q);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, k);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, v);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, o);
   pack_u32(args.data() + 4U * kPackedArgBytes, batch);
   pack_u32(args.data() + 5U * kPackedArgBytes, num_q_heads);
   pack_u32(args.data() + 6U * kPackedArgBytes, num_kv_heads);
@@ -438,9 +442,9 @@ mf_backend_status_v1 VulkanUniDispatcher::stream_triad_f32(mf_backend_memory_v1 
     return st;
   }
   std::array<std::uint8_t, 5U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, dst);
-  pack_buf(args.data() + 1U * kPackedArgBytes, a);
-  pack_buf(args.data() + 2U * kPackedArgBytes, b);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, dst);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, a);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, b);
   pack_u32(args.data() + 3U * kPackedArgBytes, n_vec4);
   pack_f32(args.data() + 4U * kPackedArgBytes, scalar);
 
@@ -472,7 +476,7 @@ mf_backend_status_v1 VulkanUniDispatcher::fma_ilp16_f32(mf_backend_memory_v1 out
     return st;
   }
   std::array<std::uint8_t, 4U * kPackedArgBytes> args{};
-  pack_buf(args.data() + 0U * kPackedArgBytes, out_buf);
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, out_buf);
   pack_u32(args.data() + 1U * kPackedArgBytes, iters);
   pack_f32(args.data() + 2U * kPackedArgBytes, alpha);
   pack_f32(args.data() + 3U * kPackedArgBytes, beta);

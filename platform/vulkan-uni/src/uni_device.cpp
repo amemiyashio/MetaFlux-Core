@@ -180,20 +180,11 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     sg_ctrl_props.pNext = &sg_props;
 
-    VkPhysicalDeviceProperties2 props2{};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &sg_ctrl_props;
-    idisp_.get_physical_device_properties2(pd, &props2);
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host_props{};
+    ext_host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+    ext_host_props.pNext = &sg_ctrl_props;
 
-    const auto& p = props2.properties;
-    if (p.apiVersion < VK_API_VERSION_1_3) {
-      continue;
-    }
-    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_software) {
-      continue;
-    }
-
-    // Enumerate extensions
+    // Enumerate extensions first so we only chain EXT property structs if supported.
     std::uint32_t ext_count = 0U;
     std::vector<VkExtensionProperties> exts;
     if (idisp_.enumerate_device_extension_properties(pd, nullptr, &ext_count, nullptr) ==
@@ -209,6 +200,20 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     const bool has_coopmat_ext = has_extension(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     const bool has_push_desc_ext = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     const bool has_ext_host_mem = has_extension(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = has_ext_host_mem ? static_cast<void*>(&ext_host_props)
+                                    : static_cast<void*>(&sg_ctrl_props);
+    idisp_.get_physical_device_properties2(pd, &props2);
+
+    const auto& p = props2.properties;
+    if (p.apiVersion < VK_API_VERSION_1_3) {
+      continue;
+    }
+    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_software) {
+      continue;
+    }
 
     // Query consolidated Vulkan 1.1/1.2/1.3 features (spec-clean pNext chain)
     VkPhysicalDeviceVulkan11Features f11{};
@@ -287,6 +292,9 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.non_coherent_atom_size = std::max<VkDeviceSize>(p.limits.nonCoherentAtomSize, 1U);
     info.min_storage_buffer_offset_alignment =
         std::max<VkDeviceSize>(p.limits.minStorageBufferOffsetAlignment, 16U);
+    if (has_ext_host_mem && ext_host_props.minImportedHostPointerAlignment > 0U) {
+      info.min_imported_host_pointer_alignment = ext_host_props.minImportedHostPointerAlignment;
+    }
 
     idisp_.get_physical_device_memory_properties(pd, &info.memory_properties);
 
@@ -361,6 +369,7 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.feat_integer_dot_product = (f13.shaderIntegerDotProduct == VK_TRUE);
     info.feat_coopmat = has_coopmat_ext && (f_coopmat.cooperativeMatrix == VK_TRUE);
     info.feat_push_descriptor = has_push_desc_ext;
+    info.feat_ext_host_memory = has_ext_host_mem;
 
     // Populate mf_backend_vulkan_uni_device_caps_v1
     auto& caps = info.caps;
@@ -532,12 +541,26 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     compute_queue_count_ = std::min(info_.compute_queue_count, kMaxDeviceQueues);
     std::array<float, kMaxDeviceQueues> priorities{};
     priorities.fill(1.0F);
+    const float transfer_prio = 1.0F;
 
+    std::vector<VkDeviceQueueCreateInfo> queue_infos;
     VkDeviceQueueCreateInfo q_info{};
     q_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     q_info.queueFamilyIndex = info_.compute_family_index;
     q_info.queueCount = compute_queue_count_;
     q_info.pQueuePriorities = priorities.data();
+    queue_infos.push_back(q_info);
+
+    const bool create_transfer_q = (info_.transfer_family_index != UINT32_MAX) &&
+                                   (info_.transfer_family_index != info_.compute_family_index);
+    if (create_transfer_q) {
+      VkDeviceQueueCreateInfo tq_info{};
+      tq_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+      tq_info.queueFamilyIndex = info_.transfer_family_index;
+      tq_info.queueCount = 1U;
+      tq_info.pQueuePriorities = &transfer_prio;
+      queue_infos.push_back(tq_info);
+    }
 
     VkPhysicalDeviceFeatures core_feat{};
     core_feat.shaderInt16 = info_.feat_shader_int16 ? VK_TRUE : VK_FALSE;
@@ -584,12 +607,15 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     if (info_.feat_push_descriptor) {
       enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     }
+    if (info_.feat_ext_host_memory) {
+      enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo dev_info{};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_info.pNext = &f11;
-    dev_info.queueCreateInfoCount = 1U;
-    dev_info.pQueueCreateInfos = &q_info;
+    dev_info.queueCreateInfoCount = static_cast<std::uint32_t>(queue_infos.size());
+    dev_info.pQueueCreateInfos = queue_infos.data();
     dev_info.enabledExtensionCount = static_cast<std::uint32_t>(enabled_exts.size());
     dev_info.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
     dev_info.pEnabledFeatures = &core_feat;
@@ -604,13 +630,16 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     }
 
     if (!instance_->loader().load_device_dispatch(instance_->idisp(), device_,
-                                                  info_.feat_push_descriptor, ddisp_)) {
+                                                  info_.feat_push_descriptor,
+                                                  info_.feat_ext_host_memory, ddisp_)) {
       destroy_handles();
       return MF_BACKEND_INTERNAL_ERROR;
     }
 
     uses_push_descriptor_ =
         info_.feat_push_descriptor && (ddisp_.cmd_push_descriptor_set_khr != nullptr);
+    uses_ext_host_memory_ =
+        info_.feat_ext_host_memory && (ddisp_.get_memory_host_pointer_properties_ext != nullptr);
 
     for (std::uint32_t q = 0U; q < compute_queue_count_; ++q) {
       ddisp_.get_device_queue(device_, info_.compute_family_index, q, &compute_queues_[q]);
@@ -618,6 +647,9 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
         destroy_handles();
         return MF_BACKEND_INTERNAL_ERROR;
       }
+    }
+    if (create_transfer_q) {
+      ddisp_.get_device_queue(device_, info_.transfer_family_index, 0U, &transfer_queue_);
     }
 
     // Push constant limit: cap at 256B and align down to 4 bytes

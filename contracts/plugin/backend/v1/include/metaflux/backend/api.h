@@ -34,6 +34,7 @@ typedef uint64_t mf_backend_queue_v1;
 typedef uint64_t mf_backend_memory_v1;
 typedef uint64_t mf_backend_module_v1;
 typedef uint64_t mf_backend_event_v1;
+typedef uint64_t mf_backend_graph_v1;
 
 #define MF_BACKEND_EXT_DESCRIPTOR_V1 UINT32_C(1)
 #define MF_BACKEND_EXT_VULKAN_UNI_V1 UINT32_C(2)
@@ -85,6 +86,12 @@ typedef uint64_t mf_backend_event_v1;
 #define MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1 UINT32_C(1)
 #define MF_BACKEND_ARG_FORMAT_RAW_KERNARG UINT32_C(2)
 
+/* Optional buffer access hints carried in PACKED_48B subkind (offset 4) for
+ * kind==1 (buffer) arguments. Default 0 preserves conservative read-write safety. */
+#define MF_BACKEND_ARG_BUFFER_ACCESS_RW UINT32_C(0)
+#define MF_BACKEND_ARG_BUFFER_ACCESS_RO UINT32_C(1)
+#define MF_BACKEND_ARG_BUFFER_ACCESS_WO UINT32_C(2)
+
 #define MF_BACKEND_COPY_FLAG_HOST_SOURCE (UINT32_C(1) << 0U)
 #define MF_BACKEND_COPY_FLAG_HOST_DESTINATION (UINT32_C(1) << 1U)
 
@@ -133,6 +140,19 @@ typedef struct mf_backend_vulkan_uni_ext_v1 {
   mf_backend_status_v1 (*query_device_caps)(mf_backend_instance_v1 instance, uint32_t device_index,
                                             mf_backend_vulkan_uni_device_caps_v1* out_caps);
   mf_backend_status_v1 (*flush_queue)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+  /* Reusable command-graph capture and replay (zero per-step CPU recording). */
+  mf_backend_status_v1 (*begin_capture)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+  mf_backend_status_v1 (*end_capture)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                      mf_backend_graph_v1* out_graph);
+  mf_backend_status_v1 (*replay_graph)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                       mf_backend_graph_v1 graph,
+                                       mf_backend_event_v1 completion_event);
+  void (*destroy_graph)(mf_backend_instance_v1 instance, mf_backend_graph_v1 graph);
+  /* Zero-copy host pointer import via VK_EXT_external_memory_host when supported. */
+  mf_backend_status_v1 (*import_host_memory)(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context, void* host_ptr,
+                                             uint64_t byte_count,
+                                             mf_backend_memory_v1* out_memory);
 } mf_backend_vulkan_uni_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {

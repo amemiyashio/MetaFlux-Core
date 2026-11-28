@@ -81,10 +81,13 @@ struct VkDeviceDispatch {
   PFN_vkCmdPushConstants cmd_push_constants = nullptr;
   PFN_vkCmdDispatch cmd_dispatch = nullptr;
   PFN_vkCmdCopyBuffer cmd_copy_buffer = nullptr;
+  PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
   PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
 
   // Optional VK_KHR_push_descriptor
   PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set_khr = nullptr;
+  // Optional VK_EXT_external_memory_host
+  PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties_ext = nullptr;
 };
 
 class VkLoader final {
@@ -107,7 +110,7 @@ public:
   [[nodiscard]] bool load_instance_dispatch(VkInstance instance,
                                             VkInstanceDispatch& out) const noexcept;
   [[nodiscard]] bool load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice device,
-                                          bool has_push_descriptor,
+                                          bool has_push_descriptor, bool has_ext_host_memory,
                                           VkDeviceDispatch& out) const noexcept;
 
 private:

@@ -69,7 +69,7 @@ host API 表由实例复制并稳定保存；host_context 和 extensions 指向�
   - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`（`vulkan-portable`，`SPIRV`，内部直接委托 Layer 2 `platform/vulkan-uni` 并透传 `MF_BACKEND_EXT_VULKAN_UNI_V1`）
 - **Layer 2 硬件平台插件（`platform/`）**：
   - `[NATIVE_HARDWARE · GPU/AMD_RDNA3]` `libmetaflux_platform_amd_kfd.so`（`amd-kfd`，`AMD_HSACO`）
-  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_platform_vulkan_uni.so`（`vulkan-uni`，`SPIRV` / `MFSPV2`，纯 `dlopen("libvulkan.so.1")`、独立 Async Compute 队列、3 层 ReBAR/DeviceLocal Slab 池、BDA+256B PushConst、Wave32 `VK_KHR_cooperative_matrix`、16 槽命令批处理环、持久化 `VkPipelineCache` 与自适应自旋等待）
+  - `[PORTABLE_API · GPU/VULKAN_SPIRV]` `libmetaflux_platform_vulkan_uni.so`（`vulkan-uni`，`SPIRV` / `MFSPV2`，纯 `dlopen("libvulkan.so.1")`、独立 Async Compute 队列、`SlotTable` + `shared_mutex` 多队列无锁热路径、3 层 ReBAR/DeviceLocal/零拷贝 `VK_EXT_external_memory_host` Slab 池与 4 槽流水线 Staging 环、BDA+256B PushConst、Wave32 `VK_KHR_cooperative_matrix`、细粒度 RAW/WAW/WAR 屏障消除、命令图捕获与单次重放、`vkCmdFillBuffer` 零系统调用用户态自旋等待与持久化 `VkPipelineCache`）
   - `[HOST_REFERENCE · CPU/GENERIC]` `libmetaflux_platform_cpu.so`（`cpu-reference`，`KERNEL_IR`）
   - 未来新增 `platform/cpu/{x86,arm,riscv}`、`platform/fpga/`、`platform/npu/` 仅需导出同一 `mf_backend_api_v1`，无需改动 `execution/` 或 `runtime/`。
 

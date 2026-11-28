@@ -6,15 +6,30 @@
 
 #include <array>
 #include <cstdint>
-#include <functional>
+#include <memory>
 #include <mutex>
 
 namespace metaflux::platform::vulkan_uni {
 
 constexpr std::uint32_t kCommandRingSlots = 16U;
+constexpr std::uint32_t kMaxTrackedHazardHandles = 64U;
 
-using MemoryResolverFn =
-    std::function<bool(mf_backend_memory_v1 handle, UniAllocation& out_alloc)>;
+using MemoryLookupFn = bool (*)(const void* ctx, mf_backend_memory_v1 handle,
+                                UniAllocation& out_alloc) noexcept;
+
+struct UniGraph final {
+  UniDevice* device = nullptr;
+  VkCommandPool command_pool = VK_NULL_HANDLE;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
+  std::uint32_t dispatch_count = 0U;
+
+  UniGraph() = default;
+  ~UniGraph() noexcept;
+
+  UniGraph(const UniGraph&) = delete;
+  UniGraph& operator=(const UniGraph&) = delete;
+};
 
 class UniQueue final {
 public:
@@ -28,43 +43,123 @@ public:
 
   [[nodiscard]] mf_backend_status_v1 record_dispatch(const UniPipeline& pipeline,
                                                      const mf_backend_launch_v1& launch,
-                                                     const MemoryResolverFn& resolve_memory,
+                                                     MemoryLookupFn resolve_fn,
+                                                     const void* resolve_ctx,
                                                      std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 record_buffer_copy(VkBuffer src_buffer, VkDeviceSize src_off,
                                                         VkBuffer dst_buffer, VkDeviceSize dst_off,
                                                         VkDeviceSize bytes,
+                                                        mf_backend_memory_v1 src_handle,
+                                                        mf_backend_memory_v1 dst_handle,
                                                         std::uint64_t* out_timeline) noexcept;
 
+  [[nodiscard]] mf_backend_status_v1 begin_capture() noexcept;
+  [[nodiscard]] mf_backend_status_v1 end_capture(std::unique_ptr<UniGraph>& out_graph) noexcept;
+  [[nodiscard]] mf_backend_status_v1 replay_graph(const UniGraph& graph,
+                                                  std::uint64_t* out_timeline) noexcept;
+
   [[nodiscard]] mf_backend_status_v1 flush() noexcept;
+  [[nodiscard]] mf_backend_status_v1 flush_for_gpu_overlap() noexcept;
   [[nodiscard]] mf_backend_status_v1 poll_timeline(std::uint64_t target_timeline,
                                                    std::uint32_t* out_complete) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_timeline(std::uint64_t target_timeline,
                                                    std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 synchronize(std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] mf_backend_status_v1 wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept;
 
   [[nodiscard]] bool has_pending_work() const noexcept;
+  [[nodiscard]] bool is_capturing() const noexcept;
   [[nodiscard]] std::uint64_t last_recorded_timeline() const noexcept {
     return last_recorded_timeline_;
   }
   [[nodiscard]] std::uint64_t completed_timeline() const noexcept { return completed_timeline_; }
 
 private:
+  struct HazardTracker {
+    std::array<mf_backend_memory_v1, kMaxTrackedHazardHandles> dirty_writes{};
+    std::array<mf_backend_memory_v1, kMaxTrackedHazardHandles> dirty_reads{};
+    std::uint32_t write_count = 0U;
+    std::uint32_t read_count = 0U;
+    bool overflow = false;
+
+    void reset() noexcept {
+      write_count = 0U;
+      read_count = 0U;
+      overflow = false;
+    }
+
+    [[nodiscard]] bool contains_write(mf_backend_memory_v1 h) const noexcept {
+      for (std::uint32_t i = 0U; i < write_count; ++i) {
+        if (dirty_writes[i] == h) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    [[nodiscard]] bool contains_read(mf_backend_memory_v1 h) const noexcept {
+      for (std::uint32_t i = 0U; i < read_count; ++i) {
+        if (dirty_reads[i] == h) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void add_write(mf_backend_memory_v1 h) noexcept {
+      if (h == 0U) {
+        overflow = true;
+        return;
+      }
+      if (contains_write(h)) {
+        return;
+      }
+      if (write_count < kMaxTrackedHazardHandles) {
+        dirty_writes[write_count++] = h;
+      } else {
+        overflow = true;
+      }
+    }
+
+    void add_read(mf_backend_memory_v1 h) noexcept {
+      if (h == 0U) {
+        overflow = true;
+        return;
+      }
+      if (contains_read(h)) {
+        return;
+      }
+      if (read_count < kMaxTrackedHazardHandles) {
+        dirty_reads[read_count++] = h;
+      } else {
+        overflow = true;
+      }
+    }
+  };
+
   struct CommandSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
     std::uint64_t pending_timeline = 0U;
     std::uint32_t dispatch_count = 0U;
     VkPipeline last_pipeline = VK_NULL_HANDLE;
+    HazardTracker hazard{};
     bool recording = false;
   };
 
+  [[nodiscard]] mf_backend_status_v1 init_host_fence_buffer_locked() noexcept;
   [[nodiscard]] mf_backend_status_v1 ensure_recording_locked() noexcept;
-  [[nodiscard]] mf_backend_status_v1 flush_locked() noexcept;
+  [[nodiscard]] mf_backend_status_v1 flush_locked(bool need_host_visibility) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_timeline_locked(std::uint64_t target_timeline,
                                                           std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] mf_backend_status_v1 ensure_retired_locked(std::uint64_t target_timeline,
+                                                           std::uint64_t timeout_ns) noexcept;
+  void update_completed_from_host_fence_locked() noexcept;
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
-  void emit_flush_barrier_locked(VkCommandBuffer cmd) noexcept;
+  void emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
+                                  bool need_host_visibility) noexcept;
+  void abort_capture_locked() noexcept;
   void destroy_handles() noexcept;
 
   UniDevice& device_;
@@ -74,13 +169,30 @@ private:
   VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
   std::array<CommandSlot, kCommandRingSlots> slots_{};
 
+  // Zero-syscall user-space completion counter written by GPU vkCmdFillBuffer.
+  VkBuffer fence_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory fence_memory_ = VK_NULL_HANDLE;
+  std::uint32_t* fence_mapped_ = nullptr;
+
+  // Active command-graph capture state.
+  bool capturing_ = false;
+  VkCommandPool capture_pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer capture_cmd_ = VK_NULL_HANDLE;
+  VkDescriptorPool capture_fallback_pool_ = VK_NULL_HANDLE;
+  VkPipeline capture_last_pipeline_ = VK_NULL_HANDLE;
+  std::uint32_t capture_dispatch_count_ = 0U;
+  HazardTracker capture_hazard_{};
+
   std::uint32_t active_slot_ = 0U;
-  std::uint32_t batch_limit_ = 32U;
-  std::uint32_t spin_us_ = 20U;
+  std::uint32_t batch_limit_ = 64U;
+  std::uint32_t spin_us_ = 50U;
+  bool force_barrier_ = false;
+  bool host_visible_dirty_ = false;
   std::uint64_t next_timeline_ = 1U;
   std::uint64_t last_recorded_timeline_ = 0U;
   std::uint64_t submitted_timeline_ = 0U;
   std::uint64_t completed_timeline_ = 0U;
+  std::uint64_t retired_timeline_ = 0U;
 
   mutable std::mutex mutex_;
 };

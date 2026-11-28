@@ -1,17 +1,20 @@
 #include "metaflux/platform/vulkan_uni.h"
 
+#include "slot_table.hpp"
 #include "uni_device.hpp"
 #include "uni_memory.hpp"
 #include "uni_pipeline.hpp"
 #include "uni_queue.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
+#include <shared_mutex>
 #include <utility>
 
 namespace {
@@ -22,6 +25,7 @@ constexpr std::uint64_t kCapabilities = MF_BACKEND_CAP_LAUNCH | MF_BACKEND_CAP_C
                                         MF_BACKEND_CAP_EVENTS | MF_BACKEND_CAP_METRICS;
 constexpr std::size_t kPackedArgRecordSize = 48U;
 constexpr std::uint64_t kDefaultTimeoutNs = UINT64_C(10000000000);
+constexpr VkDeviceSize kStagingChunkBytes = 4ULL * 1024ULL * 1024ULL;
 // For large D2H reads from non-cached write-combining ReBAR VRAM, DMA via
 // HOST_CACHED staging avoids slow WC scalar CPU reads (~0.4 GB/s -> 15+ GB/s).
 constexpr VkDeviceSize kCachedReadbackThreshold = 256ULL * 1024ULL;
@@ -30,6 +34,7 @@ struct ContextRecord {
   std::uint32_t device_index = 0U;
   std::unique_ptr<vu::UniDevice> device;
   std::unique_ptr<vu::UniMemoryPool> memory_pool;
+  std::mutex staging_copy_mutex;
 
   ~ContextRecord() {
     if (memory_pool) {
@@ -53,8 +58,10 @@ struct MemoryRecord {
 
 struct EventRecord {
   mf_backend_context_v1 context_id = 0U;
-  mf_backend_queue_v1 queue_id = 0U;
-  std::uint64_t timeline = 0U;
+  std::atomic<mf_backend_queue_v1> queue_id{0U};
+  std::atomic<std::uint64_t> timeline{0U};
+
+  explicit EventRecord(mf_backend_context_v1 ctx) noexcept : context_id(ctx) {}
 };
 
 struct ModuleRecord {
@@ -63,100 +70,213 @@ struct ModuleRecord {
   std::unique_ptr<vu::UniPipeline> pipeline;
 };
 
+struct GraphRecord {
+  mf_backend_context_v1 context_id = 0U;
+  std::unique_ptr<vu::UniGraph> graph;
+};
+
 struct VulkanUniInstance {
-  std::mutex mutex;
+  std::shared_mutex table_mutex;
   std::shared_ptr<vu::UniInstance> uni;
-  std::uint64_t next_handle = 1U;
-  std::unordered_map<mf_backend_context_v1, std::unique_ptr<ContextRecord>> contexts;
-  std::unordered_map<mf_backend_queue_v1, std::unique_ptr<QueueRecord>> queues;
-  std::unordered_map<mf_backend_memory_v1, MemoryRecord> memories;
-  std::unordered_map<mf_backend_event_v1, std::unique_ptr<EventRecord>> events;
-  std::unordered_map<mf_backend_module_v1, std::unique_ptr<ModuleRecord>> modules;
+  vu::SlotTable<std::unique_ptr<ContextRecord>> contexts;
+  vu::SlotTable<std::unique_ptr<QueueRecord>> queues;
+  vu::SlotTable<MemoryRecord> memories;
+  vu::SlotTable<std::unique_ptr<EventRecord>> events;
+  vu::SlotTable<std::unique_ptr<ModuleRecord>> modules;
+  vu::SlotTable<std::unique_ptr<GraphRecord>> graphs;
 
   ~VulkanUniInstance() {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(table_mutex);
     events.clear();
-    queues.clear();
+    queues.clear();  // Synchronizes & destroys all queues before graphs/modules/memories.
+    graphs.clear();  // Safe: all queues drained.
     modules.clear();
-    for (auto& [mid, mrec] : memories) {
-      const auto c_it = contexts.find(mrec.context_id);
-      if (c_it != contexts.end() && c_it->second && c_it->second->memory_pool) {
-        c_it->second->memory_pool->free(mrec.alloc);
+    memories.for_each([this](std::uint64_t, MemoryRecord& mrec) {
+      auto* crec = contexts.find(mrec.context_id);
+      if (crec != nullptr && *crec && (*crec)->memory_pool) {
+        (*crec)->memory_pool->free(mrec.alloc);
       }
-    }
+    });
     memories.clear();
     contexts.clear();
     uni.reset();
   }
 };
 
-std::mutex g_registry_mutex;
-std::uint64_t g_next_instance_id = 1U;
-std::unordered_map<mf_backend_instance_v1, std::shared_ptr<VulkanUniInstance>> g_instances;
+struct MemoryResolveContext {
+  const vu::SlotTable<MemoryRecord>* memories = nullptr;
+  mf_backend_context_v1 context_id = 0U;
+};
 
-std::shared_ptr<VulkanUniInstance> lookup_instance(mf_backend_instance_v1 id) {
-  std::lock_guard lock(g_registry_mutex);
-  const auto it = g_instances.find(id);
-  return it != g_instances.end() ? it->second : nullptr;
+bool resolve_memory_slot(const void* ctx, mf_backend_memory_v1 handle,
+                         vu::UniAllocation& out_alloc) noexcept {
+  const auto* rctx = static_cast<const MemoryResolveContext*>(ctx);
+  const MemoryRecord* rec = rctx->memories->find(handle);
+  if (rec == nullptr || rec->context_id != rctx->context_id) {
+    return false;
+  }
+  out_alloc = rec->alloc;
+  return true;
 }
 
-mf_backend_status_v1 copy_via_staging_h2d(vu::UniQueue& queue, vu::UniMemoryPool& pool,
-                                          const std::uint8_t* host_src, const vu::UniAllocation& dst,
-                                          VkDeviceSize dst_off, VkDeviceSize total_bytes) noexcept {
-  vu::StagingBuffer staging{};
-  const VkDeviceSize chunk_cap = std::min<VkDeviceSize>(total_bytes, 16ULL * 1024ULL * 1024ULL);
-  const auto st = pool.ensure_staging(chunk_cap, staging);
+std::shared_mutex g_registry_mutex;
+vu::SlotTable<std::shared_ptr<VulkanUniInstance>> g_instances;
+
+std::shared_ptr<VulkanUniInstance> lookup_instance(mf_backend_instance_v1 id) {
+  std::shared_lock lock(g_registry_mutex);
+  const auto* found = g_instances.find(id);
+  return found != nullptr ? *found : nullptr;
+}
+
+void flush_non_coherent_staging(const vu::UniDevice& dev, const vu::StagingRing& ring,
+                                VkDeviceSize offset, VkDeviceSize size, bool invalidate) noexcept {
+  if (ring.is_coherent || ring.memory == VK_NULL_HANDLE || size == 0U) {
+    return;
+  }
+  const VkDeviceSize atom = std::max<VkDeviceSize>(1U, dev.info().non_coherent_atom_size);
+  const VkDeviceSize aligned_off = (offset / atom) * atom;
+  const VkDeviceSize end = offset + size;
+  const VkDeviceSize aligned_end =
+      std::min(((end + atom - 1U) / atom) * atom, ring.total_size);
+  VkMappedMemoryRange range{};
+  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  range.memory = ring.memory;
+  range.offset = aligned_off;
+  range.size = aligned_end - aligned_off;
+  if (invalidate) {
+    (void)dev.ddisp().invalidate_mapped_memory_ranges(dev.handle(), 1U, &range);
+  } else {
+    (void)dev.ddisp().flush_mapped_memory_ranges(dev.handle(), 1U, &range);
+  }
+}
+
+mf_backend_status_v1 copy_via_staging_h2d(vu::UniQueue& queue, ContextRecord& crec,
+                                          const std::uint8_t* host_src,
+                                          mf_backend_memory_v1 dst_handle,
+                                          const vu::UniAllocation& dst, VkDeviceSize dst_off,
+                                          VkDeviceSize total_bytes) noexcept {
+  std::lock_guard staging_lock(crec.staging_copy_mutex);
+  vu::StagingRing ring{};
+  const VkDeviceSize want_slot = std::min<VkDeviceSize>(total_bytes, kStagingChunkBytes);
+  const auto st = crec.memory_pool->ensure_staging_ring(want_slot, ring);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
 
+  std::array<std::uint64_t, vu::kStagingRingSlots> slot_timelines{};
+  std::uint32_t chunk_index = 0U;
+  std::uint64_t last_tl = 0U;
   VkDeviceSize copied = 0U;
+
   while (copied < total_bytes) {
-    const VkDeviceSize chunk = std::min(total_bytes - copied, staging.size);
-    std::memcpy(staging.mapped, host_src + copied, static_cast<std::size_t>(chunk));
+    const std::uint32_t s = chunk_index % vu::kStagingRingSlots;
+    if (slot_timelines[s] != 0U) {
+      const auto wait_st = queue.wait_timeline(slot_timelines[s], kDefaultTimeoutNs);
+      if (wait_st != MF_BACKEND_SUCCESS) {
+        return wait_st;
+      }
+      slot_timelines[s] = 0U;
+    }
+
+    const VkDeviceSize chunk = std::min(total_bytes - copied, ring.slot_size);
+    const VkDeviceSize slot_off = ring.slot_offset(s);
+    std::memcpy(ring.slot_mapped(s), host_src + copied, static_cast<std::size_t>(chunk));
+    flush_non_coherent_staging(*crec.device, ring, slot_off, chunk, false);
+
     std::uint64_t tl = 0U;
-    const auto rec_st = queue.record_buffer_copy(staging.buffer, 0U, dst.buffer,
-                                                 dst.offset + dst_off + copied, chunk, &tl);
+    const auto rec_st = queue.record_buffer_copy(ring.buffer, slot_off, dst.buffer,
+                                                 dst.offset + dst_off + copied, chunk, 0U,
+                                                 dst_handle, &tl);
     if (rec_st != MF_BACKEND_SUCCESS) {
       return rec_st;
     }
-    const auto wait_st = queue.wait_timeline(tl, kDefaultTimeoutNs);
-    if (wait_st != MF_BACKEND_SUCCESS) {
-      return wait_st;
+    const auto fl_st = queue.flush();
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
     }
+
+    slot_timelines[s] = tl;
+    last_tl = tl;
     copied += chunk;
+    ++chunk_index;
+  }
+
+  if (last_tl != 0U) {
+    return queue.wait_timeline(last_tl, kDefaultTimeoutNs);
   }
   return MF_BACKEND_SUCCESS;
 }
 
-mf_backend_status_v1 copy_via_staging_d2h(vu::UniQueue& queue, vu::UniMemoryPool& pool,
+mf_backend_status_v1 copy_via_staging_d2h(vu::UniQueue& queue, ContextRecord& crec,
+                                          mf_backend_memory_v1 src_handle,
                                           const vu::UniAllocation& src, VkDeviceSize src_off,
                                           std::uint8_t* host_dst,
                                           VkDeviceSize total_bytes) noexcept {
-  vu::StagingBuffer staging{};
-  const VkDeviceSize chunk_cap = std::min<VkDeviceSize>(total_bytes, 16ULL * 1024ULL * 1024ULL);
-  const auto st = pool.ensure_staging(chunk_cap, staging);
+  std::lock_guard staging_lock(crec.staging_copy_mutex);
+  vu::StagingRing ring{};
+  const VkDeviceSize want_slot = std::min<VkDeviceSize>(total_bytes, kStagingChunkBytes);
+  const auto st = crec.memory_pool->ensure_staging_ring(want_slot, ring);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
 
-  VkDeviceSize copied = 0U;
-  while (copied < total_bytes) {
-    const VkDeviceSize chunk = std::min(total_bytes - copied, staging.size);
-    std::uint64_t tl = 0U;
-    const auto rec_st = queue.record_buffer_copy(src.buffer, src.offset + src_off + copied,
-                                                 staging.buffer, 0U, chunk, &tl);
-    if (rec_st != MF_BACKEND_SUCCESS) {
-      return rec_st;
+  struct PendingSlot {
+    std::uint32_t slot = 0U;
+    VkDeviceSize host_off = 0U;
+    VkDeviceSize bytes = 0U;
+    std::uint64_t timeline = 0U;
+  };
+  std::array<PendingSlot, vu::kStagingRingSlots> pending{};
+  std::uint32_t head = 0U;
+  std::uint32_t tail = 0U;
+  std::uint32_t inflight = 0U;
+  std::uint32_t next_slot = 0U;
+  VkDeviceSize issued = 0U;
+
+  while (issued < total_bytes || inflight > 0U) {
+    while (issued < total_bytes && inflight < vu::kStagingRingSlots) {
+      const std::uint32_t s = next_slot % vu::kStagingRingSlots;
+      const VkDeviceSize chunk = std::min(total_bytes - issued, ring.slot_size);
+      const VkDeviceSize slot_off = ring.slot_offset(s);
+      std::uint64_t tl = 0U;
+      const auto rec_st = queue.record_buffer_copy(src.buffer, src.offset + src_off + issued,
+                                                   ring.buffer, slot_off, chunk, src_handle, 0U,
+                                                   &tl);
+      if (rec_st != MF_BACKEND_SUCCESS) {
+        return rec_st;
+      }
+      const auto fl_st = queue.flush();
+      if (fl_st != MF_BACKEND_SUCCESS) {
+        return fl_st;
+      }
+      pending[tail] = PendingSlot{s, issued, chunk, tl};
+      tail = (tail + 1U) % vu::kStagingRingSlots;
+      ++inflight;
+      ++next_slot;
+      issued += chunk;
     }
-    const auto wait_st = queue.wait_timeline(tl, kDefaultTimeoutNs);
+
+    const PendingSlot item = pending[head];
+    head = (head + 1U) % vu::kStagingRingSlots;
+    --inflight;
+
+    const auto wait_st = queue.wait_timeline(item.timeline, kDefaultTimeoutNs);
     if (wait_st != MF_BACKEND_SUCCESS) {
       return wait_st;
     }
-    std::memcpy(host_dst + copied, staging.mapped, static_cast<std::size_t>(chunk));
-    copied += chunk;
+    flush_non_coherent_staging(*crec.device, ring, ring.slot_offset(item.slot), item.bytes, true);
+    std::memcpy(host_dst + item.host_off, ring.slot_mapped(item.slot),
+                static_cast<std::size_t>(item.bytes));
   }
   return MF_BACKEND_SUCCESS;
+}
+
+void drain_context_queues_locked(VulkanUniInstance& inst, mf_backend_context_v1 context_id) noexcept {
+  inst.queues.for_each([context_id](std::uint64_t, std::unique_ptr<QueueRecord>& qrec) {
+    if (qrec && qrec->context_id == context_id && qrec->queue) {
+      (void)qrec->queue->wait_idle_for_destroy(kDefaultTimeoutNs);
+    }
+  });
 }
 
 extern "C" {
@@ -175,9 +295,8 @@ mf_backend_status_v1 vuni_create_instance(const mf_backend_host_api_v1* host_api
     if (uni->initialize(nullptr)) {
       inst->uni = std::move(uni);
     }
-    std::lock_guard lock(g_registry_mutex);
-    const mf_backend_instance_v1 id = g_next_instance_id++;
-    g_instances.emplace(id, std::move(inst));
+    std::unique_lock lock(g_registry_mutex);
+    const mf_backend_instance_v1 id = g_instances.emplace(std::move(inst));
     *out_instance = id;
     return MF_BACKEND_SUCCESS;
   } catch (...) {
@@ -188,13 +307,13 @@ mf_backend_status_v1 vuni_create_instance(const mf_backend_host_api_v1* host_api
 void vuni_destroy_instance(mf_backend_instance_v1 instance) {
   std::shared_ptr<VulkanUniInstance> owned;
   {
-    std::lock_guard lock(g_registry_mutex);
-    const auto it = g_instances.find(instance);
-    if (it == g_instances.end()) {
+    std::unique_lock lock(g_registry_mutex);
+    auto* found = g_instances.find(instance);
+    if (found == nullptr) {
       return;
     }
-    owned = std::move(it->second);
-    g_instances.erase(it);
+    owned = std::move(*found);
+    g_instances.erase(instance);
   }
 }
 
@@ -205,7 +324,7 @@ mf_backend_status_v1 vuni_enumerate_devices(mf_backend_instance_v1 instance,
   if (!inst || inout_count == nullptr) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
+  std::shared_lock lock(inst->table_mutex);
   const std::uint32_t total =
       inst->uni ? static_cast<std::uint32_t>(inst->uni->devices().size()) : 0U;
   if (devices == nullptr) {
@@ -240,7 +359,7 @@ mf_backend_status_v1 vuni_query_device_caps(mf_backend_instance_v1 instance,
       out_caps->struct_size < sizeof(mf_backend_vulkan_uni_device_caps_v1)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
+  std::shared_lock lock(inst->table_mutex);
   if (!inst->uni || inst->uni->devices().empty()) {
     return MF_BACKEND_UNSUPPORTED;
   }
@@ -258,7 +377,7 @@ mf_backend_status_v1 vuni_create_context(mf_backend_instance_v1 instance, std::u
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   *out_context = 0U;
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   if (!inst->uni || inst->uni->devices().empty()) {
     return MF_BACKEND_UNSUPPORTED;
   }
@@ -275,9 +394,7 @@ mf_backend_status_v1 vuni_create_context(mf_backend_instance_v1 instance, std::u
   }
   crec->memory_pool = std::make_unique<vu::UniMemoryPool>(*crec->device);
 
-  const mf_backend_context_v1 id = inst->next_handle++;
-  inst->contexts.emplace(id, std::move(crec));
-  *out_context = id;
+  *out_context = inst->contexts.emplace(std::move(crec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -286,43 +403,34 @@ void vuni_destroy_context(mf_backend_instance_v1 instance, mf_backend_context_v1
   if (!inst || context == 0U) {
     return;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  auto* crec_ptr = inst->contexts.find(context);
+  if (crec_ptr == nullptr) {
     return;
   }
-  for (auto it = inst->events.begin(); it != inst->events.end();) {
-    if (it->second->context_id == context) {
-      it = inst->events.erase(it);
-    } else {
-      ++it;
+
+  inst->events.erase_if([context](std::uint64_t, const std::unique_ptr<EventRecord>& e) {
+    return e && e->context_id == context;
+  });
+  inst->queues.erase_if([context](std::uint64_t, const std::unique_ptr<QueueRecord>& q) {
+    return q && q->context_id == context;
+  });
+  inst->graphs.erase_if([context](std::uint64_t, const std::unique_ptr<GraphRecord>& g) {
+    return g && g->context_id == context;
+  });
+  inst->modules.erase_if([context](std::uint64_t, const std::unique_ptr<ModuleRecord>& m) {
+    return m && m->context_id == context;
+  });
+  inst->memories.erase_if([context, crec_ptr](std::uint64_t, MemoryRecord& mrec) {
+    if (mrec.context_id != context) {
+      return false;
     }
-  }
-  for (auto it = inst->queues.begin(); it != inst->queues.end();) {
-    if (it->second->context_id == context) {
-      it = inst->queues.erase(it);
-    } else {
-      ++it;
+    if (*crec_ptr && (*crec_ptr)->memory_pool) {
+      (*crec_ptr)->memory_pool->free(mrec.alloc);
     }
-  }
-  for (auto it = inst->modules.begin(); it != inst->modules.end();) {
-    if (it->second->context_id == context) {
-      it = inst->modules.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  for (auto it = inst->memories.begin(); it != inst->memories.end();) {
-    if (it->second.context_id == context) {
-      if (c_it->second && c_it->second->memory_pool) {
-        c_it->second->memory_pool->free(it->second.alloc);
-      }
-      it = inst->memories.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  inst->contexts.erase(c_it);
+    return true;
+  });
+  inst->contexts.erase(context);
 }
 
 mf_backend_status_v1 vuni_create_queue(mf_backend_instance_v1 instance,
@@ -333,23 +441,21 @@ mf_backend_status_v1 vuni_create_queue(mf_backend_instance_v1 instance,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   *out_queue = 0U;
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  auto* crec = inst->contexts.find(context);
+  if (crec == nullptr || !(*crec)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
   auto qrec = std::make_unique<QueueRecord>();
   qrec->context_id = context;
-  qrec->queue = std::make_unique<vu::UniQueue>(*c_it->second->device);
+  qrec->queue = std::make_unique<vu::UniQueue>(*(*crec)->device);
   const auto st = qrec->queue->initialize();
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
 
-  const mf_backend_queue_v1 id = inst->next_handle++;
-  inst->queues.emplace(id, std::move(qrec));
-  *out_queue = id;
+  *out_queue = inst->queues.emplace(std::move(qrec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -358,7 +464,7 @@ void vuni_destroy_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 que
   if (!inst || queue == 0U) {
     return;
   }
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   inst->queues.erase(queue);
 }
 
@@ -374,20 +480,42 @@ mf_backend_status_v1 vuni_allocate_memory(mf_backend_instance_v1 instance,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   *out_memory = 0U;
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  auto* crec = inst->contexts.find(context);
+  if (crec == nullptr || !(*crec)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
   vu::UniAllocation alloc{};
-  const auto st = c_it->second->memory_pool->allocate(byte_count, alignment, alloc);
+  const auto st = (*crec)->memory_pool->allocate(byte_count, alignment, alloc);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
-  const mf_backend_memory_v1 id = inst->next_handle++;
-  inst->memories.emplace(id, MemoryRecord{context, alloc, byte_count});
-  *out_memory = id;
+  *out_memory = inst->memories.emplace(MemoryRecord{context, alloc, byte_count});
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_import_host_memory(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context, void* host_ptr,
+                                             std::uint64_t byte_count,
+                                             mf_backend_memory_v1* out_memory) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_memory == nullptr || host_ptr == nullptr || byte_count == 0ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  *out_memory = 0U;
+  std::unique_lock lock(inst->table_mutex);
+  auto* crec = inst->contexts.find(context);
+  if (crec == nullptr || !(*crec)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+
+  vu::UniAllocation alloc{};
+  const auto st = (*crec)->memory_pool->import_host_memory(host_ptr, byte_count, alloc);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  *out_memory = inst->memories.emplace(MemoryRecord{context, alloc, byte_count});
   return MF_BACKEND_SUCCESS;
 }
 
@@ -396,22 +524,18 @@ void vuni_free_memory(mf_backend_instance_v1 instance, mf_backend_memory_v1 memo
   if (!inst || memory == 0U) {
     return;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->memories.find(memory);
-  if (it == inst->memories.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  auto* mrec = inst->memories.find(memory);
+  if (mrec == nullptr) {
     return;
   }
-  const auto c_it = inst->contexts.find(it->second.context_id);
-  for (auto& [qid, qrec] : inst->queues) {
-    if (qrec && qrec->context_id == it->second.context_id && qrec->queue &&
-        qrec->queue->has_pending_work()) {
-      (void)qrec->queue->synchronize(kDefaultTimeoutNs);
-    }
+  const mf_backend_context_v1 ctx_id = mrec->context_id;
+  drain_context_queues_locked(*inst, ctx_id);
+  auto* crec = inst->contexts.find(ctx_id);
+  if (crec != nullptr && *crec && (*crec)->memory_pool) {
+    (*crec)->memory_pool->free(mrec->alloc);
   }
-  if (c_it != inst->contexts.end() && c_it->second && c_it->second->memory_pool) {
-    c_it->second->memory_pool->free(it->second.alloc);
-  }
-  inst->memories.erase(it);
+  inst->memories.erase(memory);
 }
 
 mf_backend_status_v1 vuni_load_module(mf_backend_instance_v1 instance, std::uint32_t device_index,
@@ -429,7 +553,7 @@ mf_backend_status_v1 vuni_load_module(mf_backend_instance_v1 instance, std::uint
     return MF_BACKEND_COMPILATION_FAILED;
   }
 
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   if (!inst->uni || inst->uni->devices().empty()) {
     return MF_BACKEND_UNSUPPORTED;
   }
@@ -439,13 +563,13 @@ mf_backend_status_v1 vuni_load_module(mf_backend_instance_v1 instance, std::uint
 
   mf_backend_context_v1 ctx_id = 0U;
   ContextRecord* crec = nullptr;
-  for (auto& [cid, rec] : inst->contexts) {
-    if (rec && rec->device_index == device_index) {
-      ctx_id = cid;
-      crec = rec.get();
-      break;
-    }
-  }
+  inst->contexts.for_each(
+      [&](std::uint64_t cid, std::unique_ptr<ContextRecord>& rec) {
+        if (crec == nullptr && rec && rec->device_index == device_index) {
+          ctx_id = cid;
+          crec = rec.get();
+        }
+      });
   if (crec == nullptr) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
@@ -459,9 +583,7 @@ mf_backend_status_v1 vuni_load_module(mf_backend_instance_v1 instance, std::uint
     return st;
   }
 
-  const mf_backend_module_v1 id = inst->next_handle++;
-  inst->modules.emplace(id, std::move(mrec));
-  *out_module = id;
+  *out_module = inst->modules.emplace(std::move(mrec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -470,19 +592,13 @@ void vuni_unload_module(mf_backend_instance_v1 instance, mf_backend_module_v1 mo
   if (!inst || module == 0U) {
     return;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->modules.find(module);
-  if (it == inst->modules.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  auto* mrec = inst->modules.find(module);
+  if (mrec == nullptr || !(*mrec)) {
     return;
   }
-  // Ensure queues referencing this context have drained before destroying pipeline.
-  for (auto& [qid, qrec] : inst->queues) {
-    if (qrec && qrec->context_id == it->second->context_id && qrec->queue &&
-        qrec->queue->has_pending_work()) {
-      (void)qrec->queue->synchronize(kDefaultTimeoutNs);
-    }
-  }
-  inst->modules.erase(it);
+  drain_context_queues_locked(*inst, (*mrec)->context_id);
+  inst->modules.erase(module);
 }
 
 mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
@@ -499,60 +615,68 @@ mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  if (q_it == inst->queues.end()) {
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  if (qrec_ptr == nullptr || !(*qrec_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  const auto c_it = inst->contexts.find(q_it->second->context_id);
-  if (c_it == inst->contexts.end()) {
+  auto* crec_ptr = inst->contexts.find((*qrec_ptr)->context_id);
+  if (crec_ptr == nullptr || !(*crec_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   EventRecord* ev = nullptr;
   if (completion_event != 0U) {
-    const auto e_it = inst->events.find(completion_event);
-    if (e_it == inst->events.end() || e_it->second->context_id != q_it->second->context_id) {
+    auto* e_ptr = inst->events.find(completion_event);
+    if (e_ptr == nullptr || !(*e_ptr) || (*e_ptr)->context_id != (*qrec_ptr)->context_id) {
       return MF_BACKEND_INVALID_ARGUMENT;
     }
-    ev = e_it->second.get();
+    ev = e_ptr->get();
   }
 
   const bool host_src = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_SOURCE) != 0U;
   const bool host_dst = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_DESTINATION) != 0U;
-  const auto dst_it = host_dst ? inst->memories.end() : inst->memories.find(copy->destination);
-  const auto src_it = host_src ? inst->memories.end() : inst->memories.find(copy->source);
-  const bool dst_is_dev = dst_it != inst->memories.end();
-  const bool src_is_dev = src_it != inst->memories.end();
+  const MemoryRecord* dst_rec = host_dst ? nullptr : inst->memories.find(copy->destination);
+  const MemoryRecord* src_rec = host_src ? nullptr : inst->memories.find(copy->source);
+  const bool dst_is_dev = (dst_rec != nullptr);
+  const bool src_is_dev = (src_rec != nullptr);
   if (!dst_is_dev && !src_is_dev) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  if (dst_is_dev && (copy->destination_offset > dst_it->second.byte_count ||
-                     copy->byte_count > dst_it->second.byte_count - copy->destination_offset)) {
+  if (dst_is_dev && (dst_rec->context_id != (*qrec_ptr)->context_id ||
+                     copy->destination_offset > dst_rec->byte_count ||
+                     copy->byte_count > dst_rec->byte_count - copy->destination_offset)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  if (src_is_dev && (copy->source_offset > src_it->second.byte_count ||
-                     copy->byte_count > src_it->second.byte_count - copy->source_offset)) {
+  if (src_is_dev && (src_rec->context_id != (*qrec_ptr)->context_id ||
+                     copy->source_offset > src_rec->byte_count ||
+                     copy->byte_count > src_rec->byte_count - copy->source_offset)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  auto& uni_q = *q_it->second->queue;
-  auto& pool = *c_it->second->memory_pool;
+  auto& uni_q = *(*qrec_ptr)->queue;
+  auto& crec = *(*crec_ptr);
+  auto& pool = *crec.memory_pool;
 
-  // Case 1: Device-to-Device (100% async on GPU command buffer!)
+  // Case 1: Device-to-Device (100% async on GPU command buffer, also capture-compatible!)
   if (src_is_dev && dst_is_dev) {
     std::uint64_t tl = 0U;
     const auto st = uni_q.record_buffer_copy(
-        src_it->second.alloc.buffer, src_it->second.alloc.offset + copy->source_offset,
-        dst_it->second.alloc.buffer, dst_it->second.alloc.offset + copy->destination_offset,
-        copy->byte_count, &tl);
+        src_rec->alloc.buffer, src_rec->alloc.offset + copy->source_offset, dst_rec->alloc.buffer,
+        dst_rec->alloc.offset + copy->destination_offset, copy->byte_count, copy->source,
+        copy->destination, &tl);
     if (st != MF_BACKEND_SUCCESS) {
       return st;
     }
     if (ev != nullptr) {
-      ev->queue_id = queue;
-      ev->timeline = tl;
+      ev->queue_id.store(queue, std::memory_order_relaxed);
+      ev->timeline.store(tl, std::memory_order_release);
     }
     return MF_BACKEND_SUCCESS;
+  }
+
+  // Host-pointer copies cannot be recorded inside a reusable command graph capture.
+  if (uni_q.is_capturing()) {
+    return MF_BACKEND_INVALID_ARGUMENT;
   }
 
   // Case 2: Host-to-Device
@@ -560,9 +684,8 @@ mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue
     const auto* src_ptr =
         reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(copy->source)) +
         copy->source_offset;
-    const auto& dst_alloc = dst_it->second.alloc;
+    const auto& dst_alloc = dst_rec->alloc;
     if (dst_alloc.mapped != nullptr) {
-      // Drain only if work is currently recorded or in-flight to prevent WAW/WAR hazard.
       if (uni_q.has_pending_work()) {
         const auto sync_st = uni_q.synchronize(kDefaultTimeoutNs);
         if (sync_st != MF_BACKEND_SUCCESS) {
@@ -573,15 +696,15 @@ mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue
                   static_cast<std::size_t>(copy->byte_count));
       pool.flush_host_range(dst_alloc, copy->destination_offset, copy->byte_count);
     } else {
-      const auto st = copy_via_staging_h2d(uni_q, pool, src_ptr, dst_alloc,
+      const auto st = copy_via_staging_h2d(uni_q, crec, src_ptr, copy->destination, dst_alloc,
                                            copy->destination_offset, copy->byte_count);
       if (st != MF_BACKEND_SUCCESS) {
         return st;
       }
     }
     if (ev != nullptr) {
-      ev->queue_id = queue;
-      ev->timeline = uni_q.completed_timeline();
+      ev->queue_id.store(queue, std::memory_order_relaxed);
+      ev->timeline.store(uni_q.completed_timeline(), std::memory_order_release);
     }
     return MF_BACKEND_SUCCESS;
   }
@@ -591,30 +714,28 @@ mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue
     auto* dst_ptr =
         reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(copy->destination)) +
         copy->destination_offset;
-    const auto& src_alloc = src_it->second.alloc;
+    const auto& src_alloc = src_rec->alloc;
     const bool use_cached_staging =
         (src_alloc.mapped == nullptr) ||
         (!src_alloc.is_host_cached && copy->byte_count >= kCachedReadbackThreshold);
     if (use_cached_staging) {
-      const auto st = copy_via_staging_d2h(uni_q, pool, src_alloc, copy->source_offset, dst_ptr,
-                                           copy->byte_count);
+      const auto st = copy_via_staging_d2h(uni_q, crec, copy->source, src_alloc,
+                                           copy->source_offset, dst_ptr, copy->byte_count);
       if (st != MF_BACKEND_SUCCESS) {
         return st;
       }
     } else {
-      if (uni_q.has_pending_work()) {
-        const auto sync_st = uni_q.synchronize(kDefaultTimeoutNs);
-        if (sync_st != MF_BACKEND_SUCCESS) {
-          return sync_st;
-        }
+      const auto sync_st = uni_q.synchronize(kDefaultTimeoutNs);
+      if (sync_st != MF_BACKEND_SUCCESS) {
+        return sync_st;
       }
       pool.invalidate_host_range(src_alloc, copy->source_offset, copy->byte_count);
       std::memcpy(dst_ptr, src_alloc.mapped + copy->source_offset,
                   static_cast<std::size_t>(copy->byte_count));
     }
     if (ev != nullptr) {
-      ev->queue_id = queue;
-      ev->timeline = uni_q.completed_timeline();
+      ev->queue_id.store(queue, std::memory_order_relaxed);
+      ev->timeline.store(uni_q.completed_timeline(), std::memory_order_release);
     }
     return MF_BACKEND_SUCCESS;
   }
@@ -636,42 +757,124 @@ mf_backend_status_v1 vuni_submit(mf_backend_instance_v1 instance, mf_backend_que
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  const auto m_it = inst->modules.find(launch->module);
-  if (q_it == inst->queues.end() || m_it == inst->modules.end() ||
-      q_it->second->context_id != m_it->second->context_id) {
+  // Concurrent multi-queue submission: reader lock only!
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  auto* mrec_ptr = inst->modules.find(launch->module);
+  if (qrec_ptr == nullptr || !(*qrec_ptr) || mrec_ptr == nullptr || !(*mrec_ptr) ||
+      (*qrec_ptr)->context_id != (*mrec_ptr)->context_id) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   EventRecord* ev = nullptr;
   if (completion_event != 0U) {
-    const auto e_it = inst->events.find(completion_event);
-    if (e_it == inst->events.end() || e_it->second->context_id != q_it->second->context_id) {
+    auto* e_ptr = inst->events.find(completion_event);
+    if (e_ptr == nullptr || !(*e_ptr) || (*e_ptr)->context_id != (*qrec_ptr)->context_id) {
       return MF_BACKEND_INVALID_ARGUMENT;
     }
-    ev = e_it->second.get();
+    ev = e_ptr->get();
   }
 
+  const MemoryResolveContext resolve_ctx{&inst->memories, (*qrec_ptr)->context_id};
   std::uint64_t timeline = 0U;
-  const auto resolver = [&inst](mf_backend_memory_v1 handle, vu::UniAllocation& out_alloc) -> bool {
-    const auto it = inst->memories.find(handle);
-    if (it == inst->memories.end()) {
-      return false;
-    }
-    out_alloc = it->second.alloc;
-    return true;
-  };
-
-  const auto st =
-      q_it->second->queue->record_dispatch(*m_it->second->pipeline, *launch, resolver, &timeline);
+  const auto st = (*qrec_ptr)->queue->record_dispatch(*(*mrec_ptr)->pipeline, *launch,
+                                                      &resolve_memory_slot, &resolve_ctx,
+                                                      &timeline);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
   if (ev != nullptr) {
-    ev->queue_id = queue;
-    ev->timeline = timeline;
+    ev->queue_id.store(queue, std::memory_order_relaxed);
+    ev->timeline.store(timeline, std::memory_order_release);
   }
   return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_begin_capture(mf_backend_instance_v1 instance,
+                                        mf_backend_queue_v1 queue) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  if (qrec_ptr == nullptr || !(*qrec_ptr)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec_ptr)->queue->begin_capture();
+}
+
+mf_backend_status_v1 vuni_end_capture(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                      mf_backend_graph_v1* out_graph) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_graph == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  *out_graph = 0U;
+  std::unique_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  if (qrec_ptr == nullptr || !(*qrec_ptr)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+
+  std::unique_ptr<vu::UniGraph> uni_graph;
+  const auto st = (*qrec_ptr)->queue->end_capture(uni_graph);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  auto grec = std::make_unique<GraphRecord>();
+  grec->context_id = (*qrec_ptr)->context_id;
+  grec->graph = std::move(uni_graph);
+  *out_graph = inst->graphs.emplace(std::move(grec));
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_replay_graph(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                       mf_backend_graph_v1 graph,
+                                       mf_backend_event_v1 completion_event) {
+  auto inst = lookup_instance(instance);
+  if (!inst || graph == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  auto* grec_ptr = inst->graphs.find(graph);
+  if (qrec_ptr == nullptr || !(*qrec_ptr) || grec_ptr == nullptr || !(*grec_ptr) ||
+      (*qrec_ptr)->context_id != (*grec_ptr)->context_id) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  EventRecord* ev = nullptr;
+  if (completion_event != 0U) {
+    auto* e_ptr = inst->events.find(completion_event);
+    if (e_ptr == nullptr || !(*e_ptr) || (*e_ptr)->context_id != (*qrec_ptr)->context_id) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    ev = e_ptr->get();
+  }
+
+  std::uint64_t timeline = 0U;
+  const auto st = (*qrec_ptr)->queue->replay_graph(*(*grec_ptr)->graph, &timeline);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  if (ev != nullptr) {
+    ev->queue_id.store(queue, std::memory_order_relaxed);
+    ev->timeline.store(timeline, std::memory_order_release);
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+void vuni_destroy_graph(mf_backend_instance_v1 instance, mf_backend_graph_v1 graph) {
+  auto inst = lookup_instance(instance);
+  if (!inst || graph == 0U) {
+    return;
+  }
+  std::unique_lock lock(inst->table_mutex);
+  auto* grec_ptr = inst->graphs.find(graph);
+  if (grec_ptr == nullptr || !(*grec_ptr)) {
+    return;
+  }
+  drain_context_queues_locked(*inst, (*grec_ptr)->context_id);
+  inst->graphs.erase(graph);
 }
 
 mf_backend_status_v1 vuni_flush_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue) {
@@ -679,12 +882,12 @@ mf_backend_status_v1 vuni_flush_queue(mf_backend_instance_v1 instance, mf_backen
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  if (q_it == inst->queues.end()) {
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  if (qrec_ptr == nullptr || !(*qrec_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  return q_it->second->queue->flush();
+  return (*qrec_ptr)->queue->flush();
 }
 
 mf_backend_status_v1 vuni_create_event(mf_backend_instance_v1 instance,
@@ -695,13 +898,11 @@ mf_backend_status_v1 vuni_create_event(mf_backend_instance_v1 instance,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   *out_event = 0U;
-  std::lock_guard lock(inst->mutex);
-  if (inst->contexts.find(context) == inst->contexts.end()) {
+  std::unique_lock lock(inst->table_mutex);
+  if (inst->contexts.find(context) == nullptr) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  const mf_backend_event_v1 id = inst->next_handle++;
-  inst->events.emplace(id, std::make_unique<EventRecord>(EventRecord{context, 0U, 0U}));
-  *out_event = id;
+  *out_event = inst->events.emplace(std::make_unique<EventRecord>(context));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -710,7 +911,7 @@ void vuni_destroy_event(mf_backend_instance_v1 instance, mf_backend_event_v1 eve
   if (!inst || event == 0U) {
     return;
   }
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   inst->events.erase(event);
 }
 
@@ -720,21 +921,23 @@ mf_backend_status_v1 vuni_query_event(mf_backend_instance_v1 instance, mf_backen
   if (!inst || out_complete == nullptr) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto e_it = inst->events.find(event);
-  if (e_it == inst->events.end()) {
+  std::shared_lock lock(inst->table_mutex);
+  auto* e_ptr = inst->events.find(event);
+  if (e_ptr == nullptr || !(*e_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  if (e_it->second->timeline == 0U || e_it->second->queue_id == 0U) {
+  const std::uint64_t tl = (*e_ptr)->timeline.load(std::memory_order_acquire);
+  const mf_backend_queue_v1 qid = (*e_ptr)->queue_id.load(std::memory_order_relaxed);
+  if (tl == 0U || qid == 0U) {
     *out_complete = 1U;
     return MF_BACKEND_SUCCESS;
   }
-  const auto q_it = inst->queues.find(e_it->second->queue_id);
-  if (q_it == inst->queues.end()) {
+  auto* q_ptr = inst->queues.find(qid);
+  if (q_ptr == nullptr || !(*q_ptr)) {
     *out_complete = 1U;
     return MF_BACKEND_SUCCESS;
   }
-  return q_it->second->queue->poll_timeline(e_it->second->timeline, out_complete);
+  return (*q_ptr)->queue->poll_timeline(tl, out_complete);
 }
 
 mf_backend_status_v1 vuni_wait_event(mf_backend_instance_v1 instance, mf_backend_event_v1 event,
@@ -743,19 +946,21 @@ mf_backend_status_v1 vuni_wait_event(mf_backend_instance_v1 instance, mf_backend
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto e_it = inst->events.find(event);
-  if (e_it == inst->events.end()) {
+  std::shared_lock lock(inst->table_mutex);
+  auto* e_ptr = inst->events.find(event);
+  if (e_ptr == nullptr || !(*e_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  if (e_it->second->timeline == 0U || e_it->second->queue_id == 0U) {
+  const std::uint64_t tl = (*e_ptr)->timeline.load(std::memory_order_acquire);
+  const mf_backend_queue_v1 qid = (*e_ptr)->queue_id.load(std::memory_order_relaxed);
+  if (tl == 0U || qid == 0U) {
     return MF_BACKEND_SUCCESS;
   }
-  const auto q_it = inst->queues.find(e_it->second->queue_id);
-  if (q_it == inst->queues.end()) {
+  auto* q_ptr = inst->queues.find(qid);
+  if (q_ptr == nullptr || !(*q_ptr)) {
     return MF_BACKEND_SUCCESS;
   }
-  return q_it->second->queue->wait_timeline(e_it->second->timeline, timeout_ns);
+  return (*q_ptr)->queue->wait_timeline(tl, timeout_ns);
 }
 
 mf_backend_status_v1 vuni_synchronize_queue(mf_backend_instance_v1 instance,
@@ -764,12 +969,12 @@ mf_backend_status_v1 vuni_synchronize_queue(mf_backend_instance_v1 instance,
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  if (q_it == inst->queues.end()) {
+  std::shared_lock lock(inst->table_mutex);
+  auto* q_ptr = inst->queues.find(queue);
+  if (q_ptr == nullptr || !(*q_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  return q_it->second->queue->synchronize(timeout_ns);
+  return (*q_ptr)->queue->synchronize(timeout_ns);
 }
 
 mf_backend_status_v1 vuni_read_metrics(mf_backend_instance_v1 instance, std::uint32_t device_index,
@@ -778,20 +983,21 @@ mf_backend_status_v1 vuni_read_metrics(mf_backend_instance_v1 instance, std::uin
   if (!inst || metrics == nullptr || metrics->struct_size < sizeof(mf_backend_metrics_v1)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::lock_guard lock(inst->mutex);
+  std::shared_lock lock(inst->table_mutex);
   if (!inst->uni || device_index >= inst->uni->devices().size()) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   std::uint64_t committed = 0U;
   std::uint64_t completed = 0U;
   std::uint64_t mem_used = 0U;
-  for (const auto& [cid, crec] : inst->contexts) {
-    if (crec && crec->device_index == device_index && crec->device) {
-      committed += crec->device->committed_work_items.load(std::memory_order_relaxed);
-      completed += crec->device->completed_work_items.load(std::memory_order_relaxed);
-      mem_used += crec->device->active_memory_bytes.load(std::memory_order_relaxed);
-    }
-  }
+  inst->contexts.for_each(
+      [&](std::uint64_t, const std::unique_ptr<ContextRecord>& crec) {
+        if (crec && crec->device_index == device_index && crec->device) {
+          committed += crec->device->committed_work_items.load(std::memory_order_relaxed);
+          completed += crec->device->completed_work_items.load(std::memory_order_relaxed);
+          mem_used += crec->device->active_memory_bytes.load(std::memory_order_relaxed);
+        }
+      });
   metrics->state = 1U;
   metrics->committed_work_items = committed;
   metrics->completed_work_items = completed;
@@ -816,6 +1022,11 @@ extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
     ext.header.next = nullptr;
     ext.query_device_caps = &vuni_query_device_caps;
     ext.flush_queue = &vuni_flush_queue;
+    ext.begin_capture = &vuni_begin_capture;
+    ext.end_capture = &vuni_end_capture;
+    ext.replay_graph = &vuni_replay_graph;
+    ext.destroy_graph = &vuni_destroy_graph;
+    ext.import_host_memory = &vuni_import_host_memory;
     return ext;
   }();
 

@@ -31,6 +31,7 @@ struct PhysicalDeviceInfo {
 
   VkDeviceSize non_coherent_atom_size = 1U;
   VkDeviceSize min_storage_buffer_offset_alignment = 256U;
+  VkDeviceSize min_imported_host_pointer_alignment = 4096U;
   VkPhysicalDeviceMemoryProperties memory_properties{};
 
   std::uint32_t rebar_mem_type = UINT32_MAX;
@@ -60,6 +61,7 @@ struct PhysicalDeviceInfo {
   bool feat_integer_dot_product = false;
   bool feat_coopmat = false;
   bool feat_push_descriptor = false;
+  bool feat_ext_host_memory = false;
 };
 
 class UniInstance final {
@@ -103,6 +105,11 @@ public:
 
   [[nodiscard]] VkQueue acquire_compute_queue(std::uint32_t* out_queue_index) noexcept;
   [[nodiscard]] std::mutex& queue_submit_mutex(std::uint32_t queue_index) noexcept;
+  [[nodiscard]] VkQueue transfer_queue() const noexcept { return transfer_queue_; }
+  [[nodiscard]] std::mutex& transfer_submit_mutex() noexcept { return transfer_mutex_; }
+  [[nodiscard]] bool has_dedicated_transfer_queue() const noexcept {
+    return transfer_queue_ != VK_NULL_HANDLE;
+  }
 
   [[nodiscard]] VkPipelineCache pipeline_cache() const noexcept { return pipeline_cache_; }
   [[nodiscard]] VkPipelineLayout bda_pipeline_layout() const noexcept { return bda_layout_; }
@@ -112,6 +119,7 @@ public:
   [[nodiscard]] VkPipelineLayout ssbo_pipeline_layout() const noexcept { return ssbo_layout_; }
   [[nodiscard]] std::uint32_t push_constant_limit() const noexcept { return push_constant_limit_; }
   [[nodiscard]] bool uses_push_descriptor() const noexcept { return uses_push_descriptor_; }
+  [[nodiscard]] bool uses_ext_host_memory() const noexcept { return uses_ext_host_memory_; }
 
   void mark_pipeline_cache_dirty() noexcept {
     pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
@@ -138,6 +146,8 @@ private:
   std::array<VkQueue, kMaxDeviceQueues> compute_queues_{};
   std::array<std::mutex, kMaxDeviceQueues> queue_mutexes_{};
   std::atomic<std::uint32_t> next_queue_rr_{0U};
+  VkQueue transfer_queue_ = VK_NULL_HANDLE;
+  std::mutex transfer_mutex_;
 
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   std::atomic<bool> pipeline_cache_dirty_{false};
@@ -147,6 +157,7 @@ private:
   VkPipelineLayout ssbo_layout_ = VK_NULL_HANDLE;
   std::uint32_t push_constant_limit_ = 128U;
   bool uses_push_descriptor_ = false;
+  bool uses_ext_host_memory_ = false;
 };
 
 } // namespace metaflux::platform::vulkan_uni

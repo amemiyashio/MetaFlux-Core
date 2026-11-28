@@ -117,7 +117,7 @@ bool VkLoader::load_instance_dispatch(VkInstance instance, VkInstanceDispatch& o
 }
 
 bool VkLoader::load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice device,
-                                    bool has_push_descriptor,
+                                    bool has_push_descriptor, bool has_ext_host_memory,
                                     VkDeviceDispatch& out) const noexcept {
   if (idisp.get_device_proc_addr == nullptr || device == VK_NULL_HANDLE) {
     return false;
@@ -174,10 +174,15 @@ bool VkLoader::load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice de
       load_dev(gdpa, device, "vkCmdPushConstants", out.cmd_push_constants) &&
       load_dev(gdpa, device, "vkCmdDispatch", out.cmd_dispatch) &&
       load_dev(gdpa, device, "vkCmdCopyBuffer", out.cmd_copy_buffer) &&
+      load_dev(gdpa, device, "vkCmdFillBuffer", out.cmd_fill_buffer) &&
       load_dev(gdpa, device, "vkCmdPipelineBarrier2", out.cmd_pipeline_barrier2);
 
   if (ok && has_push_descriptor) {
     (void)load_dev(gdpa, device, "vkCmdPushDescriptorSetKHR", out.cmd_push_descriptor_set_khr);
+  }
+  if (ok && has_ext_host_memory) {
+    (void)load_dev(gdpa, device, "vkGetMemoryHostPointerPropertiesEXT",
+                   out.get_memory_host_pointer_properties_ext);
   }
   return ok;
 }

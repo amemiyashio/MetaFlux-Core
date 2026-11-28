@@ -1,6 +1,7 @@
 #include "uni_queue.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -13,11 +14,14 @@ namespace metaflux::platform::vulkan_uni {
 namespace {
 
 constexpr std::size_t kPackedArgRecordSize = 48U;
+constexpr std::size_t kPackedArgSubkindOffset = 4U;
 constexpr std::size_t kPackedArgSizeOffset = 8U;
 constexpr std::size_t kPackedArgValueOffset = 24U;
 constexpr std::uint32_t kPackedArgKindBuffer = 1U;
 constexpr std::uint64_t kDefaultTimeoutNs = UINT64_C(10000000000);
-constexpr std::uint32_t kFallbackMaxSetsPerSlot = 64U;
+constexpr std::uint32_t kFallbackMaxSetsPerSlot = 128U;
+constexpr std::uint32_t kGraphFallbackMaxSets = 1024U;
+constexpr VkDeviceSize kHostFenceBufferBytes = 256U;
 
 std::uint32_t read_env_u32(const char* name, std::uint32_t fallback, std::uint32_t min_val,
                            std::uint32_t max_val) noexcept {
@@ -30,8 +34,7 @@ std::uint32_t read_env_u32(const char* name, std::uint32_t fallback, std::uint32
   if (end == raw || *end != '\0') {
     return fallback;
   }
-  return static_cast<std::uint32_t>(
-      std::clamp<unsigned long>(parsed, min_val, max_val));
+  return static_cast<std::uint32_t>(std::clamp<unsigned long>(parsed, min_val, max_val));
 }
 
 inline void cpu_relax() noexcept {
@@ -48,21 +51,60 @@ std::size_t align_up_sz(std::size_t v, std::size_t a) noexcept {
 
 } // namespace
 
+UniGraph::~UniGraph() noexcept {
+  if (device == nullptr || device->handle() == VK_NULL_HANDLE) {
+    return;
+  }
+  const VkDevice dev = device->handle();
+  const auto& d = device->ddisp();
+  if (fallback_pool != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
+    d.destroy_descriptor_pool(dev, fallback_pool, nullptr);
+    fallback_pool = VK_NULL_HANDLE;
+  }
+  if (command_pool != VK_NULL_HANDLE && d.destroy_command_pool != nullptr) {
+    d.destroy_command_pool(dev, command_pool, nullptr);
+    command_pool = VK_NULL_HANDLE;
+  }
+  cmd = VK_NULL_HANDLE;
+}
+
 UniQueue::UniQueue(UniDevice& device) : device_(device) {
-  batch_limit_ = read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 32U, 1U, 256U);
-  spin_us_ = read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 20U, 0U, 5000U);
+  batch_limit_ = read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 64U, 1U, 512U);
+  spin_us_ = read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 50U, 0U, 5000U);
+  force_barrier_ = read_env_u32("METAFLUX_VULKAN_UNI_FORCE_BARRIER", 0U, 0U, 1U) != 0U;
 }
 
 UniQueue::~UniQueue() noexcept { destroy_handles(); }
 
-void UniQueue::destroy_handles() noexcept {
-  std::lock_guard lock(mutex_);
+void UniQueue::abort_capture_locked() noexcept {
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   if (dev != VK_NULL_HANDLE) {
-    (void)flush_locked();
-    if (submitted_timeline_ > completed_timeline_ && timeline_sem_ != VK_NULL_HANDLE) {
-      (void)wait_timeline_locked(submitted_timeline_, kDefaultTimeoutNs);
+    if (capture_fallback_pool_ != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
+      d.destroy_descriptor_pool(dev, capture_fallback_pool_, nullptr);
+    }
+    if (capture_pool_ != VK_NULL_HANDLE && d.destroy_command_pool != nullptr) {
+      d.destroy_command_pool(dev, capture_pool_, nullptr);
+    }
+  }
+  capture_fallback_pool_ = VK_NULL_HANDLE;
+  capture_pool_ = VK_NULL_HANDLE;
+  capture_cmd_ = VK_NULL_HANDLE;
+  capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_dispatch_count_ = 0U;
+  capture_hazard_.reset();
+  capturing_ = false;
+}
+
+void UniQueue::destroy_handles() noexcept {
+  std::lock_guard lock(mutex_);
+  abort_capture_locked();
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+  if (dev != VK_NULL_HANDLE) {
+    (void)flush_locked(true);
+    if (submitted_timeline_ > retired_timeline_ && timeline_sem_ != VK_NULL_HANDLE) {
+      (void)ensure_retired_locked(submitted_timeline_, kDefaultTimeoutNs);
     } else if (queue_ != VK_NULL_HANDLE && d.queue_wait_idle != nullptr) {
       std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
       (void)d.queue_wait_idle(queue_);
@@ -80,12 +122,113 @@ void UniQueue::destroy_handles() noexcept {
       d.destroy_command_pool(dev, command_pool_, nullptr);
       command_pool_ = VK_NULL_HANDLE;
     }
+    if (fence_mapped_ != nullptr && fence_memory_ != VK_NULL_HANDLE && d.unmap_memory != nullptr) {
+      d.unmap_memory(dev, fence_memory_);
+      fence_mapped_ = nullptr;
+    }
+    if (fence_buffer_ != VK_NULL_HANDLE && d.destroy_buffer != nullptr) {
+      d.destroy_buffer(dev, fence_buffer_, nullptr);
+      fence_buffer_ = VK_NULL_HANDLE;
+    }
+    if (fence_memory_ != VK_NULL_HANDLE && d.free_memory != nullptr) {
+      d.free_memory(dev, fence_memory_, nullptr);
+      fence_memory_ = VK_NULL_HANDLE;
+    }
     if (timeline_sem_ != VK_NULL_HANDLE && d.destroy_semaphore != nullptr) {
       d.destroy_semaphore(dev, timeline_sem_, nullptr);
       timeline_sem_ = VK_NULL_HANDLE;
     }
   }
   queue_ = VK_NULL_HANDLE;
+}
+
+mf_backend_status_v1 UniQueue::init_host_fence_buffer_locked() noexcept {
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+  const auto& info = device_.info();
+  if (d.cmd_fill_buffer == nullptr) {
+    return MF_BACKEND_SUCCESS;
+  }
+
+  VkBufferCreateInfo bci{};
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = kHostFenceBufferBytes;
+  bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (d.create_buffer(dev, &bci, nullptr, &fence_buffer_) != VK_SUCCESS) {
+    fence_buffer_ = VK_NULL_HANDLE;
+    return MF_BACKEND_SUCCESS; // Graceful fallback to vkGetSemaphoreCounterValue
+  }
+
+  VkMemoryRequirements req{};
+  d.get_buffer_memory_requirements(dev, fence_buffer_, &req);
+
+  const auto& mp = info.memory_properties;
+  std::uint32_t chosen_type = UINT32_MAX;
+  constexpr VkMemoryPropertyFlags kPreferred = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  constexpr VkMemoryPropertyFlags kRequired =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+  if (info.staging_readback_mem_type != UINT32_MAX &&
+      (req.memoryTypeBits & (1U << info.staging_readback_mem_type)) != 0U &&
+      (mp.memoryTypes[info.staging_readback_mem_type].propertyFlags & kPreferred) == kPreferred) {
+    chosen_type = info.staging_readback_mem_type;
+  }
+  if (chosen_type == UINT32_MAX) {
+    for (std::uint32_t i = 0U; i < mp.memoryTypeCount; ++i) {
+      if ((req.memoryTypeBits & (1U << i)) != 0U &&
+          (mp.memoryTypes[i].propertyFlags & kPreferred) == kPreferred) {
+        chosen_type = i;
+        break;
+      }
+    }
+  }
+  if (chosen_type == UINT32_MAX) {
+    for (std::uint32_t i = 0U; i < mp.memoryTypeCount; ++i) {
+      if ((req.memoryTypeBits & (1U << i)) != 0U &&
+          (mp.memoryTypes[i].propertyFlags & kRequired) == kRequired) {
+        chosen_type = i;
+        break;
+      }
+    }
+  }
+
+  if (chosen_type == UINT32_MAX) {
+    d.destroy_buffer(dev, fence_buffer_, nullptr);
+    fence_buffer_ = VK_NULL_HANDLE;
+    return MF_BACKEND_SUCCESS;
+  }
+
+  VkMemoryAllocateInfo mai{};
+  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  mai.allocationSize = req.size;
+  mai.memoryTypeIndex = chosen_type;
+  if (d.allocate_memory(dev, &mai, nullptr, &fence_memory_) != VK_SUCCESS) {
+    d.destroy_buffer(dev, fence_buffer_, nullptr);
+    fence_buffer_ = VK_NULL_HANDLE;
+    return MF_BACKEND_SUCCESS;
+  }
+  if (d.bind_buffer_memory(dev, fence_buffer_, fence_memory_, 0U) != VK_SUCCESS) {
+    d.free_memory(dev, fence_memory_, nullptr);
+    d.destroy_buffer(dev, fence_buffer_, nullptr);
+    fence_memory_ = VK_NULL_HANDLE;
+    fence_buffer_ = VK_NULL_HANDLE;
+    return MF_BACKEND_SUCCESS;
+  }
+  void* mapped = nullptr;
+  if (d.map_memory(dev, fence_memory_, 0U, kHostFenceBufferBytes, 0U, &mapped) != VK_SUCCESS ||
+      mapped == nullptr) {
+    d.free_memory(dev, fence_memory_, nullptr);
+    d.destroy_buffer(dev, fence_buffer_, nullptr);
+    fence_memory_ = VK_NULL_HANDLE;
+    fence_buffer_ = VK_NULL_HANDLE;
+    return MF_BACKEND_SUCCESS;
+  }
+  std::memset(mapped, 0, static_cast<std::size_t>(kHostFenceBufferBytes));
+  fence_mapped_ = static_cast<std::uint32_t*>(mapped);
+  return MF_BACKEND_SUCCESS;
 }
 
 mf_backend_status_v1 UniQueue::initialize() noexcept {
@@ -150,6 +293,8 @@ mf_backend_status_v1 UniQueue::initialize() noexcept {
       }
     }
   }
+
+  (void)init_host_fence_buffer_locked();
   return MF_BACKEND_SUCCESS;
 }
 
@@ -158,17 +303,93 @@ bool UniQueue::has_pending_work() const noexcept {
   return slots_[active_slot_].recording || (submitted_timeline_ > completed_timeline_);
 }
 
+bool UniQueue::is_capturing() const noexcept {
+  std::lock_guard lock(mutex_);
+  return capturing_;
+}
+
+void UniQueue::update_completed_from_host_fence_locked() noexcept {
+  if (fence_mapped_ == nullptr) {
+    return;
+  }
+  const std::uint32_t observed32 =
+      std::atomic_ref<std::uint32_t>(*fence_mapped_).load(std::memory_order_acquire);
+  const auto delta =
+      static_cast<std::int32_t>(observed32 - static_cast<std::uint32_t>(completed_timeline_));
+  if (delta > 0) {
+    completed_timeline_ += static_cast<std::uint64_t>(delta);
+  }
+}
+
+mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeline,
+                                                     std::uint64_t timeout_ns) noexcept {
+  if (target_timeline == 0U || target_timeline <= retired_timeline_) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+  if (dev == VK_NULL_HANDLE || timeline_sem_ == VK_NULL_HANDLE) {
+    return MF_BACKEND_SUCCESS;
+  }
+
+  std::uint64_t observed = 0U;
+  const VkResult qres = d.get_semaphore_counter_value(dev, timeline_sem_, &observed);
+  if (qres != VK_SUCCESS) {
+    return qres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
+  }
+  if (observed > retired_timeline_) {
+    retired_timeline_ = observed;
+  }
+  if (observed > completed_timeline_) {
+    completed_timeline_ = observed;
+  }
+  if (retired_timeline_ >= target_timeline) {
+    host_visible_dirty_ = false;
+    return MF_BACKEND_SUCCESS;
+  }
+
+  VkSemaphoreWaitInfo wait_info{};
+  wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  wait_info.semaphoreCount = 1U;
+  wait_info.pSemaphores = &timeline_sem_;
+  wait_info.pValues = &target_timeline;
+  const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
+  const VkResult wres = d.wait_semaphores(dev, &wait_info, eff_timeout);
+  if (wres == VK_SUCCESS) {
+    if (target_timeline > retired_timeline_) {
+      retired_timeline_ = target_timeline;
+    }
+    if (target_timeline > completed_timeline_) {
+      completed_timeline_ = target_timeline;
+    }
+    host_visible_dirty_ = false;
+    device_.completed_work_items.store(
+        device_.committed_work_items.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return MF_BACKEND_SUCCESS;
+  }
+  if (wres == VK_TIMEOUT) {
+    return MF_BACKEND_TIMEOUT;
+  }
+  return wres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
+}
+
 mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
   auto& slot = slots_[active_slot_];
   if (slot.recording) {
     return MF_BACKEND_SUCCESS;
   }
 
-  // Wait if this ring slot is still in flight on the GPU.
-  if (slot.pending_timeline > completed_timeline_) {
-    const auto wait_st = wait_timeline_locked(slot.pending_timeline, kDefaultTimeoutNs);
-    if (wait_st != MF_BACKEND_SUCCESS) {
-      return wait_st;
+  // Ensure the Vulkan command buffer in this ring slot is formally retired before reset.
+  if (slot.pending_timeline > retired_timeline_) {
+    if (slot.pending_timeline > completed_timeline_) {
+      const auto wait_st = wait_timeline_locked(slot.pending_timeline, kDefaultTimeoutNs);
+      if (wait_st != MF_BACKEND_SUCCESS) {
+        return wait_st;
+      }
+    }
+    const auto ret_st = ensure_retired_locked(slot.pending_timeline, kDefaultTimeoutNs);
+    if (ret_st != MF_BACKEND_SUCCESS) {
+      return ret_st;
     }
   }
 
@@ -193,6 +414,7 @@ mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
   slot.pending_timeline = next_timeline_++;
   slot.dispatch_count = 0U;
   slot.last_pipeline = VK_NULL_HANDLE;
+  slot.hazard.reset();
   slot.recording = true;
   return MF_BACKEND_SUCCESS;
 }
@@ -213,31 +435,69 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
   device_.ddisp().cmd_pipeline_barrier2(cmd, &dep);
 }
 
-void UniQueue::emit_flush_barrier_locked(VkCommandBuffer cmd) noexcept {
+void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
+                                          bool need_host_visibility) noexcept {
+  const auto& d = device_.ddisp();
+  const bool flush_to_host = need_host_visibility || host_visible_dirty_;
+  const bool has_fill_fence = (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
+                               d.cmd_fill_buffer != nullptr);
+
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
   barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
   barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                         VK_PIPELINE_STAGE_2_COPY_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
-                          VK_ACCESS_2_TRANSFER_READ_BIT;
+  barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+  barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  if (flush_to_host) {
+    barrier.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+    barrier.dstAccessMask |= VK_ACCESS_2_HOST_READ_BIT;
+    host_visible_dirty_ = false;
+  } else {
+    host_visible_dirty_ = true;
+  }
+  if (has_fill_fence) {
+    barrier.dstStageMask |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    barrier.dstAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  }
 
   VkDependencyInfo dep{};
   dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
   dep.memoryBarrierCount = 1U;
   dep.pMemoryBarriers = &barrier;
-  device_.ddisp().cmd_pipeline_barrier2(cmd, &dep);
+  d.cmd_pipeline_barrier2(cmd, &dep);
+
+  if (has_fill_fence) {
+    d.cmd_fill_buffer(cmd, fence_buffer_, 0U, 4U, static_cast<std::uint32_t>(timeline_value));
+
+    VkBufferMemoryBarrier2 fence_bar{};
+    fence_bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    fence_bar.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    fence_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    fence_bar.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    fence_bar.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    fence_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fence_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fence_bar.buffer = fence_buffer_;
+    fence_bar.offset = 0U;
+    fence_bar.size = 4U;
+
+    VkDependencyInfo fence_dep{};
+    fence_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    fence_dep.bufferMemoryBarrierCount = 1U;
+    fence_dep.pBufferMemoryBarriers = &fence_bar;
+    d.cmd_pipeline_barrier2(cmd, &fence_dep);
+  }
 }
 
-mf_backend_status_v1 UniQueue::flush_locked() noexcept {
+mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept {
   auto& slot = slots_[active_slot_];
   if (!slot.recording) {
     return MF_BACKEND_SUCCESS;
   }
 
   const auto& d = device_.ddisp();
-  emit_flush_barrier_locked(slot.cmd);
+  emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
   if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
     slot.recording = false;
     return MF_BACKEND_INTERNAL_ERROR;
@@ -277,18 +537,27 @@ mf_backend_status_v1 UniQueue::flush_locked() noexcept {
 
 mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
                                                const mf_backend_launch_v1& launch,
-                                               const MemoryResolverFn& resolve_memory,
+                                               MemoryLookupFn resolve_fn, const void* resolve_ctx,
                                                std::uint64_t* out_timeline) noexcept {
+  if (resolve_fn == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
   std::lock_guard lock(mutex_);
   const std::size_t arg_count =
       static_cast<std::size_t>(launch.argument_size / kPackedArgRecordSize);
 
-  // Stack-only zero-heap-allocation staging for push constants and SSBO bindings.
+  // Stack-only zero-heap-allocation staging for push constants, SSBO bindings and hazard handles.
   alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf{};
   std::size_t push_cursor = 0U;
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
   std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes{};
   std::uint32_t ssbo_count = 0U;
+
+  std::array<mf_backend_memory_v1, kMaxSsboBindings> op_reads{};
+  std::array<mf_backend_memory_v1, kMaxSsboBindings> op_writes{};
+  std::uint32_t op_read_count = 0U;
+  std::uint32_t op_write_count = 0U;
+  bool op_hazard_overflow = false;
 
   const bool is_bda = (pipeline.mode() == MF_VULKAN_UNI_MODE_BDA_PUSH_CONST);
   const std::uint32_t pc_limit = device_.push_constant_limit();
@@ -296,17 +565,37 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   for (std::size_t i = 0U; i < arg_count; ++i) {
     const std::uint8_t* rec = launch.argument_bytes + i * kPackedArgRecordSize;
     std::uint32_t kind = 0U;
+    std::uint32_t subkind = 0U;
     std::uint32_t size_bytes = 0U;
     std::uint64_t val = 0U;
     std::memcpy(&kind, rec, sizeof(kind));
+    std::memcpy(&subkind, rec + kPackedArgSubkindOffset, sizeof(subkind));
     std::memcpy(&size_bytes, rec + kPackedArgSizeOffset, sizeof(size_bytes));
     std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
 
     if (kind == kPackedArgKindBuffer) {
       UniAllocation alloc{};
-      if (!resolve_memory(val, alloc)) {
+      if (!resolve_fn(resolve_ctx, val, alloc)) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }
+
+      const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
+      const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
+      if (!is_wo) {
+        if (op_read_count < kMaxSsboBindings) {
+          op_reads[op_read_count++] = val;
+        } else {
+          op_hazard_overflow = true;
+        }
+      }
+      if (!is_ro) {
+        if (op_write_count < kMaxSsboBindings) {
+          op_writes[op_write_count++] = val;
+        } else {
+          op_hazard_overflow = true;
+        }
+      }
+
       if (is_bda) {
         push_cursor = align_up_sz(push_cursor, 8U);
         if (push_cursor + sizeof(std::uint64_t) > pc_limit) {
@@ -318,8 +607,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         if (ssbo_count >= kMaxSsboBindings) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
-        ssbo_infos[ssbo_count] = VkDescriptorBufferInfo{alloc.buffer, alloc.offset,
-                                                        alloc.requested_size};
+        ssbo_infos[ssbo_count] =
+            VkDescriptorBufferInfo{alloc.buffer, alloc.offset, alloc.requested_size};
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w.dstBinding = ssbo_count;
@@ -345,17 +634,96 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     }
   }
 
+  const auto& d = device_.ddisp();
+
+  auto check_and_update_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
+                                     std::uint32_t prior_dispatches) noexcept {
+    bool need_barrier = false;
+    if (prior_dispatches > 0U) {
+      if (force_barrier_ || tracker.overflow || op_hazard_overflow) {
+        need_barrier = true;
+      } else {
+        // RAW: reading a handle written since the last barrier.
+        for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
+          if (tracker.contains_write(op_reads[r])) {
+            need_barrier = true;
+          }
+        }
+        // WAW or WAR: writing a handle previously written or read since the last barrier.
+        for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
+          if (tracker.contains_write(op_writes[w]) || tracker.contains_read(op_writes[w])) {
+            need_barrier = true;
+          }
+        }
+      }
+    }
+    if (need_barrier) {
+      emit_intra_batch_barrier_locked(cmd);
+      tracker.reset();
+    }
+    if (op_hazard_overflow) {
+      tracker.overflow = true;
+    } else {
+      for (std::uint32_t r = 0U; r < op_read_count; ++r) {
+        tracker.add_read(op_reads[r]);
+      }
+      for (std::uint32_t w = 0U; w < op_write_count; ++w) {
+        tracker.add_write(op_writes[w]);
+      }
+    }
+  };
+
+  if (capturing_) {
+    check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    if (capture_last_pipeline_ != pipeline.handle()) {
+      d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      capture_last_pipeline_ = pipeline.handle();
+    }
+    if (!is_bda && ssbo_count > 0U) {
+      if (device_.uses_push_descriptor()) {
+        d.cmd_push_descriptor_set_khr(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      pipeline.layout(), 0U, ssbo_count, ssbo_writes.data());
+      } else {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
+        VkDescriptorSetAllocateInfo ds_alloc{};
+        ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ds_alloc.descriptorPool = capture_fallback_pool_;
+        ds_alloc.descriptorSetCount = 1U;
+        ds_alloc.pSetLayouts = &dsl;
+        if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
+          return MF_BACKEND_OUT_OF_MEMORY;
+        }
+        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+          ssbo_writes[j].dstSet = set;
+        }
+        d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
+        d.cmd_bind_descriptor_sets(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
+                                   0U, 1U, &set, 0U, nullptr);
+      }
+    }
+    const std::uint32_t push_bytes = static_cast<std::uint32_t>(align_up_sz(push_cursor, 4U));
+    if (push_bytes > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
+      const std::uint32_t send_bytes =
+          std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
+      d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                           send_bytes, push_buf.data());
+    }
+    d.cmd_dispatch(capture_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
+    ++capture_dispatch_count_;
+    if (out_timeline != nullptr) {
+      *out_timeline = 0U;
+    }
+    return MF_BACKEND_SUCCESS;
+  }
+
   const auto rec_st = ensure_recording_locked();
   if (rec_st != MF_BACKEND_SUCCESS) {
     return rec_st;
   }
 
   auto& slot = slots_[active_slot_];
-  const auto& d = device_.ddisp();
-
-  if (slot.dispatch_count > 0U) {
-    emit_intra_batch_barrier_locked(slot.cmd);
-  }
+  check_and_update_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
 
   if (slot.last_pipeline != pipeline.handle()) {
     d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
@@ -375,8 +743,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       ds_alloc.descriptorSetCount = 1U;
       ds_alloc.pSetLayouts = &dsl;
       if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
-        // Flush current batch and retry on next slot if fallback descriptor pool filled up
-        const auto fl_st = flush_locked();
+        const auto fl_st = flush_locked(false);
         if (fl_st != MF_BACKEND_SUCCESS) {
           return fl_st;
         }
@@ -420,7 +787,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
 
   if (cur_slot.dispatch_count >= batch_limit_) {
-    return flush_locked();
+    return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;
 }
@@ -428,22 +795,52 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
 mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceSize src_off,
                                                   VkBuffer dst_buffer, VkDeviceSize dst_off,
                                                   VkDeviceSize bytes,
+                                                  mf_backend_memory_v1 src_handle,
+                                                  mf_backend_memory_v1 dst_handle,
                                                   std::uint64_t* out_timeline) noexcept {
   std::lock_guard lock(mutex_);
+
+  auto check_copy_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
+                               std::uint32_t prior_ops) noexcept {
+    bool need_barrier = false;
+    if (prior_ops > 0U) {
+      if (force_barrier_ || tracker.overflow || src_handle == 0U || dst_handle == 0U) {
+        need_barrier = true;
+      } else if (tracker.contains_write(src_handle) || tracker.contains_write(dst_handle) ||
+                 tracker.contains_read(dst_handle)) {
+        need_barrier = true;
+      }
+    }
+    if (need_barrier) {
+      emit_intra_batch_barrier_locked(cmd);
+      tracker.reset();
+    }
+    tracker.add_read(src_handle);
+    tracker.add_write(dst_handle);
+  };
+
+  VkBufferCopy region{};
+  region.srcOffset = src_off;
+  region.dstOffset = dst_off;
+  region.size = bytes;
+
+  if (capturing_) {
+    check_copy_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    device_.ddisp().cmd_copy_buffer(capture_cmd_, src_buffer, dst_buffer, 1U, &region);
+    ++capture_dispatch_count_;
+    if (out_timeline != nullptr) {
+      *out_timeline = 0U;
+    }
+    return MF_BACKEND_SUCCESS;
+  }
+
   const auto rec_st = ensure_recording_locked();
   if (rec_st != MF_BACKEND_SUCCESS) {
     return rec_st;
   }
 
   auto& slot = slots_[active_slot_];
-  if (slot.dispatch_count > 0U) {
-    emit_intra_batch_barrier_locked(slot.cmd);
-  }
-
-  VkBufferCopy region{};
-  region.srcOffset = src_off;
-  region.dstOffset = dst_off;
-  region.size = bytes;
+  check_copy_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
   device_.ddisp().cmd_copy_buffer(slot.cmd, src_buffer, dst_buffer, 1U, &region);
   ++slot.dispatch_count;
   last_recorded_timeline_ = slot.pending_timeline;
@@ -453,9 +850,189 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   return MF_BACKEND_SUCCESS;
 }
 
+mf_backend_status_v1 UniQueue::begin_capture() noexcept {
+  std::lock_guard lock(mutex_);
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto fl_st = flush_locked(false);
+  if (fl_st != MF_BACKEND_SUCCESS) {
+    return fl_st;
+  }
+
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+
+  VkCommandPoolCreateInfo pool_info{};
+  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pool_info.queueFamilyIndex = device_.info().compute_family_index;
+  if (d.create_command_pool(dev, &pool_info, nullptr, &capture_pool_) != VK_SUCCESS) {
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  VkCommandBufferAllocateInfo cb_alloc{};
+  cb_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cb_alloc.commandPool = capture_pool_;
+  cb_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cb_alloc.commandBufferCount = 1U;
+  if (d.allocate_command_buffers(dev, &cb_alloc, &capture_cmd_) != VK_SUCCESS) {
+    abort_capture_locked();
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  if (!device_.uses_push_descriptor()) {
+    VkDescriptorPoolSize psz{};
+    psz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    psz.descriptorCount = kGraphFallbackMaxSets * kMaxSsboBindings;
+    VkDescriptorPoolCreateInfo dp_info{};
+    dp_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dp_info.maxSets = kGraphFallbackMaxSets;
+    dp_info.poolSizeCount = 1U;
+    dp_info.pPoolSizes = &psz;
+    if (d.create_descriptor_pool(dev, &dp_info, nullptr, &capture_fallback_pool_) != VK_SUCCESS) {
+      abort_capture_locked();
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+  }
+
+  VkCommandBufferBeginInfo begin{};
+  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+  if (d.begin_command_buffer(capture_cmd_, &begin) != VK_SUCCESS) {
+    abort_capture_locked();
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_dispatch_count_ = 0U;
+  capture_hazard_.reset();
+  capturing_ = true;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph) noexcept {
+  out_graph.reset();
+  std::lock_guard lock(mutex_);
+  if (!capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+
+  const auto& d = device_.ddisp();
+  if (capture_dispatch_count_ > 0U) {
+    emit_intra_batch_barrier_locked(capture_cmd_);
+  }
+  if (d.end_command_buffer(capture_cmd_) != VK_SUCCESS) {
+    abort_capture_locked();
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  try {
+    auto g = std::make_unique<UniGraph>();
+    g->device = &device_;
+    g->command_pool = capture_pool_;
+    g->cmd = capture_cmd_;
+    g->fallback_pool = capture_fallback_pool_;
+    g->dispatch_count = capture_dispatch_count_;
+    out_graph = std::move(g);
+  } catch (...) {
+    abort_capture_locked();
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+
+  capture_pool_ = VK_NULL_HANDLE;
+  capture_cmd_ = VK_NULL_HANDLE;
+  capture_fallback_pool_ = VK_NULL_HANDLE;
+  capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_dispatch_count_ = 0U;
+  capture_hazard_.reset();
+  capturing_ = false;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
+                                            std::uint64_t* out_timeline) noexcept {
+  std::lock_guard lock(mutex_);
+  if (capturing_ || graph.cmd == VK_NULL_HANDLE || graph.device != &device_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+
+  // Flush any prior open regular batch before replaying the captured graph.
+  if (slots_[active_slot_].recording) {
+    const auto fl_st = flush_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+
+  // Acquire the next ring slot for the lightweight host-visibility + fill-fence epilogue CB.
+  const auto rec_st = ensure_recording_locked();
+  if (rec_st != MF_BACKEND_SUCCESS) {
+    return rec_st;
+  }
+
+  auto& slot = slots_[active_slot_];
+  const auto& d = device_.ddisp();
+  emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, true);
+  if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
+    slot.recording = false;
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  std::array<VkCommandBufferSubmitInfo, 2> cb_infos{};
+  cb_infos[0].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+  cb_infos[0].commandBuffer = graph.cmd;
+  cb_infos[1].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+  cb_infos[1].commandBuffer = slot.cmd;
+
+  VkSemaphoreSubmitInfo sig_info{};
+  sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+  sig_info.semaphore = timeline_sem_;
+  sig_info.value = slot.pending_timeline;
+  sig_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+  VkSubmitInfo2 sub_info{};
+  sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+  sub_info.commandBufferInfoCount = 2U;
+  sub_info.pCommandBufferInfos = cb_infos.data();
+  sub_info.signalSemaphoreInfoCount = 1U;
+  sub_info.pSignalSemaphoreInfos = &sig_info;
+
+  VkResult res = VK_SUCCESS;
+  {
+    std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
+    res = d.queue_submit2(queue_, 1U, &sub_info, VK_NULL_HANDLE);
+  }
+  slot.recording = false;
+  if (res != VK_SUCCESS) {
+    return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  submitted_timeline_ = slot.pending_timeline;
+  last_recorded_timeline_ = slot.pending_timeline;
+  if (out_timeline != nullptr) {
+    *out_timeline = slot.pending_timeline;
+  }
+  if (graph.dispatch_count > 0U) {
+    device_.committed_work_items.fetch_add(graph.dispatch_count, std::memory_order_relaxed);
+  }
+  active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
+  return MF_BACKEND_SUCCESS;
+}
+
 mf_backend_status_v1 UniQueue::flush() noexcept {
   std::lock_guard lock(mutex_);
-  return flush_locked();
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return flush_locked(true);
+}
+
+mf_backend_status_v1 UniQueue::flush_for_gpu_overlap() noexcept {
+  std::lock_guard lock(mutex_);
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return flush_locked(false);
 }
 
 mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
@@ -468,13 +1045,24 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
     *out_complete = 1U;
     return MF_BACKEND_SUCCESS;
   }
-  // Ensure batch containing target_timeline is submitted before polling.
   if (slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) {
-    const auto fl_st = flush_locked();
+    const auto fl_st = flush_locked(true);
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
     }
   }
+
+  // Zero-syscall fast path via GPU-written HOST_CACHED completion counter.
+  if (fence_mapped_ != nullptr && !host_visible_dirty_) {
+    update_completed_from_host_fence_locked();
+    if (completed_timeline_ >= target_timeline) {
+      *out_complete = 1U;
+      return MF_BACKEND_SUCCESS;
+    }
+    *out_complete = 0U;
+    return MF_BACKEND_SUCCESS;
+  }
+
   std::uint64_t observed = 0U;
   const VkResult res =
       device_.ddisp().get_semaphore_counter_value(device_.handle(), timeline_sem_, &observed);
@@ -490,11 +1078,11 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
 
 mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timeline,
                                                     std::uint64_t timeout_ns) noexcept {
-  if (target_timeline == 0U || target_timeline <= completed_timeline_) {
+  if (target_timeline == 0U) {
     return MF_BACKEND_SUCCESS;
   }
   if (slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) {
-    const auto fl_st = flush_locked();
+    const auto fl_st = flush_locked(true);
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
     }
@@ -503,12 +1091,41 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
+  const bool can_use_host_fence = (fence_mapped_ != nullptr && !host_visible_dirty_);
+  if (can_use_host_fence) {
+    update_completed_from_host_fence_locked();
+  }
+  if (target_timeline <= completed_timeline_ && !host_visible_dirty_) {
+    return MF_BACKEND_SUCCESS;
+  }
+
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
 
-  // Phase 1: Ultra-low-latency adaptive user-space spin on timeline counter.
-  if (spin_us_ > 0U) {
+  // Phase 1: Zero-syscall user-space spin on GPU-written HOST_CACHED counter (~3ns/load).
+  if (spin_us_ > 0U && can_use_host_fence) {
+    const std::uint64_t spin_ns =
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
+    const auto start = std::chrono::steady_clock::now();
+    const auto spin_deadline = start + std::chrono::nanoseconds(spin_ns);
+    std::uint32_t iter = 0U;
+    for (;;) {
+      update_completed_from_host_fence_locked();
+      if (completed_timeline_ >= target_timeline) {
+        device_.completed_work_items.store(
+            device_.committed_work_items.load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
+        return MF_BACKEND_SUCCESS;
+      }
+      // Check clock every 32 iterations to minimize vDSO overhead during tight polling.
+      if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
+        break;
+      }
+      cpu_relax();
+    }
+  } else if (spin_us_ > 0U && fence_mapped_ == nullptr) {
+    // Fallback spin when host fence buffer is unavailable.
     const std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
     const auto start = std::chrono::steady_clock::now();
@@ -523,6 +1140,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
         completed_timeline_ = observed;
       }
       if (completed_timeline_ >= target_timeline) {
+        host_visible_dirty_ = false;
         device_.completed_work_items.store(
             device_.committed_work_items.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
@@ -547,6 +1165,10 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     if (target_timeline > completed_timeline_) {
       completed_timeline_ = target_timeline;
     }
+    if (target_timeline > retired_timeline_) {
+      retired_timeline_ = target_timeline;
+    }
+    host_visible_dirty_ = false;
     device_.completed_work_items.store(
         device_.committed_work_items.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return MF_BACKEND_SUCCESS;
@@ -565,14 +1187,29 @@ mf_backend_status_v1 UniQueue::wait_timeline(std::uint64_t target_timeline,
 
 mf_backend_status_v1 UniQueue::synchronize(std::uint64_t timeout_ns) noexcept {
   std::lock_guard lock(mutex_);
-  const auto fl_st = flush_locked();
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto fl_st = flush_locked(true);
   if (fl_st != MF_BACKEND_SUCCESS) {
     return fl_st;
   }
-  if (submitted_timeline_ <= completed_timeline_) {
+  if (submitted_timeline_ <= completed_timeline_ && !host_visible_dirty_) {
     return MF_BACKEND_SUCCESS;
   }
   return wait_timeline_locked(submitted_timeline_, timeout_ns);
+}
+
+mf_backend_status_v1 UniQueue::wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept {
+  std::lock_guard lock(mutex_);
+  if (capturing_) {
+    abort_capture_locked();
+  }
+  const auto fl_st = flush_locked(true);
+  if (fl_st != MF_BACKEND_SUCCESS) {
+    return fl_st;
+  }
+  return ensure_retired_locked(submitted_timeline_, timeout_ns);
 }
 
 } // namespace metaflux::platform::vulkan_uni
