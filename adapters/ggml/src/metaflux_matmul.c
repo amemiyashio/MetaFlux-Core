@@ -16,8 +16,6 @@
 #include "metaflux_compute.h"
 #include "metaflux_quant.h"
 
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
 #include "metaflux_tensor.h"
 
 #include "ggml-backend.h"

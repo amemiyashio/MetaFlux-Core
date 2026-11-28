@@ -1,0 +1,240 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// Full-FP32 Split-K Affine GEMV (dedicated zero-LDS M=1 fast path + multi-row M=2..8, 4 cols/thread):
+//   mode == 0: I8_AFFINE_GROUP16
+//   mode == 1: U4_AFFINE_GROUP32
+//   mode == 2: I6_AFFINE_GROUP16
+//   mode == 3: I6_BLOCK256_GROUP16
+// Grid: (ceil((N/4)/256), ceil(M/8), split_k).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ReadBuf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+  uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf {
+  int8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I8Vec4Buf {
+  i8vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t a_addr;
+  uint64_t q_addr;
+  uint64_t scales_addr;
+  uint64_t offsets_addr;
+  uint M;
+  uint N;
+  uint K;
+  uint split_k;
+  uint mode;
+} pc;
+
+shared float smemA[8u * 32u];
+
+vec4 unpack4_u4_f32(uvec4 w, uint sh) {
+  const u16vec4 u = u16vec4(
+      uint16_t(((w.x >> sh) & 15u) | 0x6400u),
+      uint16_t(((w.y >> sh) & 15u) | 0x6400u),
+      uint16_t(((w.z >> sh) & 15u) | 0x6400u),
+      uint16_t(((w.w >> sh) & 15u) | 0x6400u));
+  return vec4(uint16BitsToFloat16(u) + f16vec4(-1024.0hf));
+}
+
+vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint sh4, uint sh2) {
+  const u16vec4 u = u16vec4(
+      uint16_t((((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u),
+      uint16_t((((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u),
+      uint16_t((((wl.z >> sh4) & 15u) | (((w2.z >> sh2) & 3u) << 4u)) | 0x6400u),
+      uint16_t((((wl.w >> sh4) & 15u) | (((w2.w >> sh2) & 3u) << 4u)) | 0x6400u));
+  return vec4(uint16BitsToFloat16(u) + f16vec4(-1056.0hf));
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint col4 = gl_GlobalInvocationID.x;
+  const uint row_base = gl_WorkGroupID.y * 8u;
+  const uint part = gl_WorkGroupID.z;
+  const uint n4 = pc.N >> 2u;
+  if (row_base >= pc.M) {
+    return;
+  }
+  const uint rows = min(8u, pc.M - row_base);
+  const bool col_valid = (col4 < n4);
+  const uint col = col4 << 2u;
+
+  F32Buf A = F32Buf(pc.a_addr);
+  Uvec4Buf Q4 = Uvec4Buf(pc.q_addr);
+
+  vec4 acc[8];
+  for (uint r = 0u; r < 8u; ++r) {
+    acc[r] = vec4(0.0);
+  }
+
+  if (pc.mode == 1u) {
+    const uint groups = pc.K >> 5u;
+    const uint g_begin = (groups * part) / pc.split_k;
+    const uint g_end = (groups * (part + 1u)) / pc.split_k;
+    Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
+    Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
+    const bool has_off = (pc.offsets_addr != 0ul);
+    for (uint g = g_begin; g < g_end; ++g) {
+      const uint lr = tid >> 5u;
+      const uint lk = tid & 31u;
+      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + g * 32u + lk] : 0.0;
+      barrier();
+      if (col_valid) {
+        const vec4 sc = Sc.data[g * n4 + col4];
+        const vec4 off = has_off ? Off.data[g * n4 + col4] : vec4(0.0);
+        vec4 gacc[8];
+        float asum[8];
+        for (uint r = 0u; r < rows; ++r) {
+          gacc[r] = vec4(0.0);
+          asum[r] = 0.0;
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+          const uvec4 w = Q4.data[(g * 4u + j) * n4 + col4];
+          for (uint p = 0u; p < 8u; ++p) {
+            const vec4 q = unpack4_u4_f32(w, p << 2u);
+            const uint kl = j * 8u + p;
+            for (uint r = 0u; r < rows; ++r) {
+              const float av = smemA[r * 32u + kl];
+              asum[r] += av;
+              gacc[r] = fma(vec4(av), q, gacc[r]);
+            }
+          }
+        }
+        for (uint r = 0u; r < rows; ++r) {
+          acc[r] = fma(gacc[r], sc, fma(vec4(asum[r]), off, acc[r]));
+        }
+      }
+      barrier();
+    }
+  } else if (pc.mode == 3u || pc.mode == 2u) {
+    const uint k32_total = pc.K >> 5u;
+    const uint t_begin = (k32_total * part) / pc.split_k;
+    const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
+    I8Buf SubS = I8Buf(pc.scales_addr);
+    F16Buf SupD = F16Buf(pc.offsets_addr);
+    Vec4ReadBuf F32Sc = Vec4ReadBuf(pc.scales_addr);
+    for (uint t = t_begin; t < t_end; ++t) {
+      const uint lr = tid >> 5u;
+      const uint lk = tid & 31u;
+      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + t * 32u + lk] : 0.0;
+      barrier();
+      if (col_valid) {
+        for (uint h = 0u; h < 2u; ++h) {
+          const uint g16 = t * 2u + h;
+          vec4 sc;
+          if (pc.mode == 3u) {
+            const uint sg = g16 >> 4u;
+            sc = vec4(float(SubS.data[g16 * pc.N + col + 0u]) * float(SupD.data[sg * pc.N + col + 0u]),
+                      float(SubS.data[g16 * pc.N + col + 1u]) * float(SupD.data[sg * pc.N + col + 1u]),
+                      float(SubS.data[g16 * pc.N + col + 2u]) * float(SupD.data[sg * pc.N + col + 2u]),
+                      float(SubS.data[g16 * pc.N + col + 3u]) * float(SupD.data[sg * pc.N + col + 3u]));
+          } else {
+            sc = F32Sc.data[g16 * n4 + col4];
+          }
+          const uvec4 w0 = Q4.data[(g16 * 3u + 0u) * n4 + col4];
+          const uvec4 w1 = Q4.data[(g16 * 3u + 1u) * n4 + col4];
+          const uvec4 w2 = Q4.data[(g16 * 3u + 2u) * n4 + col4];
+          vec4 gacc[8];
+          for (uint r = 0u; r < rows; ++r) {
+            gacc[r] = vec4(0.0);
+          }
+          for (uint l = 0u; l < 16u; ++l) {
+            const uvec4 wl = (l < 8u) ? w0 : w1;
+            const vec4 q = unpack4_i6_f32(wl, w2, (l & 7u) << 2u, l << 1u);
+            const uint kl = h * 16u + l;
+            for (uint r = 0u; r < rows; ++r) {
+              gacc[r] = fma(vec4(smemA[r * 32u + kl]), q, gacc[r]);
+            }
+          }
+          for (uint r = 0u; r < rows; ++r) {
+            acc[r] = fma(gacc[r], sc, acc[r]);
+          }
+        }
+      }
+      barrier();
+    }
+  } else {
+    const uint k32_total = pc.K >> 5u;
+    const uint t_begin = (k32_total * part) / pc.split_k;
+    const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
+    Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
+    Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
+    const bool has_off = (pc.offsets_addr != 0ul);
+    for (uint t = t_begin; t < t_end; ++t) {
+      const uint lr = tid >> 5u;
+      const uint lk = tid & 31u;
+      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + t * 32u + lk] : 0.0;
+      barrier();
+      if (col_valid) {
+        for (uint h = 0u; h < 2u; ++h) {
+          const uint g16 = t * 2u + h;
+          const vec4 sc = Sc.data[g16 * n4 + col4];
+          const vec4 off = has_off ? Off.data[g16 * n4 + col4] : vec4(0.0);
+          vec4 gacc[8];
+          float asum[8];
+          for (uint r = 0u; r < rows; ++r) {
+            gacc[r] = vec4(0.0);
+            asum[r] = 0.0;
+          }
+          for (uint j = 0u; j < 4u; ++j) {
+            const uvec4 w = Q4.data[(g16 * 4u + j) * n4 + col4];
+            for (uint p = 0u; p < 4u; ++p) {
+              const int sh = int(24u - p * 8u);
+              const vec4 q = vec4(float(int(w.x << sh) >> 24), float(int(w.y << sh) >> 24),
+                                  float(int(w.z << sh) >> 24), float(int(w.w << sh) >> 24));
+              const uint kl = h * 16u + j * 4u + p;
+              for (uint r = 0u; r < rows; ++r) {
+                const float av = smemA[r * 32u + kl];
+                asum[r] += av;
+                gacc[r] = fma(vec4(av), q, gacc[r]);
+              }
+            }
+          }
+          for (uint r = 0u; r < rows; ++r) {
+            acc[r] = fma(gacc[r], sc, fma(vec4(asum[r]), off, acc[r]));
+          }
+        }
+      }
+      barrier();
+    }
+  }
+
+  if (col_valid) {
+    Vec4WriteBuf Out = Vec4WriteBuf(pc.out_addr);
+    for (uint r = 0u; r < rows; ++r) {
+      const uint out_row = (pc.split_k > 1u) ? ((row_base + r) * pc.split_k + part) : (row_base + r);
+      Out.data[out_row * n4 + col4] = acc[r];
+    }
+  }
+}

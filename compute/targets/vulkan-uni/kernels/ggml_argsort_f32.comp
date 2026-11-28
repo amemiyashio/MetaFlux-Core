@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Row-wise F32 argsort (1 <= cols <= 2048) via LDS bitonic sort.
+// order == 0: ascending, order == 1: descending (both tie-break by ascending index).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out {
+  int data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_idx_addr;
+  uint64_t src_addr;
+  uint64_t src_stride;
+  uint64_t dst_stride;
+  uint cols;
+  uint rows;
+  uint order;
+  uint flags;
+} pc;
+
+shared uint lds_key[2048];
+shared uint lds_idx[2048];
+
+uint f32_sort_key(float v) {
+  if (isnan(v)) {
+    return 0u;
+  }
+  if (v == 0.0) {
+    v = 0.0;
+  }
+  const uint b = floatBitsToUint(v);
+  return ((b & 0x80000000u) != 0u) ? (~b) : (b | 0x80000000u);
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || pc.cols == 0u || pc.cols > 2048u) {
+    return;
+  }
+  const uint lid = gl_LocalInvocationID.x;
+  uint n_pad = 2u;
+  while (n_pad < pc.cols) {
+    n_pad <<= 1u;
+  }
+
+  F32In row_f = F32In(pc.src_addr + uint64_t(row) * pc.src_stride);
+  const uint pad_key = (pc.order == 0u) ? 0xFFFFFFFFu : 0u;
+  for (uint i = lid; i < n_pad; i += 256u) {
+    if (i < pc.cols) {
+      lds_key[i] = f32_sort_key(row_f.data[i]);
+      lds_idx[i] = i;
+    } else {
+      lds_key[i] = pad_key;
+      lds_idx[i] = 0xFFFFFFFFu;
+    }
+  }
+  barrier();
+
+  const uint half_n = n_pad >> 1u;
+  for (uint sz = 2u; sz <= n_pad; sz <<= 1u) {
+    for (uint stride = sz >> 1u; stride > 0u; stride >>= 1u) {
+      for (uint pair_id = lid; pair_id < half_n; pair_id += 256u) {
+        const uint blk = pair_id / stride;
+        const uint pos = (blk * 2u) * stride + (pair_id % stride);
+        const uint partner = pos + stride;
+        const bool primary = ((pos & sz) == 0u);
+        const uint ka = lds_key[pos], ia = lds_idx[pos];
+        const uint kb = lds_key[partner], ib = lds_idx[partner];
+        bool a_first;
+        if (pc.order == 0u) {
+          a_first = (ka < kb) || (ka == kb && ia < ib);
+        } else {
+          a_first = (ka > kb) || (ka == kb && ia < ib);
+        }
+        if (primary ? (!a_first) : a_first) {
+          lds_key[pos] = kb; lds_idx[pos] = ib;
+          lds_key[partner] = ka; lds_idx[partner] = ia;
+        }
+      }
+      barrier();
+    }
+  }
+
+  I32Out out_i = I32Out(pc.dst_idx_addr + uint64_t(row) * pc.dst_stride);
+  for (uint i = lid; i < pc.cols; i += 256u) {
+    out_i.data[i] = int(lds_idx[i]);
+  }
+}

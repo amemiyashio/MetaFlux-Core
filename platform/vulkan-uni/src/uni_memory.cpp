@@ -128,6 +128,26 @@ std::uint32_t UniMemoryPool::resolve_mem_type(std::uint32_t type_bits, MemoryTie
     return false;
   };
 
+  if (tier == MemoryTier::HostCached) {
+    if (try_idx(info.staging_readback_mem_type)) {
+      return info.staging_readback_mem_type;
+    }
+    const VkMemoryPropertyFlags cached_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (std::uint32_t i = 0U; i < props.memoryTypeCount; ++i) {
+      if ((type_bits & (UINT32_C(1) << i)) != 0U &&
+          (props.memoryTypes[i].propertyFlags & cached_req) == cached_req) {
+        if (out_flags != nullptr) {
+          *out_flags = props.memoryTypes[i].propertyFlags;
+        }
+        return i;
+      }
+    }
+    if (try_idx(info.rebar_mem_type)) {
+      return info.rebar_mem_type;
+    }
+  }
   if (tier == MemoryTier::RebarUnified && try_idx(info.rebar_mem_type)) {
     return info.rebar_mem_type;
   }
@@ -206,8 +226,24 @@ mf_backend_status_v1 UniMemoryPool::create_slab(VkDeviceSize slab_bytes, MemoryT
 
   VkDeviceMemory memory = VK_NULL_HANDLE;
   if (d.allocate_memory(dev, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
-    d.destroy_buffer(dev, buffer, nullptr);
-    return MF_BACKEND_OUT_OF_MEMORY;
+    // Overflow fallback between ReBAR and HostCached/GTT heaps so large multi-GiB models
+    // (e.g. 7B weights + KV cache on APUs) spill cleanly instead of failing OOM early.
+    const MemoryTier fallback_tier =
+        (actual_tier == MemoryTier::RebarUnified) ? MemoryTier::HostCached : MemoryTier::RebarUnified;
+    VkMemoryPropertyFlags fb_flags = 0U;
+    const std::uint32_t fb_type = resolve_mem_type(req.memoryTypeBits, fallback_tier, &fb_flags);
+    if (fb_type != UINT32_MAX && fb_type != mem_type) {
+      alloc_info.memoryTypeIndex = fb_type;
+      if (d.allocate_memory(dev, &alloc_info, nullptr, &memory) == VK_SUCCESS) {
+        mem_type = fb_type;
+        mem_flags = fb_flags;
+        actual_tier = fallback_tier;
+      }
+    }
+    if (memory == VK_NULL_HANDLE) {
+      d.destroy_buffer(dev, buffer, nullptr);
+      return MF_BACKEND_OUT_OF_MEMORY;
+    }
   }
   if (d.bind_buffer_memory(dev, buffer, memory, 0U) != VK_SUCCESS) {
     d.free_memory(dev, memory, nullptr);
@@ -238,9 +274,13 @@ mf_backend_status_v1 UniMemoryPool::create_slab(VkDeviceSize slab_bytes, MemoryT
   slab.total_size = slab_bytes;
   slab.base_bda = base_bda;
   slab.mapped = mapped;
-  slab.tier = is_host_visible ? MemoryTier::RebarUnified : MemoryTier::DeviceLocal;
   slab.is_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0U;
   slab.is_host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0U;
+  slab.tier = !is_host_visible
+                  ? MemoryTier::DeviceLocal
+                  : (slab.is_host_cached && (mem_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0U
+                         ? MemoryTier::HostCached
+                         : MemoryTier::RebarUnified);
   slab.dedicated = dedicated;
   slab.imported_host = false;
   slab.alive = true;
@@ -415,6 +455,12 @@ mf_backend_status_v1 UniMemoryPool::import_host_memory(void* host_ptr, std::uint
 
 mf_backend_status_v1 UniMemoryPool::allocate(std::uint64_t byte_count, std::uint64_t alignment,
                                              UniAllocation& out_alloc) noexcept {
+  return allocate_in_tier(byte_count, alignment, preferred_tier_, out_alloc);
+}
+
+mf_backend_status_v1 UniMemoryPool::allocate_in_tier(std::uint64_t byte_count,
+                                                     std::uint64_t alignment, MemoryTier tier,
+                                                     UniAllocation& out_alloc) noexcept {
   out_alloc = {};
   if (byte_count == 0ULL) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -434,7 +480,7 @@ mf_backend_status_v1 UniMemoryPool::allocate(std::uint64_t byte_count, std::uint
   try {
     if (aligned_sz > kDedicatedThresholdBytes) {
       std::uint32_t slab_idx = UINT32_MAX;
-      const auto st = create_slab(aligned_sz, preferred_tier_, true, &slab_idx);
+      const auto st = create_slab(aligned_sz, tier, true, &slab_idx);
       if (st != MF_BACKEND_SUCCESS) {
         return st;
       }
@@ -457,10 +503,13 @@ mf_backend_status_v1 UniMemoryPool::allocate(std::uint64_t byte_count, std::uint
       return MF_BACKEND_SUCCESS;
     }
 
-    auto try_fit = [&](std::uint32_t slab_idx) -> bool {
+    auto try_fit = [&](std::uint32_t slab_idx, bool exact_tier) -> bool {
       auto& slab = slabs_[slab_idx];
       if (!slab.alive || slab.dedicated || slab.max_free_block < aligned_sz ||
           (slab.bin_mask & eligible_bin_mask) == 0U) {
+        return false;
+      }
+      if (exact_tier && slab.tier != tier) {
         return false;
       }
       for (std::size_t b = 0U; b < slab.free_list.size(); ++b) {
@@ -506,18 +555,17 @@ mf_backend_status_v1 UniMemoryPool::allocate(std::uint64_t byte_count, std::uint
     };
 
     for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(slabs_.size()); ++i) {
-      if (try_fit(i)) {
+      if (try_fit(i, true)) {
         return MF_BACKEND_SUCCESS;
       }
     }
 
     std::uint32_t new_idx = UINT32_MAX;
-    const auto st =
-        create_slab(std::max(kDefaultSlabBytes, aligned_sz), preferred_tier_, false, &new_idx);
+    const auto st = create_slab(std::max(kDefaultSlabBytes, aligned_sz), tier, false, &new_idx);
     if (st != MF_BACKEND_SUCCESS) {
       return st;
     }
-    if (!try_fit(new_idx)) {
+    if (!try_fit(new_idx, false)) {
       return MF_BACKEND_OUT_OF_MEMORY;
     }
     return MF_BACKEND_SUCCESS;

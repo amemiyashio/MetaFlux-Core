@@ -1,0 +1,97 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused Split-K Reduce + Residual Add + RMSNorm + Gamma -> F32 or F16 output.
+// Grid: (1, M, 1), local_size_x = 256, supports N <= 4096 (single-pass register-cached!).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t y_out_addr;
+  uint64_t res_out_addr;
+  uint64_t partials_addr;
+  uint64_t res_in_addr;
+  uint64_t gamma_addr;
+  uint M;
+  uint N;
+  uint split_k;
+  float eps;
+  uint out_f16;
+} pc;
+
+shared float s_wave[8];
+
+void main() {
+  const uint row = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  if (row >= pc.M) {
+    return;
+  }
+
+  const uint n4 = pc.N >> 2u;
+  Vec4In P = Vec4In(pc.partials_addr);
+  Vec4In Rin = Vec4In(pc.res_in_addr);
+  Vec4Out Rout = Vec4Out(pc.res_out_addr);
+
+  const uint p_row_base = row * pc.split_k * n4;
+  const uint r_row_base = row * n4;
+
+  vec4 cache[4];
+  float ssq = 0.0;
+  for (uint k = 0u; k < 4u; ++k) {
+    const uint c4 = tid + k * 256u;
+    if (c4 < n4) {
+      vec4 sum = Rin.data[r_row_base + c4];
+      for (uint p = 0u; p < pc.split_k; ++p) {
+        sum += P.data[p_row_base + p * n4 + c4];
+      }
+      Rout.data[r_row_base + c4] = sum;
+      cache[k] = sum;
+      ssq += dot(sum, sum);
+    }
+  }
+
+  const float sg_sum = subgroupAdd(ssq);
+  if (subgroupElect()) {
+    s_wave[gl_SubgroupID] = sg_sum;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float total = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+      total += s_wave[w];
+    }
+    s_wave[0] = inversesqrt(total / float(pc.N) + pc.eps);
+  }
+  barrier();
+
+  const float scale = s_wave[0];
+  Vec4In G = Vec4In(pc.gamma_addr);
+  for (uint k = 0u; k < 4u; ++k) {
+    const uint c4 = tid + k * 256u;
+    if (c4 < n4) {
+      const vec4 yv = (cache[k] * scale) * G.data[c4];
+      if (pc.out_f16 != 0u) {
+        F16Vec4Out(pc.y_out_addr).data[r_row_base + c4] = f16vec4(yv);
+      } else {
+        Vec4Out(pc.y_out_addr).data[r_row_base + c4] = yv;
+      }
+    }
+  }
+}

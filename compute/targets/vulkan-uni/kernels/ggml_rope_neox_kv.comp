@@ -1,0 +1,146 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// Fused 3D NeoX RoPE + direct KV-cache scatter (F16 / Q8_0 / Q4_0).
+// kv_fmt == 0: F16 (local_size_x = 64, grid = (ceil(pairs/64), n_head, n_tokens))
+// kv_fmt == 1: Q8_0 (local_size_x = 64 -> 2 Wave32 subgroups, grid = (pairs/64, n_head, n_tokens))
+// kv_fmt == 2: Q4_0 (local_size_x = 64 -> 2 Wave32 subgroups, grid = (pairs/64, n_head, n_tokens))
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
+  int64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8Out {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8Out {
+  int8_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_kv_addr;
+  uint64_t src_addr;
+  uint64_t table_addr;
+  uint64_t indices_addr;
+  uint64_t dst_stride;
+  uint n_tokens;
+  uint n_head;
+  uint head_dim;
+  uint n_dims;
+  uint dst_rows;
+  uint kv_fmt;
+} pc;
+
+void main() {
+  const uint pairs = pc.n_dims >> 1u;
+  const uint j = gl_GlobalInvocationID.x;
+  const uint head = gl_WorkGroupID.y;
+  const uint token = gl_WorkGroupID.z;
+  if (j >= pairs || head >= pc.n_head || token >= pc.n_tokens) {
+    return;
+  }
+  const int64_t target = I64In(pc.indices_addr).data[token];
+  if (target < 0l || uint64_t(target) >= uint64_t(pc.dst_rows)) {
+    return;
+  }
+
+  const uint64_t row_off = (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) * uint64_t(pc.head_dim) * 4ul;
+  F32In rin = F32In(pc.src_addr + row_off);
+  F32In tbl = F32In(pc.table_addr);
+  const uint t_off = token * pc.n_dims + (j << 1u);
+  const float c = tbl.data[t_off + 0u];
+  const float s = tbl.data[t_off + 1u];
+  const float x0 = rin.data[j];
+  const float x1 = rin.data[j + pairs];
+  const float r0 = x0 * c - x1 * s;
+  const float r1 = x0 * s + x1 * c;
+
+  const uint64_t dst_row = pc.dst_kv_addr + uint64_t(target) * pc.dst_stride;
+
+  if (pc.kv_fmt == 0u) {
+    F16Out out_h = F16Out(dst_row + uint64_t(head) * uint64_t(pc.head_dim) * 2ul);
+    out_h.data[j] = float16_t(r0);
+    out_h.data[j + pairs] = float16_t(r1);
+    return;
+  }
+
+  // Q8_0 / Q4_0: each Wave32 covers 32 consecutive pairs -> two complete 32-elem blocks.
+  const uint lane = gl_SubgroupInvocationID;
+  const uint blk0 = (head * pc.head_dim + j - lane) >> 5u;
+  const uint blk1 = (head * pc.head_dim + j + pairs - lane) >> 5u;
+
+  if (pc.kv_fmt == 1u) {
+    // Q8_0 (34 bytes per 32-elem block)
+    const float d0 = subgroupMax(abs(r0)) / 127.0;
+    const float id0 = (d0 != 0.0) ? (1.0 / d0) : 0.0;
+    const int q0 = clamp(int(roundEven(r0 * id0)), -127, 127);
+    const uint64_t b0_addr = dst_row + uint64_t(blk0) * 34ul;
+    if (lane == 0u) {
+      F16Out(b0_addr).data[0] = float16_t(d0);
+    }
+    I8Out(b0_addr + 2ul).data[lane] = int8_t(q0);
+
+    const float d1 = subgroupMax(abs(r1)) / 127.0;
+    const float id1 = (d1 != 0.0) ? (1.0 / d1) : 0.0;
+    const int q1 = clamp(int(roundEven(r1 * id1)), -127, 127);
+    const uint64_t b1_addr = dst_row + uint64_t(blk1) * 34ul;
+    if (lane == 0u) {
+      F16Out(b1_addr).data[0] = float16_t(d1);
+    }
+    I8Out(b1_addr + 2ul).data[lane] = int8_t(q1);
+  } else {
+    // Q4_0 (18 bytes per 32-elem block)
+    {
+      const float av = abs(r0);
+      const float amax = subgroupMax(av);
+      const uvec4 mask = subgroupBallot(av == amax);
+      const uint w = subgroupBallotFindLSB(mask);
+      const float mv = subgroupShuffle(r0, w);
+      const float d = mv * (-0.125);
+      const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+      const uint xi = uint(clamp(int(r0 * id + 8.5), 0, 15));
+      const uint hi = subgroupShuffle(xi, lane + 16u);
+      const uint64_t b_addr = dst_row + uint64_t(blk0) * 18ul;
+      if (lane == 0u) {
+        F16Out(b_addr).data[0] = float16_t(d);
+      }
+      if (lane < 16u) {
+        U8Out(b_addr + 2ul).data[lane] = uint8_t(xi | (hi << 4u));
+      }
+    }
+    {
+      const float av = abs(r1);
+      const float amax = subgroupMax(av);
+      const uvec4 mask = subgroupBallot(av == amax);
+      const uint w = subgroupBallotFindLSB(mask);
+      const float mv = subgroupShuffle(r1, w);
+      const float d = mv * (-0.125);
+      const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+      const uint xi = uint(clamp(int(r1 * id + 8.5), 0, 15));
+      const uint hi = subgroupShuffle(xi, lane + 16u);
+      const uint64_t b_addr = dst_row + uint64_t(blk1) * 18ul;
+      if (lane == 0u) {
+        F16Out(b_addr).data[0] = float16_t(d);
+      }
+      if (lane < 16u) {
+        U8Out(b_addr + 2ul).data[lane] = uint8_t(xi | (hi << 4u));
+      }
+    }
+  }
+}

@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Unified vectorized elementwise kernel:
+//   mode == 0: ADD (c[i] = a[i] + b[i % bn])
+//   mode == 1: MUL (c[i] = a[i] * b[i % bn])
+//   mode == 2: GLU SwiGLU F32 (c[i] = silu(a[i]) * b[i])
+//   mode == 3: GLU SwiGLU F16 (c_f16[i] = f16(silu(a[i]) * b[i]))
+// Grid:
+//   When rows > 1 (broadcast row mode): gx = ceil((bn/4)/256) or ceil(bn/256), gy = rows
+//   When rows == 1 (flat mode):         gx = ceil((n/4)/256), gy = 1
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t c_addr;
+  uint64_t a_addr;
+  uint64_t b_addr;
+  uint n;
+  uint bn;
+  uint rows;
+  uint mode;
+} pc;
+
+const float kNegLog2E = -1.4426950408889634;
+
+vec4 silu4(vec4 x) {
+  return x / (vec4(1.0) + exp2(x * kNegLog2E));
+}
+
+float silu1(float x) {
+  return x / (1.0 + exp2(x * kNegLog2E));
+}
+
+void main() {
+  if (pc.rows > 1u) {
+    // Broadcast row mode: b has pc.bn elements, a/c have pc.rows * pc.bn elements.
+    const uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) {
+      return;
+    }
+    const bool vec4_ok = ((pc.bn & 3u) == 0u) && (((pc.a_addr | pc.b_addr | pc.c_addr) & 15ul) == 0ul);
+    if (vec4_ok) {
+      const uint col4 = gl_GlobalInvocationID.x;
+      const uint bn4 = pc.bn >> 2u;
+      if (col4 >= bn4) {
+        return;
+      }
+      const uint idx = row * bn4 + col4;
+      const vec4 va = Vec4Buf(pc.a_addr).data[idx];
+      const vec4 vb = Vec4Buf(pc.b_addr).data[col4];
+      Vec4Buf(pc.c_addr).data[idx] = (pc.mode == 1u) ? (va * vb) : (va + vb);
+    } else {
+      const uint col = gl_GlobalInvocationID.x;
+      if (col >= pc.bn) {
+        return;
+      }
+      const uint idx = row * pc.bn + col;
+      const float va = F32Buf(pc.a_addr).data[idx];
+      const float vb = F32Buf(pc.b_addr).data[col];
+      F32Buf(pc.c_addr).data[idx] = (pc.mode == 1u) ? (va * vb) : (va + vb);
+    }
+    return;
+  }
+
+  const uint gid = gl_GlobalInvocationID.x;
+  const uint base = gid << 2u;
+  if (base >= pc.n) {
+    return;
+  }
+
+  const bool out_f16 = (pc.mode == 3u);
+  const bool vec4_ok =
+      (((pc.a_addr | pc.b_addr) & 15ul) == 0ul) && (out_f16 ? ((pc.c_addr & 7ul) == 0ul) : ((pc.c_addr & 15ul) == 0ul));
+
+  if (vec4_ok && base + 3u < pc.n) {
+    const vec4 va = Vec4Buf(pc.a_addr).data[gid];
+    const vec4 vb = Vec4Buf(pc.b_addr).data[gid];
+    if (pc.mode == 0u) {
+      Vec4Buf(pc.c_addr).data[gid] = va + vb;
+    } else if (pc.mode == 1u) {
+      Vec4Buf(pc.c_addr).data[gid] = va * vb;
+    } else if (pc.mode == 2u) {
+      Vec4Buf(pc.c_addr).data[gid] = silu4(va) * vb;
+    } else {
+      const vec4 r = silu4(va) * vb;
+      F16Vec4Out(pc.c_addr).data[gid] = f16vec4(r);
+    }
+  } else {
+    F32Buf fa = F32Buf(pc.a_addr);
+    F32Buf fb = F32Buf(pc.b_addr);
+    for (uint i = 0u; i < 4u && (base + i) < pc.n; ++i) {
+      const uint idx = base + i;
+      const float va = fa.data[idx];
+      const float vb = fb.data[idx];
+      if (pc.mode == 0u) {
+        F32Buf(pc.c_addr).data[idx] = va + vb;
+      } else if (pc.mode == 1u) {
+        F32Buf(pc.c_addr).data[idx] = va * vb;
+      } else if (pc.mode == 2u) {
+        F32Buf(pc.c_addr).data[idx] = silu1(va) * vb;
+      } else {
+        const float r = silu1(va) * vb;
+        F16Out(pc.c_addr).data[idx] = float16_t(r);
+      }
+    }
+  }
+}

@@ -2,7 +2,7 @@
 #ifndef METAFLUX_LLAMA_TENSOR_H
 #define METAFLUX_LLAMA_TENSOR_H
 #include "ggml-backend.h"
-#include "kfd_driver_bridge.h"
+#include "metaflux_backend_bridge.h"
 #include <stdbool.h>
 #include <stdint.h>
 

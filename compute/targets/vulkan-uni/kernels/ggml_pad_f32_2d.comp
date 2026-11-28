@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// 2D F32 zero-padding kernel: grid = (ceil((dst_ne0/4)/256), dst_ne1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t src_addr;
+  uint64_t src_stride;
+  uint64_t dst_stride;
+  uint dst_ne0;
+  uint dst_ne1;
+  uint src_ne0;
+  uint src_ne1;
+  uint lp0;
+  uint lp1;
+} pc;
+
+void main() {
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.dst_ne1) {
+    return;
+  }
+  const uint gid = gl_GlobalInvocationID.x;
+  const bool in_y = (row >= pc.lp1) && ((row - pc.lp1) < pc.src_ne1);
+  const uint64_t drow_addr = pc.dst_addr + uint64_t(row) * pc.dst_stride;
+
+  if (pc.lp0 == 0u && ((pc.dst_ne0 & 3u) == 0u) && ((pc.src_ne0 & 3u) == 0u) &&
+      (((drow_addr | pc.src_addr | pc.src_stride) & 15ul) == 0ul)) {
+    if (gid >= (pc.dst_ne0 >> 2u)) {
+      return;
+    }
+    if (in_y && gid < (pc.src_ne0 >> 2u)) {
+      const uint64_t srow_addr = pc.src_addr + uint64_t(row - pc.lp1) * pc.src_stride;
+      Vec4Out(drow_addr).data[gid] = Vec4In(srow_addr).data[gid];
+    } else {
+      Vec4Out(drow_addr).data[gid] = vec4(0.0);
+    }
+    return;
+  }
+
+  const uint base = gid << 2u;
+  F32Out drow = F32Out(drow_addr);
+  F32In srow = F32In(in_y ? (pc.src_addr + uint64_t(row - pc.lp1) * pc.src_stride) : pc.src_addr);
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + j;
+    if (col >= pc.dst_ne0) {
+      break;
+    }
+    const bool in_x = (col >= pc.lp0) && ((col - pc.lp0) < pc.src_ne0);
+    drow.data[col] = (in_y && in_x) ? srow.data[col - pc.lp0] : 0.0;
+  }
+}

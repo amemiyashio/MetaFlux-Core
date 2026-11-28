@@ -3,11 +3,9 @@
 
 #include "ggml_metaflux_internal.h"
 
-#include "kfd_driver_bridge.h"
 #include "metaflux_compute.h"
 #include "metaflux_matmul.h"
 #include "metaflux_ops.h"
-#include "metaflux_queue.h"
 #include "metaflux_tensor.h"
 
 #include <stdio.h>

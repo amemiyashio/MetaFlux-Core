@@ -1,0 +1,155 @@
+#define _POSIX_C_SOURCE 200809L
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-alloc.h"
+#include "ggml-quants.h"
+
+#include <dlfcn.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef bool (*decode_fn)(const void *, int8_t *, float *, float *, uint32_t);
+
+static bool check_affine(ggml_backend_t backend, ggml_backend_buffer_type_t buft, void *module,
+                         enum ggml_type type, int m, int n, int k) {
+    struct ggml_init_params params = {
+        .mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2,
+        .no_alloc = true,
+    };
+    struct ggml_context *ctx = ggml_init(params);
+    struct ggml_tensor *w = ggml_new_tensor_2d(ctx, type, k, n);
+    ggml_set_name(w, type == GGML_TYPE_Q6_K ? "output.weight" : "blk.0.attn_q.weight");
+    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+    struct ggml_tensor *o = ggml_mul_mat(ctx, w, a);
+    struct ggml_cgraph *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, o);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer || !ggml_backend_supports_op(backend, o)) {
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        return false;
+    }
+
+    float *row = (float *) malloc((size_t) k * sizeof(float));
+    float *deq = (float *) malloc((size_t) n * (size_t) k * sizeof(float));
+    int8_t *codes = (int8_t *) malloc((size_t) k);
+    float *sc = (float *) malloc((size_t) (k / 16) * sizeof(float));
+    float *off = (float *) malloc((size_t) (k / 16) * sizeof(float));
+    decode_fn decode = (decode_fn) dlsym(
+        module, type == GGML_TYPE_Q6_K ? "mf_decode_affine_q6k" : "mf_decode_affine_q4k");
+    if (!decode || !row || !deq || !codes || !sc || !off) {
+        free(row); free(deq); free(codes); free(sc); free(off);
+        ggml_backend_buffer_free(buffer); ggml_free(ctx);
+        return false;
+    }
+
+    bool ok = true;
+    double roundtrip = 0.0;
+    double worst = 0.0;
+    for (int c = 0; c < n; ++c) {
+        for (int i = 0; i < k; ++i) {
+            row[i] = 0.6f * sinf((float) i * 0.17f + (float) c * 0.31f) +
+                     0.2f * cosf((float) i * 0.03f - (float) c * 0.41f) +
+                     (float) (c % 3 - 1) * 0.07f;
+        }
+        void *dst = (char *) w->data + (size_t) c * w->nb[1];
+        if (type == GGML_TYPE_Q4_K) {
+            quantize_row_q4_K_ref(row, dst, k);
+            dequantize_row_q4_K(dst, deq + (size_t) c * (size_t) k, k);
+        } else {
+            quantize_row_q6_K_ref(row, dst, k);
+            dequantize_row_q6_K(dst, deq + (size_t) c * (size_t) k, k);
+        }
+        ok = decode(dst, codes, sc, off, (uint32_t) k) && ok;
+        for (int i = 0; i < k; ++i) {
+            roundtrip = fmax(roundtrip,
+                             fabs((double) (sc[i / 16] * (float) codes[i] + off[i / 16]) -
+                                  (double) deq[(size_t) c * (size_t) k + (size_t) i]));
+        }
+    }
+
+    for (int r = 0; r < m; ++r) {
+        for (int i = 0; i < k; ++i) {
+            ((float *) a->data)[(size_t) r * (size_t) k + (size_t) i] =
+                0.31f * sinf((float) i * 0.23f + (float) r * 0.71f) +
+                0.11f * cosf((float) i * 0.07f);
+        }
+    }
+
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        for (int r = 0; r < m; ++r) {
+            for (int c = 0; c < n; ++c) {
+                double want = 0.0;
+                for (int i = 0; i < k; ++i) {
+                    want += (double) ((float *) a->data)[(size_t) r * (size_t) k + (size_t) i] *
+                            (double) deq[(size_t) c * (size_t) k + (size_t) i];
+                }
+                double got = (double) ((float *) o->data)[(size_t) r * (size_t) n + (size_t) c];
+                if (!isfinite(got)) ok = false;
+                worst = fmax(worst, fabs(got - want) / fmax(1.0, fabs(want)));
+            }
+        }
+    }
+
+    ok = ok && roundtrip == 0.0 && worst <= 1e-4;
+    printf("{\"type\":\"%s\",\"m\":%d,\"n\":%d,\"k\":%d,\"roundtrip_max\":%.9g,\"worst_error\":%.9g,\"passed\":%s}\n",
+           ggml_type_name(type), m, n, k, roundtrip, worst, ok ? "true" : "false");
+
+    free(row);
+    free(deq);
+    free(codes);
+    free(sc);
+    free(off);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    setenv("MF_METAFLUX_GPU_COMPUTE", "1", 1);
+    setenv("MF_METAFLUX_ASYNC", "0", 1);
+
+    void *module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!module) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    ggml_backend_reg_t (*init)(void) = (ggml_backend_reg_t (*)(void)) dlsym(module, "ggml_backend_init");
+    ggml_backend_reg_t reg = init ? init() : NULL;
+    if (!reg || !ggml_backend_reg_dev_count(reg)) return 1;
+
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
+    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
+    if (!backend) return 1;
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+
+    bool ok = true;
+    const int rows[] = {1, 2, 4, 15, 16, 64, 128};
+    for (int t = 0; t < 2; ++t) {
+        const enum ggml_type qtype = t ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
+        for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+            ok = check_affine(backend, buft, module, qtype, rows[i], 128, 512) && ok;
+        }
+    }
+    /* Split-K and grid tail shapes matching real LM-head / projection geometry. */
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 1, 8320, 256) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 1, 32896, 256) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q4_K, 1, 512, 3584) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 1, 512, 3584) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q4_K, 40, 512, 512) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 40, 512, 512) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 64, 256, 512) && ok;
+    ok = check_affine(backend, buft, module, GGML_TYPE_Q4_K, 64, 256, 512) && ok;
+
+    ggml_backend_free(backend);
+    return ok ? 0 : 1;
+}

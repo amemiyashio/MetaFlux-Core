@@ -227,6 +227,11 @@ option(
   "Build the standalone ggml/llama.cpp backend plugin (libggml-metaflux.so)"
   ${_mf_def_llama}
 )
+option(
+  METAFLUX_BUILD_LLAMA_VULKAN_BACKEND
+  "Build the standalone universal Vulkan ggml/llama.cpp backend plugin (libggml-metaflux-vulkan.so)"
+  OFF
+)
 option(METAFLUX_BUILD_TESTS "Build MetaFlux tests when BUILD_TESTING is enabled" ON)
 option(METAFLUX_BUILD_BENCHMARKS "Build MetaFlux performance benchmarks" OFF)
 

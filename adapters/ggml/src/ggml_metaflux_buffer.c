@@ -3,9 +3,6 @@
 
 #include "ggml_metaflux_internal.h"
 
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
-
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +22,11 @@ static size_t metaflux_buft_alignment(ggml_backend_buffer_type_t buft) {
 
 static size_t metaflux_buft_max_size(ggml_backend_buffer_type_t buft) {
     (void) buft;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    return mf_vk_direct_max_buffer_size();
+#else
     return SIZE_MAX;
+#endif
 }
 
 static size_t metaflux_buft_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
@@ -257,7 +258,15 @@ void metaflux_buffer_copy_set(struct ggml_tensor * tensor, const void * data, si
 void metaflux_buffer_copy_get(const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     (void) mf_queue_flush();
     const uint64_t started = mf_repo_measurement_start();
-    metaflux_parallel_memcpy(data, (const char *) tensor->data + offset, size, true);
+    const void * src = (const char *) tensor->data + offset;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (size >= 65536U && !mf_vk_direct_is_host_cached(src) &&
+        mf_vk_direct_copy_d2h(data, src, size)) {
+        mf_repo_measurement_transfer(started);
+        return;
+    }
+#endif
+    metaflux_parallel_memcpy(data, src, size, true);
     mf_repo_measurement_transfer(started);
 }
 

@@ -18,8 +18,6 @@
 
 #include "metaflux_ops.h"
 
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
 #include "metaflux_tensor.h"
 
 #include <math.h>
@@ -1054,7 +1052,6 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
     }
 
     enum { MF_TK_RING_SLOTS = 16U, MF_TK_SLOT_U64 = 64U * 6U };
-    static _Thread_local uint64_t tk_ring[MF_TK_RING_SLOTS][MF_TK_SLOT_U64] __attribute__((aligned(64)));
     static _Thread_local uint32_t tk_slot;
     static _Thread_local uint64_t tk_last_flush;
     static _Thread_local uint32_t tk_in_flight;
@@ -1068,15 +1065,37 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
         tk_last_flush = mf_queue_flushes();
         tk_in_flight = 0U;
     }
+    const uint32_t slot = tk_slot;
+    const size_t slot_off = (size_t)slot * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
     uint64_t tk_va = 0ULL;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    static _Thread_local uint64_t * tk_ring_ptr;
+    static _Thread_local uint64_t tk_ring_va;
+    static _Thread_local uint64_t tk_ring_gen;
+    const uint64_t cur_gen = mf_vk_direct_generation();
+    if (!cur_gen) return false;
+    if (tk_ring_gen != cur_gen || tk_ring_ptr == NULL) {
+        void * ring_host = NULL;
+        uint64_t ring_va = 0ULL;
+        const size_t ring_bytes = (size_t)MF_TK_RING_SLOTS * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
+        if (mf_vk_direct_alloc_host_cached(ring_bytes, &ring_host, &ring_va) != 0) {
+            return false;
+        }
+        tk_ring_ptr = (uint64_t *)ring_host;
+        tk_ring_va = ring_va;
+        tk_ring_gen = cur_gen;
+    }
+    tk_va = tk_ring_va;
+    memcpy((char *)tk_ring_ptr + slot_off, host_descs, (size_t)count * 6U * sizeof(uint64_t));
+#else
+    static _Thread_local uint64_t tk_ring[MF_TK_RING_SLOTS][MF_TK_SLOT_U64] __attribute__((aligned(64)));
     if (mf_kfd_bridge_register_host_range(tk_ring, sizeof(tk_ring), &tk_va) != 0) {
         return false;
     }
-    const uint32_t slot = tk_slot;
+    memcpy(tk_ring[slot], host_descs, (size_t)count * 6U * sizeof(uint64_t));
+#endif
     tk_slot = (tk_slot + 1U) % MF_TK_RING_SLOTS;
     ++tk_in_flight;
-    const size_t slot_off = (size_t)slot * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
-    memcpy(tk_ring[slot], host_descs, (size_t)count * 6U * sizeof(uint64_t));
 
     mf_compute_top_k_request req = {0};
     req.src = tk_va + (uint64_t)slot_off;

@@ -1,0 +1,56 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused Split-K Reduce + SwiGLU (writes F32 when out_f16 == 0, or packed F16 when out_f16 == 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t p_gate_addr;
+  uint64_t p_up_addr;
+  uint M;
+  uint N;
+  uint split_k;
+  uint out_f16;
+} pc;
+
+const float kNegLog2E = -1.4426950408889634;
+
+void main() {
+  const uint col4 = gl_GlobalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  const uint n4 = pc.N >> 2u;
+  if (col4 >= n4 || row >= pc.M) {
+    return;
+  }
+  Vec4In Pg = Vec4In(pc.p_gate_addr);
+  Vec4In Pu = Vec4In(pc.p_up_addr);
+  vec4 g = vec4(0.0);
+  vec4 u = vec4(0.0);
+  const uint base = row * pc.split_k * n4 + col4;
+  for (uint p = 0u; p < pc.split_k; ++p) {
+    g += Pg.data[base + p * n4];
+    u += Pu.data[base + p * n4];
+  }
+  const vec4 r = (g / (vec4(1.0) + exp2(g * kNegLog2E))) * u;
+  const uint dst_idx = row * n4 + col4;
+  if (pc.out_f16 != 0u) {
+    F16Vec4Out(pc.out_addr).data[dst_idx] = f16vec4(r);
+  } else {
+    Vec4Out(pc.out_addr).data[dst_idx] = r;
+  }
+}

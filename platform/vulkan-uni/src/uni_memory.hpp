@@ -15,6 +15,7 @@ enum class MemoryTier : std::uint32_t {
   RebarUnified = 0U,
   DeviceLocal = 1U,
   ImportedHost = 2U,
+  HostCached = 3U,
 };
 
 struct UniAllocation {
@@ -58,6 +59,9 @@ public:
 
   [[nodiscard]] mf_backend_status_v1 allocate(std::uint64_t byte_count, std::uint64_t alignment,
                                               UniAllocation& out_alloc) noexcept;
+  [[nodiscard]] mf_backend_status_v1 allocate_in_tier(std::uint64_t byte_count,
+                                                      std::uint64_t alignment, MemoryTier tier,
+                                                      UniAllocation& out_alloc) noexcept;
   [[nodiscard]] mf_backend_status_v1 import_host_memory(void* host_ptr, std::uint64_t byte_count,
                                                         UniAllocation& out_alloc) noexcept;
   void free(const UniAllocation& alloc) noexcept;

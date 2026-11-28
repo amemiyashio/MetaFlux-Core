@@ -1,0 +1,122 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// General FlashAttention-2 fallback for arbitrary head_dim (e.g. D=64, D=80, non-GQA, parity tests).
+// 1 Wave32 subgroup (local_size_x = 32) per (head, token): grid = (n_head, n_q, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
+  uint16_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t q_addr;
+  uint64_t k_addr;
+  uint64_t v_addr;
+  uint64_t mask_addr;
+  uint dv;
+  uint n_kv;
+  uint n_head;
+  uint n_head_kv;
+  uint n_q;
+  float scale;
+  uint q_st_t;
+  uint q_st_h;
+  uint kv_st_k;
+  uint kv_st_g;
+  uint mask_st_t;
+  uint out_st_h;
+  uint out_st_t;
+  uint mask_pass;
+} pc;
+
+const float kLog2E = 1.4426950408889634;
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint head = gl_WorkGroupID.x;
+  const uint token = gl_WorkGroupID.y;
+  if (head >= pc.n_head || token >= pc.n_q || pc.dv > 256u) {
+    return;
+  }
+
+  const uint group = pc.n_head / pc.n_head_kv;
+  const uint kv_head = head / group;
+  const bool has_mask = (pc.mask_pass & 1u) != 0u;
+
+  const uint64_t q_row = pc.q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
+                                      uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
+  const uint64_t k_head = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
+  const uint64_t v_head = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
+  const uint64_t mask_row = pc.mask_addr + uint64_t(token) * uint64_t(pc.mask_st_t) * 2ul;
+
+  F32In Q = F32In(q_row);
+  float q_reg[8];
+  float acc[8];
+  const uint elems = (pc.dv + 31u) >> 5u;
+  for (uint e = 0u; e < elems; ++e) {
+    const uint d = e * 32u + lane;
+    q_reg[e] = (d < pc.dv) ? Q.data[d] : 0.0;
+    acc[e] = 0.0;
+  }
+
+  float m_val = -3.402823466e+38;
+  float l_val = 0.0;
+
+  for (uint kv = 0u; kv < pc.n_kv; ++kv) {
+    float mv = 0.0;
+    if (has_mask) {
+      const uint mb = uint(U16In(mask_row).data[kv]);
+      if (mb == 0xFC00u) {
+        continue;
+      }
+      mv = unpackHalf2x16(mb).x;
+    }
+    const uint64_t k_row = k_head + uint64_t(kv) * uint64_t(pc.kv_st_k) * 2ul;
+    const uint64_t v_row = v_head + uint64_t(kv) * uint64_t(pc.kv_st_k) * 2ul;
+    U16In Kh = U16In(k_row);
+    U16In Vh = U16In(v_row);
+
+    float partial = 0.0;
+    for (uint e = 0u; e < elems; ++e) {
+      const uint d = e * 32u + lane;
+      if (d < pc.dv) {
+        partial = fma(q_reg[e], unpackHalf2x16(uint(Kh.data[d])).x, partial);
+      }
+    }
+    const float s = subgroupAdd(partial) * pc.scale + mv;
+    const float m_new = max(m_val, s);
+    const float alpha = (l_val > 0.0) ? exp2((m_val - m_new) * kLog2E) : 0.0;
+    const float p = exp2((s - m_new) * kLog2E);
+    for (uint e = 0u; e < elems; ++e) {
+      const uint d = e * 32u + lane;
+      const float vv = (d < pc.dv) ? unpackHalf2x16(uint(Vh.data[d])).x : 0.0;
+      acc[e] = fma(p, vv, acc[e] * alpha);
+    }
+    m_val = m_new;
+    l_val = l_val * alpha + p;
+  }
+
+  const float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+  const uint64_t o_row = pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) +
+                                        uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
+  F32Out Out = F32Out(o_row);
+  for (uint e = 0u; e < elems; ++e) {
+    const uint d = e * 32u + lane;
+    if (d < pc.dv) {
+      Out.data[d] = acc[e] * inv_l;
+    }
+  }
+}

@@ -49,6 +49,13 @@ public:
                                                      const void* resolve_ctx,
                                                      std::uint64_t* out_timeline) noexcept;
 
+  [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,
+                                                             const void* push_bytes,
+                                                             std::uint32_t push_size,
+                                                             std::uint32_t gx, std::uint32_t gy,
+                                                             std::uint32_t gz,
+                                                             std::uint32_t flags) noexcept;
+
   [[nodiscard]] mf_backend_status_v1 record_buffer_copy(VkBuffer src_buffer, VkDeviceSize src_off,
                                                         VkBuffer dst_buffer, VkDeviceSize dst_off,
                                                         VkDeviceSize bytes,

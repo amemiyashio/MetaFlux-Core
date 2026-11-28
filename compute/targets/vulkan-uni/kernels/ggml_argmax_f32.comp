@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Row-wise F32 argmax (tie-breaks by lowest index): grid = (1, rows, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out {
+  int data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t src_addr;
+  uint64_t src_stride;
+  uint cols;
+  uint rows;
+} pc;
+
+shared float lds_val[256];
+shared uint lds_idx[256];
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || pc.cols == 0u) {
+    return;
+  }
+  const uint64_t row_addr = pc.src_addr + uint64_t(row) * pc.src_stride;
+  F32In rf = F32In(row_addr);
+  float best_val = rf.data[0];
+  uint best_idx = 0u;
+
+  if ((row_addr & 15ul) == 0ul) {
+    const uint cols4 = pc.cols >> 2u;
+    Vec4In p4 = Vec4In(row_addr);
+    for (uint i4 = lid; i4 < cols4; i4 += 256u) {
+      const vec4 v = p4.data[i4];
+      const uint base = i4 << 2u;
+      if (v.x > best_val || (v.x == best_val && base + 0u < best_idx)) { best_val = v.x; best_idx = base + 0u; }
+      if (v.y > best_val || (v.y == best_val && base + 1u < best_idx)) { best_val = v.y; best_idx = base + 1u; }
+      if (v.z > best_val || (v.z == best_val && base + 2u < best_idx)) { best_val = v.z; best_idx = base + 2u; }
+      if (v.w > best_val || (v.w == best_val && base + 3u < best_idx)) { best_val = v.w; best_idx = base + 3u; }
+    }
+    for (uint c = (cols4 << 2u) + lid; c < pc.cols; c += 256u) {
+      const float v = rf.data[c];
+      if (v > best_val || (v == best_val && c < best_idx)) { best_val = v; best_idx = c; }
+    }
+  } else {
+    for (uint c = lid; c < pc.cols; c += 256u) {
+      const float v = rf.data[c];
+      if (v > best_val || (v == best_val && c < best_idx)) { best_val = v; best_idx = c; }
+    }
+  }
+
+  lds_val[lid] = best_val;
+  lds_idx[lid] = best_idx;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      const float ov = lds_val[lid + s];
+      const uint oi = lds_idx[lid + s];
+      if (ov > best_val || (ov == best_val && oi < best_idx)) {
+        best_val = ov;
+        best_idx = oi;
+        lds_val[lid] = best_val;
+        lds_idx[lid] = best_idx;
+      }
+    }
+    barrier();
+  }
+  if (lid == 0u) {
+    I32Out(pc.dst_addr).data[row] = int(best_idx);
+  }
+}

@@ -1,0 +1,3032 @@
+#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
+
+#include "metaflux/backend/api.h"
+#include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
+#include "metaflux/contracts/operator/attention.h"
+#include "metaflux/contracts/operator/compute.h"
+#include "metaflux/platform/vulkan_uni.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <pthread.h>
+#include <shared_mutex>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr std::uint64_t kSyncTimeoutNs = UINT64_C(30000000000);
+constexpr std::size_t kHostCachedThresholdBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxSingleBufferBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kHostImportAlign = 4096ULL;
+
+enum ShaderId : std::uint32_t {
+  SH_CAST_F32_TO_F16 = 0,
+  SH_RMSNORM_F32,
+  SH_ELEMENTWISE_F32,
+  SH_ROPE_TABLE_F32,
+  SH_ROPE_NEOX_F32,
+  SH_ROPE_NEOX_KV,
+  SH_KV_SET_ROWS,
+  SH_GET_ROWS,
+  SH_GEMM_W4A16_COOPMAT64,
+  SH_GEMM_W4A16_COOPMAT64_N64,
+  SH_GEMM_W4A16_COOPMAT16,
+  SH_GEMM_W4A16_COOPMAT16_N64,
+  SH_FFN_W4A16_COOPMAT64_SWIGLU,
+  SH_FFN_W4A16_COOPMAT16_SWIGLU,
+  SH_GEMV_W4A16_M1,
+  SH_GEMV_W4A16_ROWS,
+  SH_SPLIT_K_REDUCE_F4,
+  SH_SPLIT_K_REDUCE_SWIGLU,
+  SH_SPLIT_K_REDUCE_RES_RMSNORM,
+  SH_GEMM_AFFINE_U4_COOPMAT,
+  SH_GEMM_AFFINE_I6B_COOPMAT,
+  SH_GEMV_AFFINE_M1,
+  SH_GEMV_AFFINE,
+  SH_ATTN_MASK_RANGES_F16,
+  SH_FLASH_ATTN_GQA128,
+  SH_FLASH_ATTN_GQA128_COOPMAT,
+  SH_FLASH_ATTN_GENERIC,
+  SH_TOP_K_F32,
+  SH_ARGSORT_F32,
+  SH_ARGMAX_F32,
+  SH_FILL_F32,
+  SH_PAD_F32_2D,
+  SH_GEMM_F32_SMALL,
+  SH_COUNT
+};
+
+struct ShaderSpec {
+  const char* name;
+  std::uint32_t push_bytes;
+};
+
+constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
+    {"ggml_cast_f32_to_f16", 24U},
+    {"ggml_rmsnorm_f32", 60U},
+    {"ggml_elementwise_f32", 40U},
+    {"ggml_rope_table_f32", 40U},
+    {"ggml_rope_neox_f32", 40U},
+    {"ggml_rope_neox_kv", 64U},
+    {"ggml_kv_set_rows", 56U},
+    {"ggml_get_rows", 56U},
+    {"ggml_gemm_w4a16_coopmat64", 56U},
+    {"ggml_gemm_w4a16_coopmat64_n64", 56U},
+    {"ggml_gemm_w4a16_coopmat16", 56U},
+    {"ggml_gemm_w4a16_coopmat16_n64", 56U},
+    {"ggml_ffn_w4a16_coopmat64_swiglu", 64U},
+    {"ggml_ffn_w4a16_coopmat16_swiglu", 64U},
+    {"ggml_gemv_w4a16_m1", 60U},
+    {"ggml_gemv_w4a16_rows", 60U},
+    {"ggml_split_k_reduce_f4", 40U},
+    {"ggml_split_k_reduce_swiglu", 40U},
+    {"ggml_split_k_reduce_res_rmsnorm", 60U},
+    {"ggml_gemm_affine_u4_coopmat", 56U},
+    {"ggml_gemm_affine_i6b_coopmat", 56U},
+    {"ggml_gemv_affine_m1", 60U},
+    {"ggml_gemv_affine", 60U},
+    {"ggml_attn_mask_ranges_f16", 32U},
+    {"ggml_flash_attn_gqa128", 100U},
+    {"ggml_flash_attn_gqa128_coopmat", 100U},
+    {"ggml_flash_attn_generic", 96U},
+    {"ggml_top_k_f32", 88U},
+    {"ggml_argsort_f32", 48U},
+    {"ggml_argmax_f32", 32U},
+    {"ggml_fill_f32", 16U},
+    {"ggml_pad_f32_2d", 56U},
+    {"ggml_gemm_f32_small", 40U},
+}};
+
+// Exact std430 push-constant layouts matching the validated SPIR-V shaders.
+struct alignas(8) PcCastF32ToF16 {
+  std::uint64_t dst, src;
+  std::uint32_t n, pad;
+};
+struct alignas(8) PcRmsNormF32 {
+  std::uint64_t y_addr, res_out_addr, x_addr, res_in_addr, gamma_addr;
+  std::uint32_t rows, hidden;
+  float eps;
+  std::uint32_t flags, pad;
+};
+struct alignas(8) PcElementwiseF32 {
+  std::uint64_t c_addr, a_addr, b_addr;
+  std::uint32_t n, bn, rows, mode;
+};
+struct alignas(8) PcRopeTableF32 {
+  std::uint64_t table_addr, positions_addr;
+  std::uint32_t tokens, dims;
+  float freq_base, freq_scale, attn_factor;
+  std::uint32_t pad;
+};
+struct alignas(8) PcRopeNeoxF32 {
+  std::uint64_t dst_addr, src_addr, table_addr;
+  std::uint32_t n_tokens, n_head, head_dim, n_dims;
+};
+struct alignas(8) PcRopeNeoxKv {
+  std::uint64_t dst_kv_addr, src_addr, table_addr, indices_addr, dst_stride;
+  std::uint32_t n_tokens, n_head, head_dim, n_dims, dst_rows, kv_fmt;
+};
+struct alignas(8) PcKvSetRows {
+  std::uint64_t dst_addr, src_addr, indices_addr, src_stride, dst_stride;
+  std::uint32_t columns, rows, dst_rows, flags;
+};
+struct alignas(8) PcGetRows {
+  std::uint64_t dst_addr, src_addr, indices_addr, src_stride, dst_stride;
+  std::uint32_t columns, rows, src_rows, src_fmt;
+};
+struct alignas(8) PcGemmW4CoopMat {
+  std::uint64_t c_addr, a_addr, b_addr, scales_addr, bias_addr;
+  std::uint32_t M, N, K, split_k;
+};
+struct alignas(8) PcFfnW4CoopMat {
+  std::uint64_t c_f16_addr, a_addr, bg_addr, sg_addr, bu_addr, su_addr;
+  std::uint32_t M, N, K, pad;
+};
+struct alignas(8) PcGemvW4Rows {
+  std::uint64_t out_addr, a_addr, b_addr, scales_addr, bias_addr;
+  std::uint32_t M, N, K, split_k, is_w4;
+};
+struct alignas(8) PcSplitKReduceF4 {
+  std::uint64_t out_addr, partials_addr, bias_addr;
+  std::uint32_t M, N, split_k, pad;
+};
+struct alignas(8) PcSplitKReduceSwiglu {
+  std::uint64_t out_addr, p_gate_addr, p_up_addr;
+  std::uint32_t M, N, split_k, out_f16;
+};
+struct alignas(8) PcSplitKReduceResRmsNorm {
+  std::uint64_t y_out_addr, res_out_addr, partials_addr, res_in_addr, gamma_addr;
+  std::uint32_t M, N, split_k;
+  float eps;
+  std::uint32_t out_f16;
+};
+struct alignas(8) PcGemmAffineCoopMat {
+  std::uint64_t out_addr, a_addr, q_addr, scales_addr, offsets_addr;
+  std::uint32_t M, N, K, split_k;
+};
+struct alignas(8) PcGemvAffine {
+  std::uint64_t out_addr, a_addr, q_addr, scales_addr, offsets_addr;
+  std::uint32_t M, N, K, split_k, mode;
+};
+struct alignas(8) PcAttnMaskRanges {
+  std::uint64_t out_ranges_addr, mask_addr;
+  std::uint32_t n_q, n_kv, mask_st_t, pad;
+};
+struct alignas(8) PcFlashAttnGqa128 {
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, ranges_addr;
+  std::uint32_t n_kv, n_head, n_head_kv, n_q;
+  float scale;
+  std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
+};
+struct alignas(8) PcFlashAttnGeneric {
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr;
+  std::uint32_t dv, n_kv, n_head, n_head_kv, n_q;
+  float scale;
+  std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
+};
+struct alignas(8) PcTopKF32 {
+  std::uint64_t dst_idx_addr, dst_vals_addr, src_addr, bias_vals_addr, bias_idxs_addr;
+  std::uint64_t src_stride, dst_idx_stride, dst_vals_stride;
+  std::uint32_t cols, rows, k, n_bias, flags, pad;
+};
+struct alignas(8) PcArgsortF32 {
+  std::uint64_t dst_idx_addr, src_addr, src_stride, dst_stride;
+  std::uint32_t cols, rows, order, flags;
+};
+struct alignas(8) PcArgmaxF32 {
+  std::uint64_t dst_addr, src_addr, src_stride;
+  std::uint32_t cols, rows;
+};
+struct alignas(8) PcFillF32 {
+  std::uint64_t dst_addr;
+  std::uint32_t n;
+  float value;
+};
+struct alignas(8) PcPadF322D {
+  std::uint64_t dst_addr, src_addr, src_stride, dst_stride;
+  std::uint32_t dst_ne0, dst_ne1, src_ne0, src_ne1, lp0, lp1;
+};
+struct alignas(8) PcGemmF32Small {
+  std::uint64_t c_addr, a_addr, b_addr;
+  std::uint32_t M, N, K, pad;
+};
+
+static_assert(sizeof(PcCastF32ToF16) >= 24U);
+static_assert(sizeof(PcRmsNormF32) >= 60U);
+static_assert(sizeof(PcElementwiseF32) >= 40U);
+static_assert(sizeof(PcRopeTableF32) >= 40U);
+static_assert(sizeof(PcRopeNeoxF32) >= 40U);
+static_assert(sizeof(PcRopeNeoxKv) >= 64U);
+static_assert(sizeof(PcKvSetRows) >= 56U);
+static_assert(sizeof(PcGetRows) >= 56U);
+static_assert(sizeof(PcGemmW4CoopMat) >= 56U);
+static_assert(sizeof(PcFfnW4CoopMat) >= 64U);
+static_assert(sizeof(PcGemvW4Rows) >= 60U);
+static_assert(sizeof(PcSplitKReduceF4) >= 40U);
+static_assert(sizeof(PcSplitKReduceSwiglu) >= 40U);
+static_assert(sizeof(PcSplitKReduceResRmsNorm) >= 60U);
+static_assert(sizeof(PcGemmAffineCoopMat) >= 56U);
+static_assert(sizeof(PcGemvAffine) >= 60U);
+static_assert(sizeof(PcAttnMaskRanges) >= 32U);
+static_assert(sizeof(PcFlashAttnGqa128) >= 100U);
+static_assert(sizeof(PcFlashAttnGeneric) >= 96U);
+static_assert(sizeof(PcTopKF32) >= 88U);
+static_assert(sizeof(PcArgsortF32) >= 48U);
+static_assert(sizeof(PcArgmaxF32) >= 32U);
+static_assert(sizeof(PcFillF32) >= 16U);
+static_assert(sizeof(PcPadF322D) >= 56U);
+static_assert(sizeof(PcGemmF32Small) >= 40U);
+
+struct AllocRecord {
+  std::uintptr_t host_begin = 0U;
+  std::uintptr_t host_end = 0U;
+  std::uint64_t va_begin = 0U;
+  std::uint64_t va_end = 0U;
+  mf_backend_memory_v1 mem = 0U;
+  std::size_t bytes = 0U;
+  bool host_cached = false;
+  bool is_imported = false;
+};
+
+struct MruEntry {
+  std::uintptr_t host_begin = 0U;
+  std::uintptr_t host_end = 0U;
+  std::uint64_t va_begin = 0U;
+  std::uint64_t map_epoch = 0U;
+};
+
+struct VkDirectState {
+  std::mutex init_mu;
+  std::atomic<bool> initialized{false};
+  std::atomic<bool> wedged{false};
+  std::atomic<std::uint64_t> generation{0U};
+  std::atomic<std::uint64_t> map_epoch{1U};
+
+  const mf_backend_api_v1* api = nullptr;
+  const mf_backend_vulkan_uni_ext_v1* uni_ext = nullptr;
+  mf_backend_instance_v1 instance = 0U;
+  mf_backend_context_v1 context = 0U;
+  mf_backend_queue_v1 queue = 0U;
+  mf_backend_vulkan_uni_device_caps_v1 caps{};
+  std::uint32_t cu_count = 12U;
+  bool coopmat_fp16 = false;
+  bool supports_host_import = false;
+
+  std::mutex module_mu;
+  std::array<std::atomic<mf_backend_module_v1>, SH_COUNT> modules{};
+
+  std::shared_mutex alloc_mu;
+  std::vector<AllocRecord> allocs;
+  std::vector<AllocRecord> imported;
+
+  std::mutex d2h_mu;
+  mf_backend_memory_v1 d2h_staging_mem = 0U;
+  void* d2h_staging_ptr = nullptr;
+  std::size_t d2h_staging_cap = 0U;
+
+  std::atomic<std::uint64_t> queued_count{0U};
+  std::atomic<std::uint64_t> flush_count{0U};
+  std::atomic<bool> has_pending{false};
+  std::atomic<std::uint64_t> graph_epoch{0U};
+  std::atomic<std::uint64_t> wait_ns{0U};
+  std::atomic<std::uint64_t> transfer_ns{0U};
+  bool profile_enabled = false;
+  std::array<std::atomic<std::uint64_t>, SH_COUNT> prof_calls{};
+  std::array<std::atomic<std::uint64_t>, SH_COUNT> prof_ns{};
+
+  VkDirectState() {
+    for (auto& m : modules) {
+      m.store(0U, std::memory_order_relaxed);
+    }
+  }
+
+  ~VkDirectState() {
+    if (!initialized.load(std::memory_order_acquire) || api == nullptr || instance == 0U) {
+      return;
+    }
+    if (queue != 0U && api->synchronize_queue != nullptr) {
+      (void)api->synchronize_queue(instance, queue, kSyncTimeoutNs);
+    }
+    if (d2h_staging_mem != 0U && api->free_memory != nullptr) {
+      api->free_memory(instance, d2h_staging_mem);
+      d2h_staging_mem = 0U;
+    }
+    if (api->free_memory != nullptr) {
+      for (const auto& r : imported) {
+        if (r.mem != 0U) {
+          api->free_memory(instance, r.mem);
+        }
+      }
+      for (const auto& r : allocs) {
+        if (r.mem != 0U) {
+          api->free_memory(instance, r.mem);
+        }
+      }
+    }
+    imported.clear();
+    allocs.clear();
+    if (api->unload_module != nullptr) {
+      for (auto& m : modules) {
+        const mf_backend_module_v1 mod = m.exchange(0U, std::memory_order_relaxed);
+        if (mod != 0U) {
+          api->unload_module(instance, mod);
+        }
+      }
+    }
+    if (queue != 0U && api->destroy_queue != nullptr) {
+      api->destroy_queue(instance, queue);
+    }
+    if (context != 0U && api->destroy_context != nullptr) {
+      api->destroy_context(instance, context);
+    }
+    if (api->destroy_instance != nullptr) {
+      api->destroy_instance(instance);
+    }
+    instance = 0U;
+    context = 0U;
+    queue = 0U;
+  }
+};
+
+VkDirectState& state() {
+  static auto* g_state = new VkDirectState();
+  return *g_state;
+}
+
+thread_local bool g_tls_graph_async = false;
+thread_local bool g_tls_graph_final = false;
+thread_local std::array<MruEntry, 4> g_tls_mru{};
+thread_local std::uint32_t g_tls_mru_cursor = 0U;
+
+struct MatmulTlsState {
+  void* a_cpu = nullptr;
+  std::uint64_t a_va = 0U;
+  std::size_t a_cap = 0U;
+  void* a_alt_cpu = nullptr;
+  std::uint64_t a_alt_va = 0U;
+  std::size_t a_alt_cap = 0U;
+  void* partials_cpu = nullptr;
+  std::uint64_t partials_va = 0U;
+  std::size_t partials_cap = 0U;
+
+  std::uint64_t scratch_gen = 0U;
+  std::uint64_t saved_version = 0U;
+  std::uint64_t saved_gen = 0U;
+  std::uint64_t saved_source = 0U;
+  std::uint32_t saved_m = 0U;
+  std::uint32_t saved_k = 0U;
+  bool saved_cast_valid = false;
+  std::uint64_t saved_out_va[4] = {};
+  std::size_t saved_out_bytes[4] = {};
+  std::uint32_t saved_out_count = 0U;
+  std::uint32_t partials_slot = 0U;
+  std::size_t partials_slot_stride = 0U;
+};
+
+thread_local MatmulTlsState g_mm_tls{};
+
+inline std::uint32_t div_ceil(std::uint32_t n, std::uint32_t d) noexcept {
+  return (n + d - 1U) / d;
+}
+
+inline std::uint64_t now_ns() noexcept {
+  using Clock = std::chrono::steady_clock;
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
+          .count());
+}
+
+inline double now_seconds() noexcept {
+  return static_cast<double>(now_ns()) * 1e-9;
+}
+
+inline float f16_bits_to_f32(std::uint16_t bits) noexcept {
+  _Float16 h;
+  std::memcpy(&h, &bits, sizeof(h));
+  return static_cast<float>(h);
+}
+
+inline std::uint16_t f32_to_f16_bits(float v) noexcept {
+  const _Float16 h = static_cast<_Float16>(v);
+  std::uint16_t bits = 0U;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
+
+inline bool w4_scale(const float* values, std::size_t count, float* scale) noexcept {
+  float maximum = 0.0f;
+  for (std::size_t i = 0U; i < count; ++i) {
+    if (!std::isfinite(values[i])) {
+      return false;
+    }
+    maximum = std::fmax(maximum, std::fabs(values[i]));
+  }
+  *scale = (maximum == 0.0f) ? 1.0f : std::fmin(std::fmax(maximum / 7.0f, 6e-8f), 65504.0f);
+  return true;
+}
+
+inline long w4_quantize(float value, float scale) noexcept {
+  return static_cast<long>(std::rintf(std::fmin(std::fmax(value / scale, -8.0f), 7.0f)));
+}
+
+bool ensure_initialized() noexcept {
+  auto& s = state();
+  if (s.initialized.load(std::memory_order_acquire)) {
+    return !s.wedged.load(std::memory_order_acquire);
+  }
+  return mf_vk_direct_init() == 0;
+}
+
+mf_backend_module_v1 get_shader_module(ShaderId id) noexcept {
+  auto& s = state();
+  if (id >= SH_COUNT || !ensure_initialized()) {
+    return 0U;
+  }
+  mf_backend_module_v1 mod = s.modules[id].load(std::memory_order_acquire);
+  if (mod != 0U) {
+    return mod;
+  }
+  std::lock_guard lock(s.module_mu);
+  mod = s.modules[id].load(std::memory_order_relaxed);
+  if (mod != 0U) {
+    return mod;
+  }
+  const auto blob = metaflux::compute::vulkan_uni::find_embedded_kernel(kShaderSpecs[id].name);
+  if (blob.empty()) {
+    std::fprintf(stderr, "MetaFlux Vulkan-Uni: missing embedded kernel '%s'\n",
+                 kShaderSpecs[id].name);
+    return 0U;
+  }
+  const mf_backend_status_v1 st =
+      s.api->load_module(s.instance, 0U, blob.data(), blob.size(), &mod);
+  if (st != MF_BACKEND_SUCCESS || mod == 0U) {
+    std::fprintf(stderr, "MetaFlux Vulkan-Uni: failed to load kernel '%s' (status=%d)\n",
+                 kShaderSpecs[id].name, static_cast<int>(st));
+    return 0U;
+  }
+  s.modules[id].store(mod, std::memory_order_release);
+  return mod;
+}
+
+bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
+                   std::uint32_t gx, std::uint32_t gy, std::uint32_t gz,
+                   bool no_barrier = false, bool is_tail_op = true) noexcept {
+  auto& s = state();
+  if (gx == 0U || gy == 0U || gz == 0U) {
+    return true;
+  }
+  const mf_backend_module_v1 mod = get_shader_module(id);
+  if (mod == 0U) {
+    return false;
+  }
+  const std::uint32_t exact_push = kShaderSpecs[id].push_bytes;
+  if (push_size < exact_push) {
+    return false;
+  }
+  std::uint32_t flags = 0U;
+  if (no_barrier && g_tls_graph_async) {
+    flags |= MF_VULKAN_UNI_DISPATCH_NO_BARRIER;
+  }
+  const bool flush_now = is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
+  if (flush_now) {
+    flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
+    g_tls_graph_final = false;
+  }
+  const bool prof = s.profile_enabled;
+  if (prof) {
+    flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
+  }
+  const std::uint64_t pt0 = prof ? now_ns() : 0U;
+  const mf_backend_status_v1 st =
+      s.uni_ext->submit_raw_bda(s.instance, s.queue, mod, push_bytes, exact_push, gx, gy, gz, flags);
+  if (st != MF_BACKEND_SUCCESS) {
+    s.wedged.store(true, std::memory_order_release);
+    return false;
+  }
+  if (prof) {
+    (void)s.api->synchronize_queue(s.instance, s.queue, kSyncTimeoutNs);
+    s.prof_calls[id].fetch_add(1U, std::memory_order_relaxed);
+    s.prof_ns[id].fetch_add(now_ns() - pt0, std::memory_order_relaxed);
+  }
+  s.queued_count.fetch_add(1U, std::memory_order_relaxed);
+  s.has_pending.store(true, std::memory_order_release);
+  if (is_tail_op && !g_tls_graph_async) {
+    return mf_vk_queue_flush();
+  }
+  return true;
+}
+
+int alloc_internal(std::size_t bytes, bool host_cached, void** out_host,
+                   std::uint64_t* out_va) noexcept {
+  if (bytes == 0U || out_host == nullptr || out_va == nullptr || !ensure_initialized()) {
+    return -1;
+  }
+  auto& s = state();
+  mf_backend_memory_v1 mem = 0U;
+  mf_backend_status_v1 st = MF_BACKEND_UNSUPPORTED;
+  bool actual_cached = false;
+  if (host_cached && s.uni_ext->allocate_host_cached != nullptr) {
+    st = s.uni_ext->allocate_host_cached(s.instance, s.context, bytes, 4096ULL, &mem);
+    if (st == MF_BACKEND_SUCCESS && mem != 0U) {
+      actual_cached = true;
+    }
+  }
+  if (st != MF_BACKEND_SUCCESS || mem == 0U) {
+    st = s.api->allocate_memory(s.instance, s.context, bytes, 4096ULL, &mem);
+    actual_cached = false;
+  }
+  if (st != MF_BACKEND_SUCCESS || mem == 0U) {
+    return -1;
+  }
+  void* mapped = nullptr;
+  std::uint64_t bda = 0U;
+  if (s.uni_ext->get_memory_info(s.instance, mem, &mapped, &bda) != MF_BACKEND_SUCCESS ||
+      mapped == nullptr || bda == 0U) {
+    s.api->free_memory(s.instance, mem);
+    return -1;
+  }
+
+  AllocRecord rec{};
+  rec.host_begin = reinterpret_cast<std::uintptr_t>(mapped);
+  rec.host_end = rec.host_begin + bytes;
+  rec.va_begin = bda;
+  rec.va_end = bda + bytes;
+  rec.mem = mem;
+  rec.bytes = bytes;
+  rec.host_cached = actual_cached;
+  rec.is_imported = false;
+
+  {
+    std::unique_lock lock(s.alloc_mu);
+    const auto it = std::lower_bound(
+        s.allocs.begin(), s.allocs.end(), rec.host_begin,
+        [](const AllocRecord& r, std::uintptr_t addr) { return r.host_begin < addr; });
+    s.allocs.insert(it, rec);
+    s.map_epoch.fetch_add(1U, std::memory_order_release);
+  }
+  *out_host = mapped;
+  *out_va = bda;
+  return 0;
+}
+
+bool ensure_scratch(void** cpu, std::uint64_t* va, std::size_t* cap, std::size_t bytes) noexcept {
+  if (*cpu != nullptr && *cap >= bytes) {
+    return true;
+  }
+  std::size_t alloc_bytes = bytes;
+  constexpr std::size_t kMinScratch = 16ULL * 1024ULL * 1024ULL;
+  if (alloc_bytes < kMinScratch) {
+    alloc_bytes = kMinScratch;
+  }
+  if (*cpu != nullptr) {
+    if (!mf_vk_queue_flush()) {
+      return false;
+    }
+    (void)mf_vk_direct_free(*cpu, *cap);
+    *cpu = nullptr;
+    *va = 0U;
+    *cap = 0U;
+  }
+  if (mf_vk_direct_alloc_host_cached(alloc_bytes, cpu, va) != 0) {
+    return false;
+  }
+  *cap = alloc_bytes;
+  return true;
+}
+
+void bind_matmul_scratch_gen(std::uint64_t gen) noexcept {
+  if (g_mm_tls.scratch_gen == gen) {
+    return;
+  }
+  g_mm_tls = MatmulTlsState{};
+  g_mm_tls.scratch_gen = gen;
+}
+
+std::uint32_t choose_split_k_gemv(std::uint32_t n, std::uint32_t k) noexcept {
+  std::uint32_t split = 1U;
+  if (n < 8192U) {
+    split = 8U;
+  } else if (n < 16384U) {
+    split = 4U;
+  } else if (n < 32768U) {
+    split = 2U;
+  }
+  if (k < 1024U && split > 2U) {
+    split /= 2U;
+  }
+  if (n <= 1024U && k >= 2048U && (k % (16U * 32U)) == 0U && split < 16U) {
+    split = 16U;
+  }
+  const std::uint32_t groups = k / 32U;
+  while (split > 1U && groups < split) {
+    split /= 2U;
+  }
+  return split < 1U ? 1U : split;
+}
+
+std::uint32_t choose_split_k_coopmat(std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                                     std::uint32_t tile_m, std::uint32_t tile_n = 128U) noexcept {
+  const std::uint32_t cu = mf_vk_direct_cu_count();
+  const std::uint32_t wg_x = n / tile_n;
+  const std::uint32_t wg_y = div_ceil(m, tile_m);
+  const std::uint32_t wgs = wg_x * wg_y;
+  std::uint32_t split = 1U;
+  if (wgs < cu * 4U) {
+    const std::uint32_t target_wgs = cu * 6U;
+    split = div_ceil(target_wgs, wgs ? wgs : 1U);
+    if (n <= 1024U && k >= 2048U && split < 8U) {
+      split = 8U;
+    }
+    if (split > 8U) {
+      split = 8U;
+    }
+    if (k < 2048U && split > 2U) {
+      split = 2U;
+    }
+  }
+  const std::uint32_t groups = k / 32U;
+  if (split > groups) {
+    split = groups;
+  }
+  if (split == 0U) {
+    split = 1U;
+  }
+  // Avoid split-K reduction overhead when split_k == 1 is already plenty wide,
+  // except on deep-K narrow-N (Down-proj K >= 8192, N <= 4096) where split_k=2..3
+  // balances tail waves across CUs and keeps the A slice resident in L2.
+  if (wgs >= cu * 4U) {
+    if (k >= 8192U && n <= 4096U && wgs < cu * 6U) {
+      split = 2U;
+    } else {
+      split = 1U;
+    }
+  }
+  return split;
+}
+
+// ---------------------------------------------------------------------------
+// Weight packing (W4 / W8 & Affine I8 / U4 / I6 / I6_BLOCK256)
+// ---------------------------------------------------------------------------
+
+void pack_column_w8(const float* values, std::uint32_t k, std::uint32_t n, std::uint32_t col,
+                    std::uint32_t* packed, std::uint16_t* scales) noexcept {
+  for (std::uint32_t g = 0U; g < k / 32U; ++g) {
+    const std::uint32_t base = g * 32U;
+    float max_abs = 0.0f;
+    for (std::uint32_t i = 0U; i < 32U; ++i) {
+      const float mag = std::fabs(values[base + i]);
+      if (mag > max_abs) {
+        max_abs = mag;
+      }
+    }
+    const float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f;
+    scales[static_cast<std::size_t>(g) * n + col] = f32_to_f16_bits(scale);
+    for (std::uint32_t i = 0U; i < 32U; i += 4U) {
+      std::uint32_t word = 0U;
+      for (std::uint32_t p = 0U; p < 4U; ++p) {
+        long q = std::lroundf(values[base + i + p] / scale);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)))
+                << (8U * p);
+      }
+      packed[static_cast<std::size_t>((base + i) / 4U) * n + col] = word;
+    }
+  }
+}
+
+bool pack_column_w4(const float* values, std::uint32_t k, std::uint32_t n, std::uint32_t col,
+                    std::uint32_t* packed, std::uint16_t* scales) noexcept {
+  for (std::uint32_t g = 0U; g < k / 32U; ++g) {
+    const std::uint32_t base = g * 32U;
+    float scale = 0.0f;
+    if (!w4_scale(values + base, 32U, &scale)) {
+      return false;
+    }
+    const std::uint16_t sc_bits = f32_to_f16_bits(scale);
+    scales[static_cast<std::size_t>(g) * n + col] = sc_bits;
+    const float sc_f16 = f16_bits_to_f32(sc_bits);
+    for (std::uint32_t i = 0U; i < 32U; i += 8U) {
+      std::uint32_t word = 0U;
+      for (std::uint32_t p = 0U; p < 8U; ++p) {
+        const long q = w4_quantize(values[base + i + p], sc_f16);
+        word |= (static_cast<std::uint32_t>(q + 8) & 0x0FU) << (4U * p);
+      }
+      packed[static_cast<std::size_t>((base + i) / 8U) * n + col] = word;
+    }
+  }
+  return true;
+}
+
+struct PackWeightTask {
+  const char* source;
+  std::size_t row_stride;
+  std::uint32_t k, n, col_begin, col_end;
+  bool w4;
+  mf_compute_decode_row decode;
+  std::uint32_t* packed;
+  std::uint16_t* scales;
+  bool ok;
+};
+
+void* pack_weight_worker(void* arg) {
+  auto* t = static_cast<PackWeightTask*>(arg);
+  const std::uint32_t k = t->k, n = t->n;
+  const std::uint32_t groups = k / 32U;
+  const std::uint32_t words_per_col = k / (t->w4 ? 8U : 4U);
+  constexpr std::uint32_t kTileC = 32U;
+  std::vector<float> rows(static_cast<std::size_t>(kTileC) * k);
+  std::vector<std::uint32_t> tile_packed(static_cast<std::size_t>(words_per_col) * kTileC);
+  std::vector<std::uint16_t> tile_scales(static_cast<std::size_t>(groups) * kTileC);
+  bool ok = true;
+  for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileC) {
+    const std::uint32_t cnt = std::min(kTileC, t->col_end - cb);
+    for (std::uint32_t c = 0U; c < cnt; ++c) {
+      t->decode(t->source + static_cast<std::size_t>(cb + c) * t->row_stride,
+                rows.data() + static_cast<std::size_t>(c) * k, k);
+    }
+    if (t->w4) {
+      for (std::uint32_t c = 0U; ok && c < cnt; ++c) {
+        ok = pack_column_w4(rows.data() + static_cast<std::size_t>(c) * k, k, cnt, c,
+                            tile_packed.data(), tile_scales.data());
+      }
+    } else {
+      for (std::uint32_t c = 0U; c < cnt; ++c) {
+        pack_column_w8(rows.data() + static_cast<std::size_t>(c) * k, k, cnt, c,
+                       tile_packed.data(), tile_scales.data());
+      }
+    }
+    if (!ok) {
+      break;
+    }
+    for (std::uint32_t g = 0U; g < groups; ++g) {
+      std::memcpy(t->scales + static_cast<std::size_t>(g) * n + cb,
+                  tile_scales.data() + static_cast<std::size_t>(g) * cnt,
+                  cnt * sizeof(std::uint16_t));
+    }
+    for (std::uint32_t w = 0U; w < words_per_col; ++w) {
+      std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
+                  tile_packed.data() + static_cast<std::size_t>(w) * cnt,
+                  cnt * sizeof(std::uint32_t));
+    }
+  }
+  t->ok = ok;
+  return nullptr;
+}
+
+enum AffinePackKind : std::uint32_t {
+  APACK_I8 = 0,
+  APACK_U4 = 1,
+  APACK_I6 = 2,
+  APACK_I6_BLOCK256 = 3
+};
+
+struct AffinePackTask {
+  AffinePackKind kind;
+  const char* src;
+  std::size_t stride;
+  std::uint32_t k, n, col_begin, col_end;
+  bool offsets;
+  mf_compute_decode_affine_row decode;
+  mf_compute_decode_i6_block256_row decode_b256;
+  std::uint32_t* packed;
+  void* scales;
+  void* offsets_dst;
+  bool ok;
+};
+
+void* affine_pack_worker(void* arg) {
+  auto* t = static_cast<AffinePackTask*>(arg);
+  constexpr std::uint32_t kTileCols = 32U;
+  const std::uint32_t k = t->k, n = t->n;
+  std::vector<std::int8_t> q(k);
+  bool ok = true;
+  if (t->kind == APACK_I6_BLOCK256) {
+    const std::uint32_t groups = k / 16U;
+    const std::uint32_t super_groups = k / 256U;
+    const std::uint32_t words_per_col = groups * 3U;
+    std::vector<std::int8_t> sub_s(groups);
+    std::vector<std::uint16_t> sup_d(super_groups);
+    std::vector<std::uint32_t> tp(static_cast<std::size_t>(words_per_col) * kTileCols);
+    std::vector<std::int8_t> ts(static_cast<std::size_t>(groups) * kTileCols);
+    std::vector<std::uint16_t> td(static_cast<std::size_t>(super_groups) * kTileCols);
+    auto* scales_out = static_cast<std::int8_t*>(t->scales);
+    auto* super_out = static_cast<std::uint16_t*>(t->offsets_dst);
+    for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileCols) {
+      const std::uint32_t cnt = std::min(kTileCols, t->col_end - cb);
+      for (std::uint32_t j = 0U; ok && j < cnt; ++j) {
+        ok = t->decode_b256(t->src + static_cast<std::size_t>(cb + j) * t->stride, q.data(),
+                            sub_s.data(), sup_d.data(), k);
+        if (!ok) break;
+        for (std::uint32_t sg = 0U; sg < super_groups; ++sg) {
+          td[static_cast<std::size_t>(sg) * cnt + j] = sup_d[sg];
+        }
+        for (std::uint32_t g = 0U; ok && g < groups; ++g) {
+          std::uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
+          const std::int8_t* qg = q.data() + static_cast<std::size_t>(g) * 16U;
+          for (unsigned lane = 0U; lane < 16U; ++lane) {
+            const int v = static_cast<int>(qg[lane]) + 32;
+            if (v < 0 || v > 63) {
+              ok = false;
+              break;
+            }
+            const auto u = static_cast<std::uint32_t>(v);
+            if (lane < 8U) {
+              w0 |= (u & 15U) << (4U * lane);
+            } else {
+              w1 |= (u & 15U) << (4U * (lane - 8U));
+            }
+            w2 |= ((u >> 4U) & 3U) << (2U * lane);
+          }
+          if (!ok) break;
+          tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
+          tp[static_cast<std::size_t>(g * 3U + 1U) * cnt + j] = w1;
+          tp[static_cast<std::size_t>(g * 3U + 2U) * cnt + j] = w2;
+          ts[static_cast<std::size_t>(g) * cnt + j] = sub_s[g];
+        }
+      }
+      if (!ok) break;
+      for (std::uint32_t sg = 0U; sg < super_groups; ++sg) {
+        std::memcpy(super_out + static_cast<std::size_t>(sg) * n + cb,
+                    td.data() + static_cast<std::size_t>(sg) * cnt, cnt * sizeof(std::uint16_t));
+      }
+      for (std::uint32_t g = 0U; g < groups; ++g) {
+        std::memcpy(scales_out + static_cast<std::size_t>(g) * n + cb,
+                    ts.data() + static_cast<std::size_t>(g) * cnt, cnt);
+      }
+      for (std::uint32_t w = 0U; w < words_per_col; ++w) {
+        std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
+                    tp.data() + static_cast<std::size_t>(w) * cnt, cnt * sizeof(std::uint32_t));
+      }
+    }
+  } else {
+    const std::uint32_t dec_groups = k / 16U;
+    const std::uint32_t out_groups = (t->kind == APACK_U4) ? (k / 32U) : dec_groups;
+    const std::uint32_t words_per_col =
+        (t->kind == APACK_I8) ? (k / 4U) : ((t->kind == APACK_U4) ? (k / 8U) : (dec_groups * 3U));
+    std::vector<float> sc(dec_groups);
+    std::vector<float> off(dec_groups, 0.0f);
+    std::vector<std::uint32_t> tp(static_cast<std::size_t>(words_per_col) * kTileCols);
+    std::vector<float> ts(static_cast<std::size_t>(out_groups) * kTileCols);
+    std::vector<float> to(t->offsets ? static_cast<std::size_t>(out_groups) * kTileCols : 0U);
+    auto* scales_out = static_cast<float*>(t->scales);
+    auto* offsets_out = static_cast<float*>(t->offsets_dst);
+    for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileCols) {
+      const std::uint32_t cnt = std::min(kTileCols, t->col_end - cb);
+      for (std::uint32_t j = 0U; ok && j < cnt; ++j) {
+        ok = t->decode(t->src + static_cast<std::size_t>(cb + j) * t->stride, q.data(), sc.data(),
+                       off.data(), k);
+        if (!ok) break;
+        if (t->kind == APACK_I8) {
+          for (std::uint32_t i = 0U; i < k; i += 4U) {
+            std::uint32_t word = 0U;
+            for (unsigned lane = 0U; lane < 4U; ++lane) {
+              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane]))
+                      << (8U * lane);
+            }
+            tp[static_cast<std::size_t>(i / 4U) * cnt + j] = word;
+          }
+          for (std::uint32_t g = 0U; g < out_groups; ++g) {
+            ts[static_cast<std::size_t>(g) * cnt + j] = sc[g];
+            if (t->offsets) to[static_cast<std::size_t>(g) * cnt + j] = off[g];
+          }
+        } else if (t->kind == APACK_U4) {
+          for (std::uint32_t i = 0U; i < k; i += 8U) {
+            std::uint32_t word = 0U;
+            for (unsigned lane = 0U; lane < 8U; ++lane) {
+              if (q[i + lane] < 0 || q[i + lane] > 15) {
+                ok = false;
+                break;
+              }
+              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane]))
+                      << (4U * lane);
+            }
+            if (!ok) break;
+            tp[static_cast<std::size_t>(i / 8U) * cnt + j] = word;
+          }
+          for (std::uint32_t g = 0U; ok && g < out_groups; ++g) {
+            if (sc[g * 2U] != sc[g * 2U + 1U] ||
+                (t->offsets && off[g * 2U] != off[g * 2U + 1U])) {
+              ok = false;
+              break;
+            }
+            ts[static_cast<std::size_t>(g) * cnt + j] = sc[g * 2U];
+            if (t->offsets) to[static_cast<std::size_t>(g) * cnt + j] = off[g * 2U];
+          }
+        } else {
+          for (std::uint32_t g = 0U; ok && g < dec_groups; ++g) {
+            std::uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
+            for (unsigned lane = 0U; lane < 16U; ++lane) {
+              const int v = static_cast<int>(q[g * 16U + lane]) + 32;
+              if (v < 0 || v > 63) {
+                ok = false;
+                break;
+              }
+              const auto u = static_cast<std::uint32_t>(v);
+              if (lane < 8U) {
+                w0 |= (u & 15U) << (4U * lane);
+              } else {
+                w1 |= (u & 15U) << (4U * (lane - 8U));
+              }
+              w2 |= ((u >> 4U) & 3U) << (2U * lane);
+            }
+            if (!ok) break;
+            tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
+            tp[static_cast<std::size_t>(g * 3U + 1U) * cnt + j] = w1;
+            tp[static_cast<std::size_t>(g * 3U + 2U) * cnt + j] = w2;
+            ts[static_cast<std::size_t>(g) * cnt + j] = sc[g];
+          }
+        }
+      }
+      if (!ok) break;
+      for (std::uint32_t g = 0U; g < out_groups; ++g) {
+        std::memcpy(scales_out + static_cast<std::size_t>(g) * n + cb,
+                    ts.data() + static_cast<std::size_t>(g) * cnt, cnt * sizeof(float));
+        if (t->offsets) {
+          std::memcpy(offsets_out + static_cast<std::size_t>(g) * n + cb,
+                      to.data() + static_cast<std::size_t>(g) * cnt, cnt * sizeof(float));
+        }
+      }
+      for (std::uint32_t w = 0U; w < words_per_col; ++w) {
+        std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
+                    tp.data() + static_cast<std::size_t>(w) * cnt, cnt * sizeof(std::uint32_t));
+      }
+    }
+  }
+  t->ok = ok;
+  return nullptr;
+}
+
+bool run_affine_pack(AffinePackKind kind, const void* src, std::size_t stride, std::uint32_t k,
+                     std::uint32_t n, bool offsets, mf_compute_decode_affine_row decode,
+                     mf_compute_decode_i6_block256_row decode_b256,
+                     mf_compute_affine_weight* w) {
+  constexpr std::uint32_t kMaxThreads = 8U;
+  std::uint32_t n_threads = (n >= 512U && k >= 256U) ? kMaxThreads : 1U;
+  const std::uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
+  if (cols_per == 0U) {
+    n_threads = 1U;
+  }
+  std::array<AffinePackTask, kMaxThreads> tasks{};
+  std::array<pthread_t, kMaxThreads> tids{};
+  std::uint32_t active = 0U;
+  for (std::uint32_t ti = 0U; ti < n_threads; ++ti) {
+    const std::uint32_t cb = ti * cols_per;
+    if (cb >= n) break;
+    const std::uint32_t ce = (ti + 1U == n_threads || cb + cols_per > n) ? n : (cb + cols_per);
+    tasks[active] = AffinePackTask{
+        kind, static_cast<const char*>(src), stride, k, n, cb, ce, offsets, decode, decode_b256,
+        static_cast<std::uint32_t*>(w->packed_host), w->scales_host, w->offsets_host, false};
+    ++active;
+  }
+  if (active <= 1U) {
+    affine_pack_worker(&tasks[0]);
+  } else {
+    std::uint32_t spawned = 0U;
+    for (std::uint32_t ti = 1U; ti < active; ++ti) {
+      if (pthread_create(&tids[ti], nullptr, affine_pack_worker, &tasks[ti]) == 0) {
+        ++spawned;
+      } else {
+        affine_pack_worker(&tasks[ti]);
+        tids[ti] = pthread_t{};
+      }
+    }
+    affine_pack_worker(&tasks[0]);
+    for (std::uint32_t ti = 1U; ti < active; ++ti) {
+      if (spawned && tids[ti]) {
+        pthread_join(tids[ti], nullptr);
+      }
+    }
+  }
+  for (std::uint32_t ti = 0U; ti < active; ++ti) {
+    if (!tasks[ti].ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Operator dispatch implementations
+// ---------------------------------------------------------------------------
+
+bool dispatch_norm(const mf_compute_norm_request* req, std::uint64_t y_f16,
+                   std::uint64_t res_in, std::uint64_t res_out) noexcept {
+  if (!req || !req->rows || !req->hidden || !req->x || (!y_f16 && !req->y) ||
+      !std::isfinite(req->eps) || req->eps < 0.0f) {
+    return false;
+  }
+  const bool has_res = (res_in != 0U && res_out != 0U);
+  const bool out_f16 = (y_f16 != 0U);
+  PcRmsNormF32 pc{};
+  pc.y_addr = out_f16 ? y_f16 : req->y;
+  pc.res_out_addr = res_out;
+  pc.x_addr = req->x;
+  pc.res_in_addr = res_in;
+  pc.gamma_addr = req->gamma;
+  pc.rows = req->rows;
+  pc.hidden = req->hidden;
+  pc.eps = req->eps;
+  pc.flags = (has_res ? 1U : 0U) | (out_f16 ? 2U : 0U);
+  return submit_shader(SH_RMSNORM_F32, &pc, sizeof(pc), req->rows, 1U, 1U);
+}
+
+bool dispatch_binary(mf_compute_binary_kind kind, const mf_compute_binary_request* req,
+                     std::uint64_t c_f16) noexcept {
+  if (!req || !req->n || !req->a || !req->b || (!c_f16 && !req->c)) {
+    return false;
+  }
+  PcElementwiseF32 pc{};
+  pc.c_addr = c_f16 ? c_f16 : req->c;
+  pc.a_addr = req->a;
+  pc.b_addr = req->b;
+  pc.n = req->n;
+  if (c_f16 != 0U) {
+    pc.bn = req->n;
+    pc.rows = 1U;
+    pc.mode = 3U;
+    const std::uint32_t gx = div_ceil(div_ceil(req->n, 4U), 256U);
+    return submit_shader(SH_ELEMENTWISE_F32, &pc, sizeof(pc), gx, 1U, 1U);
+  }
+  if (req->b_elements != 0U && req->b_elements != req->n) {
+    if (req->b_elements > req->n || (req->n % req->b_elements) != 0U ||
+        (kind != MF_COMPUTE_ADD_F32 && kind != MF_COMPUTE_MUL_F32)) {
+      return false;
+    }
+    const std::uint32_t bn = req->b_elements;
+    const std::uint32_t rows = req->n / bn;
+    const bool vec4_ok = ((bn & 3U) == 0U) && (((req->a | req->b | req->c) & 15ULL) == 0ULL);
+    pc.bn = bn;
+    pc.rows = rows;
+    pc.mode = (kind == MF_COMPUTE_MUL_F32) ? 1U : 0U;
+    const std::uint32_t gx = vec4_ok ? div_ceil(bn >> 2U, 256U) : div_ceil(bn, 256U);
+    return submit_shader(SH_ELEMENTWISE_F32, &pc, sizeof(pc), gx, rows, 1U);
+  }
+  pc.bn = req->n;
+  pc.rows = 1U;
+  pc.mode = (kind == MF_COMPUTE_ADD_F32) ? 0U : ((kind == MF_COMPUTE_MUL_F32) ? 1U : 2U);
+  const std::uint32_t gx = div_ceil(div_ceil(req->n, 4U), 256U);
+  return submit_shader(SH_ELEMENTWISE_F32, &pc, sizeof(pc), gx, 1U, 1U);
+}
+
+// RoPE table cache (TLS)
+struct RopeTlsState {
+  std::uint64_t saved_version = 0U;
+  mf_compute_rope_request saved{};
+  float* table_cpu = nullptr;
+  std::uint64_t table_va = 0U;
+  std::size_t table_cap = 0U;
+  std::uint64_t table_gen = 0U;
+};
+thread_local RopeTlsState g_rope_tls{};
+
+bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t version,
+                        bool* out_reused) noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  if (g_rope_tls.table_gen != gen) {
+    g_rope_tls = RopeTlsState{};
+    g_rope_tls.table_gen = gen;
+  }
+  const std::size_t needed =
+      static_cast<std::size_t>(req->n_tokens) * req->n_dims * sizeof(float);
+  if (!g_rope_tls.table_cpu || g_rope_tls.table_cap < needed) {
+    g_rope_tls.saved_version = 0U;
+    if (g_rope_tls.table_cpu) {
+      if (!mf_vk_queue_flush()) return false;
+      (void)mf_vk_direct_free(g_rope_tls.table_cpu, g_rope_tls.table_cap);
+      g_rope_tls.table_cpu = nullptr;
+      g_rope_tls.table_cap = 0U;
+    }
+    const std::size_t bytes = std::max(needed, static_cast<std::size_t>(512U * 128U * sizeof(float)));
+    void* host = nullptr;
+    std::uint64_t va = 0U;
+    if (mf_vk_direct_alloc_host_cached(bytes, &host, &va) != 0) return false;
+    g_rope_tls.table_cpu = static_cast<float*>(host);
+    g_rope_tls.table_va = va;
+    g_rope_tls.table_cap = bytes;
+  }
+  const std::uint32_t pairs = req->n_dims / 2U;
+  const bool reuse =
+      version != 0U && version == g_rope_tls.saved_version && req->positions_va != 0U &&
+      req->positions_va == g_rope_tls.saved.positions_va &&
+      req->n_tokens == g_rope_tls.saved.n_tokens && req->n_dims == g_rope_tls.saved.n_dims &&
+      std::memcmp(&req->freq_base, &g_rope_tls.saved.freq_base, sizeof(float)) == 0 &&
+      std::memcmp(&req->freq_scale, &g_rope_tls.saved.freq_scale, sizeof(float)) == 0 &&
+      std::memcmp(&req->attn_factor, &g_rope_tls.saved.attn_factor, sizeof(float)) == 0;
+  if (!reuse) {
+    g_rope_tls.saved_version = 0U;
+  }
+  if (!reuse && req->positions_va != 0U) {
+    PcRopeTableF32 pc{};
+    pc.table_addr = g_rope_tls.table_va;
+    pc.positions_addr = req->positions_va;
+    pc.tokens = req->n_tokens;
+    pc.dims = req->n_dims;
+    pc.freq_base = req->freq_base;
+    pc.freq_scale = req->freq_scale;
+    pc.attn_factor = req->attn_factor;
+    if (!submit_shader(SH_ROPE_TABLE_F32, &pc, sizeof(pc), div_ceil(pairs, 64U), req->n_tokens, 1U,
+                       false, false)) {
+      return false;
+    }
+    if (version != 0U) {
+      g_rope_tls.saved = *req;
+      g_rope_tls.saved_version = version;
+    }
+  } else if (!reuse) {
+    if (!mf_vk_queue_flush()) return false;
+    const float theta_scale = std::pow(req->freq_base, -2.0f / static_cast<float>(req->n_dims));
+    for (std::uint32_t token = 0U; token < req->n_tokens; ++token) {
+      float theta = static_cast<float>(req->positions[token]);
+      for (std::uint32_t j = 0U; j < pairs; ++j) {
+        const float ti = req->freq_scale * theta;
+        g_rope_tls.table_cpu[static_cast<std::size_t>(token) * req->n_dims + 2U * j] =
+            std::cos(ti) * req->attn_factor;
+        g_rope_tls.table_cpu[static_cast<std::size_t>(token) * req->n_dims + 2U * j + 1U] =
+            std::sin(ti) * req->attn_factor;
+        theta *= theta_scale;
+      }
+    }
+  }
+  if (out_reused) *out_reused = reuse;
+  return true;
+}
+
+bool dispatch_rope(const mf_compute_rope_request* req, std::uint64_t version) noexcept {
+  if (!req || !req->dst || !req->src || !req->positions || !req->rows || !req->n_dims ||
+      (req->n_dims & 1U) != 0U || !req->n_tokens || !req->head_dim || req->n_dims > req->head_dim ||
+      !req->n_head || req->rows != req->n_tokens * req->n_head ||
+      !std::isfinite(req->freq_base) || req->freq_base <= 0.0f ||
+      !std::isfinite(req->freq_scale) || !std::isfinite(req->attn_factor)) {
+    return false;
+  }
+  if (!rope_prepare_table(req, version, nullptr)) {
+    return false;
+  }
+  const std::uint32_t pairs = req->n_dims / 2U;
+  PcRopeNeoxF32 pc{};
+  pc.dst_addr = req->dst;
+  pc.src_addr = req->src;
+  pc.table_addr = g_rope_tls.table_va;
+  pc.n_tokens = req->n_tokens;
+  pc.n_head = req->n_head;
+  pc.head_dim = req->head_dim;
+  pc.n_dims = req->n_dims;
+  const bool ok = submit_shader(SH_ROPE_NEOX_F32, &pc, sizeof(pc), div_ceil(pairs, 64U),
+                                req->n_head, req->n_tokens);
+  if (!ok) {
+    g_rope_tls.saved_version = 0U;
+  }
+  return ok;
+}
+
+bool dispatch_rope_kv(const mf_compute_rope_kv_request* req) noexcept {
+  if (!req || !req->kv_dst || !req->kv_indices || !req->kv_dst_rows) return false;
+  const mf_compute_rope_request* r = &req->rope;
+  const bool kv_q8 = (req->flags & 2U) != 0U;
+  const bool kv_q4 = (req->flags & 4U) != 0U;
+  const bool kv_quant = kv_q8 || kv_q4;
+  if (kv_q8 && kv_q4) return false;
+  if (!r->src || !r->positions || !r->rows || !r->n_dims || (r->n_dims & 1U) != 0U ||
+      (kv_quant && (r->n_dims % 64U) != 0U) || !r->n_tokens || !r->head_dim ||
+      r->n_dims != r->head_dim || !r->n_head || r->rows != r->n_tokens * r->n_head ||
+      !std::isfinite(r->freq_base) || r->freq_base <= 0.0f ||
+      !std::isfinite(r->freq_scale) || !std::isfinite(r->attn_factor)) {
+    return false;
+  }
+  bool reused = false;
+  if (!rope_prepare_table(r, req->input_version, &reused)) return false;
+  const std::uint32_t pairs = r->n_dims / 2U;
+  const bool no_barrier = reused && ((req->flags & 1U) != 0U);
+  PcRopeNeoxKv pc{};
+  pc.dst_kv_addr = req->kv_dst;
+  pc.src_addr = r->src;
+  pc.table_addr = g_rope_tls.table_va;
+  pc.indices_addr = req->kv_indices;
+  pc.dst_stride = req->kv_dst_stride;
+  pc.n_tokens = r->n_tokens;
+  pc.n_head = r->n_head;
+  pc.head_dim = r->head_dim;
+  pc.n_dims = r->n_dims;
+  pc.dst_rows = req->kv_dst_rows;
+  pc.kv_fmt = kv_q4 ? 2U : (kv_q8 ? 1U : 0U);
+  const bool ok = submit_shader(SH_ROPE_NEOX_KV, &pc, sizeof(pc), div_ceil(pairs, 64U),
+                                r->n_head, r->n_tokens, no_barrier, true);
+  if (!ok) {
+    g_rope_tls.saved_version = 0U;
+  }
+  return ok;
+}
+
+bool dispatch_kv_rows(const mf_compute_kv_rows_request* r) noexcept {
+  if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows || !r->dst_rows ||
+      r->rows > (UINT32_MAX - 255U) / r->columns ||
+      r->src_stride < static_cast<std::uint64_t>(r->columns) * 4ULL) {
+    return false;
+  }
+  const bool kv_q8 = (r->pad & 2U) != 0U;
+  const bool kv_q4 = (r->pad & 4U) != 0U;
+  const bool dst_f32 = (r->pad & 8U) != 0U;
+  const bool idx_i32 = (r->pad & 16U) != 0U;
+  const bool kv_quant = kv_q8 || kv_q4;
+  if ((kv_q8 && kv_q4) || (dst_f32 && kv_quant) || (!dst_f32 && idx_i32)) return false;
+  if (kv_quant && (r->columns & 31U) != 0U) return false;
+
+  std::uint32_t gx = 1U;
+  if (dst_f32) {
+    gx = div_ceil(r->columns, 256U);
+  } else if (kv_quant) {
+    const std::uint32_t blocks = r->columns >> 5U;
+    gx = div_ceil(blocks, 8U);
+  } else {
+    const bool all_v4 = ((r->columns & 3U) == 0U) && (((r->src | r->src_stride) & 15ULL) == 0ULL) &&
+                        (((r->dst | r->dst_stride) & 7ULL) == 0ULL);
+    gx = all_v4 ? div_ceil(r->columns >> 2U, 256U) : div_ceil(r->columns, 256U);
+  }
+  PcKvSetRows pc{};
+  pc.dst_addr = r->dst;
+  pc.src_addr = r->src;
+  pc.indices_addr = r->indices;
+  pc.src_stride = r->src_stride;
+  pc.dst_stride = r->dst_stride;
+  pc.columns = r->columns;
+  pc.rows = r->rows;
+  pc.dst_rows = r->dst_rows;
+  pc.flags = r->pad;
+  const bool no_barrier = (r->pad & 1U) != 0U;
+  return submit_shader(SH_KV_SET_ROWS, &pc, sizeof(pc), gx, r->rows, 1U, no_barrier, true);
+}
+
+bool dispatch_get_rows(const mf_compute_get_rows_request* r) noexcept {
+  if (!r || !r->dst || !r->src || !r->indices || !r->columns || !r->rows || !r->src_rows ||
+      r->rows > (UINT32_MAX - 255U) / r->columns ||
+      r->dst_stride < static_cast<std::uint64_t>(r->columns) * 4ULL) {
+    return false;
+  }
+  const std::uint32_t src_fmt = (r->flags >> 1U) & 7U;
+  if (src_fmt > 5U) return false;
+  if ((src_fmt == 2U || src_fmt == 3U) && (r->columns & 31U) != 0U) return false;
+  if ((src_fmt == 4U || src_fmt == 5U) && (r->columns & 255U) != 0U) return false;
+  PcGetRows pc{};
+  pc.dst_addr = r->dst;
+  pc.src_addr = r->src;
+  pc.indices_addr = r->indices;
+  pc.src_stride = r->src_stride;
+  pc.dst_stride = r->dst_stride;
+  pc.columns = r->columns;
+  pc.rows = r->rows;
+  pc.src_rows = r->src_rows;
+  pc.src_fmt = src_fmt;
+  const bool no_barrier = (r->flags & 1U) != 0U;
+  return submit_shader(SH_GET_ROWS, &pc, sizeof(pc), div_ceil(r->columns, 256U), r->rows, 1U,
+                       no_barrier, true);
+}
+
+// Attention mask-range & prefill detector caches (TLS)
+bool attn_mask_prefers_prefill_coopmat(const mf_compute_attention_request* req) noexcept {
+  if ((req->mask_pass & 1U) == 0U || req->mask == 0U || req->n_q < 2U || req->n_kv < 64U) {
+    return true;
+  }
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return true;
+  static thread_local std::uint64_t mp_gen = 0U, mp_epoch = 0U, mp_mask = 0U;
+  static thread_local std::uint32_t mp_nq = 0U, mp_nkv = 0U, mp_st = 0U;
+  static thread_local bool mp_valid = false, mp_result = true;
+  const std::uint64_t epoch =
+      mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
+  if (g_tls_graph_async && mp_valid && mp_gen == gen && mp_epoch == epoch && mp_mask == req->mask &&
+      mp_nq == req->n_q && mp_nkv == req->n_kv && mp_st == req->mask_st_t) {
+    return mp_result;
+  }
+  const std::size_t mask_bytes =
+      static_cast<std::size_t>(req->n_q) * req->mask_st_t * sizeof(std::uint16_t);
+  void* mask_host = nullptr;
+  if (mf_vk_direct_resolve_host(gen, req->mask, mask_bytes, &mask_host) != 0 || !mask_host) {
+    return true;
+  }
+  const auto* m = static_cast<const std::uint16_t*>(mask_host);
+  const std::uint32_t step = (req->n_kv >= 1024U) ? 8U : 1U;
+  std::uint32_t pairs_checked = 0U, pairs_disjoint = 0U;
+  const std::uint32_t bases[2] = {0U, 16U};
+  for (std::uint32_t bi = 0U; bi < 2U; ++bi) {
+    const std::uint32_t r0 = bases[bi];
+    if (r0 + 1U >= req->n_q) break;
+    const std::uint16_t* p0 = m + static_cast<std::size_t>(r0) * req->mask_st_t;
+    const std::uint16_t* p1 = m + static_cast<std::size_t>(r0 + 1U) * req->mask_st_t;
+    std::uint32_t a0 = 0U, a1 = 0U, both = 0U;
+    for (std::uint32_t c = 0U; c < req->n_kv; c += step) {
+      const bool v0 = (p0[c] != 0xFC00U);
+      const bool v1 = (p1[c] != 0xFC00U);
+      a0 += v0 ? 1U : 0U;
+      a1 += v1 ? 1U : 0U;
+      both += (v0 && v1) ? 1U : 0U;
+    }
+    const std::uint32_t min_a = std::min(a0, a1);
+    if (min_a > 0U) {
+      ++pairs_checked;
+      if (both * 2U < min_a) ++pairs_disjoint;
+    }
+  }
+  const bool pref = !(pairs_checked > 0U && pairs_disjoint == pairs_checked);
+  mp_gen = gen;
+  mp_epoch = epoch;
+  mp_mask = req->mask;
+  mp_nq = req->n_q;
+  mp_nkv = req->n_kv;
+  mp_st = req->mask_st_t;
+  mp_result = pref;
+  mp_valid = g_tls_graph_async;
+  return pref;
+}
+
+bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t* out_va) noexcept {
+  *out_va = 0U;
+  if ((req->mask_pass & 1U) == 0U || req->mask == 0U || req->n_kv < 128U) {
+    return true;
+  }
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  static thread_local void* mr_cpu = nullptr;
+  static thread_local std::uint64_t mr_va = 0U;
+  static thread_local std::size_t mr_cap = 0U;
+  static thread_local std::uint64_t mr_gen = 0U;
+  static thread_local std::uint64_t mr_epoch = 0U;
+  static thread_local std::uint64_t mr_mask = 0U;
+  static thread_local std::uint32_t mr_nq = 0U, mr_nkv = 0U, mr_st = 0U;
+  static thread_local bool mr_valid = false;
+  if (mr_gen != gen) {
+    mr_cpu = nullptr;
+    mr_va = 0U;
+    mr_cap = 0U;
+    mr_gen = gen;
+    mr_valid = false;
+  }
+  const std::size_t needed = static_cast<std::size_t>(req->n_q) * 2U * sizeof(std::uint32_t);
+  if (!mr_cpu || mr_cap < needed) {
+    mr_valid = false;
+    if (mr_cpu) {
+      if (!mf_vk_queue_flush()) return false;
+      (void)mf_vk_direct_free(mr_cpu, mr_cap);
+      mr_cpu = nullptr;
+      mr_cap = 0U;
+    }
+    const std::size_t bytes = std::max(needed, static_cast<std::size_t>(4096U));
+    if (mf_vk_direct_alloc_host_cached(bytes, &mr_cpu, &mr_va) != 0) return false;
+    mr_cap = bytes;
+  }
+  const std::uint64_t epoch =
+      mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
+  const bool hit = g_tls_graph_async && mr_valid && mr_epoch == epoch && mr_mask == req->mask &&
+                   mr_nq == req->n_q && mr_nkv == req->n_kv && mr_st == req->mask_st_t;
+  if (!hit) {
+    PcAttnMaskRanges pc{};
+    pc.out_ranges_addr = mr_va;
+    pc.mask_addr = req->mask;
+    pc.n_q = req->n_q;
+    pc.n_kv = req->n_kv;
+    pc.mask_st_t = req->mask_st_t;
+    if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, 1U, false, false)) {
+      return false;
+    }
+    mr_epoch = epoch;
+    mr_mask = req->mask;
+    mr_nq = req->n_q;
+    mr_nkv = req->n_kv;
+    mr_st = req->mask_st_t;
+    mr_valid = g_tls_graph_async;
+  }
+  *out_va = mr_va;
+  return true;
+}
+
+bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
+  if (!req || !req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
+      !req->n_head_kv || !req->n_q || !req->n_kv || !std::isfinite(req->scale)) {
+    return false;
+  }
+  const bool out_f16 = (req->mask_pass & 2U) != 0U;
+  const bool kv_q8 = (req->mask_pass & 4U) != 0U;
+  const bool kv_q4 = (req->mask_pass & 8U) != 0U;
+  const bool kv_quant = kv_q8 || kv_q4;
+  if (kv_q8 && kv_q4) return false;
+
+  const bool gqa_eligible =
+      req->dv == 128U && (req->n_head % req->n_head_kv) == 0U &&
+      (req->n_head / req->n_head_kv) >= 2U && (req->q & 15ULL) == 0ULL &&
+      ((req->out & (out_f16 ? 7ULL : 15ULL)) == 0ULL) &&
+      (kv_quant ? ((req->k & 1ULL) == 0ULL && (req->v & 1ULL) == 0ULL)
+                : ((req->k & 15ULL) == 0ULL && (req->v & 15ULL) == 0ULL)) &&
+      (req->q_st_t & 3U) == 0U && (req->q_st_h & 3U) == 0U &&
+      (req->out_st_t & 3U) == 0U && (req->out_st_h & 3U) == 0U &&
+      (!out_f16 || (req->out_st_h == 128U && req->out_st_t == req->n_head * 128U)) &&
+      (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
+                : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U));
+  if ((out_f16 || kv_quant) && !gqa_eligible) return false;
+
+  if (gqa_eligible) {
+    std::uint64_t ranges_va = 0U;
+    if (!attn_get_mask_ranges(req, &ranges_va)) return false;
+
+    PcFlashAttnGqa128 pc{};
+    pc.out_addr = req->out;
+    pc.q_addr = req->q;
+    pc.k_addr = req->k;
+    pc.v_addr = req->v;
+    pc.mask_addr = req->mask;
+    pc.ranges_addr = ranges_va;
+    pc.n_kv = req->n_kv;
+    pc.n_head = req->n_head;
+    pc.n_head_kv = req->n_head_kv;
+    pc.n_q = req->n_q;
+    pc.scale = req->scale;
+    pc.q_st_t = req->q_st_t;
+    pc.q_st_h = req->q_st_h;
+    pc.kv_st_k = req->kv_st_k;
+    pc.kv_st_g = req->kv_st_g;
+    pc.mask_st_t = req->mask_st_t;
+    pc.out_st_h = req->out_st_h;
+    pc.out_st_t = req->out_st_t;
+    pc.mask_pass = req->mask_pass;
+
+    static int coop_attn_cached = -1;
+    if (coop_attn_cached < 0) {
+      const char* env = std::getenv("MF_METAFLUX_ATTN_WMMA");
+      coop_attn_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    if (!kv_quant && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 32U &&
+        attn_mask_prefers_prefill_coopmat(req)) {
+      return submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc), div_ceil(req->n_q, 64U),
+                           req->n_head, 1U);
+    }
+    const std::uint32_t group = req->n_head / req->n_head_kv;
+    const std::uint32_t q_chunks = (group + 7U) >> 3U;
+    return submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
+                         1U);
+  }
+
+  if (req->dv > 256U) return false;
+  PcFlashAttnGeneric pc{};
+  pc.out_addr = req->out;
+  pc.q_addr = req->q;
+  pc.k_addr = req->k;
+  pc.v_addr = req->v;
+  pc.mask_addr = req->mask;
+  pc.dv = req->dv;
+  pc.n_kv = req->n_kv;
+  pc.n_head = req->n_head;
+  pc.n_head_kv = req->n_head_kv;
+  pc.n_q = req->n_q;
+  pc.scale = req->scale;
+  pc.q_st_t = req->q_st_t;
+  pc.q_st_h = req->q_st_h;
+  pc.kv_st_k = req->kv_st_k;
+  pc.kv_st_g = req->kv_st_g;
+  pc.mask_st_t = req->mask_st_t;
+  pc.out_st_h = req->out_st_h;
+  pc.out_st_t = req->out_st_t;
+  pc.mask_pass = req->mask_pass;
+  return submit_shader(SH_FLASH_ATTN_GENERIC, &pc, sizeof(pc), req->n_head, req->n_q, 1U);
+}
+
+bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matmul_result* res,
+                           std::uint64_t version, std::uint64_t bias_va) noexcept {
+  if (!req || !res || !req->weight || !req->m || !req->activation_va || !req->output_va ||
+      !req->output_cpu) {
+    return false;
+  }
+  const mf_compute_weight* w = req->weight;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || w->generation != gen) return false;
+  const std::uint32_t k = w->k, n = w->n, m = req->m;
+  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+      m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
+      req->output_row_stride != static_cast<std::size_t>(n) * sizeof(float)) {
+    return false;
+  }
+  std::memset(res, 0, sizeof(*res));
+  bind_matmul_scratch_gen(gen);
+  auto& tls = g_mm_tls;
+
+  const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+  const bool same_input = version != 0U && version == tls.saved_version && gen == tls.saved_gen &&
+                          req->activation_va == tls.saved_source && m == tls.saved_m &&
+                          k == tls.saved_k;
+  const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
+  if (!same_input || !g_tls_graph_async) {
+    tls.saved_out_count = 0U;
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = 0U;
+  }
+  tls.saved_version = 0U;
+  tls.saved_cast_valid = false;
+
+  static int wmma16_env_cached = -1;
+  if (wmma16_env_cached < 0) {
+    const char* w16 = std::getenv("MF_METAFLUX_W4_WMMA16");
+    wmma16_env_cached = !w16 ? 2 : (std::strcmp(w16, "0") == 0 ? 0 : (std::strcmp(w16, "m9") == 0 ? 1 : 2));
+  }
+  const bool allow_small_coop =
+      (wmma16_env_cached == 2 && m >= 8U) || (wmma16_env_cached == 1 && m >= 9U) || m >= 32U;
+  const bool use_coop64 = w->w4 && state().coopmat_fp16 && allow_small_coop && m > 16U;
+  const bool use_coop16 = w->w4 && state().coopmat_fp16 && allow_small_coop && !use_coop64 && m >= 8U;
+  const bool use_coop = use_coop64 || use_coop16;
+  const bool use_n64 = use_coop && n <= 4096U && m <= 64U && k <= 4096U;
+  const std::uint32_t tile_n = use_n64 ? 64U : 128U;
+  const std::uint32_t split_k =
+      use_coop ? choose_split_k_coopmat(m, n, k, use_coop64 ? 64U : 16U, tile_n)
+               : choose_split_k_gemv(n, k);
+  const bool fused_cast = (!use_coop && m == 1U && !reuse);
+
+  const std::size_t out_bytes = static_cast<std::size_t>(m) * n * sizeof(float);
+  const std::size_t partials_bytes =
+      ((static_cast<std::size_t>(split_k) * n * m * sizeof(float)) + 255ULL) & ~255ULL;
+  const std::size_t partials_alloc =
+      (split_k > 1U && partials_bytes <= (8ULL * 1024ULL * 1024ULL)) ? (partials_bytes * 3ULL)
+                                                                     : partials_bytes;
+  if (!fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) return false;
+  if (split_k > 1U &&
+      !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_alloc)) {
+    return false;
+  }
+
+  const std::size_t slot_stride =
+      (tls.partials_slot_stride >= partials_bytes) ? tls.partials_slot_stride : partials_bytes;
+  bool sibling_disjoint = g_tls_graph_async && same_input && (reuse || fused_cast) &&
+                          tls.saved_out_count > 0U &&
+                          (split_k == 1U ||
+                           (tls.partials_slot_stride >= partials_bytes &&
+                            slot_stride * 3ULL <= tls.partials_cap));
+  if (sibling_disjoint) {
+    for (std::uint32_t si = 0U; si < tls.saved_out_count; ++si) {
+      if (!(req->output_va + out_bytes <= tls.saved_out_va[si] ||
+            tls.saved_out_va[si] + tls.saved_out_bytes[si] <= req->output_va)) {
+        sibling_disjoint = false;
+        break;
+      }
+    }
+  }
+  if (sibling_disjoint && split_k > 1U) {
+    tls.partials_slot = (tls.partials_slot + 1U) % 3U;
+  } else {
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = (split_k > 1U) ? partials_bytes : 0U;
+  }
+  const std::uint64_t active_partials_va =
+      tls.partials_va + static_cast<std::uint64_t>(tls.partials_slot) *
+                            (sibling_disjoint ? tls.partials_slot_stride : partials_bytes);
+  const double started = now_seconds();
+
+  if (!reuse && !fused_cast) {
+    PcCastF32ToF16 cpc{tls.a_va, req->activation_va, m * k, 0U};
+    const std::uint32_t gx = div_ceil(div_ceil(m * k, 4U), 256U);
+    if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), gx, 1U, 1U, false, false)) {
+      return false;
+    }
+  }
+
+  const bool is_tail = (split_k == 1U);
+  if (use_coop) {
+    PcGemmW4CoopMat pc{};
+    pc.c_addr = (split_k > 1U) ? active_partials_va : req->output_va;
+    pc.a_addr = tls.a_va;
+    pc.b_addr = w->packed_va;
+    pc.scales_addr = w->scales_va;
+    pc.bias_addr = (split_k == 1U) ? bias_va : 0U;
+    pc.M = m;
+    pc.N = n;
+    pc.K = k;
+    pc.split_k = split_k;
+    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
+    const ShaderId sh = use_coop64
+                            ? (use_n64 ? SH_GEMM_W4A16_COOPMAT64_N64 : SH_GEMM_W4A16_COOPMAT64)
+                            : (use_n64 ? SH_GEMM_W4A16_COOPMAT16_N64 : SH_GEMM_W4A16_COOPMAT16);
+    if (!submit_shader(sh, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k,
+                       sibling_disjoint, is_tail)) {
+      return false;
+    }
+  } else {
+    PcGemvW4Rows pc{};
+    pc.out_addr = (split_k > 1U) ? active_partials_va : req->output_va;
+    pc.a_addr = fused_cast ? req->activation_va : tls.a_va;
+    pc.b_addr = w->packed_va;
+    pc.scales_addr = w->scales_va;
+    pc.bias_addr = (split_k == 1U) ? bias_va : 0U;
+    pc.M = m;
+    pc.N = n;
+    pc.K = k;
+    pc.split_k = split_k;
+    pc.is_w4 = (w->w4 ? 1U : 0U) | (fused_cast ? 2U : 0U);
+    const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+    if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
+                       (m == 1U) ? 1U : div_ceil(m, 8U), sibling_disjoint, is_tail)) {
+      return false;
+    }
+  }
+
+  if (split_k > 1U) {
+    PcSplitKReduceF4 rpc{};
+    rpc.out_addr = req->output_va;
+    rpc.partials_addr = active_partials_va;
+    rpc.bias_addr = bias_va;
+    rpc.M = m;
+    rpc.N = n;
+    rpc.split_k = split_k;
+    if (!submit_shader(SH_SPLIT_K_REDUCE_F4, &rpc, sizeof(rpc), div_ceil(n >> 2U, 256U), m, 1U,
+                       false, true)) {
+      return false;
+    }
+  }
+
+  if (version != 0U) {
+    tls.saved_version = version;
+    tls.saved_gen = gen;
+    tls.saved_source = req->activation_va;
+    tls.saved_m = m;
+    tls.saved_k = k;
+    tls.saved_cast_valid = !fused_cast;
+    if (g_tls_graph_async && tls.saved_out_count < 4U) {
+      tls.saved_out_va[tls.saved_out_count] = req->output_va;
+      tls.saved_out_bytes[tls.saved_out_count] = out_bytes;
+      ++tls.saved_out_count;
+    }
+  }
+  res->batched = use_coop;
+  res->gpu_seconds = now_seconds() - started;
+  return true;
+}
+
+bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
+                         mf_compute_matmul_result* res) noexcept {
+  if (!req || !res || !req->gate_weight || !req->up_weight || !req->m || !req->activation_va ||
+      !req->output_va || !g_tls_graph_async) {
+    return false;
+  }
+  const mf_compute_weight* wg = req->gate_weight;
+  const mf_compute_weight* wu = req->up_weight;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || wg->generation != gen || wu->generation != gen || !wg->w4 || !wu->w4 ||
+      wg->k != wu->k || wg->n != wu->n) {
+    return false;
+  }
+  const std::uint32_t m = req->m, n = wg->n, k = wg->k;
+  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+      m > (UINT32_MAX - 1023U) / k || !wg->packed_va || !wg->scales_va || !wu->packed_va ||
+      !wu->scales_va) {
+    return false;
+  }
+  std::memset(res, 0, sizeof(*res));
+  bind_matmul_scratch_gen(gen);
+  auto& tls = g_mm_tls;
+
+  const bool out_f16 = (req->output_f16 != 0U);
+  const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+  const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);
+  const bool same_input = req->input_version != 0U && req->input_version == tls.saved_version &&
+                          gen == tls.saved_gen && req->activation_va == tls.saved_source &&
+                          m == tls.saved_m && k == tls.saved_k;
+  const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
+  const double started = now_seconds();
+
+  const bool use_coop64 = out_f16 && state().coopmat_fp16 && m > 16U && m <= 512U;
+  const bool use_coop16 = out_f16 && state().coopmat_fp16 && !use_coop64 && m >= 8U && m <= 16U;
+  if (use_coop64 || use_coop16) {
+    if ((!reuse && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
+        !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes)) {
+      return false;
+    }
+    if (!reuse) {
+      PcCastF32ToF16 cpc{tls.a_va, req->activation_va, m * k, 0U};
+      if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), div_ceil(div_ceil(m * k, 4U), 256U),
+                         1U, 1U, false, false)) {
+        return false;
+      }
+    }
+    PcFfnW4CoopMat fpc{};
+    fpc.c_f16_addr = tls.a_alt_va;
+    fpc.a_addr = tls.a_va;
+    fpc.bg_addr = wg->packed_va;
+    fpc.sg_addr = wg->scales_va;
+    fpc.bu_addr = wu->packed_va;
+    fpc.su_addr = wu->scales_va;
+    fpc.M = m;
+    fpc.N = n;
+    fpc.K = k;
+    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
+    if (!submit_shader(use_coop64 ? SH_FFN_W4A16_COOPMAT64_SWIGLU : SH_FFN_W4A16_COOPMAT16_SWIGLU,
+                       &fpc, sizeof(fpc), n / 128U, div_ceil(m, tile_m), 1U, false, true)) {
+      return false;
+    }
+    std::swap(tls.a_cpu, tls.a_alt_cpu);
+    std::swap(tls.a_va, tls.a_alt_va);
+    std::swap(tls.a_cap, tls.a_alt_cap);
+    tls.saved_version = req->output_version;
+    tls.saved_gen = gen;
+    tls.saved_source = req->output_va;
+    tls.saved_m = m;
+    tls.saved_k = n;
+    tls.saved_cast_valid = (req->output_version != 0U);
+    tls.saved_out_count = 0U;
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = 0U;
+    res->batched = true;
+    res->gpu_seconds = now_seconds() - started;
+    return true;
+  }
+
+  if (m > 8U) {
+    return false;
+  }
+  const std::uint32_t split_k = choose_split_k_gemv(n, k);
+  const bool fused_cast = (!reuse && m == 1U);
+  const std::size_t partials_bytes =
+      ((static_cast<std::size_t>(split_k) * m * n * sizeof(float)) + 255ULL) & ~255ULL;
+  if ((!reuse && !fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
+      !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap,
+                      partials_bytes * 2ULL) ||
+      (out_f16 && !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes))) {
+    return false;
+  }
+  if (!reuse && !fused_cast) {
+    PcCastF32ToF16 cpc{tls.a_va, req->activation_va, m * k, 0U};
+    if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), div_ceil(div_ceil(m * k, 4U), 256U),
+                       1U, 1U, false, false)) {
+      return false;
+    }
+  }
+  const std::uint64_t p_gate = tls.partials_va;
+  const std::uint64_t p_up = tls.partials_va + partials_bytes;
+  const std::uint64_t act_va = fused_cast ? req->activation_va : tls.a_va;
+  const std::uint32_t gemv_flags = 1U | (fused_cast ? 2U : 0U);
+  PcGemvW4Rows gpc{p_gate, act_va, wg->packed_va, wg->scales_va, 0U, m, n, k, split_k, gemv_flags};
+  PcGemvW4Rows upc{p_up, act_va, wu->packed_va, wu->scales_va, 0U, m, n, k, split_k, gemv_flags};
+  const std::uint32_t gx = div_ceil(n >> 2U, 256U);
+  const std::uint32_t gz = (m == 1U) ? 1U : div_ceil(m, 8U);
+  const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+  if (!submit_shader(gemv_sh, &gpc, sizeof(gpc), gx, split_k, gz, false, false) ||
+      !submit_shader(gemv_sh, &upc, sizeof(upc), gx, split_k, gz, true, false)) {
+    return false;
+  }
+  PcSplitKReduceSwiglu rpc{
+      out_f16 ? tls.a_alt_va : req->output_va, p_gate, p_up, m, n, split_k, out_f16 ? 1U : 0U};
+  if (!submit_shader(SH_SPLIT_K_REDUCE_SWIGLU, &rpc, sizeof(rpc), gx, m, 1U, false, true)) {
+    return false;
+  }
+  if (out_f16) {
+    std::swap(tls.a_cpu, tls.a_alt_cpu);
+    std::swap(tls.a_va, tls.a_alt_va);
+    std::swap(tls.a_cap, tls.a_alt_cap);
+    tls.saved_version = req->output_version;
+    tls.saved_gen = gen;
+    tls.saved_source = req->output_va;
+    tls.saved_m = m;
+    tls.saved_k = n;
+    tls.saved_cast_valid = (req->output_version != 0U);
+  } else {
+    tls.saved_version = 0U;
+    tls.saved_cast_valid = false;
+  }
+  tls.saved_out_count = 0U;
+  tls.partials_slot = 0U;
+  tls.partials_slot_stride = 0U;
+  res->batched = false;
+  res->gpu_seconds = now_seconds() - started;
+  return true;
+}
+
+bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request* req,
+                                   mf_compute_matmul_result* res) noexcept {
+  if (!req || !res || !req->request.weight || !req->request.m || !req->request.activation_va ||
+      !req->residual_in || !req->residual_out || !std::isfinite(req->eps) || req->eps < 0.0f ||
+      !g_tls_graph_async) {
+    return false;
+  }
+  const mf_compute_weight* w = req->request.weight;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || w->generation != gen || !w->w4) return false;
+  const std::uint32_t k = w->k, n = w->n, m = req->request.m;
+  const bool out_f16 = (req->output_f16 != 0U);
+  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 4096U || (n & 3U) != 0U ||
+      m > 128U || m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
+      (!out_f16 && !req->norm_out)) {
+    return false;
+  }
+  if (((req->residual_in | req->residual_out | req->gamma | (out_f16 ? 0ULL : req->norm_out)) &
+       15ULL) != 0ULL) {
+    return false;
+  }
+  std::memset(res, 0, sizeof(*res));
+  bind_matmul_scratch_gen(gen);
+  auto& tls = g_mm_tls;
+
+  const bool use_coop64 = state().coopmat_fp16 && m > 16U;
+  const bool use_coop16 = state().coopmat_fp16 && !use_coop64 && m >= 8U;
+  const bool use_coop = use_coop64 || use_coop16;
+  const bool use_n64 = use_coop && n <= 4096U && m <= 64U && k <= 4096U;
+  const std::uint32_t tile_n = use_n64 ? 64U : 128U;
+  const std::uint32_t split_k =
+      use_coop ? choose_split_k_coopmat(m, n, k, use_coop64 ? 64U : 16U, tile_n)
+               : choose_split_k_gemv(n, k);
+
+  const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+  const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);
+  const std::size_t partials_bytes =
+      ((static_cast<std::size_t>(split_k) * m * n * sizeof(float)) + 255ULL) & ~255ULL;
+  const bool same_input = req->input_version != 0U && req->input_version == tls.saved_version &&
+                          gen == tls.saved_gen && req->request.activation_va == tls.saved_source &&
+                          m == tls.saved_m && k == tls.saved_k;
+  const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
+  const bool fused_cast = (!use_coop && m == 1U && !reuse);
+  if ((!reuse && !fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
+      !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_bytes) ||
+      (out_f16 && !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes))) {
+    return false;
+  }
+  const double started = now_seconds();
+  if (!reuse && !fused_cast) {
+    PcCastF32ToF16 cpc{tls.a_va, req->request.activation_va, m * k, 0U};
+    if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), div_ceil(div_ceil(m * k, 4U), 256U),
+                       1U, 1U, false, false)) {
+      return false;
+    }
+  }
+  if (use_coop) {
+    PcGemmW4CoopMat pc{
+        tls.partials_va, tls.a_va, w->packed_va, w->scales_va, 0U, m, n, k, split_k};
+    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
+    const ShaderId sh = use_coop64
+                            ? (use_n64 ? SH_GEMM_W4A16_COOPMAT64_N64 : SH_GEMM_W4A16_COOPMAT64)
+                            : (use_n64 ? SH_GEMM_W4A16_COOPMAT16_N64 : SH_GEMM_W4A16_COOPMAT16);
+    if (!submit_shader(sh, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k, false,
+                       false)) {
+      return false;
+    }
+  } else {
+    PcGemvW4Rows pc{tls.partials_va,
+                    fused_cast ? req->request.activation_va : tls.a_va,
+                    w->packed_va,
+                    w->scales_va,
+                    0U,
+                    m,
+                    n,
+                    k,
+                    split_k,
+                    1U | (fused_cast ? 2U : 0U)};
+    const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+    if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
+                       (m == 1U) ? 1U : div_ceil(m, 8U), false, false)) {
+      return false;
+    }
+  }
+  PcSplitKReduceResRmsNorm rpc{};
+  rpc.y_out_addr = out_f16 ? tls.a_alt_va : req->norm_out;
+  rpc.res_out_addr = req->residual_out;
+  rpc.partials_addr = tls.partials_va;
+  rpc.res_in_addr = req->residual_in;
+  rpc.gamma_addr = req->gamma;
+  rpc.M = m;
+  rpc.N = n;
+  rpc.split_k = split_k;
+  rpc.eps = req->eps;
+  rpc.out_f16 = out_f16 ? 1U : 0U;
+  if (!submit_shader(SH_SPLIT_K_REDUCE_RES_RMSNORM, &rpc, sizeof(rpc), 1U, m, 1U, false, true)) {
+    return false;
+  }
+  if (out_f16) {
+    std::swap(tls.a_cpu, tls.a_alt_cpu);
+    std::swap(tls.a_va, tls.a_alt_va);
+    std::swap(tls.a_cap, tls.a_alt_cap);
+    tls.saved_version = req->output_version;
+    tls.saved_gen = gen;
+    tls.saved_source = req->norm_out;
+    tls.saved_m = m;
+    tls.saved_k = n;
+    tls.saved_cast_valid = (req->output_version != 0U);
+  } else {
+    tls.saved_version = 0U;
+    tls.saved_cast_valid = false;
+  }
+  tls.saved_out_count = 0U;
+  tls.partials_slot = 0U;
+  tls.partials_slot_stride = 0U;
+  res->batched = use_coop;
+  res->gpu_seconds = now_seconds() - started;
+  return true;
+}
+
+mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
+                                          const mf_gemm_descriptor_t* d) noexcept {
+  if (!ctx || !d || !d->m || !d->n || !d->k || !d->a.device_address || !d->b.device_address ||
+      !d->d.device_address || !d->quant_scale_address) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const bool is_i8 = d->quant_flags == MF_GEMM_QUANT_I8_AFFINE_GROUP16 && d->quant_group_size == 16;
+  const bool is_u4 = d->quant_flags == MF_GEMM_QUANT_U4_AFFINE_GROUP32 && d->quant_group_size == 32;
+  const bool is_i6 = d->quant_flags == MF_GEMM_QUANT_I6_AFFINE_GROUP16 &&
+                     d->quant_group_size == 16 && d->quant_zero_address == 0U;
+  const bool is_i6b = d->quant_flags == MF_GEMM_QUANT_I6_BLOCK256_GROUP16 &&
+                      d->quant_group_size == 16 && d->quant_zero_address != 0U;
+  if (d->schema_version != 1U || d->algorithm_hint != MF_GEMM_ALGO_DEFAULT ||
+      !(is_i8 || is_u4 || is_i6 || is_i6b) || d->alpha != 1.0f || d->beta != 0.0f || d->trans_a ||
+      d->trans_b || d->epilogue_op_id || d->epilogue_aux_address || d->c.device_address ||
+      d->reserved || d->m > 4096U || d->n > 262144U || d->k > 65536U || (d->k % 256U) != 0U ||
+      (d->n % 4U) != 0U || d->a.dtype != MF_OPERATOR_DTYPE_F32 ||
+      d->b.dtype != MF_OPERATOR_DTYPE_I8 || d->d.dtype != MF_OPERATOR_DTYPE_F32) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const auto m = static_cast<std::uint32_t>(d->m);
+  const auto n = static_cast<std::uint32_t>(d->n);
+  const auto k = static_cast<std::uint32_t>(d->k);
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return MF_BACKEND_DEVICE_LOST;
+  bind_matmul_scratch_gen(gen);
+  auto& tls = g_mm_tls;
+
+  static int affine_coop_cached = -1;
+  if (affine_coop_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_AFFINE_WMMA");
+    affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 && m >= 9U &&
+                        (n % 128U) == 0U && (is_u4 || is_i6b);
+
+  const std::uint32_t cu = mf_vk_direct_cu_count();
+  const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, 256U);
+  const std::uint32_t row_groups = use_coop ? div_ceil(m, 64U) : div_ceil(m, 8U);
+  std::uint32_t split = (n < 8192U) ? 8U : ((n < 32768U) ? 4U : 1U);
+  if (m >= 8U && col_groups * row_groups >= cu * 4U) {
+    split = 1U;
+  } else if (m >= 8U && col_groups * row_groups >= cu * 2U && split > 2U) {
+    split = 2U;
+  }
+  if (k / 32U < split) {
+    split = 1U;
+  }
+
+  const std::size_t partials_bytes =
+      ((static_cast<std::size_t>(m) * split * n * sizeof(float)) + 255ULL) & ~255ULL;
+  if (split > 1U &&
+      !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_bytes)) {
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+  if (split > 1U) {
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = 0U;
+  }
+  const std::uint64_t dst_va = (split > 1U) ? tls.partials_va : d->d.device_address;
+  const bool is_tail = (split == 1U);
+
+  if (use_coop) {
+    PcGemmAffineCoopMat pc{};
+    pc.out_addr = dst_va;
+    pc.a_addr = d->a.device_address;
+    pc.q_addr = d->b.device_address;
+    pc.scales_addr = d->quant_scale_address;
+    pc.offsets_addr = d->quant_zero_address;
+    pc.M = m;
+    pc.N = n;
+    pc.K = k;
+    pc.split_k = split;
+    if (!submit_shader(is_u4 ? SH_GEMM_AFFINE_U4_COOPMAT : SH_GEMM_AFFINE_I6B_COOPMAT, &pc,
+                       sizeof(pc), col_groups, row_groups, split, false, is_tail)) {
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+  } else {
+    PcGemvAffine pc{};
+    pc.out_addr = dst_va;
+    pc.a_addr = d->a.device_address;
+    pc.q_addr = d->b.device_address;
+    pc.scales_addr = d->quant_scale_address;
+    pc.offsets_addr = d->quant_zero_address;
+    pc.M = m;
+    pc.N = n;
+    pc.K = k;
+    pc.split_k = split;
+    pc.mode = is_i8 ? 0U : (is_u4 ? 1U : (is_i6 ? 2U : 3U));
+    const ShaderId aff_sh = (m == 1U) ? SH_GEMV_AFFINE_M1 : SH_GEMV_AFFINE;
+    if (!submit_shader(aff_sh, &pc, sizeof(pc), col_groups, (m == 1U) ? 1U : row_groups, split,
+                       false, is_tail)) {
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+  }
+  if (split > 1U) {
+    PcSplitKReduceF4 rpc{};
+    rpc.out_addr = d->d.device_address;
+    rpc.partials_addr = tls.partials_va;
+    rpc.bias_addr = 0U;
+    rpc.M = m;
+    rpc.N = n;
+    rpc.split_k = split;
+    if (!submit_shader(SH_SPLIT_K_REDUCE_F4, &rpc, sizeof(rpc), div_ceil(n >> 2U, 256U), m, 1U,
+                       false, true)) {
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noexcept {
+  if (!r || !r->c || !r->a || !r->b || !r->m || !r->n || !r->k || r->k > 256U ||
+      (r->k & 3U) != 0U || r->n > 256U) {
+    return false;
+  }
+  PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, 0U};
+  return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 32U), div_ceil(r->m, 4U),
+                       1U);
+}
+
+bool dispatch_argmax(const mf_compute_argmax_request* r) noexcept {
+  if (!r || !r->dst || !r->src || !r->cols || !r->rows ||
+      r->src_stride < static_cast<std::uint64_t>(r->cols) * 4ULL || (r->src_stride & 3ULL) != 0U) {
+    return false;
+  }
+  PcArgmaxF32 pc{r->dst, r->src, r->src_stride, r->cols, r->rows};
+  return submit_shader(SH_ARGMAX_F32, &pc, sizeof(pc), 1U, r->rows, 1U);
+}
+
+bool dispatch_fill(const mf_compute_fill_request* r) noexcept {
+  if (!r || !r->dst || !r->n) return false;
+  PcFillF32 pc{r->dst, r->n, r->value};
+  const bool no_barrier = (r->flags & 1U) != 0U;
+  return submit_shader(SH_FILL_F32, &pc, sizeof(pc), div_ceil(div_ceil(r->n, 4U), 256U), 1U, 1U,
+                       no_barrier, true);
+}
+
+bool dispatch_pad(const mf_compute_pad_request* r) noexcept {
+  if (!r || !r->dst || !r->src || !r->dst_ne0 || !r->dst_ne1 || !r->src_ne0 || !r->src_ne1 ||
+      r->lp0 + r->src_ne0 > r->dst_ne0 || r->lp1 + r->src_ne1 > r->dst_ne1 ||
+      r->src_stride < static_cast<std::uint64_t>(r->src_ne0) * 4ULL ||
+      r->dst_stride < static_cast<std::uint64_t>(r->dst_ne0) * 4ULL) {
+    return false;
+  }
+  PcPadF322D pc{r->dst,     r->src,     r->src_stride, r->dst_stride, r->dst_ne0,
+                r->dst_ne1, r->src_ne0, r->src_ne1,    r->lp0,        r->lp1};
+  return submit_shader(SH_PAD_F32_2D, &pc, sizeof(pc), div_ceil(div_ceil(r->dst_ne0, 4U), 256U),
+                       r->dst_ne1, 1U);
+}
+
+bool dispatch_top_k(const mf_compute_top_k_request* r) noexcept {
+  if (!r || !r->src || !r->cols || !r->rows || !r->k || r->k > 256U || r->k > r->cols) {
+    return false;
+  }
+  const bool is_batch = (r->flags & 2U) != 0U;
+  if (!is_batch) {
+    if (!r->dst_idx || r->n_bias > 64U || (r->n_bias > 0U && (!r->bias_vals || !r->bias_idxs)) ||
+        r->src_stride < static_cast<std::uint64_t>(r->cols) * 4ULL ||
+        (r->src_stride & 3ULL) != 0ULL ||
+        r->dst_idx_stride < static_cast<std::uint64_t>(r->k) * 4ULL ||
+        (r->dst_vals != 0U && r->dst_vals_stride < static_cast<std::uint64_t>(r->k) * 4ULL)) {
+      return false;
+    }
+  }
+  PcTopKF32 pc{};
+  pc.dst_idx_addr = r->dst_idx;
+  pc.dst_vals_addr = r->dst_vals;
+  pc.src_addr = r->src;
+  pc.bias_vals_addr = r->bias_vals;
+  pc.bias_idxs_addr = r->bias_idxs;
+  pc.src_stride = r->src_stride;
+  pc.dst_idx_stride = r->dst_idx_stride;
+  pc.dst_vals_stride = r->dst_vals_stride;
+  pc.cols = r->cols;
+  pc.rows = r->rows;
+  pc.k = r->k;
+  pc.n_bias = r->n_bias;
+  pc.flags = r->flags;
+  const bool no_barrier = !is_batch && ((r->flags & 1U) != 0U);
+  return submit_shader(SH_TOP_K_F32, &pc, sizeof(pc), 1U, r->rows, 1U, no_barrier, true);
+}
+
+bool dispatch_argsort(const mf_compute_argsort_request* r) noexcept {
+  if (!r || !r->dst_idx || !r->src || !r->cols || r->cols > 2048U || !r->rows || r->order > 1U ||
+      r->src_stride < static_cast<std::uint64_t>(r->cols) * 4ULL ||
+      (r->src_stride & 3ULL) != 0ULL ||
+      r->dst_stride < static_cast<std::uint64_t>(r->cols) * 4ULL ||
+      (r->dst_stride & 3ULL) != 0ULL) {
+    return false;
+  }
+  PcArgsortF32 pc{r->dst_idx, r->src, r->src_stride, r->dst_stride,
+                  r->cols,    r->rows, r->order,      r->flags};
+  const bool no_barrier = (r->flags & 1U) != 0U;
+  return submit_shader(SH_ARGSORT_F32, &pc, sizeof(pc), 1U, r->rows, 1U, no_barrier, true);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// C API exports
+// ---------------------------------------------------------------------------
+
+extern "C" {
+
+int mf_vk_direct_init(void) {
+  auto& s = state();
+  if (s.initialized.load(std::memory_order_acquire)) {
+    return s.wedged.load(std::memory_order_acquire) ? -1 : 0;
+  }
+  std::lock_guard lock(s.init_mu);
+  if (s.initialized.load(std::memory_order_relaxed)) {
+    return s.wedged.load(std::memory_order_relaxed) ? -1 : 0;
+  }
+  const mf_backend_api_v1* api = mf_platform_vulkan_uni_get_api_v1();
+  if (api == nullptr) {
+    return -1;
+  }
+  const mf_backend_vulkan_uni_ext_v1* ext = mf_backend_find_vulkan_uni_ext_v1(api);
+  if (ext == nullptr || ext->get_memory_info == nullptr || ext->submit_raw_bda == nullptr ||
+      ext->query_device_caps == nullptr) {
+    return -1;
+  }
+  static const mf_backend_host_api_v1 kHostApi = {
+      MF_BACKEND_ABI_VERSION_1, static_cast<std::uint32_t>(sizeof(mf_backend_host_api_v1)),
+      nullptr, nullptr, nullptr};
+  mf_backend_instance_v1 inst = 0U;
+  if (api->create_instance(&kHostApi, &inst) != MF_BACKEND_SUCCESS || inst == 0U) {
+    return -1;
+  }
+  std::uint32_t dev_count = 0U;
+  if (api->enumerate_devices(inst, &dev_count, nullptr) != MF_BACKEND_SUCCESS || dev_count == 0U) {
+    api->destroy_instance(inst);
+    return -1;
+  }
+  mf_backend_vulkan_uni_device_caps_v1 caps{};
+  caps.struct_size = static_cast<std::uint32_t>(sizeof(caps));
+  if (ext->query_device_caps(inst, 0U, &caps) != MF_BACKEND_SUCCESS) {
+    api->destroy_instance(inst);
+    return -1;
+  }
+  if ((caps.capability_flags & MF_VULKAN_UNI_CAP_SHADER_BDA) == 0U) {
+    std::fprintf(stderr, "MetaFlux Vulkan-Uni: device lacks VK_KHR_buffer_device_address\n");
+    api->destroy_instance(inst);
+    return -1;
+  }
+  mf_backend_context_v1 ctx = 0U;
+  if (api->create_context(inst, 0U, &ctx) != MF_BACKEND_SUCCESS || ctx == 0U) {
+    api->destroy_instance(inst);
+    return -1;
+  }
+  mf_backend_queue_v1 q = 0U;
+  if (api->create_queue(inst, ctx, &q) != MF_BACKEND_SUCCESS || q == 0U) {
+    api->destroy_context(inst, ctx);
+    api->destroy_instance(inst);
+    return -1;
+  }
+
+  s.api = api;
+  s.uni_ext = ext;
+  s.instance = inst;
+  s.context = ctx;
+  s.queue = q;
+  s.caps = caps;
+  s.coopmat_fp16 = ((caps.capability_flags & MF_VULKAN_UNI_CAP_COOPMAT_FP16) != 0U) &&
+                   caps.coopmat_m == 16U && caps.coopmat_n == 16U && caps.coopmat_k == 16U;
+  s.supports_host_import = ((caps.capability_flags & MF_VULKAN_UNI_CAP_EXT_HOST_MEMORY) != 0U) &&
+                           (ext->import_host_memory != nullptr);
+  if (const char* cu_env = std::getenv("MF_VULKAN_UNI_CU_COUNT"); cu_env && std::atoi(cu_env) > 0) {
+    s.cu_count = static_cast<std::uint32_t>(std::atoi(cu_env));
+  } else {
+    s.cu_count = 12U;
+  }
+  if (const char* prof_env = std::getenv("MF_VK_PROFILE"); prof_env && std::strcmp(prof_env, "1") == 0) {
+    s.profile_enabled = true;
+    std::atexit([]() {
+      const auto& st = state();
+      std::uint64_t total = 0U;
+      for (std::size_t i = 0U; i < SH_COUNT; ++i) {
+        total += st.prof_ns[i].load(std::memory_order_relaxed);
+      }
+      if (total == 0U) return;
+      std::fprintf(stderr, "=== MF_VK_PROFILE (total %.2f ms) ===\n",
+                   static_cast<double>(total) * 1e-6);
+      for (std::size_t i = 0U; i < SH_COUNT; ++i) {
+        const std::uint64_t calls = st.prof_calls[i].load(std::memory_order_relaxed);
+        const std::uint64_t ns = st.prof_ns[i].load(std::memory_order_relaxed);
+        if (calls > 0U) {
+          std::fprintf(stderr, "  %-34s calls=%6llu  total=%8.2f ms (%5.1f%%)  avg=%7.1f us\n",
+                       kShaderSpecs[i].name, static_cast<unsigned long long>(calls),
+                       static_cast<double>(ns) * 1e-6,
+                       100.0 * static_cast<double>(ns) / static_cast<double>(total),
+                       static_cast<double>(ns) * 1e-3 / static_cast<double>(calls));
+        }
+      }
+    });
+  }
+  s.generation.store(1U, std::memory_order_release);
+  s.wedged.store(false, std::memory_order_release);
+  s.initialized.store(true, std::memory_order_release);
+  return 0;
+}
+
+mf_compute_context mf_vk_direct_context(void) {
+  mf_compute_context ctx{};
+  ctx.struct_size = static_cast<std::uint32_t>(sizeof(ctx));
+  ctx.target = MF_BACKEND_CLASS_PORTABLE_API;
+  ctx.generation = mf_vk_direct_generation();
+  ctx.state = nullptr;
+  ctx.execute = mf_compute_vk_execute;
+  return ctx;
+}
+
+uint64_t mf_vk_direct_generation(void) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) && mf_vk_direct_init() != 0) {
+    return 0U;
+  }
+  return s.wedged.load(std::memory_order_acquire) ? 0U : s.generation.load(std::memory_order_acquire);
+}
+
+bool mf_vk_direct_is_wedged(void) {
+  return state().wedged.load(std::memory_order_acquire);
+}
+
+size_t mf_vk_direct_max_buffer_size(void) {
+  return kMaxSingleBufferBytes;
+}
+
+uint32_t mf_vk_direct_cu_count(void) {
+  return state().cu_count;
+}
+
+int mf_vk_direct_alloc(size_t bytes, void** out_host, uint64_t* out_va) {
+  // Allocations <= 512 MiB (compute graph buffers, logits, sampling outputs, parity buffers)
+  // live in HOST_CACHED GPU-accessible memory for 30+ GB/s CPU readback and ~90 GB/s GPU BW.
+  // Large weight shards (> 512 MiB) live in ReBAR DEVICE_LOCAL (10.54 GiB on 780M) with
+  // automatic GTT overflow.
+  const bool prefer_cached = (bytes <= kHostCachedThresholdBytes);
+  return alloc_internal(bytes, prefer_cached, out_host, out_va);
+}
+
+int mf_vk_direct_alloc_device(size_t bytes, void** out_host, uint64_t* out_va) {
+  return alloc_internal(bytes, false, out_host, out_va);
+}
+
+int mf_vk_direct_alloc_host_cached(size_t bytes, void** out_host, uint64_t* out_va) {
+  return alloc_internal(bytes, true, out_host, out_va);
+}
+
+int mf_vk_direct_free(void* host, size_t bytes) {
+  (void)bytes;
+  if (host == nullptr || !ensure_initialized()) {
+    return -1;
+  }
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(host);
+  mf_backend_memory_v1 mem = 0U;
+  {
+    std::unique_lock lock(s.alloc_mu);
+    const auto it = std::lower_bound(
+        s.allocs.begin(), s.allocs.end(), addr,
+        [](const AllocRecord& r, std::uintptr_t a) { return r.host_begin < a; });
+    if (it == s.allocs.end() || it->host_begin != addr) {
+      return -1;
+    }
+    mem = it->mem;
+    s.allocs.erase(it);
+    s.map_epoch.fetch_add(1U, std::memory_order_release);
+  }
+  s.api->free_memory(s.instance, mem);
+  return 0;
+}
+
+int mf_vk_direct_register_host_range(const void* ptr, size_t bytes, uint64_t* out_va) {
+  if (ptr == nullptr || bytes == 0U || out_va == nullptr || !ensure_initialized()) {
+    return -1;
+  }
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  const auto end = addr + bytes;
+  const std::uint64_t cur_epoch = s.map_epoch.load(std::memory_order_acquire);
+
+  // Lock-free 4-slot thread-local MRU cache (99.9%+ hit rate during inference).
+  for (const auto& e : g_tls_mru) {
+    if (e.map_epoch == cur_epoch && addr >= e.host_begin && end <= e.host_end) {
+      *out_va = e.va_begin + static_cast<std::uint64_t>(addr - e.host_begin);
+      return 0;
+    }
+  }
+
+  auto cache_mru = [&](std::uintptr_t hb, std::uintptr_t he, std::uint64_t vb,
+                       std::uint64_t ep) noexcept {
+    g_tls_mru[g_tls_mru_cursor & 3U] = MruEntry{hb, he, vb, ep};
+    ++g_tls_mru_cursor;
+  };
+
+  {
+    std::shared_lock lock(s.alloc_mu);
+    const auto it = std::upper_bound(
+        s.allocs.begin(), s.allocs.end(), addr,
+        [](std::uintptr_t a, const AllocRecord& r) { return a < r.host_begin; });
+    if (it != s.allocs.begin()) {
+      const auto& r = *(it - 1);
+      if (addr >= r.host_begin && end <= r.host_end) {
+        *out_va = r.va_begin + static_cast<std::uint64_t>(addr - r.host_begin);
+        cache_mru(r.host_begin, r.host_end, r.va_begin, cur_epoch);
+        return 0;
+      }
+    }
+    for (const auto& r : s.imported) {
+      if (addr >= r.host_begin && end <= r.host_end) {
+        *out_va = r.va_begin + static_cast<std::uint64_t>(addr - r.host_begin);
+        cache_mru(r.host_begin, r.host_end, r.va_begin, cur_epoch);
+        return 0;
+      }
+    }
+  }
+
+  if (!s.supports_host_import) {
+    return -1;
+  }
+
+  // Page-align outward to 4 KiB OS page boundary and zero-copy import via
+  // VK_EXT_external_memory_host.
+  const std::uintptr_t aligned_begin = addr & ~static_cast<std::uintptr_t>(kHostImportAlign - 1U);
+  const std::uintptr_t aligned_end =
+      (end + static_cast<std::uintptr_t>(kHostImportAlign - 1U)) &
+      ~static_cast<std::uintptr_t>(kHostImportAlign - 1U);
+  const std::size_t aligned_len = aligned_end - aligned_begin;
+
+  std::unique_lock lock(s.alloc_mu);
+  for (const auto& r : s.imported) {
+    if (addr >= r.host_begin && end <= r.host_end) {
+      const std::uint64_t ep = s.map_epoch.load(std::memory_order_acquire);
+      *out_va = r.va_begin + static_cast<std::uint64_t>(addr - r.host_begin);
+      cache_mru(r.host_begin, r.host_end, r.va_begin, ep);
+      return 0;
+    }
+  }
+  mf_backend_memory_v1 mem = 0U;
+  if (s.uni_ext->import_host_memory(s.instance, s.context,
+                                    reinterpret_cast<void*>(aligned_begin), aligned_len,
+                                    &mem) != MF_BACKEND_SUCCESS ||
+      mem == 0U) {
+    return -1;
+  }
+  void* mapped = nullptr;
+  std::uint64_t bda = 0U;
+  if (s.uni_ext->get_memory_info(s.instance, mem, &mapped, &bda) != MF_BACKEND_SUCCESS ||
+      bda == 0U) {
+    s.api->free_memory(s.instance, mem);
+    return -1;
+  }
+  AllocRecord rec{};
+  rec.host_begin = aligned_begin;
+  rec.host_end = aligned_end;
+  rec.va_begin = bda;
+  rec.va_end = bda + aligned_len;
+  rec.mem = mem;
+  rec.bytes = aligned_len;
+  rec.host_cached = true;
+  rec.is_imported = true;
+  s.imported.push_back(rec);
+  const std::uint64_t new_ep = s.map_epoch.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+  *out_va = bda + static_cast<std::uint64_t>(addr - aligned_begin);
+  cache_mru(rec.host_begin, rec.host_end, rec.va_begin, new_ep);
+  return 0;
+}
+
+int mf_vk_direct_resolve_host(uint64_t generation, uint64_t va, size_t bytes, void** out_host) {
+  if (!generation || generation != mf_vk_direct_generation() || !va || !bytes || !out_host) {
+    return -1;
+  }
+  auto& s = state();
+  const std::uint64_t va_end = va + bytes;
+  std::shared_lock lock(s.alloc_mu);
+  for (const auto& r : s.allocs) {
+    if (va >= r.va_begin && va_end <= r.va_end) {
+      *out_host = reinterpret_cast<void*>(r.host_begin + static_cast<std::uintptr_t>(va - r.va_begin));
+      return 0;
+    }
+  }
+  for (const auto& r : s.imported) {
+    if (va >= r.va_begin && va_end <= r.va_end) {
+      *out_host = reinterpret_cast<void*>(r.host_begin + static_cast<std::uintptr_t>(va - r.va_begin));
+      return 0;
+    }
+  }
+  return -1;
+}
+
+bool mf_vk_direct_is_host_cached(const void* ptr) {
+  if (ptr == nullptr || !ensure_initialized()) return true;
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  std::shared_lock lock(s.alloc_mu);
+  const auto it = std::upper_bound(
+      s.allocs.begin(), s.allocs.end(), addr,
+      [](std::uintptr_t a, const AllocRecord& r) { return a < r.host_begin; });
+  if (it != s.allocs.begin()) {
+    const auto& r = *(it - 1);
+    if (addr >= r.host_begin && addr < r.host_end) {
+      return r.host_cached;
+    }
+  }
+  return true;
+}
+
+bool mf_vk_direct_copy_d2h(void* dst_host, const void* src_mapped, size_t bytes) {
+  if (!dst_host || !src_mapped || !bytes || !ensure_initialized()) return false;
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(src_mapped);
+  mf_backend_memory_v1 src_mem = 0U;
+  std::uint64_t src_off = 0U;
+  {
+    std::shared_lock lock(s.alloc_mu);
+    const auto it = std::upper_bound(
+        s.allocs.begin(), s.allocs.end(), addr,
+        [](std::uintptr_t a, const AllocRecord& r) { return a < r.host_begin; });
+    if (it == s.allocs.begin()) return false;
+    const auto& r = *(it - 1);
+    if (addr < r.host_begin || addr + bytes > r.host_end) return false;
+    src_mem = r.mem;
+    src_off = static_cast<std::uint64_t>(addr - r.host_begin);
+  }
+  std::lock_guard lock(s.d2h_mu);
+  constexpr std::size_t kChunk = 8ULL * 1024ULL * 1024ULL;
+  const std::size_t need = std::min(bytes, kChunk);
+  if (s.d2h_staging_mem == 0U || s.d2h_staging_cap < need) {
+    if (s.d2h_staging_mem != 0U) {
+      s.api->free_memory(s.instance, s.d2h_staging_mem);
+      s.d2h_staging_mem = 0U;
+      s.d2h_staging_ptr = nullptr;
+      s.d2h_staging_cap = 0U;
+    }
+    const std::size_t cap = std::max(need, static_cast<std::size_t>(4ULL * 1024ULL * 1024ULL));
+    if (s.uni_ext->allocate_host_cached(s.instance, s.context, cap, 4096ULL, &s.d2h_staging_mem) !=
+        MF_BACKEND_SUCCESS) {
+      return false;
+    }
+    std::uint64_t dummy_va = 0U;
+    if (s.uni_ext->get_memory_info(s.instance, s.d2h_staging_mem, &s.d2h_staging_ptr, &dummy_va) !=
+            MF_BACKEND_SUCCESS ||
+        !s.d2h_staging_ptr) {
+      s.api->free_memory(s.instance, s.d2h_staging_mem);
+      s.d2h_staging_mem = 0U;
+      return false;
+    }
+    s.d2h_staging_cap = cap;
+  }
+  auto* dst_bytes = static_cast<std::uint8_t*>(dst_host);
+  std::size_t done = 0U;
+  while (done < bytes) {
+    const std::size_t chunk = std::min(bytes - done, s.d2h_staging_cap);
+    mf_backend_copy_v1 cpy{};
+    cpy.struct_size = sizeof(cpy);
+    cpy.destination = s.d2h_staging_mem;
+    cpy.destination_offset = 0U;
+    cpy.source = src_mem;
+    cpy.source_offset = src_off + done;
+    cpy.byte_count = chunk;
+    if (s.api->copy(s.instance, s.queue, &cpy, 0U) != MF_BACKEND_SUCCESS ||
+        s.api->synchronize_queue(s.instance, s.queue, kSyncTimeoutNs) != MF_BACKEND_SUCCESS) {
+      return false;
+    }
+    std::memcpy(dst_bytes + done, s.d2h_staging_ptr, chunk);
+    done += chunk;
+  }
+  return true;
+}
+
+void mf_vk_queue_begin_graph(void) {
+  state().graph_epoch.fetch_add(1U, std::memory_order_relaxed);
+  g_tls_graph_final = false;
+}
+
+uint64_t mf_vk_queue_graph_epoch(void) {
+  return state().graph_epoch.load(std::memory_order_relaxed);
+}
+
+void mf_vk_queue_set_graph_async(bool enabled) {
+  const bool was_async = g_tls_graph_async;
+  g_tls_graph_async = enabled;
+  if (!enabled) {
+    g_tls_graph_final = false;
+    if (was_async) {
+      auto& s = state();
+      if (s.initialized.load(std::memory_order_acquire) && s.uni_ext->flush_queue != nullptr) {
+        (void)s.uni_ext->flush_queue(s.instance, s.queue);
+      }
+    }
+  }
+}
+
+void mf_vk_queue_set_graph_final(bool enabled) {
+  g_tls_graph_final = enabled;
+}
+
+bool mf_vk_queue_is_graph_async(void) {
+  return g_tls_graph_async;
+}
+
+bool mf_vk_queue_flush(void) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (s.wedged.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!s.has_pending.exchange(false, std::memory_order_acq_rel)) {
+    return true;
+  }
+  const std::uint64_t t0 = now_ns();
+  const mf_backend_status_v1 st = s.api->synchronize_queue(s.instance, s.queue, kSyncTimeoutNs);
+  s.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  s.flush_count.fetch_add(1U, std::memory_order_relaxed);
+  if (st != MF_BACKEND_SUCCESS) {
+    s.wedged.store(true, std::memory_order_release);
+    return false;
+  }
+  return true;
+}
+
+uint64_t mf_vk_queue_queued(void) {
+  return state().queued_count.load(std::memory_order_relaxed);
+}
+
+uint64_t mf_vk_queue_flushes(void) {
+  return state().flush_count.load(std::memory_order_relaxed);
+}
+
+double mf_vk_queue_wait_seconds(void) {
+  return static_cast<double>(state().wait_ns.load(std::memory_order_relaxed)) * 1e-9;
+}
+
+uint64_t mf_vk_measurement_start(void) {
+  return now_ns();
+}
+
+void mf_vk_measurement_transfer(uint64_t started) {
+  state().transfer_ns.fetch_add(now_ns() - started, std::memory_order_relaxed);
+}
+
+bool mf_compute_vk_weights_are_w4(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* value = std::getenv("MF_METAFLUX_WEIGHTS");
+    cached = (value != nullptr && std::strcmp(value, "w8") == 0) ? 0 : 1;
+  }
+  return cached == 1;
+}
+
+bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k, uint32_t n,
+                               mf_compute_decode_row decode, mf_compute_weight* weight) {
+  if (!weight || !source || !decode || !k || (k % 256U) != 0U || !n || (n % 128U) != 0U ||
+      n > 262144U) {
+    return false;
+  }
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  std::memset(weight, 0, sizeof(*weight));
+  weight->generation = gen;
+  weight->k = k;
+  weight->n = n;
+  weight->w4 = mf_compute_vk_weights_are_w4();
+  weight->packed_bytes = static_cast<std::size_t>(k / (weight->w4 ? 8U : 4U)) * n * sizeof(std::uint32_t);
+  weight->scales_bytes = static_cast<std::size_t>(k / 32U) * n * sizeof(std::uint16_t);
+  if (mf_vk_direct_alloc_device(weight->packed_bytes, &weight->packed_host, &weight->packed_va) != 0) {
+    return false;
+  }
+  if (mf_vk_direct_alloc_device(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
+    mf_compute_vk_release_weight(weight);
+    return false;
+  }
+
+  constexpr std::uint32_t kMaxThreads = 8U;
+  std::uint32_t n_threads = (n >= 512U && k >= 1024U) ? kMaxThreads : 1U;
+  const std::uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
+  if (cols_per == 0U) n_threads = 1U;
+  std::array<PackWeightTask, kMaxThreads> tasks{};
+  std::array<pthread_t, kMaxThreads> tids{};
+  std::uint32_t active = 0U;
+  for (std::uint32_t t = 0U; t < n_threads; ++t) {
+    const std::uint32_t cb = t * cols_per;
+    if (cb >= n) break;
+    const std::uint32_t ce = (t + 1U == n_threads || cb + cols_per > n) ? n : (cb + cols_per);
+    tasks[active] = PackWeightTask{
+        static_cast<const char*>(source), row_stride, k, n, cb, ce, weight->w4, decode,
+        static_cast<std::uint32_t*>(weight->packed_host),
+        static_cast<std::uint16_t*>(weight->scales_host), false};
+    ++active;
+  }
+  if (active <= 1U) {
+    pack_weight_worker(&tasks[0]);
+  } else {
+    std::uint32_t spawned = 0U;
+    for (std::uint32_t t = 1U; t < active; ++t) {
+      if (pthread_create(&tids[t], nullptr, pack_weight_worker, &tasks[t]) == 0) {
+        ++spawned;
+      } else {
+        pack_weight_worker(&tasks[t]);
+        tids[t] = pthread_t{};
+      }
+    }
+    pack_weight_worker(&tasks[0]);
+    for (std::uint32_t t = 1U; t < active; ++t) {
+      if (spawned && tids[t]) {
+        pthread_join(tids[t], nullptr);
+      }
+    }
+  }
+  for (std::uint32_t t = 0U; t < active; ++t) {
+    if (!tasks[t].ok) {
+      mf_compute_vk_release_weight(weight);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool mf_compute_vk_pack_weight_gpu(uint32_t, uint64_t, size_t, uint32_t, uint32_t,
+                                   mf_compute_weight*) {
+  return false;
+}
+
+void mf_compute_vk_release_weight(mf_compute_weight* weight) {
+  if (!weight) return;
+  if (weight->generation == mf_vk_direct_generation()) {
+    if (weight->packed_host) (void)mf_vk_direct_free(weight->packed_host, weight->packed_bytes);
+    if (weight->scales_host) (void)mf_vk_direct_free(weight->scales_host, weight->scales_bytes);
+  }
+  std::memset(weight, 0, sizeof(*weight));
+}
+
+void mf_compute_vk_release_affine(mf_compute_affine_weight* w) {
+  if (!w) return;
+  if (w->generation == mf_vk_direct_generation()) {
+    if (w->packed_host) (void)mf_vk_direct_free(w->packed_host, w->packed_bytes);
+    if (w->scales_host) (void)mf_vk_direct_free(w->scales_host, w->group_bytes);
+    if (w->offsets_host) {
+      (void)mf_vk_direct_free(w->offsets_host, w->offset_bytes ? w->offset_bytes : w->group_bytes);
+    }
+  }
+  std::memset(w, 0, sizeof(*w));
+}
+
+bool mf_compute_vk_pack_affine(const void* src, size_t stride, uint32_t k, uint32_t n, bool offsets,
+                               mf_compute_decode_affine_row decode, mf_compute_affine_weight* w) {
+  if (!src || !w || !decode || !k || (k % 256U) != 0U || !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k) * n;
+  w->group_bytes = static_cast<std::size_t>(k / 16U) * n * sizeof(float);
+  w->offset_bytes = offsets ? w->group_bytes : 0U;
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0 ||
+      (offsets && mf_vk_direct_alloc_device(w->offset_bytes, &w->offsets_host, &w->offsets_va) != 0)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  if (!run_affine_pack(APACK_I8, src, stride, k, n, offsets, decode, nullptr, w)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
+}
+
+bool mf_compute_vk_pack_affine_u4(const void* src, size_t stride, uint32_t k, uint32_t n,
+                                  bool offsets, mf_compute_decode_affine_row decode,
+                                  mf_compute_affine_weight* w) {
+  if (!src || !w || !decode || !k || (k % 256U) != 0U || !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k / 8U) * n * sizeof(std::uint32_t);
+  w->group_bytes = static_cast<std::size_t>(k / 32U) * n * sizeof(float);
+  w->offset_bytes = offsets ? w->group_bytes : 0U;
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0 ||
+      (offsets && mf_vk_direct_alloc_device(w->offset_bytes, &w->offsets_host, &w->offsets_va) != 0)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  if (!run_affine_pack(APACK_U4, src, stride, k, n, offsets, decode, nullptr, w)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
+}
+
+bool mf_compute_vk_pack_affine_i6(const void* src, size_t stride, uint32_t k, uint32_t n,
+                                  mf_compute_decode_affine_row decode,
+                                  mf_compute_affine_weight* w) {
+  if (!src || !w || !decode || !k || (k % 256U) != 0U || !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k / 16U) * 3U * n * sizeof(std::uint32_t);
+  w->group_bytes = static_cast<std::size_t>(k / 16U) * n * sizeof(float);
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  if (!run_affine_pack(APACK_I6, src, stride, k, n, false, decode, nullptr, w)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
+}
+
+bool mf_compute_vk_pack_affine_i6_block256(const void* src, size_t stride, uint32_t k, uint32_t n,
+                                           mf_compute_decode_i6_block256_row decode,
+                                           mf_compute_affine_weight* w) {
+  if (!src || !w || !decode || !k || (k % 256U) != 0U || !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k / 16U) * 3U * n * sizeof(std::uint32_t);
+  w->group_bytes = static_cast<std::size_t>(k / 16U) * n;
+  w->offset_bytes = static_cast<std::size_t>(k / 256U) * n * sizeof(std::uint16_t);
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0 ||
+      mf_vk_direct_alloc_device(w->offset_bytes, &w->offsets_host, &w->offsets_va) != 0) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  if (!run_affine_pack(APACK_I6_BLOCK256, src, stride, k, n, true, nullptr, decode, w)) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
+}
+
+bool mf_compute_vk_pack_affine_u4_gpu(uint64_t, size_t, uint32_t, uint32_t,
+                                      mf_compute_affine_weight*) {
+  return false;
+}
+
+bool mf_compute_vk_pack_affine_i6_block256_gpu(uint64_t, size_t, uint32_t, uint32_t,
+                                               mf_compute_affine_weight*) {
+  return false;
+}
+
+const void* mf_compute_vk_activation_scratch(size_t* capacity) {
+  if (capacity != nullptr) {
+    *capacity = g_mm_tls.a_cap;
+  }
+  return g_mm_tls.a_cpu;
+}
+
+uint64_t mf_compute_vk_activation_scratch_va(void) {
+  return g_mm_tls.a_va;
+}
+
+bool mf_compute_vk_reserve_activation_f16(uint32_t m, uint32_t k, uint64_t* out_f16_va) {
+  if (!m || !k || !out_f16_va || m > (UINT32_MAX - 1023U) / k) return false;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  bind_matmul_scratch_gen(gen);
+  const std::size_t bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+  if (!ensure_scratch(&g_mm_tls.a_cpu, &g_mm_tls.a_va, &g_mm_tls.a_cap, bytes)) return false;
+  g_mm_tls.saved_version = 0U;
+  g_mm_tls.saved_cast_valid = false;
+  g_mm_tls.saved_out_count = 0U;
+  g_mm_tls.partials_slot = 0U;
+  g_mm_tls.partials_slot_stride = 0U;
+  *out_f16_va = g_mm_tls.a_va;
+  return true;
+}
+
+void mf_compute_vk_commit_activation_f16(uint64_t source_va, uint64_t version, uint32_t m,
+                                         uint32_t k) {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || !version || !source_va) return;
+  g_mm_tls.saved_version = version;
+  g_mm_tls.saved_gen = gen;
+  g_mm_tls.saved_source = source_va;
+  g_mm_tls.saved_m = m;
+  g_mm_tls.saved_k = k;
+  g_mm_tls.saved_cast_valid = true;
+  g_mm_tls.saved_out_count = 0U;
+  g_mm_tls.partials_slot = 0U;
+  g_mm_tls.partials_slot_stride = 0U;
+}
+
+mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
+                                           const mf_compute_call* call) {
+  if (!context || !call || !context->generation ||
+      context->generation != mf_vk_direct_generation()) {
+    return MF_BACKEND_DEVICE_LOST;
+  }
+  if (call->argument_format == MF_COMPUTE_ARGUMENTS_DESCRIPTOR) {
+    if (call->operation == MF_COMPUTE_GEMM) {
+      if (call->argument_size != sizeof(mf_gemm_descriptor_t)) return MF_BACKEND_INVALID_ARGUMENT;
+      const auto* desc = static_cast<const mf_gemm_descriptor_t*>(call->arguments);
+      if (desc->quant_flags == MF_GEMM_QUANT_I8_AFFINE_GROUP16 ||
+          desc->quant_flags == MF_GEMM_QUANT_U4_AFFINE_GROUP32 ||
+          desc->quant_flags == MF_GEMM_QUANT_I6_AFFINE_GROUP16 ||
+          desc->quant_flags == MF_GEMM_QUANT_I6_BLOCK256_GROUP16) {
+        return dispatch_affine_gemm(context, desc);
+      }
+      return MF_BACKEND_UNSUPPORTED;
+    }
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (call->argument_format != MF_COMPUTE_ARGUMENTS_NATIVE) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+
+  bool ok = false;
+  switch (call->operation) {
+    case MF_COMPUTE_GEMM:
+      if (call->argument_size == sizeof(mf_compute_dense_f32_matmul_request) &&
+          call->result_size == 0U) {
+        ok = dispatch_dense_f32_matmul(
+            static_cast<const mf_compute_dense_f32_matmul_request*>(call->arguments));
+        break;
+      }
+      if (call->result_size != sizeof(mf_compute_matmul_result)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      if (call->argument_size == sizeof(mf_compute_matmul_residual_norm_request)) {
+        ok = dispatch_matmul_residual_norm(
+            static_cast<const mf_compute_matmul_residual_norm_request*>(call->arguments),
+            static_cast<mf_compute_matmul_result*>(call->result));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_fused_matmul)) {
+        const auto* a = static_cast<const mf_compute_fused_matmul*>(call->arguments);
+        ok = dispatch_matmul_fused(&a->request, static_cast<mf_compute_matmul_result*>(call->result),
+                                   a->input_version, a->bias_va);
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_versioned_matmul)) {
+        const auto* a = static_cast<const mf_compute_versioned_matmul*>(call->arguments);
+        ok = dispatch_matmul_fused(&a->request, static_cast<mf_compute_matmul_result*>(call->result),
+                                   a->input_version, 0U);
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_matmul_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_matmul_fused(static_cast<const mf_compute_matmul_request*>(call->arguments),
+                                 static_cast<mf_compute_matmul_result*>(call->result), 0U, 0U);
+      break;
+
+    case MF_COMPUTE_NORM:
+      if (call->argument_size == sizeof(mf_compute_residual_norm_f16_request)) {
+        const auto* r = static_cast<const mf_compute_residual_norm_f16_request*>(call->arguments);
+        ok = dispatch_norm(&r->res.norm, r->y_f16, r->res.residual_in, r->res.residual_out);
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_residual_norm_request)) {
+        const auto* r = static_cast<const mf_compute_residual_norm_request*>(call->arguments);
+        ok = dispatch_norm(&r->norm, 0U, r->residual_in, r->residual_out);
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_norm_f16_request)) {
+        const auto* r = static_cast<const mf_compute_norm_f16_request*>(call->arguments);
+        ok = dispatch_norm(&r->norm, r->y_f16, 0U, 0U);
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_norm_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_norm(static_cast<const mf_compute_norm_request*>(call->arguments), 0U, 0U, 0U);
+      break;
+
+    case MF_COMPUTE_ADD:
+    case MF_COMPUTE_MUL:
+    case MF_COMPUTE_GLU: {
+      if (call->operation == MF_COMPUTE_GLU &&
+          call->argument_size == sizeof(mf_compute_glu_f16_request)) {
+        const auto* r = static_cast<const mf_compute_glu_f16_request*>(call->arguments);
+        ok = dispatch_binary(MF_COMPUTE_GLU_F32, &r->binary, r->c_f16);
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_binary_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      const mf_compute_binary_kind kind =
+          (call->operation == MF_COMPUTE_ADD)
+              ? MF_COMPUTE_ADD_F32
+              : ((call->operation == MF_COMPUTE_MUL) ? MF_COMPUTE_MUL_F32 : MF_COMPUTE_GLU_F32);
+      ok = dispatch_binary(kind, static_cast<const mf_compute_binary_request*>(call->arguments), 0U);
+      break;
+    }
+
+    case MF_COMPUTE_ROPE:
+      if (call->argument_size == sizeof(mf_compute_rope_kv_request)) {
+        ok = dispatch_rope_kv(static_cast<const mf_compute_rope_kv_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_versioned_rope)) {
+        const auto* a = static_cast<const mf_compute_versioned_rope*>(call->arguments);
+        ok = dispatch_rope(&a->request, a->input_version);
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_rope_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_rope(static_cast<const mf_compute_rope_request*>(call->arguments), 0U);
+      break;
+
+    case MF_COMPUTE_ATTENTION:
+      if (call->argument_size != sizeof(mf_compute_attention_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_attention(static_cast<const mf_compute_attention_request*>(call->arguments));
+      break;
+
+    case MF_COMPUTE_DIRECT_KV:
+      if (call->argument_size == sizeof(mf_compute_get_rows_request)) {
+        ok = dispatch_get_rows(static_cast<const mf_compute_get_rows_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_kv_rows_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_kv_rows(static_cast<const mf_compute_kv_rows_request*>(call->arguments));
+      break;
+
+    case MF_COMPUTE_FFN:
+      if (call->argument_size != sizeof(mf_compute_ffn_swiglu_request) ||
+          call->result_size != sizeof(mf_compute_matmul_result)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_ffn_swiglu(static_cast<const mf_compute_ffn_swiglu_request*>(call->arguments),
+                               static_cast<mf_compute_matmul_result*>(call->result));
+      break;
+
+    case MF_COMPUTE_FILL:
+      if (call->argument_size == sizeof(mf_compute_pad_request)) {
+        ok = dispatch_pad(static_cast<const mf_compute_pad_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_fill_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_fill(static_cast<const mf_compute_fill_request*>(call->arguments));
+      break;
+
+    case MF_COMPUTE_REDUCE:
+      if (call->argument_size == sizeof(mf_compute_top_k_request)) {
+        ok = dispatch_top_k(static_cast<const mf_compute_top_k_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_argsort_request)) {
+        ok = dispatch_argsort(static_cast<const mf_compute_argsort_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size != sizeof(mf_compute_argmax_request)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      ok = dispatch_argmax(static_cast<const mf_compute_argmax_request*>(call->arguments));
+      break;
+
+    default:
+      return MF_BACKEND_UNSUPPORTED;
+  }
+  return ok ? MF_BACKEND_SUCCESS : MF_BACKEND_INTERNAL_ERROR;
+}
+
+mf_backend_status_v1 mf_compute_vk_invoke(mf_compute_context* context, uint32_t operation,
+                                          const void* arguments, size_t argument_size,
+                                          void* result, size_t result_size) {
+  return mf_compute_vk_invoke_format(context, operation, MF_COMPUTE_ARGUMENTS_NATIVE, arguments,
+                                     argument_size, result, result_size);
+}
+
+mf_backend_status_v1 mf_compute_vk_invoke_format(mf_compute_context* context, uint32_t operation,
+                                                 uint32_t format, const void* arguments,
+                                                 size_t argument_size, void* result,
+                                                 size_t result_size) {
+  mf_compute_call call{};
+  call.struct_size = static_cast<std::uint32_t>(sizeof(call));
+  call.operation = operation;
+  call.argument_format = format;
+  call.arguments = arguments;
+  call.argument_size = argument_size;
+  call.result = result;
+  call.result_size = result_size;
+  return mf_compute_vk_execute(context, &call);
+}
+
+} // extern "C"

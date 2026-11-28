@@ -69,8 +69,8 @@ UniGraph::~UniGraph() noexcept {
 }
 
 UniQueue::UniQueue(UniDevice& device) : device_(device) {
-  batch_limit_ = read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 64U, 1U, 512U);
-  spin_us_ = read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 50U, 0U, 5000U);
+  batch_limit_ = read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 512U, 1U, 2048U);
+  spin_us_ = read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 200U, 0U, 5000U);
   force_barrier_ = read_env_u32("METAFLUX_VULKAN_UNI_FORCE_BARRIER", 0U, 0U, 1U) != 0U;
 }
 
@@ -945,6 +945,89 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
 
   if (cur_slot.dispatch_count >= batch_limit_) {
+    return flush_locked(false);
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeline,
+                                                       const void* push_bytes,
+                                                       std::uint32_t push_size, std::uint32_t gx,
+                                                       std::uint32_t gy, std::uint32_t gz,
+                                                       std::uint32_t flags) noexcept {
+  if (pipeline.mode() != MF_VULKAN_UNI_MODE_BDA_PUSH_CONST || gx == 0U || gy == 0U || gz == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const std::uint32_t pc_limit = device_.push_constant_limit();
+  if (push_size > pc_limit || (push_size > 0U && push_bytes == nullptr)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::lock_guard lock(mutex_);
+  const auto& d = device_.ddisp();
+
+  alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf{};
+  const std::uint32_t send_bytes = std::min(
+      std::max(static_cast<std::uint32_t>(align_up_sz(push_size, 4U)), pipeline.push_constant_bytes()),
+      pc_limit);
+  if (push_size > 0U) {
+    std::memcpy(push_buf.data(), push_bytes, push_size);
+  }
+  const bool skip_barrier = !force_barrier_ && ((flags & MF_VULKAN_UNI_DISPATCH_NO_BARRIER) != 0U);
+  const bool flush_now = (flags & MF_VULKAN_UNI_DISPATCH_FLUSH_NOW) != 0U;
+
+  if (capturing_) {
+    if (capture_dispatch_count_ > 0U && !skip_barrier) {
+      emit_intra_batch_barrier_locked(capture_cmd_);
+    }
+    capture_hazard_.overflow = true;
+    if (capture_last_pipeline_ != pipeline.handle()) {
+      d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      capture_last_pipeline_ = pipeline.handle();
+    }
+    if (send_bytes > 0U) {
+      d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                           send_bytes, push_buf.data());
+    }
+    d.cmd_dispatch(capture_cmd_, gx, gy, gz);
+    ++capture_dispatch_count_;
+    return MF_BACKEND_SUCCESS;
+  }
+
+  if (pending_graph_count_ > 0U) {
+    const auto fl_st = flush_pending_graphs_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+
+  const auto rec_st = ensure_recording_locked();
+  if (rec_st != MF_BACKEND_SUCCESS) {
+    return rec_st;
+  }
+
+  auto& slot = slots_[active_slot_];
+  if (slot.dispatch_count > 0U && !skip_barrier) {
+    emit_intra_batch_barrier_locked(slot.cmd);
+  }
+  slot.hazard.overflow = true;
+
+  if (slot.last_pipeline != pipeline.handle()) {
+    d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+    slot.last_pipeline = pipeline.handle();
+  }
+  if (send_bytes > 0U) {
+    d.cmd_push_constants(slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U, send_bytes,
+                         push_buf.data());
+  }
+  d.cmd_dispatch(slot.cmd, gx, gy, gz);
+  ++slot.dispatch_count;
+  last_recorded_timeline_ = slot.pending_timeline;
+  device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
+
+  if (flush_now) {
+    return flush_locked(true);
+  }
+  if (slot.dispatch_count >= batch_limit_) {
     return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;

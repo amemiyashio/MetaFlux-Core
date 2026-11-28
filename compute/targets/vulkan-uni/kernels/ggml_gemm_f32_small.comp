@@ -1,0 +1,77 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Small dense F32 x F32 matmul C[M, N] = A[M, K] * B^T[N, K] (K <= 256, K % 4 == 0, N <= 256).
+// 1 WG (256 threads) = up to 4 output rows x 32 output cols (8 K-lanes/col, subgroup shuffle reduce).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t c_addr;
+  uint64_t a_addr;
+  uint64_t b_addr;
+  uint M;
+  uint N;
+  uint K;
+  uint pad;
+} pc;
+
+shared float lds_a[4][256];
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint row0 = gl_WorkGroupID.y * 4u;
+  const uint col_base = gl_WorkGroupID.x * 32u;
+  if (row0 >= pc.M || col_base >= pc.N) {
+    return;
+  }
+  F32In A = F32In(pc.a_addr);
+  if (lid < pc.K) {
+    for (uint r = 0u; r < 4u; ++r) {
+      lds_a[r][lid] = (row0 + r < pc.M) ? A.data[(row0 + r) * pc.K + lid] : 0.0;
+    }
+  }
+  barrier();
+
+  const uint col = col_base + (lid >> 3u);
+  const uint kl = lid & 7u;
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  if (col < pc.N) {
+    F32In B = F32In(pc.b_addr + uint64_t(col) * uint64_t(pc.K) * 4ul);
+    for (uint kk = kl * 4u; kk < pc.K; kk += 32u) {
+      for (uint e = 0u; e < 4u; ++e) {
+        const float bv = B.data[kk + e];
+        acc0 = fma(lds_a[0][kk + e], bv, acc0);
+        acc1 = fma(lds_a[1][kk + e], bv, acc1);
+        acc2 = fma(lds_a[2][kk + e], bv, acc2);
+        acc3 = fma(lds_a[3][kk + e], bv, acc3);
+      }
+    }
+  }
+
+  // 8-lane horizontal sum via portable subgroupShuffleXor (8 lanes lie within one Wave32).
+  acc0 += subgroupShuffleXor(acc0, 1u); acc1 += subgroupShuffleXor(acc1, 1u);
+  acc2 += subgroupShuffleXor(acc2, 1u); acc3 += subgroupShuffleXor(acc3, 1u);
+  acc0 += subgroupShuffleXor(acc0, 2u); acc1 += subgroupShuffleXor(acc1, 2u);
+  acc2 += subgroupShuffleXor(acc2, 2u); acc3 += subgroupShuffleXor(acc3, 2u);
+  acc0 += subgroupShuffleXor(acc0, 4u); acc1 += subgroupShuffleXor(acc1, 4u);
+  acc2 += subgroupShuffleXor(acc2, 4u); acc3 += subgroupShuffleXor(acc3, 4u);
+
+  if (kl == 0u && col < pc.N) {
+    F32Out C = F32Out(pc.c_addr);
+    if (row0 + 0u < pc.M) C.data[(row0 + 0u) * pc.N + col] = acc0;
+    if (row0 + 1u < pc.M) C.data[(row0 + 1u) * pc.N + col] = acc1;
+    if (row0 + 2u < pc.M) C.data[(row0 + 2u) * pc.N + col] = acc2;
+    if (row0 + 3u < pc.M) C.data[(row0 + 3u) * pc.N + col] = acc3;
+  }
+}

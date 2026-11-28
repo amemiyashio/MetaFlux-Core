@@ -156,7 +156,25 @@ typedef struct mf_backend_vulkan_uni_ext_v1 {
   /* GPU-side cross-queue timeline semaphore wait (zero CPU stall). */
   mf_backend_status_v1 (*queue_wait_event)(mf_backend_instance_v1 instance,
                                            mf_backend_queue_v1 queue, mf_backend_event_v1 event);
+  /* Query host-mapped pointer (NULL if not host-visible) and 64-bit GPU BDA. */
+  mf_backend_status_v1 (*get_memory_info)(mf_backend_instance_v1 instance,
+                                          mf_backend_memory_v1 memory, void** out_mapped_ptr,
+                                          uint64_t* out_device_address);
+  /* Allocate HOST_VISIBLE | HOST_COHERENT | HOST_CACHED GPU-accessible memory. */
+  mf_backend_status_v1 (*allocate_host_cached)(mf_backend_instance_v1 instance,
+                                               mf_backend_context_v1 context, uint64_t byte_count,
+                                               uint64_t alignment,
+                                               mf_backend_memory_v1* out_memory);
+  /* Zero-overhead raw BDA push-constant compute dispatch. */
+  mf_backend_status_v1 (*submit_raw_bda)(mf_backend_instance_v1 instance,
+                                         mf_backend_queue_v1 queue, mf_backend_module_v1 module,
+                                         const void* push_bytes, uint32_t push_size,
+                                         uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                                         uint32_t flags);
 } mf_backend_vulkan_uni_ext_v1;
+
+#define MF_VULKAN_UNI_DISPATCH_NO_BARRIER (UINT32_C(1) << 0U)
+#define MF_VULKAN_UNI_DISPATCH_FLUSH_NOW (UINT32_C(1) << 1U)
 
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;

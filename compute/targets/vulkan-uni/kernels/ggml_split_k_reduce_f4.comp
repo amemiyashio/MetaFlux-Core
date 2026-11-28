@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Vectorized 2D Split-K reduction: out[row, col] = sum_p partials[(row * split_k + p) * N + col] (+ bias[col]).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t partials_addr;
+  uint64_t bias_addr;
+  uint M;
+  uint N;
+  uint split_k;
+  uint pad;
+} pc;
+
+void main() {
+  const uint col4 = gl_GlobalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  const uint n4 = pc.N >> 2u;
+  if (col4 >= n4 || row >= pc.M) {
+    return;
+  }
+  Vec4In P = Vec4In(pc.partials_addr);
+  vec4 acc = vec4(0.0);
+  const uint base = row * pc.split_k * n4 + col4;
+  for (uint p = 0u; p < pc.split_k; ++p) {
+    acc += P.data[base + p * n4];
+  }
+  if (pc.bias_addr != 0ul) {
+    acc += Vec4In(pc.bias_addr).data[col4];
+  }
+  Vec4Out(pc.out_addr).data[row * n4 + col4] = acc;
+}

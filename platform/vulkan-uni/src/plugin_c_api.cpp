@@ -125,12 +125,23 @@ bool resolve_memory_slot(const void* ctx, mf_backend_memory_v1 handle,
   return true;
 }
 
-std::shared_mutex g_registry_mutex;
-vu::SlotTable<std::shared_ptr<VulkanUniInstance>> g_instances;
+struct InstanceRegistry {
+  std::shared_mutex mutex;
+  vu::SlotTable<std::shared_ptr<VulkanUniInstance>> instances;
+};
+
+InstanceRegistry& instance_registry() {
+  // Immortal registry avoids invoking Vulkan destroy APIs during C++ static teardown
+  // (after validation layer static dispatch tables are destroyed). Callers that own an
+  // explicit lifecycle call vuni_destroy_instance() to release all Vulkan handles.
+  static auto* reg = new InstanceRegistry();
+  return *reg;
+}
 
 std::shared_ptr<VulkanUniInstance> lookup_instance(mf_backend_instance_v1 id) {
-  std::shared_lock lock(g_registry_mutex);
-  const auto* found = g_instances.find(id);
+  auto& reg = instance_registry();
+  std::shared_lock lock(reg.mutex);
+  const auto* found = reg.instances.find(id);
   return found != nullptr ? *found : nullptr;
 }
 
@@ -301,8 +312,9 @@ mf_backend_status_v1 vuni_create_instance(const mf_backend_host_api_v1* host_api
     if (uni->initialize(nullptr)) {
       inst->uni = std::move(uni);
     }
-    std::unique_lock lock(g_registry_mutex);
-    const mf_backend_instance_v1 id = g_instances.emplace(std::move(inst));
+    auto& reg = instance_registry();
+    std::unique_lock lock(reg.mutex);
+    const mf_backend_instance_v1 id = reg.instances.emplace(std::move(inst));
     *out_instance = id;
     return MF_BACKEND_SUCCESS;
   } catch (...) {
@@ -313,13 +325,14 @@ mf_backend_status_v1 vuni_create_instance(const mf_backend_host_api_v1* host_api
 void vuni_destroy_instance(mf_backend_instance_v1 instance) {
   std::shared_ptr<VulkanUniInstance> owned;
   {
-    std::unique_lock lock(g_registry_mutex);
-    auto* found = g_instances.find(instance);
+    auto& reg = instance_registry();
+    std::unique_lock lock(reg.mutex);
+    auto* found = reg.instances.find(instance);
     if (found == nullptr) {
       return;
     }
     owned = std::move(*found);
-    g_instances.erase(instance);
+    reg.instances.erase(instance);
   }
 }
 
@@ -933,6 +946,74 @@ mf_backend_status_v1 vuni_queue_wait_event(mf_backend_instance_v1 instance,
   return (*q_ptr)->queue->enqueue_gpu_wait((*prod_q_ptr)->queue->timeline_semaphore(), tl);
 }
 
+mf_backend_status_v1 vuni_get_memory_info(mf_backend_instance_v1 instance,
+                                          mf_backend_memory_v1 memory, void** out_mapped_ptr,
+                                          std::uint64_t* out_device_address) {
+  auto inst = lookup_instance(instance);
+  if (!inst || memory == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  const auto* mrec = inst->memories.find(memory);
+  if (mrec == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (out_mapped_ptr != nullptr) {
+    *out_mapped_ptr = mrec->alloc.mapped;
+  }
+  if (out_device_address != nullptr) {
+    *out_device_address = mrec->alloc.bda;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_allocate_host_cached(mf_backend_instance_v1 instance,
+                                               mf_backend_context_v1 context,
+                                               std::uint64_t byte_count, std::uint64_t alignment,
+                                               mf_backend_memory_v1* out_memory) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_memory == nullptr || byte_count == 0ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (alignment != 0ULL && (alignment & (alignment - 1ULL)) != 0ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  *out_memory = 0U;
+  std::unique_lock lock(inst->table_mutex);
+  auto* crec = inst->contexts.find(context);
+  if (crec == nullptr || !(*crec)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  vu::UniAllocation alloc{};
+  const auto st =
+      (*crec)->memory_pool->allocate_in_tier(byte_count, alignment, vu::MemoryTier::HostCached, alloc);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  *out_memory = inst->memories.emplace(MemoryRecord{context, alloc, byte_count});
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_submit_raw_bda(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                         mf_backend_module_v1 module, const void* push_bytes,
+                                         std::uint32_t push_size, std::uint32_t grid_x,
+                                         std::uint32_t grid_y, std::uint32_t grid_z,
+                                         std::uint32_t flags) {
+  auto inst = lookup_instance(instance);
+  if (!inst || module == 0U || grid_x == 0U || grid_y == 0U || grid_z == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec_ptr = inst->queues.find(queue);
+  auto* mrec_ptr = inst->modules.find(module);
+  if (qrec_ptr == nullptr || !(*qrec_ptr) || mrec_ptr == nullptr || !(*mrec_ptr) ||
+      (*qrec_ptr)->context_id != (*mrec_ptr)->context_id) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec_ptr)->queue->record_raw_bda_dispatch(*(*mrec_ptr)->pipeline, push_bytes, push_size,
+                                                     grid_x, grid_y, grid_z, flags);
+}
+
 mf_backend_status_v1 vuni_create_event(mf_backend_instance_v1 instance,
                                        mf_backend_context_v1 context,
                                        mf_backend_event_v1* out_event) {
@@ -1071,6 +1152,9 @@ extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
     ext.destroy_graph = &vuni_destroy_graph;
     ext.import_host_memory = &vuni_import_host_memory;
     ext.queue_wait_event = &vuni_queue_wait_event;
+    ext.get_memory_info = &vuni_get_memory_info;
+    ext.allocate_host_cached = &vuni_allocate_host_cached;
+    ext.submit_raw_bda = &vuni_submit_raw_bda;
     return ext;
   }();
 

@@ -2,7 +2,7 @@
 # its own dynamic-backend path, which is the application-side entry to the
 # repository's direct GPU execution. It is built from the client's pinned
 # headers so the backend api_version matches the client that loads it.
-if(METAFLUX_BUILD_LLAMA_BACKEND)
+if(METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
   if(NOT METAFLUX_LLAMA_CPP_SOURCE)
     foreach(_src_cand
         "${PROJECT_SOURCE_DIR}/tmp/build/llama.cpp-source"
@@ -41,9 +41,12 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   endif()
   if(NOT METAFLUX_LLAMA_CPP_LIBRARY OR NOT EXISTS "${METAFLUX_LLAMA_CPP_LIBRARY}")
     message(FATAL_ERROR
-      "METAFLUX_BUILD_LLAMA_BACKEND needs METAFLUX_LLAMA_CPP_LIBRARY. "
+      "METAFLUX_BUILD_LLAMA_BACKEND/METAFLUX_BUILD_LLAMA_VULKAN_BACKEND needs METAFLUX_LLAMA_CPP_LIBRARY. "
       "Please build the manifest-pinned client in tmp/build/llama.cpp-client using adapters/ggml/build.sh")
   endif()
+endif()
+
+if(METAFLUX_BUILD_LLAMA_BACKEND)
 
   # The repository's KFD bridge and kernel code object are what the module
   # executes with, so they are compiled into it rather than reached through the
@@ -269,4 +272,91 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND TARGET metaflux_adapter_ggml)
     COMMAND metaflux_ggml_w4a16_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
   set_tests_properties(metaflux.compute-routing.ggml-ops metaflux.compute-routing.ggml-w4
     PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
+endif()
+
+if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
+  if(NOT TARGET MetaFlux::ComputeVulkanUniDirect)
+    message(FATAL_ERROR
+      "METAFLUX_BUILD_LLAMA_VULKAN_BACKEND requires METAFLUX_BUILD_VULKAN_UNI_PLATFORM=ON "
+      "and METAFLUX_BUILD_COMPUTE_CORE=ON")
+  endif()
+
+  add_library(metaflux_adapter_ggml_vulkan MODULE
+    src/ggml_metaflux_backend.c
+    src/ggml_metaflux_buffer.c
+    src/ggml_metaflux_fusion.c
+    src/metaflux_matmul.c
+    src/metaflux_quant.c
+    src/metaflux_ops.c
+  )
+  add_library(MetaFlux::AdapterGgmlVulkan ALIAS metaflux_adapter_ggml_vulkan)
+  target_compile_definitions(metaflux_adapter_ggml_vulkan PRIVATE METAFLUX_GGML_BACKEND_VULKAN=1)
+  target_include_directories(metaflux_adapter_ggml_vulkan PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+  )
+  target_compile_features(metaflux_adapter_ggml_vulkan PRIVATE c_std_17)
+  target_link_libraries(metaflux_adapter_ggml_vulkan PRIVATE
+    "${METAFLUX_LLAMA_CPP_LIBRARY}"
+    MetaFlux::ComputeVulkanUniDirect
+    m
+    dl
+  )
+  set_target_properties(metaflux_adapter_ggml_vulkan PROPERTIES
+    PREFIX "" OUTPUT_NAME "libggml-metaflux-vulkan"
+    LINKER_LANGUAGE CXX
+  )
+  metaflux_register_component_graph_entry(
+    metaflux_adapter_ggml_vulkan adapters.ggml.vulkan application-host C
+  )
+  install(TARGETS metaflux_adapter_ggml_vulkan LIBRARY DESTINATION lib)
+
+  if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
+    if(NOT TARGET metaflux_adapter_ggml_parity)
+      add_executable(metaflux_adapter_ggml_parity tests/backend_parity.c)
+      target_include_directories(metaflux_adapter_ggml_parity PRIVATE
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+      )
+      target_compile_features(metaflux_adapter_ggml_parity PRIVATE c_std_17)
+      target_link_libraries(metaflux_adapter_ggml_parity PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}" m dl)
+    endif()
+    if(NOT TARGET metaflux_ggml_w4a16_parity)
+      add_executable(metaflux_ggml_w4a16_parity tests/test_w4a16_route.c)
+      target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
+        "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+      )
+      target_compile_features(metaflux_ggml_w4a16_parity PRIVATE c_std_17)
+      target_link_libraries(metaflux_ggml_w4a16_parity PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}" m dl)
+    endif()
+    if(NOT TARGET metaflux_ggml_affine_parity)
+      add_executable(metaflux_ggml_affine_parity tests/test_affine_route.c)
+      target_include_directories(metaflux_ggml_affine_parity PRIVATE
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+        "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+      )
+      target_compile_features(metaflux_ggml_affine_parity PRIVATE c_std_17)
+      target_link_libraries(metaflux_ggml_affine_parity PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}" m dl)
+    endif()
+    add_executable(metaflux_vulkan_affine_parity tests/test_vulkan_affine_parity.c)
+    target_include_directories(metaflux_vulkan_affine_parity PRIVATE
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+      "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
+    )
+    target_compile_features(metaflux_vulkan_affine_parity PRIVATE c_std_17)
+    target_link_libraries(metaflux_vulkan_affine_parity PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}" m dl)
+    add_test(NAME metaflux.vulkan-uni.ggml-ops
+      COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
+    add_test(NAME metaflux.vulkan-uni.ggml-w4
+      COMMAND metaflux_ggml_w4a16_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
+    add_test(NAME metaflux.vulkan-uni.ggml-affine
+      COMMAND metaflux_vulkan_affine_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
+    set_tests_properties(metaflux.vulkan-uni.ggml-ops metaflux.vulkan-uni.ggml-w4 metaflux.vulkan-uni.ggml-affine
+      PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
+    set_tests_properties(metaflux.vulkan-uni.ggml-w4
+      PROPERTIES ENVIRONMENT "MF_METAFLUX_W4_WMMA16=0")
+  endif()
 endif()

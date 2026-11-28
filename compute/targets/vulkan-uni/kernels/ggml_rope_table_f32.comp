@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Builds NeoX RoPE (cos, sin) table matching ggml's exact iterative theta_scale multiplication.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t table_addr;
+  uint64_t positions_addr;
+  uint tokens;
+  uint dims;
+  float freq_base;
+  float freq_scale;
+  float attn_factor;
+  uint pad;
+} pc;
+
+void main() {
+  const uint pair = gl_GlobalInvocationID.x;
+  const uint token = gl_WorkGroupID.y;
+  const uint pairs = pc.dims >> 1u;
+  if (pair >= pairs || token >= pc.tokens) {
+    return;
+  }
+  const float theta_scale = pow(pc.freq_base, -2.0 / float(pc.dims));
+  float theta = float(I32In(pc.positions_addr).data[token]);
+  for (uint p = 0u; p < pair; ++p) {
+    theta *= theta_scale;
+  }
+  const float angle = pc.freq_scale * theta;
+  const uint off = token * pc.dims + (pair << 1u);
+  F32Out tbl = F32Out(pc.table_addr);
+  tbl.data[off + 0u] = cos(angle) * pc.attn_factor;
+  tbl.data[off + 1u] = sin(angle) * pc.attn_factor;
+}

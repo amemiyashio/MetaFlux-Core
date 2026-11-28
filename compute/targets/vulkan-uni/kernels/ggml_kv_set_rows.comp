@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// KV / row scatter kernel (GGML_OP_SET_ROWS):
+//   flags bit 1 (2): dst is Q8_0 (grid_x = ceil(blocks/8), grid_y = rows)
+//   flags bit 2 (4): dst is Q4_0 (grid_x = ceil(blocks/8), grid_y = rows)
+//   flags bit 3 (8): dst is F32  (grid_x = ceil(columns/256), grid_y = rows)
+//   flags bit 4 (16): indices are int32 (else int64)
+//   default (0): dst is F16 (grid_x = ceil((columns/4)/256) if v4 else ceil(columns/256), grid_y = rows)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
+  int64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8Out {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8Out {
+  int8_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t src_addr;
+  uint64_t indices_addr;
+  uint64_t src_stride;
+  uint64_t dst_stride;
+  uint columns;
+  uint rows;
+  uint dst_rows;
+  uint flags;
+} pc;
+
+void main() {
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows) {
+    return;
+  }
+  const bool idx_i32 = (pc.flags & 16u) != 0u;
+  const int64_t target =
+      idx_i32 ? int64_t(I32In(pc.indices_addr).data[row]) : I64In(pc.indices_addr).data[row];
+  if (target < 0l || uint64_t(target) >= uint64_t(pc.dst_rows)) {
+    return;
+  }
+
+  const uint64_t srow_addr = pc.src_addr + uint64_t(row) * pc.src_stride;
+  const uint64_t drow_addr = pc.dst_addr + uint64_t(target) * pc.dst_stride;
+
+  const bool dst_f32 = (pc.flags & 8u) != 0u;
+  const bool dst_q8 = (pc.flags & 2u) != 0u;
+  const bool dst_q4 = (pc.flags & 4u) != 0u;
+
+  if (dst_f32) {
+    const uint col = gl_GlobalInvocationID.x;
+    if (col < pc.columns) {
+      F32Buf(drow_addr).data[col] = F32Buf(srow_addr).data[col];
+    }
+    return;
+  }
+
+  if (dst_q8 || dst_q4) {
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint blk = gl_WorkGroupID.x * 8u + wave;
+    const uint blocks = pc.columns >> 5u;
+    if (blk >= blocks) {
+      return;
+    }
+    const float v = F32Buf(srow_addr).data[blk * 32u + lane];
+    if (dst_q8) {
+      const float d = subgroupMax(abs(v)) / 127.0;
+      const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+      const int q = clamp(int(roundEven(v * id)), -127, 127);
+      const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
+      if (lane == 0u) {
+        F16Out(b_addr).data[0] = float16_t(d);
+      }
+      I8Out(b_addr + 2ul).data[lane] = int8_t(q);
+    } else {
+      const float av = abs(v);
+      const float amax = subgroupMax(av);
+      const uvec4 mask = subgroupBallot(av == amax);
+      const uint w = subgroupBallotFindLSB(mask);
+      const float mv = subgroupShuffle(v, w);
+      const float d = mv * (-0.125);
+      const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+      const uint xi = uint(clamp(int(v * id + 8.5), 0, 15));
+      const uint hi = subgroupShuffle(xi, lane + 16u);
+      const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
+      if (lane == 0u) {
+        F16Out(b_addr).data[0] = float16_t(d);
+      }
+      if (lane < 16u) {
+        U8Out(b_addr + 2ul).data[lane] = uint8_t(xi | (hi << 4u));
+      }
+    }
+    return;
+  }
+
+  // Default: F32 -> F16 (IEEE-754 RNE)
+  const bool v4 = ((pc.columns & 3u) == 0u) && ((srow_addr & 15ul) == 0ul) && ((drow_addr & 7ul) == 0ul);
+  if (v4) {
+    const uint col4 = gl_GlobalInvocationID.x;
+    if (col4 < (pc.columns >> 2u)) {
+      F16Vec4Out(drow_addr).data[col4] = f16vec4(Vec4In(srow_addr).data[col4]);
+    }
+  } else {
+    const uint col = gl_GlobalInvocationID.x;
+    if (col < pc.columns) {
+      F16Out(drow_addr).data[col] = float16_t(F32Buf(srow_addr).data[col]);
+    }
+  }
+}

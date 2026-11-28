@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Vectorized IEEE-754 RNE F32 -> F16 activation cast (4 elements per invocation).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst;
+  uint64_t src;
+  uint n;
+  uint pad;
+} pc;
+
+void main() {
+  const uint gid = gl_GlobalInvocationID.x;
+  const uint base = gid << 2u;
+  if (base >= pc.n) {
+    return;
+  }
+  const bool aligned = ((pc.src & 15ul) == 0ul) && ((pc.dst & 7ul) == 0ul);
+  if (aligned && base + 3u < pc.n) {
+    F16Vec4Out(pc.dst).data[gid] = f16vec4(Vec4In(pc.src).data[gid]);
+  } else {
+    F32In sin = F32In(pc.src);
+    F16Out dout = F16Out(pc.dst);
+    for (uint i = 0u; i < 4u && (base + i) < pc.n; ++i) {
+      dout.data[base + i] = float16_t(sin.data[base + i]);
+    }
+  }
+}

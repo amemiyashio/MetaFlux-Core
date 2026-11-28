@@ -1,0 +1,122 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// Row gather kernel (GGML_OP_GET_ROWS):
+//   src_fmt == 0: F32/I32 (32-bit raw copy)
+//   src_fmt == 1: F16 -> F32
+//   src_fmt == 2: Q8_0 -> F32
+//   src_fmt == 3: Q4_0 -> F32
+//   src_fmt == 4: Q4_K -> F32
+//   src_fmt == 5: Q6_K -> F32
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8In {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In {
+  int8_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t src_addr;
+  uint64_t indices_addr;
+  uint64_t src_stride;
+  uint64_t dst_stride;
+  uint columns;
+  uint rows;
+  uint src_rows;
+  uint src_fmt;
+} pc;
+
+float read_f16_unaligned(uint64_t addr) {
+  U8In b = U8In(addr);
+  const uint bits = uint(b.data[0]) | (uint(b.data[1]) << 8u);
+  return unpackHalf2x16(bits).x;
+}
+
+void main() {
+  const uint col = gl_GlobalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  if (col >= pc.columns || row >= pc.rows) {
+    return;
+  }
+  const int source = I32In(pc.indices_addr).data[row];
+  if (source < 0 || uint(source) >= pc.src_rows) {
+    return;
+  }
+  const uint64_t srow = pc.src_addr + uint64_t(source) * pc.src_stride;
+  const uint64_t drow = pc.dst_addr + uint64_t(row) * pc.dst_stride;
+
+  if (pc.src_fmt == 0u) {
+    U32Buf(drow).data[col] = U32Buf(srow).data[col];
+    return;
+  }
+  float val = 0.0;
+  if (pc.src_fmt == 1u) {
+    val = unpackHalf2x16(uint(U16In(srow).data[col])).x;
+  } else if (pc.src_fmt == 2u) {
+    const uint blk = col >> 5u;
+    const uint idx = col & 31u;
+    const uint64_t b = srow + uint64_t(blk) * 34ul;
+    val = read_f16_unaligned(b) * float(I8In(b + 2ul).data[idx]);
+  } else if (pc.src_fmt == 3u) {
+    const uint blk = col >> 5u;
+    const uint idx = col & 31u;
+    const uint64_t b = srow + uint64_t(blk) * 18ul;
+    const uint byte_v = uint(U8In(b + 2ul).data[idx & 15u]);
+    const int q = int((idx < 16u) ? (byte_v & 15u) : (byte_v >> 4u)) - 8;
+    val = read_f16_unaligned(b) * float(q);
+  } else if (pc.src_fmt == 4u) {
+    const uint blk = col >> 8u;
+    const uint idx = col & 255u;
+    const uint sub = idx >> 5u;
+    const uint lane = idx & 31u;
+    const uint64_t b = srow + uint64_t(blk) * 144ul;
+    const float d = read_f16_unaligned(b);
+    const float dmin = read_f16_unaligned(b + 2ul);
+    U8In p = U8In(b + 4ul);
+    const uint sc = (sub < 4u) ? (uint(p.data[sub]) & 63u)
+                               : ((uint(p.data[sub + 4u]) & 15u) | ((uint(p.data[sub - 4u]) >> 6u) << 4u));
+    const uint mn = (sub < 4u) ? (uint(p.data[sub + 4u]) & 63u)
+                               : ((uint(p.data[sub + 4u]) >> 4u) | ((uint(p.data[sub]) >> 6u) << 4u));
+    const uint qbyte = uint(U8In(b + 16ul).data[(sub >> 1u) * 32u + lane]);
+    const uint q = ((sub & 1u) == 0u) ? (qbyte & 15u) : (qbyte >> 4u);
+    val = d * float(sc) * float(q) - dmin * float(mn);
+  } else if (pc.src_fmt == 5u) {
+    const uint blk = col >> 8u;
+    const uint idx = col & 255u;
+    const uint h = idx >> 7u;
+    const uint rem = idx & 127u;
+    const uint part = rem >> 5u;
+    const uint lane = rem & 31u;
+    const uint64_t b = srow + uint64_t(blk) * 210ul;
+    const uint ql = uint(U8In(b).data[h * 64u + (part & 1u) * 32u + lane]);
+    const uint low = (part >= 2u) ? (ql >> 4u) : (ql & 15u);
+    const uint qh = uint(U8In(b + 128ul).data[h * 32u + lane]);
+    const uint high = (qh >> (part * 2u)) & 3u;
+    const int q = int(low | (high << 4u)) - 32;
+    const float sc = float(I8In(b + 192ul).data[idx >> 4u]);
+    const float d = read_f16_unaligned(b + 208ul);
+    val = d * sc * float(q);
+  }
+  F32Out(drow).data[col] = val;
+}

@@ -3,6 +3,7 @@
 #define METAFLUX_GGML_INTERNAL_H
 
 #include "ggml-backend-impl.h"
+#include "metaflux_backend_bridge.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -10,7 +11,7 @@
 
 #define METAFLUX_BACKEND_NAME "MetaFlux"
 #define METAFLUX_DEVICE_NAME  "MetaFlux0"
-#define METAFLUX_DEVICE_DESC  "MetaFlux direct KFD execution on gfx1103"
+#define METAFLUX_DEVICE_DESC  METAFLUX_DEVICE_DESC_IMPL
 
 #define MF_GRAPH_USE_SLOTS 16384U
 

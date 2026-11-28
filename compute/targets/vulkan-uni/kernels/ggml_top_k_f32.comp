@@ -1,0 +1,444 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Exact GPU Backend Sampling Top-K (1 <= k <= 256) with O(1) LDS bitmap sparse logit-bias
+// and 64-way batch descriptor mode (flags bit 1 == 2).
+// Grid: (1, rows, 1), local_size_x = 256.
+// Bit-exact with RDNA3 top_k_f32 / top_k_f32_batch (exact radix fallback + bitonic tie-break).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_idx_addr;
+  uint64_t dst_vals_addr;
+  uint64_t src_addr;
+  uint64_t bias_vals_addr;
+  uint64_t bias_idxs_addr;
+  uint64_t src_stride;
+  uint64_t dst_idx_stride;
+  uint64_t dst_vals_stride;
+  uint cols;
+  uint rows;
+  uint k;
+  uint n_bias;
+  uint flags;
+  uint pad;
+} pc;
+
+shared uint hist[2048];
+shared uint lds_key[512];
+shared uint lds_idx[512];
+shared uint lds_meta[8];
+shared int lds_bidx[64];
+shared float lds_bval[64];
+
+uint f32_sort_key(float v) {
+  if (isnan(v)) {
+    return 0u;
+  }
+  if (v == 0.0) {
+    v = 0.0;
+  }
+  const uint b = floatBitsToUint(v);
+  return ((b & 0x80000000u) != 0u) ? (~b) : (b | 0x80000000u);
+}
+
+float apply_sparse_bias(float v, uint col, uint nb, uint bmin, uint bmax) {
+  if (nb > 0u && col >= bmin && col <= bmax) {
+    for (int j = int(nb) - 1; j >= 0; --j) {
+      if (uint(lds_bidx[j]) == col) {
+        return v + lds_bval[j];
+      }
+    }
+  }
+  return v;
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || pc.cols == 0u || pc.k == 0u || pc.k > 256u || pc.k > pc.cols) {
+    return;
+  }
+
+  uint64_t out_i_addr = 0ul;
+  uint64_t out_v_addr = 0ul;
+  uint64_t row_addr = 0ul;
+  uint64_t bvals_addr = 0ul;
+  uint64_t bidxs_addr = 0ul;
+  uint n_bias = 0u;
+
+  if ((pc.flags & 2u) != 0u) {
+    U64In items = U64In(pc.src_addr);
+    const uint base = row * 6u;
+    out_i_addr = items.data[base + 0u];
+    out_v_addr = items.data[base + 1u];
+    row_addr = items.data[base + 2u];
+    bvals_addr = items.data[base + 3u];
+    bidxs_addr = items.data[base + 4u];
+    n_bias = uint(items.data[base + 5u]);
+  } else {
+    out_i_addr = pc.dst_idx_addr + uint64_t(row) * pc.dst_idx_stride;
+    out_v_addr = (pc.dst_vals_addr != 0ul) ? (pc.dst_vals_addr + uint64_t(row) * pc.dst_vals_stride) : 0ul;
+    row_addr = pc.src_addr + uint64_t(row) * pc.src_stride;
+    bvals_addr = pc.bias_vals_addr;
+    bidxs_addr = pc.bias_idxs_addr;
+    n_bias = pc.n_bias;
+  }
+
+  const uint lid = gl_LocalInvocationID.x;
+  const uint nb = min(n_bias, 64u);
+  if (lid < nb) {
+    lds_bidx[lid] = I32In(bidxs_addr).data[lid];
+    lds_bval[lid] = F32In(bvals_addr).data[lid];
+  }
+  if (lid == 0u) {
+    lds_meta[0] = 0u;
+    lds_meta[4] = 0xFFFFFFFFu;
+    lds_meta[5] = 0u;
+  }
+  if (nb > 0u) {
+    for (uint i = lid; i < 2048u; i += 256u) {
+      hist[i] = 0u;
+    }
+    barrier();
+    if (lid < nb) {
+      const int bi = lds_bidx[lid];
+      if (bi >= 0 && uint(bi) < pc.cols) {
+        const uint i4_b = (uint(bi) >> 2u) & 65535u;
+        atomicOr(hist[i4_b >> 5u], 1u << (i4_b & 31u));
+      }
+    }
+    if (lid == 0u) {
+      uint mn = 0xFFFFFFFFu;
+      uint mx = 0u;
+      for (uint j = 0u; j < nb; ++j) {
+        const int bi = lds_bidx[j];
+        if (bi >= 0 && uint(bi) < pc.cols) {
+          mn = min(mn, uint(bi));
+          mx = max(mx, uint(bi));
+        }
+      }
+      lds_meta[4] = mn;
+      lds_meta[5] = mx;
+    }
+  }
+  barrier();
+
+  const uint bmin = lds_meta[4];
+  const uint bmax = lds_meta[5];
+  const bool a16 = ((row_addr & 15ul) == 0ul);
+  const uint cols4 = pc.cols >> 2u;
+  F32In row_f = F32In(row_addr);
+
+  uint t0 = 0u, t1 = 0u, t2 = 0u;
+  uint c0 = 0xFFFFFFFFu, c1 = 0xFFFFFFFFu;
+
+#define UPD_TOPK(kv_, ci_)                                                       \
+  {                                                                              \
+    const uint _kv = (kv_);                                                      \
+    if (_kv > t2) {                                                              \
+      if (_kv > t0) { t2 = t1; t1 = t0; c1 = c0; t0 = _kv; c0 = (ci_); }         \
+      else if (_kv > t1) { t2 = t1; t1 = _kv; c1 = (ci_); }                      \
+      else { t2 = _kv; }                                                         \
+    }                                                                            \
+  }
+
+  if (a16) {
+    Vec4In p4 = Vec4In(row_addr);
+    if (nb == 0u) {
+      for (uint i4 = lid; i4 < cols4; i4 += 256u) {
+        const vec4 v = p4.data[i4];
+        const uint base = i4 << 2u;
+        const uint q0 = f32_sort_key(v.x);
+        const uint q1 = f32_sort_key(v.y);
+        const uint q2 = f32_sort_key(v.z);
+        const uint q3 = f32_sort_key(v.w);
+        if (max(max(q0, q1), max(q2, q3)) > t2) {
+          UPD_TOPK(q0, base + 0u);
+          UPD_TOPK(q1, base + 1u);
+          UPD_TOPK(q2, base + 2u);
+          UPD_TOPK(q3, base + 3u);
+        }
+      }
+    } else {
+      for (uint i4 = lid; i4 < cols4; i4 += 256u) {
+        vec4 v = p4.data[i4];
+        const uint base = i4 << 2u;
+        if (((hist[(i4 >> 5u) & 2047u] >> (i4 & 31u)) & 1u) != 0u) {
+          v.x = apply_sparse_bias(v.x, base + 0u, nb, bmin, bmax);
+          v.y = apply_sparse_bias(v.y, base + 1u, nb, bmin, bmax);
+          v.z = apply_sparse_bias(v.z, base + 2u, nb, bmin, bmax);
+          v.w = apply_sparse_bias(v.w, base + 3u, nb, bmin, bmax);
+        }
+        const uint q0 = f32_sort_key(v.x);
+        const uint q1 = f32_sort_key(v.y);
+        const uint q2 = f32_sort_key(v.z);
+        const uint q3 = f32_sort_key(v.w);
+        if (max(max(q0, q1), max(q2, q3)) > t2) {
+          UPD_TOPK(q0, base + 0u);
+          UPD_TOPK(q1, base + 1u);
+          UPD_TOPK(q2, base + 2u);
+          UPD_TOPK(q3, base + 3u);
+        }
+      }
+    }
+    for (uint c = (cols4 << 2u) + lid; c < pc.cols; c += 256u) {
+      const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+      UPD_TOPK(kv, c);
+    }
+  } else {
+    for (uint c = lid; c < pc.cols; c += 256u) {
+      const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+      UPD_TOPK(kv, c);
+    }
+  }
+#undef UPD_TOPK
+
+  lds_key[lid] = t0;
+  barrier();
+
+  for (uint sz = 2u; sz <= 256u; sz <<= 1u) {
+    for (uint stride = sz >> 1u; stride > 0u; stride >>= 1u) {
+      if (lid < 128u) {
+        const uint blk = lid / stride;
+        const uint pos = (blk * 2u) * stride + (lid % stride);
+        const uint partner = pos + stride;
+        const bool desc = ((pos & sz) == 0u);
+        const uint ka = lds_key[pos];
+        const uint kb = lds_key[partner];
+        if (desc ? (ka < kb) : (ka > kb)) {
+          lds_key[pos] = kb;
+          lds_key[partner] = ka;
+        }
+      }
+      barrier();
+    }
+  }
+  const uint t_lb = lds_key[pc.k - 1u];
+  barrier();
+
+  if (t_lb > 0u && t2 < t_lb) {
+    if (t0 >= t_lb && c0 != 0xFFFFFFFFu) {
+      const uint p = atomicAdd(lds_meta[0], 1u);
+      if (p < 512u) { lds_key[p] = t0; lds_idx[p] = c0; }
+    }
+    if (t1 >= t_lb && c1 != 0xFFFFFFFFu) {
+      const uint p = atomicAdd(lds_meta[0], 1u);
+      if (p < 512u) { lds_key[p] = t1; lds_idx[p] = c1; }
+    }
+  } else {
+    if (a16) {
+      Vec4In p4 = Vec4In(row_addr);
+      for (uint i4 = lid; i4 < cols4; i4 += 256u) {
+        vec4 v = p4.data[i4];
+        const uint base = i4 << 2u;
+        if (nb > 0u && ((hist[(i4 >> 5u) & 2047u] >> (i4 & 31u)) & 1u) != 0u) {
+          v.x = apply_sparse_bias(v.x, base + 0u, nb, bmin, bmax);
+          v.y = apply_sparse_bias(v.y, base + 1u, nb, bmin, bmax);
+          v.z = apply_sparse_bias(v.z, base + 2u, nb, bmin, bmax);
+          v.w = apply_sparse_bias(v.w, base + 3u, nb, bmin, bmax);
+        }
+        const uint q0 = f32_sort_key(v.x);
+        if (q0 >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = q0; lds_idx[p] = base + 0u; } }
+        const uint q1 = f32_sort_key(v.y);
+        if (q1 >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = q1; lds_idx[p] = base + 1u; } }
+        const uint q2 = f32_sort_key(v.z);
+        if (q2 >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = q2; lds_idx[p] = base + 2u; } }
+        const uint q3 = f32_sort_key(v.w);
+        if (q3 >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = q3; lds_idx[p] = base + 3u; } }
+      }
+      for (uint c = (cols4 << 2u) + lid; c < pc.cols; c += 256u) {
+        const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+        if (kv >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = kv; lds_idx[p] = c; } }
+      }
+    } else {
+      for (uint c = lid; c < pc.cols; c += 256u) {
+        const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+        if (kv >= t_lb) { const uint p = atomicAdd(lds_meta[0], 1u); if (p < 512u) { lds_key[p] = kv; lds_idx[p] = c; } }
+      }
+    }
+  }
+  barrier();
+
+  if (lds_meta[0] > 512u) {
+    if (lid == 0u) lds_meta[0] = 0u;
+    for (uint i = lid; i < 2048u; i += 256u) hist[i] = 0u;
+    barrier();
+    for (uint c = lid; c < pc.cols; c += 256u) {
+      const float v = apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax);
+      atomicAdd(hist[f32_sort_key(v) >> 21u], 1u);
+    }
+    barrier();
+    if (lid == 0u) {
+      uint acc = 0u;
+      for (int b = 2047; b >= 0; --b) {
+        const uint cnt = hist[b];
+        if (acc + cnt >= pc.k) {
+          lds_meta[1] = uint(b);
+          lds_meta[2] = acc;
+          lds_meta[3] = cnt;
+          break;
+        }
+        acc += cnt;
+      }
+    }
+    barrier();
+    const uint b_cut = lds_meta[1];
+    const uint gt_cnt = lds_meta[2];
+    const uint cut_cnt = lds_meta[3];
+    if (gt_cnt + cut_cnt <= 512u) {
+      for (uint c = lid; c < pc.cols; c += 256u) {
+        const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+        if ((kv >> 21u) >= b_cut) { const uint p = atomicAdd(lds_meta[0], 1u); lds_key[p] = kv; lds_idx[p] = c; }
+      }
+      barrier();
+    } else {
+      for (uint c = lid; c < pc.cols; c += 256u) {
+        const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+        if ((kv >> 21u) > b_cut) { const uint p = atomicAdd(lds_meta[0], 1u); lds_key[p] = kv; lds_idx[p] = c; }
+      }
+      for (uint i = lid; i < 2048u; i += 256u) hist[i] = 0u;
+      barrier();
+      for (uint c = lid; c < pc.cols; c += 256u) {
+        const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+        if ((kv >> 21u) == b_cut) atomicAdd(hist[(kv >> 10u) & 2047u], 1u);
+      }
+      barrier();
+      if (lid == 0u) {
+        uint acc = lds_meta[0];
+        for (int b = 2047; b >= 0; --b) {
+          const uint cnt = hist[b];
+          if (acc + cnt >= pc.k) {
+            lds_meta[1] = uint(b);
+            lds_meta[2] = acc;
+            lds_meta[3] = cnt;
+            break;
+          }
+          acc += cnt;
+        }
+      }
+      barrier();
+      const uint m_cut = lds_meta[1];
+      const uint m_gt = lds_meta[2];
+      const uint m_cnt = lds_meta[3];
+      if (m_gt + m_cnt <= 512u) {
+        for (uint c = lid; c < pc.cols; c += 256u) {
+          const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+          if ((kv >> 21u) == b_cut && ((kv >> 10u) & 2047u) >= m_cut) {
+            const uint p = atomicAdd(lds_meta[0], 1u); lds_key[p] = kv; lds_idx[p] = c;
+          }
+        }
+        barrier();
+      } else {
+        for (uint c = lid; c < pc.cols; c += 256u) {
+          const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+          if ((kv >> 21u) == b_cut && ((kv >> 10u) & 2047u) > m_cut) {
+            const uint p = atomicAdd(lds_meta[0], 1u); lds_key[p] = kv; lds_idx[p] = c;
+          }
+        }
+        for (uint i = lid; i < 1024u; i += 256u) hist[i] = 0u;
+        barrier();
+        for (uint c = lid; c < pc.cols; c += 256u) {
+          const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+          if ((kv >> 21u) == b_cut && ((kv >> 10u) & 2047u) == m_cut) atomicAdd(hist[kv & 1023u], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+          uint acc = lds_meta[0];
+          for (int b = 1023; b >= 0; --b) {
+            const uint cnt = hist[b];
+            if (acc + cnt >= pc.k) {
+              lds_meta[1] = uint(b);
+              lds_meta[2] = acc;
+              lds_meta[3] = cnt;
+              break;
+            }
+            acc += cnt;
+          }
+        }
+        barrier();
+        const uint l_cut = lds_meta[1];
+        const uint exact_key = (b_cut << 21u) | (m_cut << 10u) | l_cut;
+        for (uint c = lid; c < pc.cols; c += 256u) {
+          const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+          if ((kv >> 21u) == b_cut && ((kv >> 10u) & 2047u) == m_cut && (kv & 1023u) > l_cut) {
+            const uint p = atomicAdd(lds_meta[0], 1u); lds_key[p] = kv; lds_idx[p] = c;
+          }
+        }
+        barrier();
+        for (uint base = 0u; base < pc.cols && lds_meta[0] < pc.k; base += 256u) {
+          const uint c = base + lid;
+          uint match = 0u;
+          if (c < pc.cols) {
+            const uint kv = f32_sort_key(apply_sparse_bias(row_f.data[c], c, nb, bmin, bmax));
+            match = (kv == exact_key) ? 1u : 0u;
+          }
+          hist[lid] = match;
+          barrier();
+          if (lid == 0u) {
+            uint cur_n = lds_meta[0];
+            for (uint j = 0u; j < 256u && cur_n < pc.k; ++j) {
+              if (hist[j] != 0u) {
+                lds_key[cur_n] = exact_key;
+                lds_idx[cur_n] = base + j;
+                ++cur_n;
+              }
+            }
+            lds_meta[0] = cur_n;
+          }
+          barrier();
+        }
+      }
+    }
+  }
+
+  const uint total_n = lds_meta[0];
+  if (lid >= total_n) { lds_key[lid] = 0u; lds_idx[lid] = 0xFFFFFFFFu; }
+  if (lid + 256u >= total_n) { lds_key[lid + 256u] = 0u; lds_idx[lid + 256u] = 0xFFFFFFFFu; }
+  barrier();
+
+  for (uint sz = 2u; sz <= 512u; sz <<= 1u) {
+    for (uint stride = sz >> 1u; stride > 0u; stride >>= 1u) {
+      const uint blk = lid / stride;
+      const uint pos = (blk * 2u) * stride + (lid % stride);
+      const uint partner = pos + stride;
+      const bool desc = ((pos & sz) == 0u);
+      const uint ka = lds_key[pos], ia = lds_idx[pos];
+      const uint kb = lds_key[partner], ib = lds_idx[partner];
+      const bool a_better = (ka > kb) || (ka == kb && ia < ib);
+      if (desc ? (!a_better) : a_better) {
+        lds_key[pos] = kb; lds_idx[pos] = ib;
+        lds_key[partner] = ka; lds_idx[partner] = ia;
+      }
+      barrier();
+    }
+  }
+
+  if (lid < pc.k) {
+    const uint best_c = lds_idx[lid];
+    I32Out(out_i_addr).data[lid] = int(best_c);
+    if (out_v_addr != 0ul) {
+      F32Out(out_v_addr).data[lid] = apply_sparse_bias(row_f.data[best_c], best_c, nb, bmin, bmax);
+    }
+  }
+}
