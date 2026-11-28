@@ -2,24 +2,45 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+// Vectorized 128-bit SwiGLU (SiLU(gate) * up) v2 with fast hardware exp2.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
   float data[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf {
+  vec4 data[];
+};
+
 layout(push_constant, std430) uniform Push {
-  F32Buf dst;
-  F32Buf gate;
-  F32Buf up;
+  uint64_t dst_addr;
+  uint64_t gate_addr;
+  uint64_t up_addr;
   uint n;
 } pc;
 
+const float kNegLog2E = -1.4426950408889634;
+
 void main() {
   const uint gid = gl_GlobalInvocationID.x;
-  if (gid < pc.n) {
-    const float x = pc.gate.data[gid];
-    const float silu = x / (1.0 + exp(-x));
-    pc.dst.data[gid] = silu * pc.up.data[gid];
+  const uint base = gid << 2u;
+  if (base + 4u <= pc.n) {
+    Vec4Buf dst4 = Vec4Buf(pc.dst_addr);
+    Vec4Buf gate4 = Vec4Buf(pc.gate_addr);
+    Vec4Buf up4 = Vec4Buf(pc.up_addr);
+    const vec4 x = gate4.data[gid];
+    const vec4 u = up4.data[gid];
+    const vec4 silu = x / (vec4(1.0) + exp2(x * kNegLog2E));
+    dst4.data[gid] = silu * u;
+  } else if (base < pc.n) {
+    F32Buf dst = F32Buf(pc.dst_addr);
+    F32Buf gate = F32Buf(pc.gate_addr);
+    F32Buf up = F32Buf(pc.up_addr);
+    for (uint i = base; i < pc.n; ++i) {
+      const float x = gate.data[i];
+      const float silu = x / (1.0 + exp2(x * kNegLog2E));
+      dst.data[i] = silu * up.data[i];
+    }
   }
 }

@@ -241,8 +241,8 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
   mf_backend_graph_v1 graph = 0U;
   assert(ext->end_capture(inst, q, &graph) == MF_BACKEND_SUCCESS && graph != 0U);
 
-  // Back-to-back in-flight replays exercising SIMULTANEOUS_USE_BIT + companion fill-fence CB!
-  constexpr std::uint32_t kReplays = 4U;
+  // Back-to-back coalesced graph replays (16 replays submitted in ONE vkQueueSubmit2!)
+  constexpr std::uint32_t kReplays = 16U;
   for (std::uint32_t r = 0U; r < kReplays; ++r) {
     const mf_backend_event_v1 rev = (r + 1U == kReplays) ? ev : 0U;
     assert(ext->replay_graph(inst, q, graph, rev) == MF_BACKEND_SUCCESS);
@@ -260,6 +260,49 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
   }
   ext->destroy_graph(inst, graph);
   api->free_memory(inst, d_snap);
+
+  // 2b. GPU-Side Cross-Queue Timeline Event Wait (queue_wait_event, ZERO CPU stall!)
+  if (ext->queue_wait_event != nullptr) {
+    mf_backend_queue_v1 q_prod = 0U, q_cons = 0U;
+    mf_backend_event_v1 xq_ev = 0U;
+    mf_backend_memory_v1 d_mid = 0U, d_fin = 0U;
+    assert(api->create_queue(inst, ctx, &q_prod) == MF_BACKEND_SUCCESS);
+    assert(api->create_queue(inst, ctx, &q_cons) == MF_BACKEND_SUCCESS);
+    assert(api->create_event(inst, ctx, &xq_ev) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_mid) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_fin) == MF_BACKEND_SUCCESS);
+
+    // Queue prod computes d_mid = d_acc + d_inc and signals xq_ev (without CPU sync!).
+    std::array<std::uint8_t, 4U * 48U> prod_args{}, cons_args{};
+    pack_add_args(prod_args, d_mid, d_acc, d_inc, kN);
+    pack_add_args(cons_args, d_fin, d_mid, d_inc, kN);
+    mf_backend_launch_v1 l_prod = launch;
+    l_prod.argument_bytes = prod_args.data();
+    assert(api->submit(inst, q_prod, &l_prod, xq_ev) == MF_BACKEND_SUCCESS);
+
+    // Queue cons waits on xq_ev purely on the GPU, then computes d_fin = d_mid + d_inc!
+    assert(ext->queue_wait_event(inst, q_cons, xq_ev) == MF_BACKEND_SUCCESS);
+    mf_backend_launch_v1 l_cons = launch;
+    l_cons.argument_bytes = cons_args.data();
+    assert(api->submit(inst, q_cons, &l_cons, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q_cons, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    std::vector<std::uint32_t> h_fin(kN, 0U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(h_fin.data());
+    cpy.source = d_fin;
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q_cons, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(h_fin[i] == 100U + i + expected_after_graph + 14U);
+    }
+
+    api->free_memory(inst, d_fin);
+    api->free_memory(inst, d_mid);
+    api->destroy_event(inst, xq_ev);
+    api->destroy_queue(inst, q_cons);
+    api->destroy_queue(inst, q_prod);
+  }
 
   // 3. Hazard-Tracking Barrier Elision (3 independent writes from shared RO input + RAW consumer)
   mf_backend_memory_v1 d_y0 = 0U, d_y1 = 0U, d_y2 = 0U, d_sum = 0U;
@@ -461,7 +504,7 @@ int main() {
   assert(ext != nullptr && ext->query_device_caps != nullptr && ext->flush_queue != nullptr &&
          ext->begin_capture != nullptr && ext->end_capture != nullptr &&
          ext->replay_graph != nullptr && ext->destroy_graph != nullptr &&
-         ext->import_host_memory != nullptr);
+         ext->import_host_memory != nullptr && ext->queue_wait_event != nullptr);
 
   // Verify both Tier A (ReBAR Unified) and Tier B (Pure DeviceLocal + Pipelined Staging) end-to-end!
   run_tier_roundtrip(api, ext, "rebar");

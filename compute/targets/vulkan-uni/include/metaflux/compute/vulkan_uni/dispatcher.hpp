@@ -73,12 +73,26 @@ public:
                                                  std::uint32_t n, std::uint32_t k,
                                                  mf_backend_event_v1 ev = 0U) noexcept;
 
+  [[nodiscard]] mf_backend_status_v1 gemv_w4_f16s(mf_backend_memory_v1 w_q4,
+                                                  mf_backend_memory_v1 scales_f16,
+                                                  mf_backend_memory_v1 x, mf_backend_memory_v1 y,
+                                                  std::uint32_t n, std::uint32_t k,
+                                                  mf_backend_event_v1 ev = 0U) noexcept;
+
   [[nodiscard]] mf_backend_status_v1
   flash_attention_v2(mf_backend_memory_v1 q, mf_backend_memory_v1 k, mf_backend_memory_v1 v,
                      mf_backend_memory_v1 o, std::uint32_t batch, std::uint32_t num_q_heads,
                      std::uint32_t num_kv_heads, std::uint32_t seq_q, std::uint32_t seq_kv,
                      std::uint32_t head_dim, float scale, bool is_causal,
                      mf_backend_event_v1 ev = 0U) noexcept;
+
+  [[nodiscard]] mf_backend_status_v1
+  flash_attention_v2_coopmat_fp16(mf_backend_memory_v1 q_f16, mf_backend_memory_v1 k_f16,
+                                  mf_backend_memory_v1 v_f16, mf_backend_memory_v1 o_f32,
+                                  std::uint32_t batch, std::uint32_t num_q_heads,
+                                  std::uint32_t num_kv_heads, std::uint32_t seq_q,
+                                  std::uint32_t seq_kv, std::uint32_t head_dim, float scale,
+                                  bool is_causal, mf_backend_event_v1 ev = 0U) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 stream_triad_f32(mf_backend_memory_v1 dst,
                                                       mf_backend_memory_v1 a,

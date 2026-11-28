@@ -139,6 +139,8 @@ void UniQueue::destroy_handles() noexcept {
       timeline_sem_ = VK_NULL_HANDLE;
     }
   }
+  pending_wait_count_ = 0U;
+  pending_graph_count_ = 0U;
   queue_ = VK_NULL_HANDLE;
 }
 
@@ -157,7 +159,7 @@ mf_backend_status_v1 UniQueue::init_host_fence_buffer_locked() noexcept {
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (d.create_buffer(dev, &bci, nullptr, &fence_buffer_) != VK_SUCCESS) {
     fence_buffer_ = VK_NULL_HANDLE;
-    return MF_BACKEND_SUCCESS; // Graceful fallback to vkGetSemaphoreCounterValue
+    return MF_BACKEND_SUCCESS;
   }
 
   VkMemoryRequirements req{};
@@ -300,7 +302,8 @@ mf_backend_status_v1 UniQueue::initialize() noexcept {
 
 bool UniQueue::has_pending_work() const noexcept {
   std::lock_guard lock(mutex_);
-  return slots_[active_slot_].recording || (submitted_timeline_ > completed_timeline_);
+  return slots_[active_slot_].recording || (pending_graph_count_ > 0U) ||
+         (submitted_timeline_ > completed_timeline_);
 }
 
 bool UniQueue::is_capturing() const noexcept {
@@ -373,13 +376,8 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
   return wres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
 }
 
-mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
+mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline_value) noexcept {
   auto& slot = slots_[active_slot_];
-  if (slot.recording) {
-    return MF_BACKEND_SUCCESS;
-  }
-
-  // Ensure the Vulkan command buffer in this ring slot is formally retired before reset.
   if (slot.pending_timeline > retired_timeline_) {
     if (slot.pending_timeline > completed_timeline_) {
       const auto wait_st = wait_timeline_locked(slot.pending_timeline, kDefaultTimeoutNs);
@@ -411,12 +409,20 @@ mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
-  slot.pending_timeline = next_timeline_++;
+  slot.pending_timeline = timeline_value;
   slot.dispatch_count = 0U;
   slot.last_pipeline = VK_NULL_HANDLE;
   slot.hazard.reset();
   slot.recording = true;
   return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
+  auto& slot = slots_[active_slot_];
+  if (slot.recording) {
+    return MF_BACKEND_SUCCESS;
+  }
+  return prepare_active_slot_locked(next_timeline_++);
 }
 
 void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
@@ -439,8 +445,8 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
                                           bool need_host_visibility) noexcept {
   const auto& d = device_.ddisp();
   const bool flush_to_host = need_host_visibility || host_visible_dirty_;
-  const bool has_fill_fence = (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
-                               d.cmd_fill_buffer != nullptr);
+  const bool has_fill_fence =
+      (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr && d.cmd_fill_buffer != nullptr);
 
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -490,7 +496,92 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
   }
 }
 
+mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibility) noexcept {
+  if (pending_graph_count_ == 0U) {
+    return MF_BACKEND_SUCCESS;
+  }
+
+  // Snapshot coalesced graphs before preparing the epilogue slot (which may wait on old slots).
+  const std::uint32_t count = pending_graph_count_;
+  const std::uint32_t dispatches = pending_graph_dispatches_;
+  const std::uint64_t seq = pending_graph_timeline_;
+  std::array<VkCommandBuffer, kMaxCoalescedGraphs> local_graphs{};
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    local_graphs[i] = pending_graphs_[i];
+  }
+  pending_graph_count_ = 0U;
+  pending_graph_dispatches_ = 0U;
+  pending_graph_timeline_ = 0U;
+
+  const auto prep_st = prepare_active_slot_locked(seq);
+  if (prep_st != MF_BACKEND_SUCCESS) {
+    return prep_st;
+  }
+
+  auto& slot = slots_[active_slot_];
+  const auto& d = device_.ddisp();
+  emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility);
+  if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
+    slot.recording = false;
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  std::array<VkCommandBufferSubmitInfo, kMaxCoalescedGraphs + 1U> cb_infos{};
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    cb_infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cb_infos[i].commandBuffer = local_graphs[i];
+  }
+  cb_infos[count].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+  cb_infos[count].commandBuffer = slot.cmd;
+
+  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
+  const std::uint32_t wait_count = pending_wait_count_;
+  for (std::uint32_t w = 0U; w < wait_count; ++w) {
+    wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait_infos[w].semaphore = pending_waits_[w].semaphore;
+    wait_infos[w].value = pending_waits_[w].value;
+    wait_infos[w].stageMask =
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+  }
+  pending_wait_count_ = 0U;
+
+  VkSemaphoreSubmitInfo sig_info{};
+  sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+  sig_info.semaphore = timeline_sem_;
+  sig_info.value = seq;
+  sig_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+  VkSubmitInfo2 sub_info{};
+  sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+  sub_info.waitSemaphoreInfoCount = wait_count;
+  sub_info.pWaitSemaphoreInfos = wait_count > 0U ? wait_infos.data() : nullptr;
+  sub_info.commandBufferInfoCount = count + 1U;
+  sub_info.pCommandBufferInfos = cb_infos.data();
+  sub_info.signalSemaphoreInfoCount = 1U;
+  sub_info.pSignalSemaphoreInfos = &sig_info;
+
+  VkResult res = VK_SUCCESS;
+  {
+    std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
+    res = d.queue_submit2(queue_, 1U, &sub_info, VK_NULL_HANDLE);
+  }
+  slot.recording = false;
+  if (res != VK_SUCCESS) {
+    return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
+  }
+
+  submitted_timeline_ = seq;
+  if (dispatches > 0U) {
+    device_.committed_work_items.fetch_add(dispatches, std::memory_order_relaxed);
+  }
+  active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
+  return MF_BACKEND_SUCCESS;
+}
+
 mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept {
+  if (pending_graph_count_ > 0U) {
+    return flush_pending_graphs_locked(need_host_visibility);
+  }
   auto& slot = slots_[active_slot_];
   if (!slot.recording) {
     return MF_BACKEND_SUCCESS;
@@ -507,6 +598,17 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
   cb_info.commandBuffer = slot.cmd;
 
+  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
+  const std::uint32_t wait_count = pending_wait_count_;
+  for (std::uint32_t w = 0U; w < wait_count; ++w) {
+    wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait_infos[w].semaphore = pending_waits_[w].semaphore;
+    wait_infos[w].value = pending_waits_[w].value;
+    wait_infos[w].stageMask =
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+  }
+  pending_wait_count_ = 0U;
+
   VkSemaphoreSubmitInfo sig_info{};
   sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
   sig_info.semaphore = timeline_sem_;
@@ -515,6 +617,8 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
 
   VkSubmitInfo2 sub_info{};
   sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+  sub_info.waitSemaphoreInfoCount = wait_count;
+  sub_info.pWaitSemaphoreInfos = wait_count > 0U ? wait_infos.data() : nullptr;
   sub_info.commandBufferInfoCount = 1U;
   sub_info.pCommandBufferInfos = &cb_info;
   sub_info.signalSemaphoreInfoCount = 1U;
@@ -535,6 +639,55 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   return MF_BACKEND_SUCCESS;
 }
 
+mf_backend_status_v1 UniQueue::enqueue_gpu_wait(VkSemaphore producer_sem,
+                                                std::uint64_t wait_value) noexcept {
+  if (producer_sem == VK_NULL_HANDLE || wait_value == 0U) {
+    return MF_BACKEND_SUCCESS;
+  }
+  std::lock_guard lock(mutex_);
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  // If we already recorded commands or queued graphs BEFORE this wait, flush them first
+  // so this cross-queue wait only gates work enqueued AFTER queue_wait_event!
+  if (slots_[active_slot_].recording || pending_graph_count_ > 0U) {
+    const auto fl_st = flush_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+  // Same-queue wait: intra-queue FIFO order already holds; no semaphore self-wait needed.
+  if (producer_sem == timeline_sem_) {
+    return MF_BACKEND_SUCCESS;
+  }
+  // Coalesce duplicate waits on the same producer semaphore (keep highest value).
+  for (std::uint32_t i = 0U; i < pending_wait_count_; ++i) {
+    if (pending_waits_[i].semaphore == producer_sem) {
+      pending_waits_[i].value = std::max(pending_waits_[i].value, wait_value);
+      return MF_BACKEND_SUCCESS;
+    }
+  }
+  if (pending_wait_count_ >= kMaxPendingQueueWaits) {
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+  pending_waits_[pending_wait_count_++] = PendingWait{producer_sem, wait_value};
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::ensure_submitted_for_cross_queue(
+    std::uint64_t target_timeline) noexcept {
+  if (target_timeline == 0U) {
+    return MF_BACKEND_SUCCESS;
+  }
+  std::lock_guard lock(mutex_);
+  if (target_timeline > submitted_timeline_) {
+    if (slots_[active_slot_].recording || pending_graph_count_ > 0U) {
+      return flush_locked(false);
+    }
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
 mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
                                                const mf_backend_launch_v1& launch,
                                                MemoryLookupFn resolve_fn, const void* resolve_ctx,
@@ -546,7 +699,6 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   const std::size_t arg_count =
       static_cast<std::size_t>(launch.argument_size / kPackedArgRecordSize);
 
-  // Stack-only zero-heap-allocation staging for push constants, SSBO bindings and hazard handles.
   alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf{};
   std::size_t push_cursor = 0U;
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
@@ -643,13 +795,11 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       if (force_barrier_ || tracker.overflow || op_hazard_overflow) {
         need_barrier = true;
       } else {
-        // RAW: reading a handle written since the last barrier.
         for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
           if (tracker.contains_write(op_reads[r])) {
             need_barrier = true;
           }
         }
-        // WAW or WAR: writing a handle previously written or read since the last barrier.
         for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
           if (tracker.contains_write(op_writes[w]) || tracker.contains_read(op_writes[w])) {
             need_barrier = true;
@@ -715,6 +865,14 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       *out_timeline = 0U;
     }
     return MF_BACKEND_SUCCESS;
+  }
+
+  // Preserve strict FIFO ordering if graphs were queued before this regular dispatch.
+  if (pending_graph_count_ > 0U) {
+    const auto fl_st = flush_pending_graphs_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
   }
 
   const auto rec_st = ensure_recording_locked();
@@ -832,6 +990,13 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
       *out_timeline = 0U;
     }
     return MF_BACKEND_SUCCESS;
+  }
+
+  if (pending_graph_count_ > 0U) {
+    const auto fl_st = flush_pending_graphs_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
   }
 
   const auto rec_st = ensure_recording_locked();
@@ -956,7 +1121,7 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  // Flush any prior open regular batch before replaying the captured graph.
+  // Flush any prior open regular batch before appending coalesced graph replays.
   if (slots_[active_slot_].recording) {
     const auto fl_st = flush_locked(false);
     if (fl_st != MF_BACKEND_SUCCESS) {
@@ -964,58 +1129,20 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
     }
   }
 
-  // Acquire the next ring slot for the lightweight host-visibility + fill-fence epilogue CB.
-  const auto rec_st = ensure_recording_locked();
-  if (rec_st != MF_BACKEND_SUCCESS) {
-    return rec_st;
+  // Coalesce back-to-back graph replays into ONE vkQueueSubmit2 (eliminating N-1 ioctls!).
+  if (pending_graph_count_ == 0U) {
+    pending_graph_timeline_ = next_timeline_++;
   }
-
-  auto& slot = slots_[active_slot_];
-  const auto& d = device_.ddisp();
-  emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, true);
-  if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
-    slot.recording = false;
-    return MF_BACKEND_INTERNAL_ERROR;
-  }
-
-  std::array<VkCommandBufferSubmitInfo, 2> cb_infos{};
-  cb_infos[0].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-  cb_infos[0].commandBuffer = graph.cmd;
-  cb_infos[1].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-  cb_infos[1].commandBuffer = slot.cmd;
-
-  VkSemaphoreSubmitInfo sig_info{};
-  sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-  sig_info.semaphore = timeline_sem_;
-  sig_info.value = slot.pending_timeline;
-  sig_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-  VkSubmitInfo2 sub_info{};
-  sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-  sub_info.commandBufferInfoCount = 2U;
-  sub_info.pCommandBufferInfos = cb_infos.data();
-  sub_info.signalSemaphoreInfoCount = 1U;
-  sub_info.pSignalSemaphoreInfos = &sig_info;
-
-  VkResult res = VK_SUCCESS;
-  {
-    std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
-    res = d.queue_submit2(queue_, 1U, &sub_info, VK_NULL_HANDLE);
-  }
-  slot.recording = false;
-  if (res != VK_SUCCESS) {
-    return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
-  }
-
-  submitted_timeline_ = slot.pending_timeline;
-  last_recorded_timeline_ = slot.pending_timeline;
+  pending_graphs_[pending_graph_count_++] = graph.cmd;
+  pending_graph_dispatches_ += graph.dispatch_count;
+  last_recorded_timeline_ = pending_graph_timeline_;
   if (out_timeline != nullptr) {
-    *out_timeline = slot.pending_timeline;
+    *out_timeline = pending_graph_timeline_;
   }
-  if (graph.dispatch_count > 0U) {
-    device_.committed_work_items.fetch_add(graph.dispatch_count, std::memory_order_relaxed);
+
+  if (pending_graph_count_ >= kMaxCoalescedGraphs) {
+    return flush_pending_graphs_locked(false);
   }
-  active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
   return MF_BACKEND_SUCCESS;
 }
 
@@ -1045,14 +1172,14 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
     *out_complete = 1U;
     return MF_BACKEND_SUCCESS;
   }
-  if (slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) {
+  if ((slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) ||
+      (pending_graph_count_ > 0U && target_timeline >= pending_graph_timeline_)) {
     const auto fl_st = flush_locked(true);
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
     }
   }
 
-  // Zero-syscall fast path via GPU-written HOST_CACHED completion counter.
   if (fence_mapped_ != nullptr && !host_visible_dirty_) {
     update_completed_from_host_fence_locked();
     if (completed_timeline_ >= target_timeline) {
@@ -1072,6 +1199,9 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
   if (observed > completed_timeline_) {
     completed_timeline_ = observed;
   }
+  if (observed > retired_timeline_) {
+    retired_timeline_ = observed;
+  }
   *out_complete = (completed_timeline_ >= target_timeline) ? 1U : 0U;
   return MF_BACKEND_SUCCESS;
 }
@@ -1081,7 +1211,8 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   if (target_timeline == 0U) {
     return MF_BACKEND_SUCCESS;
   }
-  if (slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) {
+  if ((slots_[active_slot_].recording && target_timeline >= slots_[active_slot_].pending_timeline) ||
+      (pending_graph_count_ > 0U && target_timeline >= pending_graph_timeline_)) {
     const auto fl_st = flush_locked(true);
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
@@ -1103,7 +1234,6 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const auto& d = device_.ddisp();
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
 
-  // Phase 1: Zero-syscall user-space spin on GPU-written HOST_CACHED counter (~3ns/load).
   if (spin_us_ > 0U && can_use_host_fence) {
     const std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
@@ -1118,14 +1248,12 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
             std::memory_order_relaxed);
         return MF_BACKEND_SUCCESS;
       }
-      // Check clock every 32 iterations to minimize vDSO overhead during tight polling.
       if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
         break;
       }
       cpu_relax();
     }
   } else if (spin_us_ > 0U && fence_mapped_ == nullptr) {
-    // Fallback spin when host fence buffer is unavailable.
     const std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
     const auto start = std::chrono::steady_clock::now();
@@ -1138,6 +1266,9 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
       }
       if (observed > completed_timeline_) {
         completed_timeline_ = observed;
+      }
+      if (observed > retired_timeline_) {
+        retired_timeline_ = observed;
       }
       if (completed_timeline_ >= target_timeline) {
         host_visible_dirty_ = false;
@@ -1153,7 +1284,6 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     }
   }
 
-  // Phase 2: Blocking kernel wait via vkWaitSemaphores (zero busy-wait CPU burn).
   VkSemaphoreWaitInfo wait_info{};
   wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
   wait_info.semaphoreCount = 1U;

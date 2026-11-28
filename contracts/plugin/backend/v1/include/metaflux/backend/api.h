@@ -153,6 +153,9 @@ typedef struct mf_backend_vulkan_uni_ext_v1 {
                                              mf_backend_context_v1 context, void* host_ptr,
                                              uint64_t byte_count,
                                              mf_backend_memory_v1* out_memory);
+  /* GPU-side cross-queue timeline semaphore wait (zero CPU stall). */
+  mf_backend_status_v1 (*queue_wait_event)(mf_backend_instance_v1 instance,
+                                           mf_backend_queue_v1 queue, mf_backend_event_v1 event);
 } mf_backend_vulkan_uni_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {

@@ -87,8 +87,14 @@ struct VulkanUniInstance {
 
   ~VulkanUniInstance() {
     std::unique_lock lock(table_mutex);
+    // Drain all queues first so cross-queue timeline semaphore waits retire before any queue teardown.
+    queues.for_each([](std::uint64_t, std::unique_ptr<QueueRecord>& qrec) {
+      if (qrec && qrec->queue) {
+        (void)qrec->queue->wait_idle_for_destroy(kDefaultTimeoutNs);
+      }
+    });
     events.clear();
-    queues.clear();  // Synchronizes & destroys all queues before graphs/modules/memories.
+    queues.clear();  // Destroys all queues before graphs/modules/memories.
     graphs.clear();  // Safe: all queues drained.
     modules.clear();
     memories.for_each([this](std::uint64_t, MemoryRecord& mrec) {
@@ -409,6 +415,7 @@ void vuni_destroy_context(mf_backend_instance_v1 instance, mf_backend_context_v1
     return;
   }
 
+  drain_context_queues_locked(*inst, context);
   inst->events.erase_if([context](std::uint64_t, const std::unique_ptr<EventRecord>& e) {
     return e && e->context_id == context;
   });
@@ -465,6 +472,12 @@ void vuni_destroy_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 que
     return;
   }
   std::unique_lock lock(inst->table_mutex);
+  auto* qrec = inst->queues.find(queue);
+  if (qrec == nullptr || !(*qrec)) {
+    return;
+  }
+  // Drain sibling queues in case another queue holds a cross-queue wait on this semaphore.
+  drain_context_queues_locked(*inst, (*qrec)->context_id);
   inst->queues.erase(queue);
 }
 
@@ -890,6 +903,36 @@ mf_backend_status_v1 vuni_flush_queue(mf_backend_instance_v1 instance, mf_backen
   return (*qrec_ptr)->queue->flush();
 }
 
+mf_backend_status_v1 vuni_queue_wait_event(mf_backend_instance_v1 instance,
+                                           mf_backend_queue_v1 queue, mf_backend_event_v1 event) {
+  auto inst = lookup_instance(instance);
+  if (!inst || queue == 0U || event == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* q_ptr = inst->queues.find(queue);
+  auto* e_ptr = inst->events.find(event);
+  if (q_ptr == nullptr || !(*q_ptr) || e_ptr == nullptr || !(*e_ptr) ||
+      (*q_ptr)->context_id != (*e_ptr)->context_id) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const std::uint64_t tl = (*e_ptr)->timeline.load(std::memory_order_acquire);
+  const mf_backend_queue_v1 prod_qid = (*e_ptr)->queue_id.load(std::memory_order_relaxed);
+  if (tl == 0U || prod_qid == 0U || prod_qid == queue) {
+    return MF_BACKEND_SUCCESS;
+  }
+  auto* prod_q_ptr = inst->queues.find(prod_qid);
+  if (prod_q_ptr == nullptr || !(*prod_q_ptr)) {
+    return MF_BACKEND_SUCCESS;
+  }
+  // Ensure producer batch signaling tl is already submitted to avoid timeline deadlock.
+  const auto sub_st = (*prod_q_ptr)->queue->ensure_submitted_for_cross_queue(tl);
+  if (sub_st != MF_BACKEND_SUCCESS) {
+    return sub_st;
+  }
+  return (*q_ptr)->queue->enqueue_gpu_wait((*prod_q_ptr)->queue->timeline_semaphore(), tl);
+}
+
 mf_backend_status_v1 vuni_create_event(mf_backend_instance_v1 instance,
                                        mf_backend_context_v1 context,
                                        mf_backend_event_v1* out_event) {
@@ -1027,6 +1070,7 @@ extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
     ext.replay_graph = &vuni_replay_graph;
     ext.destroy_graph = &vuni_destroy_graph;
     ext.import_host_memory = &vuni_import_host_memory;
+    ext.queue_wait_event = &vuni_queue_wait_event;
     return ext;
   }();
 

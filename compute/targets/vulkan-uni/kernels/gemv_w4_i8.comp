@@ -3,13 +3,16 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Peak-Bandwidth Zero-Barrier Wave32 W4A32 Quantized LLM Decode GEMV:
+// Peak-Bandwidth Zero-Barrier Wave32 2-Row W4A32 Quantized LLM Decode GEMV v2:
 //   y[N] = dequant(W_q4[N, K/8], scales[N, K/32]) * x[K]
 // Weight format: 8 signed 4-bit weights biased by +8 packed per uint32_t,
 // 1 group of 32 weights = 1 uvec4 (16B) + 1 float scale.
-// Workgroup: 128 threads = 4 Wave32 subgroups (4 output rows/WG).
-// Zero LDS & zero barriers: reads x as 128-bit vec4 straight from L1/L2 cache while
-// streaming coalesced 512B/wave uvec4 weights with 4-way vector FMA ILP.
+// Workgroup: 128 threads = 4 Wave32 subgroups, 2 output rows per subgroup (8 rows/WG).
+// Universal Phase 3 Optimizations:
+//   - 2-row activation reuse: loads x[0..7] vec4 ONCE in registers and shares across 2 rows
+//     (2x fewer L1 x loads + 2x weight memory-level parallelism).
+//   - Zero-bias-sub algebra: sum((q_i - 8) * x_i) = sum(q_i * x_i) - 8 * sum(x_i),
+//     eliminating 64 signed integer subtractions per 2-row group!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
@@ -37,56 +40,74 @@ layout(push_constant, std430) uniform Push {
   uint K;
 } pc;
 
-vec4 unpack_lo4(uint p) {
-  return vec4(
-      float(int(p & 0xFu) - 8),
-      float(int((p >> 4u) & 0xFu) - 8),
-      float(int((p >> 8u) & 0xFu) - 8),
-      float(int((p >> 12u) & 0xFu) - 8));
+vec4 unpack_u4_lo(uint p) {
+  return vec4(float(p & 0xFu), float((p >> 4u) & 0xFu), float((p >> 8u) & 0xFu),
+              float((p >> 12u) & 0xFu));
 }
 
-vec4 unpack_hi4(uint p) {
-  return vec4(
-      float(int((p >> 16u) & 0xFu) - 8),
-      float(int((p >> 20u) & 0xFu) - 8),
-      float(int((p >> 24u) & 0xFu) - 8),
-      float(int((p >> 28u) & 0xFu) - 8));
+vec4 unpack_u4_hi(uint p) {
+  return vec4(float((p >> 16u) & 0xFu), float((p >> 20u) & 0xFu), float((p >> 24u) & 0xFu),
+              float((p >> 28u) & 0xFu));
 }
 
 void main() {
-  const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-  if (row >= pc.N) {
+  const uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 2u;
+  if (row0 >= pc.N) {
     return;
   }
+  const uint row1 = row0 + 1u;
+  const bool has_row1 = (row1 < pc.N);
 
   const uint lane = gl_SubgroupInvocationID;
   const uint num_groups = pc.K >> 5u; // K / 32
-  const uint row_base = row * num_groups;
+  const uint row0_base = row0 * num_groups;
+  const uint row1_base = has_row1 ? (row1 * num_groups) : row0_base;
 
-  vec4 acc0 = vec4(0.0);
-  vec4 acc1 = vec4(0.0);
+  float acc0 = 0.0;
+  float acc1 = 0.0;
 
   for (uint g = lane; g < num_groups; g += 32u) {
-    const uvec4 w = pc.W_q4.data[row_base + g];
-    const float sc = pc.scales.data[row_base + g];
-    const uint x_vec_base = g << 3u; // g * 8 vec4 (= 32 floats)
+    const uint x_vec_base = g << 3u;
+    const vec4 x0 = pc.x4.data[x_vec_base + 0u];
+    const vec4 x1 = pc.x4.data[x_vec_base + 1u];
+    const vec4 x2 = pc.x4.data[x_vec_base + 2u];
+    const vec4 x3 = pc.x4.data[x_vec_base + 3u];
+    const vec4 x4 = pc.x4.data[x_vec_base + 4u];
+    const vec4 x5 = pc.x4.data[x_vec_base + 5u];
+    const vec4 x6 = pc.x4.data[x_vec_base + 6u];
+    const vec4 x7 = pc.x4.data[x_vec_base + 7u];
 
-    const vec4 s0 = unpack_lo4(w.x) * pc.x4.data[x_vec_base + 0u] +
-                    unpack_hi4(w.x) * pc.x4.data[x_vec_base + 1u];
-    const vec4 s1 = unpack_lo4(w.y) * pc.x4.data[x_vec_base + 2u] +
-                    unpack_hi4(w.y) * pc.x4.data[x_vec_base + 3u];
-    const vec4 s2 = unpack_lo4(w.z) * pc.x4.data[x_vec_base + 4u] +
-                    unpack_hi4(w.z) * pc.x4.data[x_vec_base + 5u];
-    const vec4 s3 = unpack_lo4(w.w) * pc.x4.data[x_vec_base + 6u] +
-                    unpack_hi4(w.w) * pc.x4.data[x_vec_base + 7u];
+    const uvec4 w0 = pc.W_q4.data[row0_base + g];
+    const float sc0 = pc.scales.data[row0_base + g];
+    const uvec4 w1 = has_row1 ? pc.W_q4.data[row1_base + g] : uvec4(0u);
+    const float sc1 = has_row1 ? pc.scales.data[row1_base + g] : 0.0;
 
-    acc0 = fma(s0 + s1, vec4(sc), acc0);
-    acc1 = fma(s2 + s3, vec4(sc), acc1);
+    const vec4 x_sum_v = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    const float x_bias = -8.0 * ((x_sum_v.x + x_sum_v.y) + (x_sum_v.z + x_sum_v.w));
+
+    const vec4 s0a = fma(unpack_u4_lo(w0.x), x0, unpack_u4_hi(w0.x) * x1) +
+                     fma(unpack_u4_lo(w0.y), x2, unpack_u4_hi(w0.y) * x3);
+    const vec4 s0b = fma(unpack_u4_lo(w0.z), x4, unpack_u4_hi(w0.z) * x5) +
+                     fma(unpack_u4_lo(w0.w), x6, unpack_u4_hi(w0.w) * x7);
+    const vec4 d0 = s0a + s0b;
+    acc0 = fma(((d0.x + d0.y) + (d0.z + d0.w)) + x_bias, sc0, acc0);
+
+    if (has_row1) {
+      const vec4 s1a = fma(unpack_u4_lo(w1.x), x0, unpack_u4_hi(w1.x) * x1) +
+                       fma(unpack_u4_lo(w1.y), x2, unpack_u4_hi(w1.y) * x3);
+      const vec4 s1b = fma(unpack_u4_lo(w1.z), x4, unpack_u4_hi(w1.z) * x5) +
+                       fma(unpack_u4_lo(w1.w), x6, unpack_u4_hi(w1.w) * x7);
+      const vec4 d1 = s1a + s1b;
+      acc1 = fma(((d1.x + d1.y) + (d1.z + d1.w)) + x_bias, sc1, acc1);
+    }
   }
 
-  const vec4 v = acc0 + acc1;
-  const float total = subgroupAdd((v.x + v.y) + (v.z + v.w));
+  const float y0 = subgroupAdd(acc0);
+  const float y1 = has_row1 ? subgroupAdd(acc1) : 0.0;
   if (lane == 0u) {
-    pc.y.data[row] = total;
+    pc.y.data[row0] = y0;
+    if (has_row1) {
+      pc.y.data[row1] = y1;
+    }
   }
 }

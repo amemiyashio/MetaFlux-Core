@@ -2,6 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+// Fast RoPE v2 using single-instruction exp2(exponent * log2(theta_base)).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
@@ -33,7 +34,7 @@ void main() {
 
   const uint base = (tok * pc.num_heads + head) * pc.head_dim;
   const float exponent = -2.0 * float(pair) / float(pc.head_dim);
-  const float angle = float(pc.pos_offset + tok) * pow(pc.theta_base, exponent);
+  const float angle = float(pc.pos_offset + tok) * exp2(exponent * log2(pc.theta_base));
   const float c = cos(angle);
   const float s = sin(angle);
 

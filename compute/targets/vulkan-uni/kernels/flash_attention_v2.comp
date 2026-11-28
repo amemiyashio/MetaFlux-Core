@@ -3,25 +3,17 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// High-Occupancy Vectorized Causal GQA FlashAttention-2 (Block Online Softmax):
+// High-Occupancy 2-Row-per-Wave Vectorized Causal GQA FlashAttention-2 (FP32 exact):
 //   Q: [batch, num_q_heads, seq_q, head_dim]
 //   K: [batch, num_kv_heads, seq_kv, head_dim]
 //   V: [batch, num_kv_heads, seq_kv, head_dim]
 //   O: [batch, num_q_heads, seq_q, head_dim]
-// Workgroup: 256 threads = 8 Wave32 subgroups (BR=8 query rows/WG) sharing BC=16 KV tiles (16 KiB LDS).
-// Block-level online softmax rescales O_acc only ONCE per 16-token KV tile!
+// Workgroup: 256 threads = 8 Wave32 subgroups, 2 query rows/subgroup (BR=16) sharing BC=16 KV tiles
+// (16 KiB LDS). Doubles KV LDS reuse + uses single-op hardware exp2(s * log2e)!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
-  float data[];
-};
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ReadBuf {
   vec4 data[];
-};
-
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
-  float data[];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
@@ -43,18 +35,21 @@ layout(push_constant, std430) uniform Push {
   uint is_causal;
 } pc;
 
-const uint BR = 8u;
+const uint BR = 16u;
 const uint BC = 16u;
 const uint MAX_D_VEC4 = 32u; // 32 * 4 = 128 floats
 shared vec4 smemK[BC * MAX_D_VEC4]; // 8 KiB
 shared vec4 smemV[BC * MAX_D_VEC4]; // 8 KiB
+
+const float kLog2E = 1.4426950408889634;
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;          // 0..7
   const uint lane = gl_SubgroupInvocationID; // 0..31
 
-  const uint q_row = gl_WorkGroupID.x * BR + sg_id;
+  const uint q_row0 = gl_WorkGroupID.x * BR + sg_id * 2u;
+  const uint q_row1 = q_row0 + 1u;
   const uint q_head = gl_WorkGroupID.y;
   const uint b_idx = gl_WorkGroupID.z;
   if (b_idx >= pc.batch || q_head >= pc.num_q_heads || pc.head_dim > 128u) {
@@ -63,32 +58,37 @@ void main() {
 
   const uint gqa_ratio = max(1u, pc.num_q_heads / max(1u, pc.num_kv_heads));
   const uint kv_head = q_head / gqa_ratio;
-  const uint d_vec = pc.head_dim >> 2u; // assumes head_dim multiple of 4 (64, 128, etc.)
+  const uint d_vec = pc.head_dim >> 2u;
 
   Vec4ReadBuf Q4 = Vec4ReadBuf(pc.q_addr);
   Vec4ReadBuf K4 = Vec4ReadBuf(pc.k_addr);
   Vec4ReadBuf V4 = Vec4ReadBuf(pc.v_addr);
   Vec4WriteBuf O4 = Vec4WriteBuf(pc.o_addr);
 
-  const uint q_vec_base =
-      ((b_idx * pc.num_q_heads + q_head) * pc.seq_q + min(q_row, pc.seq_q - 1u)) * d_vec;
+  const uint q_head_base = (b_idx * pc.num_q_heads + q_head) * pc.seq_q * d_vec;
   const uint kv_vec_base = (b_idx * pc.num_kv_heads + kv_head) * pc.seq_kv * d_vec;
 
-  // Each Wave32 lane holds 1 contiguous vec4 (= 4 dims; 32 lanes cover up to head_dim=128!).
   const bool lane_active = (lane < d_vec);
-  const vec4 q_reg = (q_row < pc.seq_q && lane_active) ? Q4.data[q_vec_base + lane] : vec4(0.0);
-  vec4 o_acc = vec4(0.0);
+  const bool active0 = (q_row0 < pc.seq_q);
+  const bool active1 = (q_row1 < pc.seq_q);
 
-  float m_max = -3.402823466e+38;
-  float l_sum = 0.0;
+  const vec4 q_reg0 = (active0 && lane_active) ? Q4.data[q_head_base + q_row0 * d_vec + lane] : vec4(0.0);
+  const vec4 q_reg1 = (active1 && lane_active) ? Q4.data[q_head_base + q_row1 * d_vec + lane] : vec4(0.0);
 
+  vec4 o_acc0 = vec4(0.0);
+  vec4 o_acc1 = vec4(0.0);
+  float m_max0 = -3.402823466e+38;
+  float m_max1 = -3.402823466e+38;
+  float l_sum0 = 0.0;
+  float l_sum1 = 0.0;
+
+  const float scale_log2 = pc.scale * kLog2E;
   const uint wg_max_q = min(gl_WorkGroupID.x * BR + (BR - 1u), pc.seq_q - 1u);
   const uint kv_limit = (pc.is_causal != 0u) ? min(pc.seq_kv, wg_max_q + 1u) : pc.seq_kv;
 
   for (uint kv_start = 0u; kv_start < kv_limit; kv_start += BC) {
     const uint tile_len = min(BC, kv_limit - kv_start);
     const uint total_vecs = tile_len * d_vec;
-    // 256 threads load 16*32 = 512 vec4s -> only 2 coalesced 128-bit loads/thread!
     for (uint idx = tid; idx < total_vecs; idx += 256u) {
       const uint j = idx / d_vec;
       const uint dv = idx - j * d_vec;
@@ -98,50 +98,88 @@ void main() {
     }
     barrier();
 
-    if (q_row < pc.seq_q) {
-      // Pass 1: compute block scores s[0..BC-1] and block maximum m_tile.
-      float scores[BC];
-      float m_tile = -3.402823466e+38;
+    if (active0) {
+      float scores0[BC];
+      float scores1[BC];
+      float m_tile0 = -3.402823466e+38;
+      float m_tile1 = -3.402823466e+38;
+
+      // Single pass over smemK computes scores for BOTH query rows simultaneously!
       for (uint j = 0u; j < tile_len; ++j) {
         const uint kv_pos = kv_start + j;
-        if (pc.is_causal != 0u && kv_pos > q_row) {
-          scores[j] = -3.402823466e+38;
+        const vec4 k_v = lane_active ? smemK[j * MAX_D_VEC4 + lane] : vec4(0.0);
+
+        if (pc.is_causal != 0u && kv_pos > q_row0) {
+          scores0[j] = -3.402823466e+38;
         } else {
-          const float partial = lane_active ? dot(q_reg, smemK[j * MAX_D_VEC4 + lane]) : 0.0;
-          const float s = subgroupAdd(partial) * pc.scale;
-          scores[j] = s;
-          m_tile = max(m_tile, s);
+          const float s0 = subgroupAdd(dot(q_reg0, k_v)) * scale_log2;
+          scores0[j] = s0;
+          m_tile0 = max(m_tile0, s0);
+        }
+
+        if (!active1 || (pc.is_causal != 0u && kv_pos > q_row1)) {
+          scores1[j] = -3.402823466e+38;
+        } else {
+          const float s1 = subgroupAdd(dot(q_reg1, k_v)) * scale_log2;
+          scores1[j] = s1;
+          m_tile1 = max(m_tile1, s1);
         }
       }
 
-      // Pass 2: ONE rescale per 16-token tile!
-      if (m_tile > -1.0e37) {
-        const float m_new = max(m_max, m_tile);
-        const float rescale = exp(m_max - m_new);
-        o_acc *= rescale;
-        l_sum *= rescale;
+      const bool do0 = (m_tile0 > -1.0e37);
+      const bool do1 = active1 && (m_tile1 > -1.0e37);
 
-        vec4 o_tile = vec4(0.0);
-        float l_tile = 0.0;
+      float m_new0 = m_max0;
+      float m_new1 = m_max1;
+      if (do0) {
+        m_new0 = max(m_max0, m_tile0);
+        const float rs0 = exp2(m_max0 - m_new0);
+        o_acc0 *= rs0;
+        l_sum0 *= rs0;
+        m_max0 = m_new0;
+      }
+      if (do1) {
+        m_new1 = max(m_max1, m_tile1);
+        const float rs1 = exp2(m_max1 - m_new1);
+        o_acc1 *= rs1;
+        l_sum1 *= rs1;
+        m_max1 = m_new1;
+      }
+
+      if (do0 || do1) {
+        vec4 o_tile0 = vec4(0.0);
+        vec4 o_tile1 = vec4(0.0);
+        float l_tile0 = 0.0;
+        float l_tile1 = 0.0;
+        // Single pass over smemV accumulates BOTH query rows simultaneously!
         for (uint j = 0u; j < tile_len; ++j) {
-          if (scores[j] > -1.0e37) {
-            const float p = exp(scores[j] - m_new);
-            l_tile += p;
-            if (lane_active) {
-              o_tile = fma(vec4(p), smemV[j * MAX_D_VEC4 + lane], o_tile);
-            }
+          const vec4 v_v = lane_active ? smemV[j * MAX_D_VEC4 + lane] : vec4(0.0);
+          if (do0 && scores0[j] > -1.0e37) {
+            const float p0 = exp2(scores0[j] - m_new0);
+            l_tile0 += p0;
+            o_tile0 = fma(vec4(p0), v_v, o_tile0);
+          }
+          if (do1 && scores1[j] > -1.0e37) {
+            const float p1 = exp2(scores1[j] - m_new1);
+            l_tile1 += p1;
+            o_tile1 = fma(vec4(p1), v_v, o_tile1);
           }
         }
-        o_acc += o_tile;
-        l_sum += l_tile;
-        m_max = m_new;
+        o_acc0 += o_tile0;
+        l_sum0 += l_tile0;
+        o_acc1 += o_tile1;
+        l_sum1 += l_tile1;
       }
     }
     barrier();
   }
 
-  if (q_row < pc.seq_q && lane_active) {
-    const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
-    O4.data[q_vec_base + lane] = o_acc * inv_l;
+  if (active0 && lane_active) {
+    const float inv_l0 = (l_sum0 > 0.0) ? (1.0 / l_sum0) : 0.0;
+    O4.data[q_head_base + q_row0 * d_vec + lane] = o_acc0 * inv_l0;
+  }
+  if (active1 && lane_active) {
+    const float inv_l1 = (l_sum1 > 0.0) ? (1.0 / l_sum1) : 0.0;
+    O4.data[q_head_base + q_row1 * d_vec + lane] = o_acc1 * inv_l1;
   }
 }

@@ -2,6 +2,7 @@
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -98,12 +99,15 @@ struct PluginContext final {
   bool has_events = false;
   mf_backend_context_v1 context = 0;
   mf_backend_queue_v1 queue = 0;
+  mf_backend_event_v1 cached_event = 0;
 
   ~PluginContext() {
     if (!instance)
       return;
     const auto& api = instance->api();
     const auto inst = instance->handle();
+    if (cached_event != 0U && api.destroy_event != nullptr)
+      api.destroy_event(inst, cached_event);
     if (queue != 0U)
       api.destroy_queue(inst, queue);
     if (context != 0U)
@@ -183,11 +187,21 @@ public:
       std::span<std::uint32_t> host_words;
     };
     std::vector<WritableBinding> outputs;
+    constexpr std::size_t kStackPackedArgs = 16U;
+    alignas(8) std::array<std::uint8_t, kStackPackedArgs * kPackedArgBytes> stack_arg_bytes{};
     std::vector<std::uint8_t> arg_bytes;
+    std::uint8_t* packed_dst = nullptr;
+    std::size_t packed_size = 0U;
     std::vector<CpuArgEntry> cpu_entries;
 
     if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-      arg_bytes.assign(request.arguments.size() * kPackedArgBytes, 0U);
+      packed_size = request.arguments.size() * kPackedArgBytes;
+      if (request.arguments.size() <= kStackPackedArgs) {
+        packed_dst = stack_arg_bytes.data();
+      } else {
+        arg_bytes.assign(packed_size, 0U);
+        packed_dst = arg_bytes.data();
+      }
     } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
       cpu_entries.reserve(request.arguments.size());
     }
@@ -226,7 +240,9 @@ public:
           outputs.push_back({dev_mem, buffer->words});
 
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 1U, 0U, 8U, dev_mem);
+          const std::uint32_t access_hint = buffer->writable ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
+                                                             : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+          pack_48b_arg(packed_dst + i * kPackedArgBytes, 1U, access_hint, 8U, dev_mem);
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
               .kind = kCpuArgKindBufferV1,
@@ -243,7 +259,7 @@ public:
         }
       } else if (const auto* u32 = std::get_if<std::uint32_t>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 0U, 4U,
+          pack_48b_arg(packed_dst + i * kPackedArgBytes, 0U, 0U, 4U,
                        static_cast<std::uint64_t>(*u32));
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
@@ -260,7 +276,7 @@ public:
         }
       } else if (const auto* f32 = std::get_if<backend::Float32Argument>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 1U, 4U,
+          pack_48b_arg(packed_dst + i * kPackedArgBytes, 0U, 1U, 4U,
                        static_cast<std::uint64_t>(f32->bits));
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
@@ -277,7 +293,7 @@ public:
         }
       } else if (const auto* f64 = std::get_if<backend::Float64Argument>(&arg)) {
         if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
-          pack_48b_arg(arg_bytes.data() + i * kPackedArgBytes, 0U, 2U, 8U, f64->bits);
+          pack_48b_arg(packed_dst + i * kPackedArgBytes, 0U, 2U, 8U, f64->bits);
         } else if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_CPU_BLOCK_V1) {
           cpu_entries.push_back(CpuArgEntry{
               .kind = kCpuArgKindF64V1,
@@ -316,21 +332,28 @@ public:
       }
     }
 
-    if (ctx_->has_events) {
-      const auto ev_st = api.create_event(inst, ctx_->context, &scratch.event);
-      if (ev_st != MF_BACKEND_SUCCESS || scratch.event == 0U) {
+    mf_backend_event_v1 launch_event = ctx_->cached_event;
+    if (ctx_->has_events && launch_event == 0U && api.create_event != nullptr) {
+      const auto ev_st = api.create_event(inst, ctx_->context, &ctx_->cached_event);
+      if (ev_st != MF_BACKEND_SUCCESS || ctx_->cached_event == 0U) {
         result.status = map_backend_status(ev_st);
         result.diagnostic = "plugin create_event failed";
         return result;
       }
+      launch_event = ctx_->cached_event;
     }
 
     mf_backend_launch_v1 launch_req{};
     launch_req.struct_size = sizeof(launch_req);
     launch_req.module = module_;
     launch_req.kernel_id = kernel_id_;
-    launch_req.argument_bytes = arg_bytes.data();
-    launch_req.argument_size = arg_bytes.size();
+    if (ctx_->argument_format == MF_BACKEND_ARG_FORMAT_PACKED_48B) {
+      launch_req.argument_bytes = packed_dst;
+      launch_req.argument_size = packed_size;
+    } else {
+      launch_req.argument_bytes = arg_bytes.data();
+      launch_req.argument_size = arg_bytes.size();
+    }
     launch_req.grid[0] = request.dimensions.grid_x;
     launch_req.grid[1] = request.dimensions.grid_y > 0U ? request.dimensions.grid_y : 1U;
     launch_req.grid[2] = 1U;
@@ -338,27 +361,27 @@ public:
     launch_req.block[1] = request.dimensions.block_y > 0U ? request.dimensions.block_y : 1U;
     launch_req.block[2] = 1U;
 
-    const auto sub_st = api.submit(inst, ctx_->queue, &launch_req, scratch.event);
+    const auto sub_st = api.submit(inst, ctx_->queue, &launch_req, launch_event);
     if (sub_st != MF_BACKEND_SUCCESS) {
       result.status = map_backend_status(sub_st);
       result.diagnostic = "plugin submit failed";
       return result;
     }
 
-    if (ctx_->has_events && scratch.event != 0U) {
-      const auto wait_st = api.wait_event(inst, scratch.event, ctx_->timeout_ns);
+    if (ctx_->has_events && launch_event != 0U && api.wait_event != nullptr) {
+      const auto wait_st = api.wait_event(inst, launch_event, ctx_->timeout_ns);
       if (wait_st != MF_BACKEND_SUCCESS) {
         result.status = map_backend_status(wait_st);
         result.diagnostic = "plugin wait_event failed";
         return result;
       }
-    }
-
-    const auto sync_st = api.synchronize_queue(inst, ctx_->queue, ctx_->timeout_ns);
-    if (sync_st != MF_BACKEND_SUCCESS) {
-      result.status = map_backend_status(sync_st);
-      result.diagnostic = "plugin synchronize_queue failed";
-      return result;
+    } else {
+      const auto sync_st = api.synchronize_queue(inst, ctx_->queue, ctx_->timeout_ns);
+      if (sync_st != MF_BACKEND_SUCCESS) {
+        result.status = map_backend_status(sync_st);
+        result.diagnostic = "plugin synchronize_queue failed";
+        return result;
+      }
     }
 
     for (const auto& out : outputs) {

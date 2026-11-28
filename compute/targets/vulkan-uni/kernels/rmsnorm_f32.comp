@@ -3,16 +3,23 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+// Vectorized Single-Pass Register-Cached RMSNorm v2:
+//   - 128-bit vec4 loads/stores when cols % 4 == 0.
+//   - Single-pass register cache for cols <= 4096 (eliminates 2nd global read of x -> 2x less traffic!).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
   float data[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf {
+  vec4 data[];
+};
+
 layout(push_constant, std430) uniform Push {
-  F32Buf dst;
-  F32Buf x;
-  F32Buf weight;
+  uint64_t dst_addr;
+  uint64_t x_addr;
+  uint64_t weight_addr;
   uint rows;
   uint cols;
   float eps;
@@ -26,27 +33,85 @@ void main() {
     return;
   }
   const uint tid = gl_LocalInvocationID.x;
-  const uint base = row * pc.cols;
 
-  float ss = 0.0;
-  for (uint col = tid; col < pc.cols; col += 256u) {
-    const float v = pc.x.data[base + col];
-    ss += v * v;
+  if ((pc.cols & 3u) == 0u) {
+    const uint col_vecs = pc.cols >> 2u;
+    const uint base_v = row * col_vecs;
+    Vec4Buf dst4 = Vec4Buf(pc.dst_addr);
+    Vec4Buf x4 = Vec4Buf(pc.x_addr);
+    Vec4Buf w4 = Vec4Buf(pc.weight_addr);
+
+    if (col_vecs <= 1024u) {
+      // Single-pass: cache up to 4 vec4 (= 16 floats/thread = 4096 cols/row) in registers!
+      vec4 cached[4];
+      float ss = 0.0;
+      uint k = 0u;
+      for (uint cv = tid; cv < col_vecs; cv += 256u) {
+        const vec4 v = x4.data[base_v + cv];
+        cached[k++] = v;
+        ss += dot(v, v);
+      }
+
+      const float sg_sum = subgroupAdd(ss);
+      if (subgroupElect()) {
+        s_partial[gl_SubgroupID] = sg_sum;
+      }
+      barrier();
+
+      float total_ss = 0.0;
+      for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        total_ss += s_partial[i];
+      }
+      const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+
+      k = 0u;
+      for (uint cv = tid; cv < col_vecs; cv += 256u) {
+        dst4.data[base_v + cv] = cached[k++] * inv_rms * w4.data[cv];
+      }
+      return;
+    }
+
+    float ss = 0.0;
+    for (uint cv = tid; cv < col_vecs; cv += 256u) {
+      const vec4 v = x4.data[base_v + cv];
+      ss += dot(v, v);
+    }
+    const float sg_sum = subgroupAdd(ss);
+    if (subgroupElect()) {
+      s_partial[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    float total_ss = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+      total_ss += s_partial[i];
+    }
+    const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+    for (uint cv = tid; cv < col_vecs; cv += 256u) {
+      dst4.data[base_v + cv] = x4.data[base_v + cv] * inv_rms * w4.data[cv];
+    }
+    return;
   }
 
+  F32Buf dst = F32Buf(pc.dst_addr);
+  F32Buf x = F32Buf(pc.x_addr);
+  F32Buf weight = F32Buf(pc.weight_addr);
+  const uint base = row * pc.cols;
+  float ss = 0.0;
+  for (uint col = tid; col < pc.cols; col += 256u) {
+    const float v = x.data[base + col];
+    ss += v * v;
+  }
   const float sg_sum = subgroupAdd(ss);
   if (subgroupElect()) {
     s_partial[gl_SubgroupID] = sg_sum;
   }
   barrier();
-
   float total_ss = 0.0;
   for (uint i = 0u; i < gl_NumSubgroups; ++i) {
     total_ss += s_partial[i];
   }
   const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
-
   for (uint col = tid; col < pc.cols; col += 256u) {
-    pc.dst.data[base + col] = pc.x.data[base + col] * inv_rms * pc.weight.data[col];
+    dst.data[base + col] = x.data[base + col] * inv_rms * weight.data[col];
   }
 }

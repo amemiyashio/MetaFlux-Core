@@ -13,6 +13,8 @@ namespace metaflux::platform::vulkan_uni {
 
 constexpr std::uint32_t kCommandRingSlots = 16U;
 constexpr std::uint32_t kMaxTrackedHazardHandles = 64U;
+constexpr std::uint32_t kMaxCoalescedGraphs = 64U;
+constexpr std::uint32_t kMaxPendingQueueWaits = 16U;
 
 using MemoryLookupFn = bool (*)(const void* ctx, mf_backend_memory_v1 handle,
                                 UniAllocation& out_alloc) noexcept;
@@ -58,6 +60,13 @@ public:
   [[nodiscard]] mf_backend_status_v1 end_capture(std::unique_ptr<UniGraph>& out_graph) noexcept;
   [[nodiscard]] mf_backend_status_v1 replay_graph(const UniGraph& graph,
                                                   std::uint64_t* out_timeline) noexcept;
+
+  // GPU-side cross-queue dependency: wait on producer's timeline semaphore without stalling CPU.
+  [[nodiscard]] mf_backend_status_v1
+  enqueue_gpu_wait(VkSemaphore producer_sem, std::uint64_t wait_value) noexcept;
+  [[nodiscard]] mf_backend_status_v1
+  ensure_submitted_for_cross_queue(std::uint64_t target_timeline) noexcept;
+  [[nodiscard]] VkSemaphore timeline_semaphore() const noexcept { return timeline_sem_; }
 
   [[nodiscard]] mf_backend_status_v1 flush() noexcept;
   [[nodiscard]] mf_backend_status_v1 flush_for_gpu_overlap() noexcept;
@@ -148,8 +157,15 @@ private:
     bool recording = false;
   };
 
+  struct PendingWait {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    std::uint64_t value = 0U;
+  };
+
   [[nodiscard]] mf_backend_status_v1 init_host_fence_buffer_locked() noexcept;
+  [[nodiscard]] mf_backend_status_v1 prepare_active_slot_locked(std::uint64_t timeline_value) noexcept;
   [[nodiscard]] mf_backend_status_v1 ensure_recording_locked() noexcept;
+  [[nodiscard]] mf_backend_status_v1 flush_pending_graphs_locked(bool need_host_visibility) noexcept;
   [[nodiscard]] mf_backend_status_v1 flush_locked(bool need_host_visibility) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_timeline_locked(std::uint64_t target_timeline,
                                                           std::uint64_t timeout_ns) noexcept;
@@ -173,6 +189,16 @@ private:
   VkBuffer fence_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory fence_memory_ = VK_NULL_HANDLE;
   std::uint32_t* fence_mapped_ = nullptr;
+
+  // Coalesced pending graph replays (up to 64 graphs submitted in ONE vkQueueSubmit2!).
+  std::array<VkCommandBuffer, kMaxCoalescedGraphs> pending_graphs_{};
+  std::uint32_t pending_graph_count_ = 0U;
+  std::uint32_t pending_graph_dispatches_ = 0U;
+  std::uint64_t pending_graph_timeline_ = 0U;
+
+  // Pending GPU-side cross-queue semaphore waits attached to the next submission.
+  std::array<PendingWait, kMaxPendingQueueWaits> pending_waits_{};
+  std::uint32_t pending_wait_count_ = 0U;
 
   // Active command-graph capture state.
   bool capturing_ = false;

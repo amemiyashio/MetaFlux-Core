@@ -471,8 +471,31 @@ int main(int argc, char** argv) {
       const double sec = elapsed_ms(t0, Clock::now()) * 1e-3;
       const double total_gb =
           static_cast<double>(w_bytes + s_bytes + x_bytes + y_bytes) * kRuns / 1e9;
-      std::printf("[8] Qwen2.5-7B W4A32 Decode GEMV (%ux%u): %.2f GB/s (%.3f ms/gemv)\n", N, K,
-                  total_gb / sec, (sec * 1e3) / kRuns);
+      std::printf("[8] Qwen2.5-7B W4A32 Decode GEMV (F32 scale, %ux%u): %.2f GB/s (%.3f ms/gemv)\n",
+                  N, K, total_gb / sec, (sec * 1e3) / kRuns);
+
+      if ((caps.capability_flags & (MF_VULKAN_UNI_CAP_STORAGE_16BIT | MF_VULKAN_UNI_CAP_FLOAT16)) ==
+          (MF_VULKAN_UNI_CAP_STORAGE_16BIT | MF_VULKAN_UNI_CAP_FLOAT16)) {
+        const std::uint64_t s16_bytes = static_cast<std::uint64_t>(N) * (K / 32ULL) * 2ULL;
+        mf_backend_memory_v1 d_s16 = 0U;
+        check_ok(api->allocate_memory(inst, ctx, s16_bytes, 256U, &d_s16), "alloc s16");
+        for (int w = 0; w < 5; ++w) {
+          check_ok(disp.gemv_w4_f16s(d_w, d_s16, d_x, d_y, N, K), "warmup gemv16");
+        }
+        check_ok(disp.synchronize(), "warmup gemv16 sync");
+        const auto t16 = Clock::now();
+        for (int i = 0; i < kRuns; ++i) {
+          check_ok(disp.gemv_w4_f16s(d_w, d_s16, d_x, d_y, N, K), "gemv16");
+        }
+        check_ok(disp.synchronize(), "gemv16 sync");
+        const double sec16 = elapsed_ms(t16, Clock::now()) * 1e-3;
+        const double gb16 =
+            static_cast<double>(w_bytes + s16_bytes + x_bytes + y_bytes) * kRuns / 1e9;
+        std::printf(
+            "[8b] Qwen2.5-7B W4A32 Decode GEMV (F16 scale 4.5b, %ux%u): %.2f GB/s (%.3f ms/gemv)\n",
+            N, K, gb16 / sec16, (sec16 * 1e3) / kRuns);
+        api->free_memory(inst, d_s16);
+      }
 
       api->free_memory(inst, d_y);
       api->free_memory(inst, d_x);
@@ -512,13 +535,92 @@ int main(int argc, char** argv) {
       const double sec = elapsed_ms(t0, Clock::now()) * 1e-3;
       const double flops = 2.0 * B * Hq * S * S * D * kRuns;
       std::printf(
-          "[9] Causal GQA FlashAttention-2 (Hq=%u/Hkv=%u, S=%u, D=%u): %.3f ms/call (%.2f TFLOP/s)\n",
+          "[9] Causal GQA FlashAttention-2 FP32 (Hq=%u/Hkv=%u, S=%u, D=%u): %.3f ms/call (%.2f TFLOP/s)\n",
           Hq, Hkv, S, D, (sec * 1e3) / kRuns, (flops / sec) / 1e12);
 
       api->free_memory(inst, d_o);
       api->free_memory(inst, d_v);
       api->free_memory(inst, d_k);
       api->free_memory(inst, d_q);
+    }
+
+    // 10. Hardware Matrix-Core Causal GQA FlashAttention-2 FP16 (S=512 and S=1024, D=128)
+    if (disp.supports_coopmat_fp16()) {
+      for (const std::uint32_t S : {512U, 1024U}) {
+        constexpr std::uint32_t B = 1U, Hq = 28U, Hkv = 4U, D = 128U;
+        mf_backend_memory_v1 d_q = 0U, d_k = 0U, d_v = 0U, d_o = 0U;
+        check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(B) * Hq * S * D * 2ULL,
+                                      256U, &d_q),
+                 "alloc Q16");
+        check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(B) * Hkv * S * D * 2ULL,
+                                      256U, &d_k),
+                 "alloc K16");
+        check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(B) * Hkv * S * D * 2ULL,
+                                      256U, &d_v),
+                 "alloc V16");
+        check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(B) * Hq * S * D * 4ULL,
+                                      256U, &d_o),
+                 "alloc O32");
+
+        const float scale = 1.0F / std::sqrt(static_cast<float>(D));
+        for (int w = 0; w < 3; ++w) {
+          check_ok(disp.flash_attention_v2_coopmat_fp16(d_q, d_k, d_v, d_o, B, Hq, Hkv, S, S, D,
+                                                        scale, true),
+                   "warmup fa2_cm");
+        }
+        check_ok(disp.synchronize(), "warmup fa2_cm sync");
+
+        constexpr int kRuns = 32;
+        const auto t0 = Clock::now();
+        for (int i = 0; i < kRuns; ++i) {
+          check_ok(disp.flash_attention_v2_coopmat_fp16(d_q, d_k, d_v, d_o, B, Hq, Hkv, S, S, D,
+                                                        scale, true),
+                   "fa2_cm");
+        }
+        check_ok(disp.synchronize(), "fa2_cm sync");
+        const double sec = elapsed_ms(t0, Clock::now()) * 1e-3;
+        const double flops = 2.0 * B * Hq * S * S * D * kRuns;
+        std::printf("[10] CoopMat FP16 Causal GQA FlashAttention-2 (Hq=%u/Hkv=%u, S=%u, D=%u): "
+                    "%.3f ms/call (%.2f TFLOP/s)\n",
+                    Hq, Hkv, S, D, (sec * 1e3) / kRuns, (flops / sec) / 1e12);
+
+        api->free_memory(inst, d_o);
+        api->free_memory(inst, d_v);
+        api->free_memory(inst, d_k);
+        api->free_memory(inst, d_q);
+      }
+    }
+
+    // 11. Vectorized Single-Pass RMSNorm (Qwen2.5-7B shape: 512x3584) + Vec4 SwiGLU (512x18944)
+    {
+      constexpr std::uint32_t kRows = 512U, kCols = 3584U;
+      mf_backend_memory_v1 d_x = 0U, d_w = 0U, d_o = 0U;
+      check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(kRows) * kCols * 4ULL,
+                                    256U, &d_x),
+               "alloc rms x");
+      check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(kCols) * 4ULL, 256U,
+                                    &d_w),
+               "alloc rms w");
+      check_ok(api->allocate_memory(inst, ctx, static_cast<std::uint64_t>(kRows) * kCols * 4ULL,
+                                    256U, &d_o),
+               "alloc rms o");
+      for (int w = 0; w < 5; ++w) {
+        check_ok(disp.rmsnorm_f32(d_o, d_x, d_w, kRows, kCols, 1e-6F), "warm rms");
+      }
+      check_ok(disp.synchronize(), "warm rms sync");
+      constexpr int kRuns = 64;
+      const auto t0 = Clock::now();
+      for (int i = 0; i < kRuns; ++i) {
+        check_ok(disp.rmsnorm_f32(d_o, d_x, d_w, kRows, kCols, 1e-6F), "rms");
+      }
+      check_ok(disp.synchronize(), "rms sync");
+      const double sec = elapsed_ms(t0, Clock::now()) * 1e-3;
+      const double gb = static_cast<double>(kRows) * kCols * 8.0 * kRuns / 1e9;
+      std::printf("[11] Single-Pass Vec4 RMSNorm (%ux%u): %.2f GB/s (%.3f ms/call)\n", kRows, kCols,
+                  gb / sec, (sec * 1e3) / kRuns);
+      api->free_memory(inst, d_o);
+      api->free_memory(inst, d_w);
+      api->free_memory(inst, d_x);
     }
   }
 

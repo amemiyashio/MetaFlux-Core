@@ -29,7 +29,17 @@ KERNEL_SPECS = [
     ("gemm_coopmat_fp16", "gemm_coopmat_fp16.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("gemm_tiled_f32", "gemm_tiled_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
     ("gemv_w4_i8", "gemv_w4_i8.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
+    ("gemv_w4_f16s", "gemv_w4_f16s.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("flash_attention_v2", "flash_attention_v2.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
+    (
+        "flash_attention_v2_coopmat_fp16",
+        "flash_attention_v2_coopmat_fp16.comp",
+        "main",
+        MODE_BDA_PUSH_CONST,
+        32,
+        64,
+        0,
+    ),
     ("stream_triad_f32", "stream_triad_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 32, 0),
     ("fma_ilp16_f32", "fma_ilp16_f32.comp", "main", MODE_BDA_PUSH_CONST, 32, 20, 0),
 ]

@@ -31,8 +31,11 @@ exporting `mf_backend_api_v1` and `mf_backend_vulkan_uni_ext_v1`.
     out of intermediate auto-flushes.
   - Reusable Command-Graph Capture & Replay (`begin_capture` / `end_capture` /
     `replay_graph` / `destroy_graph`) records dispatches and D2D copies once
-    with `VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT` and replays an entire
-    subgraph in one `vkQueueSubmit2`.
+    with `VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT` and coalesces up to 64
+    consecutive graph replays into a single `vkQueueSubmit2`.
+  - GPU-Side Cross-Queue Timeline Event Wait (`queue_wait_event`) chains work
+    across multiple Async Compute queues via hardware timeline semaphores with
+    zero CPU stall.
   - Zero-syscall user-space completion polling via GPU `vkCmdFillBuffer` into a
     256B `HOST_CACHED | HOST_COHERENT` counter buffer, falling back cleanly to
     `vkWaitSemaphores` after the adaptive spin window.

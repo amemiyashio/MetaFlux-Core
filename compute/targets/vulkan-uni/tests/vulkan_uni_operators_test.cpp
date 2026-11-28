@@ -369,6 +369,40 @@ int main(int argc, char** argv) {
       }
       std::printf("gemv_w4_f32 (%ux%u): max_abs_err=%.6f\n", N, K, max_err);
       assert(max_err < 1e-3F);
+
+      // 7b. gemv_w4_f16s (FP16-scale 4.5-bit LLM decode GEMV)
+      if ((disp.device_caps().capability_flags &
+           (MF_VULKAN_UNI_CAP_STORAGE_16BIT | MF_VULKAN_UNI_CAP_FLOAT16)) ==
+          (MF_VULKAN_UNI_CAP_STORAGE_16BIT | MF_VULKAN_UNI_CAP_FLOAT16)) {
+        std::vector<std::uint16_t> scales16(scales.size());
+        for (std::size_t i = 0U; i < scales.size(); ++i) {
+          scales16[i] = float_to_fp16(scales[i]);
+        }
+        auto d_s16 = upload_vec(api, inst, ctx, q, scales16);
+        assert(disp.gemv_w4_f16s(d_w, d_s16, d_x, d_y, N, K) == MF_BACKEND_SUCCESS);
+        assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+        auto out16 = download_vec<float>(api, inst, q, d_y, N);
+        float max_err16 = 0.0F;
+        for (std::uint32_t r = 0U; r < N; ++r) {
+          double acc = 0.0;
+          for (std::uint32_t g = 0U; g < num_groups; ++g) {
+            double gsum = 0.0;
+            for (std::uint32_t widx = 0U; widx < 4U; ++widx) {
+              const std::uint32_t word = W_q4[r * (K / 8U) + g * 4U + widx];
+              for (std::uint32_t b = 0U; b < 8U; ++b) {
+                const int qv = static_cast<int>((word >> (b * 4U)) & 0xFU) - 8;
+                gsum += static_cast<double>(qv) * static_cast<double>(x[g * 32U + widx * 8U + b]);
+              }
+            }
+            acc += gsum * static_cast<double>(fp16_to_float(scales16[r * num_groups + g]));
+          }
+          max_err16 = std::max(max_err16, std::fabs(out16[r] - static_cast<float>(acc)));
+        }
+        std::printf("gemv_w4_f16s (%ux%u): max_abs_err=%.6f\n", N, K, max_err16);
+        assert(max_err16 < 1e-3F);
+        api->free_memory(inst, d_s16);
+      }
+
       api->free_memory(inst, d_y);
       api->free_memory(inst, d_x);
       api->free_memory(inst, d_s);
@@ -442,12 +476,87 @@ int main(int argc, char** argv) {
       api->free_memory(inst, d_k);
       api->free_memory(inst, d_q);
     }
+
+    // 9. flash_attention_v2_coopmat_fp16 (Hardware Matrix-Core Causal GQA, D=64 and D=128, aligned & unaligned!)
+    if (disp.supports_coopmat_fp16()) {
+      for (const auto [Sq, hd] :
+           std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+               {48U, 64U}, {48U, 128U}, {96U, 128U}}) {
+        constexpr std::uint32_t B = 2U, Hq = 8U, Hkv = 2U;
+        const std::uint32_t Skv = Sq;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+        std::vector<std::uint16_t> Qf16(B * Hq * Sq * hd), Kf16(B * Hkv * Skv * hd),
+            Vf16(B * Hkv * Skv * hd);
+        std::vector<float> O(B * Hq * Sq * hd, 0.0F);
+        for (auto& v : Qf16) {
+          v = float_to_fp16(dist(rng) * 0.5F);
+        }
+        for (auto& v : Kf16) {
+          v = float_to_fp16(dist(rng) * 0.5F);
+        }
+        for (auto& v : Vf16) {
+          v = float_to_fp16(dist(rng) * 0.5F);
+        }
+        auto d_q = upload_vec(api, inst, ctx, q, Qf16);
+        auto d_k = upload_vec(api, inst, ctx, q, Kf16);
+        auto d_v = upload_vec(api, inst, ctx, q, Vf16);
+        auto d_o = upload_vec(api, inst, ctx, q, O);
+        assert(disp.flash_attention_v2_coopmat_fp16(d_q, d_k, d_v, d_o, B, Hq, Hkv, Sq, Skv, hd,
+                                                    scale, true) == MF_BACKEND_SUCCESS);
+        assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+        auto out = download_vec<float>(api, inst, q, d_o, O.size());
+
+        float max_err = 0.0F;
+        const std::uint32_t gqa = Hq / Hkv;
+        for (std::uint32_t b = 0U; b < B; ++b) {
+          for (std::uint32_t h = 0U; h < Hq; ++h) {
+            const std::uint32_t kvh = h / gqa;
+            for (std::uint32_t qi = 0U; qi < Sq; ++qi) {
+              std::vector<double> scores(qi + 1U, 0.0);
+              double mmax = -1e30;
+              for (std::uint32_t ki = 0U; ki <= qi; ++ki) {
+                double dot = 0.0;
+                for (std::uint32_t d = 0U; d < hd; ++d) {
+                  const std::size_t q_off = ((b * Hq + h) * Sq + qi) * hd + d;
+                  const std::size_t k_off = ((b * Hkv + kvh) * Skv + ki) * hd + d;
+                  dot += static_cast<double>(fp16_to_float(Qf16[q_off])) *
+                         static_cast<double>(fp16_to_float(Kf16[k_off]));
+                }
+                scores[ki] = dot * scale;
+                mmax = std::max(mmax, scores[ki]);
+              }
+              double lsum = 0.0;
+              for (auto& s : scores) {
+                s = std::exp(s - mmax);
+                lsum += s;
+              }
+              for (std::uint32_t d = 0U; d < hd; ++d) {
+                double ref = 0.0;
+                for (std::uint32_t ki = 0U; ki <= qi; ++ki) {
+                  const std::size_t v_off = ((b * Hkv + kvh) * Skv + ki) * hd + d;
+                  ref += (scores[ki] / lsum) * static_cast<double>(fp16_to_float(Vf16[v_off]));
+                }
+                const std::size_t o_off = ((b * Hq + h) * Sq + qi) * hd + d;
+                max_err = std::max(max_err, std::fabs(out[o_off] - static_cast<float>(ref)));
+              }
+            }
+          }
+        }
+        std::printf("flash_attention_v2_coopmat_fp16 (GQA %u/%u, S=%u, D=%u): max_abs_err=%.6f\n",
+                    Hq, Hkv, Sq, hd, max_err);
+        assert(max_err < 3e-3F);
+        api->free_memory(inst, d_o);
+        api->free_memory(inst, d_v);
+        api->free_memory(inst, d_k);
+        api->free_memory(inst, d_q);
+      }
+    }
   }
 
   api->destroy_queue(inst, q);
   api->destroy_context(inst, ctx);
   api->destroy_instance(inst);
   dlclose(dl);
-  std::printf("metaflux.compute.vulkan-uni.operators: ALL 8 OPERATORS PASSED\n");
+  std::printf("metaflux.compute.vulkan-uni.operators: ALL 9 OPERATORS PASSED\n");
   return 0;
 }
