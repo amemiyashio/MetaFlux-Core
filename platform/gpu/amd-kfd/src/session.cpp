@@ -1,4 +1,5 @@
 #include "metaflux/execution/amd/kfd/lifetime.h"
+#include "hsa_api.hpp"
 #include "metaflux/execution/amd/kfd/session.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include <hsa/hsa_ext_amd.h>
@@ -195,8 +196,9 @@ bool Session::drain_deferred_reclamation() noexcept {
       {
         std::lock_guard<std::mutex> pin_lock(state_to_drain->pinned_cache_mutex);
         for (auto& [ptr, entry] : state_to_drain->pinned_cache) {
-          if (entry.host_ptr != nullptr) {
-            hsa_amd_memory_unlock(entry.host_ptr);
+          if (entry.host_ptr != nullptr &&
+              backend::amdgpu_rdna3_kfd_direct::hsa_dispatch().amd_memory_unlock != nullptr) {
+            backend::amdgpu_rdna3_kfd_direct::hsa_dispatch().amd_memory_unlock(entry.host_ptr);
           }
         }
         state_to_drain->pinned_cache.clear();
@@ -276,8 +278,9 @@ Session::~Session() {
 
     std::lock_guard<std::mutex> pin_lock(state_->pinned_cache_mutex);
     for (auto& [ptr, entry] : state_->pinned_cache) {
-      if (entry.host_ptr != nullptr) {
-        hsa_amd_memory_unlock(entry.host_ptr);
+      if (entry.host_ptr != nullptr &&
+          backend::amdgpu_rdna3_kfd_direct::hsa_dispatch().amd_memory_unlock != nullptr) {
+        backend::amdgpu_rdna3_kfd_direct::hsa_dispatch().amd_memory_unlock(entry.host_ptr);
       }
     }
     state_->pinned_cache.clear();
@@ -545,7 +548,10 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
           } else {
             // Buffer expanded: unpin previous registration only if not in use
             if (it->second.pin_count == 0) {
-              hsa_amd_memory_unlock(it->second.host_ptr);
+              if (const auto& hsa = backend::amdgpu_rdna3_kfd_direct::hsa_dispatch();
+                  hsa.amd_memory_unlock != nullptr) {
+                hsa.amd_memory_unlock(it->second.host_ptr);
+              }
               state_->pinned_cache.erase(it);
             }
           }
@@ -559,10 +565,13 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
         continue;
       }
 
+      const auto& hsa = backend::amdgpu_rdna3_kfd_direct::hsa_dispatch();
       // Step B: Check if pointer is already registered in HSA runtime
       hsa_amd_pointer_info_t ptr_info{};
       ptr_info.size = sizeof(ptr_info);
-      if (hsa_amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) == HSA_STATUS_SUCCESS &&
+      if (hsa.amd_pointer_info != nullptr &&
+          hsa.amd_pointer_info(buffers[i].bytes, &ptr_info, nullptr, nullptr, nullptr) ==
+              HSA_STATUS_SUCCESS &&
           ptr_info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && ptr_info.agentBaseAddress != nullptr) {
         frame.addresses[i] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr_info.agentBaseAddress));
         continue;
@@ -571,7 +580,9 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
       // Step C: Pin host memory into GPUVM page tables and persist in cache
       hsa_agent_t agent{state_->device->agent_handle()};
       void* locked_gpu_ptr = nullptr;
-      if (hsa_amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1, &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
+      if (hsa.amd_memory_lock != nullptr &&
+          hsa.amd_memory_lock(buffers[i].bytes, buffers[i].size_bytes, &agent, 1,
+                              &locked_gpu_ptr) == HSA_STATUS_SUCCESS &&
           locked_gpu_ptr != nullptr) {
         const auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(locked_gpu_ptr));
         frame.addresses[i] = gpu_va;
@@ -588,7 +599,9 @@ std::unique_ptr<Launch> Session::begin(std::span<const Buffer> buffers,
             }
           }
           if (evict_it != state_->pinned_cache.end()) {
-            hsa_amd_memory_unlock(evict_it->second.host_ptr);
+            if (hsa.amd_memory_unlock != nullptr) {
+              hsa.amd_memory_unlock(evict_it->second.host_ptr);
+            }
             state_->pinned_cache.erase(evict_it);
           }
         }

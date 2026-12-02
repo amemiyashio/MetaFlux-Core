@@ -10,8 +10,9 @@ namespace metaflux::backend::amdgpu_rdna3_kfd_direct {
 
 KfdFence::KfdFence(KfdMemoryPool& pool) {
   (void)pool;
+  if (!ensure_hsa_loaded()) return;
   hsa_signal_t sig{0};
-  hsa_status_t s = hsa_signal_create(1, 0, nullptr, &sig);
+  hsa_status_t s = hsa_dispatch().signal_create(1, 0, nullptr, &sig);
   if (s == HSA_STATUS_SUCCESS) {
     signal_ptr_ = reinterpret_cast<AmdSignal*>(sig.handle);
   }
@@ -20,7 +21,9 @@ KfdFence::KfdFence(KfdMemoryPool& pool) {
 KfdFence::~KfdFence() {
   if (signal_ptr_) {
     hsa_signal_t sig{reinterpret_cast<std::uint64_t>(signal_ptr_)};
-    hsa_signal_destroy(sig);
+    if (const auto& hsa = hsa_dispatch(); hsa.signal_destroy != nullptr) {
+      hsa.signal_destroy(sig);
+    }
     signal_ptr_ = nullptr;
   }
 }
@@ -38,7 +41,9 @@ KfdFence& KfdFence::operator=(KfdFence&& other) noexcept {
   if (this != &other) {
     if (signal_ptr_) {
       hsa_signal_t sig{reinterpret_cast<std::uint64_t>(signal_ptr_)};
-      hsa_signal_destroy(sig);
+      if (const auto& hsa = hsa_dispatch(); hsa.signal_destroy != nullptr) {
+        hsa.signal_destroy(sig);
+      }
     }
     buffer_ = std::move(other.buffer_);
     signal_ptr_ = other.signal_ptr_;
@@ -80,7 +85,8 @@ bool KfdFence::wait_equal(std::int64_t expected_value, std::chrono::nanoseconds 
   if (!signal_ptr_) return false;
 
   hsa_signal_t signal{reinterpret_cast<std::uint64_t>(signal_ptr_)};
-  hsa_signal_value_t val = mf_kfd_signal_wait(&kNativeHsaApi, signal,
+  if (!hsa_dispatch().loaded) return false;
+  hsa_signal_value_t val = mf_kfd_signal_wait(&native_hsa_core_api(), signal,
       HSA_SIGNAL_CONDITION_EQ, expected_value, 4000,
       static_cast<std::uint64_t>(timeout.count()), HSA_WAIT_STATE_BLOCKED);
 

@@ -70,6 +70,7 @@ public:
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_executable(std::size_t size);
   [[nodiscard]] std::shared_ptr<KfdBuffer> allocate_kernarg(std::size_t size);
   [[nodiscard]] KernargAllocation allocate_kernarg_raw(std::size_t size) noexcept;
+  [[nodiscard]] static bool copy_memory(void* dst, const void* src, std::size_t size) noexcept;
 
 private:
   struct Impl;

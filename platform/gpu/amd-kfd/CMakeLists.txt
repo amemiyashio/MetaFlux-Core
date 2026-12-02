@@ -6,18 +6,11 @@ find_path(
     /opt/rocm/include
 )
 
-find_library(
-  HSA_RUNTIME_LIB
-  NAMES hsa-runtime64
-  PATHS
-    $ENV{ROCM_PATH}/lib
-    /opt/rocm/lib
-)
-
 find_package(Threads REQUIRED)
 
 add_library(
   metaflux_execution_amd_kfd STATIC
+  src/hsa_api.cpp
   src/session.cpp
   src/device.cpp
   src/memory.cpp
@@ -38,7 +31,7 @@ target_include_directories(
 target_link_libraries(
   metaflux_execution_amd_kfd
   PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi
-  PRIVATE ${CMAKE_DL_LIBS} Threads::Threads ${HSA_RUNTIME_LIB}
+  PRIVATE ${CMAKE_DL_LIBS} Threads::Threads
 )
 if(DEFINED ENV{ROCM_PATH})
   target_link_options(metaflux_execution_amd_kfd PUBLIC "-Wl,-rpath,$ENV{ROCM_PATH}/lib")

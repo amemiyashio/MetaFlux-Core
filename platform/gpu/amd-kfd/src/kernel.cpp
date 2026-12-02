@@ -20,10 +20,15 @@ struct KfdKernel::Impl {
   bool valid = false;
 
   void cleanup() noexcept {
-    mf_kfd_code_object object{reader, executable};
-    mf_kfd_code_close(&kNativeHsaApi, &object);
-    reader = object.reader;
-    executable = object.executable;
+    if (hsa_dispatch().loaded) {
+      mf_kfd_code_object object{reader, executable};
+      mf_kfd_code_close(&native_hsa_core_api(), &object);
+      reader = object.reader;
+      executable = object.executable;
+    } else {
+      reader = {0};
+      executable = {0};
+    }
     kernel_object = 0;
     group_segment_size = 0;
     private_segment_size = 0;
@@ -52,10 +57,15 @@ AmdgpuStatus KfdKernel::load_from_memory(
 
   unload();
 
+  if (!ensure_hsa_loaded()) {
+    return AmdgpuStatus::ErrorKernelLoad;
+  }
+  const auto& hsa = hsa_dispatch();
   hsa_agent_t agent{device.agent_handle()};
 
   mf_kfd_code_object object{};
-  hsa_status_t status = mf_kfd_code_open(&kNativeHsaApi, agent, code_object_data, size, &object);
+  hsa_status_t status =
+      mf_kfd_code_open(&native_hsa_core_api(), agent, code_object_data, size, &object);
   if (status != HSA_STATUS_SUCCESS) return AmdgpuStatus::ErrorKernelLoad;
   impl_->reader = object.reader;
   impl_->executable = object.executable;
@@ -67,9 +77,9 @@ AmdgpuStatus KfdKernel::load_from_memory(
                            ? sym_str
                            : sym_str + ".kd";
 
-  status = hsa_executable_get_symbol_by_name(impl_->executable, sym_kd.c_str(), &agent, &symbol);
+  status = hsa.executable_get_symbol_by_name(impl_->executable, sym_kd.c_str(), &agent, &symbol);
   if (status != HSA_STATUS_SUCCESS) {
-    status = hsa_executable_get_symbol_by_name(impl_->executable, sym_str.c_str(), &agent, &symbol);
+    status = hsa.executable_get_symbol_by_name(impl_->executable, sym_str.c_str(), &agent, &symbol);
   }
 
   if (status != HSA_STATUS_SUCCESS) {
@@ -77,13 +87,13 @@ AmdgpuStatus KfdKernel::load_from_memory(
     return AmdgpuStatus::ErrorKernelNotFound;
   }
 
-  hsa_executable_symbol_get_info(
+  hsa.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &impl_->kernel_object);
-  hsa_executable_symbol_get_info(
+  hsa.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &impl_->group_segment_size);
-  hsa_executable_symbol_get_info(
+  hsa.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE, &impl_->private_segment_size);
-  hsa_executable_symbol_get_info(
+  hsa.executable_symbol_get_info(
       symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &impl_->kernarg_segment_size);
 
   impl_->symbol_name = sym_str;

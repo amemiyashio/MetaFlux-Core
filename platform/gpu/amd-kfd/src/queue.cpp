@@ -1,3 +1,4 @@
+#include "hsa_api.hpp"
 #include "metaflux/execution/amd/kfd/core.h"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
@@ -24,7 +25,9 @@ struct KfdQueue::Impl {
 
   void cleanup() {
     if (hsa_queue) {
-      hsa_queue_destroy(hsa_queue);
+      if (const auto& hsa = hsa_dispatch(); hsa.queue_destroy != nullptr) {
+        hsa.queue_destroy(hsa_queue);
+      }
       hsa_queue = nullptr;
       queue_hw = nullptr;
       ring_packets = nullptr;
@@ -68,7 +71,7 @@ AmdgpuStatus KfdQueue::initialize(
   (void)pool;
   shutdown();
 
-  if (!device.is_valid()) {
+  if (!device.is_valid() || !ensure_hsa_loaded()) {
     return AmdgpuStatus::ErrorInvalidArg;
   }
 
@@ -76,7 +79,7 @@ AmdgpuStatus KfdQueue::initialize(
   std::uint32_t q_size = (ring_packet_count > 0) ? ring_packet_count : 1024;
 
   hsa_queue_t* queue = nullptr;
-  hsa_status_t s = hsa_queue_create(
+  hsa_status_t s = hsa_dispatch().queue_create(
       gpu_agent, q_size, HSA_QUEUE_TYPE_MULTI, nullptr, nullptr, UINT32_MAX, UINT32_MAX, &queue);
 
   if (s != HSA_STATUS_SUCCESS || queue == nullptr) {
@@ -148,7 +151,8 @@ std::uint64_t KfdQueue::submit_barrier(
 
   if (ring_doorbell) {
     // Zero-syscall hot-path: direct 64-bit MMIO doorbell write
-    hsa_signal_store_screlease(impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(index));
+    hsa_dispatch().signal_store_screlease(impl_->hsa_queue->doorbell_signal,
+                                          static_cast<std::int64_t>(index));
   }
 
   return index + 1;
@@ -201,7 +205,8 @@ std::uint64_t KfdQueue::submit_kernel(
 
   if (ring_doorbell) {
     // Zero-syscall hot-path: direct 64-bit MMIO doorbell write
-    hsa_signal_store_screlease(impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(index));
+    hsa_dispatch().signal_store_screlease(impl_->hsa_queue->doorbell_signal,
+                                          static_cast<std::int64_t>(index));
   }
 
   return index + 1;
@@ -234,7 +239,7 @@ void KfdQueue::flush_doorbell() noexcept {
   const std::uint64_t current_index =
       __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
   if (current_index > 0) {
-    hsa_signal_store_screlease(
+    hsa_dispatch().signal_store_screlease(
         impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(current_index - 1));
   }
 }

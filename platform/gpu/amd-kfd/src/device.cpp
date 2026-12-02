@@ -35,7 +35,9 @@ struct KfdDevice::Impl {
       kfd_fd = -1;
     }
     if (hsa_initialized) {
-      hsa_shut_down();
+      if (const auto& hsa = hsa_dispatch(); hsa.shut_down != nullptr) {
+        hsa.shut_down();
+      }
       hsa_initialized = false;
     }
     gpu_agent = {0};
@@ -145,8 +147,12 @@ std::vector<GpuDeviceInfo> KfdDevice::enumerate_devices() {
 AmdgpuStatus KfdDevice::initialize(std::uint32_t target_gpu_id) {
   shutdown();
 
-  // 1. Initialize HSA runtime
-  hsa_status_t hsa_status = hsa_init();
+  // 1. Dynamically load and initialize HSA runtime (zero link-time libhsa-runtime64 dependency)
+  if (!ensure_hsa_loaded()) {
+    return AmdgpuStatus::ErrorOpenKfd;
+  }
+  const auto& hsa = hsa_dispatch();
+  hsa_status_t hsa_status = hsa.init();
   if (hsa_status != HSA_STATUS_SUCCESS) {
     return AmdgpuStatus::ErrorOpenKfd;
   }
@@ -154,7 +160,7 @@ AmdgpuStatus KfdDevice::initialize(std::uint32_t target_gpu_id) {
 
   // 2. Discover GPU Agent
   hsa_agent_t found_agent{0};
-  (void)mf_kfd_find_gpu(&kNativeHsaApi, &found_agent);
+  (void)mf_kfd_find_gpu(&native_hsa_core_api(), &found_agent);
 
   if (found_agent.handle == 0) {
     shutdown();
@@ -180,7 +186,7 @@ AmdgpuStatus KfdDevice::initialize(std::uint32_t target_gpu_id) {
     impl_->info = *selected;
   } else {
     char name[64] = {0};
-    hsa_agent_get_info(impl_->gpu_agent, HSA_AGENT_INFO_NAME, name);
+    hsa.agent_get_info(impl_->gpu_agent, HSA_AGENT_INFO_NAME, name);
     impl_->info.name = name;
     impl_->info.gpu_id = 1;
     impl_->info.wave_size = 32;

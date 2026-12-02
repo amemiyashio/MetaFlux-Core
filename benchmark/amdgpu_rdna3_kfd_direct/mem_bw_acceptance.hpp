@@ -2,7 +2,6 @@
 // substitute for individual timings and checked outputs.
 #pragma once
 #include <array>
-#include <hsa/hsa.h>
 
 uint64_t read_mix(uint64_t value) {
   value ^= value >> 30;
@@ -22,7 +21,7 @@ std::array<uint64_t, 2> fingerprint(const std::vector<uint32_t>& data) {
 }
 
 bool copy_memory(void* dst, const void* src, std::size_t size) {
-  return hsa_memory_copy(dst, src, size) == HSA_STATUS_SUCCESS;
+  return KfdMemoryPool::copy_memory(dst, src, size);
 }
 
 std::array<uint64_t, 2> read_partials(const KfdBuffer& sink, uint32_t workgroups) {
