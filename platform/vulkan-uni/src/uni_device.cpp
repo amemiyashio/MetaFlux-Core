@@ -200,6 +200,7 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     const bool has_coopmat_ext = has_extension(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     const bool has_push_desc_ext = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     const bool has_ext_host_mem = has_extension(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    const bool has_ext_mem_fd = has_extension(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
 
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -370,6 +371,7 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.feat_coopmat = has_coopmat_ext && (f_coopmat.cooperativeMatrix == VK_TRUE);
     info.feat_push_descriptor = has_push_desc_ext;
     info.feat_ext_host_memory = has_ext_host_mem;
+    info.feat_ext_memory_fd = has_ext_mem_fd;
 
     // Populate mf_backend_vulkan_uni_device_caps_v1
     auto& caps = info.caps;
@@ -529,6 +531,7 @@ void UniDevice::destroy_handles() noexcept {
   }
   compute_queues_.fill(VK_NULL_HANDLE);
   compute_queue_count_ = 0U;
+  transfer_queue_ = VK_NULL_HANDLE;
 }
 
 mf_backend_status_v1 UniDevice::initialize() noexcept {
@@ -610,6 +613,9 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     if (info_.feat_ext_host_memory) {
       enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     }
+    if (info_.feat_ext_memory_fd) {
+      enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo dev_info{};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -631,7 +637,8 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
 
     if (!instance_->loader().load_device_dispatch(instance_->idisp(), device_,
                                                   info_.feat_push_descriptor,
-                                                  info_.feat_ext_host_memory, ddisp_)) {
+                                                  info_.feat_ext_host_memory,
+                                                  info_.feat_ext_memory_fd, ddisp_)) {
       destroy_handles();
       return MF_BACKEND_INTERNAL_ERROR;
     }
@@ -640,6 +647,7 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
         info_.feat_push_descriptor && (ddisp_.cmd_push_descriptor_set_khr != nullptr);
     uses_ext_host_memory_ =
         info_.feat_ext_host_memory && (ddisp_.get_memory_host_pointer_properties_ext != nullptr);
+    uses_ext_memory_fd_ = info_.feat_ext_memory_fd && (ddisp_.get_memory_fd_khr != nullptr);
 
     for (std::uint32_t q = 0U; q < compute_queue_count_; ++q) {
       ddisp_.get_device_queue(device_, info_.compute_family_index, q, &compute_queues_[q]);

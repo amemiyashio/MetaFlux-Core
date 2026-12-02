@@ -170,3 +170,15 @@ set_tests_properties(
   metaflux.integration.runtime-host-fixture
   PROPERTIES LABELS "integration;unit" TIMEOUT 60
 )
+
+add_executable(metaflux_runtime_shm_topology_test shm_topology_test.cpp)
+target_link_libraries(
+  metaflux_runtime_shm_topology_test
+  PRIVATE MetaFlux::RuntimeCore Threads::Threads
+)
+metaflux_configure_target(metaflux_runtime_shm_topology_test CXX)
+add_test(NAME metaflux.unit.runtime-shm-topology COMMAND metaflux_runtime_shm_topology_test)
+set_tests_properties(
+  metaflux.unit.runtime-shm-topology
+  PROPERTIES LABELS "unit;runtime" TIMEOUT 60
+)

@@ -1,6 +1,7 @@
 #include "metaflux/compiler/artifact_cache.hpp"
 
 #include "metaflux/compiler/cache.hpp"
+#include "metaflux/compiler/io_executor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -653,16 +654,89 @@ std::optional<std::uint32_t> parse_uid(std::string_view text) {
 } // namespace
 
 struct PersistentArtifactCache::State {
-  explicit State(PersistentCacheConfig initial_config) : config(std::move(initial_config)) {
+  explicit State(PersistentCacheConfig initial_config)
+      : config(std::move(initial_config)),
+        io_executor(IoExecutorConfig{
+            .default_timeout = config.io_timeout.count() > 0 ? config.io_timeout
+                                                             : std::chrono::milliseconds(5000),
+            .max_abandoned_workers = 32U,
+        }) {
     if (!config.clock) {
       config.clock = default_clock;
     }
+    if (config.circuit_breaker_threshold == 0U) {
+      config.circuit_breaker_threshold = 3U;
+    }
+    candidate_roots.push_back(config.mutable_root);
+    for (const auto& fb : config.fallback_roots) {
+      if (!fb.empty()) {
+        candidate_roots.push_back(fb);
+      }
+    }
+  }
+
+  static std::string make_l1_key(std::uint32_t uid, std::string_view cache_key) {
+    std::string out = std::to_string(uid);
+    out.push_back(':');
+    out.append(cache_key);
+    return out;
+  }
+
+  [[nodiscard]] bool should_guard_io() const noexcept {
+    return config.io_timeout.count() > 0 || static_cast<bool>(config.inject_root_io_hook);
+  }
+
+  // Executes a bounded-timeout detached health probe against the active mutable root.
+  // All data captured by the worker is copied by value so detaching on timeout is memory-safe.
+  [[nodiscard]] IoStatus probe_active_root_locked() {
+    if (!should_guard_io()) {
+      return IoStatus::Ok;
+    }
+    const std::filesystem::path root_copy = config.mutable_root;
+    const auto hook_copy = config.inject_root_io_hook;
+    const auto timeout =
+        config.io_timeout.count() > 0 ? config.io_timeout : io_executor.default_timeout();
+
+    const IoStatus st = io_executor.run(
+        [root_copy, hook_copy]() -> bool {
+          if (hook_copy) {
+            hook_copy(root_copy);
+          }
+          std::error_code ec;
+          static_cast<void>(std::filesystem::exists(root_copy, ec));
+          return !ec;
+        },
+        timeout);
+
+    if (st == IoStatus::Ok) {
+      consecutive_timeouts = 0U;
+      return IoStatus::Ok;
+    }
+    if (st == IoStatus::TimedOut) {
+      ++consecutive_timeouts;
+      if (consecutive_timeouts >= config.circuit_breaker_threshold &&
+          active_root_index + 1U < candidate_roots.size()) {
+        ++active_root_index;
+        config.mutable_root = candidate_roots[active_root_index];
+        consecutive_timeouts = 0U;
+        l1_entries.clear();
+        failover_count.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
+    return st;
   }
 
   PersistentCacheConfig config;
+  std::vector<std::filesystem::path> candidate_roots;
+  std::size_t active_root_index = 0U;
+  std::uint32_t consecutive_timeouts = 0U;
+  IoExecutor io_executor;
   std::mutex mutex;
   std::uint64_t next_token = 1U;
   std::unordered_map<std::uint64_t, ReservationRecord> reservations;
+  std::unordered_map<std::string, PersistentCacheEntry> l1_entries;
+  std::atomic<std::uint64_t> l1_hits{0U};
+  std::atomic<std::uint64_t> failover_count{0U};
 };
 
 namespace {
@@ -1092,6 +1166,10 @@ PersistentArtifactCache::operator=(PersistentArtifactCache&&) noexcept = default
 
 PersistentCacheError PersistentArtifactCache::reconcile() {
   std::scoped_lock lock(state_->mutex);
+  state_->l1_entries.clear();
+  if (state_->probe_active_root_locked() != IoStatus::Ok) {
+    return PersistentCacheError::Io;
+  }
   auto global_lock = acquire_global_lock(state_->config);
   if (!global_lock.has_value()) {
     return PersistentCacheError::Io;
@@ -1114,6 +1192,15 @@ PersistentCacheLookup PersistentArtifactCache::lookup(std::uint32_t uid, std::st
             .corruption_recovered = false};
   }
   std::scoped_lock lock(state_->mutex);
+  if (state_->config.enable_l1_memory_cache && !validator) {
+    const auto l1_it = state_->l1_entries.find(State::make_l1_key(uid, cache_key));
+    if (l1_it != state_->l1_entries.end()) {
+      state_->l1_hits.fetch_add(1U, std::memory_order_relaxed);
+      return {.error = PersistentCacheError::None,
+              .entry = l1_it->second,
+              .corruption_recovered = false};
+    }
+  }
   bool corruption = false;
   bool io_failure = false;
   const auto lookup_tier =
@@ -1151,19 +1238,29 @@ PersistentCacheLookup PersistentArtifactCache::lookup(std::uint32_t uid, std::st
     auto loaded_metadata = *metadata;
     std::shared_ptr<const void> pin;
     if (tier == PersistentCacheTier::MutableUser) {
-      loaded_metadata.last_used = state_->config.clock();
-      const auto temporary = directory / (".metadata.tmp-" + std::to_string(getpid()) + "-" +
-                                          std::to_string(state_->next_token++));
-      if (!write_synced_text(temporary, serialize_metadata(loaded_metadata), 0600)) {
-        io_failure = true;
-        return std::nullopt;
-      }
-      std::error_code error;
-      std::filesystem::rename(temporary, directory / "metadata.v1", error);
-      if (error || !fsync_directory(directory)) {
-        std::filesystem::remove(temporary, error);
-        io_failure = true;
-        return std::nullopt;
+      const std::uint64_t now_ns = state_->config.clock();
+      const auto refresh_ns = static_cast<std::uint64_t>(
+          std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        state_->config.metadata_refresh_interval)
+                                        .count()));
+      const bool should_refresh =
+          (refresh_ns == 0U) || (now_ns < loaded_metadata.last_used) ||
+          (now_ns - loaded_metadata.last_used >= refresh_ns);
+      if (should_refresh) {
+        loaded_metadata.last_used = now_ns;
+        const auto temporary = directory / (".metadata.tmp-" + std::to_string(getpid()) + "-" +
+                                            std::to_string(state_->next_token++));
+        if (!write_synced_text(temporary, serialize_metadata(loaded_metadata), 0600)) {
+          io_failure = true;
+          return std::nullopt;
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, directory / "metadata.v1", error);
+        if (error || !fsync_directory(directory)) {
+          std::filesystem::remove(temporary, error);
+          io_failure = true;
+          return std::nullopt;
+        }
       }
       const int pinned_descriptor = mutable_pin->release();
       pin = std::shared_ptr<const void>(new std::uint8_t{0U},
@@ -1183,11 +1280,19 @@ PersistentCacheLookup PersistentArtifactCache::lookup(std::uint32_t uid, std::st
   const auto aot = entry_directory(
       epoch_directory(state_->config.aot_root, state_->config.compiler_epoch), cache_key);
   if (auto entry = lookup_tier(PersistentCacheTier::AdministratorAot, aot); entry.has_value()) {
+    if (state_->config.enable_l1_memory_cache) {
+      state_->l1_entries.insert_or_assign(State::make_l1_key(uid, cache_key), *entry);
+    }
     return {.error = PersistentCacheError::None,
             .entry = std::move(entry),
             .corruption_recovered = corruption};
   }
   if (io_failure) {
+    return {.error = PersistentCacheError::Io,
+            .entry = std::nullopt,
+            .corruption_recovered = corruption};
+  }
+  if (state_->probe_active_root_locked() != IoStatus::Ok) {
     return {.error = PersistentCacheError::Io,
             .entry = std::nullopt,
             .corruption_recovered = corruption};
@@ -1212,6 +1317,9 @@ PersistentCacheLookup PersistentArtifactCache::lookup(std::uint32_t uid, std::st
             .corruption_recovered = corruption};
   }
   if (auto entry = lookup_tier(PersistentCacheTier::MutableUser, user); entry.has_value()) {
+    if (state_->config.enable_l1_memory_cache) {
+      state_->l1_entries.insert_or_assign(State::make_l1_key(uid, cache_key), *entry);
+    }
     return {.error = PersistentCacheError::None,
             .entry = std::move(entry),
             .corruption_recovered = corruption};
@@ -1235,8 +1343,19 @@ PersistentArtifactCache::reserve(std::uint32_t uid, std::string_view cache_key, 
   if (bytes == 0U || bytes > state_->config.limits.maximum_entry_bytes) {
     return {.error = PersistentCacheError::ArtifactTooLarge, .reservation = std::nullopt};
   }
+  {
+    std::scoped_lock pre_lock(state_->mutex);
+    if (state_->probe_active_root_locked() != IoStatus::Ok) {
+      return {.error = PersistentCacheError::Io, .reservation = std::nullopt};
+    }
+  }
   // Wait outside State::mutex: the current publisher needs that mutex to release this key lock.
-  auto key_lock = acquire_key_lock(state_->config, uid, cache_key, deadline);
+  PersistentCacheConfig lock_config;
+  {
+    std::scoped_lock cfg_lock(state_->mutex);
+    lock_config = state_->config;
+  }
+  auto key_lock = acquire_key_lock(lock_config, uid, cache_key, deadline);
   if (key_lock.state != KeyLockState::Acquired) {
     return {.error = PersistentCacheError::Io, .reservation = std::nullopt};
   }
@@ -1345,6 +1464,7 @@ PersistentCacheError PersistentArtifactCache::publish(const CacheReservation& re
       publish_entry(*state_, user_epoch_directory(state_->config, reservation.uid),
                     reservation.cache_key, artifact, descriptor, reservation.token, false);
   const bool reservation_removed = remove_reservation_record(found->second);
+  state_->l1_entries.erase(State::make_l1_key(reservation.uid, reservation.cache_key));
   state_->reservations.erase(found);
   return reservation_removed ? result : PersistentCacheError::Io;
 }
@@ -1382,12 +1502,37 @@ PersistentCacheError PersistentArtifactCache::invalidate(const PersistentCacheEn
     return PersistentCacheError::MetadataMismatch;
   }
   std::scoped_lock lock(state_->mutex);
+  for (auto it = state_->l1_entries.begin(); it != state_->l1_entries.end();) {
+    if (it->second.artifact_path == entry.artifact_path ||
+        it->second.metadata.cache_key == entry.metadata.cache_key) {
+      it = state_->l1_entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
   auto global_lock = acquire_global_lock(state_->config);
   if (!global_lock.has_value()) {
     return PersistentCacheError::Io;
   }
   const auto removed = remove_unpinned_directory(entry.artifact_path.parent_path());
   return removed == RemovalState::Removed ? PersistentCacheError::None : PersistentCacheError::Io;
+}
+
+std::filesystem::path PersistentArtifactCache::active_mutable_root() const {
+  std::scoped_lock lock(state_->mutex);
+  return state_->config.mutable_root;
+}
+
+std::uint64_t PersistentArtifactCache::l1_hit_count() const noexcept {
+  return state_->l1_hits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PersistentArtifactCache::root_failover_count() const noexcept {
+  return state_->failover_count.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PersistentArtifactCache::abandoned_io_workers() const noexcept {
+  return state_->io_executor.abandoned_worker_count();
 }
 
 } // namespace metaflux::compiler

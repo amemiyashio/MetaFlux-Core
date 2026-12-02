@@ -6,6 +6,8 @@ if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION AND
    TARGET MetaFlux::RuntimeAssembly AND TARGET MetaFlux::CompilerPtx AND
    TARGET MetaFlux::ComputeAmdRdna3Worker AND TARGET MetaFlux::ExecutionAmdKfd)
   add_executable(metaflux_amd_upper_pair amd_upper_pair.cpp)
+  target_include_directories(metaflux_amd_upper_pair PRIVATE
+    "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/include")
   target_link_libraries(metaflux_amd_upper_pair PRIVATE
     MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::CompilerPtx
     MetaFlux::ComputeAmdRdna3Worker MetaFlux::ExecutionAmdKfd)
@@ -13,6 +15,10 @@ if(METAFLUX_DAEMON_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION AND
     target_compile_definitions(metaflux_amd_upper_pair PRIVATE METAFLUX_AMD_UPPER_MANAGED=1)
     target_include_directories(metaflux_amd_upper_pair SYSTEM PRIVATE "${METAFLUX_NVIDIA_HEADER_DIR}")
     target_link_libraries(metaflux_amd_upper_pair PRIVATE metaflux_adapter_cuda_driver)
+  endif()
+  if(TARGET MetaFlux::ComputeVulkanUni)
+    target_compile_definitions(metaflux_amd_upper_pair PRIVATE METAFLUX_AMD_UPPER_VULKAN_UNI=1)
+    target_link_libraries(metaflux_amd_upper_pair PRIVATE MetaFlux::ComputeVulkanUni)
   endif()
   metaflux_configure_target(metaflux_amd_upper_pair CXX)
 endif()

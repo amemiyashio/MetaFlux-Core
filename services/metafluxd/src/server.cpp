@@ -82,6 +82,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (entry.value > memory->byte_size()) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
+    if (memory->has_device_buffer() && module->runtime_kernel != nullptr &&
+        module->runtime_kernel->preferred_backend() == runtime::BackendKind::Plugin) {
+      if ((entry.value % alignof(std::uint32_t)) != 0U) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      arguments.emplace_back(memory->device_buffer.arg(writable, entry.value));
+      continue;
+    }
+    if (memory->data() == nullptr) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
     auto* start = const_cast<std::uint8_t*>(memory->data()) + entry.value;
     if (reinterpret_cast<std::uintptr_t>(start) % alignof(std::uint32_t) != 0U) {
       return MF_SHARED_INVALID_ARGUMENT;

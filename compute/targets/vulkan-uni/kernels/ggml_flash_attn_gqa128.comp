@@ -44,6 +44,10 @@ layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8I
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In {
   int8_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t out_addr;
@@ -52,6 +56,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t v_addr;
   uint64_t mask_addr;
   uint64_t ranges_addr;
+  uint64_t step_params_addr;
   uint n_kv;
   uint n_head;
   uint n_head_kv;
@@ -272,15 +277,23 @@ void main() {
   const bool kv_q4 = (pc.mask_pass & 8u) != 0u;
   const bool kv_quant = kv_q8 || kv_q4;
 
+  uint eff_n_kv = pc.n_kv;
+  uint eff_mask_st_t = pc.mask_st_t;
+  if (pc.step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+    eff_n_kv = sp.n_kv;
+    eff_mask_st_t = sp.mask_st_t;
+  }
+
   const uint64_t k_head_addr =
       pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * (kv_quant ? 1ul : 2ul);
   const uint64_t v_head_addr =
       pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * (kv_quant ? 1ul : 2ul);
   const uint64_t kv_row_bytes = uint64_t(pc.kv_st_k) * (kv_quant ? 1ul : 2ul);
-  const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(pc.mask_st_t) * 2ul;
+  const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint t_start = 0u;
-  uint t_end = (pc.n_kv + 15u) >> 4u;
+  uint t_end = (eff_n_kv + 15u) >> 4u;
   if (has_mask && pc.ranges_addr != 0ul) {
     const uvec2 rng = Uvec2In(pc.ranges_addr).data[token];
     t_start = rng.x;
@@ -301,7 +314,7 @@ void main() {
 
   // Prologue: wave 0 collects batch 0 into slot 0.
   if (wave == 0u) {
-    collect_batch16(0u, mask_row_addr, t_end, pc.n_kv, has_mask, lane, scan_t, rem_bits, rem_mv);
+    collect_batch16(0u, mask_row_addr, t_end, eff_n_kv, has_mask, lane, scan_t, rem_bits, rem_mv);
   }
   barrier();
 
@@ -318,7 +331,7 @@ void main() {
       smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
     }
     if (wave == 0u) {
-      collect_batch16(1u, mask_row_addr, t_end, pc.n_kv, has_mask, lane, scan_t, rem_bits, rem_mv);
+      collect_batch16(1u, mask_row_addr, t_end, eff_n_kv, has_mask, lane, scan_t, rem_bits, rem_mv);
     }
     barrier();
 
@@ -409,8 +422,8 @@ void main() {
         smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
       }
       if (wave == 0u) {
-        collect_batch16(write_slot, mask_row_addr, t_end, pc.n_kv, has_mask, lane, scan_t, rem_bits,
-                        rem_mv);
+        collect_batch16(write_slot, mask_row_addr, t_end, eff_n_kv, has_mask, lane, scan_t,
+                        rem_bits, rem_mv);
       }
       barrier();
       kv_stage = next_kv_stage;

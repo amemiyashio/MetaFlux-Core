@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Paged Block-Table GQA FlashAttention (FP16 Q/K/V -> FP32 Out):
+//   Q:            [batch, num_q_heads, head_dim]                  (float16_t)
+//   K_cache:      [num_blocks, num_kv_heads, block_size, head_dim](float16_t)
+//   V_cache:      [num_blocks, num_kv_heads, block_size, head_dim](float16_t)
+//   block_tables: [batch, block_table_stride]                     (uint32_t)
+//   context_lens: [batch]                                         (uint32_t)
+//   Out:          [batch, num_q_heads, head_dim]                  (float32)
+// Grid: (num_q_heads, batch_size, 1). Workgroup: 128 threads = 4 Wave32 subgroups.
+// Each Wave32 subgroup strides logical KV blocks, maintaining exact online FP32 softmax
+// with a single cross-subgroup log-sum-exp merge barrier at the end.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4Buf {
+  f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
+  vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t q_addr;
+  uint64_t k_cache_addr;
+  uint64_t v_cache_addr;
+  uint64_t block_tables_addr;
+  uint64_t context_lens_addr;
+  uint64_t out_addr;
+  uint batch_size;
+  uint num_q_heads;
+  uint num_kv_heads;
+  uint head_dim;
+  uint block_size;
+  uint block_table_stride;
+  float sm_scale;
+  uint pad0;
+} pc;
+
+shared float smemM[4];
+shared float smemL[4];
+shared vec4 smemO[4 * 32];
+
+const float kNegInf = -3.402823466e+38;
+const float kLog2E = 1.4426950408889634;
+
+void main() {
+  const uint q_head = gl_WorkGroupID.x;
+  const uint b_idx = gl_WorkGroupID.y;
+  if (b_idx >= pc.batch_size || q_head >= pc.num_q_heads || pc.head_dim > 128u ||
+      (pc.head_dim & 3u) != 0u || pc.block_size == 0u) {
+    return;
+  }
+
+  const uint sg_id = gl_SubgroupID;          // 0..3
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+  const uint d_vec = pc.head_dim >> 2u;      // <= 32
+  const bool lane_active = (lane < d_vec);
+
+  F16Vec4Buf Q4 = F16Vec4Buf(pc.q_addr);
+  F16Vec4Buf K4 = F16Vec4Buf(pc.k_cache_addr);
+  F16Vec4Buf V4 = F16Vec4Buf(pc.v_cache_addr);
+  U32Buf BlockTables = U32Buf(pc.block_tables_addr);
+  U32Buf ContextLens = U32Buf(pc.context_lens_addr);
+  Vec4WriteBuf Out4 = Vec4WriteBuf(pc.out_addr);
+
+  const uint ctx_len = ContextLens.data[b_idx];
+  const uint out_vec_base = (b_idx * pc.num_q_heads + q_head) * d_vec;
+  if (ctx_len == 0u) {
+    if (sg_id == 0u && lane_active) {
+      Out4.data[out_vec_base + lane] = vec4(0.0);
+    }
+    return;
+  }
+
+  const vec4 q_reg = lane_active ? vec4(Q4.data[out_vec_base + lane]) : vec4(0.0);
+  const uint gqa_ratio = max(1u, pc.num_q_heads / max(1u, pc.num_kv_heads));
+  const uint kv_head = q_head / gqa_ratio;
+  const uint num_logical_blocks = (ctx_len + pc.block_size - 1u) / pc.block_size;
+  const uint bt_base = b_idx * pc.block_table_stride;
+  const uint block_kv_stride = pc.num_kv_heads * pc.block_size * d_vec;
+  const uint head_kv_stride = pc.block_size * d_vec;
+  const float scale_log2 = pc.sm_scale * kLog2E;
+
+  float m_sub = kNegInf;
+  float l_sub = 0.0;
+  vec4 o_sub = vec4(0.0);
+
+  for (uint lb = sg_id; lb < num_logical_blocks; lb += 4u) {
+    const uint phys_blk = BlockTables.data[bt_base + lb];
+    const uint tok_start = lb * pc.block_size;
+    const uint tok_end = min(pc.block_size, ctx_len - tok_start);
+    const uint kv_blk_base = phys_blk * block_kv_stride + kv_head * head_kv_stride;
+
+    for (uint t = 0u; t < tok_end; ++t) {
+      const uint kv_off = kv_blk_base + t * d_vec + lane;
+      const vec4 k_v = lane_active ? vec4(K4.data[kv_off]) : vec4(0.0);
+      const float s = subgroupAdd(dot(q_reg, k_v)) * scale_log2;
+      const vec4 v_v = lane_active ? vec4(V4.data[kv_off]) : vec4(0.0);
+
+      const float m_new = max(m_sub, s);
+      const float alpha = (l_sub > 0.0) ? exp2(m_sub - m_new) : 0.0;
+      const float p = exp2(s - m_new);
+      o_sub = fma(vec4(p), v_v, o_sub * alpha);
+      l_sub = fma(l_sub, alpha, p);
+      m_sub = m_new;
+    }
+  }
+
+  if (lane == 0u) {
+    smemM[sg_id] = m_sub;
+    smemL[sg_id] = l_sub;
+  }
+  smemO[sg_id * 32u + lane] = o_sub;
+  barrier();
+
+  if (sg_id == 0u && lane_active) {
+    float m_glob = kNegInf;
+    for (uint s = 0u; s < 4u; ++s) {
+      if (smemL[s] > 0.0) {
+        m_glob = max(m_glob, smemM[s]);
+      }
+    }
+    vec4 o_final = vec4(0.0);
+    float l_final = 0.0;
+    for (uint s = 0u; s < 4u; ++s) {
+      const float ls = smemL[s];
+      if (ls > 0.0) {
+        const float w = exp2(smemM[s] - m_glob);
+        o_final = fma(vec4(w), smemO[s * 32u + lane], o_final);
+        l_final = fma(w, ls, l_final);
+      }
+    }
+    const float inv_l = (l_final > 0.0) ? (1.0 / l_final) : 0.0;
+    Out4.data[out_vec_base + lane] = o_final * inv_l;
+  }
+}

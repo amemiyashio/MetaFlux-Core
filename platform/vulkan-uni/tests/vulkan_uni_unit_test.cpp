@@ -6,9 +6,13 @@
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/platform/vulkan_uni.h"
 
+#include <unistd.h>
+
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -464,6 +468,337 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
       api->free_memory(inst, bufs[t]);
       api->destroy_queue(inst, qs[t]);
     }
+  }
+
+  // 6. P0.3a: Dedicated Transfer Queue + Compute/Transfer GPU-Side Overlap + Small H2D Coalescing
+  {
+    const auto* fp = mf_backend_find_fastpath_ext_v1(api);
+    assert(fp != nullptr && fp->query_fastpath_caps != nullptr &&
+           fp->allocate_memory_ex != nullptr && fp->create_queue_ex != nullptr &&
+           fp->copy_batch != nullptr && fp->queue_wait_event != nullptr);
+
+    mf_backend_fastpath_caps_v1 fp_caps{};
+    fp_caps.struct_size = sizeof(fp_caps);
+    assert(fp->query_fastpath_caps(inst, 0U, &fp_caps) == MF_BACKEND_SUCCESS);
+
+    mf_backend_queue_v1 q_xfer = 0U;
+    assert(fp->create_queue_ex(inst, ctx, MF_BACKEND_QUEUE_TRANSFER, 0U, &q_xfer) ==
+               MF_BACKEND_SUCCESS &&
+           q_xfer != 0U);
+    assert(fp->create_queue_ex(inst, ctx, 99U, 0U, &q_xfer) == MF_BACKEND_INVALID_ARGUMENT);
+    assert(fp->create_queue_ex(inst, ctx, MF_BACKEND_QUEUE_TRANSFER, 1U, &q_xfer) ==
+           MF_BACKEND_INVALID_ARGUMENT);
+
+    // If hardware exposes a dedicated transfer-only queue family, compute submit must be rejected.
+    if ((fp_caps.capability_flags & MF_FASTPATH_CAP_TRANSFER_QUEUE) != 0U) {
+      assert(api->submit(inst, q_xfer, &launch, 0U) == MF_BACKEND_UNSUPPORTED);
+    }
+
+    // 6a. Transfer queue async H2D -> Compute queue wait + kernel -> Transfer queue wait + D2D + D2H
+    mf_backend_memory_v1 d_lhs = 0U, d_rhs = 0U, d_res = 0U, d_res2 = 0U;
+    assert(fp->allocate_memory_ex(inst, ctx, kBytes, 256U, MF_BACKEND_MEM_DEVICE_LOCAL, &d_lhs) ==
+           MF_BACKEND_SUCCESS);
+    assert(fp->allocate_memory_ex(inst, ctx, kBytes, 256U, MF_BACKEND_MEM_DEVICE_LOCAL, &d_rhs) ==
+           MF_BACKEND_SUCCESS);
+    assert(fp->allocate_memory_ex(inst, ctx, kBytes, 256U, MF_BACKEND_MEM_DEVICE_LOCAL, &d_res) ==
+           MF_BACKEND_SUCCESS);
+    assert(fp->allocate_memory_ex(inst, ctx, kBytes, 256U, MF_BACKEND_MEM_DEVICE_LOCAL, &d_res2) ==
+           MF_BACKEND_SUCCESS);
+
+    std::vector<std::uint32_t> h_lhs(kN), h_rhs(kN), h_res(kN, 0U);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      h_lhs[i] = 700U + i * 3U;
+      h_rhs[i] = 13U + i;
+    }
+
+    mf_backend_event_v1 ev_h2d = 0U, ev_comp = 0U;
+    assert(api->create_event(inst, ctx, &ev_h2d) == MF_BACKEND_SUCCESS);
+    assert(api->create_event(inst, ctx, &ev_comp) == MF_BACKEND_SUCCESS);
+
+    std::array<mf_backend_copy_v1, 2> up_batch{};
+    for (auto& c : up_batch) {
+      c.struct_size = sizeof(c);
+      c.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+      c.byte_count = kBytes;
+    }
+    up_batch[0].source = reinterpret_cast<std::uintptr_t>(h_lhs.data());
+    up_batch[0].destination = d_lhs;
+    up_batch[1].source = reinterpret_cast<std::uintptr_t>(h_rhs.data());
+    up_batch[1].destination = d_rhs;
+    assert(fp->copy_batch(inst, q_xfer, up_batch.data(), 2U, ev_h2d) == MF_BACKEND_SUCCESS);
+
+    // Compute queue waits on Transfer queue on GPU side (zero CPU sync), executes kernel, signals ev_comp.
+    assert(fp->queue_wait_event(inst, q, ev_h2d) == MF_BACKEND_SUCCESS);
+    std::array<std::uint8_t, 4U * 48U> xfer_args{};
+    pack_add_args(xfer_args, d_res, d_lhs, d_rhs, kN);
+    mf_backend_launch_v1 xfer_launch = launch;
+    xfer_launch.argument_bytes = xfer_args.data();
+    assert(api->submit(inst, q, &xfer_launch, ev_comp) == MF_BACKEND_SUCCESS);
+
+    // Transfer queue waits on Compute queue on GPU side, copies d_res -> d_res2, reads back D2H.
+    assert(fp->queue_wait_event(inst, q_xfer, ev_comp) == MF_BACKEND_SUCCESS);
+    std::array<mf_backend_copy_v1, 2> dn_batch{};
+    dn_batch[0].struct_size = sizeof(dn_batch[0]);
+    dn_batch[0].flags = 0U;
+    dn_batch[0].source = d_res;
+    dn_batch[0].destination = d_res2;
+    dn_batch[0].byte_count = kBytes;
+    dn_batch[1].struct_size = sizeof(dn_batch[1]);
+    dn_batch[1].flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    dn_batch[1].source = d_res2;
+    dn_batch[1].destination = reinterpret_cast<std::uintptr_t>(h_res.data());
+    dn_batch[1].byte_count = kBytes;
+    assert(fp->copy_batch(inst, q_xfer, dn_batch.data(), 2U, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(h_res[i] == h_lhs[i] + h_rhs[i]);
+    }
+
+    // 6b. Small H2D (<= 64 KiB) Coalescing in copy_batch (32 varied unaligned sizes)
+    constexpr std::uint32_t kSmallCount = 32U;
+    std::vector<mf_backend_memory_v1> small_dev(kSmallCount, 0U);
+    std::vector<std::vector<std::uint8_t>> small_src(kSmallCount);
+    std::vector<std::vector<std::uint8_t>> small_dst(kSmallCount);
+    std::vector<mf_backend_copy_v1> small_h2d(kSmallCount);
+    std::vector<mf_backend_copy_v1> small_d2h(kSmallCount);
+    for (std::uint32_t i = 0U; i < kSmallCount; ++i) {
+      const std::size_t sz = 131U + static_cast<std::size_t>(i) * 1997U; // 131B .. ~62 KiB
+      small_src[i].resize(sz);
+      small_dst[i].assign(sz, 0U);
+      for (std::size_t b = 0U; b < sz; ++b) {
+        small_src[i][b] = static_cast<std::uint8_t>((i * 37U + b * 13U) & 0xFFU);
+      }
+      assert(fp->allocate_memory_ex(inst, ctx, sz, 256U, MF_BACKEND_MEM_DEVICE_LOCAL,
+                                    &small_dev[i]) == MF_BACKEND_SUCCESS);
+      small_h2d[i].struct_size = sizeof(mf_backend_copy_v1);
+      small_h2d[i].flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+      small_h2d[i].source = reinterpret_cast<std::uintptr_t>(small_src[i].data());
+      small_h2d[i].destination = small_dev[i];
+      small_h2d[i].byte_count = sz;
+
+      small_d2h[i].struct_size = sizeof(mf_backend_copy_v1);
+      small_d2h[i].flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+      small_d2h[i].source = small_dev[i];
+      small_d2h[i].destination = reinterpret_cast<std::uintptr_t>(small_dst[i].data());
+      small_d2h[i].byte_count = sz;
+    }
+    assert(fp->copy_batch(inst, q_xfer, small_h2d.data(), kSmallCount, ev_h2d) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->wait_event(inst, ev_h2d, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    assert(fp->copy_batch(inst, q_xfer, small_d2h.data(), kSmallCount, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kSmallCount; ++i) {
+      assert(small_dst[i] == small_src[i]);
+      api->free_memory(inst, small_dev[i]);
+    }
+
+    // 6c. 8x Async 2 MiB Staging Ring Wrap-Around Stress on Transfer Queue
+    constexpr std::uint32_t kRingStress = 8U;
+    constexpr std::size_t kChunkWords = 512U * 1024U; // 2 MiB each
+    constexpr std::uint64_t kChunkBytes = kChunkWords * sizeof(std::uint32_t);
+    std::vector<mf_backend_memory_v1> ring_dev(kRingStress, 0U);
+    std::vector<std::vector<std::uint32_t>> ring_src(kRingStress,
+                                                     std::vector<std::uint32_t>(kChunkWords));
+    for (std::uint32_t i = 0U; i < kRingStress; ++i) {
+      for (std::size_t w = 0U; w < kChunkWords; ++w) {
+        ring_src[i][w] = (i << 24U) ^ static_cast<std::uint32_t>(w * 1103515245U + 12345U);
+      }
+      assert(fp->allocate_memory_ex(inst, ctx, kChunkBytes, 256U, MF_BACKEND_MEM_DEVICE_LOCAL,
+                                    &ring_dev[i]) == MF_BACKEND_SUCCESS);
+      mf_backend_copy_v1 c{};
+      c.struct_size = sizeof(c);
+      c.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+      c.source = reinterpret_cast<std::uintptr_t>(ring_src[i].data());
+      c.destination = ring_dev[i];
+      c.byte_count = kChunkBytes;
+      assert(api->copy(inst, q_xfer, &c, ev_h2d) == MF_BACKEND_SUCCESS);
+    }
+    assert(api->wait_event(inst, ev_h2d, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    std::vector<std::uint32_t> ring_chk(kChunkWords, 0U);
+    for (std::uint32_t i = 0U; i < kRingStress; ++i) {
+      mf_backend_copy_v1 c{};
+      c.struct_size = sizeof(c);
+      c.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+      c.source = ring_dev[i];
+      c.destination = reinterpret_cast<std::uintptr_t>(ring_chk.data());
+      c.byte_count = kChunkBytes;
+      assert(api->copy(inst, q_xfer, &c, 0U) == MF_BACKEND_SUCCESS);
+      assert(ring_chk == ring_src[i]);
+      api->free_memory(inst, ring_dev[i]);
+    }
+
+    api->destroy_event(inst, ev_comp);
+    api->destroy_event(inst, ev_h2d);
+    api->free_memory(inst, d_res2);
+    api->free_memory(inst, d_res);
+    api->free_memory(inst, d_rhs);
+    api->free_memory(inst, d_lhs);
+    api->destroy_queue(inst, q_xfer);
+  }
+
+  // 7. P2.2b: MF_BACKEND_EXT_COMM_V1 (Symmetric IPC across contexts, peer_copy, collectives, watchdog)
+  {
+    const auto* comm = mf_backend_find_comm_ext_v1(api);
+    assert(comm != nullptr && comm->query_comm_caps != nullptr &&
+           comm->allocate_symmetric_memory != nullptr && comm->export_ipc_memory != nullptr &&
+           comm->import_ipc_memory != nullptr && comm->peer_copy != nullptr &&
+           comm->collective_issue != nullptr && comm->collective_complete != nullptr &&
+           comm->watchdog_arm != nullptr && comm->watchdog_poll != nullptr &&
+           comm->watchdog_reset != nullptr);
+
+    mf_backend_comm_caps_v1 ccaps{};
+    ccaps.struct_size = sizeof(ccaps);
+    assert(comm->query_comm_caps(inst, 0U, &ccaps) == MF_BACKEND_SUCCESS);
+    assert((ccaps.capability_flags &
+            (MF_BACKEND_COMM_CAP_PEER_COPY | MF_BACKEND_COMM_CAP_COLLECTIVES |
+             MF_BACKEND_COMM_CAP_WATCHDOG)) ==
+           (MF_BACKEND_COMM_CAP_PEER_COPY | MF_BACKEND_COMM_CAP_COLLECTIVES |
+            MF_BACKEND_COMM_CAP_WATCHDOG));
+
+    // Create a second independent Vulkan context to test cross-context IPC & peer_copy.
+    mf_backend_context_v1 ctx_b = 0U;
+    mf_backend_queue_v1 q_b = 0U;
+    assert(api->create_context(inst, 0U, &ctx_b) == MF_BACKEND_SUCCESS);
+    assert(api->create_queue(inst, ctx_b, &q_b) == MF_BACKEND_SUCCESS);
+
+    if ((ccaps.capability_flags &
+         (MF_BACKEND_COMM_CAP_IPC_FD | MF_BACKEND_COMM_CAP_SYMMETRIC_MEMORY)) ==
+        (MF_BACKEND_COMM_CAP_IPC_FD | MF_BACKEND_COMM_CAP_SYMMETRIC_MEMORY)) {
+      constexpr std::uint64_t kSymBytes = 8192ULL;
+      mf_backend_memory_v1 sym_a = 0U, sym_b = 0U;
+      assert(comm->allocate_symmetric_memory(inst, ctx, kSymBytes, 4096U, &sym_a) ==
+             MF_BACKEND_SUCCESS);
+      mf_backend_ipc_handle_v1 ipc{};
+      ipc.struct_size = sizeof(ipc);
+      assert(comm->export_ipc_memory(inst, sym_a, &ipc) == MF_BACKEND_SUCCESS);
+      assert(ipc.fd >= 0 && ipc.byte_count == kSymBytes);
+      assert(comm->import_ipc_memory(inst, ctx_b, &ipc, &sym_b) == MF_BACKEND_SUCCESS);
+      (void)::close(ipc.fd);
+
+      void* ptr_a = nullptr;
+      void* ptr_b = nullptr;
+      std::uint64_t bda_a = 0U, bda_b = 0U;
+      assert(ext->get_memory_info(inst, sym_a, &ptr_a, &bda_a) == MF_BACKEND_SUCCESS);
+      assert(ext->get_memory_info(inst, sym_b, &ptr_b, &bda_b) == MF_BACKEND_SUCCESS);
+      assert(ptr_a != nullptr && ptr_b != nullptr && bda_a != 0ULL && bda_b != 0ULL);
+
+      auto* words_a = static_cast<std::uint32_t*>(ptr_a);
+      auto* words_b = static_cast<std::uint32_t*>(ptr_b);
+      for (std::uint32_t i = 0U; i < 64U; ++i) {
+        words_a[i] = 0xCAFE0000U + i;
+      }
+      for (std::uint32_t i = 0U; i < 64U; ++i) {
+        assert(words_b[i] == 0xCAFE0000U + i);
+      }
+
+      // Cross-context peer_copy into a regular buffer on ctx_b.
+      mf_backend_memory_v1 peer_dst = 0U;
+      assert(api->allocate_memory(inst, ctx_b, 256U, 256U, &peer_dst) == MF_BACKEND_SUCCESS);
+      assert(comm->peer_copy(inst, q, peer_dst, 0U, sym_a, 0U, 256U, 0U) == MF_BACKEND_SUCCESS);
+      std::vector<std::uint32_t> peer_out(64U, 0U);
+      mf_backend_copy_v1 d2h_peer{};
+      d2h_peer.struct_size = sizeof(d2h_peer);
+      d2h_peer.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+      d2h_peer.source = peer_dst;
+      d2h_peer.destination = reinterpret_cast<std::uintptr_t>(peer_out.data());
+      d2h_peer.byte_count = 256U;
+      assert(api->copy(inst, q_b, &d2h_peer, 0U) == MF_BACKEND_SUCCESS);
+      for (std::uint32_t i = 0U; i < 64U; ++i) {
+        assert(peer_out[i] == 0xCAFE0000U + i);
+      }
+      api->free_memory(inst, peer_dst);
+      api->free_memory(inst, sym_b);
+      api->free_memory(inst, sym_a);
+    }
+
+    // Collectives: 3-rank ALL_REDUCE (SUM/MAX), BROADCAST, ALL_GATHER, REDUCE_SCATTER, ALL_TO_ALL
+    constexpr std::uint32_t kRanks = 3U;
+    constexpr std::uint32_t kElems = 16U;
+    constexpr std::uint64_t kVecBytes = kElems * sizeof(float);
+    constexpr std::uint64_t kFullBytes = kRanks * kVecBytes;
+    mf_backend_memory_v1 send_m[kRanks]{}, recv_m[kRanks]{};
+    for (std::uint32_t r = 0U; r < kRanks; ++r) {
+      assert(api->allocate_memory(inst, ctx, kFullBytes, 256U, &send_m[r]) == MF_BACKEND_SUCCESS);
+      assert(api->allocate_memory(inst, ctx, kFullBytes, 256U, &recv_m[r]) == MF_BACKEND_SUCCESS);
+      std::vector<float> init_v(kRanks * kElems);
+      for (std::uint32_t i = 0U; i < kRanks * kElems; ++i) {
+        init_v[i] = static_cast<float>((r + 1U) * 100U + i);
+      }
+      mf_backend_copy_v1 up{};
+      up.struct_size = sizeof(up);
+      up.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+      up.source = reinterpret_cast<std::uintptr_t>(init_v.data());
+      up.destination = send_m[r];
+      up.byte_count = kFullBytes;
+      assert(api->copy(inst, q, &up, 0U) == MF_BACKEND_SUCCESS);
+    }
+
+    mf_backend_collective_desc_v1 cdesc{};
+    cdesc.struct_size = sizeof(cdesc);
+    cdesc.op = MF_BACKEND_COLLECTIVE_ALL_REDUCE;
+    cdesc.reduce_op = MF_BACKEND_REDUCE_SUM;
+    cdesc.dtype = MF_BACKEND_COMM_DTYPE_F32;
+    cdesc.rank_count = kRanks;
+    cdesc.element_count = kElems;
+    cdesc.send_buffers = send_m;
+    cdesc.recv_buffers = recv_m;
+    mf_backend_comm_op_v1 cop = 0U;
+    assert(comm->collective_issue(inst, q, &cdesc, &cop) == MF_BACKEND_SUCCESS && cop != 0U);
+    assert(comm->collective_complete(inst, cop, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    std::vector<float> got(kRanks * kElems, 0.0f);
+    for (std::uint32_t r = 0U; r < kRanks; ++r) {
+      mf_backend_copy_v1 dn{};
+      dn.struct_size = sizeof(dn);
+      dn.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+      dn.source = recv_m[r];
+      dn.destination = reinterpret_cast<std::uintptr_t>(got.data());
+      dn.byte_count = kVecBytes;
+      assert(api->copy(inst, q, &dn, 0U) == MF_BACKEND_SUCCESS);
+      for (std::uint32_t i = 0U; i < kElems; ++i) {
+        const float expected = 600.0f + 3.0f * static_cast<float>(i);
+        assert(std::fabs(got[i] - expected) < 1e-4f);
+      }
+    }
+
+    // ALL_TO_ALL check
+    cdesc.op = MF_BACKEND_COLLECTIVE_ALL_TO_ALL;
+    assert(comm->collective_issue(inst, q, &cdesc, &cop) == MF_BACKEND_SUCCESS);
+    assert(comm->collective_complete(inst, cop, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t d = 0U; d < kRanks; ++d) {
+      mf_backend_copy_v1 dn{};
+      dn.struct_size = sizeof(dn);
+      dn.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+      dn.source = recv_m[d];
+      dn.destination = reinterpret_cast<std::uintptr_t>(got.data());
+      dn.byte_count = kFullBytes;
+      assert(api->copy(inst, q, &dn, 0U) == MF_BACKEND_SUCCESS);
+      for (std::uint32_t s = 0U; s < kRanks; ++s) {
+        for (std::uint32_t i = 0U; i < kElems; ++i) {
+          const float expected = static_cast<float>((s + 1U) * 100U + d * kElems + i);
+          assert(std::fabs(got[s * kElems + i] - expected) < 1e-4f);
+        }
+      }
+    }
+
+    for (std::uint32_t r = 0U; r < kRanks; ++r) {
+      api->free_memory(inst, recv_m[r]);
+      api->free_memory(inst, send_m[r]);
+    }
+
+    // Watchdog arm -> poll(ARMED) -> sleep -> poll(EXPIRED/TIMEOUT) -> reset -> poll(DISARMED)
+    mf_backend_watchdog_status_v1 wst{};
+    wst.struct_size = sizeof(wst);
+    assert(comm->watchdog_arm(inst, q, UINT64_C(1000000)) == MF_BACKEND_SUCCESS); // 1 ms
+    assert(comm->watchdog_poll(inst, q, &wst) == MF_BACKEND_SUCCESS);
+    assert(wst.state == MF_BACKEND_WATCHDOG_ARMED || wst.state == MF_BACKEND_WATCHDOG_EXPIRED);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    assert(comm->watchdog_poll(inst, q, &wst) == MF_BACKEND_SUCCESS);
+    assert(wst.state == MF_BACKEND_WATCHDOG_EXPIRED && wst.error_code == MF_BACKEND_TIMEOUT);
+    assert(comm->watchdog_reset(inst, q) == MF_BACKEND_SUCCESS);
+    assert(comm->watchdog_poll(inst, q, &wst) == MF_BACKEND_SUCCESS);
+    assert(wst.state == MF_BACKEND_WATCHDOG_DISARMED && wst.error_code == MF_BACKEND_SUCCESS);
+
+    api->destroy_queue(inst, q_b);
+    api->destroy_context(inst, ctx_b);
   }
 
   mf_backend_metrics_v1 metrics{};

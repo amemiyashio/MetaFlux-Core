@@ -14,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace metaflux::backend::amdgpu_rdna3_kfd_direct {
 
@@ -100,8 +101,16 @@ KfdBuffer& KfdBuffer::operator=(KfdBuffer&& other) noexcept {
 }
 
 struct KfdMemoryPool::Impl {
-  ~Impl() { if (kernarg_ring_base != nullptr) hsa_memory_free(kernarg_ring_base); }
-  static constexpr std::size_t KERNARG_RING_SIZE = 1024 * 1024; // 1 MB ring buffer
+  ~Impl() {
+    for (void* p : oversized_kernargs) {
+      if (p != nullptr) {
+        hsa_memory_free(p);
+      }
+    }
+    oversized_kernargs.clear();
+    if (kernarg_ring_base != nullptr) hsa_memory_free(kernarg_ring_base);
+  }
+  static constexpr std::size_t KERNARG_RING_SIZE = 4 * 1024 * 1024; // 4 MB ring buffer
   hsa_agent_t gpu_agent{0};
   hsa_region_t host_region{0};
   hsa_region_t host_coarse_region{0};
@@ -112,6 +121,7 @@ struct KfdMemoryPool::Impl {
   void* kernarg_ring_base = nullptr;
   std::uint64_t kernarg_ring_gpu_va = 0;
   std::atomic<std::size_t> kernarg_ring_head{0};
+  std::vector<void*> oversized_kernargs;
   std::mutex mutex;
 };
 
@@ -240,6 +250,15 @@ AmdgpuStatus KfdMemoryPool::initialize(KfdDevice& device) {
 
 void KfdMemoryPool::shutdown() noexcept {
   if (impl_) {
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      for (void* p : impl_->oversized_kernargs) {
+        if (p != nullptr) {
+          hsa_memory_free(p);
+        }
+      }
+      impl_->oversized_kernargs.clear();
+    }
     if (impl_->kernarg_ring_base != nullptr) {
       hsa_memory_free(impl_->kernarg_ring_base);
       impl_->kernarg_ring_base = nullptr;
@@ -328,23 +347,28 @@ KernargAllocation KfdMemoryPool::allocate_kernarg_raw(std::size_t size) noexcept
   const std::size_t aligned_size = (size + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1);
 
   if (impl_->kernarg_ring_base != nullptr && aligned_size <= Impl::KERNARG_RING_SIZE) {
-    std::size_t offset = impl_->kernarg_ring_head.fetch_add(aligned_size, std::memory_order_relaxed);
-    if (offset + aligned_size > Impl::KERNARG_RING_SIZE) {
-      std::lock_guard<std::mutex> lock(impl_->mutex);
-      offset = impl_->kernarg_ring_head.load(std::memory_order_relaxed);
-      if (offset + aligned_size > Impl::KERNARG_RING_SIZE) {
+    // Lock-free CAS wrap guarantees [offset, offset + aligned_size) stays strictly in-bounds
+    // under arbitrary multi-threaded contention.
+    std::size_t cur = impl_->kernarg_ring_head.load(std::memory_order_relaxed);
+    std::size_t offset = 0;
+    std::size_t next = 0;
+    do {
+      if (cur + aligned_size > Impl::KERNARG_RING_SIZE) {
         offset = 0;
-        impl_->kernarg_ring_head.store(aligned_size, std::memory_order_relaxed);
+        next = aligned_size;
       } else {
-        offset = impl_->kernarg_ring_head.fetch_add(aligned_size, std::memory_order_relaxed);
+        offset = cur;
+        next = cur + aligned_size;
       }
-    }
+    } while (!impl_->kernarg_ring_head.compare_exchange_weak(
+        cur, next, std::memory_order_acq_rel, std::memory_order_relaxed));
+
     void* cpu_ptr = static_cast<char*>(impl_->kernarg_ring_base) + offset;
     std::uint64_t gpu_va = impl_->kernarg_ring_gpu_va + offset;
     return {cpu_ptr, gpu_va, size};
   }
 
-  // Fallback for oversized kernargs (> 1 MB)
+  // Fallback for oversized kernargs (> 4 MB), tracked for cleanup on pool shutdown.
   hsa_region_t target_region = impl_->kernarg_region.handle != 0 ? impl_->kernarg_region : impl_->host_region;
   if (target_region.handle == 0) return {};
 
@@ -352,6 +376,10 @@ KernargAllocation KfdMemoryPool::allocate_kernarg_raw(std::size_t size) noexcept
   hsa_status_t status = mf_kfd_allocate(&kNativeHsaApi, target_region, size, 0, &ptr);
   if (status != HSA_STATUS_SUCCESS || ptr == nullptr) {
     return {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->oversized_kernargs.push_back(ptr);
   }
 
   auto gpu_va = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));

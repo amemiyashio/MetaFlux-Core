@@ -52,6 +52,8 @@ struct LaunchRequest {
   std::stop_token cancellation;
   std::uint32_t element_count;
   bool native_compatible;
+  backend::LaunchMode mode = backend::LaunchMode::Synchronous;
+  bool has_device_buffers = false;
 };
 class PreparedCall {
 public:
@@ -68,6 +70,39 @@ public:
   [[nodiscard]] virtual ProviderDescriptor descriptor() const = 0;
   // Null means unsupported/unavailable, before submitting application work.
   [[nodiscard]] virtual std::unique_ptr<PreparedCall> prepare(const PrepareRequest&) = 0;
+
+  // Optional persistent device-buffer and async synchronization seam.
+  [[nodiscard]] virtual mf_shared_status_v1
+  allocate_device_buffer(std::uint64_t byte_count, std::uint64_t alignment,
+                         std::uint32_t memory_flags, backend::DeviceBufferInfo& out_info) {
+    (void)byte_count;
+    (void)alignment;
+    (void)memory_flags;
+    out_info = {};
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  virtual void free_device_buffer(std::uint64_t handle) noexcept { (void)handle; }
+  [[nodiscard]] virtual mf_shared_status_v1
+  upload_device_buffer(std::uint64_t dst_handle, std::uint64_t dst_offset, const void* src_host,
+                       std::uint64_t byte_count) {
+    (void)dst_handle;
+    (void)dst_offset;
+    (void)src_host;
+    (void)byte_count;
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1
+  download_device_buffer(std::uint64_t src_handle, std::uint64_t src_offset, void* dst_host,
+                         std::uint64_t byte_count) {
+    (void)src_handle;
+    (void)src_offset;
+    (void)dst_host;
+    (void)byte_count;
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1 synchronize_provider() {
+    return MF_SHARED_SUCCESS;
+  }
 };
 class ProviderRegistry {
 public:

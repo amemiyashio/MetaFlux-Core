@@ -1,9 +1,11 @@
 #pragma once
 
 #include "metaflux/backend/api.h"
+#include "metaflux/compute/vulkan_uni/mfspv2_spec.hpp"
 #include "metaflux/operators/registry.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -105,6 +107,51 @@ public:
                                                    float alpha, float beta,
                                                    mf_backend_event_v1 ev = 0U) noexcept;
 
+  [[nodiscard]] mf_backend_status_v1
+  sample_fixed_f32(mf_backend_memory_v1 out_tokens, mf_backend_memory_v1 out_logprobs,
+                   mf_backend_memory_v1 probs, mf_backend_memory_v1 seeds,
+                   mf_backend_memory_v1 positions, std::uint64_t probs_stride, std::uint32_t vocab,
+                   std::uint32_t rows, std::uint32_t stream_kind = 0U,
+                   mf_backend_event_v1 ev = 0U) noexcept;
+
+  [[nodiscard]] mf_backend_status_v1
+  rejection_sample_f32(mf_backend_memory_v1 out_tokens, mf_backend_memory_v1 out_accepted,
+                       mf_backend_memory_v1 target_probs, mf_backend_memory_v1 draft_probs,
+                       mf_backend_memory_v1 draft_tokens, mf_backend_memory_v1 seeds,
+                       mf_backend_memory_v1 positions, std::uint64_t probs_stride,
+                       std::uint32_t vocab, std::uint32_t rows,
+                       mf_backend_event_v1 ev = 0U) noexcept;
+
+  // P2.3b Next-Gen LLM Operators:
+  // 1) Paged Block-Table GQA FlashAttention (FP16 Q/K/V -> FP32 Out)
+  [[nodiscard]] mf_backend_status_v1
+  paged_attention_f16(mf_backend_memory_v1 q_f16, mf_backend_memory_v1 k_cache_f16,
+                      mf_backend_memory_v1 v_cache_f16, mf_backend_memory_v1 block_tables_u32,
+                      mf_backend_memory_v1 context_lens_u32, mf_backend_memory_v1 out_f32,
+                      std::uint32_t batch_size, std::uint32_t num_q_heads,
+                      std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t block_size,
+                      std::uint32_t block_table_stride, float sm_scale,
+                      mf_backend_event_v1 ev = 0U) noexcept;
+
+  // 2) SpecConst-Unified FP8 (E4M3FN=0, E5M2=1) & MXFP4 (E2M1+UE8M0=2) Group-32 Wave32 CoopMat GEMM
+  static constexpr std::uint32_t kQuantFormatFp8E4M3 = 0U;
+  static constexpr std::uint32_t kQuantFormatFp8E5M2 = 1U;
+  static constexpr std::uint32_t kQuantFormatMxfp4Ue8M0 = 2U;
+
+  [[nodiscard]] mf_backend_status_v1
+  gemm_fp8_mxfp4_group32(mf_backend_memory_v1 a_f16, mf_backend_memory_v1 b_quant,
+                         mf_backend_memory_v1 scales, mf_backend_memory_v1 d_f32, std::uint32_t m,
+                         std::uint32_t n, std::uint32_t k, std::uint32_t quant_format,
+                         float alpha = 1.0F, mf_backend_event_v1 ev = 0U) noexcept;
+
+  // 3) MoE Grouped Wave32 CoopMat FP16->FP32 GEMM (variable tokens/expert, optional router weights)
+  [[nodiscard]] mf_backend_status_v1
+  moe_grouped_gemm_f16(mf_backend_memory_v1 a_f16, mf_backend_memory_v1 b_experts_f16,
+                       mf_backend_memory_v1 out_f32, mf_backend_memory_v1 expert_offsets_u32,
+                       mf_backend_memory_v1 token_indices_u32, mf_backend_memory_v1 token_weights_f32,
+                       std::uint32_t num_experts, std::uint32_t max_tokens_per_expert,
+                       std::uint32_t n, std::uint32_t k, mf_backend_event_v1 ev = 0U) noexcept;
+
   [[nodiscard]] mf_backend_status_v1 flush() noexcept;
   [[nodiscard]] mf_backend_status_v1
   synchronize(std::uint64_t timeout_ns = UINT64_C(10000000000)) noexcept;
@@ -112,6 +159,10 @@ public:
 private:
   [[nodiscard]] mf_backend_status_v1 get_or_load_module(std::string_view kernel_name,
                                                         mf_backend_module_v1& out_mod) noexcept;
+  [[nodiscard]] mf_backend_status_v1
+  get_or_load_module_spec(std::string_view kernel_name,
+                          std::span<const SpecConstEntry> spec_consts,
+                          mf_backend_module_v1& out_mod) noexcept;
 
   const mf_backend_api_v1* api_ = nullptr;
   const mf_backend_vulkan_uni_ext_v1* uni_ext_ = nullptr;

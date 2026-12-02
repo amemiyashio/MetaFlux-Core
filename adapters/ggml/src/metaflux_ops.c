@@ -286,9 +286,16 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
     if (kv_quant && !gqa128_streaming) {
         return false;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    /* ggml_flash_attn_generic is streaming online-softmax with no n_kv ceiling (dv <= 256). */
+    if (!gqa128_streaming && dk > 256) {
+        return false;
+    }
+#else
     if (!gqa128_streaming && k->ne[1] > (int64_t) MF_ATTN_MAX_KV) {
         return false;
     }
+#endif
     /* No attention sink, no bias and no softcap, and f32 score precision. */
     if (mf_op_param_f32(node, 1) != 0.0f || mf_op_param_f32(node, 2) != 0.0f || node->op_params[3] != 10) {
         return false;
@@ -1051,10 +1058,54 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
         host_descs[i * 6U + 5U] = (uint64_t)n_bias;
     }
 
-    enum { MF_TK_RING_SLOTS = 16U, MF_TK_SLOT_U64 = 64U * 6U };
+    enum { MF_TK_RING_SLOTS = 16U, MF_TK_GRAPH_SLOTS = 8U, MF_TK_TOTAL_SLOTS = 24U, MF_TK_SLOT_U64 = 64U * 6U };
     static _Thread_local uint32_t tk_slot;
     static _Thread_local uint64_t tk_last_flush;
     static _Thread_local uint32_t tk_in_flight;
+    uint32_t slot = 0U;
+    uint64_t tk_va = 0ULL;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    const bool capturing = mf_vk_graph_is_capturing();
+    if (capturing) {
+        slot = MF_TK_RING_SLOTS + (mf_vk_graph_capture_slot() % MF_TK_GRAPH_SLOTS);
+    } else {
+        const uint64_t cur_flushes = mf_queue_flushes();
+        if (cur_flushes != tk_last_flush) {
+            tk_last_flush = cur_flushes;
+            tk_in_flight = 0U;
+        }
+        if (tk_in_flight >= MF_TK_RING_SLOTS) {
+            if (!mf_queue_flush()) return false;
+            tk_last_flush = mf_queue_flushes();
+            tk_in_flight = 0U;
+        }
+        slot = tk_slot;
+    }
+    const size_t slot_off = (size_t)slot * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
+    static _Thread_local uint64_t * tk_ring_ptr;
+    static _Thread_local uint64_t tk_ring_va;
+    static _Thread_local uint64_t tk_ring_gen;
+    const uint64_t cur_gen = mf_vk_direct_generation();
+    if (!cur_gen) return false;
+    if (tk_ring_gen != cur_gen || tk_ring_ptr == NULL) {
+        if (capturing) return false;
+        void * ring_host = NULL;
+        uint64_t ring_va = 0ULL;
+        const size_t ring_bytes = (size_t)MF_TK_TOTAL_SLOTS * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
+        if (mf_vk_direct_alloc_host_cached(ring_bytes, &ring_host, &ring_va) != 0) {
+            return false;
+        }
+        tk_ring_ptr = (uint64_t *)ring_host;
+        tk_ring_va = ring_va;
+        tk_ring_gen = cur_gen;
+    }
+    tk_va = tk_ring_va;
+    memcpy((char *)tk_ring_ptr + slot_off, host_descs, (size_t)count * 6U * sizeof(uint64_t));
+    if (!capturing) {
+        tk_slot = (tk_slot + 1U) % MF_TK_RING_SLOTS;
+        ++tk_in_flight;
+    }
+#else
     const uint64_t cur_flushes = mf_queue_flushes();
     if (cur_flushes != tk_last_flush) {
         tk_last_flush = cur_flushes;
@@ -1065,37 +1116,16 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
         tk_last_flush = mf_queue_flushes();
         tk_in_flight = 0U;
     }
-    const uint32_t slot = tk_slot;
+    slot = tk_slot;
     const size_t slot_off = (size_t)slot * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
-    uint64_t tk_va = 0ULL;
-#ifdef METAFLUX_GGML_BACKEND_VULKAN
-    static _Thread_local uint64_t * tk_ring_ptr;
-    static _Thread_local uint64_t tk_ring_va;
-    static _Thread_local uint64_t tk_ring_gen;
-    const uint64_t cur_gen = mf_vk_direct_generation();
-    if (!cur_gen) return false;
-    if (tk_ring_gen != cur_gen || tk_ring_ptr == NULL) {
-        void * ring_host = NULL;
-        uint64_t ring_va = 0ULL;
-        const size_t ring_bytes = (size_t)MF_TK_RING_SLOTS * (size_t)MF_TK_SLOT_U64 * sizeof(uint64_t);
-        if (mf_vk_direct_alloc_host_cached(ring_bytes, &ring_host, &ring_va) != 0) {
-            return false;
-        }
-        tk_ring_ptr = (uint64_t *)ring_host;
-        tk_ring_va = ring_va;
-        tk_ring_gen = cur_gen;
-    }
-    tk_va = tk_ring_va;
-    memcpy((char *)tk_ring_ptr + slot_off, host_descs, (size_t)count * 6U * sizeof(uint64_t));
-#else
     static _Thread_local uint64_t tk_ring[MF_TK_RING_SLOTS][MF_TK_SLOT_U64] __attribute__((aligned(64)));
     if (mf_kfd_bridge_register_host_range(tk_ring, sizeof(tk_ring), &tk_va) != 0) {
         return false;
     }
     memcpy(tk_ring[slot], host_descs, (size_t)count * 6U * sizeof(uint64_t));
-#endif
     tk_slot = (tk_slot + 1U) % MF_TK_RING_SLOTS;
     ++tk_in_flight;
+#endif
 
     mf_compute_top_k_request req = {0};
     req.src = tk_va + (uint64_t)slot_off;

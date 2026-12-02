@@ -423,11 +423,11 @@ bool Session::cdev_worker_rebind(void* context, std::uint64_t generation,
   out_backend->generation = session->cdev_worker_session_.lease().generation;
   // Clear stale generation-bound object memory handles; the resolver will
   // re-import them through the new session on next use.
-  for (const auto& object : session->objects_) {
+  session->objects_.for_each([](std::uint64_t, std::unique_ptr<Object>& object) {
     if (object != nullptr && object->cdev_backend_memory != 0U) {
       object->cdev_backend_memory = 0U;
     }
-  }
+  });
   session->cdev_resolver_.configure(session, &Session::cdev_object_lookup, session,
                                     &Session::cdev_memory_import, session->cdev_backend_instance_,
                                     session->cdev_backend_context_);

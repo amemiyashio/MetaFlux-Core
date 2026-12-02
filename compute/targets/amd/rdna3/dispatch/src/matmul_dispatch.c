@@ -1,5 +1,6 @@
 /* RDNA3 W4/W8 matmul, fused Gate+Up+SwiGLU, and fused MatMul+Residual+RMSNorm dispatchers. */
 #include "matmul_internal.h"
+#include "metaflux/compute/hw_cost_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -39,10 +40,12 @@ bool mf_compute_matmul_fused(const mf_compute_matmul_request *request, mf_comput
         const char *w16 = getenv("MF_METAFLUX_W4_WMMA16");
         wmma16_env_cached = !w16 ? 2 : (strcmp(w16, "0") == 0 ? 0 : (strcmp(w16, "m9") == 0 ? 1 : 2));
     }
+    const bool batch_invariant = (mf_hw_batch_invariant_env() != 0U);
     const bool wmma64_narrow = weight->w4 && wmma16_env_cached != 0 && k >= 1024U && (
         (m > 32U && m <= 64U && n <= 4096U) ||
         (m > 64U && m <= 128U && (n <= 1024U || (n >= 2048U && n <= 4096U && k >= 8192U))));
-    const bool wmma16 = wmma64_narrow ||
+    const bool wmma16 = (batch_invariant && weight->w4 && wmma16_env_cached != 0) ||
+                        wmma64_narrow ||
                         (weight->w4 && ((wmma16_env_cached == 1 && m >= 9U && m <= 32U) ||
                                         (wmma16_env_cached == 2 && m >= 8U && m <= 32U)));
     const bool shared_rows = weight->w4 && m > 1U && m < 32U && !wmma16;
@@ -333,15 +336,17 @@ bool mf_compute_ffn_swiglu(const mf_compute_ffn_swiglu_request *request, mf_comp
         const char *em = getenv("MF_METAFLUX_FFN_WMMA64_MAX_M");
         ffn_wmma64_max_m = em ? atoi(em) : 512;
     }
-    const bool use_wmma128x64 = out_f16 && m > 64U && m <= (uint32_t)ffn_wmma64_max_m &&
+    const bool batch_invariant = (mf_hw_batch_invariant_env() != 0U);
+    const bool use_wmma128x64 = !batch_invariant && out_f16 && m > 64U && m <= (uint32_t)ffn_wmma64_max_m &&
                                 (n % 64U) == 0U && k_ffn_128x64 != 0ULL;
-    const bool use_wmma64 = out_f16 && !use_wmma128x64 &&
+    const bool use_wmma64 = !batch_invariant && out_f16 && !use_wmma128x64 &&
                             m > 32U && m <= (uint32_t)ffn_wmma64_max_m && k_ffn_64 != 0ULL;
-    const bool use_wmma32 = out_f16 && !use_wmma128x64 && !use_wmma64 &&
+    const bool use_wmma32 = !batch_invariant && out_f16 && !use_wmma128x64 && !use_wmma64 &&
                             m > 16U && m <= 32U && (n / 128U) >= 48U && k_ffn_32 != 0ULL;
     const bool use_wmma16 = out_f16 && !use_wmma128x64 && !use_wmma64 && !use_wmma32 &&
-                            m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m <= 32U &&
-                            (n / 128U) >= 48U && k_ffn_16 != 0ULL;
+                            k_ffn_16 != 0ULL &&
+                            (batch_invariant || (m >= (ffn_wmma16_m8 != 0 ? 8U : 9U) && m <= 32U &&
+                                                 (n / 128U) >= 48U));
     if (use_wmma128x64 || use_wmma64 || use_wmma32 || use_wmma16) {
         if ((!reuse && (!k_cast || !mf_matmul_ensure_scratch(&tls->a_cpu, &tls->a_va, &tls->a_capacity, activation_bytes))) ||
             !mf_matmul_ensure_scratch(&tls->a_alt_cpu, &tls->a_alt_va, &tls->a_alt_capacity, out_f16_bytes)) {

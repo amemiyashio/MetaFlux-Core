@@ -65,6 +65,8 @@ enum {
   MF_OPK_TOP_K_F32,
   MF_OPK_TOP_K_F32_BATCH,
   MF_OPK_ARGSORT_F32,
+  MF_OPK_SAMPLE_FIXED_F32,
+  MF_OPK_REJECTION_SAMPLE_F32,
   MF_OPK_COUNT
 };
 
@@ -988,4 +990,43 @@ bool mf_compute_argsort(const mf_compute_argsort_request *r) {
     return mf_queue_enqueue_flags(kernel, r, sizeof(*r), 256U, r->rows, 1U, 256U, 1U, 1U, lds, flags);
   }
   return mf_queue_launch(kernel, r, sizeof(*r), 256U, r->rows, 1U, 256U, 1U, 1U, lds);
+}
+
+bool mf_compute_sample_fixed_f32(uint64_t out_tokens, uint64_t out_logprobs, uint64_t probs,
+                                 uint64_t seeds, uint64_t positions, uint64_t probs_stride,
+                                 uint32_t vocab, uint32_t rows, uint32_t stream_kind) {
+  if (!out_tokens || !probs || !seeds || !positions || !vocab || !rows ||
+      probs_stride < (uint64_t)vocab * 4ULL) {
+    return false;
+  }
+  uint32_t lds = 0U;
+  const uint64_t kernel = mf_ops_kernel(MF_OPK_SAMPLE_FIXED_F32, "sample_fixed_f32", &lds);
+  if (!kernel) return false;
+  struct {
+    uint64_t out_tokens, out_logprobs, probs, seeds, positions, probs_stride;
+    uint32_t vocab, rows, stream_kind, pad;
+  } args = { out_tokens, out_logprobs, probs, seeds, positions, probs_stride,
+             vocab, rows, stream_kind, 0U };
+  return mf_queue_launch(kernel, &args, sizeof(args), 256U, rows, 1U, 256U, 1U, 1U, lds);
+}
+
+bool mf_compute_rejection_sample_f32(uint64_t out_tokens, uint64_t out_accepted,
+                                     uint64_t target_probs, uint64_t draft_probs,
+                                     uint64_t draft_tokens, uint64_t seeds, uint64_t positions,
+                                     uint64_t probs_stride, uint32_t vocab, uint32_t rows) {
+  if (!out_tokens || !target_probs || !draft_probs || !draft_tokens || !seeds || !positions ||
+      !vocab || !rows || probs_stride < (uint64_t)vocab * 4ULL) {
+    return false;
+  }
+  uint32_t lds = 0U;
+  const uint64_t kernel =
+      mf_ops_kernel(MF_OPK_REJECTION_SAMPLE_F32, "rejection_sample_f32", &lds);
+  if (!kernel) return false;
+  struct {
+    uint64_t out_tokens, out_accepted, target_probs, draft_probs, draft_tokens, seeds, positions,
+        probs_stride;
+    uint32_t vocab, rows;
+  } args = { out_tokens, out_accepted, target_probs, draft_probs, draft_tokens, seeds, positions,
+             probs_stride, vocab, rows };
+  return mf_queue_launch(kernel, &args, sizeof(args), 256U, rows, 1U, 256U, 1U, 1U, lds);
 }

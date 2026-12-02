@@ -19,6 +19,11 @@
 // Grid: (ceil((N/4)/256), 1, split_k).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+// SPEC_MODE == 255u: runtime pc.mode; 0..3: compile-time specialized affine format.
+// SPEC_HAS_OFF == 2u: runtime (pc.offsets_addr != 0ul); 0u/1u: compile-time specialized.
+layout(constant_id = 0) const uint SPEC_MODE = 255u;
+layout(constant_id = 1) const uint SPEC_HAS_OFF = 2u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
   float data[];
 };
@@ -85,13 +90,17 @@ void main() {
   Uvec4Buf Q4 = Uvec4Buf(pc.q_addr);
   vec4 acc = vec4(0.0);
 
-  if (pc.mode == 1u) {
+  const uint eff_mode = (SPEC_MODE == 255u) ? pc.mode : SPEC_MODE;
+  const bool eff_has_off =
+      (SPEC_HAS_OFF == 2u) ? (pc.offsets_addr != 0ul) : (SPEC_HAS_OFF != 0u);
+
+  if (eff_mode == 1u) {
     const uint groups = pc.K >> 5u;
     const uint g_begin = (groups * part) / pc.split_k;
     const uint g_end = (groups * (part + 1u)) / pc.split_k;
     Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
     Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
-    const bool has_off = (pc.offsets_addr != 0ul);
+    const bool has_off = eff_has_off;
     for (uint g = g_begin; g < g_end; ++g) {
       const float a_lane = A.data[g * 32u + lane];
       const float asum = has_off ? subgroupAdd(a_lane) : 0.0;
@@ -117,7 +126,7 @@ void main() {
       }
       acc = has_off ? fma(gacc, sc, fma(vec4(asum), off, acc)) : fma(gacc, sc, acc);
     }
-  } else if (pc.mode == 3u || pc.mode == 2u) {
+  } else if (eff_mode == 3u || eff_mode == 2u) {
     const uint k32_total = pc.K >> 5u;
     const uint t_begin = (k32_total * part) / pc.split_k;
     const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
@@ -129,7 +138,7 @@ void main() {
       for (uint h = 0u; h < 2u; ++h) {
         const uint g16 = t * 2u + h;
         vec4 sc;
-        if (pc.mode == 3u) {
+        if (eff_mode == 3u) {
           const uint sg = g16 >> 4u;
           const vec4 sub = vec4(SubS4.data[g16 * n4 + c4]);
           const uvec2 dp = SupD4.data[sg * n4 + c4];
@@ -161,7 +170,7 @@ void main() {
     const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
     Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
     Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
-    const bool has_off = (pc.offsets_addr != 0ul);
+    const bool has_off = eff_has_off;
     for (uint t = t_begin; t < t_end; ++t) {
       const float a_lane = A.data[t * 32u + lane];
       for (uint h = 0u; h < 2u; ++h) {

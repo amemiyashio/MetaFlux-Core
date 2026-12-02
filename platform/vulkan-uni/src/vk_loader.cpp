@@ -118,6 +118,7 @@ bool VkLoader::load_instance_dispatch(VkInstance instance, VkInstanceDispatch& o
 
 bool VkLoader::load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice device,
                                     bool has_push_descriptor, bool has_ext_host_memory,
+                                    bool has_ext_memory_fd,
                                     VkDeviceDispatch& out) const noexcept {
   if (idisp.get_device_proc_addr == nullptr || device == VK_NULL_HANDLE) {
     return false;
@@ -183,6 +184,9 @@ bool VkLoader::load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice de
   if (ok && has_ext_host_memory) {
     (void)load_dev(gdpa, device, "vkGetMemoryHostPointerPropertiesEXT",
                    out.get_memory_host_pointer_properties_ext);
+  }
+  if (ok && has_ext_memory_fd) {
+    (void)load_dev(gdpa, device, "vkGetMemoryFdKHR", out.get_memory_fd_khr);
   }
   return ok;
 }

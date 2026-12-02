@@ -37,3 +37,7 @@ extern "C" const mf_backend_api_v1* mf_backend_get_api_v1(void) {
 
   return &kApi;
 }
+
+extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void) {
+  return mf_backend_get_api_v1();
+}

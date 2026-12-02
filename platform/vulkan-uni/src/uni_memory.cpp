@@ -1,6 +1,10 @@
 #include "uni_memory.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -187,12 +191,21 @@ mf_backend_status_v1 UniMemoryPool::create_slab(VkDeviceSize slab_bytes, MemoryT
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
 
+  std::array<std::uint32_t, 2> queue_families{};
   VkBufferCreateInfo b_info{};
   b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   b_info.size = slab_bytes;
   b_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-  b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (device_.has_dedicated_transfer_queue()) {
+    queue_families[0] = device_.info().compute_family_index;
+    queue_families[1] = device_.info().transfer_family_index;
+    b_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    b_info.queueFamilyIndexCount = 2U;
+    b_info.pQueueFamilyIndices = queue_families.data();
+  } else {
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
 
   VkBuffer buffer = VK_NULL_HANDLE;
   if (d.create_buffer(dev, &b_info, nullptr, &buffer) != VK_SUCCESS) {
@@ -321,13 +334,22 @@ mf_backend_status_v1 UniMemoryPool::import_host_memory(void* host_ptr, std::uint
   ext_buf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
   ext_buf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
+  std::array<std::uint32_t, 2> queue_families{};
   VkBufferCreateInfo b_info{};
   b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   b_info.pNext = &ext_buf;
   b_info.size = static_cast<VkDeviceSize>(byte_count);
   b_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-  b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (device_.has_dedicated_transfer_queue()) {
+    queue_families[0] = device_.info().compute_family_index;
+    queue_families[1] = device_.info().transfer_family_index;
+    b_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    b_info.queueFamilyIndexCount = 2U;
+    b_info.pQueueFamilyIndices = queue_families.data();
+  } else {
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
 
   VkBuffer buffer = VK_NULL_HANDLE;
   if (d.create_buffer(dev, &b_info, nullptr, &buffer) != VK_SUCCESS) {
@@ -450,6 +472,353 @@ mf_backend_status_v1 UniMemoryPool::import_host_memory(void* host_ptr, std::uint
   out_alloc.is_host_cached = slabs_[slab_idx].is_host_cached;
   out_alloc.dedicated_slab = true;
   device_.active_memory_bytes.fetch_add(byte_count, std::memory_order_relaxed);
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniMemoryPool::allocate_exportable(std::uint64_t byte_count,
+                                                        std::uint64_t alignment,
+                                                        UniAllocation& out_alloc) noexcept {
+  out_alloc = {};
+  if (!device_.uses_ext_memory_fd()) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (byte_count == 0ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const VkDeviceSize eff_align = std::max<VkDeviceSize>(4096U, alignment);
+  const VkDeviceSize buf_size = align_up_u64(static_cast<VkDeviceSize>(byte_count), eff_align);
+
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+
+  VkExternalMemoryBufferCreateInfo ext_buf{};
+  ext_buf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  ext_buf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+  std::array<std::uint32_t, 2> queue_families{};
+  VkBufferCreateInfo b_info{};
+  b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  b_info.pNext = &ext_buf;
+  b_info.size = buf_size;
+  b_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  if (device_.has_dedicated_transfer_queue()) {
+    queue_families[0] = device_.info().compute_family_index;
+    queue_families[1] = device_.info().transfer_family_index;
+    b_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    b_info.queueFamilyIndexCount = 2U;
+    b_info.pQueueFamilyIndices = queue_families.data();
+  } else {
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
+
+  VkBuffer buffer = VK_NULL_HANDLE;
+  if (d.create_buffer(dev, &b_info, nullptr, &buffer) != VK_SUCCESS) {
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+
+  VkMemoryRequirements req{};
+  d.get_buffer_memory_requirements(dev, buffer, &req);
+  VkMemoryPropertyFlags mem_flags = 0U;
+  std::uint32_t mem_type = resolve_mem_type(req.memoryTypeBits, MemoryTier::HostCached, &mem_flags);
+  if (mem_type == UINT32_MAX) {
+    mem_type = resolve_mem_type(req.memoryTypeBits, MemoryTier::RebarUnified, &mem_flags);
+  }
+  if (mem_type == UINT32_MAX) {
+    d.destroy_buffer(dev, buffer, nullptr);
+    return MF_BACKEND_UNSUPPORTED;
+  }
+
+  VkExportMemoryAllocateInfo export_info{};
+  export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+  export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+  VkMemoryDedicatedAllocateInfo dedicated_info{};
+  dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+  dedicated_info.pNext = &export_info;
+  dedicated_info.buffer = buffer;
+
+  VkMemoryAllocateFlagsInfo flags_info{};
+  flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+  flags_info.pNext = &dedicated_info;
+  flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+  VkMemoryAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc_info.pNext = &flags_info;
+  alloc_info.allocationSize = req.size;
+  alloc_info.memoryTypeIndex = mem_type;
+
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  if (d.allocate_memory(dev, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
+    d.destroy_buffer(dev, buffer, nullptr);
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+  if (d.bind_buffer_memory(dev, buffer, memory, 0U) != VK_SUCCESS) {
+    d.free_memory(dev, memory, nullptr);
+    d.destroy_buffer(dev, buffer, nullptr);
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+
+  void* mapped_ptr = nullptr;
+  if ((mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0U) {
+    if (d.map_memory(dev, memory, 0U, req.size, 0U, &mapped_ptr) != VK_SUCCESS) {
+      d.free_memory(dev, memory, nullptr);
+      d.destroy_buffer(dev, buffer, nullptr);
+      return MF_BACKEND_OUT_OF_MEMORY;
+    }
+  }
+
+  VkBufferDeviceAddressInfo bda_info{};
+  bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+  bda_info.buffer = buffer;
+  const std::uint64_t bda = d.get_buffer_device_address(dev, &bda_info);
+
+  MemorySlab slab{};
+  slab.buffer = buffer;
+  slab.memory = memory;
+  slab.total_size = req.size;
+  slab.base_bda = bda;
+  slab.mapped = static_cast<std::uint8_t*>(mapped_ptr);
+  slab.tier = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0U ? MemoryTier::HostCached
+                                                                     : MemoryTier::RebarUnified;
+  slab.is_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0U;
+  slab.is_host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0U;
+  slab.dedicated = true;
+  slab.exportable_fd = true;
+  slab.memory_type_index = mem_type;
+  slab.alive = true;
+
+  std::lock_guard lock(mutex_);
+  std::uint32_t slab_idx = UINT32_MAX;
+  for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(slabs_.size()); ++i) {
+    if (!slabs_[i].alive) {
+      slabs_[i] = std::move(slab);
+      slab_idx = i;
+      break;
+    }
+  }
+  if (slab_idx == UINT32_MAX) {
+    slab_idx = static_cast<std::uint32_t>(slabs_.size());
+    slabs_.push_back(std::move(slab));
+  }
+
+  out_alloc.slab_index = slab_idx;
+  out_alloc.buffer = buffer;
+  out_alloc.offset = 0U;
+  out_alloc.requested_size = static_cast<VkDeviceSize>(byte_count);
+  out_alloc.aligned_size = req.size;
+  out_alloc.bda = bda;
+  out_alloc.mapped = slabs_[slab_idx].mapped;
+  out_alloc.tier = slabs_[slab_idx].tier;
+  out_alloc.is_coherent = slabs_[slab_idx].is_coherent;
+  out_alloc.is_host_cached = slabs_[slab_idx].is_host_cached;
+  out_alloc.dedicated_slab = true;
+  device_.active_memory_bytes.fetch_add(req.size, std::memory_order_relaxed);
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniMemoryPool::export_memory_fd(const UniAllocation& alloc, int* out_fd,
+                                                     std::uint64_t* out_alloc_size,
+                                                     std::uint32_t* out_mem_type) noexcept {
+  if (!device_.uses_ext_memory_fd() || out_fd == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  *out_fd = -1;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  VkDeviceSize total_sz = 0U;
+  std::uint32_t mem_type = UINT32_MAX;
+  {
+    std::lock_guard lock(mutex_);
+    if (alloc.slab_index >= slabs_.size() || !slabs_[alloc.slab_index].alive ||
+        !slabs_[alloc.slab_index].exportable_fd) {
+      return MF_BACKEND_UNSUPPORTED;
+    }
+    mem = slabs_[alloc.slab_index].memory;
+    total_sz = slabs_[alloc.slab_index].total_size;
+    mem_type = slabs_[alloc.slab_index].memory_type_index;
+  }
+
+  VkMemoryGetFdInfoKHR get_info{};
+  get_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+  get_info.memory = mem;
+  get_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+  int fd = -1;
+  if (device_.ddisp().get_memory_fd_khr(device_.handle(), &get_info, &fd) != VK_SUCCESS ||
+      fd < 0) {
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+  *out_fd = fd;
+  if (out_alloc_size != nullptr) {
+    *out_alloc_size = static_cast<std::uint64_t>(total_sz);
+  }
+  if (out_mem_type != nullptr) {
+    *out_mem_type = mem_type;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniMemoryPool::import_memory_fd(int fd, std::uint64_t byte_count,
+                                                     std::uint64_t alloc_size,
+                                                     std::uint32_t preferred_mem_type,
+                                                     UniAllocation& out_alloc) noexcept {
+  out_alloc = {};
+  if (!device_.uses_ext_memory_fd()) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (fd < 0 || byte_count == 0ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const int dup_fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+
+  const VkDeviceSize buf_size = align_up_u64(static_cast<VkDeviceSize>(byte_count), 4096U);
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+
+  VkExternalMemoryBufferCreateInfo ext_buf{};
+  ext_buf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  ext_buf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+  std::array<std::uint32_t, 2> queue_families{};
+  VkBufferCreateInfo b_info{};
+  b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  b_info.pNext = &ext_buf;
+  b_info.size = buf_size;
+  b_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  if (device_.has_dedicated_transfer_queue()) {
+    queue_families[0] = device_.info().compute_family_index;
+    queue_families[1] = device_.info().transfer_family_index;
+    b_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    b_info.queueFamilyIndexCount = 2U;
+    b_info.pQueueFamilyIndices = queue_families.data();
+  } else {
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
+
+  VkBuffer buffer = VK_NULL_HANDLE;
+  if (d.create_buffer(dev, &b_info, nullptr, &buffer) != VK_SUCCESS) {
+    (void)::close(dup_fd);
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+
+  VkMemoryRequirements req{};
+  d.get_buffer_memory_requirements(dev, buffer, &req);
+  const auto& props = device_.info().memory_properties;
+  std::uint32_t mem_type = UINT32_MAX;
+  VkMemoryPropertyFlags mem_flags = 0U;
+  if (preferred_mem_type < props.memoryTypeCount &&
+      (req.memoryTypeBits & (UINT32_C(1) << preferred_mem_type)) != 0U) {
+    mem_type = preferred_mem_type;
+    mem_flags = props.memoryTypes[mem_type].propertyFlags;
+  } else {
+    mem_type = resolve_mem_type(req.memoryTypeBits, MemoryTier::HostCached, &mem_flags);
+    if (mem_type == UINT32_MAX) {
+      mem_type = resolve_mem_type(req.memoryTypeBits, MemoryTier::RebarUnified, &mem_flags);
+    }
+  }
+  if (mem_type == UINT32_MAX) {
+    d.destroy_buffer(dev, buffer, nullptr);
+    (void)::close(dup_fd);
+    return MF_BACKEND_UNSUPPORTED;
+  }
+
+  const VkDeviceSize final_alloc_size =
+      alloc_size > static_cast<std::uint64_t>(req.size) ? static_cast<VkDeviceSize>(alloc_size)
+                                                        : req.size;
+
+  VkImportMemoryFdInfoKHR import_info{};
+  import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+  import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+  import_info.fd = dup_fd;
+
+  VkMemoryDedicatedAllocateInfo dedicated_info{};
+  dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+  dedicated_info.pNext = &import_info;
+  dedicated_info.buffer = buffer;
+
+  VkMemoryAllocateFlagsInfo flags_info{};
+  flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+  flags_info.pNext = &dedicated_info;
+  flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+  VkMemoryAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  alloc_info.pNext = &flags_info;
+  alloc_info.allocationSize = final_alloc_size;
+  alloc_info.memoryTypeIndex = mem_type;
+
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  if (d.allocate_memory(dev, &alloc_info, nullptr, &memory) != VK_SUCCESS) {
+    d.destroy_buffer(dev, buffer, nullptr);
+    (void)::close(dup_fd);
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+  // On success, Vulkan takes ownership of dup_fd; do not close it.
+  if (d.bind_buffer_memory(dev, buffer, memory, 0U) != VK_SUCCESS) {
+    d.free_memory(dev, memory, nullptr);
+    d.destroy_buffer(dev, buffer, nullptr);
+    return MF_BACKEND_OUT_OF_MEMORY;
+  }
+
+  void* mapped_ptr = nullptr;
+  if ((mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0U) {
+    if (d.map_memory(dev, memory, 0U, final_alloc_size, 0U, &mapped_ptr) != VK_SUCCESS) {
+      d.free_memory(dev, memory, nullptr);
+      d.destroy_buffer(dev, buffer, nullptr);
+      return MF_BACKEND_OUT_OF_MEMORY;
+    }
+  }
+
+  VkBufferDeviceAddressInfo bda_info{};
+  bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+  bda_info.buffer = buffer;
+  const std::uint64_t bda = d.get_buffer_device_address(dev, &bda_info);
+
+  MemorySlab slab{};
+  slab.buffer = buffer;
+  slab.memory = memory;
+  slab.total_size = final_alloc_size;
+  slab.base_bda = bda;
+  slab.mapped = static_cast<std::uint8_t*>(mapped_ptr);
+  slab.tier = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0U ? MemoryTier::HostCached
+                                                                     : MemoryTier::RebarUnified;
+  slab.is_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0U;
+  slab.is_host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0U;
+  slab.dedicated = true;
+  slab.exportable_fd = false;
+  slab.memory_type_index = mem_type;
+  slab.alive = true;
+
+  std::lock_guard lock(mutex_);
+  std::uint32_t slab_idx = UINT32_MAX;
+  for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(slabs_.size()); ++i) {
+    if (!slabs_[i].alive) {
+      slabs_[i] = std::move(slab);
+      slab_idx = i;
+      break;
+    }
+  }
+  if (slab_idx == UINT32_MAX) {
+    slab_idx = static_cast<std::uint32_t>(slabs_.size());
+    slabs_.push_back(std::move(slab));
+  }
+
+  out_alloc.slab_index = slab_idx;
+  out_alloc.buffer = buffer;
+  out_alloc.offset = 0U;
+  out_alloc.requested_size = static_cast<VkDeviceSize>(byte_count);
+  out_alloc.aligned_size = final_alloc_size;
+  out_alloc.bda = bda;
+  out_alloc.mapped = slabs_[slab_idx].mapped;
+  out_alloc.tier = slabs_[slab_idx].tier;
+  out_alloc.is_coherent = slabs_[slab_idx].is_coherent;
+  out_alloc.is_host_cached = slabs_[slab_idx].is_host_cached;
+  out_alloc.dedicated_slab = true;
+  device_.active_memory_bytes.fetch_add(final_alloc_size, std::memory_order_relaxed);
   return MF_BACKEND_SUCCESS;
 }
 
@@ -632,11 +1001,20 @@ mf_backend_status_v1 UniMemoryPool::ensure_staging_ring(VkDeviceSize min_slot_by
   staging_ring_ = {};
 
   const VkDeviceSize total_sz = slot_sz * kStagingRingSlots;
+  std::array<std::uint32_t, 2> queue_families{};
   VkBufferCreateInfo b_info{};
   b_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   b_info.size = total_sz;
   b_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (device_.has_dedicated_transfer_queue()) {
+    queue_families[0] = device_.info().compute_family_index;
+    queue_families[1] = device_.info().transfer_family_index;
+    b_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    b_info.queueFamilyIndexCount = 2U;
+    b_info.pQueueFamilyIndices = queue_families.data();
+  } else {
+    b_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  }
 
   VkBuffer buf = VK_NULL_HANDLE;
   if (d.create_buffer(dev, &b_info, nullptr, &buf) != VK_SUCCESS) {

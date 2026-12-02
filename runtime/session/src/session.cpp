@@ -1,7 +1,48 @@
 #include "metaflux/runtime/session.hpp"
+#include <array>
 #include <atomic>
+#include <utility>
 #include <vector>
 namespace metaflux::runtime {
+DeviceBuffer::DeviceBuffer(std::shared_ptr<Provider> provider,
+                           backend::DeviceBufferInfo info) noexcept
+    : provider_(std::move(provider)), info_(info) {}
+DeviceBuffer::~DeviceBuffer() { reset(); }
+DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
+    : provider_(std::move(other.provider_)), info_(other.info_) {
+  other.info_ = {};
+}
+DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
+  if (this != &other) {
+    reset();
+    provider_ = std::move(other.provider_);
+    info_ = other.info_;
+    other.info_ = {};
+  }
+  return *this;
+}
+void DeviceBuffer::reset() noexcept {
+  if (provider_ && info_.handle != 0U)
+    provider_->free_device_buffer(info_.handle);
+  provider_.reset();
+  info_ = {};
+}
+mf_shared_status_v1 DeviceBuffer::upload(const void* src_host, std::uint64_t byte_count,
+                                         std::uint64_t dst_offset) {
+  if (!valid() || src_host == nullptr || byte_count == 0U || dst_offset > info_.byte_count ||
+      byte_count > info_.byte_count - dst_offset) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  return provider_->upload_device_buffer(info_.handle, dst_offset, src_host, byte_count);
+}
+mf_shared_status_v1 DeviceBuffer::download(void* dst_host, std::uint64_t byte_count,
+                                           std::uint64_t src_offset) const {
+  if (!valid() || dst_host == nullptr || byte_count == 0U || src_offset > info_.byte_count ||
+      byte_count > info_.byte_count - src_offset) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  return provider_->download_device_buffer(info_.handle, src_offset, dst_host, byte_count);
+}
 struct Kernel::State {
   struct Candidate {
     // Destroy prepared code/state before its provider owner.
@@ -33,6 +74,34 @@ Session::Session()
       }()) {}
 Session::Session(const ProviderRegistry& registry) : state_(std::make_unique<State>(registry)) {}
 Session::~Session() = default;
+DeviceBuffer Session::allocate_buffer(std::uint64_t byte_count, std::uint64_t alignment,
+                                      std::uint32_t memory_flags) {
+  if (byte_count == 0U)
+    return {};
+  for (const auto& entry : state_->providers.entries_) {
+    backend::DeviceBufferInfo info{};
+    if (entry.provider->allocate_device_buffer(byte_count, alignment, memory_flags, info) ==
+            MF_SHARED_SUCCESS &&
+        info.handle != 0U) {
+      return DeviceBuffer(entry.provider, info);
+    }
+  }
+  return {};
+}
+DeviceBuffer Session::allocate_buffer(const Kernel& target, std::uint64_t byte_count,
+                                      std::uint64_t alignment, std::uint32_t memory_flags) {
+  if (byte_count == 0U || target.state_->owner != state_->generation)
+    return {};
+  for (const auto& candidate : target.state_->candidates) {
+    backend::DeviceBufferInfo info{};
+    if (candidate.owner->allocate_device_buffer(byte_count, alignment, memory_flags, info) ==
+            MF_SHARED_SUCCESS &&
+        info.handle != 0U) {
+      return DeviceBuffer(candidate.owner, info);
+    }
+  }
+  return {};
+}
 std::unique_ptr<Kernel> Session::prepare(const compiler::Kernel& input, std::uint32_t operation,
                                          CpuKernel cpu) {
   auto module = std::unique_ptr<Kernel>(new Kernel);
@@ -52,23 +121,57 @@ std::unique_ptr<Kernel> Session::prepare(const compiler::Kernel& input, std::uin
 }
 LaunchResult Session::launch(Kernel& module, std::span<const backend::Argument> arguments,
                              backend::LaunchDimensions dimensions, std::stop_token cancellation) {
+  return launch_impl(module, arguments, dimensions, cancellation, backend::LaunchMode::Synchronous);
+}
+LaunchResult Session::launch_async(Kernel& module, std::span<const backend::Argument> arguments,
+                                   backend::LaunchDimensions dimensions,
+                                   std::stop_token cancellation, backend::LaunchMode mode) {
+  return launch_impl(module, arguments, dimensions, cancellation, mode);
+}
+mf_shared_status_v1 Session::synchronize() {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto status = entry.provider->synchronize_provider();
+    if (status != MF_SHARED_SUCCESS)
+      return status;
+  }
+  return MF_SHARED_SUCCESS;
+}
+LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argument> arguments,
+                                  backend::LaunchDimensions dimensions,
+                                  std::stop_token cancellation, backend::LaunchMode mode) {
   LaunchResult result;
   if (module.state_->owner != state_->generation || cancellation.stop_requested()) {
     result.status = MF_SHARED_STALE_HANDLE;
     return result;
   }
-  // Normalize once. Scalar slots are allocated up front so all borrowed views
-  // remain stable through submit, completion wait and copy-back.
-  std::vector<std::uint64_t> scalars(arguments.size());
-  std::vector<mf_buffer_view_v1> views;
-  views.reserve(arguments.size());
+  // Normalize once on the stack for <= 16 arguments (zero heap allocation on hot path).
+  constexpr std::size_t kStackArgs = 16U;
+  std::array<std::uint64_t, kStackArgs> stack_scalars{};
+  std::array<mf_buffer_view_v1, kStackArgs> stack_views{};
+  std::vector<std::uint64_t> heap_scalars;
+  std::vector<mf_buffer_view_v1> heap_views;
+  std::uint64_t* scalars = stack_scalars.data();
+  mf_buffer_view_v1* views = stack_views.data();
+  const std::size_t arg_count = arguments.size();
+  if (arg_count > kStackArgs) {
+    heap_scalars.resize(arg_count, 0U);
+    heap_views.resize(arg_count);
+    scalars = heap_scalars.data();
+    views = heap_views.data();
+  }
+
   std::uint32_t count = 0;
   bool native_compatible = true;
-  for (std::size_t i = 0; i < arguments.size(); ++i) {
+  bool has_device_buffers = false;
+  for (std::size_t i = 0; i < arg_count; ++i) {
     const auto& argument = arguments[i];
     if (const auto* buffer = std::get_if<backend::BufferArgument>(&argument)) {
-      views.push_back({reinterpret_cast<std::byte*>(buffer->words.data()),
-                       buffer->words.size_bytes(), buffer->writable, 0});
+      views[i] = {reinterpret_cast<std::byte*>(buffer->words.data()), buffer->words.size_bytes(),
+                  buffer->writable, 0};
+    } else if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&argument)) {
+      has_device_buffers = true;
+      native_compatible = false;
+      views[i] = {nullptr, 0U, dev_buf->writable, 0};
     } else {
       std::size_t bytes = sizeof(std::uint32_t);
       if (const auto* integer = std::get_if<std::uint32_t>(&argument))
@@ -80,11 +183,18 @@ LaunchResult Session::launch(Kernel& module, std::span<const backend::Argument> 
         bytes = sizeof(std::uint64_t);
         native_compatible = false;
       }
-      views.push_back({reinterpret_cast<std::byte*>(&scalars[i]), bytes, false, 0});
+      views[i] = {reinterpret_cast<std::byte*>(&scalars[i]), bytes, false, 0};
     }
   }
 
-  const LaunchRequest request{arguments, views, dimensions, cancellation, count, native_compatible};
+  const LaunchRequest request{arguments,
+                              std::span<const mf_buffer_view_v1>(views, arg_count),
+                              dimensions,
+                              cancellation,
+                              count,
+                              native_compatible,
+                              mode,
+                              has_device_buffers};
   for (auto& candidate : module.state_->candidates) {
     if (candidate.call->supports(request))
       return candidate.call->launch(request);

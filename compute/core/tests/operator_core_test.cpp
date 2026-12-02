@@ -7,6 +7,7 @@
 #include "metaflux/operators/speculative_verifier.hpp"
 #include "metaflux/operators/sub_byte_quant.hpp"
 #include "metaflux/operators/direct_to_kv.hpp"
+#include "metaflux/operators/kv_block_allocator.hpp"
 #include "metaflux/operators/power_steering.hpp"
 #include "metaflux/contracts/operator/power_steering.h"
 #include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
@@ -744,12 +745,177 @@ void test_power_steering_coordinator() {
   std::cout << "[PASS] test_power_steering_coordinator (APU SoC Power Shifting & C6 Clocks)\n";
 }
 
+void test_hw_cost_model() {
+  const mf_hw_desc_t apu = TilingPlanner::default_rdna3_hw(12U);
+  assert(apu.cu_count == 12U && apu.subgroup_size == 32U && apu.l2_size_bytes == 2U * 1024U * 1024U);
+
+  mf_backend_vulkan_uni_device_caps_v1 nv_caps{};
+  nv_caps.vendor_id = 0x10DEU;
+  nv_caps.device_type = 2U; /* DISCRETE_GPU */
+  nv_caps.preferred_subgroup_size = 32U;
+  nv_caps.max_shared_memory_bytes = 98304U;
+  nv_caps.coopmat_m = 16U;
+  nv_caps.coopmat_n = 16U;
+  nv_caps.coopmat_k = 16U;
+  nv_caps.capability_flags = MF_VULKAN_UNI_CAP_COOPMAT_FP16;
+  const mf_hw_desc_t nv_hw = mf_hw_desc_from_vulkan_caps(&nv_caps, 0U);
+  assert(nv_hw.cu_count >= 48U && nv_hw.dram_bw_gbps >= 500U && nv_hw.has_coopmat_fp16 == 1U);
+
+  const mf_gemm_tile_candidate_t w4_tiles[] = {
+      {16U, 64U, 32U, 2U, 0U, 128U, 15616U, 8U, 0U},
+      {16U, 128U, 32U, 1U, 0U, 128U, 12416U, 8U, 1U},
+      {32U, 64U, 32U, 1U, 0U, 128U, 11520U, 8U, 2U},
+      {32U, 128U, 32U, 1U, 4U, 128U, 14592U, 8U, 3U},
+      {64U, 64U, 32U, 1U, 0U, 128U, 11264U, 8U, 4U},
+      {64U, 128U, 32U, 1U, 4U, 128U, 15872U, 8U, 5U},
+  };
+
+  // Small M=12 should prefer BM=16 over padded BM=64.
+  const auto p_m12 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 12U, 3584U, 3584U,
+                                                     32U, w4_tiles, 1U);
+  assert(p_m12.valid == 1U && p_m12.tile_m == 16U);
+
+  // Medium M=24 should prefer BM=32 (zero waste vs 2x BM=16 or padded BM=64).
+  const auto p_m24 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 24U, 3584U, 3584U,
+                                                     32U, w4_tiles, 1U);
+  assert(p_m24.valid == 1U && p_m24.tile_m <= 32U);
+
+  // Large prefill M=256, N=18944, K=3584 should pick BM=64, BN=128, split_k=1.
+  const auto p_prefill = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 256U, 18944U,
+                                                         3584U, 32U, w4_tiles, 1U);
+  assert(p_prefill.valid == 1U && p_prefill.tile_m == 64U && p_prefill.tile_n == 128U &&
+         p_prefill.split_k == 1U);
+
+  // Narrow-N deep-K M=16, N=512, K=3584 should use split_k > 1 to saturate 12 CUs.
+  const auto p_narrow = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 16U, 512U, 3584U,
+                                                        32U, w4_tiles, 1U);
+  assert(p_narrow.valid == 1U && p_narrow.split_k > 1U);
+
+  // TLS cache determinism check.
+  const auto p_narrow_cached = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 16U, 512U,
+                                                               3584U, 32U, w4_tiles, 1U);
+  assert(p_narrow_cached.tile_m == p_narrow.tile_m && p_narrow_cached.tile_n == p_narrow.tile_n &&
+         p_narrow_cached.split_k == p_narrow.split_k &&
+         p_narrow_cached.total_cost_ns == p_narrow.total_cost_ns);
+
+  // Batch-invariant mode strictly forces split_k == 1 on BOTH GEMM and GEMV.
+  mf_hw_desc_t bi_hw = apu;
+  bi_hw.batch_invariant = 1U;
+  const auto p_bi = TilingPlanner::select_gemm_plan(bi_hw, MF_GEMM_KIND_W4A16, 16U, 512U, 3584U,
+                                                    32U, w4_tiles, 1U);
+  assert(p_bi.valid == 1U && p_bi.split_k == 1U);
+  assert(TilingPlanner::select_gemv_split_k(bi_hw, 1U, 512U, 3584U) == 1U);
+  assert(TilingPlanner::select_gemv_split_k(apu, 1U, 512U, 3584U) >= 4U);
+  assert(TilingPlanner::select_gemv_split_k(apu, 1U, 152064U, 3584U) == 1U);
+
+  std::cout << "[PASS] test_hw_cost_model (HWDesc Roofline Tile & Split-K Planner)\n";
+}
+
+void test_kv_block_allocator_and_nextgen_contracts() {
+  // 1. Verify next-gen operator contracts (FP4_E2M1, UE8M0, Grouped GEMM, MLA)
+  static_assert(MF_OPERATOR_DTYPE_FP4_E2M1 == 15);
+  static_assert(MF_OPERATOR_DTYPE_UE8M0 == 16);
+  static_assert(MF_GEMM_QUANT_FP8_E4M3_GROUP32 == 6);
+  static_assert(MF_GEMM_QUANT_FP8_E5M2_GROUP32 == 7);
+  static_assert(MF_GEMM_QUANT_MXFP4_UE8M0_GROUP32 == 8);
+  mf_grouped_gemm_descriptor_t gg{};
+  gg.num_experts = 8U;
+  gg.a_dtype = MF_OPERATOR_DTYPE_F16;
+  gg.b_dtype = MF_OPERATOR_DTYPE_FP4_E2M1;
+  gg.quant_flags = MF_GEMM_QUANT_MXFP4_UE8M0_GROUP32;
+  assert(gg.num_experts == 8U && gg.b_dtype == MF_OPERATOR_DTYPE_FP4_E2M1);
+  mf_mla_attention_descriptor_t mla{};
+  mla.kv_lora_rank = 512U;
+  mla.qk_rope_head_dim = 64U;
+  assert(mla.kv_lora_rank == 512U && mla.qk_rope_head_dim == 64U);
+
+  // 2. BuddyBlockAllocator contiguous-preference sequential allocation
+  BuddyBlockAllocator alloc(64U, 16U);
+  assert(alloc.stats().largest_free_order == 6U); // 2^6 == 64
+  std::vector<std::uint32_t> seq;
+  std::optional<std::uint32_t> last;
+  for (std::uint32_t i = 0U; i < 16U; ++i) {
+    auto b = alloc.allocate_next(last);
+    assert(b.has_value());
+    if (last.has_value()) {
+      assert(*b == *last + 1U); // 100% physically contiguous!
+    }
+    seq.push_back(*b);
+    last = b;
+  }
+  assert(alloc.stats().contiguous_alloc_hits == 15U);
+  assert(alloc.stats().allocated_blocks == 16U && alloc.stats().free_blocks == 48U);
+
+  // 3. Prefix COW refcounting + LRU prefix cache reuse + automatic eviction on pressure
+  assert(alloc.register_prefix(0xABCD0001ULL, seq[0]));
+  assert(alloc.register_prefix(0xABCD0002ULL, seq[1]));
+  auto hit = alloc.acquire_prefix(0xABCD0001ULL);
+  assert(hit.has_value() && *hit == seq[0] && alloc.is_shared(seq[0]) && alloc.ref_count(seq[0]) == 2U);
+  // Release first user -> still refcount 1
+  alloc.release(seq[0], true);
+  assert(alloc.ref_count(seq[0]) == 1U && !alloc.is_shared(seq[0]));
+  // Release second user with keep_cached_prefix=true -> moves into evictable prefix cache
+  alloc.release(seq[0], true);
+  assert(alloc.ref_count(seq[0]) == 0U && alloc.stats().cached_prefix_blocks == 1U);
+  // Re-acquire from prefix cache -> instant zero-copy hit!
+  auto cache_hit = alloc.acquire_prefix(0xABCD0001ULL);
+  assert(cache_hit.has_value() && *cache_hit == seq[0] && alloc.stats().cached_prefix_blocks == 0U);
+  assert(alloc.stats().prefix_cache_hits == 2U);
+
+  // Release everything except seq[0] kept in cache, then release all and verify full O(log N) coalescing!
+  alloc.release(seq[0], true);
+  alloc.release(seq[1], true);
+  for (std::uint32_t i = 2U; i < 16U; ++i) {
+    alloc.release(seq[i], false);
+  }
+  assert(alloc.stats().cached_prefix_blocks == 2U && alloc.stats().allocated_blocks == 0U);
+
+  // Requesting a 64-block contiguous allocation must auto-evict the 2 cached prefixes and coalesce to order 6!
+  auto full = alloc.allocate_contiguous(64U);
+  assert(full.size() == 64U && alloc.stats().prefix_evictions == 2U);
+  for (std::uint32_t i = 0U; i < 64U; ++i) {
+    assert(full[i] == i);
+  }
+  assert(!alloc.allocate_next().has_value()); // pool exhausted cleanly
+
+  // Free in shuffled order -> must coalesce 100% back to a single order-6 block!
+  for (std::uint32_t i = 0U; i < 64U; i += 2U) {
+    alloc.release(full[i]);
+  }
+  for (std::uint32_t i = 1U; i < 64U; i += 2U) {
+    alloc.release(full[i]);
+  }
+  const auto st = alloc.stats();
+  assert(st.free_blocks == 64U && st.allocated_blocks == 0U && st.largest_free_order == 6U);
+
+  // 4. Contiguous non-power-of-two allocation (e.g. 5 blocks) returns tail 3 blocks immediately
+  auto run5 = alloc.allocate_contiguous(5U);
+  assert(run5.size() == 5U && alloc.stats().allocated_blocks == 5U && alloc.stats().free_blocks == 59U);
+  alloc.release_batch(run5);
+  assert(alloc.stats().free_blocks == 64U && alloc.stats().largest_free_order == 6U);
+
+  // 5. StateKvSlotAllocator (hybrid SWA/SSM recurrent state pool)
+  StateKvSlotAllocator swa(4U);
+  auto s0 = swa.allocate_slot(1001ULL, 128U);
+  assert(s0.has_value() && swa.active_slots() == 1U);
+  assert(swa.advance_tokens(*s0, 100U));
+  assert(swa.inspect(*s0)->valid_tokens == 100U && swa.inspect(*s0)->ring_write_pos == 100U);
+  assert(swa.advance_tokens(*s0, 50U));
+  assert(swa.inspect(*s0)->valid_tokens == 128U && swa.inspect(*s0)->ring_write_pos == 22U);
+  swa.free_slot(*s0);
+  assert(swa.active_slots() == 0U && swa.inspect(*s0) == nullptr);
+
+  std::cout << "[PASS] test_kv_block_allocator_and_nextgen_contracts (Buddy COW + Coalescing + SWA Pool)\n";
+}
+
 int main() {
   test_tiling_planner();
   test_slc_bypass_and_2_5d_tiling();
   test_sub_byte_quant();
   test_direct_to_kv_pipeline();
   test_power_steering_coordinator();
+  test_hw_cost_model();
+  test_kv_block_allocator_and_nextgen_contracts();
   test_persistent_scheduler();
   test_cluster_wgp_scheduling();
   test_flash_decoding();

@@ -13,6 +13,9 @@
 //   - Supports fused F32->F16 activation read (pc.is_w4 bit 1 = a_is_f32), eliminating cast_f32_to_f16!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+// SPEC_FLAGS == 255u: read runtime pc.is_w4; otherwise specialize bit0=is_w4, bit1=a_f32.
+layout(constant_id = 0) const uint SPEC_FLAGS = 255u;
+
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
   float16_t data[];
 };
@@ -69,8 +72,9 @@ void main() {
   const uint g_begin = (groups * part) / pc.split_k;
   const uint g_end = (groups * (part + 1u)) / pc.split_k;
 
-  const bool is_w4 = (pc.is_w4 & 1u) != 0u;
-  const bool a_f32 = (pc.is_w4 & 2u) != 0u;
+  const uint eff_flags = (SPEC_FLAGS == 255u) ? pc.is_w4 : SPEC_FLAGS;
+  const bool is_w4 = (eff_flags & 1u) != 0u;
+  const bool a_f32 = (eff_flags & 2u) != 0u;
   F16Buf A16 = F16Buf(pc.a_addr);
   F32Buf A32 = F32Buf(pc.a_addr);
   Uvec4Buf B4 = Uvec4Buf(pc.b_addr);

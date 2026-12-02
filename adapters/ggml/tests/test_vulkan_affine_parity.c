@@ -150,6 +150,71 @@ int main(int argc, char **argv) {
     ok = check_affine(backend, buft, module, GGML_TYPE_Q6_K, 64, 256, 512) && ok;
     ok = check_affine(backend, buft, module, GGML_TYPE_Q4_K, 64, 256, 512) && ok;
 
+    /* Verify dynamic affine weight cache holds >16 simultaneous live weights (no static cache[16] ceiling). */
+    {
+        enum { kSimWeights = 24 };
+        struct ggml_context * ctxs[kSimWeights];
+        ggml_backend_buffer_t bufs[kSimWeights];
+        memset(ctxs, 0, sizeof(ctxs));
+        memset(bufs, 0, sizeof(bufs));
+        bool dyn_ok = true;
+        const int m = 1, n = 128, k = 256;
+        float row[256];
+        float deq[128 * 256];
+        for (int wi = 0; wi < kSimWeights && dyn_ok; ++wi) {
+            struct ggml_init_params p = {
+                .mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2,
+                .no_alloc = true,
+            };
+            ctxs[wi] = ggml_init(p);
+            struct ggml_tensor * w = ggml_new_tensor_2d(ctxs[wi], GGML_TYPE_Q4_K, k, n);
+            char wname[64];
+            snprintf(wname, sizeof(wname), "blk.0.sim_%d.weight", wi);
+            ggml_set_name(w, wname);
+            struct ggml_tensor * a = ggml_new_tensor_2d(ctxs[wi], GGML_TYPE_F32, k, m);
+            struct ggml_tensor * o = ggml_mul_mat(ctxs[wi], w, a);
+            struct ggml_cgraph * g = ggml_new_graph(ctxs[wi]);
+            ggml_build_forward_expand(g, o);
+            bufs[wi] = ggml_backend_alloc_ctx_tensors_from_buft(ctxs[wi], buft);
+            if (!bufs[wi] || !ggml_backend_supports_op(backend, o)) {
+                dyn_ok = false;
+                break;
+            }
+            for (int c = 0; c < n; ++c) {
+                for (int i = 0; i < k; ++i) {
+                    row[i] = 0.4f * sinf((float) (i + wi * 7) * 0.13f + (float) c * 0.19f);
+                }
+                void * dst = (char *) w->data + (size_t) c * w->nb[1];
+                quantize_row_q4_K_ref(row, dst, k);
+                dequantize_row_q4_K(dst, deq + (size_t) c * (size_t) k, k);
+            }
+            for (int i = 0; i < k; ++i) {
+                ((float *) a->data)[i] = 0.25f * cosf((float) (i + wi) * 0.11f);
+            }
+            if (ggml_backend_graph_compute(backend, g) != GGML_STATUS_SUCCESS) {
+                dyn_ok = false;
+                break;
+            }
+            for (int c = 0; c < n; ++c) {
+                double want = 0.0;
+                for (int i = 0; i < k; ++i) {
+                    want += (double) ((float *) a->data)[i] * (double) deq[(size_t) c * (size_t) k + (size_t) i];
+                }
+                double got = (double) ((float *) o->data)[c];
+                if (!isfinite(got) || fabs(got - want) / fmax(1.0, fabs(want)) > 1e-4) {
+                    dyn_ok = false;
+                    break;
+                }
+            }
+        }
+        printf("{\"case\":\"dynamic-affine-24-simultaneous\",\"passed\":%s}\n", dyn_ok ? "true" : "false");
+        for (int wi = 0; wi < kSimWeights; ++wi) {
+            if (bufs[wi]) ggml_backend_buffer_free(bufs[wi]);
+            if (ctxs[wi]) ggml_free(ctxs[wi]);
+        }
+        ok = ok && dyn_ok;
+    }
+
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

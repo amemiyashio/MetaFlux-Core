@@ -1,0 +1,217 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// DeepInfer-style Batch-Invariant uint32 Fixed-Point 2-Level CDF + Philox4x32-10 Sampler:
+//   - 1 workgroup (256 threads) per batch row: 100% batch-size & row-permutation invariant.
+//   - Exact uint64 2-level integer CDF (zero FP associativity drift, overflow-proof).
+//   - Philox4x32-10 PRNG keyed by per-row (seed, pos * 3 + stream_kind) with unbiased randint.
+// Grid: (1, rows, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32In {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_tokens_addr;
+  uint64_t out_logprobs_addr; // optional (0 = disabled)
+  uint64_t probs_addr;        // [rows, vocab] f32 probabilities
+  uint64_t seeds_addr;        // [rows] u64 per-row PRNG seed
+  uint64_t positions_addr;    // [rows] u32 per-row logical token position
+  uint64_t probs_stride;      // row stride in bytes
+  uint vocab;
+  uint rows;
+  uint stream_kind; // 0 = target, 1 = draft
+  uint pad;
+} pc;
+
+const uint kMaxChunks = 1024u;
+shared uint64_t lds_chunk_cdf[kMaxChunks];
+shared uint64_t lds_scan[256];
+shared uint64_t lds_u64_bcast[2];
+shared uint lds_u32_bcast[2];
+
+uint prob_to_fixed_u32(float p) {
+  if (!(p > 0.0)) {
+    return 0u;
+  }
+  if (p >= 1.0) {
+    return 0x7FFFFFFFu;
+  }
+  return uint(p * 2147483648.0);
+}
+
+uvec4 philox4x32_10(uint64_t seed, uint64_t seq, uint ctr_hi, uint domain) {
+  uint k0 = uint(seed & 0xFFFFFFFFul);
+  uint k1 = uint(seed >> 32ul);
+  uint c0 = uint(seq & 0xFFFFFFFFul);
+  uint c1 = uint(seq >> 32ul);
+  uint c2 = ctr_hi;
+  uint c3 = domain;
+  const uint M0 = 0xD2511F53u;
+  const uint M1 = 0xCD9E8D57u;
+  const uint W0 = 0x9E3779B9u;
+  const uint W1 = 0xBB67AE85u;
+  for (uint r = 0u; r < 10u; ++r) {
+    uint hi0, lo0, hi1, lo1;
+    umulExtended(M0, c0, hi0, lo0);
+    umulExtended(M1, c2, hi1, lo1);
+    const uint n0 = hi1 ^ c1 ^ k0;
+    const uint n1 = lo1;
+    const uint n2 = hi0 ^ c3 ^ k1;
+    const uint n3 = lo0;
+    c0 = n0;
+    c1 = n1;
+    c2 = n2;
+    c3 = n3;
+    k0 += W0;
+    k1 += W1;
+  }
+  return uvec4(c0, c1, c2, c3);
+}
+
+uint64_t philox_randint_u64(uint64_t seed, uint64_t seq, uint domain, uint64_t limit) {
+  if (limit <= 1ul) {
+    return 0ul;
+  }
+  const uint64_t cutoff = (0xFFFFFFFFFFFFFFFFul / limit) * limit;
+  for (uint ctr = 0u; ctr < 64u; ++ctr) {
+    const uvec4 v = philox4x32_10(seed, seq, ctr, domain);
+    const uint64_t u0 = (uint64_t(v.y) << 32ul) | uint64_t(v.x);
+    if (u0 < cutoff) {
+      return u0 % limit;
+    }
+    const uint64_t u1 = (uint64_t(v.w) << 32ul) | uint64_t(v.z);
+    if (u1 < cutoff) {
+      return u1 % limit;
+    }
+  }
+  const uvec4 v = philox4x32_10(seed, seq, 64u, domain);
+  return ((uint64_t(v.y) << 32ul) | uint64_t(v.x)) % limit;
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || pc.vocab == 0u) {
+    return;
+  }
+
+  F32In P = F32In(pc.probs_addr + uint64_t(row) * pc.probs_stride);
+  // Up to 1024 chunks; for vocab <= 262,144 each chunk is exactly 256 contiguous tokens.
+  const uint elems_per_lane = (pc.vocab + (256u * kMaxChunks) - 1u) / (256u * kMaxChunks);
+  const uint chunk_elems = 256u * elems_per_lane;
+  const uint num_chunks = (pc.vocab + chunk_elems - 1u) / chunk_elems;
+
+  // Pass 1: Coalesced fixed-point sum per chunk.
+  for (uint c = 0u; c < num_chunks; ++c) {
+    const uint c_base = c * chunk_elems;
+    uint64_t acc = 0ul;
+    for (uint e = 0u; e < elems_per_lane; ++e) {
+      const uint idx = c_base + e * 256u + lid;
+      if (idx < pc.vocab) {
+        acc += uint64_t(prob_to_fixed_u32(P.data[idx]));
+      }
+    }
+    lds_scan[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+      if (lid < s) {
+        lds_scan[lid] += lds_scan[lid + s];
+      }
+      barrier();
+    }
+    if (lid == 0u) {
+      lds_chunk_cdf[c] = lds_scan[0];
+    }
+    barrier();
+  }
+
+  // Exact inclusive prefix sum over chunk totals + Philox draw + binary search winning chunk.
+  if (lid == 0u) {
+    uint64_t total = 0ul;
+    for (uint c = 0u; c < num_chunks; ++c) {
+      total += lds_chunk_cdf[c];
+      lds_chunk_cdf[c] = total;
+    }
+    if (total == 0ul) {
+      lds_u32_bcast[0] = 0xFFFFFFFFu;
+      lds_u64_bcast[0] = 0ul;
+    } else {
+      const uint64_t seed = U64In(pc.seeds_addr).data[row];
+      const uint pos = U32In(pc.positions_addr).data[row];
+      const uint64_t seq = uint64_t(pos) * 3ul + uint64_t(pc.stream_kind);
+      const uint64_t u = philox_randint_u64(seed, seq, 0u, total);
+      uint lo = 0u;
+      uint hi = num_chunks - 1u;
+      while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (lds_chunk_cdf[mid] > u) {
+          hi = mid;
+        } else {
+          lo = mid + 1u;
+        }
+      }
+      const uint64_t base_cdf = (lo > 0u) ? lds_chunk_cdf[lo - 1u] : 0ul;
+      lds_u32_bcast[0] = lo;
+      lds_u64_bcast[0] = u - base_cdf;
+    }
+  }
+  barrier();
+
+  const uint win_chunk = lds_u32_bcast[0];
+  if (win_chunk == 0xFFFFFFFFu) {
+    if (lid == 0u) {
+      I32Out(pc.out_tokens_addr).data[row] = 0;
+      if (pc.out_logprobs_addr != 0ul) {
+        F32Out(pc.out_logprobs_addr).data[row] = log(max(P.data[0], 0.0));
+      }
+    }
+    return;
+  }
+
+  // Pass 2: Exact intra-chunk scan over the winning chunk (256 lanes per sub-step).
+  uint64_t rem = lds_u64_bcast[0];
+  const uint win_base = win_chunk * chunk_elems;
+  for (uint e = 0u; e < elems_per_lane; ++e) {
+    const uint idx = win_base + e * 256u + lid;
+    const uint64_t w = (idx < pc.vocab) ? uint64_t(prob_to_fixed_u32(P.data[idx])) : 0ul;
+    lds_scan[lid] = w;
+    barrier();
+    // Exact Hillis-Steele inclusive scan across 256 lanes (uint64_t).
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+      const uint64_t add = (lid >= off) ? lds_scan[lid - off] : 0ul;
+      barrier();
+      lds_scan[lid] += add;
+      barrier();
+    }
+    const uint64_t step_total = lds_scan[255];
+    if (rem < step_total) {
+      const uint64_t cur = lds_scan[lid];
+      const uint64_t prev = (lid > 0u) ? lds_scan[lid - 1u] : 0ul;
+      if (idx < pc.vocab && rem >= prev && rem < cur) {
+        I32Out(pc.out_tokens_addr).data[row] = int(idx);
+        if (pc.out_logprobs_addr != 0ul) {
+          F32Out(pc.out_logprobs_addr).data[row] = log(P.data[idx]);
+        }
+      }
+      return;
+    }
+    rem -= step_total;
+    barrier();
+  }
+}

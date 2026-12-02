@@ -57,6 +57,13 @@ bool mf_compute_fill(const mf_compute_fill_request *);
 bool mf_compute_pad(const mf_compute_pad_request *);
 bool mf_compute_top_k(const mf_compute_top_k_request *);
 bool mf_compute_argsort(const mf_compute_argsort_request *);
+bool mf_compute_sample_fixed_f32(uint64_t out_tokens, uint64_t out_logprobs, uint64_t probs,
+                                 uint64_t seeds, uint64_t positions, uint64_t probs_stride,
+                                 uint32_t vocab, uint32_t rows, uint32_t stream_kind);
+bool mf_compute_rejection_sample_f32(uint64_t out_tokens, uint64_t out_accepted,
+                                     uint64_t target_probs, uint64_t draft_probs,
+                                     uint64_t draft_tokens, uint64_t seeds, uint64_t positions,
+                                     uint64_t probs_stride, uint32_t vocab, uint32_t rows);
 #ifdef __cplusplus
 }
 #endif

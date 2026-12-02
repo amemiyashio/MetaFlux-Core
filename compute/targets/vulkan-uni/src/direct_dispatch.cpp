@@ -1,6 +1,8 @@
 #include "metaflux/compute/vulkan_uni/direct_dispatch.h"
 
 #include "metaflux/backend/api.h"
+#include "metaflux/compute/hw_cost_model.h"
+#include "metaflux/compute/vulkan_uni/mfspv2_spec.hpp"
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/contracts/operator/attention.h"
 #include "metaflux/contracts/operator/compute.h"
@@ -38,21 +40,40 @@ enum ShaderId : std::uint32_t {
   SH_ROPE_NEOX_KV,
   SH_KV_SET_ROWS,
   SH_GET_ROWS,
-  SH_GEMM_W4A16_COOPMAT64,
+  SH_GEMM_W4A16_COOPMAT64_N128,
   SH_GEMM_W4A16_COOPMAT64_N64,
-  SH_GEMM_W4A16_COOPMAT16,
+  SH_GEMM_W4A16_COOPMAT32_N128,
+  SH_GEMM_W4A16_COOPMAT32_N64,
+  SH_GEMM_W4A16_COOPMAT16_N128,
   SH_GEMM_W4A16_COOPMAT16_N64,
   SH_FFN_W4A16_COOPMAT64_SWIGLU,
+  SH_FFN_W4A16_COOPMAT32_SWIGLU,
   SH_FFN_W4A16_COOPMAT16_SWIGLU,
-  SH_GEMV_W4A16_M1,
-  SH_GEMV_W4A16_ROWS,
+  SH_GEMV_W4A16_M1_W4_F16,
+  SH_GEMV_W4A16_M1_W4_F32,
+  SH_GEMV_W4A16_M1_W8_F16,
+  SH_GEMV_W4A16_M1_W8_F32,
+  SH_GEMV_W4A16_ROWS_W4,
+  SH_GEMV_W4A16_ROWS_W8,
   SH_SPLIT_K_REDUCE_F4,
   SH_SPLIT_K_REDUCE_SWIGLU,
   SH_SPLIT_K_REDUCE_RES_RMSNORM,
-  SH_GEMM_AFFINE_U4_COOPMAT,
-  SH_GEMM_AFFINE_I6B_COOPMAT,
-  SH_GEMV_AFFINE_M1,
-  SH_GEMV_AFFINE,
+  SH_GEMM_AFFINE_U4_COOPMAT64,
+  SH_GEMM_AFFINE_U4_COOPMAT32,
+  SH_GEMM_AFFINE_U4_COOPMAT16,
+  SH_GEMM_AFFINE_I6B_COOPMAT64,
+  SH_GEMM_AFFINE_I6B_COOPMAT32,
+  SH_GEMM_AFFINE_I6B_COOPMAT16,
+  SH_GEMV_AFFINE_M1_I8,
+  SH_GEMV_AFFINE_M1_U4_OFF,
+  SH_GEMV_AFFINE_M1_U4_NOOFF,
+  SH_GEMV_AFFINE_M1_I6,
+  SH_GEMV_AFFINE_M1_I6B,
+  SH_GEMV_AFFINE_ROWS_I8,
+  SH_GEMV_AFFINE_ROWS_U4_OFF,
+  SH_GEMV_AFFINE_ROWS_U4_NOOFF,
+  SH_GEMV_AFFINE_ROWS_I6,
+  SH_GEMV_AFFINE_ROWS_I6B,
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
@@ -63,48 +84,121 @@ enum ShaderId : std::uint32_t {
   SH_FILL_F32,
   SH_PAD_F32_2D,
   SH_GEMM_F32_SMALL,
+  SH_SAMPLE_FIXED_F32,
+  SH_REJECTION_SAMPLE_F32,
   SH_COUNT
 };
 
 struct ShaderSpec {
   const char* name;
+  const char* template_name;
   std::uint32_t push_bytes;
+  std::uint32_t spec_count;
+  std::array<metaflux::compute::vulkan_uni::SpecConstEntry, 4> spec_consts;
 };
 
+constexpr ShaderSpec make_shader_spec(const char* name, std::uint32_t push_bytes) noexcept {
+  return ShaderSpec{name, name, push_bytes, 0U, {}};
+}
+
+constexpr ShaderSpec
+make_spec_shader(const char* label, const char* tmpl, std::uint32_t push_bytes,
+                 std::uint32_t spec_count,
+                 std::array<metaflux::compute::vulkan_uni::SpecConstEntry, 4> specs) noexcept {
+  return ShaderSpec{label, tmpl, push_bytes, spec_count, specs};
+}
+
 constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
-    {"ggml_cast_f32_to_f16", 24U},
-    {"ggml_rmsnorm_f32", 60U},
-    {"ggml_elementwise_f32", 40U},
-    {"ggml_rope_table_f32", 40U},
-    {"ggml_rope_neox_f32", 40U},
-    {"ggml_rope_neox_kv", 64U},
-    {"ggml_kv_set_rows", 56U},
-    {"ggml_get_rows", 56U},
-    {"ggml_gemm_w4a16_coopmat64", 56U},
-    {"ggml_gemm_w4a16_coopmat64_n64", 56U},
-    {"ggml_gemm_w4a16_coopmat16", 56U},
-    {"ggml_gemm_w4a16_coopmat16_n64", 56U},
-    {"ggml_ffn_w4a16_coopmat64_swiglu", 64U},
-    {"ggml_ffn_w4a16_coopmat16_swiglu", 64U},
-    {"ggml_gemv_w4a16_m1", 60U},
-    {"ggml_gemv_w4a16_rows", 60U},
-    {"ggml_split_k_reduce_f4", 40U},
-    {"ggml_split_k_reduce_swiglu", 40U},
-    {"ggml_split_k_reduce_res_rmsnorm", 60U},
-    {"ggml_gemm_affine_u4_coopmat", 56U},
-    {"ggml_gemm_affine_i6b_coopmat", 56U},
-    {"ggml_gemv_affine_m1", 60U},
-    {"ggml_gemv_affine", 60U},
-    {"ggml_attn_mask_ranges_f16", 32U},
-    {"ggml_flash_attn_gqa128", 100U},
-    {"ggml_flash_attn_gqa128_coopmat", 100U},
-    {"ggml_flash_attn_generic", 96U},
-    {"ggml_top_k_f32", 88U},
-    {"ggml_argsort_f32", 48U},
-    {"ggml_argmax_f32", 32U},
-    {"ggml_fill_f32", 16U},
-    {"ggml_pad_f32_2d", 56U},
-    {"ggml_gemm_f32_small", 40U},
+    make_shader_spec("ggml_cast_f32_to_f16", 24U),
+    make_shader_spec("ggml_rmsnorm_f32", 60U),
+    make_shader_spec("ggml_elementwise_f32", 40U),
+    make_shader_spec("ggml_rope_table_f32", 40U),
+    make_shader_spec("ggml_rope_neox_f32", 40U),
+    make_shader_spec("ggml_rope_neox_kv", 64U),
+    make_shader_spec("ggml_kv_set_rows", 56U),
+    make_shader_spec("ggml_get_rows", 56U),
+    // W4A16 CoopMat: single SPIR-V template specialized over BM in {16,32,64} x BN in {64,128}.
+    make_spec_shader("ggml_gemm_w4a16_coopmat_64x128", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 64U}, {1U, 128U}, {2U, 1U}, {3U, 4U}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat_64x64", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 64U}, {1U, 64U}, {2U, 1U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat_32x128", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 32U}, {1U, 128U}, {2U, 1U}, {3U, 4U}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat_32x64", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 32U}, {1U, 64U}, {2U, 1U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat_16x128", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 16U}, {1U, 128U}, {2U, 1U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat_16x64", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 16U}, {1U, 64U}, {2U, 2U}, {3U, 0U}}}),
+    // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64}.
+    make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
+                     {{{0U, 64U}, {1U, 4U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
+                     {{{0U, 32U}, {1U, 4U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
+                     {{{0U, 16U}, {1U, 0U}, {}, {}}}),
+    // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
+    make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w4_f32", "ggml_gemv_w4a16_m1", 60U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w8_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w8_f32", "ggml_gemv_w4a16_m1", 60U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows_w4", "ggml_gemv_w4a16_rows", 60U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows_w8", "ggml_gemv_w4a16_rows", 60U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_shader_spec("ggml_split_k_reduce_f4", 40U),
+    make_shader_spec("ggml_split_k_reduce_swiglu", 40U),
+    make_shader_spec("ggml_split_k_reduce_res_rmsnorm", 60U),
+    // Affine CoopMat: single template specialized over {U4, I6B} x BM in {16,32,64}.
+    make_spec_shader("ggml_gemm_affine_u4_coopmat64", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 1U}, {1U, 64U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat32", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 1U}, {1U, 32U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat16", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 1U}, {1U, 16U}, {2U, 0U}, {}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat64", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 3U}, {1U, 64U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat32", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 3U}, {1U, 32U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat16", "ggml_gemm_affine_coopmat", 56U, 3U,
+                     {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {}}}),
+    // Affine GEMV specialized on quant mode & offset presence.
+    make_spec_shader("ggml_gemv_affine_m1_i8", "ggml_gemv_affine_m1", 60U, 2U,
+                     {{{0U, 0U}, {1U, 2U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_m1_u4_off", "ggml_gemv_affine_m1", 60U, 2U,
+                     {{{0U, 1U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_m1_u4_nooff", "ggml_gemv_affine_m1", 60U, 2U,
+                     {{{0U, 1U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_m1_i6", "ggml_gemv_affine_m1", 60U, 2U,
+                     {{{0U, 2U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_m1_i6b", "ggml_gemv_affine_m1", 60U, 2U,
+                     {{{0U, 3U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i8", "ggml_gemv_affine", 60U, 2U,
+                     {{{0U, 0U}, {1U, 2U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_u4_off", "ggml_gemv_affine", 60U, 2U,
+                     {{{0U, 1U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_u4_nooff", "ggml_gemv_affine", 60U, 2U,
+                     {{{0U, 1U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i6", "ggml_gemv_affine", 60U, 2U,
+                     {{{0U, 2U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i6b", "ggml_gemv_affine", 60U, 2U,
+                     {{{0U, 3U}, {1U, 0U}, {}, {}}}),
+    make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
+    make_shader_spec("ggml_flash_attn_gqa128", 108U),
+    make_shader_spec("ggml_flash_attn_gqa128_coopmat", 108U),
+    make_shader_spec("ggml_flash_attn_generic", 104U),
+    make_shader_spec("ggml_top_k_f32", 88U),
+    make_shader_spec("ggml_argsort_f32", 48U),
+    make_shader_spec("ggml_argmax_f32", 32U),
+    make_shader_spec("ggml_fill_f32", 16U),
+    make_shader_spec("ggml_pad_f32_2d", 56U),
+    make_shader_spec("ggml_gemm_f32_small", 40U),
+    make_shader_spec("ggml_sample_fixed_f32", 64U),
+    make_shader_spec("ggml_rejection_sample_f32", 72U),
 }};
 
 // Exact std430 push-constant layouts matching the validated SPIR-V shaders.
@@ -179,17 +273,17 @@ struct alignas(8) PcGemvAffine {
   std::uint32_t M, N, K, split_k, mode;
 };
 struct alignas(8) PcAttnMaskRanges {
-  std::uint64_t out_ranges_addr, mask_addr;
+  std::uint64_t out_ranges_addr, mask_addr, step_params_addr;
   std::uint32_t n_q, n_kv, mask_st_t, pad;
 };
 struct alignas(8) PcFlashAttnGqa128 {
-  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, ranges_addr;
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, ranges_addr, step_params_addr;
   std::uint32_t n_kv, n_head, n_head_kv, n_q;
   float scale;
   std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 };
 struct alignas(8) PcFlashAttnGeneric {
-  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr;
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, step_params_addr;
   std::uint32_t dv, n_kv, n_head, n_head_kv, n_q;
   float scale;
   std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
@@ -220,6 +314,16 @@ struct alignas(8) PcGemmF32Small {
   std::uint64_t c_addr, a_addr, b_addr;
   std::uint32_t M, N, K, pad;
 };
+struct alignas(8) PcSampleFixedF32 {
+  std::uint64_t out_tokens_addr, out_logprobs_addr, probs_addr, seeds_addr, positions_addr,
+      probs_stride;
+  std::uint32_t vocab, rows, stream_kind, pad;
+};
+struct alignas(8) PcRejectionSampleF32 {
+  std::uint64_t out_tokens_addr, out_accepted_addr, target_probs_addr, draft_probs_addr,
+      draft_tokens_addr, seeds_addr, positions_addr, probs_stride;
+  std::uint32_t vocab, rows;
+};
 
 static_assert(sizeof(PcCastF32ToF16) >= 24U);
 static_assert(sizeof(PcRmsNormF32) >= 60U);
@@ -237,9 +341,9 @@ static_assert(sizeof(PcSplitKReduceSwiglu) >= 40U);
 static_assert(sizeof(PcSplitKReduceResRmsNorm) >= 60U);
 static_assert(sizeof(PcGemmAffineCoopMat) >= 56U);
 static_assert(sizeof(PcGemvAffine) >= 60U);
-static_assert(sizeof(PcAttnMaskRanges) >= 32U);
-static_assert(sizeof(PcFlashAttnGqa128) >= 100U);
-static_assert(sizeof(PcFlashAttnGeneric) >= 96U);
+static_assert(sizeof(PcAttnMaskRanges) >= 40U);
+static_assert(sizeof(PcFlashAttnGqa128) >= 108U);
+static_assert(sizeof(PcFlashAttnGeneric) >= 104U);
 static_assert(sizeof(PcTopKF32) >= 88U);
 static_assert(sizeof(PcArgsortF32) >= 48U);
 static_assert(sizeof(PcArgmaxF32) >= 32U);
@@ -278,6 +382,7 @@ struct VkDirectState {
   mf_backend_context_v1 context = 0U;
   mf_backend_queue_v1 queue = 0U;
   mf_backend_vulkan_uni_device_caps_v1 caps{};
+  mf_hw_desc_t hw_desc{};
   std::uint32_t cu_count = 12U;
   bool coopmat_fp16 = false;
   bool supports_host_import = false;
@@ -293,6 +398,35 @@ struct VkDirectState {
   mf_backend_memory_v1 d2h_staging_mem = 0U;
   void* d2h_staging_ptr = nullptr;
   std::size_t d2h_staging_cap = 0U;
+
+  static constexpr std::uint32_t kMaxStepParamSlots = 512U;
+  static constexpr std::uint32_t kStepParamRingSlots = 16U;
+  static constexpr std::uint32_t kAsyncH2dRingSlots = 16U;
+  static constexpr std::size_t kAsyncH2dSlotBytes = 65536U;
+  struct alignas(8) StepParamEntry {
+    std::uint32_t n_kv = 0U;
+    std::uint32_t mask_st_t = 0U;
+  };
+  std::mutex step_params_mu;
+  mf_backend_memory_v1 step_params_mem = 0U;
+  StepParamEntry* step_params_cpu = nullptr;
+  std::uint64_t step_params_va = 0U;
+  mf_backend_memory_v1 step_params_ring_mem = 0U;
+  StepParamEntry* step_params_ring_cpu = nullptr;
+  std::array<mf_backend_event_v1, kStepParamRingSlots> step_params_ring_events{};
+  std::uint32_t step_params_ring_cursor = 0U;
+  std::atomic<std::uint64_t> step_params_ring_copy_count{0U};
+  std::array<StepParamEntry, kMaxStepParamSlots> last_step_params{};
+  std::uint32_t last_step_params_count = 0U;
+
+  std::mutex async_h2d_mu;
+  mf_backend_memory_v1 async_h2d_ring_mem = 0U;
+  std::uint8_t* async_h2d_ring_cpu = nullptr;
+  std::array<mf_backend_event_v1, kAsyncH2dRingSlots> async_h2d_ring_events{};
+  std::uint32_t async_h2d_ring_cursor = 0U;
+
+  std::mutex event_marker_mu;
+  mf_backend_memory_v1 event_marker_mem = 0U;
 
   std::atomic<std::uint64_t> queued_count{0U};
   std::atomic<std::uint64_t> flush_count{0U};
@@ -320,6 +454,40 @@ struct VkDirectState {
     if (d2h_staging_mem != 0U && api->free_memory != nullptr) {
       api->free_memory(instance, d2h_staging_mem);
       d2h_staging_mem = 0U;
+    }
+    if (step_params_mem != 0U && api->free_memory != nullptr) {
+      api->free_memory(instance, step_params_mem);
+      step_params_mem = 0U;
+      step_params_cpu = nullptr;
+      step_params_va = 0U;
+    }
+    if (step_params_ring_mem != 0U && api->free_memory != nullptr) {
+      api->free_memory(instance, step_params_ring_mem);
+      step_params_ring_mem = 0U;
+      step_params_ring_cpu = nullptr;
+    }
+    if (async_h2d_ring_mem != 0U && api->free_memory != nullptr) {
+      api->free_memory(instance, async_h2d_ring_mem);
+      async_h2d_ring_mem = 0U;
+      async_h2d_ring_cpu = nullptr;
+    }
+    if (event_marker_mem != 0U && api->free_memory != nullptr) {
+      api->free_memory(instance, event_marker_mem);
+      event_marker_mem = 0U;
+    }
+    if (api->destroy_event != nullptr) {
+      for (auto& ev : step_params_ring_events) {
+        if (ev != 0U) {
+          api->destroy_event(instance, ev);
+          ev = 0U;
+        }
+      }
+      for (auto& ev : async_h2d_ring_events) {
+        if (ev != 0U) {
+          api->destroy_event(instance, ev);
+          ev = 0U;
+        }
+      }
     }
     if (api->free_memory != nullptr) {
       for (const auto& r : imported) {
@@ -365,8 +533,28 @@ VkDirectState& state() {
 
 thread_local bool g_tls_graph_async = false;
 thread_local bool g_tls_graph_final = false;
+thread_local bool g_tls_capturing = false;
+thread_local bool g_tls_capture_aborted = false;
+thread_local std::uint32_t g_tls_capture_slot = 0U;
+thread_local std::uint32_t g_tls_capture_attn_idx = 0U;
+thread_local bool g_tls_forbid_sync = false;
 thread_local std::array<MruEntry, 4> g_tls_mru{};
 thread_local std::uint32_t g_tls_mru_cursor = 0U;
+
+struct AttnRangesTlsState {
+  void* cpu = nullptr;
+  std::uint64_t va = 0U;
+  std::size_t cap = 0U;
+  std::uint64_t gen = 0U;
+  std::uint64_t epoch = 0U;
+  std::uint64_t mask = 0U;
+  std::uint32_t nq = 0U;
+  std::uint32_t nkv = 0U;
+  std::uint32_t st = 0U;
+  bool valid = false;
+};
+
+thread_local AttnRangesTlsState g_attn_ranges_tls{};
 
 struct MatmulTlsState {
   void* a_cpu = nullptr;
@@ -461,17 +649,29 @@ mf_backend_module_v1 get_shader_module(ShaderId id) noexcept {
   if (mod != 0U) {
     return mod;
   }
-  const auto blob = metaflux::compute::vulkan_uni::find_embedded_kernel(kShaderSpecs[id].name);
+  const auto& spec = kShaderSpecs[id];
+  const auto blob = metaflux::compute::vulkan_uni::find_embedded_kernel(spec.template_name);
   if (blob.empty()) {
-    std::fprintf(stderr, "MetaFlux Vulkan-Uni: missing embedded kernel '%s'\n",
-                 kShaderSpecs[id].name);
+    std::fprintf(stderr, "MetaFlux Vulkan-Uni: missing embedded kernel '%s' (template '%s')\n",
+                 spec.name, spec.template_name);
     return 0U;
   }
-  const mf_backend_status_v1 st =
-      s.api->load_module(s.instance, 0U, blob.data(), blob.size(), &mod);
+  const std::uint8_t* load_ptr = blob.data();
+  std::size_t load_size = blob.size();
+  std::vector<std::uint8_t> stamped;
+  if (spec.spec_count > 0U) {
+    if (!metaflux::compute::vulkan_uni::stamp_mfspv2_spec_consts(
+            blob, std::span(spec.spec_consts.data(), spec.spec_count), stamped)) {
+      std::fprintf(stderr, "MetaFlux Vulkan-Uni: failed to stamp SpecConsts for '%s'\n", spec.name);
+      return 0U;
+    }
+    load_ptr = stamped.data();
+    load_size = stamped.size();
+  }
+  const mf_backend_status_v1 st = s.api->load_module(s.instance, 0U, load_ptr, load_size, &mod);
   if (st != MF_BACKEND_SUCCESS || mod == 0U) {
     std::fprintf(stderr, "MetaFlux Vulkan-Uni: failed to load kernel '%s' (status=%d)\n",
-                 kShaderSpecs[id].name, static_cast<int>(st));
+                 spec.name, static_cast<int>(st));
     return 0U;
   }
   s.modules[id].store(mod, std::memory_order_release);
@@ -493,16 +693,19 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
   if (push_size < exact_push) {
     return false;
   }
+  if (g_tls_capturing && g_tls_capture_aborted) {
+    return false;
+  }
   std::uint32_t flags = 0U;
   if (no_barrier && g_tls_graph_async) {
     flags |= MF_VULKAN_UNI_DISPATCH_NO_BARRIER;
   }
-  const bool flush_now = is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
+  const bool flush_now = !g_tls_capturing && is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
   if (flush_now) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
     g_tls_graph_final = false;
   }
-  const bool prof = s.profile_enabled;
+  const bool prof = !g_tls_capturing && s.profile_enabled;
   if (prof) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
   }
@@ -510,8 +713,15 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
   const mf_backend_status_v1 st =
       s.uni_ext->submit_raw_bda(s.instance, s.queue, mod, push_bytes, exact_push, gx, gy, gz, flags);
   if (st != MF_BACKEND_SUCCESS) {
-    s.wedged.store(true, std::memory_order_release);
+    if (g_tls_capturing) {
+      g_tls_capture_aborted = true;
+    } else {
+      s.wedged.store(true, std::memory_order_release);
+    }
     return false;
+  }
+  if (g_tls_capturing) {
+    return true;
   }
   if (prof) {
     (void)s.api->synchronize_queue(s.instance, s.queue, kSyncTimeoutNs);
@@ -583,6 +793,10 @@ bool ensure_scratch(void** cpu, std::uint64_t* va, std::size_t* cap, std::size_t
   if (*cpu != nullptr && *cap >= bytes) {
     return true;
   }
+  if (g_tls_capturing) {
+    g_tls_capture_aborted = true;
+    return false;
+  }
   std::size_t alloc_bytes = bytes;
   constexpr std::size_t kMinScratch = 16ULL * 1024ULL * 1024ULL;
   if (alloc_bytes < kMinScratch) {
@@ -613,65 +827,135 @@ void bind_matmul_scratch_gen(std::uint64_t gen) noexcept {
 }
 
 std::uint32_t choose_split_k_gemv(std::uint32_t n, std::uint32_t k) noexcept {
-  std::uint32_t split = 1U;
-  if (n < 8192U) {
-    split = 8U;
-  } else if (n < 16384U) {
-    split = 4U;
-  } else if (n < 32768U) {
-    split = 2U;
-  }
-  if (k < 1024U && split > 2U) {
-    split /= 2U;
-  }
-  if (n <= 1024U && k >= 2048U && (k % (16U * 32U)) == 0U && split < 16U) {
-    split = 16U;
-  }
-  const std::uint32_t groups = k / 32U;
-  while (split > 1U && groups < split) {
-    split /= 2U;
-  }
-  return split < 1U ? 1U : split;
+  const auto& s = state();
+  return mf_select_gemv_split_k(&s.hw_desc, 1U, n, k, 32U, 256U);
 }
 
-std::uint32_t choose_split_k_coopmat(std::uint32_t m, std::uint32_t n, std::uint32_t k,
-                                     std::uint32_t tile_m, std::uint32_t tile_n = 128U) noexcept {
-  const std::uint32_t cu = mf_vk_direct_cu_count();
-  const std::uint32_t wg_x = n / tile_n;
-  const std::uint32_t wg_y = div_ceil(m, tile_m);
-  const std::uint32_t wgs = wg_x * wg_y;
-  std::uint32_t split = 1U;
-  if (wgs < cu * 4U) {
-    const std::uint32_t target_wgs = cu * 6U;
-    split = div_ceil(target_wgs, wgs ? wgs : 1U);
-    if (n <= 1024U && k >= 2048U && split < 8U) {
-      split = 8U;
+struct SelectedCoopPlan {
+  ShaderId shader = SH_GEMM_W4A16_COOPMAT64_N128;
+  std::uint32_t tile_m = 64U;
+  std::uint32_t tile_n = 128U;
+  std::uint32_t split_k = 1U;
+};
+
+SelectedCoopPlan select_w4_coopmat_plan(std::uint32_t m, std::uint32_t n, std::uint32_t k) noexcept {
+  const auto& s = state();
+  if (s.hw_desc.batch_invariant != 0U) {
+    return SelectedCoopPlan{SH_GEMM_W4A16_COOPMAT16_N128, 16U, 128U, 1U};
+  }
+  static constexpr mf_gemm_tile_candidate_t kCands[6] = {
+      {64U, 128U, 32U, 1U, 4U, 128U, 15872U, 8U, SH_GEMM_W4A16_COOPMAT64_N128},
+      {64U, 64U, 32U, 1U, 0U, 128U, 11264U, 8U, SH_GEMM_W4A16_COOPMAT64_N64},
+      {32U, 128U, 32U, 1U, 4U, 128U, 13568U, 8U, SH_GEMM_W4A16_COOPMAT32_N128},
+      {32U, 64U, 32U, 1U, 0U, 128U, 8960U, 8U, SH_GEMM_W4A16_COOPMAT32_N64},
+      {16U, 128U, 32U, 1U, 0U, 128U, 12416U, 8U, SH_GEMM_W4A16_COOPMAT16_N128},
+      {16U, 64U, 32U, 2U, 0U, 128U, 13568U, 8U, SH_GEMM_W4A16_COOPMAT16_N64},
+  };
+  mf_gemm_cost_plan_t plan{};
+  if (mf_select_gemm_plan_cached(&s.hw_desc, MF_GEMM_KIND_W4A16, m, n, k, 32U, kCands, 6U,
+                                 0x564B5734U, &plan) &&
+      plan.valid != 0U && plan.template_index < SH_COUNT) {
+    return SelectedCoopPlan{static_cast<ShaderId>(plan.template_index), plan.tile_m, plan.tile_n,
+                            plan.split_k};
+  }
+  const bool use16 = (m <= 16U);
+  const bool use32 = (!use16 && m <= 32U);
+  return SelectedCoopPlan{use16 ? SH_GEMM_W4A16_COOPMAT16_N128
+                                : (use32 ? SH_GEMM_W4A16_COOPMAT32_N128 : SH_GEMM_W4A16_COOPMAT64_N128),
+                          use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
+}
+
+SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::uint32_t k) noexcept {
+  const auto& s = state();
+  if (s.hw_desc.batch_invariant != 0U) {
+    return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_SWIGLU, 16U, 128U, 1U};
+  }
+  static constexpr mf_gemm_tile_candidate_t kCands[3] = {
+      {64U, 128U, 32U, 1U, 4U, 256U, 25088U, 1U, SH_FFN_W4A16_COOPMAT64_SWIGLU},
+      {32U, 128U, 32U, 1U, 4U, 256U, 22784U, 1U, SH_FFN_W4A16_COOPMAT32_SWIGLU},
+      {16U, 128U, 32U, 1U, 0U, 256U, 21632U, 1U, SH_FFN_W4A16_COOPMAT16_SWIGLU},
+  };
+  mf_gemm_cost_plan_t plan{};
+  if (mf_select_gemm_plan_cached(&s.hw_desc, MF_GEMM_KIND_FFN_SWIGLU_W4, m, n, k, 32U, kCands, 3U,
+                                 0x564B4646U, &plan) &&
+      plan.valid != 0U && plan.template_index < SH_COUNT) {
+    return SelectedCoopPlan{static_cast<ShaderId>(plan.template_index), plan.tile_m, 128U, 1U};
+  }
+  const bool use16 = (m <= 16U);
+  const bool use32 = (!use16 && m <= 32U);
+  return SelectedCoopPlan{
+      use16 ? SH_FFN_W4A16_COOPMAT16_SWIGLU
+            : (use32 ? SH_FFN_W4A16_COOPMAT32_SWIGLU : SH_FFN_W4A16_COOPMAT64_SWIGLU),
+      use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
+}
+
+SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, std::uint32_t m, std::uint32_t n,
+                                            std::uint32_t k) noexcept {
+  const auto& s = state();
+  if (s.hw_desc.batch_invariant != 0U) {
+    return SelectedCoopPlan{is_u4 ? SH_GEMM_AFFINE_U4_COOPMAT16 : SH_GEMM_AFFINE_I6B_COOPMAT16,
+                            16U, 128U, 1U};
+  }
+  const mf_gemm_tile_candidate_t cands[3] = {
+      {64U, 128U, 32U, 1U, 4U, 256U, 24320U, 8U,
+       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT64)
+             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT64)},
+      {32U, 128U, 32U, 1U, 4U, 256U, 19584U, 8U,
+       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT32)
+             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT32)},
+      {16U, 128U, 32U, 1U, 0U, 256U, 17216U, 8U,
+       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT16)
+             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT16)},
+  };
+  mf_gemm_cost_plan_t plan{};
+  if (mf_select_gemm_plan_cached(&s.hw_desc, is_u4 ? MF_GEMM_KIND_AFFINE_U4 : MF_GEMM_KIND_AFFINE_I6B,
+                                 m, n, k, 32U, cands, 3U, is_u4 ? 0x564B4134U : 0x564B4136U,
+                                 &plan) &&
+      plan.valid != 0U && plan.template_index < SH_COUNT) {
+    return SelectedCoopPlan{static_cast<ShaderId>(plan.template_index), plan.tile_m, 128U,
+                            plan.split_k};
+  }
+  const bool use16 = (m <= 16U);
+  const bool use32 = (!use16 && m <= 32U);
+  return SelectedCoopPlan{
+      static_cast<ShaderId>(use16 ? cands[2].template_index
+                                  : (use32 ? cands[1].template_index : cands[0].template_index)),
+      use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
+}
+
+ShaderId select_w4_gemv_shader(std::uint32_t m, bool is_w4, bool fused_cast) noexcept {
+  if (m == 1U) {
+    if (is_w4) {
+      return fused_cast ? SH_GEMV_W4A16_M1_W4_F32 : SH_GEMV_W4A16_M1_W4_F16;
     }
-    if (split > 8U) {
-      split = 8U;
-    }
-    if (k < 2048U && split > 2U) {
-      split = 2U;
+    return fused_cast ? SH_GEMV_W4A16_M1_W8_F32 : SH_GEMV_W4A16_M1_W8_F16;
+  }
+  return is_w4 ? SH_GEMV_W4A16_ROWS_W4 : SH_GEMV_W4A16_ROWS_W8;
+}
+
+ShaderId select_affine_gemv_shader(std::uint32_t m, std::uint32_t mode, bool has_off) noexcept {
+  if (m == 1U) {
+    switch (mode) {
+      case 0U:
+        return SH_GEMV_AFFINE_M1_I8;
+      case 1U:
+        return has_off ? SH_GEMV_AFFINE_M1_U4_OFF : SH_GEMV_AFFINE_M1_U4_NOOFF;
+      case 2U:
+        return SH_GEMV_AFFINE_M1_I6;
+      default:
+        return SH_GEMV_AFFINE_M1_I6B;
     }
   }
-  const std::uint32_t groups = k / 32U;
-  if (split > groups) {
-    split = groups;
+  switch (mode) {
+    case 0U:
+      return SH_GEMV_AFFINE_ROWS_I8;
+    case 1U:
+      return has_off ? SH_GEMV_AFFINE_ROWS_U4_OFF : SH_GEMV_AFFINE_ROWS_U4_NOOFF;
+    case 2U:
+      return SH_GEMV_AFFINE_ROWS_I6;
+    default:
+      return SH_GEMV_AFFINE_ROWS_I6B;
   }
-  if (split == 0U) {
-    split = 1U;
-  }
-  // Avoid split-K reduction overhead when split_k == 1 is already plenty wide,
-  // except on deep-K narrow-N (Down-proj K >= 8192, N <= 4096) where split_k=2..3
-  // balances tail waves across CUs and keeps the A slice resident in L2.
-  if (wgs >= cu * 4U) {
-    if (k >= 8192U && n <= 4096U && wgs < cu * 6U) {
-      split = 2U;
-    } else {
-      split = 1U;
-    }
-  }
-  return split;
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,6 +1385,10 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
   const std::size_t needed =
       static_cast<std::size_t>(req->n_tokens) * req->n_dims * sizeof(float);
   if (!g_rope_tls.table_cpu || g_rope_tls.table_cap < needed) {
+    if (g_tls_capturing) {
+      g_tls_capture_aborted = true;
+      return false;
+    }
     g_rope_tls.saved_version = 0U;
     if (g_rope_tls.table_cpu) {
       if (!mf_vk_queue_flush()) return false;
@@ -1145,6 +1433,10 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
       g_rope_tls.saved_version = version;
     }
   } else if (!reuse) {
+    if (g_tls_capturing) {
+      g_tls_capture_aborted = true;
+      return false;
+    }
     if (!mf_vk_queue_flush()) return false;
     const float theta_scale = std::pow(req->freq_base, -2.0f / static_cast<float>(req->n_dims));
     for (std::uint32_t token = 0U; token < req->n_tokens; ++token) {
@@ -1350,63 +1642,69 @@ bool attn_mask_prefers_prefill_coopmat(const mf_compute_attention_request* req) 
   return pref;
 }
 
-bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t* out_va) noexcept {
-  *out_va = 0U;
-  if ((req->mask_pass & 1U) == 0U || req->mask == 0U || req->n_kv < 128U) {
-    return true;
-  }
+bool ensure_attn_mask_ranges_buf(std::size_t needed) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen) return false;
-  static thread_local void* mr_cpu = nullptr;
-  static thread_local std::uint64_t mr_va = 0U;
-  static thread_local std::size_t mr_cap = 0U;
-  static thread_local std::uint64_t mr_gen = 0U;
-  static thread_local std::uint64_t mr_epoch = 0U;
-  static thread_local std::uint64_t mr_mask = 0U;
-  static thread_local std::uint32_t mr_nq = 0U, mr_nkv = 0U, mr_st = 0U;
-  static thread_local bool mr_valid = false;
-  if (mr_gen != gen) {
-    mr_cpu = nullptr;
-    mr_va = 0U;
-    mr_cap = 0U;
-    mr_gen = gen;
-    mr_valid = false;
+  auto& mr = g_attn_ranges_tls;
+  if (mr.gen != gen) {
+    mr = AttnRangesTlsState{};
+    mr.gen = gen;
+  }
+  if (mr.cpu != nullptr && mr.cap >= needed) {
+    return true;
+  }
+  if (g_tls_capturing) {
+    g_tls_capture_aborted = true;
+    return false;
+  }
+  mr.valid = false;
+  if (mr.cpu != nullptr) {
+    if (!mf_vk_queue_flush()) return false;
+    (void)mf_vk_direct_free(mr.cpu, mr.cap);
+    mr.cpu = nullptr;
+    mr.va = 0U;
+    mr.cap = 0U;
+  }
+  const std::size_t bytes = std::max(needed, static_cast<std::size_t>(4096U));
+  if (mf_vk_direct_alloc_host_cached(bytes, &mr.cpu, &mr.va) != 0) return false;
+  mr.cap = bytes;
+  return true;
+}
+
+bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t step_params_va,
+                          std::uint64_t* out_va) noexcept {
+  *out_va = 0U;
+  if ((req->mask_pass & 1U) == 0U || req->mask == 0U || (!g_tls_capturing && req->n_kv < 128U)) {
+    return true;
   }
   const std::size_t needed = static_cast<std::size_t>(req->n_q) * 2U * sizeof(std::uint32_t);
-  if (!mr_cpu || mr_cap < needed) {
-    mr_valid = false;
-    if (mr_cpu) {
-      if (!mf_vk_queue_flush()) return false;
-      (void)mf_vk_direct_free(mr_cpu, mr_cap);
-      mr_cpu = nullptr;
-      mr_cap = 0U;
-    }
-    const std::size_t bytes = std::max(needed, static_cast<std::size_t>(4096U));
-    if (mf_vk_direct_alloc_host_cached(bytes, &mr_cpu, &mr_va) != 0) return false;
-    mr_cap = bytes;
+  if (!ensure_attn_mask_ranges_buf(needed)) {
+    return false;
   }
+  auto& mr = g_attn_ranges_tls;
   const std::uint64_t epoch =
       mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
-  const bool hit = g_tls_graph_async && mr_valid && mr_epoch == epoch && mr_mask == req->mask &&
-                   mr_nq == req->n_q && mr_nkv == req->n_kv && mr_st == req->mask_st_t;
+  const bool hit = g_tls_graph_async && mr.valid && mr.epoch == epoch && mr.mask == req->mask &&
+                   mr.nq == req->n_q && mr.nkv == req->n_kv && mr.st == req->mask_st_t;
   if (!hit) {
     PcAttnMaskRanges pc{};
-    pc.out_ranges_addr = mr_va;
+    pc.out_ranges_addr = mr.va;
     pc.mask_addr = req->mask;
+    pc.step_params_addr = step_params_va;
     pc.n_q = req->n_q;
     pc.n_kv = req->n_kv;
     pc.mask_st_t = req->mask_st_t;
     if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, 1U, false, false)) {
       return false;
     }
-    mr_epoch = epoch;
-    mr_mask = req->mask;
-    mr_nq = req->n_q;
-    mr_nkv = req->n_kv;
-    mr_st = req->mask_st_t;
-    mr_valid = g_tls_graph_async;
+    mr.epoch = epoch;
+    mr.mask = req->mask;
+    mr.nq = req->n_q;
+    mr.nkv = req->n_kv;
+    mr.st = req->mask_st_t;
+    mr.valid = g_tls_graph_async;
   }
-  *out_va = mr_va;
+  *out_va = mr.va;
   return true;
 }
 
@@ -1420,6 +1718,19 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
   const bool kv_q4 = (req->mask_pass & 8U) != 0U;
   const bool kv_quant = kv_q8 || kv_q4;
   if (kv_q8 && kv_q4) return false;
+
+  std::uint64_t step_params_va = 0U;
+  if (g_tls_capturing) {
+    auto& s = state();
+    if (s.step_params_va == 0U || g_tls_capture_attn_idx >= VkDirectState::kMaxStepParamSlots) {
+      g_tls_capture_aborted = true;
+      return false;
+    }
+    step_params_va = s.step_params_va +
+                     static_cast<std::uint64_t>(g_tls_capture_attn_idx) *
+                         sizeof(VkDirectState::StepParamEntry);
+    ++g_tls_capture_attn_idx;
+  }
 
   const bool gqa_eligible =
       req->dv == 128U && (req->n_head % req->n_head_kv) == 0U &&
@@ -1436,7 +1747,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
 
   if (gqa_eligible) {
     std::uint64_t ranges_va = 0U;
-    if (!attn_get_mask_ranges(req, &ranges_va)) return false;
+    if (!attn_get_mask_ranges(req, step_params_va, &ranges_va)) return false;
 
     PcFlashAttnGqa128 pc{};
     pc.out_addr = req->out;
@@ -1445,6 +1756,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
     pc.v_addr = req->v;
     pc.mask_addr = req->mask;
     pc.ranges_addr = ranges_va;
+    pc.step_params_addr = step_params_va;
     pc.n_kv = req->n_kv;
     pc.n_head = req->n_head;
     pc.n_head_kv = req->n_head_kv;
@@ -1482,6 +1794,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
   pc.k_addr = req->k;
   pc.v_addr = req->v;
   pc.mask_addr = req->mask;
+  pc.step_params_addr = step_params_va;
   pc.dv = req->dv;
   pc.n_kv = req->n_kv;
   pc.n_head = req->n_head;
@@ -1538,14 +1851,13 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
   }
   const bool allow_small_coop =
       (wmma16_env_cached == 2 && m >= 8U) || (wmma16_env_cached == 1 && m >= 9U) || m >= 32U;
-  const bool use_coop64 = w->w4 && state().coopmat_fp16 && allow_small_coop && m > 16U;
-  const bool use_coop16 = w->w4 && state().coopmat_fp16 && allow_small_coop && !use_coop64 && m >= 8U;
-  const bool use_coop = use_coop64 || use_coop16;
-  const bool use_n64 = use_coop && n <= 4096U && m <= 64U && k <= 4096U;
-  const std::uint32_t tile_n = use_n64 ? 64U : 128U;
-  const std::uint32_t split_k =
-      use_coop ? choose_split_k_coopmat(m, n, k, use_coop64 ? 64U : 16U, tile_n)
-               : choose_split_k_gemv(n, k);
+  const bool bi_coop = (state().hw_desc.batch_invariant != 0U) && (wmma16_env_cached != 0);
+  const bool use_coop = w->w4 && state().coopmat_fp16 && (allow_small_coop || bi_coop);
+  const SelectedCoopPlan coop_plan =
+      use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
+  const std::uint32_t tile_m = coop_plan.tile_m;
+  const std::uint32_t tile_n = coop_plan.tile_n;
+  const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
   const bool fused_cast = (!use_coop && m == 1U && !reuse);
 
   const std::size_t out_bytes = static_cast<std::size_t>(m) * n * sizeof(float);
@@ -1607,11 +1919,7 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
     pc.N = n;
     pc.K = k;
     pc.split_k = split_k;
-    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
-    const ShaderId sh = use_coop64
-                            ? (use_n64 ? SH_GEMM_W4A16_COOPMAT64_N64 : SH_GEMM_W4A16_COOPMAT64)
-                            : (use_n64 ? SH_GEMM_W4A16_COOPMAT16_N64 : SH_GEMM_W4A16_COOPMAT16);
-    if (!submit_shader(sh, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k,
+    if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k,
                        sibling_disjoint, is_tail)) {
       return false;
     }
@@ -1627,7 +1935,7 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
     pc.K = k;
     pc.split_k = split_k;
     pc.is_w4 = (w->w4 ? 1U : 0U) | (fused_cast ? 2U : 0U);
-    const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+    const ShaderId gemv_sh = select_w4_gemv_shader(m, w->w4, fused_cast);
     if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
                        (m == 1U) ? 1U : div_ceil(m, 8U), sibling_disjoint, is_tail)) {
       return false;
@@ -1698,9 +2006,10 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
   const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
   const double started = now_seconds();
 
-  const bool use_coop64 = out_f16 && state().coopmat_fp16 && m > 16U && m <= 512U;
-  const bool use_coop16 = out_f16 && state().coopmat_fp16 && !use_coop64 && m >= 8U && m <= 16U;
-  if (use_coop64 || use_coop16) {
+  const bool bi_ffn = (state().hw_desc.batch_invariant != 0U) && out_f16 && state().coopmat_fp16 && m <= 512U;
+  const bool use_ffn_coop = (out_f16 && state().coopmat_fp16 && m >= 8U && m <= 512U) || bi_ffn;
+  if (use_ffn_coop) {
+    const SelectedCoopPlan ffn_plan = select_ffn_swiglu_plan(m, n, k);
     if ((!reuse && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
         !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes)) {
       return false;
@@ -1722,9 +2031,8 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
     fpc.M = m;
     fpc.N = n;
     fpc.K = k;
-    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
-    if (!submit_shader(use_coop64 ? SH_FFN_W4A16_COOPMAT64_SWIGLU : SH_FFN_W4A16_COOPMAT16_SWIGLU,
-                       &fpc, sizeof(fpc), n / 128U, div_ceil(m, tile_m), 1U, false, true)) {
+    if (!submit_shader(ffn_plan.shader, &fpc, sizeof(fpc), n / 128U, div_ceil(m, ffn_plan.tile_m),
+                       1U, false, true)) {
       return false;
     }
     std::swap(tls.a_cpu, tls.a_alt_cpu);
@@ -1772,7 +2080,7 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
   PcGemvW4Rows upc{p_up, act_va, wu->packed_va, wu->scales_va, 0U, m, n, k, split_k, gemv_flags};
   const std::uint32_t gx = div_ceil(n >> 2U, 256U);
   const std::uint32_t gz = (m == 1U) ? 1U : div_ceil(m, 8U);
-  const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+  const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast);
   if (!submit_shader(gemv_sh, &gpc, sizeof(gpc), gx, split_k, gz, false, false) ||
       !submit_shader(gemv_sh, &upc, sizeof(upc), gx, split_k, gz, true, false)) {
     return false;
@@ -1829,14 +2137,13 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   bind_matmul_scratch_gen(gen);
   auto& tls = g_mm_tls;
 
-  const bool use_coop64 = state().coopmat_fp16 && m > 16U;
-  const bool use_coop16 = state().coopmat_fp16 && !use_coop64 && m >= 8U;
-  const bool use_coop = use_coop64 || use_coop16;
-  const bool use_n64 = use_coop && n <= 4096U && m <= 64U && k <= 4096U;
-  const std::uint32_t tile_n = use_n64 ? 64U : 128U;
-  const std::uint32_t split_k =
-      use_coop ? choose_split_k_coopmat(m, n, k, use_coop64 ? 64U : 16U, tile_n)
-               : choose_split_k_gemv(n, k);
+  const bool use_coop =
+      state().coopmat_fp16 && (m >= 8U || state().hw_desc.batch_invariant != 0U);
+  const SelectedCoopPlan coop_plan =
+      use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
+  const std::uint32_t tile_m = coop_plan.tile_m;
+  const std::uint32_t tile_n = coop_plan.tile_n;
+  const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
 
   const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
   const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);
@@ -1863,12 +2170,8 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   if (use_coop) {
     PcGemmW4CoopMat pc{
         tls.partials_va, tls.a_va, w->packed_va, w->scales_va, 0U, m, n, k, split_k};
-    const std::uint32_t tile_m = use_coop64 ? 64U : 16U;
-    const ShaderId sh = use_coop64
-                            ? (use_n64 ? SH_GEMM_W4A16_COOPMAT64_N64 : SH_GEMM_W4A16_COOPMAT64)
-                            : (use_n64 ? SH_GEMM_W4A16_COOPMAT16_N64 : SH_GEMM_W4A16_COOPMAT16);
-    if (!submit_shader(sh, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k, false,
-                       false)) {
+    if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k,
+                       false, false)) {
       return false;
     }
   } else {
@@ -1882,7 +2185,7 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
                     k,
                     split_k,
                     1U | (fused_cast ? 2U : 0U)};
-    const ShaderId gemv_sh = (m == 1U) ? SH_GEMV_W4A16_M1 : SH_GEMV_W4A16_ROWS;
+    const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast);
     if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
                        (m == 1U) ? 1U : div_ceil(m, 8U), false, false)) {
       return false;
@@ -1957,21 +2260,16 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     const char* env = std::getenv("MF_METAFLUX_AFFINE_WMMA");
     affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
-  const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 && m >= 9U &&
-                        (n % 128U) == 0U && (is_u4 || is_i6b);
+  const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
+  const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
+                        (m >= 9U || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
 
-  const std::uint32_t cu = mf_vk_direct_cu_count();
+  const SelectedCoopPlan aff_plan =
+      use_coop ? select_affine_coopmat_plan(is_u4, m, n, k) : SelectedCoopPlan{};
   const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, 256U);
-  const std::uint32_t row_groups = use_coop ? div_ceil(m, 64U) : div_ceil(m, 8U);
-  std::uint32_t split = (n < 8192U) ? 8U : ((n < 32768U) ? 4U : 1U);
-  if (m >= 8U && col_groups * row_groups >= cu * 4U) {
-    split = 1U;
-  } else if (m >= 8U && col_groups * row_groups >= cu * 2U && split > 2U) {
-    split = 2U;
-  }
-  if (k / 32U < split) {
-    split = 1U;
-  }
+  const std::uint32_t row_groups = use_coop ? div_ceil(m, aff_plan.tile_m) : div_ceil(m, 8U);
+  const std::uint32_t split =
+      use_coop ? aff_plan.split_k : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, 256U);
 
   const std::size_t partials_bytes =
       ((static_cast<std::size_t>(m) * split * n * sizeof(float)) + 255ULL) & ~255ULL;
@@ -1997,8 +2295,8 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     pc.N = n;
     pc.K = k;
     pc.split_k = split;
-    if (!submit_shader(is_u4 ? SH_GEMM_AFFINE_U4_COOPMAT : SH_GEMM_AFFINE_I6B_COOPMAT, &pc,
-                       sizeof(pc), col_groups, row_groups, split, false, is_tail)) {
+    if (!submit_shader(aff_plan.shader, &pc, sizeof(pc), col_groups, row_groups, split, false,
+                       is_tail)) {
       return MF_BACKEND_INTERNAL_ERROR;
     }
   } else {
@@ -2013,7 +2311,7 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     pc.K = k;
     pc.split_k = split;
     pc.mode = is_i8 ? 0U : (is_u4 ? 1U : (is_i6 ? 2U : 3U));
-    const ShaderId aff_sh = (m == 1U) ? SH_GEMV_AFFINE_M1 : SH_GEMV_AFFINE;
+    const ShaderId aff_sh = select_affine_gemv_shader(m, pc.mode, d->quant_zero_address != 0U);
     if (!submit_shader(aff_sh, &pc, sizeof(pc), col_groups, (m == 1U) ? 1U : row_groups, split,
                        false, is_tail)) {
       return MF_BACKEND_INTERNAL_ERROR;
@@ -2192,11 +2490,12 @@ int mf_vk_direct_init(void) {
                    caps.coopmat_m == 16U && caps.coopmat_n == 16U && caps.coopmat_k == 16U;
   s.supports_host_import = ((caps.capability_flags & MF_VULKAN_UNI_CAP_EXT_HOST_MEMORY) != 0U) &&
                            (ext->import_host_memory != nullptr);
+  std::uint32_t cu_override = 0U;
   if (const char* cu_env = std::getenv("MF_VULKAN_UNI_CU_COUNT"); cu_env && std::atoi(cu_env) > 0) {
-    s.cu_count = static_cast<std::uint32_t>(std::atoi(cu_env));
-  } else {
-    s.cu_count = 12U;
+    cu_override = static_cast<std::uint32_t>(std::atoi(cu_env));
   }
+  s.hw_desc = mf_hw_desc_from_vulkan_caps(&caps, cu_override);
+  s.cu_count = s.hw_desc.cu_count;
   if (const char* prof_env = std::getenv("MF_VK_PROFILE"); prof_env && std::strcmp(prof_env, "1") == 0) {
     s.profile_enabled = true;
     std::atexit([]() {
@@ -2510,7 +2809,7 @@ void mf_vk_queue_set_graph_async(bool enabled) {
   g_tls_graph_async = enabled;
   if (!enabled) {
     g_tls_graph_final = false;
-    if (was_async) {
+    if (was_async && !g_tls_capturing) {
       auto& s = state();
       if (s.initialized.load(std::memory_order_acquire) && s.uni_ext->flush_queue != nullptr) {
         (void)s.uni_ext->flush_queue(s.instance, s.queue);
@@ -2527,6 +2826,10 @@ bool mf_vk_queue_is_graph_async(void) {
   return g_tls_graph_async;
 }
 
+void mf_vk_set_forbid_sync(bool forbid) {
+  g_tls_forbid_sync = forbid;
+}
+
 bool mf_vk_queue_flush(void) {
   auto& s = state();
   if (!s.initialized.load(std::memory_order_acquire)) {
@@ -2534,6 +2837,32 @@ bool mf_vk_queue_flush(void) {
   }
   if (s.wedged.load(std::memory_order_acquire)) {
     return false;
+  }
+  if (g_tls_capturing) {
+    g_tls_capture_aborted = true;
+    return false;
+  }
+  if (g_tls_forbid_sync && s.has_pending.load(std::memory_order_acquire)) {
+    static int forbid_mode = -1;
+    if (forbid_mode < 0) {
+      const char* env = std::getenv("METAFLUX_FORBID_DEVICE_SYNC");
+      if (env && std::strcmp(env, "abort") == 0) {
+        forbid_mode = 2;
+      } else if (env && std::strcmp(env, "1") == 0) {
+        forbid_mode = 1;
+      } else {
+        forbid_mode = 0;
+      }
+    }
+    if (forbid_mode > 0) {
+      std::fprintf(stderr,
+                   "MetaFlux guard: METAFLUX_FORBID_DEVICE_SYNC triggered inside hot dispatch!\n");
+      std::fflush(stderr);
+      if (forbid_mode == 2) {
+        std::abort();
+      }
+      return false;
+    }
   }
   if (!s.has_pending.exchange(false, std::memory_order_acq_rel)) {
     return true;
@@ -2547,6 +2876,483 @@ bool mf_vk_queue_flush(void) {
     return false;
   }
   return true;
+}
+
+uint64_t mf_vk_direct_map_epoch(void) {
+  return state().map_epoch.load(std::memory_order_acquire);
+}
+
+bool mf_vk_graph_capture_supported(void) {
+  if (!ensure_initialized()) {
+    return false;
+  }
+  auto& s = state();
+  return s.uni_ext != nullptr && s.uni_ext->begin_capture != nullptr &&
+         s.uni_ext->end_capture != nullptr && s.uni_ext->replay_graph != nullptr &&
+         s.uni_ext->destroy_graph != nullptr;
+}
+
+bool mf_vk_graph_is_capturing(void) {
+  return g_tls_capturing;
+}
+
+uint32_t mf_vk_graph_capture_slot(void) {
+  return g_tls_capture_slot;
+}
+
+static bool ensure_step_params_buffer_locked(VkDirectState& s) noexcept {
+  if (s.step_params_mem != 0U && s.step_params_cpu != nullptr && s.step_params_va != 0U) {
+    return true;
+  }
+  const std::size_t slot_bytes =
+      VkDirectState::kMaxStepParamSlots * sizeof(VkDirectState::StepParamEntry);
+  mf_backend_memory_v1 mem = 0U;
+  mf_backend_status_v1 st = MF_BACKEND_UNSUPPORTED;
+  if (s.uni_ext->allocate_host_cached != nullptr) {
+    st = s.uni_ext->allocate_host_cached(s.instance, s.context, slot_bytes, 4096ULL, &mem);
+  }
+  if (st != MF_BACKEND_SUCCESS || mem == 0U) {
+    st = s.api->allocate_memory(s.instance, s.context, slot_bytes, 4096ULL, &mem);
+  }
+  if (st != MF_BACKEND_SUCCESS || mem == 0U) {
+    return false;
+  }
+  void* ptr = nullptr;
+  std::uint64_t bda = 0U;
+  if (s.uni_ext->get_memory_info(s.instance, mem, &ptr, &bda) != MF_BACKEND_SUCCESS ||
+      ptr == nullptr || bda == 0U) {
+    s.api->free_memory(s.instance, mem);
+    return false;
+  }
+  std::memset(ptr, 0, slot_bytes);
+  s.step_params_mem = mem;
+  s.step_params_cpu = static_cast<VkDirectState::StepParamEntry*>(ptr);
+  s.step_params_va = bda;
+  s.last_step_params_count = 0U;
+
+  // Allocate 16-slot HostCached staging ring for zero-sync ZOS UniGraph step-param patching.
+  const std::size_t ring_bytes = slot_bytes * VkDirectState::kStepParamRingSlots;
+  mf_backend_memory_v1 ring_mem = 0U;
+  mf_backend_status_v1 rst = MF_BACKEND_UNSUPPORTED;
+  if (s.uni_ext->allocate_host_cached != nullptr) {
+    rst = s.uni_ext->allocate_host_cached(s.instance, s.context, ring_bytes, 4096ULL, &ring_mem);
+  }
+  if (rst != MF_BACKEND_SUCCESS || ring_mem == 0U) {
+    rst = s.api->allocate_memory(s.instance, s.context, ring_bytes, 4096ULL, &ring_mem);
+  }
+  if (rst == MF_BACKEND_SUCCESS && ring_mem != 0U) {
+    void* ring_ptr = nullptr;
+    std::uint64_t ring_va = 0U;
+    if (s.uni_ext->get_memory_info(s.instance, ring_mem, &ring_ptr, &ring_va) ==
+            MF_BACKEND_SUCCESS &&
+        ring_ptr != nullptr) {
+      std::memset(ring_ptr, 0, ring_bytes);
+      s.step_params_ring_mem = ring_mem;
+      s.step_params_ring_cpu = static_cast<VkDirectState::StepParamEntry*>(ring_ptr);
+      s.step_params_ring_cursor = 0U;
+      if (s.api->create_event != nullptr) {
+        for (auto& ev : s.step_params_ring_events) {
+          (void)s.api->create_event(s.instance, s.context, &ev);
+        }
+      }
+    } else {
+      s.api->free_memory(s.instance, ring_mem);
+    }
+  }
+  return true;
+}
+
+bool mf_vk_graph_begin_capture(uint32_t slot_index) {
+  if (!mf_vk_graph_capture_supported() || g_tls_capturing) {
+    return false;
+  }
+  auto& s = state();
+  {
+    std::lock_guard lock(s.step_params_mu);
+    if (!ensure_step_params_buffer_locked(s)) {
+      return false;
+    }
+  }
+  // Pre-warm the mask-ranges buffer BEFORE entering capture so small-n_kv graphs
+  // (n_kv < 128) still have a stable BDA ready when replayed at larger n_kv!
+  if (!ensure_attn_mask_ranges_buf(4096U)) {
+    return false;
+  }
+  // Reset per-graph TLS caches so Layer 0 always emits RoPE table & mask ranges inside the graph.
+  g_rope_tls.saved_version = 0U;
+  g_mm_tls.saved_version = 0U;
+  g_mm_tls.saved_cast_valid = false;
+  g_mm_tls.saved_out_count = 0U;
+  g_mm_tls.partials_slot = 0U;
+  g_mm_tls.partials_slot_stride = 0U;
+  g_attn_ranges_tls.valid = false;
+
+  if (s.uni_ext->begin_capture(s.instance, s.queue) != MF_BACKEND_SUCCESS) {
+    return false;
+  }
+  g_tls_capturing = true;
+  g_tls_capture_aborted = false;
+  g_tls_capture_slot = slot_index;
+  g_tls_capture_attn_idx = 0U;
+  return true;
+}
+
+uint64_t mf_vk_graph_end_capture(bool commit) {
+  if (!g_tls_capturing) {
+    return 0U;
+  }
+  const bool aborted = g_tls_capture_aborted;
+  g_tls_capturing = false;
+  g_tls_capture_aborted = false;
+  auto& s = state();
+  mf_backend_graph_v1 graph = 0U;
+  const mf_backend_status_v1 st = s.uni_ext->end_capture(s.instance, s.queue, &graph);
+  if (st != MF_BACKEND_SUCCESS || graph == 0U) {
+    return 0U;
+  }
+  if (!commit || aborted) {
+    s.uni_ext->destroy_graph(s.instance, graph);
+    return 0U;
+  }
+  return graph;
+}
+
+bool mf_vk_graph_replay(uint64_t graph_handle, bool flush_now) {
+  if (graph_handle == 0U || !ensure_initialized() || g_tls_capturing) {
+    return false;
+  }
+  auto& s = state();
+  const mf_backend_status_v1 st = s.uni_ext->replay_graph(s.instance, s.queue, graph_handle, 0U);
+  if (st != MF_BACKEND_SUCCESS) {
+    s.wedged.store(true, std::memory_order_release);
+    return false;
+  }
+  if (flush_now && s.uni_ext->flush_queue != nullptr) {
+    const mf_backend_status_v1 fst = s.uni_ext->flush_queue(s.instance, s.queue);
+    if (fst != MF_BACKEND_SUCCESS) {
+      s.wedged.store(true, std::memory_order_release);
+      return false;
+    }
+  }
+  s.queued_count.fetch_add(1U, std::memory_order_relaxed);
+  s.has_pending.store(true, std::memory_order_release);
+  return true;
+}
+
+void mf_vk_graph_destroy(uint64_t graph_handle) {
+  if (graph_handle == 0U) {
+    return;
+  }
+  auto& s = state();
+  if (s.initialized.load(std::memory_order_acquire) && s.uni_ext != nullptr &&
+      s.uni_ext->destroy_graph != nullptr) {
+    s.uni_ext->destroy_graph(s.instance, graph_handle);
+  }
+}
+
+bool mf_vk_step_params_update(const uint32_t* n_kv_arr, const uint32_t* mask_st_t_arr,
+                              uint32_t count) {
+  if (count == 0U) {
+    return true;
+  }
+  if (n_kv_arr == nullptr || mask_st_t_arr == nullptr ||
+      count > VkDirectState::kMaxStepParamSlots || !ensure_initialized()) {
+    return false;
+  }
+  auto& s = state();
+  std::lock_guard lock(s.step_params_mu);
+  if (!ensure_step_params_buffer_locked(s)) {
+    return false;
+  }
+  bool changed = (count != s.last_step_params_count);
+  if (!changed) {
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      if (s.last_step_params[i].n_kv != n_kv_arr[i] ||
+          s.last_step_params[i].mask_st_t != mask_st_t_arr[i]) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) {
+    return true;
+  }
+
+  // ZOS zero-sync path: when a previous async UniGraph is still running on GPU, stage the new
+  // step params into the 16-slot HostCached ring and enqueue a GPU-side D2D vkCmdCopyBuffer
+  // ordered strictly after the previous graph and before the next graph replay!
+  if (s.has_pending.load(std::memory_order_acquire)) {
+    if (s.step_params_ring_mem != 0U && s.step_params_ring_cpu != nullptr &&
+        s.api->copy != nullptr) {
+      const std::uint32_t slot = s.step_params_ring_cursor;
+      s.step_params_ring_cursor = (slot + 1U) % VkDirectState::kStepParamRingSlots;
+      const mf_backend_event_v1 slot_ev = s.step_params_ring_events[slot];
+      if (slot_ev != 0U && s.api->query_event != nullptr && s.api->wait_event != nullptr) {
+        std::uint32_t complete = 1U;
+        if (s.api->query_event(s.instance, slot_ev, &complete) == MF_BACKEND_SUCCESS &&
+            complete == 0U) {
+          (void)s.api->wait_event(s.instance, slot_ev, kSyncTimeoutNs);
+        }
+      }
+      auto* dst_slot = s.step_params_ring_cpu +
+                       static_cast<std::size_t>(slot) * VkDirectState::kMaxStepParamSlots;
+      for (std::uint32_t i = 0U; i < count; ++i) {
+        dst_slot[i].n_kv = n_kv_arr[i];
+        dst_slot[i].mask_st_t = mask_st_t_arr[i];
+        s.last_step_params[i].n_kv = n_kv_arr[i];
+        s.last_step_params[i].mask_st_t = mask_st_t_arr[i];
+      }
+      s.last_step_params_count = count;
+
+      mf_backend_copy_v1 cp{};
+      cp.struct_size = sizeof(cp);
+      cp.source = s.step_params_ring_mem;
+      cp.destination = s.step_params_mem;
+      cp.source_offset = static_cast<std::uint64_t>(slot) * VkDirectState::kMaxStepParamSlots *
+                         sizeof(VkDirectState::StepParamEntry);
+      cp.destination_offset = 0U;
+      cp.byte_count = static_cast<std::uint64_t>(count) * sizeof(VkDirectState::StepParamEntry);
+      cp.flags = 0U;
+      if (s.api->copy(s.instance, s.queue, &cp, slot_ev) == MF_BACKEND_SUCCESS) {
+        s.step_params_ring_copy_count.fetch_add(1U, std::memory_order_relaxed);
+        s.has_pending.store(true, std::memory_order_release);
+        return true;
+      }
+    }
+    // Fallback if ring unavailable: drain prior GPU work before direct CPU write.
+    const bool prev_forbid = g_tls_forbid_sync;
+    g_tls_forbid_sync = false;
+    const bool ok = mf_vk_queue_flush();
+    g_tls_forbid_sync = prev_forbid;
+    if (!ok) {
+      return false;
+    }
+  }
+  for (std::uint32_t i = 0U; i < count; ++i) {
+    s.step_params_cpu[i].n_kv = n_kv_arr[i];
+    s.step_params_cpu[i].mask_st_t = mask_st_t_arr[i];
+    s.last_step_params[i].n_kv = n_kv_arr[i];
+    s.last_step_params[i].mask_st_t = mask_st_t_arr[i];
+  }
+  s.last_step_params_count = count;
+  return true;
+}
+
+uint64_t mf_vk_step_params_ring_copies(void) {
+  return state().step_params_ring_copy_count.load(std::memory_order_relaxed);
+}
+
+bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,
+                            uint64_t seeds_va, uint64_t positions_va, uint64_t probs_stride,
+                            uint32_t vocab, uint32_t rows, uint32_t stream_kind) {
+  if (!out_tokens_va || !probs_va || !seeds_va || !positions_va || !vocab || !rows ||
+      probs_stride < static_cast<std::uint64_t>(vocab) * 4ULL) {
+    return false;
+  }
+  PcSampleFixedF32 pc{out_tokens_va, out_logprobs_va, probs_va, seeds_va, positions_va,
+                      probs_stride,  vocab,           rows,     stream_kind, 0U};
+  return submit_shader(SH_SAMPLE_FIXED_F32, &pc, sizeof(pc), 1U, rows, 1U);
+}
+
+bool mf_vk_rejection_sample_f32(uint64_t out_tokens_va, uint64_t out_accepted_va,
+                                uint64_t target_probs_va, uint64_t draft_probs_va,
+                                uint64_t draft_tokens_va, uint64_t seeds_va, uint64_t positions_va,
+                                uint64_t probs_stride, uint32_t vocab, uint32_t rows) {
+  if (!out_tokens_va || !target_probs_va || !draft_probs_va || !draft_tokens_va || !seeds_va ||
+      !positions_va || !vocab || !rows ||
+      probs_stride < static_cast<std::uint64_t>(vocab) * 4ULL) {
+    return false;
+  }
+  PcRejectionSampleF32 pc{out_tokens_va, out_accepted_va, target_probs_va, draft_probs_va,
+                          draft_tokens_va, seeds_va, positions_va, probs_stride, vocab, rows};
+  return submit_shader(SH_REJECTION_SAMPLE_F32, &pc, sizeof(pc), 1U, rows, 1U);
+}
+
+bool mf_vk_direct_copy_h2d_async(void* dst_mapped, const void* src_host, size_t bytes) {
+  if (dst_mapped == nullptr || src_host == nullptr || bytes == 0U ||
+      bytes > VkDirectState::kAsyncH2dSlotBytes || !ensure_initialized() || g_tls_capturing) {
+    return false;
+  }
+  auto& s = state();
+  if (!s.has_pending.load(std::memory_order_acquire) || s.api->copy == nullptr) {
+    return false;
+  }
+
+  // Resolve target Vulkan memory handle and byte offset inside s.allocs.
+  const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst_mapped);
+  const auto dst_end = dst_addr + bytes;
+  mf_backend_memory_v1 dst_mem = 0U;
+  std::uint64_t dst_off = 0U;
+  {
+    std::shared_lock lock(s.alloc_mu);
+    const auto it = std::upper_bound(
+        s.allocs.begin(), s.allocs.end(), dst_addr,
+        [](std::uintptr_t a, const AllocRecord& r) { return a < r.host_begin; });
+    if (it != s.allocs.begin()) {
+      const auto& r = *(it - 1);
+      if (dst_addr >= r.host_begin && dst_end <= r.host_end && r.mem != 0U) {
+        dst_mem = r.mem;
+        dst_off = static_cast<std::uint64_t>(dst_addr - r.host_begin);
+      }
+    }
+  }
+  if (dst_mem == 0U) {
+    return false;
+  }
+
+  std::lock_guard lock(s.async_h2d_mu);
+  if (s.async_h2d_ring_mem == 0U || s.async_h2d_ring_cpu == nullptr) {
+    const std::size_t ring_bytes =
+        VkDirectState::kAsyncH2dRingSlots * VkDirectState::kAsyncH2dSlotBytes;
+    mf_backend_memory_v1 ring_mem = 0U;
+    mf_backend_status_v1 rst = MF_BACKEND_UNSUPPORTED;
+    if (s.uni_ext->allocate_host_cached != nullptr) {
+      rst = s.uni_ext->allocate_host_cached(s.instance, s.context, ring_bytes, 4096ULL, &ring_mem);
+    }
+    if (rst != MF_BACKEND_SUCCESS || ring_mem == 0U) {
+      rst = s.api->allocate_memory(s.instance, s.context, ring_bytes, 4096ULL, &ring_mem);
+    }
+    if (rst != MF_BACKEND_SUCCESS || ring_mem == 0U) {
+      return false;
+    }
+    void* ring_ptr = nullptr;
+    std::uint64_t ring_va = 0U;
+    if (s.uni_ext->get_memory_info(s.instance, ring_mem, &ring_ptr, &ring_va) !=
+            MF_BACKEND_SUCCESS ||
+        ring_ptr == nullptr) {
+      s.api->free_memory(s.instance, ring_mem);
+      return false;
+    }
+    s.async_h2d_ring_mem = ring_mem;
+    s.async_h2d_ring_cpu = static_cast<std::uint8_t*>(ring_ptr);
+    s.async_h2d_ring_cursor = 0U;
+    if (s.api->create_event != nullptr) {
+      for (auto& ev : s.async_h2d_ring_events) {
+        (void)s.api->create_event(s.instance, s.context, &ev);
+      }
+    }
+  }
+
+  const std::uint32_t slot = s.async_h2d_ring_cursor;
+  s.async_h2d_ring_cursor = (slot + 1U) % VkDirectState::kAsyncH2dRingSlots;
+  const mf_backend_event_v1 slot_ev = s.async_h2d_ring_events[slot];
+  if (slot_ev != 0U && s.api->query_event != nullptr && s.api->wait_event != nullptr) {
+    std::uint32_t complete = 1U;
+    if (s.api->query_event(s.instance, slot_ev, &complete) == MF_BACKEND_SUCCESS &&
+        complete == 0U) {
+      (void)s.api->wait_event(s.instance, slot_ev, kSyncTimeoutNs);
+    }
+  }
+
+  const std::size_t slot_off = static_cast<std::size_t>(slot) * VkDirectState::kAsyncH2dSlotBytes;
+  std::memcpy(s.async_h2d_ring_cpu + slot_off, src_host, bytes);
+
+  mf_backend_copy_v1 cp{};
+  cp.struct_size = sizeof(cp);
+  cp.source = s.async_h2d_ring_mem;
+  cp.destination = dst_mem;
+  cp.source_offset = slot_off;
+  cp.destination_offset = dst_off;
+  cp.byte_count = bytes;
+  cp.flags = 0U;
+  if (s.api->copy(s.instance, s.queue, &cp, slot_ev) != MF_BACKEND_SUCCESS) {
+    return false;
+  }
+  s.has_pending.store(true, std::memory_order_release);
+  return true;
+}
+
+uint64_t mf_vk_event_create(void) {
+  if (!ensure_initialized()) {
+    return 0U;
+  }
+  auto& s = state();
+  if (s.api->create_event == nullptr) {
+    return 0U;
+  }
+  mf_backend_event_v1 ev = 0U;
+  if (s.api->create_event(s.instance, s.context, &ev) != MF_BACKEND_SUCCESS) {
+    return 0U;
+  }
+  return ev;
+}
+
+void mf_vk_event_destroy(uint64_t event_handle) {
+  if (event_handle == 0U) {
+    return;
+  }
+  auto& s = state();
+  if (s.initialized.load(std::memory_order_acquire) && s.api != nullptr &&
+      s.api->destroy_event != nullptr) {
+    s.api->destroy_event(s.instance, event_handle);
+  }
+}
+
+bool mf_vk_event_record(uint64_t event_handle) {
+  if (event_handle == 0U || !ensure_initialized()) {
+    return false;
+  }
+  auto& s = state();
+  if (s.api->copy == nullptr) {
+    return false;
+  }
+  {
+    std::lock_guard lock(s.event_marker_mu);
+    if (s.event_marker_mem == 0U) {
+      mf_backend_memory_v1 mem = 0U;
+      if (s.api->allocate_memory(s.instance, s.context, 64U, 64U, &mem) != MF_BACKEND_SUCCESS ||
+          mem == 0U) {
+        return false;
+      }
+      s.event_marker_mem = mem;
+    }
+  }
+  // Record an ordered 4-byte non-overlapping copy on the active queue to bind event_handle
+  // to the exact current timeline point without stalling the CPU.
+  mf_backend_copy_v1 cp{};
+  cp.struct_size = sizeof(cp);
+  cp.source = s.event_marker_mem;
+  cp.destination = s.event_marker_mem;
+  cp.source_offset = 0U;
+  cp.destination_offset = 4U;
+  cp.byte_count = 4U;
+  cp.flags = 0U;
+  if (s.api->copy(s.instance, s.queue, &cp, event_handle) != MF_BACKEND_SUCCESS) {
+    return false;
+  }
+  if (s.uni_ext != nullptr && s.uni_ext->flush_queue != nullptr && !g_tls_capturing) {
+    (void)s.uni_ext->flush_queue(s.instance, s.queue);
+  }
+  s.has_pending.store(true, std::memory_order_release);
+  return true;
+}
+
+bool mf_vk_event_wait_queue(uint64_t event_handle) {
+  if (event_handle == 0U || !ensure_initialized()) {
+    return false;
+  }
+  auto& s = state();
+  if (s.uni_ext != nullptr && s.uni_ext->queue_wait_event != nullptr) {
+    return s.uni_ext->queue_wait_event(s.instance, s.queue, event_handle) == MF_BACKEND_SUCCESS;
+  }
+  return mf_vk_event_synchronize(event_handle);
+}
+
+bool mf_vk_event_synchronize(uint64_t event_handle) {
+  if (event_handle == 0U || !ensure_initialized()) {
+    return false;
+  }
+  auto& s = state();
+  if (s.api->wait_event == nullptr) {
+    return mf_vk_queue_flush();
+  }
+  if (s.uni_ext != nullptr && s.uni_ext->flush_queue != nullptr && !g_tls_capturing) {
+    (void)s.uni_ext->flush_queue(s.instance, s.queue);
+  }
+  const std::uint64_t t0 = now_ns();
+  const mf_backend_status_v1 st = s.api->wait_event(s.instance, event_handle, kSyncTimeoutNs);
+  s.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  return st == MF_BACKEND_SUCCESS;
 }
 
 uint64_t mf_vk_queue_queued(void) {

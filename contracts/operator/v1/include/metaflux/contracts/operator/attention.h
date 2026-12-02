@@ -101,6 +101,32 @@ typedef struct mf_direct_to_kv_descriptor {
   uint32_t reserved[4];
 } mf_direct_to_kv_descriptor_t;
 
+/* Multi-Head Latent Attention (MLA) paged KV descriptor for absorbed low-rank KV caches
+ * (e.g. DeepSeek-V2/V3/R1 latent compression: shared c_KV [kv_lora_rank] + decoupled k_RoPE). */
+typedef struct mf_mla_attention_descriptor {
+  uint32_t schema_version;
+  uint32_t batch_size;
+  uint32_t num_heads_q;
+  uint32_t kv_lora_rank;
+  uint32_t qk_nope_head_dim;
+  uint32_t qk_rope_head_dim;
+  uint32_t v_head_dim;
+  uint32_t block_size;
+  uint32_t max_context_len;
+  float sm_scale;
+
+  uint64_t q_nope_ptr;
+  uint64_t q_rope_ptr;
+  uint64_t kv_latent_cache_ptr;
+  uint64_t k_rope_cache_ptr;
+  uint64_t block_tables_ptr;
+  uint64_t context_lens_ptr;
+  uint64_t out_ptr;
+
+  uint32_t block_table_stride;
+  uint32_t reserved[3];
+} mf_mla_attention_descriptor_t;
+
 #ifdef __cplusplus
 }
 #endif

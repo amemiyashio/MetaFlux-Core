@@ -9,6 +9,7 @@ add_library(metaflux_compute_core
   src/sub_byte_quant.cpp
   src/direct_to_kv.cpp
   src/power_steering.cpp
+  src/kv_block_allocator.cpp
 )
 
 

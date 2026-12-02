@@ -1,0 +1,204 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// MoE Grouped Wave32 Cooperative Matrix FP16->FP32 GEMM:
+//   For each expert e in [0, num_experts):
+//     rows p in [expert_offsets[e], expert_offsets[e + 1])
+//     Out[p, n] = w[p] * sum_k A[token_indices[p], k] * B_experts[e, n, k]
+// Grid: (div_ceil(N, 64), max_m_tiles_per_expert, num_experts).
+// Empty experts and uneven expert token counts early-exit in 1 cycle with zero host sync.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t a_addr;
+  uint64_t b_experts_addr;
+  uint64_t out_addr;
+  uint64_t expert_offsets_addr;
+  uint64_t token_indices_addr;
+  uint64_t token_weights_addr;
+  uint num_experts;
+  uint N;
+  uint K;
+  uint pad0;
+} pc;
+
+const uint BM = 32u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint SA_STRIDE = 9u;
+const uint SB_STRIDE = 9u;
+
+shared uvec2 smemA[BM * SA_STRIDE];
+shared uvec2 smemB[BN * SB_STRIDE];
+shared uint smemTokIdx[BM];
+shared float smemTokW[BM];
+shared float smemOut[4u * 256u];
+
+void store_expert_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
+                       F32WriteBuf Out, uint sg_id, uint lane, uint row_start, uint tile_m,
+                       uint m_e, uint sg_row, uint gc_base) {
+  const uint base = sg_id * 256u;
+  coopMatStore(mat, smemOut, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint idx = lane; idx < 256u; idx += 32u) {
+    const uint r = idx >> 4u;
+    const uint c = idx & 15u;
+    const uint local_m = tile_m + sg_row + r;
+    const uint gc = gc_base + c;
+    if (local_m < m_e && gc < pc.N) {
+      const float w = smemTokW[sg_row + r];
+      Out.data[(row_start + local_m) * pc.N + gc] = smemOut[base + idx] * w;
+    }
+  }
+  subgroupBarrier();
+}
+
+void main() {
+  const uint e = gl_WorkGroupID.z;
+  const uint tile_col = gl_WorkGroupID.x * BN;
+  const uint tile_m = gl_WorkGroupID.y * BM;
+  if (e >= pc.num_experts || tile_col >= pc.N) {
+    return;
+  }
+
+  U32Buf Offsets = U32Buf(pc.expert_offsets_addr);
+  const uint row_start = Offsets.data[e];
+  const uint row_end = Offsets.data[e + 1u];
+  if (row_end <= row_start) {
+    return;
+  }
+  const uint m_e = row_end - row_start;
+  if (tile_m >= m_e) {
+    return;
+  }
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg_id = gl_SubgroupID;          // 0..3
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+  const uint sg_row = (sg_id >> 1u) * 16u;   // 0, 16
+  const uint sg_col = (sg_id & 1u) * 32u;    // 0, 32
+
+  U32Buf TokIdx = U32Buf(pc.token_indices_addr);
+  if (tid < BM) {
+    const uint local_m = tile_m + tid;
+    if (local_m < m_e) {
+      const uint p = row_start + local_m;
+      smemTokIdx[tid] = TokIdx.data[p];
+      if (pc.token_weights_addr != uint64_t(0)) {
+        F32ReadBuf W = F32ReadBuf(pc.token_weights_addr);
+        smemTokW[tid] = W.data[p];
+      } else {
+        smemTokW[tid] = 1.0;
+      }
+    } else {
+      smemTokIdx[tid] = 0u;
+      smemTokW[tid] = 0.0;
+    }
+  }
+  barrier();
+
+  F16Buf A = F16Buf(pc.a_addr);
+  F16Buf B = F16Buf(pc.b_experts_addr);
+  F32WriteBuf Out = F32WriteBuf(pc.out_addr);
+  const uint expert_b_base = e * pc.N * pc.K;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  for (uint k_base = 0u; k_base < pc.K; k_base += BK) {
+    // 1. Gather A rows via smemTokIdx[r] -> smemA[32, 32]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      const uint idx = tid + pass * 128u; // 0..255
+      const uint r = idx >> 3u;           // 0..31
+      const uint kv = idx & 7u;           // 0..7
+      const uint local_m = tile_m + r;
+      const uint k_off = k_base + (kv << 2u);
+      if (local_m < m_e) {
+        const uint src_row = smemTokIdx[r];
+        const uint a_base = src_row * pc.K + k_off;
+        f16vec4 v = f16vec4(0.0hf);
+        if (k_off + 3u < pc.K) {
+          v = f16vec4(A.data[a_base + 0u], A.data[a_base + 1u],
+                      A.data[a_base + 2u], A.data[a_base + 3u]);
+        } else {
+          if (k_off + 0u < pc.K) v.x = A.data[a_base + 0u];
+          if (k_off + 1u < pc.K) v.y = A.data[a_base + 1u];
+          if (k_off + 2u < pc.K) v.z = A.data[a_base + 2u];
+        }
+        const u16vec4 h = float16BitsToUint16(v);
+        smemA[r * SA_STRIDE + kv] = uvec2(pack32(h.xy), pack32(h.zw));
+      } else {
+        smemA[r * SA_STRIDE + kv] = uvec2(0u);
+      }
+    }
+
+    // 2. Load expert e weight B_experts[e, tile_col + c, k_base..+31] -> smemB[64, 32]
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      const uint idx = tid + pass * 128u; // 0..511
+      const uint c = idx >> 3u;           // 0..63
+      const uint kv = idx & 7u;           // 0..7
+      const uint gc = tile_col + c;
+      const uint k_off = k_base + (kv << 2u);
+      if (gc < pc.N) {
+        const uint b_base = expert_b_base + gc * pc.K + k_off;
+        f16vec4 v = f16vec4(0.0hf);
+        if (k_off + 3u < pc.K) {
+          v = f16vec4(B.data[b_base + 0u], B.data[b_base + 1u],
+                      B.data[b_base + 2u], B.data[b_base + 3u]);
+        } else {
+          if (k_off + 0u < pc.K) v.x = B.data[b_base + 0u];
+          if (k_off + 1u < pc.K) v.y = B.data[b_base + 1u];
+          if (k_off + 2u < pc.K) v.z = B.data[b_base + 2u];
+        }
+        const u16vec4 h = float16BitsToUint16(v);
+        smemB[c * SB_STRIDE + kv] = uvec2(pack32(h.xy), pack32(h.zw));
+      } else {
+        smemB[c * SB_STRIDE + kv] = uvec2(0u);
+      }
+    }
+
+    barrier();
+
+    for (uint kv = 0u; kv < 8u; kv += 4u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a_mat;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_mat0, b_mat1;
+      coopMatLoad(a_mat, smemA, sg_row * SA_STRIDE + kv, SA_STRIDE,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b_mat0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b_mat1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      acc0 = coopMatMulAdd(a_mat, b_mat0, acc0);
+      acc1 = coopMatMulAdd(a_mat, b_mat1, acc1);
+    }
+
+    barrier();
+  }
+
+  store_expert_tile(acc0, Out, sg_id, lane, row_start, tile_m, m_e, sg_row, tile_col + sg_col + 0u);
+  store_expert_tile(acc1, Out, sg_id, lane, row_start, tile_m, m_e, sg_row,
+                    tile_col + sg_col + 16u);
+}

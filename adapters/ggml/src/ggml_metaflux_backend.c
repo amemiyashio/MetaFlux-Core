@@ -6,6 +6,7 @@
 #include "metaflux_compute.h"
 #include "metaflux_matmul.h"
 #include "metaflux_ops.h"
+#include "metaflux_quant.h"
 #include "metaflux_tensor.h"
 
 #include <stdio.h>
@@ -80,7 +81,11 @@ static void metaflux_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_p
     props->caps.async = metaflux_async_backend_enabled();
     props->caps.host_buffer = false;
     props->caps.buffer_from_host_ptr = false;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    props->caps.events = true;
+#else
     props->caps.events = false;
+#endif
 }
 
 static ggml_backend_t metaflux_backend_create(ggml_backend_dev_t dev, const char * params);
@@ -167,6 +172,62 @@ static bool metaflux_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buff
     return buft == metaflux_buft(dev);
 }
 
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+static ggml_backend_event_t metaflux_dev_event_new(ggml_backend_dev_t dev) {
+    if (!metaflux_bridge_up()) {
+        return NULL;
+    }
+    const uint64_t handle = mf_vk_event_create();
+    if (handle == 0U) {
+        return NULL;
+    }
+    struct ggml_backend_event * ev = calloc(1, sizeof(struct ggml_backend_event));
+    if (ev == NULL) {
+        mf_vk_event_destroy(handle);
+        return NULL;
+    }
+    ev->device = dev;
+    ev->context = (void *) (uintptr_t) handle;
+    return ev;
+}
+
+static void metaflux_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    (void) dev;
+    if (event == NULL) {
+        return;
+    }
+    const uint64_t handle = (uint64_t) (uintptr_t) event->context;
+    if (handle != 0U) {
+        mf_vk_event_destroy(handle);
+    }
+    free(event);
+}
+
+static void metaflux_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    (void) dev;
+    if (event == NULL || event->context == NULL) {
+        return;
+    }
+    (void) mf_vk_event_synchronize((uint64_t) (uintptr_t) event->context);
+}
+
+static void metaflux_backend_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    (void) backend;
+    if (event == NULL || event->context == NULL) {
+        return;
+    }
+    (void) mf_vk_event_record((uint64_t) (uintptr_t) event->context);
+}
+
+static void metaflux_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    (void) backend;
+    if (event == NULL || event->context == NULL) {
+        return;
+    }
+    (void) mf_vk_event_wait_queue((uint64_t) (uintptr_t) event->context);
+}
+#endif
+
 static const struct ggml_backend_device_i metaflux_device_iface = {
     .get_name             = metaflux_dev_name,
     .get_description      = metaflux_dev_description,
@@ -180,9 +241,15 @@ static const struct ggml_backend_device_i metaflux_device_iface = {
     .supports_op          = metaflux_dev_supports_op,
     .supports_buft        = metaflux_dev_supports_buft,
     .offload_op           = NULL,
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    .event_new            = metaflux_dev_event_new,
+    .event_free           = metaflux_dev_event_free,
+    .event_synchronize    = metaflux_dev_event_synchronize,
+#else
     .event_new            = NULL,
     .event_free           = NULL,
     .event_synchronize    = NULL,
+#endif
 };
 
 /* ---------------------------------------------------------------- backend */
@@ -192,7 +259,164 @@ static const char * metaflux_backend_name(ggml_backend_t backend) {
     return METAFLUX_BACKEND_NAME;
 }
 
+static void metaflux_backend_free(ggml_backend_t backend);
+
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+
+enum {
+    MF_VK_GRAPH_CACHE_SLOTS = 8U,
+    MF_VK_GRAPH_MAX_ATTN    = 512U
+};
+
+typedef struct {
+    uint64_t h1;
+    uint64_t h2;
+    uint64_t generation;
+    uint64_t map_epoch;
+    uint64_t graph_handle;
+    uint64_t last_used;
+    uint32_t n_exec;
+    uint32_t n_attn;
+    uint32_t seen_count;
+    bool uncapturable;
+} mf_vk_graph_cache_entry_t;
+
+static mf_vk_graph_cache_entry_t g_vk_graph_cache[MF_VK_GRAPH_CACHE_SLOTS];
+static uint64_t g_vk_graph_cache_gen = 0U;
+static uint64_t g_vk_graph_cache_map_epoch = 0U;
+static uint64_t g_vk_graph_cache_tick = 0U;
+static uint64_t g_vk_graph_captures = 0U;
+static uint64_t g_vk_graph_replays = 0U;
+static uint64_t g_vk_graph_fallbacks = 0U;
+static int g_vk_graph_stats_reg = 0;
+
+static void mf_vk_graph_report_stats(void) {
+    if (g_vk_graph_captures > 0U || g_vk_graph_replays > 0U || g_vk_graph_fallbacks > 0U) {
+        fprintf(stderr,
+                "MetaFlux Vulkan-Uni UniGraph: captures=%llu replays=%llu fallbacks=%llu "
+                "step_ring_copies=%llu\n",
+                (unsigned long long) g_vk_graph_captures,
+                (unsigned long long) g_vk_graph_replays,
+                (unsigned long long) g_vk_graph_fallbacks,
+                (unsigned long long) mf_vk_step_params_ring_copies());
+    }
+}
+
+static bool mf_vk_graph_capture_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * env = getenv("METAFLUX_VULKAN_GRAPH_CAPTURE");
+        cached = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+        if (cached != 0 && !g_vk_graph_stats_reg) {
+            g_vk_graph_stats_reg = 1;
+            atexit(mf_vk_graph_report_stats);
+        }
+    }
+    return cached != 0;
+}
+
+static void mf_vk_graph_cache_clear(void) {
+    for (uint32_t i = 0U; i < MF_VK_GRAPH_CACHE_SLOTS; ++i) {
+        if (g_vk_graph_cache[i].graph_handle != 0U) {
+            mf_vk_graph_destroy(g_vk_graph_cache[i].graph_handle);
+        }
+        memset(&g_vk_graph_cache[i], 0, sizeof(g_vk_graph_cache[i]));
+    }
+}
+
+static inline void mf_hash_mix_u64(uint64_t * h1, uint64_t * h2, uint64_t v) {
+    *h1 = (*h1 ^ v) * UINT64_C(1099511628211);
+    uint64_t z = v + UINT64_C(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    *h2 = ((*h2 << 13) | (*h2 >> 51)) ^ (z ^ (z >> 31));
+}
+
+static bool mf_vk_graph_signature(struct ggml_cgraph * cgraph, int n_nodes, int last_exec,
+                                  uint64_t mode_bits, uint64_t * out_h1, uint64_t * out_h2,
+                                  uint32_t * out_n_exec, uint32_t * out_n_attn,
+                                  uint32_t * n_kv_arr, uint32_t * mask_st_t_arr) {
+    uint64_t h1 = UINT64_C(14695981039346656037);
+    uint64_t h2 = UINT64_C(0x243f6a8885a308d3);
+    mf_hash_mix_u64(&h1, &h2, mode_bits);
+    mf_hash_mix_u64(&h1, &h2, (uint64_t) last_exec);
+
+    uint32_t n_exec = 0U;
+    uint32_t n_attn = 0U;
+    for (int i = 0; i <= last_exec && i < n_nodes; ++i) {
+        struct ggml_tensor * node = ggml_graph_node(cgraph, i);
+        if (ggml_is_empty(node) || node->op == GGML_OP_NONE || metaflux_is_meta_op(node->op)) {
+            continue;
+        }
+        ++n_exec;
+        mf_hash_mix_u64(&h1, &h2, ((uint64_t) node->op << 32) | (uint64_t) node->type);
+        mf_hash_mix_u64(&h1, &h2, (uint64_t) (uintptr_t) node->data);
+        for (int d = 0; d < 4; ++d) {
+            mf_hash_mix_u64(&h1, &h2, (uint64_t) node->ne[d]);
+            mf_hash_mix_u64(&h1, &h2, (uint64_t) node->nb[d]);
+        }
+        for (int p = 0; p < (int) (sizeof(node->op_params) / sizeof(uint32_t)); ++p) {
+            uint32_t pv = 0U;
+            memcpy(&pv, &node->op_params[p], sizeof(pv));
+            if (pv != 0U) {
+                mf_hash_mix_u64(&h1, &h2, ((uint64_t) p << 32) | pv);
+            }
+        }
+        const bool is_attn = (node->op == GGML_OP_FLASH_ATTN_EXT);
+        if (is_attn) {
+            if (n_attn >= MF_VK_GRAPH_MAX_ATTN) {
+                return false;
+            }
+            const struct ggml_tensor * k = node->src[1];
+            const struct ggml_tensor * mask = node->src[3];
+            if (!k || k->ne[1] <= 0 || k->ne[1] > UINT32_MAX) {
+                return false;
+            }
+            n_kv_arr[n_attn] = (uint32_t) k->ne[1];
+            mask_st_t_arr[n_attn] = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
+            ++n_attn;
+        }
+        for (int s = 0; s < 4; ++s) {
+            const struct ggml_tensor * src = node->src[s];
+            if (src == NULL) {
+                mf_hash_mix_u64(&h1, &h2, UINT64_C(0xdead0000) | (uint64_t) s);
+                continue;
+            }
+            mf_hash_mix_u64(&h1, &h2, ((uint64_t) s << 32) | (uint64_t) src->type);
+            mf_hash_mix_u64(&h1, &h2, (uint64_t) (uintptr_t) src->data);
+            for (int d = 0; d < 4; ++d) {
+                /* For FLASH_ATTN_EXT, K/V ne[1] (n_kv) and mask ne[0]/nb[1] (mask_st_t)
+                 * are passed dynamically via the HostCached step_params BDA buffer! */
+                if (is_attn && ((s == 1 || s == 2) && d == 1)) {
+                    mf_hash_mix_u64(&h1, &h2, (uint64_t) src->nb[d]);
+                    continue;
+                }
+                if (is_attn && s == 3 && d == 0) {
+                    mf_hash_mix_u64(&h1, &h2, (uint64_t) src->nb[0]);
+                    continue;
+                }
+                if (is_attn && s == 3 && d == 1) {
+                    mf_hash_mix_u64(&h1, &h2, (uint64_t) src->ne[1]);
+                    continue;
+                }
+                mf_hash_mix_u64(&h1, &h2, (uint64_t) src->ne[d]);
+                mf_hash_mix_u64(&h1, &h2, (uint64_t) src->nb[d]);
+            }
+        }
+    }
+    *out_h1 = h1;
+    *out_h2 = h2;
+    *out_n_exec = n_exec;
+    *out_n_attn = n_attn;
+    return n_exec > 0U;
+}
+
+#endif /* METAFLUX_GGML_BACKEND_VULKAN */
+
 static void metaflux_backend_free(ggml_backend_t backend) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_graph_cache_clear();
+#endif
     (void) mf_queue_flush();
     free(backend);
 }
@@ -205,6 +429,12 @@ static void metaflux_backend_synchronize(ggml_backend_t backend) {
 static void metaflux_backend_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor,
                                               const void * data, size_t offset, size_t size) {
     (void) backend;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (size > 0U && size <= 65536U &&
+        mf_vk_direct_copy_h2d_async((char *) tensor->data + offset, data, size)) {
+        return;
+    }
+#endif
     metaflux_buffer_copy_set(tensor, data, offset, size);
 }
 
@@ -308,8 +538,117 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     const bool f16_cast_enabled = fuse_f16_cast_cached != 0 && cast_enabled && weights_w4;
     const bool f16_cast_allow_m1 = fuse_f16_m1_blocked_cached == 0;
 
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_graph_cache_entry_t * capture_slot = NULL;
+    uint32_t capture_slot_idx = 0U;
+    bool capturing_this_graph = false;
+    uint32_t attn_n_kv[MF_VK_GRAPH_MAX_ATTN];
+    uint32_t attn_mask_st[MF_VK_GRAPH_MAX_ATTN];
+    uint32_t sig_n_attn = 0U;
+
+    if (mf_vk_graph_capture_enabled() && last_exec > 0 && mf_gpu_compute_enabled() &&
+        mf_vk_graph_capture_supported()) {
+        const uint64_t cur_gen = mf_vk_direct_generation();
+        const uint64_t cur_map_epoch = mf_vk_direct_map_epoch();
+        if (cur_gen != g_vk_graph_cache_gen || cur_map_epoch != g_vk_graph_cache_map_epoch) {
+            mf_vk_graph_cache_clear();
+            g_vk_graph_cache_gen = cur_gen;
+            g_vk_graph_cache_map_epoch = cur_map_epoch;
+        }
+        const uint64_t mode_bits =
+            ((uint64_t) reuse_cached) |
+            ((uint64_t) (weights_w4 ? 1 : 0) << 4) |
+            ((uint64_t) (fuse_norm_mul_cached ? 1 : 0) << 5) |
+            ((uint64_t) (fuse_res_norm_cached ? 1 : 0) << 6) |
+            ((uint64_t) (fuse_mm_bias_cached ? 1 : 0) << 7) |
+            ((uint64_t) (f16_cast_enabled ? 1 : 0) << 8) |
+            ((uint64_t) (f16_cast_allow_m1 ? 1 : 0) << 9) |
+            ((uint64_t) (fuse_ffn_cached ? 1 : 0) << 10) |
+            ((uint64_t) (fuse_mm_res_norm_cached ? 1 : 0) << 11) |
+            ((uint64_t) (fuse_attn_f16_cached ? 1 : 0) << 12) |
+            ((uint64_t) (fuse_rope_kv_cached ? 1 : 0) << 13);
+        uint64_t h1 = 0U, h2 = 0U;
+        uint32_t sig_n_exec = 0U;
+        if (mf_vk_graph_signature(cgraph, n_nodes, last_exec, mode_bits, &h1, &h2,
+                                  &sig_n_exec, &sig_n_attn, attn_n_kv, attn_mask_st)) {
+            int found = -1;
+            int victim = 0;
+            uint64_t oldest_tick = UINT64_MAX;
+            for (uint32_t si = 0U; si < MF_VK_GRAPH_CACHE_SLOTS; ++si) {
+                const mf_vk_graph_cache_entry_t * e = &g_vk_graph_cache[si];
+                if (e->seen_count > 0U && e->h1 == h1 && e->h2 == h2 &&
+                    e->n_exec == sig_n_exec && e->n_attn == sig_n_attn &&
+                    e->generation == cur_gen && e->map_epoch == cur_map_epoch) {
+                    found = (int) si;
+                    break;
+                }
+                if (e->seen_count == 0U && oldest_tick != 0U) {
+                    victim = (int) si;
+                    oldest_tick = 0U;
+                } else if (e->last_used < oldest_tick) {
+                    victim = (int) si;
+                    oldest_tick = e->last_used;
+                }
+            }
+            ++g_vk_graph_cache_tick;
+            if (found >= 0) {
+                mf_vk_graph_cache_entry_t * e = &g_vk_graph_cache[found];
+                e->last_used = g_vk_graph_cache_tick;
+                if (e->graph_handle != 0U) {
+                    if (mf_vk_step_params_update(attn_n_kv, attn_mask_st, sig_n_attn) &&
+                        mf_vk_graph_replay(e->graph_handle, metaflux_async_backend_enabled())) {
+                        ++g_vk_graph_replays;
+                        last_gpu_node = ggml_graph_node(cgraph, last_exec);
+                        mf_queue_set_graph_async(false);
+                        if (metaflux_async_backend_enabled()) {
+                            return GGML_STATUS_SUCCESS;
+                        }
+                        return mf_queue_flush() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                    }
+                    mf_vk_graph_destroy(e->graph_handle);
+                    e->graph_handle = 0U;
+                    e->uncapturable = true;
+                    ++g_vk_graph_fallbacks;
+                } else if (!e->uncapturable && e->seen_count >= 1U) {
+                    if (mf_vk_step_params_update(attn_n_kv, attn_mask_st, sig_n_attn) &&
+                        mf_vk_graph_begin_capture((uint32_t) found)) {
+                        capture_slot = e;
+                        capture_slot_idx = (uint32_t) found;
+                        capturing_this_graph = true;
+                    }
+                }
+                ++e->seen_count;
+            } else {
+                mf_vk_graph_cache_entry_t * e = &g_vk_graph_cache[victim];
+                if (e->graph_handle != 0U) {
+                    mf_vk_graph_destroy(e->graph_handle);
+                }
+                memset(e, 0, sizeof(*e));
+                e->h1 = h1;
+                e->h2 = h2;
+                e->generation = cur_gen;
+                e->map_epoch = cur_map_epoch;
+                e->n_exec = sig_n_exec;
+                e->n_attn = sig_n_attn;
+                e->seen_count = 1U;
+                e->last_used = g_vk_graph_cache_tick;
+            }
+        }
+    }
+    (void) capture_slot_idx;
+#endif /* METAFLUX_GGML_BACKEND_VULKAN */
+
     mf_use_table_t uses = {0};
     mf_use_table_build(&uses, cgraph, n_nodes);
+
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    /* Retry label: if capture aborts mid-graph (e.g. unexpected scratch resize),
+     * cancel capture cleanly (zero GPU work issued) and run normal dispatch once. */
+vk_dispatch_retry:
+    if (!capturing_this_graph && last_exec > 0) {
+        mf_vk_set_forbid_sync(true);
+    }
+#endif
 
     bool prev_was_topk = false;
     const void * prev_rope_dst = NULL;
@@ -754,6 +1093,24 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
             last_gpu_node = node;
             continue;
         }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        if (capturing_this_graph) {
+            (void) mf_vk_graph_end_capture(false);
+            capturing_this_graph = false;
+            if (capture_slot != NULL) {
+                capture_slot->uncapturable = true;
+            }
+            ++g_vk_graph_fallbacks;
+            positions = (struct prepared_input){0};
+            activation = (struct prepared_input){0};
+            mf_queue_begin_graph();
+            if (last_exec > 0) {
+                mf_queue_set_graph_async(true);
+            }
+            goto vk_dispatch_retry;
+        }
+        mf_vk_set_forbid_sync(false);
+#endif
         mf_queue_set_graph_async(false);
         (void)mf_queue_flush();
         if (getenv("MF_BACKEND_TRACE_OPS") != NULL) {
@@ -768,6 +1125,38 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
         }
         return GGML_STATUS_FAILED;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_set_forbid_sync(false);
+    if (capturing_this_graph) {
+        const uint64_t captured = mf_vk_graph_end_capture(true);
+        capturing_this_graph = false;
+        if (captured != 0U && capture_slot != NULL) {
+            capture_slot->graph_handle = captured;
+            capture_slot->map_epoch = mf_vk_direct_map_epoch();
+            g_vk_graph_cache_map_epoch = capture_slot->map_epoch;
+            ++g_vk_graph_captures;
+            mf_queue_set_graph_async(false);
+            if (!mf_vk_graph_replay(captured, metaflux_async_backend_enabled())) {
+                return GGML_STATUS_FAILED;
+            }
+            if (metaflux_async_backend_enabled()) {
+                return GGML_STATUS_SUCCESS;
+            }
+            return mf_queue_flush() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+        if (capture_slot != NULL) {
+            capture_slot->uncapturable = true;
+        }
+        ++g_vk_graph_fallbacks;
+        positions = (struct prepared_input){0};
+        activation = (struct prepared_input){0};
+        mf_queue_begin_graph();
+        if (last_exec > 0) {
+            mf_queue_set_graph_async(true);
+        }
+        goto vk_dispatch_retry;
+    }
+#endif
     mf_queue_set_graph_async(false);
     /* In async backend mode, the final node already released SYSTEM coherence and
      * rang the hardware doorbell; completion is awaited lazily on synchronize/get/set. */
@@ -791,8 +1180,13 @@ static const struct ggml_backend_i metaflux_backend_iface = {
     .graph_plan_update   = NULL,
     .graph_plan_compute  = NULL,
     .graph_compute       = metaflux_backend_graph_compute,
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    .event_record        = metaflux_backend_event_record,
+    .event_wait          = metaflux_backend_event_wait,
+#else
     .event_record        = NULL,
     .event_wait          = NULL,
+#endif
     .graph_optimize      = NULL,
 };
 

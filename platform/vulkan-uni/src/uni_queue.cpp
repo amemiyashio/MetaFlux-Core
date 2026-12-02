@@ -96,6 +96,11 @@ void UniQueue::abort_capture_locked() noexcept {
   capturing_ = false;
 }
 
+std::mutex& UniQueue::submit_mutex() noexcept {
+  return is_transfer_only_ ? device_.transfer_submit_mutex()
+                           : device_.queue_submit_mutex(queue_index_);
+}
+
 void UniQueue::destroy_handles() noexcept {
   std::lock_guard lock(mutex_);
   abort_capture_locked();
@@ -106,7 +111,7 @@ void UniQueue::destroy_handles() noexcept {
     if (submitted_timeline_ > retired_timeline_ && timeline_sem_ != VK_NULL_HANDLE) {
       (void)ensure_retired_locked(submitted_timeline_, kDefaultTimeoutNs);
     } else if (queue_ != VK_NULL_HANDLE && d.queue_wait_idle != nullptr) {
-      std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
+      std::lock_guard qlock(submit_mutex());
       (void)d.queue_wait_idle(queue_);
     }
 
@@ -233,7 +238,7 @@ mf_backend_status_v1 UniQueue::init_host_fence_buffer_locked() noexcept {
   return MF_BACKEND_SUCCESS;
 }
 
-mf_backend_status_v1 UniQueue::initialize() noexcept {
+mf_backend_status_v1 UniQueue::initialize(QueueKind kind) noexcept {
   std::lock_guard lock(mutex_);
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
@@ -241,7 +246,16 @@ mf_backend_status_v1 UniQueue::initialize() noexcept {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  queue_ = device_.acquire_compute_queue(&queue_index_);
+  if (kind == QueueKind::Transfer && device_.has_dedicated_transfer_queue()) {
+    queue_ = device_.transfer_queue();
+    queue_index_ = 0U;
+    queue_family_index_ = device_.info().transfer_family_index;
+    is_transfer_only_ = true;
+  } else {
+    queue_ = device_.acquire_compute_queue(&queue_index_);
+    queue_family_index_ = device_.info().compute_family_index;
+    is_transfer_only_ = false;
+  }
   if (queue_ == VK_NULL_HANDLE) {
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -262,7 +276,7 @@ mf_backend_status_v1 UniQueue::initialize() noexcept {
   pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
   pool_info.flags =
       VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-  pool_info.queueFamilyIndex = device_.info().compute_family_index;
+  pool_info.queueFamilyIndex = queue_family_index_;
   if (d.create_command_pool(dev, &pool_info, nullptr, &command_pool_) != VK_SUCCESS) {
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -277,7 +291,7 @@ mf_backend_status_v1 UniQueue::initialize() noexcept {
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
-  const bool need_fallback_pool = !device_.uses_push_descriptor();
+  const bool need_fallback_pool = !is_transfer_only_ && !device_.uses_push_descriptor();
   for (std::uint32_t i = 0U; i < kCommandRingSlots; ++i) {
     slots_[i].cmd = cbs[i];
     if (need_fallback_pool) {
@@ -428,11 +442,18 @@ mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
 void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-  barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-  barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  if (is_transfer_only_) {
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  } else {
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  }
 
   VkDependencyInfo dep{};
   dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -450,11 +471,18 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
 
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-  barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-  barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-  barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  if (is_transfer_only_) {
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  } else {
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  }
   if (flush_to_host) {
     barrier.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
     barrier.dstAccessMask |= VK_ACCESS_2_HOST_READ_BIT;
@@ -536,12 +564,14 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
 
   std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
   const std::uint32_t wait_count = pending_wait_count_;
+  const VkPipelineStageFlags2 wait_stage =
+      is_transfer_only_ ? VK_PIPELINE_STAGE_2_COPY_BIT
+                        : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
   for (std::uint32_t w = 0U; w < wait_count; ++w) {
     wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     wait_infos[w].semaphore = pending_waits_[w].semaphore;
     wait_infos[w].value = pending_waits_[w].value;
-    wait_infos[w].stageMask =
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    wait_infos[w].stageMask = wait_stage;
   }
   pending_wait_count_ = 0U;
 
@@ -562,7 +592,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
 
   VkResult res = VK_SUCCESS;
   {
-    std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
+    std::lock_guard qlock(submit_mutex());
     res = d.queue_submit2(queue_, 1U, &sub_info, VK_NULL_HANDLE);
   }
   slot.recording = false;
@@ -600,12 +630,14 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
 
   std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
   const std::uint32_t wait_count = pending_wait_count_;
+  const VkPipelineStageFlags2 wait_stage =
+      is_transfer_only_ ? VK_PIPELINE_STAGE_2_COPY_BIT
+                        : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
   for (std::uint32_t w = 0U; w < wait_count; ++w) {
     wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     wait_infos[w].semaphore = pending_waits_[w].semaphore;
     wait_infos[w].value = pending_waits_[w].value;
-    wait_infos[w].stageMask =
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    wait_infos[w].stageMask = wait_stage;
   }
   pending_wait_count_ = 0U;
 
@@ -626,7 +658,7 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
 
   VkResult res = VK_SUCCESS;
   {
-    std::lock_guard qlock(device_.queue_submit_mutex(queue_index_));
+    std::lock_guard qlock(submit_mutex());
     res = d.queue_submit2(queue_, 1U, &sub_info, VK_NULL_HANDLE);
   }
   slot.recording = false;
@@ -694,6 +726,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
                                                std::uint64_t* out_timeline) noexcept {
   if (resolve_fn == nullptr) {
     return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (is_transfer_only_) {
+    return MF_BACKEND_UNSUPPORTED;
   }
   std::lock_guard lock(mutex_);
   const std::size_t arg_count =
@@ -955,6 +990,9 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
                                                        std::uint32_t push_size, std::uint32_t gx,
                                                        std::uint32_t gy, std::uint32_t gz,
                                                        std::uint32_t flags) noexcept {
+  if (is_transfer_only_) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
   if (pipeline.mode() != MF_VULKAN_UNI_MODE_BDA_PUSH_CONST || gx == 0U || gy == 0U || gz == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
@@ -1113,7 +1151,7 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
 
   VkCommandPoolCreateInfo pool_info{};
   pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  pool_info.queueFamilyIndex = device_.info().compute_family_index;
+  pool_info.queueFamilyIndex = queue_family_index_;
   if (d.create_command_pool(dev, &pool_info, nullptr, &capture_pool_) != VK_SUCCESS) {
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -1128,7 +1166,7 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
-  if (!device_.uses_push_descriptor()) {
+  if (!is_transfer_only_ && !device_.uses_push_descriptor()) {
     VkDescriptorPoolSize psz{};
     psz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     psz.descriptorCount = kGraphFallbackMaxSets * kMaxSsboBindings;
@@ -1181,6 +1219,7 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
     g->cmd = capture_cmd_;
     g->fallback_pool = capture_fallback_pool_;
     g->dispatch_count = capture_dispatch_count_;
+    g->queue_family_index = queue_family_index_;
     out_graph = std::move(g);
   } catch (...) {
     abort_capture_locked();
@@ -1200,7 +1239,8 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
 mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
                                             std::uint64_t* out_timeline) noexcept {
   std::lock_guard lock(mutex_);
-  if (capturing_ || graph.cmd == VK_NULL_HANDLE || graph.device != &device_) {
+  if (capturing_ || graph.cmd == VK_NULL_HANDLE || graph.device != &device_ ||
+      graph.queue_family_index != queue_family_index_) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 

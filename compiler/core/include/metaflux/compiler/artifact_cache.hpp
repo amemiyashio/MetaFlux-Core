@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace metaflux::compiler {
 
@@ -63,6 +64,13 @@ struct PersistentCacheConfig {
   std::function<bool(CacheFaultPoint)> inject_fault;
   std::function<std::optional<CacheFilesystemSpace>()> filesystem_space;
   std::chrono::milliseconds key_lock_timeout = std::chrono::seconds(30);
+  // DeepJIT-grade P1.2 resilience & hot-path tuning (opt-in defaults preserve exact legacy ABI):
+  std::vector<std::filesystem::path> fallback_roots{};
+  std::chrono::milliseconds io_timeout{0};
+  std::uint32_t circuit_breaker_threshold = 3U;
+  std::chrono::milliseconds metadata_refresh_interval{0};
+  bool enable_l1_memory_cache = false;
+  std::function<void(const std::filesystem::path&)> inject_root_io_hook{};
 };
 
 struct ArtifactDescriptor {
@@ -141,6 +149,11 @@ public:
                                                  std::span<const std::byte> artifact,
                                                  const ArtifactDescriptor& descriptor);
   [[nodiscard]] PersistentCacheError invalidate(const PersistentCacheEntry& entry);
+
+  [[nodiscard]] std::filesystem::path active_mutable_root() const;
+  [[nodiscard]] std::uint64_t l1_hit_count() const noexcept;
+  [[nodiscard]] std::uint64_t root_failover_count() const noexcept;
+  [[nodiscard]] std::uint64_t abandoned_io_workers() const noexcept;
 
 private:
   std::shared_ptr<State> state_;

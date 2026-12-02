@@ -17,26 +17,30 @@ Session::~Session() {
 #endif
   mf_client_ring_close_v1(&completion_);
   mf_client_ring_close_v1(&submission_);
-  for (const auto& object : objects_) {
-    if (object->alive && object->mapped_bytes.size() != 0U) {
+  objects_.for_each([this](std::uint64_t, std::unique_ptr<Object>& object) {
+    if (object != nullptr && object->alive && object->mapped_bytes.size() != 0U) {
       resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid),
                                            object->mapped_bytes.size());
     }
-  }
+  });
 #if METAFLUX_DAEMON_CDEV_BACKEND
-  for (const auto& object : objects_) {
-    if (object->cdev_backend_memory != 0U) {
+  objects_.for_each([this](std::uint64_t, std::unique_ptr<Object>& object) {
+    if (object != nullptr && object->cdev_backend_memory != 0U) {
       retire_cdev_object_memory(*object);
     }
-  }
-  for (const auto& object : objects_) {
-    retire_cdev_module(*object);
-  }
+  });
+  objects_.for_each([this](std::uint64_t, std::unique_ptr<Object>& object) {
+    if (object != nullptr) {
+      retire_cdev_module(*object);
+    }
+  });
   release_cdev_payload_memory();
   destroy_cdev_backend();
   cdev_worker_session_.close();
 #endif
   objects_.clear();
+  device_memory_bytes_ = 0U;
+  mapped_memory_bytes_ = 0U;
 }
 
 mf_shared_status_v1 Session::initialize() noexcept {
@@ -59,12 +63,8 @@ mf_shared_status_v1 Session::initialize() noexcept {
 }
 
 Object* Session::find(std::uint64_t id) noexcept {
-  for (auto& object : objects_) {
-    if (object->id == id) {
-      return object.get();
-    }
-  }
-  return nullptr;
+  auto* slot = objects_.find(id);
+  return slot != nullptr ? slot->get() : nullptr;
 }
 
 mf_shared_status_v1 Session::resolve(std::uint64_t id, std::uint64_t generation, ObjectKind kind,
@@ -105,43 +105,45 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
                                               std::uint64_t& out_generation) noexcept {
   if (byte_count == 0U || byte_count > kMaximumObjectSize ||
       byte_count > std::numeric_limits<std::size_t>::max() ||
-      next_object_id_ == std::numeric_limits<std::uint64_t>::max() ||
-      objects_.size() >= kMaximumObjects) {
+      objects_.live_count() >= kMaximumObjects) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
-  std::uint64_t allocated = 0;
-  for (const auto& object : objects_) {
-    if (object->alive && object->kind == ObjectKind::kDeviceMemory) {
-      const std::uint64_t size = object->byte_size();
-      if (size > kMemoryCapacity - allocated) {
-        return MF_SHARED_RESOURCE_EXHAUSTED;
-      }
-      allocated += size;
-    }
-  }
-  if (kind == ObjectKind::kDeviceMemory && byte_count > kMemoryCapacity - allocated) {
+  if (kind == ObjectKind::kDeviceMemory &&
+      (device_memory_bytes_ > kMemoryCapacity ||
+       byte_count > kMemoryCapacity - device_memory_bytes_)) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
   bool process_accounted = false;
   try {
     auto object = std::make_unique<Object>();
-    object->id = next_object_id_;
-    object->generation = kObjectGeneration;
     object->kind = kind;
     object->alive = true;
-    object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
     if (kind == ObjectKind::kDeviceMemory) {
+      runtime::DeviceBuffer dev_buf = runtime_session_.allocate_buffer(byte_count);
+      if (dev_buf.valid()) {
+        object->device_buffer = std::move(dev_buf);
+      } else {
+        object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
+      }
       const mf_shared_status_v1 account_status =
           process_authority_->allocate(process_session_id_, byte_count);
       if (account_status != MF_SHARED_SUCCESS) {
         return account_status;
       }
       process_accounted = true;
+    } else {
+      object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
     }
-    out_id = object->id;
-    out_generation = object->generation;
-    objects_.push_back(std::move(object));
-    ++next_object_id_;
+    const std::uint64_t handle = objects_.emplace(std::move(object));
+    Object* stored = objects_.find(handle)->get();
+    stored->id = handle;
+    stored->generation =
+        static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
+    if (kind == ObjectKind::kDeviceMemory) {
+      device_memory_bytes_ += byte_count;
+    }
+    out_id = stored->id;
+    out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
   } catch (const std::bad_alloc&) {
     if (process_accounted) {
@@ -156,7 +158,7 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
                                                ArtifactSourceRange artifact_source,
                                                std::uint64_t& out_id,
                                                std::uint64_t& out_generation) noexcept {
-  if (mapping.size() == 0U || next_object_id_ == std::numeric_limits<std::uint64_t>::max()) {
+  if (mapping.size() == 0U) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
   if ((kind == ObjectKind::kArtifact &&
@@ -166,16 +168,8 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
        (artifact_source.offset != 0U || artifact_source.size != 0U))) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  std::uint64_t mapped_bytes = 0;
-  for (const auto& object : objects_) {
-    if (object->alive && object->mapped_bytes.size() != 0U) {
-      if (object->mapped_bytes.size() > kMaximumMappedBytes - mapped_bytes) {
-        return MF_SHARED_RESOURCE_EXHAUSTED;
-      }
-      mapped_bytes += object->mapped_bytes.size();
-    }
-  }
-  if (objects_.size() >= kMaximumObjects || mapping.size() > kMaximumMappedBytes - mapped_bytes) {
+  if (objects_.live_count() >= kMaximumObjects || mapped_memory_bytes_ > kMaximumMappedBytes ||
+      mapping.size() > kMaximumMappedBytes - mapped_memory_bytes_) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
   const std::uint64_t mapping_size = mapping.size();
@@ -186,17 +180,19 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
   }
   try {
     auto object = std::make_unique<Object>();
-    object->id = next_object_id_;
-    object->generation = kObjectGeneration;
     object->kind = kind;
     object->alive = true;
     object->access_flags = access_flags;
     object->artifact_source = artifact_source;
     object->mapped_bytes = std::move(mapping);
-    out_id = object->id;
-    out_generation = object->generation;
-    objects_.push_back(std::move(object));
-    ++next_object_id_;
+    const std::uint64_t handle = objects_.emplace(std::move(object));
+    Object* stored = objects_.find(handle)->get();
+    stored->id = handle;
+    stored->generation =
+        static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
+    mapped_memory_bytes_ += mapping_size;
+    out_id = stored->id;
+    out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
   } catch (const std::bad_alloc&) {
     resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid),
@@ -208,10 +204,10 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
 mf_shared_status_v1 Session::add_module(std::unique_ptr<PreparedModule> module,
                                         std::uint64_t& out_id,
                                         std::uint64_t& out_generation) noexcept {
-  if (module == nullptr || next_object_id_ == std::numeric_limits<std::uint64_t>::max()) {
+  if (module == nullptr) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  if (objects_.size() >= kMaximumObjects) {
+  if (objects_.live_count() >= kMaximumObjects) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
   mf_backend_module_v1 cdev_module = 0U;
@@ -234,18 +230,19 @@ mf_shared_status_v1 Session::add_module(std::unique_ptr<PreparedModule> module,
 #endif
   try {
     auto object = std::make_unique<Object>();
-    object->id = next_object_id_;
-    object->generation = kObjectGeneration;
     object->kind = ObjectKind::kModule;
     object->alive = true;
     object->prepared_module = std::move(module);
 #if METAFLUX_DAEMON_CDEV_BACKEND
     object->cdev_backend_module = cdev_module;
 #endif
-    out_id = object->id;
-    out_generation = object->generation;
-    objects_.push_back(std::move(object));
-    ++next_object_id_;
+    const std::uint64_t handle = objects_.emplace(std::move(object));
+    Object* stored = objects_.find(handle)->get();
+    stored->id = handle;
+    stored->generation =
+        static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
+    out_id = stored->id;
+    out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
   } catch (const std::bad_alloc&) {
 #if METAFLUX_DAEMON_CDEV_BACKEND
@@ -262,22 +259,33 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
   if (status != MF_SHARED_SUCCESS) {
     return status;
   }
+  const std::uint64_t obj_bytes = object->byte_size();
+  const std::uint64_t map_bytes = object->mapped_bytes.size();
   if (kind == ObjectKind::kDeviceMemory) {
     const mf_shared_status_v1 account_status =
-        process_authority_->release(process_session_id_, object->byte_size());
+        process_authority_->release(process_session_id_, obj_bytes);
     if (account_status != MF_SHARED_SUCCESS) {
       return account_status;
     }
+    if (device_memory_bytes_ >= obj_bytes) {
+      device_memory_bytes_ -= obj_bytes;
+    } else {
+      device_memory_bytes_ = 0U;
+    }
   }
-  if (object->mapped_bytes.size() != 0U) {
-    resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid),
-                                         object->mapped_bytes.size());
+  if (map_bytes != 0U) {
+    resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid), map_bytes);
+    if (mapped_memory_bytes_ >= map_bytes) {
+      mapped_memory_bytes_ -= map_bytes;
+    } else {
+      mapped_memory_bytes_ = 0U;
+    }
   }
 #if METAFLUX_DAEMON_CDEV_BACKEND
   retire_cdev_object_memory(*object);
   retire_cdev_module(*object);
 #endif
-  std::erase_if(objects_, [id](const auto& candidate) { return candidate->id == id; });
+  (void)objects_.erase(id);
   return MF_SHARED_SUCCESS;
 }
 
@@ -768,15 +776,44 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
       if (device_memory->kind != ObjectKind::kDeviceMemory || byte_count == 0U ||
           device_offset > device_memory->byte_size() ||
           byte_count > device_memory->byte_size() - device_offset ||
-          (host_is_source && device_memory->mutable_data() == nullptr)) {
+          (host_is_source && !device_memory->has_device_buffer() &&
+           device_memory->mutable_data() == nullptr)) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
-      std::uint8_t* device_bytes =
-          host_is_source ? device_memory->mutable_data() + static_cast<std::size_t>(device_offset)
-                         : const_cast<std::uint8_t*>(device_memory->data()) +
-                               static_cast<std::size_t>(device_offset);
-      const mf_shared_status_v1 copy_status = copy_peer_memory(
-          host_address_space_.get(), host_address, device_bytes, byte_count, host_is_source);
+      mf_shared_status_v1 copy_status = MF_SHARED_SUCCESS;
+      if (device_memory->has_device_buffer() && device_memory->mutable_data() == nullptr) {
+        constexpr std::size_t kBounceBytes = 65536U;
+        std::vector<std::uint8_t> bounce(
+            static_cast<std::size_t>(std::min<std::uint64_t>(byte_count, kBounceBytes)));
+        std::uint64_t copied = 0U;
+        while (copied < byte_count && copy_status == MF_SHARED_SUCCESS) {
+          const std::uint64_t chunk =
+              std::min<std::uint64_t>(byte_count - copied, bounce.size());
+          if (host_is_source) {
+            copy_status = copy_peer_memory(host_address_space_.get(), host_address + copied,
+                                           bounce.data(), chunk, true);
+            if (copy_status == MF_SHARED_SUCCESS) {
+              copy_status =
+                  device_memory->device_buffer.upload(bounce.data(), chunk, device_offset + copied);
+            }
+          } else {
+            copy_status = device_memory->device_buffer.download(bounce.data(), chunk,
+                                                                device_offset + copied);
+            if (copy_status == MF_SHARED_SUCCESS) {
+              copy_status = copy_peer_memory(host_address_space_.get(), host_address + copied,
+                                             bounce.data(), chunk, false);
+            }
+          }
+          copied += chunk;
+        }
+      } else {
+        std::uint8_t* device_bytes =
+            host_is_source ? device_memory->mutable_data() + static_cast<std::size_t>(device_offset)
+                           : const_cast<std::uint8_t*>(device_memory->data()) +
+                                 static_cast<std::size_t>(device_offset);
+        copy_status = copy_peer_memory(host_address_space_.get(), host_address, device_bytes,
+                                       byte_count, host_is_source);
+      }
       if (copy_status == MF_SHARED_SUCCESS) {
         if (host_is_source) {
           (void)copy_path_statistics_->direct_host_source_operations.fetch_add(
@@ -902,12 +939,47 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         source_offset > source->byte_size() ||
         byte_count > destination->byte_size() - destination_offset ||
         byte_count > source->byte_size() - source_offset ||
-        destination->mutable_data() == nullptr) {
+        (!destination->has_device_buffer() && destination->mutable_data() == nullptr) ||
+        (!source->has_device_buffer() && source->data() == nullptr)) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
-    std::memmove(destination->mutable_data() + static_cast<std::size_t>(destination_offset),
-                 source->data() + static_cast<std::size_t>(source_offset),
-                 static_cast<std::size_t>(byte_count));
+    if (destination->mutable_data() != nullptr && source->data() != nullptr) {
+      std::memmove(destination->mutable_data() + static_cast<std::size_t>(destination_offset),
+                   source->data() + static_cast<std::size_t>(source_offset),
+                   static_cast<std::size_t>(byte_count));
+    } else if (destination->has_device_buffer() && source->data() != nullptr) {
+      const mf_shared_status_v1 st = destination->device_buffer.upload(
+          source->data() + static_cast<std::size_t>(source_offset), byte_count, destination_offset);
+      if (st != MF_SHARED_SUCCESS) {
+        return st;
+      }
+    } else if (source->has_device_buffer() && destination->mutable_data() != nullptr) {
+      const mf_shared_status_v1 st = source->device_buffer.download(
+          destination->mutable_data() + static_cast<std::size_t>(destination_offset), byte_count,
+          source_offset);
+      if (st != MF_SHARED_SUCCESS) {
+        return st;
+      }
+    } else if (destination->has_device_buffer() && source->has_device_buffer()) {
+      constexpr std::size_t kBounceBytes = 65536U;
+      std::vector<std::uint8_t> bounce(
+          static_cast<std::size_t>(std::min<std::uint64_t>(byte_count, kBounceBytes)));
+      std::uint64_t copied = 0U;
+      while (copied < byte_count) {
+        const std::uint64_t chunk = std::min<std::uint64_t>(byte_count - copied, bounce.size());
+        mf_shared_status_v1 st =
+            source->device_buffer.download(bounce.data(), chunk, source_offset + copied);
+        if (st == MF_SHARED_SUCCESS) {
+          st = destination->device_buffer.upload(bounce.data(), chunk, destination_offset + copied);
+        }
+        if (st != MF_SHARED_SUCCESS) {
+          return st;
+        }
+        copied += chunk;
+      }
+    } else {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
     if (source->kind == ObjectKind::kHostMemory) {
       (void)copy_path_statistics_->staged_host_source_operations.fetch_add(
           1U, std::memory_order_relaxed);

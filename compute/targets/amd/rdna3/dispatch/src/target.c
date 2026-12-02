@@ -115,60 +115,10 @@ static mf_backend_status_v1 execute_flash_attention(mf_compute_context* context,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  uint64_t mask_va = 0ULL;
-  uint32_t mask_st_t = 0U;
-  uint32_t mask_pass = 0U;
-  if (desc->is_causal) {
-    static _Thread_local uint64_t causal_gen;
-    static _Thread_local uint16_t* causal_cpu;
-    static _Thread_local uint64_t causal_va;
-    static _Thread_local size_t causal_cap;
-    static _Thread_local uint32_t causal_sq;
-    static _Thread_local uint32_t causal_skv;
-    if (causal_gen != context->generation) {
-      causal_gen = context->generation;
-      causal_cpu = NULL;
-      causal_va = 0ULL;
-      causal_cap = 0U;
-      causal_sq = 0U;
-      causal_skv = 0U;
-    }
-    const size_t mask_bytes = (size_t)sq * (size_t)skv * sizeof(uint16_t);
-    if (!causal_cpu || causal_cap < mask_bytes) {
-      if (causal_cpu) {
-        if (!mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
-        (void)dev->free(causal_cpu, causal_cap);
-        causal_cpu = NULL;
-        causal_va = 0ULL;
-        causal_cap = 0U;
-      }
-      const size_t alloc_bytes = mask_bytes < 4096U ? 4096U : mask_bytes;
-      if (dev->alloc(alloc_bytes, (void**)&causal_cpu, &causal_va) != 0) {
-        return MF_BACKEND_OUT_OF_MEMORY;
-      }
-      causal_cap = alloc_bytes;
-      causal_sq = 0U;
-      causal_skv = 0U;
-    }
-    if (causal_sq != desc->seq_len_q || causal_skv != desc->seq_len_kv) {
-      if (!mf_queue_flush()) return MF_BACKEND_INTERNAL_ERROR;
-      const uint32_t offset = (desc->seq_len_kv >= desc->seq_len_q)
-                                  ? (desc->seq_len_kv - desc->seq_len_q)
-                                  : 0U;
-      for (uint32_t tq = 0U; tq < desc->seq_len_q; ++tq) {
-        const uint32_t max_k = tq + offset;
-        uint16_t* row = causal_cpu + (size_t)tq * (size_t)desc->seq_len_kv;
-        for (uint32_t tk = 0U; tk < desc->seq_len_kv; ++tk) {
-          row[tk] = (tk <= max_k) ? 0x0000U : 0xFC00U;
-        }
-      }
-      causal_sq = desc->seq_len_q;
-      causal_skv = desc->seq_len_kv;
-    }
-    mask_va = causal_va;
-    mask_st_t = desc->seq_len_kv;
-    mask_pass = 1U;
-  }
+  /* Analytic causal masking (mask_pass bit 4 = 16U): zero dense mask allocation, zero CPU flush! */
+  const uint64_t mask_va = 0ULL;
+  const uint32_t mask_st_t = 0U;
+  const uint32_t mask_pass = desc->is_causal ? 16U : 0U;
 
   for (uint32_t b = 0U; b < desc->batch_size; ++b) {
     mf_compute_attention_request req = {0};

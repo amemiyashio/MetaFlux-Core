@@ -25,6 +25,7 @@ struct UniGraph final {
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
   std::uint32_t dispatch_count = 0U;
+  std::uint32_t queue_family_index = UINT32_MAX;
 
   UniGraph() = default;
   ~UniGraph() noexcept;
@@ -35,13 +36,19 @@ struct UniGraph final {
 
 class UniQueue final {
 public:
+  enum class QueueKind : std::uint32_t {
+    Compute = 0U,
+    Transfer = 1U,
+  };
+
   explicit UniQueue(UniDevice& device);
   ~UniQueue() noexcept;
 
   UniQueue(const UniQueue&) = delete;
   UniQueue& operator=(const UniQueue&) = delete;
 
-  [[nodiscard]] mf_backend_status_v1 initialize() noexcept;
+  [[nodiscard]] mf_backend_status_v1 initialize(QueueKind kind = QueueKind::Compute) noexcept;
+  [[nodiscard]] bool is_transfer_only() const noexcept { return is_transfer_only_; }
 
   [[nodiscard]] mf_backend_status_v1 record_dispatch(const UniPipeline& pipeline,
                                                      const mf_backend_launch_v1& launch,
@@ -178,6 +185,7 @@ private:
                                                           std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 ensure_retired_locked(std::uint64_t target_timeline,
                                                            std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] std::mutex& submit_mutex() noexcept;
   void update_completed_from_host_fence_locked() noexcept;
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
   void emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
@@ -188,6 +196,8 @@ private:
   UniDevice& device_;
   VkQueue queue_ = VK_NULL_HANDLE;
   std::uint32_t queue_index_ = 0U;
+  std::uint32_t queue_family_index_ = UINT32_MAX;
+  bool is_transfer_only_ = false;
   VkCommandPool command_pool_ = VK_NULL_HANDLE;
   VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
   std::array<CommandSlot, kCommandRingSlots> slots_{};

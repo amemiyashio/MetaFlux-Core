@@ -120,4 +120,33 @@ RegisterMicroTileConfig TilingPlanner::plan_2_5d_register_micro_tile(uint32_t /*
   return config;
 }
 
+mf_hw_desc_t TilingPlanner::default_rdna3_hw(uint32_t cu_count) noexcept {
+  return mf_hw_desc_default_rdna3(cu_count);
+}
+
+mf_gemm_cost_plan_t TilingPlanner::select_gemm_plan(
+    const mf_hw_desc_t& hw, mf_gemm_kind_t kind, uint32_t m, uint32_t n, uint32_t k,
+    uint32_t group_size, std::span<const mf_gemm_tile_candidate_t> candidates,
+    uint32_t candidate_tag) noexcept {
+  mf_gemm_cost_plan_t plan{};
+  if (candidates.empty()) {
+    return plan;
+  }
+  if (candidate_tag != 0U) {
+    (void)mf_select_gemm_plan_cached(&hw, kind, m, n, k, group_size, candidates.data(),
+                                     static_cast<uint32_t>(candidates.size()), candidate_tag,
+                                     &plan);
+  } else {
+    (void)mf_select_gemm_plan(&hw, kind, m, n, k, group_size, candidates.data(),
+                              static_cast<uint32_t>(candidates.size()), &plan);
+  }
+  return plan;
+}
+
+uint32_t TilingPlanner::select_gemv_split_k(const mf_hw_desc_t& hw, uint32_t m, uint32_t n,
+                                            uint32_t k, uint32_t group_size,
+                                            uint32_t cols_per_wg) noexcept {
+  return mf_select_gemv_split_k(&hw, m, n, k, group_size, cols_per_wg);
+}
+
 } // namespace metaflux::operators

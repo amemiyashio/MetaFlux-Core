@@ -1,5 +1,6 @@
 /* Thread-local scratch management, split-K heuristics, and projection plan cache. */
 #include "matmul_internal.h"
+#include "metaflux/compute/hw_cost_model.h"
 
 #include <stdlib.h>
 
@@ -35,18 +36,10 @@ bool mf_matmul_ensure_scratch(void **cpu, uint64_t *va, size_t *capacity, size_t
 }
 
 uint32_t mf_matmul_choose_split_k(uint32_t n, uint32_t k) {
-    uint32_t split = 1U;
-    if (n < 8192U) {
-        split = 8U;
-    } else if (n < 16384U) {
-        split = 4U;
-    } else if (n < 32768U) {
-        split = 2U;
-    }
-    if (k < 1024U) {
-        split = split > 2U ? split / 2U : split;
-    }
-    return split;
+    const mf_rdna3_device_ops *dev = mf_rdna3_get_device_ops();
+    const uint32_t cu = (dev != NULL && dev->cu_count != NULL) ? dev->cu_count() : 12U;
+    const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+    return mf_select_gemv_split_k(&hw, 1U, n, k, MF_W_GROUP_SIZE, 256U);
 }
 
 void mf_matmul_bind_scratch_generation(uint64_t generation) {
@@ -135,9 +128,16 @@ const struct mf_projection_plan *mf_matmul_prepare_projection(
     const char *name;
     const uint32_t cols = w4 ? 4U : 1U;
     if (wmma16) {
-        const bool use_n64 = (n >= 2048U && n <= 4096U && m >= 8U && m <= 64U && k >= 1024U && k <= 4096U);
-        const bool use_128_split = (m > 64U && m <= 128U && n >= 2048U && n <= 4096U && k >= 8192U);
-        if (use_n64) {
+        const bool bi = (mf_hw_batch_invariant_env() != 0U);
+        const bool use_n64 = !bi && (n >= 2048U && n <= 4096U && m >= 8U && m <= 64U && k >= 1024U && k <= 4096U);
+        const bool use_128_split = !bi && (m > 64U && m <= 128U && n >= 2048U && n <= 4096U && k >= 8192U);
+        if (bi) {
+            plan.split = 1U;
+            name = "gemm_wmma_w4a16_16x128_split_k";
+            plan.grid_x = (n / MF_W_ROW_TILE) * MF_W_GEMV_THREADS;
+            plan.grid_y = (m + 15U) / 16U;
+            plan.grid_z = 1U;
+        } else if (use_n64) {
             const uint32_t wg_x = n / 64U;
             plan.split = 1U;
             plan.wg_threads = 128U;
@@ -162,28 +162,39 @@ const struct mf_projection_plan *mf_matmul_prepare_projection(
             plan.grid_y = wg_y;
             plan.grid_z = plan.split;
         } else {
-            const bool use_64 = (m > 32U);
-            const bool use_32 = (!use_64 && m > 16U);
+            const uint32_t cu = (dev != NULL && dev->cu_count != NULL) ? dev->cu_count() : 12U;
+            const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+            static const mf_gemm_tile_candidate_t kRdna3WmmaTiles[] = {
+                {16U, 128U, 32U, 1U, 0U, MF_W_GEMV_THREADS, 16384U, 8U, 0U},
+                {32U, 128U, 32U, 1U, 0U, MF_W_GEMV_THREADS, 24576U, 8U, 1U},
+                {64U, 128U, 32U, 1U, 4U, MF_W_GEMV_THREADS, 32768U, 8U, 2U},
+            };
+            mf_gemm_cost_plan_t cost_plan;
+            const bool have_plan = mf_select_gemm_plan_cached(
+                &hw, MF_GEMM_KIND_W4A16, m, n, k, MF_W_GROUP_SIZE, kRdna3WmmaTiles, 3U, 0x52444E33U,
+                &cost_plan);
+            const uint32_t tile_m =
+                have_plan ? cost_plan.tile_m : (m > 32U ? 64U : (m > 16U ? 32U : 16U));
             const uint32_t wg_x = n / MF_W_ROW_TILE;
-            const uint32_t wg_y = use_64 ? ((m + 63U) / 64U)
-                                : (use_32 ? ((m + 31U) / 32U) : ((m + 15U) / 16U));
-            const uint32_t cu = dev->cu_count();
-            plan.split = mf_matmul_choose_split_k(n, k);
+            const uint32_t wg_y = (m + tile_m - 1U) / tile_m;
+            /* Preserve exact M=1 vs M=2..31 split-K reduction order for small-batch parity;
+             * use the full HWDesc roofline split_k for M >= 32 prefill/large-batch. */
+            plan.split = (m < 32U) ? mf_matmul_choose_split_k(n, k)
+                                   : (have_plan ? cost_plan.split_k : mf_matmul_choose_split_k(n, k));
             static int wmma16_split_cap = -1;
             if (wmma16_split_cap < 0) {
                 const char *sc = getenv("MF_METAFLUX_WMMA16_SPLIT_CAP");
                 wmma16_split_cap = sc ? atoi(sc) : 0;
             }
-            const uint32_t wgs = wg_x * wg_y;
-            const uint32_t target_wgs = cu * 7U;
-            uint32_t cap = wmma16_split_cap > 0 ? (uint32_t)wmma16_split_cap
-                                                : ((target_wgs + wgs - 1U) / (wgs ? wgs : 1U));
-            if (wmma16_split_cap == 0 && cap < 3U) cap = 3U;
-            if (cap >= 2U && wgs >= cu * 2U && plan.split > 4U && plan.split > cap) {
-                plan.split = cap;
+            if (m >= 32U && wmma16_split_cap > 0 && plan.split > (uint32_t)wmma16_split_cap) {
+                plan.split = (uint32_t)wmma16_split_cap;
             }
-            name = use_64 ? "gemm_wmma_w4a16_64x128_split_k"
-                          : (use_32 ? "gemm_wmma_w4a16_32x128_split_k" : "gemm_wmma_w4a16_16x128_split_k");
+            if (hw.batch_invariant != 0U) {
+                plan.split = 1U;
+            }
+            name = tile_m == 64U ? "gemm_wmma_w4a16_64x128_split_k"
+                                 : (tile_m == 32U ? "gemm_wmma_w4a16_32x128_split_k"
+                                                  : "gemm_wmma_w4a16_16x128_split_k");
             plan.grid_x = wg_x * MF_W_GEMV_THREADS;
             plan.grid_y = wg_y;
             plan.grid_z = plan.split;

@@ -231,7 +231,8 @@ std::uint64_t KfdQueue::submit_kernel(
 
 void KfdQueue::flush_doorbell() noexcept {
   if (!is_valid() || !impl_->queue_hw || !impl_->hsa_queue) return;
-  std::uint64_t current_index = impl_->queue_hw->write_dispatch_id;
+  const std::uint64_t current_index =
+      __atomic_load_n(&impl_->queue_hw->write_dispatch_id, __ATOMIC_ACQUIRE);
   if (current_index > 0) {
     hsa_signal_store_screlease(
         impl_->hsa_queue->doorbell_signal, static_cast<std::int64_t>(current_index - 1));

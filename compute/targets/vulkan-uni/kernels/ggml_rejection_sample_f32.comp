@@ -1,0 +1,278 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// DeepInfer-style Exact int64 Speculative Rejection Sampler (Zero Float Division):
+//   - Quantizes target p and draft q to exact uint32 fixed-point (scale = 2^30, overflow-proof int64).
+//   - Accept/reject in exact int64: px = Zq * p[x], qx = Zp * q[x]; s = randint_u64(qx);
+//     accept iff s < px.
+//   - On reject, samples exact residual R[t] = max(0, Zq*p[t] - Zp*q[t]) via 2-level integer CDF!
+//   - 1 workgroup (256 threads) per row -> 100% batch-size & permutation invariant.
+// Grid: (1, rows, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32In {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Out {
+  int data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_tokens_addr;   // [rows] i32 final token (accepted draft or recovered target)
+  uint64_t out_accepted_addr; // [rows] i32 (1 = accepted, 0 = rejected & resampled)
+  uint64_t target_probs_addr; // [rows, vocab] f32 target distribution p
+  uint64_t draft_probs_addr;  // [rows, vocab] f32 draft distribution q
+  uint64_t draft_tokens_addr; // [rows] i32 drafted token x
+  uint64_t seeds_addr;        // [rows] u64 per-row PRNG seed
+  uint64_t positions_addr;    // [rows] u32 per-row logical token position
+  uint64_t probs_stride;      // row stride in bytes
+  uint vocab;
+  uint rows;
+} pc;
+
+const uint kMaxChunks = 1024u;
+shared uint64_t lds_chunk_cdf[kMaxChunks];
+shared uint64_t lds_scan_p[256];
+shared uint64_t lds_scan_q[256];
+shared uint64_t lds_bcast_u64[4];
+shared uint lds_bcast_u32[2];
+
+uint prob_to_fixed_u30(float p) {
+  if (!(p > 0.0)) {
+    return 0u;
+  }
+  if (p >= 1.0) {
+    return 0x3FFFFFFFu;
+  }
+  return uint(p * 1073741824.0);
+}
+
+uvec4 philox4x32_10(uint64_t seed, uint64_t seq, uint ctr_hi, uint domain) {
+  uint k0 = uint(seed & 0xFFFFFFFFul);
+  uint k1 = uint(seed >> 32ul);
+  uint c0 = uint(seq & 0xFFFFFFFFul);
+  uint c1 = uint(seq >> 32ul);
+  uint c2 = ctr_hi;
+  uint c3 = domain;
+  const uint M0 = 0xD2511F53u;
+  const uint M1 = 0xCD9E8D57u;
+  const uint W0 = 0x9E3779B9u;
+  const uint W1 = 0xBB67AE85u;
+  for (uint r = 0u; r < 10u; ++r) {
+    uint hi0, lo0, hi1, lo1;
+    umulExtended(M0, c0, hi0, lo0);
+    umulExtended(M1, c2, hi1, lo1);
+    const uint n0 = hi1 ^ c1 ^ k0;
+    const uint n1 = lo1;
+    const uint n2 = hi0 ^ c3 ^ k1;
+    const uint n3 = lo0;
+    c0 = n0;
+    c1 = n1;
+    c2 = n2;
+    c3 = n3;
+    k0 += W0;
+    k1 += W1;
+  }
+  return uvec4(c0, c1, c2, c3);
+}
+
+uint64_t philox_randint_u64(uint64_t seed, uint64_t seq, uint domain, uint64_t limit) {
+  if (limit <= 1ul) {
+    return 0ul;
+  }
+  const uint64_t cutoff = (0xFFFFFFFFFFFFFFFFul / limit) * limit;
+  for (uint ctr = 0u; ctr < 64u; ++ctr) {
+    const uvec4 v = philox4x32_10(seed, seq, ctr, domain);
+    const uint64_t u0 = (uint64_t(v.y) << 32ul) | uint64_t(v.x);
+    if (u0 < cutoff) {
+      return u0 % limit;
+    }
+    const uint64_t u1 = (uint64_t(v.w) << 32ul) | uint64_t(v.z);
+    if (u1 < cutoff) {
+      return u1 % limit;
+    }
+  }
+  const uvec4 v = philox4x32_10(seed, seq, 64u, domain);
+  return ((uint64_t(v.y) << 32ul) | uint64_t(v.x)) % limit;
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || pc.vocab == 0u) {
+    return;
+  }
+
+  F32In P = F32In(pc.target_probs_addr + uint64_t(row) * pc.probs_stride);
+  F32In Q = F32In(pc.draft_probs_addr + uint64_t(row) * pc.probs_stride);
+
+  // Pass 1: Compute exact Zp and Zq across the row.
+  uint64_t acc_p = 0ul;
+  uint64_t acc_q = 0ul;
+  for (uint idx = lid; idx < pc.vocab; idx += 256u) {
+    acc_p += uint64_t(prob_to_fixed_u30(P.data[idx]));
+    acc_q += uint64_t(prob_to_fixed_u30(Q.data[idx]));
+  }
+  lds_scan_p[lid] = acc_p;
+  lds_scan_q[lid] = acc_q;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      lds_scan_p[lid] += lds_scan_p[lid + s];
+      lds_scan_q[lid] += lds_scan_q[lid + s];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    const uint64_t Zp = lds_scan_p[0];
+    const uint64_t Zq = lds_scan_q[0];
+    const int draft_x = I32In(pc.draft_tokens_addr).data[row];
+    const uint x_idx = (draft_x >= 0 && uint(draft_x) < pc.vocab) ? uint(draft_x) : 0u;
+    const uint64_t px = Zq * uint64_t(prob_to_fixed_u30(P.data[x_idx]));
+    const uint64_t qx = Zp * uint64_t(prob_to_fixed_u30(Q.data[x_idx]));
+    const uint64_t seed = U64In(pc.seeds_addr).data[row];
+    const uint pos = U32In(pc.positions_addr).data[row];
+    const uint64_t seq = uint64_t(pos) * 3ul + 2ul;
+
+    bool accepted = false;
+    if (qx > 0ul) {
+      if (px >= qx) {
+        accepted = true;
+      } else if (px > 0ul) {
+        const uint64_t s = philox_randint_u64(seed, seq, 0u, qx);
+        accepted = (s < px);
+      }
+    }
+    lds_bcast_u32[0] = accepted ? 1u : 0u;
+    lds_bcast_u64[0] = Zp;
+    lds_bcast_u64[1] = Zq;
+    lds_bcast_u64[2] = seed;
+    lds_bcast_u64[3] = seq;
+    if (accepted) {
+      I32Out(pc.out_tokens_addr).data[row] = int(x_idx);
+      if (pc.out_accepted_addr != 0ul) {
+        I32Out(pc.out_accepted_addr).data[row] = 1;
+      }
+    }
+  }
+  barrier();
+
+  if (lds_bcast_u32[0] != 0u) {
+    return;
+  }
+
+  // Pass 2 (rejected): Exact int64 residual R[t] = max(0, Zq*p[t] - Zp*q[t]) 2-level integer CDF!
+  const uint64_t Zp = lds_bcast_u64[0];
+  const uint64_t Zq = lds_bcast_u64[1];
+  const uint elems_per_lane = (pc.vocab + (256u * kMaxChunks) - 1u) / (256u * kMaxChunks);
+  const uint chunk_elems = 256u * elems_per_lane;
+  const uint num_chunks = (pc.vocab + chunk_elems - 1u) / chunk_elems;
+
+  for (uint c = 0u; c < num_chunks; ++c) {
+    const uint c_base = c * chunk_elems;
+    uint64_t acc = 0ul;
+    for (uint e = 0u; e < elems_per_lane; ++e) {
+      const uint idx = c_base + e * 256u + lid;
+      if (idx < pc.vocab) {
+        const uint64_t pt = Zq * uint64_t(prob_to_fixed_u30(P.data[idx]));
+        const uint64_t qt = Zp * uint64_t(prob_to_fixed_u30(Q.data[idx]));
+        acc += (pt > qt) ? (pt - qt) : 0ul;
+      }
+    }
+    lds_scan_p[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+      if (lid < s) {
+        lds_scan_p[lid] += lds_scan_p[lid + s];
+      }
+      barrier();
+    }
+    if (lid == 0u) {
+      lds_chunk_cdf[c] = lds_scan_p[0];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    uint64_t total_res = 0ul;
+    for (uint c = 0u; c < num_chunks; ++c) {
+      total_res += lds_chunk_cdf[c];
+      lds_chunk_cdf[c] = total_res;
+    }
+    if (total_res == 0ul) {
+      // Degenerate p == q case: fallback to target token 0.
+      lds_bcast_u32[1] = 0xFFFFFFFFu;
+      I32Out(pc.out_tokens_addr).data[row] = 0;
+      if (pc.out_accepted_addr != 0ul) {
+        I32Out(pc.out_accepted_addr).data[row] = 0;
+      }
+    } else {
+      const uint64_t u = philox_randint_u64(lds_bcast_u64[2], lds_bcast_u64[3], 1u, total_res);
+      uint lo = 0u;
+      uint hi = num_chunks - 1u;
+      while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (lds_chunk_cdf[mid] > u) {
+          hi = mid;
+        } else {
+          lo = mid + 1u;
+        }
+      }
+      const uint64_t base_cdf = (lo > 0u) ? lds_chunk_cdf[lo - 1u] : 0ul;
+      lds_bcast_u32[1] = lo;
+      lds_bcast_u64[2] = u - base_cdf;
+    }
+  }
+  barrier();
+
+  const uint win_chunk = lds_bcast_u32[1];
+  if (win_chunk == 0xFFFFFFFFu) {
+    return;
+  }
+
+  uint64_t rem = lds_bcast_u64[2];
+  const uint win_base = win_chunk * chunk_elems;
+  for (uint e = 0u; e < elems_per_lane; ++e) {
+    const uint idx = win_base + e * 256u + lid;
+    uint64_t w = 0ul;
+    if (idx < pc.vocab) {
+      const uint64_t pt = Zq * uint64_t(prob_to_fixed_u30(P.data[idx]));
+      const uint64_t qt = Zp * uint64_t(prob_to_fixed_u30(Q.data[idx]));
+      w = (pt > qt) ? (pt - qt) : 0ul;
+    }
+    lds_scan_p[lid] = w;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1u) {
+      const uint64_t add = (lid >= off) ? lds_scan_p[lid - off] : 0ul;
+      barrier();
+      lds_scan_p[lid] += add;
+      barrier();
+    }
+    const uint64_t step_total = lds_scan_p[255];
+    if (rem < step_total) {
+      const uint64_t cur = lds_scan_p[lid];
+      const uint64_t prev = (lid > 0u) ? lds_scan_p[lid - 1u] : 0ul;
+      if (idx < pc.vocab && rem >= prev && rem < cur) {
+        I32Out(pc.out_tokens_addr).data[row] = int(idx);
+        if (pc.out_accepted_addr != 0ul) {
+          I32Out(pc.out_accepted_addr).data[row] = 0;
+        }
+      }
+      return;
+    }
+    rem -= step_total;
+    barrier();
+  }
+}

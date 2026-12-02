@@ -35,9 +35,59 @@ typedef uint64_t mf_backend_memory_v1;
 typedef uint64_t mf_backend_module_v1;
 typedef uint64_t mf_backend_event_v1;
 typedef uint64_t mf_backend_graph_v1;
+typedef uint64_t mf_backend_comm_op_v1;
 
 #define MF_BACKEND_EXT_DESCRIPTOR_V1 UINT32_C(1)
 #define MF_BACKEND_EXT_VULKAN_UNI_V1 UINT32_C(2)
+#define MF_BACKEND_EXT_FASTPATH_V1 UINT32_C(3)
+#define MF_BACKEND_EXT_COMM_V1 UINT32_C(4)
+
+#define MF_BACKEND_COMM_CAP_IPC_FD (UINT64_C(1) << 0U)
+#define MF_BACKEND_COMM_CAP_SYMMETRIC_MEMORY (UINT64_C(1) << 1U)
+#define MF_BACKEND_COMM_CAP_PEER_COPY (UINT64_C(1) << 2U)
+#define MF_BACKEND_COMM_CAP_COLLECTIVES (UINT64_C(1) << 3U)
+#define MF_BACKEND_COMM_CAP_WATCHDOG (UINT64_C(1) << 4U)
+#define MF_BACKEND_COMM_CAP_DMA_BUF (UINT64_C(1) << 5U)
+
+#define MF_BACKEND_COLLECTIVE_ALL_REDUCE UINT32_C(1)
+#define MF_BACKEND_COLLECTIVE_ALL_GATHER UINT32_C(2)
+#define MF_BACKEND_COLLECTIVE_REDUCE_SCATTER UINT32_C(3)
+#define MF_BACKEND_COLLECTIVE_BROADCAST UINT32_C(4)
+#define MF_BACKEND_COLLECTIVE_ALL_TO_ALL UINT32_C(5)
+
+#define MF_BACKEND_REDUCE_SUM UINT32_C(1)
+#define MF_BACKEND_REDUCE_MIN UINT32_C(2)
+#define MF_BACKEND_REDUCE_MAX UINT32_C(3)
+
+#define MF_BACKEND_COMM_DTYPE_F32 UINT32_C(1)
+#define MF_BACKEND_COMM_DTYPE_F16 UINT32_C(2)
+#define MF_BACKEND_COMM_DTYPE_I32 UINT32_C(3)
+#define MF_BACKEND_COMM_DTYPE_U8 UINT32_C(4)
+
+#define MF_BACKEND_WATCHDOG_DISARMED UINT32_C(0)
+#define MF_BACKEND_WATCHDOG_ARMED UINT32_C(1)
+#define MF_BACKEND_WATCHDOG_EXPIRED UINT32_C(2)
+
+#define MF_FASTPATH_CAP_HOST_MAPPED (UINT64_C(1) << 0U)
+#define MF_FASTPATH_CAP_DEVICE_LOCAL (UINT64_C(1) << 1U)
+#define MF_FASTPATH_CAP_REBAR_UNIFIED (UINT64_C(1) << 2U)
+#define MF_FASTPATH_CAP_HUGE_1G (UINT64_C(1) << 3U)
+#define MF_FASTPATH_CAP_TRANSFER_QUEUE (UINT64_C(1) << 4U)
+#define MF_FASTPATH_CAP_GRAPH_CAPTURE (UINT64_C(1) << 5U)
+#define MF_FASTPATH_CAP_QUEUE_WAIT_EVENT (UINT64_C(1) << 6U)
+#define MF_FASTPATH_CAP_BATCH_COPY (UINT64_C(1) << 7U)
+#define MF_FASTPATH_CAP_RAW_DISPATCH (UINT64_C(1) << 8U)
+#define MF_FASTPATH_CAP_HOST_IMPORT (UINT64_C(1) << 9U)
+
+#define MF_BACKEND_MEM_DEFAULT UINT32_C(0)
+#define MF_BACKEND_MEM_DEVICE_LOCAL (UINT32_C(1) << 0U)
+#define MF_BACKEND_MEM_REBAR_UNIFIED (UINT32_C(1) << 1U)
+#define MF_BACKEND_MEM_HOST_CACHED (UINT32_C(1) << 2U)
+#define MF_BACKEND_MEM_HOST_PINNED (UINT32_C(1) << 3U)
+#define MF_BACKEND_MEM_KV_HUGEPAGE (UINT32_C(1) << 4U)
+
+#define MF_BACKEND_QUEUE_COMPUTE UINT32_C(0)
+#define MF_BACKEND_QUEUE_TRANSFER UINT32_C(1)
 
 #define MF_VULKAN_UNI_CAP_ASYNC_COMPUTE (UINT64_C(1) << 0U)
 #define MF_VULKAN_UNI_CAP_TRANSFER_QUEUE (UINT64_C(1) << 1U)
@@ -175,6 +225,140 @@ typedef struct mf_backend_vulkan_uni_ext_v1 {
 
 #define MF_VULKAN_UNI_DISPATCH_NO_BARRIER (UINT32_C(1) << 0U)
 #define MF_VULKAN_UNI_DISPATCH_FLUSH_NOW (UINT32_C(1) << 1U)
+
+#define MF_FASTPATH_DISPATCH_NO_BARRIER MF_VULKAN_UNI_DISPATCH_NO_BARRIER
+#define MF_FASTPATH_DISPATCH_FLUSH_NOW MF_VULKAN_UNI_DISPATCH_FLUSH_NOW
+
+struct mf_backend_copy_v1;
+
+typedef struct mf_backend_fastpath_caps_v1 {
+  uint32_t struct_size;
+  uint32_t preferred_subgroup_size;
+  uint32_t max_push_constants_bytes;
+  uint32_t max_shared_memory_bytes;
+  uint64_t capability_flags;
+  uint64_t min_buffer_alignment;
+  uint64_t min_host_import_alignment;
+  uint64_t device_local_bytes;
+  uint64_t host_visible_bytes;
+  uint64_t reserved[3];
+} mf_backend_fastpath_caps_v1;
+
+typedef struct mf_backend_fastpath_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  mf_backend_status_v1 (*query_fastpath_caps)(mf_backend_instance_v1 instance,
+                                              uint32_t device_index,
+                                              mf_backend_fastpath_caps_v1* out_caps);
+  mf_backend_status_v1 (*allocate_memory_ex)(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context, uint64_t byte_count,
+                                             uint64_t alignment, uint32_t memory_flags,
+                                             mf_backend_memory_v1* out_memory);
+  mf_backend_status_v1 (*import_host_memory)(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context, void* host_ptr,
+                                             uint64_t byte_count,
+                                             mf_backend_memory_v1* out_memory);
+  mf_backend_status_v1 (*get_memory_info)(mf_backend_instance_v1 instance,
+                                          mf_backend_memory_v1 memory, void** out_mapped_ptr,
+                                          uint64_t* out_device_address);
+  mf_backend_status_v1 (*create_queue_ex)(mf_backend_instance_v1 instance,
+                                          mf_backend_context_v1 context, uint32_t queue_kind,
+                                          uint32_t flags, mf_backend_queue_v1* out_queue);
+  mf_backend_status_v1 (*flush_queue)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+  mf_backend_status_v1 (*queue_wait_event)(mf_backend_instance_v1 instance,
+                                           mf_backend_queue_v1 queue, mf_backend_event_v1 event);
+  mf_backend_status_v1 (*copy_batch)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                     const struct mf_backend_copy_v1* copies, uint32_t copy_count,
+                                     mf_backend_event_v1 completion_event);
+  mf_backend_status_v1 (*begin_capture)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+  mf_backend_status_v1 (*end_capture)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                      mf_backend_graph_v1* out_graph);
+  mf_backend_status_v1 (*replay_graph)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                       mf_backend_graph_v1 graph,
+                                       mf_backend_event_v1 completion_event);
+  void (*destroy_graph)(mf_backend_instance_v1 instance, mf_backend_graph_v1 graph);
+  mf_backend_status_v1 (*submit_raw)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                     mf_backend_module_v1 module, const void* push_bytes,
+                                     uint32_t push_size, uint32_t grid_x, uint32_t grid_y,
+                                     uint32_t grid_z, uint32_t flags);
+} mf_backend_fastpath_ext_v1;
+
+typedef struct mf_backend_comm_caps_v1 {
+  uint32_t struct_size;
+  uint32_t max_ranks;
+  uint64_t capability_flags;
+  uint64_t ipc_alignment_bytes;
+  uint64_t symmetric_granularity_bytes;
+  uint64_t reserved[3];
+} mf_backend_comm_caps_v1;
+
+typedef struct mf_backend_ipc_handle_v1 {
+  uint32_t struct_size;
+  uint32_t flags;
+  int32_t fd;
+  uint32_t reserved_word;
+  uint64_t byte_count;
+  uint64_t offset;
+  uint8_t opaque[64];
+} mf_backend_ipc_handle_v1;
+
+typedef struct mf_backend_collective_desc_v1 {
+  uint32_t struct_size;
+  uint32_t op;
+  uint32_t reduce_op;
+  uint32_t dtype;
+  uint32_t rank_count;
+  uint32_t root_rank;
+  uint64_t element_count;
+  const mf_backend_memory_v1* send_buffers;
+  const uint64_t* send_offsets;
+  const mf_backend_memory_v1* recv_buffers;
+  const uint64_t* recv_offsets;
+  uint64_t timeout_ns;
+  uint64_t reserved[2];
+} mf_backend_collective_desc_v1;
+
+typedef struct mf_backend_watchdog_status_v1 {
+  uint32_t struct_size;
+  uint32_t state;
+  mf_backend_status_v1 error_code;
+  uint32_t reserved_word;
+  uint64_t elapsed_ns;
+  uint64_t timeout_ns;
+  uint64_t reserved[2];
+} mf_backend_watchdog_status_v1;
+
+typedef struct mf_backend_comm_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  mf_backend_status_v1 (*query_comm_caps)(mf_backend_instance_v1 instance, uint32_t device_index,
+                                          mf_backend_comm_caps_v1* out_caps);
+  mf_backend_status_v1 (*allocate_symmetric_memory)(mf_backend_instance_v1 instance,
+                                                    mf_backend_context_v1 context,
+                                                    uint64_t byte_count, uint64_t alignment,
+                                                    mf_backend_memory_v1* out_memory);
+  mf_backend_status_v1 (*export_ipc_memory)(mf_backend_instance_v1 instance,
+                                            mf_backend_memory_v1 memory,
+                                            mf_backend_ipc_handle_v1* out_handle);
+  mf_backend_status_v1 (*import_ipc_memory)(mf_backend_instance_v1 instance,
+                                            mf_backend_context_v1 context,
+                                            const mf_backend_ipc_handle_v1* handle,
+                                            mf_backend_memory_v1* out_memory);
+  mf_backend_status_v1 (*peer_copy)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                    mf_backend_memory_v1 dst_memory, uint64_t dst_offset,
+                                    mf_backend_memory_v1 src_memory, uint64_t src_offset,
+                                    uint64_t byte_count, mf_backend_event_v1 completion_event);
+  mf_backend_status_v1 (*collective_issue)(mf_backend_instance_v1 instance,
+                                           mf_backend_queue_v1 queue,
+                                           const mf_backend_collective_desc_v1* desc,
+                                           mf_backend_comm_op_v1* out_op);
+  mf_backend_status_v1 (*collective_complete)(mf_backend_instance_v1 instance,
+                                              mf_backend_comm_op_v1 op, uint64_t timeout_ns);
+  mf_backend_status_v1 (*watchdog_arm)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                       uint64_t timeout_ns);
+  mf_backend_status_v1 (*watchdog_poll)(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                        mf_backend_watchdog_status_v1* out_status);
+  mf_backend_status_v1 (*watchdog_reset)(mf_backend_instance_v1 instance,
+                                         mf_backend_queue_v1 queue);
+} mf_backend_comm_ext_v1;
 
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;
@@ -353,6 +537,42 @@ mf_backend_find_vulkan_uni_ext_v1(const mf_backend_api_v1* api) {
     ++hops;
   }
   return (const mf_backend_vulkan_uni_ext_v1*)0;
+}
+
+static inline const mf_backend_fastpath_ext_v1*
+mf_backend_find_fastpath_ext_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_FASTPATH_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_fastpath_ext_v1)) {
+      return (const mf_backend_fastpath_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_fastpath_ext_v1*)0;
+}
+
+static inline const mf_backend_comm_ext_v1*
+mf_backend_find_comm_ext_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_COMM_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_comm_ext_v1)) {
+      return (const mf_backend_comm_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_comm_ext_v1*)0;
 }
 
 #ifdef __cplusplus

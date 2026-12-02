@@ -6,6 +6,7 @@
 #include "server.hpp"
 
 #include "metaflux/backend/cpu.h"
+#include "metaflux/backend/slot_table.hpp"
 #include "metaflux/client/fastpath.h"
 #include "metaflux/compiler/kernel_ir.hpp"
 #include "metaflux/compiler/ptx_frontend.hpp"
@@ -458,6 +459,7 @@ struct Object final {
   bool alive = false;
   std::uint32_t access_flags = 0;
   ArtifactSourceRange artifact_source{};
+  runtime::DeviceBuffer device_buffer;
   std::vector<std::uint8_t> owned_bytes;
   PayloadMapping mapped_bytes;
   std::shared_ptr<PreparedModule> prepared_module;
@@ -468,14 +470,24 @@ struct Object final {
   mf_backend_module_v1 cdev_backend_module = 0U;
 #endif
 
+  [[nodiscard]] bool has_device_buffer() const noexcept { return device_buffer.valid(); }
   [[nodiscard]] std::uint64_t byte_size() const noexcept {
+    if (device_buffer.valid()) {
+      return device_buffer.byte_count();
+    }
     return mapped_bytes.size() != 0U ? mapped_bytes.size()
                                      : static_cast<std::uint64_t>(owned_bytes.size());
   }
   [[nodiscard]] const std::uint8_t* data() const noexcept {
+    if (device_buffer.valid()) {
+      return static_cast<const std::uint8_t*>(device_buffer.mapped_ptr());
+    }
     return mapped_bytes.size() != 0U ? mapped_bytes.data() : owned_bytes.data();
   }
   [[nodiscard]] std::uint8_t* mutable_data() noexcept {
+    if (device_buffer.valid()) {
+      return static_cast<std::uint8_t*>(device_buffer.mapped_ptr());
+    }
     return mapped_bytes.size() != 0U ? mapped_bytes.mutable_data() : owned_bytes.data();
   }
 };
@@ -683,11 +695,12 @@ private:
   UniqueFd host_address_space_;
   mf_client_ring_v1 submission_{};
   mf_client_ring_v1 completion_{};
-  std::vector<std::unique_ptr<Object>> objects_;
+  metaflux::backend::SlotTable<std::unique_ptr<Object>> objects_;
+  std::uint64_t device_memory_bytes_ = 0U;
+  std::uint64_t mapped_memory_bytes_ = 0U;
   std::vector<backend::cpu::Argument> launch_arguments_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<ReceivedPacket> deferred_control_;
-  std::uint64_t next_object_id_ = kFirstObjectId;
   std::uint64_t event_timeline_ = 0;
   std::uint64_t process_session_id_ = 0;
   std::shared_ptr<ProcessAdmission> process_admission_;

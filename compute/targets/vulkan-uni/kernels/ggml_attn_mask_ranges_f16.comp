@@ -19,10 +19,15 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In {
   uvec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t out_ranges_addr;
   uint64_t mask_addr;
+  uint64_t step_params_addr;
   uint n_q;
   uint n_kv;
   uint mask_st_t;
@@ -37,15 +42,22 @@ void main() {
   if (q >= pc.n_q) {
     return;
   }
+  uint eff_n_kv = pc.n_kv;
+  uint eff_mask_st_t = pc.mask_st_t;
+  if (pc.step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+    eff_n_kv = sp.n_kv;
+    eff_mask_st_t = sp.mask_st_t;
+  }
   const uint lid = gl_LocalInvocationID.x;
-  const uint64_t row_addr = pc.mask_addr + uint64_t(q) * uint64_t(pc.mask_st_t) * 2ul;
+  const uint64_t row_addr = pc.mask_addr + uint64_t(q) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint my_min = 0xFFFFFFFFu;
   uint my_max = 0u;
   bool my_any = false;
 
   if ((row_addr & 15ul) == 0ul) {
-    const uint n8 = pc.n_kv >> 3u;
+    const uint n8 = eff_n_kv >> 3u;
     Uvec4In m4 = Uvec4In(row_addr);
     for (uint i8 = lid; i8 < n8; i8 += 256u) {
       const uvec4 v = m4.data[i8];
@@ -57,7 +69,7 @@ void main() {
       }
     }
     U16In m1 = U16In(row_addr);
-    for (uint c = (n8 << 3u) + lid; c < pc.n_kv; c += 256u) {
+    for (uint c = (n8 << 3u) + lid; c < eff_n_kv; c += 256u) {
       if (uint(m1.data[c]) != 0xFC00u) {
         const uint t = c >> 4u;
         my_min = min(my_min, t);
@@ -67,7 +79,7 @@ void main() {
     }
   } else {
     U16In m1 = U16In(row_addr);
-    for (uint c = lid; c < pc.n_kv; c += 256u) {
+    for (uint c = lid; c < eff_n_kv; c += 256u) {
       if (uint(m1.data[c]) != 0xFC00u) {
         const uint t = c >> 4u;
         my_min = min(my_min, t);

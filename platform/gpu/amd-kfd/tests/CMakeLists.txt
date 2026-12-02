@@ -56,3 +56,22 @@ set_tests_properties(
 add_test(NAME metaflux.execution-sharing.worker COMMAND metaflux_kfd_driver_repair_native_test)
 set_tests_properties(metaflux.execution-sharing.worker PROPERTIES
   RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
+
+add_executable(metaflux_platform_amd_kfd_plugin_test test_amd_kfd_plugin.cpp)
+target_link_libraries(
+  metaflux_platform_amd_kfd_plugin_test
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::ComputeAmdRdna3Kernels MetaFlux::BackendPluginApi Threads::Threads dl
+)
+metaflux_configure_target(metaflux_platform_amd_kfd_plugin_test CXX)
+add_test(
+  NAME metaflux.platform.amd-kfd.plugin
+  COMMAND metaflux_platform_amd_kfd_plugin_test $<TARGET_FILE:metaflux_execution_amd_kfd_plugin>
+)
+set_tests_properties(
+  metaflux.platform.amd-kfd.plugin
+  PROPERTIES
+    LABELS "unit;platform;plugin;amdgpu_rdna3_kfd_direct"
+    RESOURCE_LOCK "metaflux-gfx1103"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120
+)

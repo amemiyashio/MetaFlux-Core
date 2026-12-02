@@ -24,6 +24,8 @@ typedef enum mf_operator_dtype {
   MF_OPERATOR_DTYPE_U2 = 12,
   MF_OPERATOR_DTYPE_I3 = 13,
   MF_OPERATOR_DTYPE_U3 = 14,
+  MF_OPERATOR_DTYPE_FP4_E2M1 = 15,
+  MF_OPERATOR_DTYPE_UE8M0 = 16,
 } mf_operator_dtype_t;
 
 

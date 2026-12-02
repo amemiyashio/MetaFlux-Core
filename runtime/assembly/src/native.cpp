@@ -30,6 +30,8 @@ public:
       : route_(std::move(route)), module_(std::move(module)), semantic_(semantic) {}
   BackendKind backend() const noexcept override { return BackendKind::AmdgpuRdna3KfdDirect; }
   bool supports(const LaunchRequest& request) const noexcept override {
+    if (request.has_device_buffers)
+      return false;
     const auto d = request.dimensions;
     const std::uint32_t grid[3] = {d.grid_x, d.grid_y, 1}, block[3] = {d.block_x, d.block_y, 1};
     return request.native_compatible && (!semantic_ || mf_compute_semantic_launch_compatible(
@@ -93,7 +95,7 @@ public:
       : route_(std::move(route)), module_(std::move(module)) {}
   BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
   bool supports(const LaunchRequest& request) const noexcept override {
-    return request.native_compatible;
+    return !request.has_device_buffers && request.native_compatible;
   }
   LaunchResult launch(const LaunchRequest& request) override {
     LaunchResult result;

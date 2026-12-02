@@ -9,6 +9,30 @@ static inline float fast_exp(float x) {
 #define MFA_RED_PER_KEY 8U
 #define MFA_SCORE_LANES (MFA_RED / MFA_RED_PER_KEY)
 
+// Analytic causal KV limit (mask_pass bit 4 = 16U): zero dense mask allocation, zero CPU sync!
+static inline __attribute__((always_inline))
+uint mf_attn_causal_kv_limit(uint token, uint n_q, uint n_kv, uint mask_pass) {
+    if ((mask_pass & 16U) == 0U) {
+        return n_kv;
+    }
+    const uint off = (n_kv >= n_q) ? (n_kv - n_q) : 0U;
+    const uint lim = token + off + 1U;
+    return lim < n_kv ? lim : n_kv;
+}
+
+static inline __attribute__((always_inline))
+float mf_attn_prefill_mask_val(__global const short *mask, uint q_tok, uint kv_tok,
+                               uint n_q, uint n_kv, uint mask_st_t, uint mask_pass) {
+    if ((mask_pass & 1U) != 0U) {
+        return (float)as_half((ushort)mask[(ulong)q_tok * (ulong)mask_st_t + (ulong)kv_tok]);
+    }
+    if ((mask_pass & 16U) != 0U) {
+        const uint off = (n_kv >= n_q) ? (n_kv - n_q) : 0U;
+        return (kv_tok <= q_tok + off) ? 0.0f : -INFINITY;
+    }
+    return 0.0f;
+}
+
 static inline __attribute__((always_inline))
 void flash_attn_impl(
     __global float *out,
@@ -52,6 +76,7 @@ void flash_attn_impl(
     __global const short *k_base = k + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
 
     // Each live score and reduction lane is assigned before use on the wave path.
     if (!wave_scores) {
@@ -76,7 +101,7 @@ void flash_attn_impl(
     for (uint batch = 0; batch < n_batches; ++batch) {
         const uint key = batch * MFA_SCORE_LANES + lid / MFA_RED_PER_KEY;
         const uint lane = lid % MFA_RED_PER_KEY;
-        const float mask_value = (key < n_kv && mask_pass != 0U)
+        const float mask_value = (key < n_kv && (mask_pass & 1U) != 0U)
             ? (float)as_half((ushort)mask_row[key]) : 0.0f;
         const bool active = key < n_kv && mask_value != -INFINITY;
         float partial = 0.0f;
@@ -509,6 +534,7 @@ void flash_attn_f32_gqa128(
     const uint load_d = (lid & 15U) * 8U;
     uint buf = 0U;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     const bool mask_a16 = ((((ulong)mask_row) & 15ULL) == 0ULL);
     float cur_mv = -INFINITY;
     uint cur_bits = 0U;
@@ -828,14 +854,15 @@ void flash_attn_f32_gqa128_wmma(
 
     const bool mask_a16 = ((((ulong)mask) & 15ULL) == 0ULL) && ((mask_st_t & 7U) == 0U);
     const uint2 kv_rng = mf_attn_prefill_qblock_range(mask_ranges, q_base, n_q, n_kv, lane);
-    const uint kv_end = kv_rng.y;
+    const uint causal_end = ((mask_pass & 16U) != 0U)
+        ? mf_attn_causal_kv_limit(min(q_base + 15U, n_q - 1U), n_q, n_kv, mask_pass)
+        : kv_rng.y;
+    const uint kv_end = causal_end < kv_rng.y ? causal_end : kv_rng.y;
     uint kv_start = kv_rng.x;
     if (kv_start < kv_end) {
         float mval = -INFINITY;
         if (q_base + mq < n_q && kv_start + mk < kv_end) {
-            mval = ((mask_pass & 1U) != 0U)
-                ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                : 0.0f;
+            mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
         }
         lds_mask[lid] = mval;
         const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -856,9 +883,7 @@ void flash_attn_f32_gqa128_wmma(
             if (kv_start < kv_end) {
                 float mval = -INFINITY;
                 if (q_base + mq < n_q && kv_start + mk < kv_end) {
-                    mval = ((mask_pass & 1U) != 0U)
-                        ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                        : 0.0f;
+                    mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
                 }
                 lds_mask[lid] = mval;
                 const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -956,9 +981,7 @@ void flash_attn_f32_gqa128_wmma(
         if (next_kv_start < kv_end) {
             float mval = -INFINITY;
             if (q_base + mq < n_q && next_kv_start + mk < kv_end) {
-                mval = ((mask_pass & 1U) != 0U)
-                    ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(next_kv_start + mk)])
-                    : 0.0f;
+                mval = mf_attn_prefill_mask_val(mask, q_base + mq, next_kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
             }
             lds_mask[lid] = mval;
             const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -1086,6 +1109,7 @@ void flash_attn_f32_gqa128_split(
     float l_val = 0.0f;
     float4 acc = (float4)(0.0f);
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {
@@ -1303,6 +1327,7 @@ void flash_attn_f32_gqa128_q8_0(
     const ulong q_off = blk_off + (ulong)(2U + sub * 8U);
     uint buf = 0U;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     const bool mask_a16 = ((((ulong)mask_row) & 15ULL) == 0ULL);
     float cur_mv = -INFINITY;
     uint cur_bits = 0U;
@@ -1549,14 +1574,15 @@ void flash_attn_f32_gqa128_q8_0_wmma(
 
     const bool mask_a16 = ((((ulong)mask) & 15ULL) == 0ULL) && ((mask_st_t & 7U) == 0U);
     const uint2 kv_rng = mf_attn_prefill_qblock_range(mask_ranges, q_base, n_q, n_kv, lane);
-    const uint kv_end = kv_rng.y;
+    const uint causal_end = ((mask_pass & 16U) != 0U)
+        ? mf_attn_causal_kv_limit(min(q_base + 15U, n_q - 1U), n_q, n_kv, mask_pass)
+        : kv_rng.y;
+    const uint kv_end = causal_end < kv_rng.y ? causal_end : kv_rng.y;
     uint kv_start = kv_rng.x;
     if (kv_start < kv_end) {
         float mval = -INFINITY;
         if (q_base + mq < n_q && kv_start + mk < kv_end) {
-            mval = ((mask_pass & 1U) != 0U)
-                ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                : 0.0f;
+            mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
         }
         lds_mask[lid] = mval;
         const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -1581,9 +1607,7 @@ void flash_attn_f32_gqa128_q8_0_wmma(
             if (kv_start < kv_end) {
                 float mval = -INFINITY;
                 if (q_base + mq < n_q && kv_start + mk < kv_end) {
-                    mval = ((mask_pass & 1U) != 0U)
-                        ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                        : 0.0f;
+                    mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
                 }
                 lds_mask[lid] = mval;
                 const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -1677,9 +1701,7 @@ void flash_attn_f32_gqa128_q8_0_wmma(
         if (next_kv_start < kv_end) {
             float mval = -INFINITY;
             if (q_base + mq < n_q && next_kv_start + mk < kv_end) {
-                mval = ((mask_pass & 1U) != 0U)
-                    ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(next_kv_start + mk)])
-                    : 0.0f;
+                mval = mf_attn_prefill_mask_val(mask, q_base + mq, next_kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
             }
             lds_mask[lid] = mval;
             const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -1794,6 +1816,7 @@ void flash_attn_f32_gqa128_q8_0_split(
     float l_val = 0.0f;
     float4 acc = (float4)(0.0f);
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {
@@ -2020,6 +2043,7 @@ void flash_attn_f32_gqa128_q4_0(
     const ulong q_off = blk_off + (ulong)(2U + (sub & 1U) * 8U);
     uint buf = 0U;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     const bool mask_a16 = ((((ulong)mask_row) & 15ULL) == 0ULL);
     float cur_mv = -INFINITY;
     uint cur_bits = 0U;
@@ -2268,14 +2292,15 @@ void flash_attn_f32_gqa128_q4_0_wmma(
 
     const bool mask_a16 = ((((ulong)mask) & 15ULL) == 0ULL) && ((mask_st_t & 7U) == 0U);
     const uint2 kv_rng = mf_attn_prefill_qblock_range(mask_ranges, q_base, n_q, n_kv, lane);
-    const uint kv_end = kv_rng.y;
+    const uint causal_end = ((mask_pass & 16U) != 0U)
+        ? mf_attn_causal_kv_limit(min(q_base + 15U, n_q - 1U), n_q, n_kv, mask_pass)
+        : kv_rng.y;
+    const uint kv_end = causal_end < kv_rng.y ? causal_end : kv_rng.y;
     uint kv_start = kv_rng.x;
     if (kv_start < kv_end) {
         float mval = -INFINITY;
         if (q_base + mq < n_q && kv_start + mk < kv_end) {
-            mval = ((mask_pass & 1U) != 0U)
-                ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                : 0.0f;
+            mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
         }
         lds_mask[lid] = mval;
         const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -2300,9 +2325,7 @@ void flash_attn_f32_gqa128_q4_0_wmma(
             if (kv_start < kv_end) {
                 float mval = -INFINITY;
                 if (q_base + mq < n_q && kv_start + mk < kv_end) {
-                    mval = ((mask_pass & 1U) != 0U)
-                        ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(kv_start + mk)])
-                        : 0.0f;
+                    mval = mf_attn_prefill_mask_val(mask, q_base + mq, kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
                 }
                 lds_mask[lid] = mval;
                 const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -2396,9 +2419,7 @@ void flash_attn_f32_gqa128_q4_0_wmma(
         if (next_kv_start < kv_end) {
             float mval = -INFINITY;
             if (q_base + mq < n_q && next_kv_start + mk < kv_end) {
-                mval = ((mask_pass & 1U) != 0U)
-                    ? (float)as_half((ushort)mask[(ulong)(q_base + mq) * (ulong)mask_st_t + (ulong)(next_kv_start + mk)])
-                    : 0.0f;
+                mval = mf_attn_prefill_mask_val(mask, q_base + mq, next_kv_start + mk, n_q, n_kv, mask_st_t, mask_pass);
             }
             lds_mask[lid] = mval;
             const uint wballot = __builtin_amdgcn_ballot_w32(mval != -INFINITY);
@@ -2513,6 +2534,7 @@ void flash_attn_f32_gqa128_q4_0_split(
     float l_val = 0.0f;
     float4 acc = (float4)(0.0f);
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {
@@ -2756,6 +2778,7 @@ void flash_attn_f32_gqa128_q8_0_dec_wmma(
     __global const uchar *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {
@@ -3033,6 +3056,7 @@ void flash_attn_f32_gqa128_q4_0_dec_wmma(
     __global const uchar *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {
@@ -3313,6 +3337,7 @@ void flash_attn_f32_gqa128_f16_dec_wmma(
     __global const short *v_base = v + (ulong)kv_head * (ulong)kv_st_g;
     __global const short *mask_row = mask + (ulong)token * (ulong)mask_st_t;
 
+    n_kv = mf_attn_causal_kv_limit(token, n_q, n_kv, mask_pass);
     uint t_lo = 0U;
     uint t_hi = (n_kv + 15U) >> 4;
     if (mask_ranges != 0) {

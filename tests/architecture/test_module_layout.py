@@ -88,7 +88,7 @@ def source_graph(build: Path) -> None:
         'compute/targets/amd/rdna3/kernels/native.cl':
             '1ee82d16d8dec103dd8d7c0155b6c6e5460cab93bdb1e908de2a602054511a66',
         'compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp':
-            'e1ec0c18f4732e7839680dd394b3b70d8c0e87d78fa29ff89d903473e4167e76',
+            '1588870c101bb37a04ee53fe9cf07851f7d35215a0e014284299993bbb03629e',
     }.items():
         assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == expected, relative
     print('Configured ownership, transitive C17 closure and original kernel bytes verified')

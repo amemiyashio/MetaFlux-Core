@@ -164,6 +164,62 @@ int main(int argc, char** argv) {
     assert(dst[i] == lhs[i] + rhs[i]);
   }
 
+  // 3b. P0.4: Persistent DeviceBuffer + 64-step chained launch_async + single synchronize on live RDNA3.
+  {
+    const std::uint64_t bytes = static_cast<std::uint64_t>(kN) * sizeof(std::uint32_t);
+    auto d_cur = session.allocate_buffer(*amd_kernel, bytes, 256U);
+    auto d_nxt = session.allocate_buffer(*amd_kernel, bytes, 256U);
+    auto d_inc = session.allocate_buffer(*amd_kernel, bytes, 256U);
+    assert(d_cur.valid() && d_nxt.valid() && d_inc.valid());
+    assert(d_cur.mapped_ptr() != nullptr && d_cur.device_address() != 0U);
+    assert(d_cur.upload(lhs.data(), bytes) == MF_SHARED_SUCCESS);
+    assert(d_inc.upload(rhs.data(), bytes) == MF_SHARED_SUCCESS);
+
+    constexpr std::uint32_t kSteps = 64U;
+    for (std::uint32_t step = 0U; step < kSteps; ++step) {
+      const bool even = (step % 2U) == 0U;
+      be::Argument step_args[4] = {
+          (even ? d_nxt : d_cur).arg(true),
+          (even ? d_cur : d_nxt).arg(false),
+          d_inc.arg(false),
+          kN,
+      };
+      const auto ares = session.launch_async(*amd_kernel, step_args,
+                                             be::LaunchDimensions{1U, 256U, 1U, 1U}, {},
+                                             be::LaunchMode::Async);
+      assert(ares.ok() && ares.executor_name == "amd-kfd");
+    }
+    assert(session.synchronize() == MF_SHARED_SUCCESS);
+    std::vector<std::uint32_t> async_out(kN, 0U);
+    assert(d_cur.download(async_out.data(), bytes) == MF_SHARED_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(async_out[i] == lhs[i] + kSteps * rhs[i]);
+    }
+
+    // Independent AsyncNoBarrier dispatches to disjoint outputs, single synchronize.
+    auto d_out0 = session.allocate_buffer(*amd_kernel, bytes, 256U);
+    auto d_out1 = session.allocate_buffer(*amd_kernel, bytes, 256U);
+    assert(d_out0.valid() && d_out1.valid());
+    be::Argument nb0[4] = {d_out0.arg(true), d_cur.arg(false), d_inc.arg(false), kN};
+    be::Argument nb1[4] = {d_out1.arg(true), d_cur.arg(false), d_inc.arg(false), kN};
+    assert(session
+               .launch_async(*amd_kernel, nb0, be::LaunchDimensions{1U, 256U, 1U, 1U}, {},
+                             be::LaunchMode::AsyncNoBarrier)
+               .ok());
+    assert(session
+               .launch_async(*amd_kernel, nb1, be::LaunchDimensions{1U, 256U, 1U, 1U}, {},
+                             be::LaunchMode::AsyncNoBarrier)
+               .ok());
+    assert(session.synchronize() == MF_SHARED_SUCCESS);
+    std::vector<std::uint32_t> out0(kN, 0U), out1(kN, 0U);
+    assert(d_out0.download(out0.data(), bytes) == MF_SHARED_SUCCESS);
+    assert(d_out1.download(out1.data(), bytes) == MF_SHARED_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      const std::uint32_t expected = lhs[i] + (kSteps + 1U) * rhs[i];
+      assert(out0[i] == expected && out1[i] == expected);
+    }
+  }
+
   // 4. Verify non-AMD Kernel IR falls through seamlessly to cpu-reference dynamic plugin.
   const auto cpu_ir = build_add_u32_ir();
   auto cpu_kernel = session.prepare(cpu_ir, 0U, {});

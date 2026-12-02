@@ -14,9 +14,52 @@ bool mf_gpu_compute_enabled(void) {
     }
     return cached != 0;
 }
+static bool mf_name_matches_policy_list(const char * name, const char * policy) {
+    if (!name || !policy) return false;
+    const char * p = policy;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == ',') ++p;
+        if (*p == '\0') break;
+        const char * start = p;
+        while (*p != '\0' && *p != ',') ++p;
+        size_t len = (size_t) (p - start);
+        while (len > 0 && start[len - 1] == ' ') --len;
+        if (len == 0) continue;
+        if (start[len - 1] == '*') {
+            if (strncmp(name, start, len - 1) == 0) return true;
+        } else if (start[len - 1] == '.') {
+            if (strncmp(name, start, len) == 0) return true;
+        } else {
+            if (strlen(name) == len && memcmp(name, start, len) == 0) return true;
+        }
+    }
+    return false;
+}
+
 bool mf_affine_weight_selected(const struct ggml_tensor *w) {
-    return w && (!strcmp(w->name,"output.weight") || !strncmp(w->name,"blk.0.",6)) &&
-        mf_gpu_compute_enabled();
+    if (!w || !mf_gpu_compute_enabled()) return false;
+    static int policy_mode = -1; /* 0 = default, 1 = all, 2 = none, 3 = custom list */
+    static const char * policy_str = NULL;
+    if (policy_mode < 0) {
+        policy_str = getenv("MF_METAFLUX_AFFINE_POLICY");
+        if (!policy_str || policy_str[0] == '\0' || strcmp(policy_str, "default") == 0) {
+            policy_mode = 0;
+        } else if (strcmp(policy_str, "all") == 0) {
+            policy_mode = 1;
+        } else if (strcmp(policy_str, "none") == 0) {
+            policy_mode = 2;
+        } else {
+            policy_mode = 3;
+        }
+    }
+    if (policy_mode == 2) return false;
+    if (policy_mode == 1) {
+        return w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K;
+    }
+    if (policy_mode == 3) {
+        return mf_name_matches_policy_list(w->name, policy_str);
+    }
+    return !strcmp(w->name, "output.weight") || !strncmp(w->name, "blk.0.", 6);
 }
 static float half_float(ggml_half h) {
     _Float16 f;memcpy(&f,&h,2);return (float)f;
@@ -70,10 +113,52 @@ static bool mf_decode_affine_q6k_block256(const void *src,int8_t *q,int8_t *sub_
     }
     return true;
 }
+#define MF_AFFINE_CHUNK_SHIFT 5U
+#define MF_AFFINE_CHUNK_SIZE  (1U << MF_AFFINE_CHUNK_SHIFT)
+#define MF_AFFINE_CHUNK_MASK  (MF_AFFINE_CHUNK_SIZE - 1U)
+
 typedef struct { const void *data; enum ggml_type type; uint32_t quant_flags, group_size; mf_compute_affine_weight weight; } entry;
-static entry cache[16];
-static unsigned count;
-static uint64_t generation;
+static entry ** affine_chunks = NULL;
+static size_t affine_chunk_count = 0;
+static size_t affine_chunk_cap = 0;
+static size_t count = 0;
+static uint64_t generation = 0;
+
+static inline entry * affine_entry_at(size_t idx) {
+    return &affine_chunks[idx >> MF_AFFINE_CHUNK_SHIFT][idx & MF_AFFINE_CHUNK_MASK];
+}
+
+static void affine_cache_clear(void) {
+    for (size_t i = 0; i < count; ++i) {
+        entry * e = affine_entry_at(i);
+        mf_compute_release_affine(&e->weight);
+        memset(e, 0, sizeof(*e));
+    }
+    count = 0;
+}
+
+static bool affine_cache_ensure_slot(void) {
+    const size_t needed_chunks = (count >> MF_AFFINE_CHUNK_SHIFT) + 1U;
+    if (needed_chunks <= affine_chunk_count) {
+        return true;
+    }
+    if (needed_chunks > affine_chunk_cap) {
+        const size_t new_cap = affine_chunk_cap ? affine_chunk_cap * 2U : 4U;
+        entry ** grown = (entry **) realloc(affine_chunks, new_cap * sizeof(entry *));
+        if (grown == NULL) {
+            return false;
+        }
+        affine_chunks = grown;
+        affine_chunk_cap = new_cap;
+    }
+    entry * chunk = (entry *) calloc(MF_AFFINE_CHUNK_SIZE, sizeof(entry));
+    if (chunk == NULL) {
+        return false;
+    }
+    affine_chunks[affine_chunk_count++] = chunk;
+    return true;
+}
+
 static bool affine_compact_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -85,14 +170,18 @@ static bool affine_compact_enabled(void) {
 static entry *get_weight_entry(const struct ggml_tensor *t) {
     const uint64_t gen=mf_kfd_bridge_generation();
     if (!gen || !t->data) return NULL;
-    if (generation!=gen) { memset(cache,0,sizeof(cache));count=0;generation=gen; }
-    for (unsigned i=0;i<count;++i)
-        if (cache[i].data==t->data && cache[i].type==t->type &&
-            cache[i].weight.k==t->ne[0] && cache[i].weight.n==t->ne[1]) return &cache[i];
-    if (count==16) return NULL;
+    if (generation!=gen) { affine_cache_clear(); generation=gen; }
+    for (size_t i=0;i<count;++i) {
+        entry *e = affine_entry_at(i);
+        if (e->data==t->data && e->type==t->type &&
+            e->weight.k==t->ne[0] && e->weight.n==t->ne[1]) return e;
+    }
+    if (!affine_cache_ensure_slot()) return NULL;
     mf_compute_decode_affine_row decode=t->type==GGML_TYPE_Q4_K ? mf_decode_affine_q4k :
         (t->type==GGML_TYPE_Q6_K ? mf_decode_affine_q6k : NULL);
     if (!decode) return NULL;
+    entry *dst = affine_entry_at(count);
+    memset(dst, 0, sizeof(*dst));
     bool packed = false;
     uint32_t qflags = MF_GEMM_QUANT_I8_AFFINE_GROUP16;
     uint32_t gsize = 16U;
@@ -102,33 +191,34 @@ static entry *get_weight_entry(const struct ggml_tensor *t) {
         if (t->type==GGML_TYPE_Q4_K) {
             if (have_va) {
                 packed = mf_compute_pack_affine_u4_gpu(src_va, t->nb[1], (uint32_t)t->ne[0], (uint32_t)t->ne[1],
-                                                       &cache[count].weight);
+                                                       &dst->weight);
             }
             if (!packed) {
-                packed = mf_compute_pack_affine_u4(t->data,t->nb[1],t->ne[0],t->ne[1],true,decode,&cache[count].weight);
+                packed = mf_compute_pack_affine_u4(t->data,t->nb[1],t->ne[0],t->ne[1],true,decode,&dst->weight);
             }
             qflags = MF_GEMM_QUANT_U4_AFFINE_GROUP32;
             gsize = 32U;
         } else if (t->type==GGML_TYPE_Q6_K) {
             if (have_va) {
                 packed = mf_compute_pack_affine_i6_block256_gpu(src_va, t->nb[1], (uint32_t)t->ne[0], (uint32_t)t->ne[1],
-                                                                &cache[count].weight);
+                                                                &dst->weight);
             }
             if (!packed) {
                 packed = mf_compute_pack_affine_i6_block256(t->data,t->nb[1],t->ne[0],t->ne[1],
-                                                            mf_decode_affine_q6k_block256,&cache[count].weight);
+                                                            mf_decode_affine_q6k_block256,&dst->weight);
             }
             qflags = MF_GEMM_QUANT_I6_BLOCK256_GROUP16;
             gsize = 16U;
         }
     } else {
         packed = mf_compute_pack_affine(t->data,t->nb[1],t->ne[0],t->ne[1],
-            t->type==GGML_TYPE_Q4_K,decode,&cache[count].weight);
+            t->type==GGML_TYPE_Q4_K,decode,&dst->weight);
     }
     if (!packed) return NULL;
-    cache[count].data=t->data;cache[count].type=t->type;
-    cache[count].quant_flags=qflags;cache[count].group_size=gsize;
-    return &cache[count++];
+    dst->data=t->data; dst->type=t->type;
+    dst->quant_flags=qflags; dst->group_size=gsize;
+    ++count;
+    return dst;
 }
 bool mf_affine_matmul(struct ggml_tensor *node) {
     entry *e=get_weight_entry(node->src[0]);

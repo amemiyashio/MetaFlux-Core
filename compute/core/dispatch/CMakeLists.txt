@@ -1,4 +1,4 @@
-add_library(metaflux_compute_dispatch STATIC src/dispatch.c)
+add_library(metaflux_compute_dispatch STATIC src/dispatch.c src/hw_cost_model.c)
 add_library(MetaFlux::ComputeDispatch ALIAS metaflux_compute_dispatch)
 target_include_directories(metaflux_compute_dispatch PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"

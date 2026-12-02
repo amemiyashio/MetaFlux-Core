@@ -39,11 +39,14 @@ extern void dequantize_row_q4_K(const void * x, float * y, int64_t k);
 extern void dequantize_row_q5_K(const void * x, float * y, int64_t k);
 extern void dequantize_row_q6_K(const void * x, float * y, int64_t k);
 
-#define MF_W_GROUP_SIZE  32U
-#define MF_W_ROW_TILE    128U
+#define MF_W_GROUP_SIZE   32U
+#define MF_W_ROW_TILE     128U
 #define MF_W_GEMV_THREADS 256U
-#define MF_W_WMMA_MIN_M  16U
-#define MF_W_MAX_WEIGHTS 512U
+#define MF_W_WMMA_MIN_M   16U
+#define MF_W_CHUNK_SHIFT  8U
+#define MF_W_CHUNK_SIZE   (1U << MF_W_CHUNK_SHIFT)
+#define MF_W_CHUNK_MASK   (MF_W_CHUNK_SIZE - 1U)
+#define MF_W_INIT_HASH    1024U
 
 typedef void (*mf_dequant_fn)(const void *, float *, int64_t);
 
@@ -53,9 +56,14 @@ typedef struct {
     mf_compute_weight math;
 } mf_weight_t;
 
-#define MF_W_HASH_SLOTS 1024U
-static mf_weight_t g_weights[MF_W_MAX_WEIGHTS];
-static uint16_t g_weight_hash[MF_W_HASH_SLOTS]; /* 0 = empty, else index + 1 */
+/* Chunked stable-address table + dynamic open-addressed hash index:
+ * pointers returned by mf_weight_get() NEVER move on growth, supporting
+ * arbitrarily large models (70B+, MoE) with zero static weight ceiling. */
+static mf_weight_t ** g_weight_chunks = NULL;
+static size_t g_weight_chunk_count = 0;
+static size_t g_weight_chunk_cap = 0;
+static uint32_t * g_weight_hash = NULL; /* 0 = empty, else index + 1 */
+static size_t g_weight_hash_slots = 0;
 static size_t g_weight_count = 0;
 static uint64_t g_weight_generation;
 
@@ -114,31 +122,96 @@ static mf_dequant_fn mf_dequant_for(uint32_t type) {
     }
 }
 
-static inline uint32_t mf_weight_hash_key(const void * data) {
+static inline mf_weight_t * mf_weight_at(size_t idx) {
+    return &g_weight_chunks[idx >> MF_W_CHUNK_SHIFT][idx & MF_W_CHUNK_MASK];
+}
+
+static inline size_t mf_weight_hash_key(const void * data, size_t slots) {
     const uintptr_t p = (uintptr_t) data >> 6;
-    return (uint32_t) ((p * UINT64_C(2654435761)) & (MF_W_HASH_SLOTS - 1U));
+    return (size_t) ((p * UINT64_C(2654435761)) & (slots - 1U));
+}
+
+static void mf_weight_table_clear(void) {
+    for (size_t i = 0; i < g_weight_count; ++i) {
+        mf_weight_t * entry = mf_weight_at(i);
+        mf_compute_release_weight(&entry->math);
+        memset(entry, 0, sizeof(*entry));
+    }
+    if (g_weight_hash != NULL && g_weight_hash_slots > 0) {
+        memset(g_weight_hash, 0, g_weight_hash_slots * sizeof(g_weight_hash[0]));
+    }
+    g_weight_count = 0;
+}
+
+static bool mf_weight_hash_grow(size_t new_slots) {
+    uint32_t * table = (uint32_t *) calloc(new_slots, sizeof(uint32_t));
+    if (table == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < g_weight_count; ++i) {
+        const mf_weight_t * entry = mf_weight_at(i);
+        size_t slot = mf_weight_hash_key(entry->src_data, new_slots);
+        while (table[slot] != 0U) {
+            slot = (slot + 1U) & (new_slots - 1U);
+        }
+        table[slot] = (uint32_t) (i + 1U);
+    }
+    free(g_weight_hash);
+    g_weight_hash = table;
+    g_weight_hash_slots = new_slots;
+    return true;
+}
+
+static bool mf_weight_table_ensure_slot(void) {
+    const size_t needed_chunks = (g_weight_count >> MF_W_CHUNK_SHIFT) + 1U;
+    if (needed_chunks > g_weight_chunk_count) {
+        if (needed_chunks > g_weight_chunk_cap) {
+            const size_t new_cap = g_weight_chunk_cap ? g_weight_chunk_cap * 2U : 8U;
+            mf_weight_t ** grown = (mf_weight_t **) realloc(g_weight_chunks, new_cap * sizeof(mf_weight_t *));
+            if (grown == NULL) {
+                return false;
+            }
+            g_weight_chunks = grown;
+            g_weight_chunk_cap = new_cap;
+        }
+        mf_weight_t * chunk = (mf_weight_t *) calloc(MF_W_CHUNK_SIZE, sizeof(mf_weight_t));
+        if (chunk == NULL) {
+            return false;
+        }
+        g_weight_chunks[g_weight_chunk_count++] = chunk;
+    }
+    if (g_weight_hash_slots == 0) {
+        if (!mf_weight_hash_grow(MF_W_INIT_HASH)) {
+            return false;
+        }
+    } else if ((g_weight_count + 1U) * 10U > g_weight_hash_slots * 7U) {
+        if (!mf_weight_hash_grow(g_weight_hash_slots * 2U)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Half bits, so the scales have the representation the kernel reads. */
 static mf_weight_t * mf_weight_lookup(const struct ggml_tensor * tensor) {
-    if (tensor == NULL || tensor->data == NULL) {
+    if (tensor == NULL || tensor->data == NULL || g_weight_hash == NULL || g_weight_hash_slots == 0) {
         return NULL;
     }
     const uint32_t k = (uint32_t) tensor->ne[0];
     const uint32_t n = (uint32_t) tensor->ne[1];
     const uint32_t type = (uint32_t) tensor->type;
-    uint32_t slot = mf_weight_hash_key(tensor->data);
-    for (uint32_t probe = 0; probe < MF_W_HASH_SLOTS; ++probe) {
-        const uint16_t tag = g_weight_hash[slot];
+    size_t slot = mf_weight_hash_key(tensor->data, g_weight_hash_slots);
+    for (size_t probe = 0; probe < g_weight_hash_slots; ++probe) {
+        const uint32_t tag = g_weight_hash[slot];
         if (tag == 0U) {
             return NULL;
         }
-        mf_weight_t * entry = &g_weights[tag - 1U];
+        mf_weight_t * entry = mf_weight_at((size_t) (tag - 1U));
         if (entry->src_data == tensor->data && entry->math.k == k &&
             entry->math.n == n && entry->type == type) {
             return entry;
         }
-        slot = (slot + 1U) & (MF_W_HASH_SLOTS - 1U);
+        slot = (slot + 1U) & (g_weight_hash_slots - 1U);
     }
     return NULL;
 }
@@ -166,12 +239,11 @@ static bool mf_weight_packable(const struct ggml_tensor * tensor) {
 /* Packs on first use. A client that writes weights straight into a host buffer
  * never calls the buffer's set_tensor, so the pack cannot depend on that hook. */
 static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
-    const uint64_t generation=mf_kfd_bridge_generation();
+    const uint64_t generation = mf_kfd_bridge_generation();
     if (!generation) return NULL;
-    if (g_weight_generation!=generation) {
-        memset(g_weights,0,sizeof(g_weights));
-        memset(g_weight_hash,0,sizeof(g_weight_hash));
-        g_weight_count=0; g_weight_generation=generation;
+    if (g_weight_generation != generation) {
+        mf_weight_table_clear();
+        g_weight_generation = generation;
     }
     if (!mf_weight_packable(tensor) || tensor->data == NULL) {
         return NULL;
@@ -180,13 +252,15 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
     if (existing != NULL) {
         return existing;
     }
-    if (g_weight_count == MF_W_MAX_WEIGHTS) return NULL;
+    if (!mf_weight_table_ensure_slot()) {
+        return NULL;
+    }
     mf_register_stats();
     const double pack_started = mf_now();
     mf_weight_t entry;
     memset(&entry, 0, sizeof(entry));
     entry.src_data = tensor->data;
-    entry.type = (uint32_t)tensor->type;
+    entry.type = (uint32_t) tensor->type;
     bool packed = false;
     if (mf_compute_weights_are_w4() &&
         (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q6_K)) {
@@ -194,23 +268,26 @@ static mf_weight_t * mf_weight_get(struct ggml_tensor * tensor) {
         if (mf_tensor_address(tensor, &src_va)) {
             const uint32_t fmt = (tensor->type == GGML_TYPE_Q4_K) ? MF_PACK_SRC_Q4_K : MF_PACK_SRC_Q6_K;
             packed = mf_compute_pack_weight_gpu(fmt, src_va, tensor->nb[1],
-                                                (uint32_t)tensor->ne[0], (uint32_t)tensor->ne[1],
+                                                (uint32_t) tensor->ne[0], (uint32_t) tensor->ne[1],
                                                 &entry.math);
         }
     }
-    if (!packed && !mf_compute_pack_weight(tensor->data, tensor->nb[1], (uint32_t)tensor->ne[0],
-        (uint32_t)tensor->ne[1], mf_dequant_for((uint32_t)tensor->type), &entry.math)) return NULL;
-    const size_t idx = g_weight_count;
-    g_weights[idx] = entry;
-    uint32_t slot = mf_weight_hash_key(entry.src_data);
-    while (g_weight_hash[slot] != 0U) {
-        slot = (slot + 1U) & (MF_W_HASH_SLOTS - 1U);
+    if (!packed && !mf_compute_pack_weight(tensor->data, tensor->nb[1], (uint32_t) tensor->ne[0],
+        (uint32_t) tensor->ne[1], mf_dequant_for((uint32_t) tensor->type), &entry.math)) {
+        return NULL;
     }
-    g_weight_hash[slot] = (uint16_t)(idx + 1U);
+    const size_t idx = g_weight_count;
+    mf_weight_t * dst = mf_weight_at(idx);
+    *dst = entry;
+    size_t slot = mf_weight_hash_key(entry.src_data, g_weight_hash_slots);
+    while (g_weight_hash[slot] != 0U) {
+        slot = (slot + 1U) & (g_weight_hash_slots - 1U);
+    }
+    g_weight_hash[slot] = (uint32_t) (idx + 1U);
     g_weight_count++;
     g_packed_weights++;
     g_pack_seconds += mf_now() - pack_started;
-    return &g_weights[idx];
+    return dst;
 }
 
 static bool mf_node_in_our_buffer(const struct ggml_tensor * tensor) {

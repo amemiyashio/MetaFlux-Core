@@ -1,21 +1,25 @@
-/* Pure-hardware AMD KFD dynamic backend plugin exporting mf_backend_api_v1.
- * Depends strictly on MetaFlux::ExecutionAmdKfd and MetaFlux::BackendPluginApi
- * (zero compute.* or runtime.* coupling). */
+/* Pure-hardware AMD KFD dynamic backend plugin exporting mf_backend_api_v1 +
+ * MF_BACKEND_EXT_FASTPATH_V1. Depends strictly on MetaFlux::ExecutionAmdKfd
+ * and MetaFlux::BackendPluginApi (zero compute.* or runtime.* coupling). */
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
 #include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
 #include "metaflux/backend/api.h"
+#include "metaflux/backend/slot_table.hpp"
+#include "metaflux/backend/execution.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,9 @@ constexpr std::uint32_t kPackedArgKindBuffer = 1U;
 constexpr std::uint64_t kDefaultTimeoutNs = UINT64_C(5000000000);
 constexpr char kHsacoEnvelopeMagic[8] = {'M', 'F', 'H', 'S', 'A', 'C', 'O', '\0'};
 
+template <typename T>
+using FlatSlotTable = metaflux::backend::SlotTable<T>;
+
 struct ContextRecord {
   std::uint32_t device_index = 0U;
   std::unique_ptr<kfd::KfdDevice> device;
@@ -39,23 +46,29 @@ struct ContextRecord {
 };
 
 struct QueueRecord {
+  static constexpr std::size_t kFenceRingSize = 16U;
+
   mf_backend_context_v1 context_id = 0U;
   std::unique_ptr<kfd::KfdQueue> queue;
-  std::unique_ptr<kfd::KfdFence> sync_fence;
-  kfd::KfdFence* last_fence = nullptr;
-  bool armed = false;
+  std::mutex submit_mutex;
+  std::array<std::shared_ptr<kfd::KfdFence>, kFenceRingSize> sync_fences{};
+  std::size_t fence_cursor = 0U;
+  std::shared_ptr<kfd::KfdFence> last_fence;
+  bool has_deferred_doorbell = false;
+  bool has_untracked_work = false;
 };
 
 struct MemoryRecord {
   mf_backend_context_v1 context_id = 0U;
   std::shared_ptr<kfd::KfdBuffer> buffer;
   std::uint64_t byte_count = 0U;
+  bool cpu_accessible = true;
 };
 
 struct EventRecord {
   mf_backend_context_v1 context_id = 0U;
-  std::unique_ptr<kfd::KfdFence> fence;
-  bool armed = false;
+  std::shared_ptr<kfd::KfdFence> fence;
+  std::atomic<bool> armed{false};
 };
 
 struct ModuleRecord {
@@ -64,51 +77,145 @@ struct ModuleRecord {
   std::shared_ptr<kfd::KfdKernel> kernel;
 };
 
+mf_backend_status_v1 sync_queue_record(QueueRecord& qrec, std::uint64_t timeout_ns) {
+  std::shared_ptr<kfd::KfdFence> wait_fence;
+  {
+    std::lock_guard qlock(qrec.submit_mutex);
+    if (qrec.has_deferred_doorbell && qrec.queue) {
+      qrec.queue->flush_doorbell();
+      qrec.has_deferred_doorbell = false;
+    }
+    if (qrec.has_untracked_work && qrec.queue) {
+      auto& ring_fence = qrec.sync_fences[qrec.fence_cursor % QueueRecord::kFenceRingSize];
+      qrec.fence_cursor = (qrec.fence_cursor + 1U) % QueueRecord::kFenceRingSize;
+      if (ring_fence->read_value() != 0) {
+        (void)ring_fence->wait_equal(0, std::chrono::nanoseconds(kDefaultTimeoutNs));
+      }
+      ring_fence->reset(1);
+      const auto id =
+          qrec.queue->submit_barrier(ring_fence.get(), nullptr, 0U, kfd::AqlCoherenceScope::System,
+                                     true);
+      if (id == 0U) {
+        ring_fence->reset(0);
+        return MF_BACKEND_DEVICE_LOST;
+      }
+      qrec.last_fence = ring_fence;
+      qrec.has_untracked_work = false;
+    }
+    wait_fence = qrec.last_fence;
+  }
+  if (!wait_fence) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const auto timeout = std::chrono::nanoseconds(timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs);
+  if (!wait_fence->wait_equal(0, timeout)) {
+    return MF_BACKEND_TIMEOUT;
+  }
+  {
+    std::lock_guard qlock(qrec.submit_mutex);
+    if (qrec.last_fence == wait_fence) {
+      qrec.last_fence.reset();
+    }
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
 struct AmdKfdInstance {
-  std::mutex mutex;
+  std::shared_mutex table_mutex;
   std::vector<kfd::GpuDeviceInfo> devices;
-  std::uint64_t next_handle = 1U;
-  std::unordered_map<mf_backend_context_v1, std::unique_ptr<ContextRecord>> contexts;
-  std::unordered_map<mf_backend_queue_v1, std::unique_ptr<QueueRecord>> queues;
-  std::unordered_map<mf_backend_memory_v1, MemoryRecord> memories;
-  std::unordered_map<mf_backend_event_v1, std::unique_ptr<EventRecord>> events;
-  std::unordered_map<mf_backend_module_v1, ModuleRecord> modules;
+  FlatSlotTable<std::shared_ptr<ContextRecord>> contexts;
+  FlatSlotTable<std::shared_ptr<QueueRecord>> queues;
+  FlatSlotTable<MemoryRecord> memories;
+  FlatSlotTable<std::shared_ptr<EventRecord>> events;
+  FlatSlotTable<ModuleRecord> modules;
 
   ~AmdKfdInstance() {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(table_mutex);
+    queues.for_each([](std::uint64_t, const std::shared_ptr<QueueRecord>& qrec) {
+      if (qrec) {
+        (void)sync_queue_record(*qrec, kDefaultTimeoutNs);
+      }
+    });
     events.clear();
     queues.clear();
     modules.clear();
     memories.clear();
-    for (auto& [cid, crec] : contexts) {
+    contexts.for_each([](std::uint64_t, const std::shared_ptr<ContextRecord>& crec) {
       if (crec && crec->pool)
         crec->pool->shutdown();
       if (crec && crec->device)
         crec->device->shutdown();
-    }
+    });
     contexts.clear();
   }
 };
 
-std::mutex g_registry_mutex;
-std::uint64_t g_next_instance_id = 1U;
-std::unordered_map<mf_backend_instance_v1, std::shared_ptr<AmdKfdInstance>> g_instances;
+std::shared_mutex g_registry_mutex;
+FlatSlotTable<std::shared_ptr<AmdKfdInstance>> g_instances;
 
 std::shared_ptr<AmdKfdInstance> lookup_instance(mf_backend_instance_v1 id) {
-  std::lock_guard lock(g_registry_mutex);
-  const auto it = g_instances.find(id);
-  return it != g_instances.end() ? it->second : nullptr;
+  std::shared_lock lock(g_registry_mutex);
+  const auto* found = g_instances.find(id);
+  return found != nullptr ? *found : nullptr;
 }
 
-void align_vec(std::vector<std::uint8_t>& buf, std::size_t align) {
-  while ((buf.size() % align) != 0U)
-    buf.push_back(0U);
-}
+class KernargPacker final {
+public:
+  static constexpr std::size_t kStackCap = 256U;
 
-void append_raw(std::vector<std::uint8_t>& buf, const void* src, std::size_t len) {
-  const auto* bytes = static_cast<const std::uint8_t*>(src);
-  buf.insert(buf.end(), bytes, bytes + len);
-}
+  void align(std::size_t a) {
+    const std::size_t rem = size_ % a;
+    if (rem != 0U) {
+      const std::size_t pad = a - rem;
+      append_zeros(pad);
+    }
+  }
+
+  void append(const void* src, std::size_t len) {
+    if (len == 0U)
+      return;
+    if (!using_heap_ && size_ + len <= kStackCap) {
+      std::memcpy(stack_buf_.data() + size_, src, len);
+      size_ += len;
+      return;
+    }
+    spill_to_heap(size_ + len);
+    const auto* bytes = static_cast<const std::uint8_t*>(src);
+    heap_buf_.insert(heap_buf_.end(), bytes, bytes + len);
+    size_ = heap_buf_.size();
+  }
+
+  [[nodiscard]] const std::uint8_t* data() const noexcept {
+    return using_heap_ ? heap_buf_.data() : stack_buf_.data();
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+
+private:
+  void append_zeros(std::size_t n) {
+    if (!using_heap_ && size_ + n <= kStackCap) {
+      std::memset(stack_buf_.data() + size_, 0, n);
+      size_ += n;
+      return;
+    }
+    spill_to_heap(size_ + n);
+    heap_buf_.resize(heap_buf_.size() + n, 0U);
+    size_ = heap_buf_.size();
+  }
+
+  void spill_to_heap(std::size_t reserve_bytes) {
+    if (!using_heap_) {
+      heap_buf_.reserve(std::max<std::size_t>(reserve_bytes, kStackCap * 2U));
+      heap_buf_.assign(stack_buf_.data(), stack_buf_.data() + size_);
+      using_heap_ = true;
+    }
+  }
+
+  alignas(8) std::array<std::uint8_t, kStackCap> stack_buf_{};
+  std::vector<std::uint8_t> heap_buf_;
+  std::size_t size_ = 0U;
+  bool using_heap_ = false;
+};
 
 extern "C" {
 
@@ -123,10 +230,8 @@ mf_backend_status_v1 amd_kfd_create_instance(const mf_backend_host_api_v1* host_
   try {
     auto inst = std::make_shared<AmdKfdInstance>();
     inst->devices = kfd::KfdDevice::enumerate_devices();
-    std::lock_guard lock(g_registry_mutex);
-    const mf_backend_instance_v1 id = g_next_instance_id++;
-    g_instances.emplace(id, std::move(inst));
-    *out_instance = id;
+    std::unique_lock lock(g_registry_mutex);
+    *out_instance = g_instances.emplace(std::move(inst));
     return MF_BACKEND_SUCCESS;
   } catch (...) {
     return MF_BACKEND_OUT_OF_MEMORY;
@@ -136,12 +241,12 @@ mf_backend_status_v1 amd_kfd_create_instance(const mf_backend_host_api_v1* host_
 void amd_kfd_destroy_instance(mf_backend_instance_v1 instance) {
   std::shared_ptr<AmdKfdInstance> owned;
   {
-    std::lock_guard lock(g_registry_mutex);
-    const auto it = g_instances.find(instance);
-    if (it == g_instances.end())
+    std::unique_lock lock(g_registry_mutex);
+    auto* found = g_instances.find(instance);
+    if (found == nullptr)
       return;
-    owned = std::move(it->second);
-    g_instances.erase(it);
+    owned = std::move(*found);
+    g_instances.erase(instance);
   }
 }
 
@@ -151,7 +256,7 @@ mf_backend_status_v1 amd_kfd_enumerate_devices(mf_backend_instance_v1 instance,
   auto inst = lookup_instance(instance);
   if (!inst || inout_count == nullptr)
     return MF_BACKEND_INVALID_ARGUMENT;
-  std::lock_guard lock(inst->mutex);
+  std::shared_lock lock(inst->table_mutex);
   const auto total = static_cast<std::uint32_t>(inst->devices.size());
   if (devices == nullptr) {
     *inout_count = total;
@@ -183,13 +288,13 @@ mf_backend_status_v1 amd_kfd_create_context(mf_backend_instance_v1 instance,
   if (!inst || out_context == nullptr)
     return MF_BACKEND_INVALID_ARGUMENT;
   *out_context = 0U;
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   if (inst->devices.empty())
     return MF_BACKEND_UNSUPPORTED;
   if (device_index >= inst->devices.size())
     return MF_BACKEND_INVALID_ARGUMENT;
 
-  auto crec = std::make_unique<ContextRecord>();
+  auto crec = std::make_shared<ContextRecord>();
   crec->device_index = device_index;
   crec->device = std::make_unique<kfd::KfdDevice>();
   if (crec->device->initialize(inst->devices[device_index].gpu_id) != kfd::AmdgpuStatus::Success) {
@@ -200,9 +305,7 @@ mf_backend_status_v1 amd_kfd_create_context(mf_backend_instance_v1 instance,
     crec->device->shutdown();
     return MF_BACKEND_OUT_OF_MEMORY;
   }
-  const mf_backend_context_v1 id = inst->next_handle++;
-  inst->contexts.emplace(id, std::move(crec));
-  *out_context = id;
+  *out_context = inst->contexts.emplace(std::move(crec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -210,39 +313,32 @@ void amd_kfd_destroy_context(mf_backend_instance_v1 instance, mf_backend_context
   auto inst = lookup_instance(instance);
   if (!inst || context == 0U)
     return;
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->contexts.find(context);
-  if (it == inst->contexts.end())
+  std::unique_lock lock(inst->table_mutex);
+  auto* ctx_ptr = inst->contexts.find(context);
+  if (ctx_ptr == nullptr || !(*ctx_ptr))
     return;
-  for (auto e = inst->events.begin(); e != inst->events.end();) {
-    if (e->second->context_id == context)
-      e = inst->events.erase(e);
-    else
-      ++e;
-  }
-  for (auto q = inst->queues.begin(); q != inst->queues.end();) {
-    if (q->second->context_id == context)
-      q = inst->queues.erase(q);
-    else
-      ++q;
-  }
-  for (auto m = inst->modules.begin(); m != inst->modules.end();) {
-    if (m->second.context_id == context)
-      m = inst->modules.erase(m);
-    else
-      ++m;
-  }
-  for (auto mem = inst->memories.begin(); mem != inst->memories.end();) {
-    if (mem->second.context_id == context)
-      mem = inst->memories.erase(mem);
-    else
-      ++mem;
-  }
-  if (it->second->pool)
-    it->second->pool->shutdown();
-  if (it->second->device)
-    it->second->device->shutdown();
-  inst->contexts.erase(it);
+  inst->queues.for_each([context](std::uint64_t, const std::shared_ptr<QueueRecord>& q) {
+    if (q && q->context_id == context) {
+      (void)sync_queue_record(*q, kDefaultTimeoutNs);
+    }
+  });
+  inst->events.erase_if([context](std::uint64_t, const std::shared_ptr<EventRecord>& e) {
+    return e && e->context_id == context;
+  });
+  inst->queues.erase_if([context](std::uint64_t, const std::shared_ptr<QueueRecord>& q) {
+    return q && q->context_id == context;
+  });
+  inst->modules.erase_if([context](std::uint64_t, const ModuleRecord& m) {
+    return m.context_id == context;
+  });
+  inst->memories.erase_if([context](std::uint64_t, const MemoryRecord& mem) {
+    return mem.context_id == context;
+  });
+  if ((*ctx_ptr)->pool)
+    (*ctx_ptr)->pool->shutdown();
+  if ((*ctx_ptr)->device)
+    (*ctx_ptr)->device->shutdown();
+  inst->contexts.erase(context);
 }
 
 mf_backend_status_v1 amd_kfd_create_queue(mf_backend_instance_v1 instance,
@@ -252,22 +348,21 @@ mf_backend_status_v1 amd_kfd_create_queue(mf_backend_instance_v1 instance,
   if (!inst || out_queue == nullptr)
     return MF_BACKEND_INVALID_ARGUMENT;
   *out_queue = 0U;
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end())
+  std::unique_lock lock(inst->table_mutex);
+  const auto* c_ptr = inst->contexts.find(context);
+  if (c_ptr == nullptr || !(*c_ptr))
     return MF_BACKEND_INVALID_ARGUMENT;
-  auto qrec = std::make_unique<QueueRecord>();
+  auto qrec = std::make_shared<QueueRecord>();
   qrec->context_id = context;
   qrec->queue = std::make_unique<kfd::KfdQueue>();
-  if (qrec->queue->initialize(*c_it->second->device, *c_it->second->pool) !=
-      kfd::AmdgpuStatus::Success) {
+  if (qrec->queue->initialize(*(*c_ptr)->device, *(*c_ptr)->pool) != kfd::AmdgpuStatus::Success) {
     return MF_BACKEND_INTERNAL_ERROR;
   }
-  qrec->sync_fence = std::make_unique<kfd::KfdFence>(*c_it->second->pool);
-  qrec->sync_fence->reset(0);
-  const mf_backend_queue_v1 id = inst->next_handle++;
-  inst->queues.emplace(id, std::move(qrec));
-  *out_queue = id;
+  for (std::size_t i = 0U; i < QueueRecord::kFenceRingSize; ++i) {
+    qrec->sync_fences[i] = std::make_shared<kfd::KfdFence>(*(*c_ptr)->pool);
+    qrec->sync_fences[i]->reset(0);
+  }
+  *out_queue = inst->queues.emplace(std::move(qrec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -275,38 +370,66 @@ void amd_kfd_destroy_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 
   auto inst = lookup_instance(instance);
   if (!inst || queue == 0U)
     return;
-  std::lock_guard lock(inst->mutex);
-  inst->queues.erase(queue);
+  std::shared_ptr<QueueRecord> owned;
+  {
+    std::unique_lock lock(inst->table_mutex);
+    auto* q_ptr = inst->queues.find(queue);
+    if (q_ptr == nullptr)
+      return;
+    owned = std::move(*q_ptr);
+    inst->queues.erase(queue);
+  }
+  if (owned) {
+    (void)sync_queue_record(*owned, kDefaultTimeoutNs);
+  }
 }
 
-mf_backend_status_v1 amd_kfd_allocate_memory(mf_backend_instance_v1 instance,
-                                             mf_backend_context_v1 context,
-                                             std::uint64_t byte_count, std::uint64_t alignment,
-                                             mf_backend_memory_v1* out_memory) {
+mf_backend_status_v1 amd_kfd_allocate_memory_ex(mf_backend_instance_v1 instance,
+                                                mf_backend_context_v1 context,
+                                                std::uint64_t byte_count, std::uint64_t alignment,
+                                                std::uint32_t memory_flags,
+                                                mf_backend_memory_v1* out_memory) {
   auto inst = lookup_instance(instance);
   if (!inst || out_memory == nullptr || byte_count == 0ULL)
     return MF_BACKEND_INVALID_ARGUMENT;
   if (alignment != 0U && (alignment & (alignment - 1U)) != 0U)
     return MF_BACKEND_INVALID_ARGUMENT;
   *out_memory = 0U;
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end())
+  std::unique_lock lock(inst->table_mutex);
+  const auto* c_ptr = inst->contexts.find(context);
+  if (c_ptr == nullptr || !(*c_ptr))
     return MF_BACKEND_INVALID_ARGUMENT;
-  auto buf = c_it->second->pool->allocate_shared_host(static_cast<std::size_t>(byte_count));
+
+  const bool request_device_local =
+      (memory_flags & MF_BACKEND_MEM_DEVICE_LOCAL) != 0U &&
+      (memory_flags & (MF_BACKEND_MEM_HOST_CACHED | MF_BACKEND_MEM_HOST_PINNED |
+                       MF_BACKEND_MEM_REBAR_UNIFIED)) == 0U;
+  std::shared_ptr<kfd::KfdBuffer> buf;
+  if (request_device_local) {
+    buf = (*c_ptr)->pool->allocate_gpu_local(static_cast<std::size_t>(byte_count));
+  }
+  if (!buf || !buf->is_valid()) {
+    buf = (*c_ptr)->pool->allocate_shared_host(static_cast<std::size_t>(byte_count));
+  }
   if (!buf || !buf->is_valid() || buf->cpu_ptr() == nullptr)
     return MF_BACKEND_OUT_OF_MEMORY;
-  const mf_backend_memory_v1 id = inst->next_handle++;
-  inst->memories.emplace(id, MemoryRecord{context, std::move(buf), byte_count});
-  *out_memory = id;
+  *out_memory = inst->memories.emplace(MemoryRecord{context, std::move(buf), byte_count, true});
   return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_allocate_memory(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context,
+                                             std::uint64_t byte_count, std::uint64_t alignment,
+                                             mf_backend_memory_v1* out_memory) {
+  return amd_kfd_allocate_memory_ex(instance, context, byte_count, alignment, MF_BACKEND_MEM_DEFAULT,
+                                    out_memory);
 }
 
 void amd_kfd_free_memory(mf_backend_instance_v1 instance, mf_backend_memory_v1 memory) {
   auto inst = lookup_instance(instance);
   if (!inst || memory == 0U)
     return;
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   inst->memories.erase(memory);
 }
 
@@ -332,22 +455,21 @@ mf_backend_status_v1 amd_kfd_load_module(mf_backend_instance_v1 instance,
   const std::uint8_t* elf_bytes = artifact_bytes + 12U + name_len;
   const std::size_t elf_size = static_cast<std::size_t>(artifact_size - 12U - name_len);
 
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   if (inst->devices.empty())
     return MF_BACKEND_UNSUPPORTED;
   if (device_index >= inst->devices.size())
     return MF_BACKEND_INVALID_ARGUMENT;
 
   mf_backend_context_v1 ctx_id = 0U;
-  ContextRecord* crec = nullptr;
-  for (auto& [cid, rec] : inst->contexts) {
-    if (rec && rec->device_index == device_index) {
+  std::shared_ptr<ContextRecord> crec;
+  inst->contexts.for_each([&](std::uint64_t cid, const std::shared_ptr<ContextRecord>& rec) {
+    if (!crec && rec && rec->device_index == device_index) {
       ctx_id = cid;
-      crec = rec.get();
-      break;
+      crec = rec;
     }
-  }
-  if (crec == nullptr) {
+  });
+  if (!crec) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
@@ -357,9 +479,7 @@ mf_backend_status_v1 amd_kfd_load_module(mf_backend_instance_v1 instance,
       !kernel->is_valid()) {
     return MF_BACKEND_COMPILATION_FAILED;
   }
-  const mf_backend_module_v1 id = inst->next_handle++;
-  inst->modules.emplace(id, ModuleRecord{device_index, ctx_id, std::move(kernel)});
-  *out_module = id;
+  *out_module = inst->modules.emplace(ModuleRecord{device_index, ctx_id, std::move(kernel)});
   return MF_BACKEND_SUCCESS;
 }
 
@@ -367,7 +487,7 @@ void amd_kfd_unload_module(mf_backend_instance_v1 instance, mf_backend_module_v1
   auto inst = lookup_instance(instance);
   if (!inst || module == 0U)
     return;
-  std::lock_guard lock(inst->mutex);
+  std::unique_lock lock(inst->table_mutex);
   inst->modules.erase(module);
 }
 
@@ -384,52 +504,68 @@ mf_backend_status_v1 amd_kfd_copy(mf_backend_instance_v1 instance, mf_backend_qu
   if ((copy->flags & ~kKnownFlags) != 0U || copy->flags == kKnownFlags)
     return MF_BACKEND_INVALID_ARGUMENT;
 
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  if (q_it == inst->queues.end())
-    return MF_BACKEND_INVALID_ARGUMENT;
-
-  EventRecord* ev = nullptr;
-  if (completion_event != 0U) {
-    const auto e_it = inst->events.find(completion_event);
-    if (e_it == inst->events.end() || e_it->second->context_id != q_it->second->context_id)
-      return MF_BACKEND_INVALID_ARGUMENT;
-    ev = e_it->second.get();
-  }
-
+  std::shared_ptr<QueueRecord> qrec;
+  std::shared_ptr<EventRecord> ev;
+  std::shared_ptr<kfd::KfdBuffer> dst_buf;
+  std::shared_ptr<kfd::KfdBuffer> src_buf;
   const bool host_src = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_SOURCE) != 0U;
   const bool host_dst = (copy->flags & MF_BACKEND_COPY_FLAG_HOST_DESTINATION) != 0U;
-  const auto dst_it = host_dst ? inst->memories.end() : inst->memories.find(copy->destination);
-  const auto src_it = host_src ? inst->memories.end() : inst->memories.find(copy->source);
-  const bool dst_is_dev = dst_it != inst->memories.end();
-  const bool src_is_dev = src_it != inst->memories.end();
-  if (!dst_is_dev && !src_is_dev)
-    return MF_BACKEND_INVALID_ARGUMENT;
-  if (dst_is_dev && (copy->destination_offset > dst_it->second.byte_count ||
-                     copy->byte_count > dst_it->second.byte_count - copy->destination_offset)) {
-    return MF_BACKEND_INVALID_ARGUMENT;
-  }
-  if (src_is_dev && (copy->source_offset > src_it->second.byte_count ||
-                     copy->byte_count > src_it->second.byte_count - copy->source_offset)) {
-    return MF_BACKEND_INVALID_ARGUMENT;
+
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* q_ptr = inst->queues.find(queue);
+    if (q_ptr == nullptr || !(*q_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    qrec = *q_ptr;
+
+    if (completion_event != 0U) {
+      const auto* e_ptr = inst->events.find(completion_event);
+      if (e_ptr == nullptr || !(*e_ptr) || (*e_ptr)->context_id != qrec->context_id)
+        return MF_BACKEND_INVALID_ARGUMENT;
+      ev = *e_ptr;
+    }
+
+    const MemoryRecord* dst_rec = host_dst ? nullptr : inst->memories.find(copy->destination);
+    const MemoryRecord* src_rec = host_src ? nullptr : inst->memories.find(copy->source);
+    if ((!host_dst && dst_rec == nullptr) || (!host_src && src_rec == nullptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    if (dst_rec != nullptr) {
+      if (dst_rec->context_id != qrec->context_id || !dst_rec->cpu_accessible ||
+          dst_rec->buffer->cpu_ptr() == nullptr || copy->destination_offset > dst_rec->byte_count ||
+          copy->byte_count > dst_rec->byte_count - copy->destination_offset) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      dst_buf = dst_rec->buffer;
+    }
+    if (src_rec != nullptr) {
+      if (src_rec->context_id != qrec->context_id || !src_rec->cpu_accessible ||
+          src_rec->buffer->cpu_ptr() == nullptr || copy->source_offset > src_rec->byte_count ||
+          copy->byte_count > src_rec->byte_count - copy->source_offset) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      src_buf = src_rec->buffer;
+    }
   }
 
-  auto* dst_ptr = dst_is_dev
-                      ? (static_cast<std::uint8_t*>(dst_it->second.buffer->cpu_ptr()) +
-                         copy->destination_offset)
+  // Drain any pending async GPU work on this queue before host-side memmove (no table_mutex held).
+  const auto sync_st = sync_queue_record(*qrec, kDefaultTimeoutNs);
+  if (sync_st != MF_BACKEND_SUCCESS)
+    return sync_st;
+
+  auto* dst_ptr = dst_buf
+                      ? (static_cast<std::uint8_t*>(dst_buf->cpu_ptr()) + copy->destination_offset)
                       : (reinterpret_cast<std::uint8_t*>(
                              static_cast<std::uintptr_t>(copy->destination)) +
                          copy->destination_offset);
   const auto* src_ptr =
-      src_is_dev
-          ? (static_cast<const std::uint8_t*>(src_it->second.buffer->cpu_ptr()) +
-             copy->source_offset)
+      src_buf
+          ? (static_cast<const std::uint8_t*>(src_buf->cpu_ptr()) + copy->source_offset)
           : (reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(copy->source)) +
              copy->source_offset);
   std::memmove(dst_ptr, src_ptr, static_cast<std::size_t>(copy->byte_count));
-  if (ev != nullptr && ev->fence != nullptr) {
+  if (ev && ev->fence) {
     ev->fence->reset(0);
-    ev->armed = true;
+    ev->armed.store(true, std::memory_order_release);
   }
   return MF_BACKEND_SUCCESS;
 }
@@ -449,59 +585,71 @@ mf_backend_status_v1 amd_kfd_submit(mf_backend_instance_v1 instance, mf_backend_
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  std::lock_guard lock(inst->mutex);
-  const auto q_it = inst->queues.find(queue);
-  const auto m_it = inst->modules.find(launch->module);
-  if (q_it == inst->queues.end() || m_it == inst->modules.end())
-    return MF_BACKEND_INVALID_ARGUMENT;
-  const auto c_it = inst->contexts.find(q_it->second->context_id);
-  if (c_it == inst->contexts.end())
-    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_ptr<QueueRecord> qrec;
+  std::shared_ptr<ContextRecord> crec;
+  std::shared_ptr<kfd::KfdKernel> kernel_ptr;
+  std::shared_ptr<EventRecord> ev;
+  KernargPacker packed_kargs;
 
-  kfd::KfdFence* target_fence = q_it->second->sync_fence.get();
-  if (completion_event != 0U) {
-    const auto e_it = inst->events.find(completion_event);
-    if (e_it == inst->events.end() || e_it->second->context_id != q_it->second->context_id)
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* q_ptr = inst->queues.find(queue);
+    const auto* m_ptr = inst->modules.find(launch->module);
+    if (q_ptr == nullptr || !(*q_ptr) || m_ptr == nullptr || !m_ptr->kernel ||
+        m_ptr->context_id != (*q_ptr)->context_id) {
       return MF_BACKEND_INVALID_ARGUMENT;
-    target_fence = e_it->second->fence.get();
-    e_it->second->armed = true;
-  }
+    }
+    qrec = *q_ptr;
+    kernel_ptr = m_ptr->kernel;
 
-  std::vector<std::uint8_t> packed_kargs;
-  const std::size_t arg_count = static_cast<std::size_t>(launch->argument_size / kPackedArgRecordSize);
-  for (std::size_t i = 0U; i < arg_count; ++i) {
-    const std::uint8_t* rec = launch->argument_bytes + i * kPackedArgRecordSize;
-    std::uint32_t kind = 0U;
-    std::uint32_t size_bytes = 0U;
-    std::uint64_t val = 0U;
-    std::memcpy(&kind, rec, sizeof(kind));
-    std::memcpy(&size_bytes, rec + kPackedArgSizeOffset, sizeof(size_bytes));
-    std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
-    if (kind == kPackedArgKindBuffer) {
-      const auto mem_it = inst->memories.find(val);
-      if (mem_it == inst->memories.end())
+    const auto* c_ptr = inst->contexts.find(qrec->context_id);
+    if (c_ptr == nullptr || !(*c_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    crec = *c_ptr;
+
+    if (completion_event != 0U) {
+      const auto* e_ptr = inst->events.find(completion_event);
+      if (e_ptr == nullptr || !(*e_ptr) || (*e_ptr)->context_id != qrec->context_id)
         return MF_BACKEND_INVALID_ARGUMENT;
-      const std::uint64_t gpu_va = mem_it->second.buffer->gpu_va();
-      align_vec(packed_kargs, 8U);
-      append_raw(packed_kargs, &gpu_va, sizeof(gpu_va));
-    } else {
-      const std::size_t sz = (size_bytes == 8U) ? 8U : 4U;
-      align_vec(packed_kargs, sz);
-      if (sz == 8U) {
-        append_raw(packed_kargs, &val, sizeof(val));
+      ev = *e_ptr;
+    }
+
+    const std::size_t arg_count =
+        static_cast<std::size_t>(launch->argument_size / kPackedArgRecordSize);
+    for (std::size_t i = 0U; i < arg_count; ++i) {
+      const std::uint8_t* rec = launch->argument_bytes + i * kPackedArgRecordSize;
+      std::uint32_t kind = 0U;
+      std::uint32_t size_bytes = 0U;
+      std::uint64_t val = 0U;
+      std::memcpy(&kind, rec, sizeof(kind));
+      std::memcpy(&size_bytes, rec + kPackedArgSizeOffset, sizeof(size_bytes));
+      std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
+      if (kind == kPackedArgKindBuffer) {
+        const auto* mem = inst->memories.find(val);
+        if (mem == nullptr || mem->context_id != qrec->context_id)
+          return MF_BACKEND_INVALID_ARGUMENT;
+        const std::uint64_t gpu_va = mem->buffer->gpu_va();
+        packed_kargs.align(8U);
+        packed_kargs.append(&gpu_va, sizeof(gpu_va));
       } else {
-        const auto v32 = static_cast<std::uint32_t>(val);
-        append_raw(packed_kargs, &v32, sizeof(v32));
+        const std::size_t sz = (size_bytes == 8U) ? 8U : 4U;
+        packed_kargs.align(sz);
+        if (sz == 8U) {
+          packed_kargs.append(&val, sizeof(val));
+        } else {
+          const auto v32 = static_cast<std::uint32_t>(val);
+          packed_kargs.append(&v32, sizeof(v32));
+        }
       }
     }
   }
 
-  const auto& kernel = *m_it->second.kernel;
+  const auto& kernel = *kernel_ptr;
   const std::size_t alloc_size =
       std::max<std::size_t>(packed_kargs.size(), kernel.kernarg_segment_size());
   std::uint64_t karg_gpu_va = 0U;
   if (alloc_size > 0U) {
-    const auto alloc = c_it->second->pool->allocate_kernarg_raw(alloc_size);
+    const auto alloc = crec->pool->allocate_kernarg_raw(alloc_size);
     if (!alloc.is_valid())
       return MF_BACKEND_OUT_OF_MEMORY;
     std::memset(alloc.cpu_ptr, 0, alloc_size);
@@ -510,20 +658,60 @@ mf_backend_status_v1 amd_kfd_submit(mf_backend_instance_v1 instance, mf_backend_
     karg_gpu_va = alloc.gpu_va;
   }
 
-  target_fence->reset(1);
+  const bool no_completion =
+      ((launch->flags & MF_BACKEND_LAUNCH_NO_COMPLETION) != 0U) && !ev;
+  const bool defer_doorbell = (launch->flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL) != 0U;
+  const kfd::AqlCoherenceScope scope =
+      ((launch->flags & MF_BACKEND_LAUNCH_AGENT_COHERENCE) != 0U)
+          ? kfd::AqlCoherenceScope::Agent
+          : kfd::AqlCoherenceScope::System;
+  const bool barrier = (launch->flags & MF_BACKEND_LAUNCH_NO_BARRIER) == 0U;
+  const std::uint32_t group_segment_size =
+      std::max<std::uint32_t>(kernel.group_segment_size(), launch->dynamic_shared_bytes);
+
   const std::uint32_t aql_gx = launch->grid[0] * launch->block[0];
   const std::uint32_t aql_gy = launch->grid[1] * launch->block[1];
   const std::uint32_t aql_gz = launch->grid[2] * launch->block[2];
-  const auto dispatch_id = q_it->second->queue->submit_kernel(
-      kernel, karg_gpu_va, aql_gx, aql_gy, aql_gz,
-      static_cast<std::uint16_t>(launch->block[0]), static_cast<std::uint16_t>(launch->block[1]),
-      static_cast<std::uint16_t>(launch->block[2]), target_fence, kfd::AqlCoherenceScope::System,
-      true, true);
-  if (dispatch_id == 0U)
-    return MF_BACKEND_DEVICE_LOST;
 
-  q_it->second->last_fence = target_fence;
-  q_it->second->armed = true;
+  std::lock_guard qlock(qrec->submit_mutex);
+  std::shared_ptr<kfd::KfdFence> target_fence;
+  if (ev) {
+    target_fence = ev->fence;
+    target_fence->reset(1);
+    ev->armed.store(true, std::memory_order_release);
+  } else if (!no_completion) {
+    target_fence = qrec->sync_fences[qrec->fence_cursor % QueueRecord::kFenceRingSize];
+    qrec->fence_cursor = (qrec->fence_cursor + 1U) % QueueRecord::kFenceRingSize;
+    if (target_fence->read_value() != 0) {
+      if (!target_fence->wait_equal(0, std::chrono::nanoseconds(kDefaultTimeoutNs))) {
+        return MF_BACKEND_TIMEOUT;
+      }
+    }
+    target_fence->reset(1);
+  }
+
+  const auto dispatch_id = qrec->queue->submit_kernel(
+      kernel.kernel_object(), karg_gpu_va, aql_gx, aql_gy, aql_gz,
+      static_cast<std::uint16_t>(launch->block[0]), static_cast<std::uint16_t>(launch->block[1]),
+      static_cast<std::uint16_t>(launch->block[2]), target_fence.get(), group_segment_size, scope,
+      !defer_doorbell, barrier);
+  if (dispatch_id == 0U) {
+    if (target_fence)
+      target_fence->reset(0);
+    return MF_BACKEND_DEVICE_LOST;
+  }
+
+  if (target_fence) {
+    qrec->last_fence = target_fence;
+    qrec->has_untracked_work = false;
+  } else {
+    qrec->has_untracked_work = true;
+  }
+  if (defer_doorbell) {
+    qrec->has_deferred_doorbell = true;
+  } else {
+    qrec->has_deferred_doorbell = false;
+  }
   return MF_BACKEND_SUCCESS;
 }
 
@@ -534,17 +722,15 @@ mf_backend_status_v1 amd_kfd_create_event(mf_backend_instance_v1 instance,
   if (!inst || out_event == nullptr)
     return MF_BACKEND_INVALID_ARGUMENT;
   *out_event = 0U;
-  std::lock_guard lock(inst->mutex);
-  const auto c_it = inst->contexts.find(context);
-  if (c_it == inst->contexts.end())
+  std::unique_lock lock(inst->table_mutex);
+  const auto* c_ptr = inst->contexts.find(context);
+  if (c_ptr == nullptr || !(*c_ptr))
     return MF_BACKEND_INVALID_ARGUMENT;
-  auto erec = std::make_unique<EventRecord>();
+  auto erec = std::make_shared<EventRecord>();
   erec->context_id = context;
-  erec->fence = std::make_unique<kfd::KfdFence>(*c_it->second->pool);
+  erec->fence = std::make_shared<kfd::KfdFence>(*(*c_ptr)->pool);
   erec->fence->reset(0);
-  const mf_backend_event_v1 id = inst->next_handle++;
-  inst->events.emplace(id, std::move(erec));
-  *out_event = id;
+  *out_event = inst->events.emplace(std::move(erec));
   return MF_BACKEND_SUCCESS;
 }
 
@@ -552,17 +738,8 @@ void amd_kfd_destroy_event(mf_backend_instance_v1 instance, mf_backend_event_v1 
   auto inst = lookup_instance(instance);
   if (!inst || event == 0U)
     return;
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->events.find(event);
-  if (it == inst->events.end())
-    return;
-  for (auto& [qid, qrec] : inst->queues) {
-    if (qrec && qrec->last_fence == it->second->fence.get()) {
-      qrec->last_fence = nullptr;
-      qrec->armed = false;
-    }
-  }
-  inst->events.erase(it);
+  std::unique_lock lock(inst->table_mutex);
+  inst->events.erase(event);
 }
 
 mf_backend_status_v1 amd_kfd_query_event(mf_backend_instance_v1 instance,
@@ -570,11 +747,15 @@ mf_backend_status_v1 amd_kfd_query_event(mf_backend_instance_v1 instance,
   auto inst = lookup_instance(instance);
   if (!inst || out_complete == nullptr)
     return MF_BACKEND_INVALID_ARGUMENT;
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->events.find(event);
-  if (it == inst->events.end())
-    return MF_BACKEND_INVALID_ARGUMENT;
-  *out_complete = (it->second->fence->read_value() == 0) ? 1U : 0U;
+  std::shared_ptr<kfd::KfdFence> fence;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* e_ptr = inst->events.find(event);
+    if (e_ptr == nullptr || !(*e_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    fence = (*e_ptr)->fence;
+  }
+  *out_complete = (!fence || fence->read_value() == 0) ? 1U : 0U;
   return MF_BACKEND_SUCCESS;
 }
 
@@ -583,12 +764,18 @@ mf_backend_status_v1 amd_kfd_wait_event(mf_backend_instance_v1 instance,
   auto inst = lookup_instance(instance);
   if (!inst)
     return MF_BACKEND_INVALID_ARGUMENT;
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->events.find(event);
-  if (it == inst->events.end())
-    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_ptr<kfd::KfdFence> fence;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* e_ptr = inst->events.find(event);
+    if (e_ptr == nullptr || !(*e_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    fence = (*e_ptr)->fence;
+  }
+  if (!fence)
+    return MF_BACKEND_SUCCESS;
   const auto timeout = std::chrono::nanoseconds(timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs);
-  return it->second->fence->wait_equal(0, timeout) ? MF_BACKEND_SUCCESS : MF_BACKEND_TIMEOUT;
+  return fence->wait_equal(0, timeout) ? MF_BACKEND_SUCCESS : MF_BACKEND_TIMEOUT;
 }
 
 mf_backend_status_v1 amd_kfd_synchronize_queue(mf_backend_instance_v1 instance,
@@ -597,25 +784,197 @@ mf_backend_status_v1 amd_kfd_synchronize_queue(mf_backend_instance_v1 instance,
   auto inst = lookup_instance(instance);
   if (!inst)
     return MF_BACKEND_INVALID_ARGUMENT;
-  std::lock_guard lock(inst->mutex);
-  const auto it = inst->queues.find(queue);
-  if (it == inst->queues.end())
+  std::shared_ptr<QueueRecord> qrec;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* q_ptr = inst->queues.find(queue);
+    if (q_ptr == nullptr || !(*q_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    qrec = *q_ptr;
+  }
+  return sync_queue_record(*qrec, timeout_ns);
+}
+
+mf_backend_status_v1 amd_kfd_query_fastpath_caps(mf_backend_instance_v1 instance,
+                                                 std::uint32_t device_index,
+                                                 mf_backend_fastpath_caps_v1* out_caps) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_caps == nullptr ||
+      out_caps->struct_size < sizeof(mf_backend_fastpath_caps_v1)) {
     return MF_BACKEND_INVALID_ARGUMENT;
-  if (!it->second->armed || it->second->last_fence == nullptr)
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (inst->devices.empty())
+    return MF_BACKEND_UNSUPPORTED;
+  if (device_index >= inst->devices.size())
+    return MF_BACKEND_INVALID_ARGUMENT;
+  const auto& src = inst->devices[device_index];
+  std::memset(out_caps, 0, sizeof(*out_caps));
+  out_caps->struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_fastpath_caps_v1));
+  out_caps->preferred_subgroup_size = 32U;
+  out_caps->max_push_constants_bytes = 256U;
+  out_caps->max_shared_memory_bytes = 65536U;
+  out_caps->capability_flags = MF_FASTPATH_CAP_HOST_MAPPED | MF_FASTPATH_CAP_DEVICE_LOCAL |
+                               MF_FASTPATH_CAP_QUEUE_WAIT_EVENT | MF_FASTPATH_CAP_BATCH_COPY;
+  out_caps->min_buffer_alignment = 256ULL;
+  out_caps->min_host_import_alignment = 4096ULL;
+  out_caps->device_local_bytes = src.vram_size_bytes;
+  out_caps->host_visible_bytes = src.sys_mem_size_bytes;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_get_memory_info(mf_backend_instance_v1 instance,
+                                             mf_backend_memory_v1 memory, void** out_mapped_ptr,
+                                             std::uint64_t* out_device_address) {
+  auto inst = lookup_instance(instance);
+  if (!inst || memory == 0U)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  const auto* m = inst->memories.find(memory);
+  if (m == nullptr || !m->buffer)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  if (out_mapped_ptr != nullptr)
+    *out_mapped_ptr = m->cpu_accessible ? m->buffer->cpu_ptr() : nullptr;
+  if (out_device_address != nullptr)
+    *out_device_address = m->buffer->gpu_va();
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_create_queue_ex(mf_backend_instance_v1 instance,
+                                             mf_backend_context_v1 context,
+                                             std::uint32_t queue_kind, std::uint32_t flags,
+                                             mf_backend_queue_v1* out_queue) {
+  if (flags != 0U ||
+      (queue_kind != MF_BACKEND_QUEUE_COMPUTE && queue_kind != MF_BACKEND_QUEUE_TRANSFER)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return amd_kfd_create_queue(instance, context, out_queue);
+}
+
+mf_backend_status_v1 amd_kfd_flush_queue(mf_backend_instance_v1 instance,
+                                         mf_backend_queue_v1 queue) {
+  auto inst = lookup_instance(instance);
+  if (!inst || queue == 0U)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_ptr<QueueRecord> qrec;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* q_ptr = inst->queues.find(queue);
+    if (q_ptr == nullptr || !(*q_ptr))
+      return MF_BACKEND_INVALID_ARGUMENT;
+    qrec = *q_ptr;
+  }
+  std::lock_guard qlock(qrec->submit_mutex);
+  if (qrec->has_deferred_doorbell && qrec->queue) {
+    qrec->queue->flush_doorbell();
+    qrec->has_deferred_doorbell = false;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_queue_wait_event(mf_backend_instance_v1 instance,
+                                              mf_backend_queue_v1 queue,
+                                              mf_backend_event_v1 event) {
+  auto inst = lookup_instance(instance);
+  if (!inst || queue == 0U || event == 0U)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_ptr<QueueRecord> qrec;
+  std::shared_ptr<kfd::KfdFence> dep_fence;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    const auto* q_ptr = inst->queues.find(queue);
+    const auto* e_ptr = inst->events.find(event);
+    if (q_ptr == nullptr || !(*q_ptr) || e_ptr == nullptr || !(*e_ptr) ||
+        (*q_ptr)->context_id != (*e_ptr)->context_id) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    qrec = *q_ptr;
+    dep_fence = (*e_ptr)->fence;
+  }
+  if (!dep_fence || dep_fence->read_value() == 0)
     return MF_BACKEND_SUCCESS;
-  const auto timeout = std::chrono::nanoseconds(timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs);
-  const bool ok = it->second->last_fence->wait_equal(0, timeout);
-  if (ok)
-    it->second->armed = false;
-  return ok ? MF_BACKEND_SUCCESS : MF_BACKEND_TIMEOUT;
+  const kfd::KfdFence* deps[1] = {dep_fence.get()};
+  std::lock_guard qlock(qrec->submit_mutex);
+  const auto id =
+      qrec->queue->submit_barrier(nullptr, deps, 1U, kfd::AqlCoherenceScope::System, true);
+  if (id == 0U)
+    return MF_BACKEND_DEVICE_LOST;
+  qrec->has_deferred_doorbell = false;
+  qrec->has_untracked_work = true;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_copy_batch(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
+                                        const mf_backend_copy_v1* copies, std::uint32_t copy_count,
+                                        mf_backend_event_v1 completion_event) {
+  if (copy_count == 0U)
+    return MF_BACKEND_SUCCESS;
+  if (copies == nullptr)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  for (std::uint32_t i = 0U; i < copy_count; ++i) {
+    const mf_backend_event_v1 ev = (i + 1U == copy_count) ? completion_event : 0U;
+    const auto st = amd_kfd_copy(instance, queue, &copies[i], ev);
+    if (st != MF_BACKEND_SUCCESS)
+      return st;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 amd_kfd_import_host_unsupported(mf_backend_instance_v1, mf_backend_context_v1,
+                                                     void*, std::uint64_t, mf_backend_memory_v1*) {
+  return MF_BACKEND_UNSUPPORTED;
+}
+
+mf_backend_status_v1 amd_kfd_capture_unsupported(mf_backend_instance_v1, mf_backend_queue_v1) {
+  return MF_BACKEND_UNSUPPORTED;
+}
+
+mf_backend_status_v1 amd_kfd_end_capture_unsupported(mf_backend_instance_v1, mf_backend_queue_v1,
+                                                     mf_backend_graph_v1*) {
+  return MF_BACKEND_UNSUPPORTED;
+}
+
+mf_backend_status_v1 amd_kfd_replay_unsupported(mf_backend_instance_v1, mf_backend_queue_v1,
+                                                mf_backend_graph_v1, mf_backend_event_v1) {
+  return MF_BACKEND_UNSUPPORTED;
+}
+
+void amd_kfd_destroy_graph_noop(mf_backend_instance_v1, mf_backend_graph_v1) {}
+
+mf_backend_status_v1 amd_kfd_submit_raw_unsupported(mf_backend_instance_v1, mf_backend_queue_v1,
+                                                    mf_backend_module_v1, const void*,
+                                                    std::uint32_t, std::uint32_t, std::uint32_t,
+                                                    std::uint32_t, std::uint32_t) {
+  return MF_BACKEND_UNSUPPORTED;
 }
 
 const mf_backend_api_v1* mf_backend_get_api_v1(void) {
+  static const mf_backend_fastpath_ext_v1 kFastpathExt = [] {
+    mf_backend_fastpath_ext_v1 ext = {};
+    ext.header.extension_id = MF_BACKEND_EXT_FASTPATH_V1;
+    ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_fastpath_ext_v1));
+    ext.header.next = nullptr;
+    ext.query_fastpath_caps = &amd_kfd_query_fastpath_caps;
+    ext.allocate_memory_ex = &amd_kfd_allocate_memory_ex;
+    ext.import_host_memory = &amd_kfd_import_host_unsupported;
+    ext.get_memory_info = &amd_kfd_get_memory_info;
+    ext.create_queue_ex = &amd_kfd_create_queue_ex;
+    ext.flush_queue = &amd_kfd_flush_queue;
+    ext.queue_wait_event = &amd_kfd_queue_wait_event;
+    ext.copy_batch = &amd_kfd_copy_batch;
+    ext.begin_capture = &amd_kfd_capture_unsupported;
+    ext.end_capture = &amd_kfd_end_capture_unsupported;
+    ext.replay_graph = &amd_kfd_replay_unsupported;
+    ext.destroy_graph = &amd_kfd_destroy_graph_noop;
+    ext.submit_raw = &amd_kfd_submit_raw_unsupported;
+    return ext;
+  }();
+
   static const mf_backend_descriptor_ext_v1 kDescriptor = [] {
     mf_backend_descriptor_ext_v1 ext = {};
     ext.header.extension_id = MF_BACKEND_EXT_DESCRIPTOR_V1;
     ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_descriptor_ext_v1));
-    ext.header.next = nullptr;
+    ext.header.next = &kFastpathExt;
     ext.backend_class = MF_BACKEND_CLASS_NATIVE_HARDWARE;
     ext.argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
     ext.artifact_formats = MF_BACKEND_ARTIFACT_AMD_HSACO;
@@ -625,6 +984,7 @@ const mf_backend_api_v1* mf_backend_get_api_v1(void) {
     std::memcpy(ext.backend_id, kId, sizeof(kId) - 1U);
     return ext;
   }();
+
   static const mf_backend_api_v1 kApi = [] {
     mf_backend_api_v1 table = {};
     table.header.abi_version = MF_BACKEND_ABI_VERSION_1;

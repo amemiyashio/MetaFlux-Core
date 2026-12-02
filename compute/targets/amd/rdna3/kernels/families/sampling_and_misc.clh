@@ -1315,3 +1315,369 @@ void argsort_f32(
         out_i[i] = (int)lds_idx[i];
     }
 }
+
+// ---------------------------------------------------------------------------
+// P1.4 DeepInfer-style Batch-Invariant uint32 Fixed-Point + Philox4x32-10 Samplers
+// (Bit-exact mirrors of Vulkan-Uni ggml_sample_fixed_f32 & ggml_rejection_sample_f32)
+// ---------------------------------------------------------------------------
+
+static inline __attribute__((always_inline)) uint mf_prob_to_fixed_u32(float p) {
+    if (!(p > 0.0f)) return 0U;
+    if (p >= 1.0f) return 0x7FFFFFFFU;
+    return (uint)(p * 2147483648.0f);
+}
+
+static inline __attribute__((always_inline)) uint mf_prob_to_fixed_u30(float p) {
+    if (!(p > 0.0f)) return 0U;
+    if (p >= 1.0f) return 0x3FFFFFFFU;
+    return (uint)(p * 1073741824.0f);
+}
+
+static inline __attribute__((always_inline))
+uint4 mf_philox4x32_10(ulong seed, ulong seq, uint ctr_hi, uint domain) {
+    uint k0 = (uint)(seed & 0xFFFFFFFFUL);
+    uint k1 = (uint)(seed >> 32UL);
+    uint c0 = (uint)(seq & 0xFFFFFFFFUL);
+    uint c1 = (uint)(seq >> 32UL);
+    uint c2 = ctr_hi;
+    uint c3 = domain;
+    const uint M0 = 0xD2511F53U;
+    const uint M1 = 0xCD9E8D57U;
+    const uint W0 = 0x9E3779B9U;
+    const uint W1 = 0xBB67AE85U;
+    #pragma unroll
+    for (uint r = 0U; r < 10U; ++r) {
+        const uint hi0 = mul_hi(M0, c0);
+        const uint lo0 = M0 * c0;
+        const uint hi1 = mul_hi(M1, c2);
+        const uint lo1 = M1 * c2;
+        const uint n0 = hi1 ^ c1 ^ k0;
+        const uint n1 = lo1;
+        const uint n2 = hi0 ^ c3 ^ k1;
+        const uint n3 = lo0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        k0 += W0; k1 += W1;
+    }
+    return (uint4)(c0, c1, c2, c3);
+}
+
+// Zero-scratch exact 64-bit unsigned division/remainder for RDNA3 (avoids runtime scratch calls).
+static inline __attribute__((always_inline))
+ulong mf_u64_divmod(ulong num, ulong den, ulong *out_rem) {
+    ulong q = 0UL;
+    ulong r = 0UL;
+    for (int bit = 63; bit >= 0; --bit) {
+        r = (r << 1UL) | ((num >> (ulong)bit) & 1UL);
+        if (r >= den) {
+            r -= den;
+            q |= (1UL << (ulong)bit);
+        }
+    }
+    if (out_rem) *out_rem = r;
+    return q;
+}
+
+static inline __attribute__((always_inline))
+ulong mf_philox_randint_u64(ulong seed, ulong seq, uint domain, ulong limit) {
+    if (limit <= 1UL) return 0UL;
+    ulong dummy_rem = 0UL;
+    const ulong q_max = mf_u64_divmod(0xFFFFFFFFFFFFFFFFUL, limit, &dummy_rem);
+    const ulong cutoff = q_max * limit;
+    for (uint ctr = 0U; ctr < 64U; ++ctr) {
+        const uint4 v = mf_philox4x32_10(seed, seq, ctr, domain);
+        const ulong u0 = ((ulong)v.y << 32UL) | (ulong)v.x;
+        if (u0 < cutoff) {
+            ulong rem = 0UL;
+            (void)mf_u64_divmod(u0, limit, &rem);
+            return rem;
+        }
+        const ulong u1 = ((ulong)v.w << 32UL) | (ulong)v.z;
+        if (u1 < cutoff) {
+            ulong rem = 0UL;
+            (void)mf_u64_divmod(u1, limit, &rem);
+            return rem;
+        }
+    }
+    const uint4 v = mf_philox4x32_10(seed, seq, 64U, domain);
+    ulong rem = 0UL;
+    (void)mf_u64_divmod(((ulong)v.y << 32UL) | (ulong)v.x, limit, &rem);
+    return rem;
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void sample_fixed_f32(
+    __global int *out_tokens,
+    __global float *out_logprobs,
+    __global const uchar *probs_base,
+    __global const ulong *seeds,
+    __global const uint *positions,
+    ulong probs_stride,
+    uint vocab,
+    uint rows,
+    uint stream_kind,
+    uint pad) {
+    (void)pad;
+    const uint lid = __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= rows || vocab == 0U) return;
+
+    __local ulong lds_chunk_cdf[1024];
+    __local ulong lds_scan[256];
+    __local ulong lds_u64_bcast[2];
+    __local uint lds_u32_bcast[2];
+
+    __global const float *P = (__global const float *)(probs_base + (ulong)row * probs_stride);
+    const uint max_chunks = 1024U;
+    const uint elems_per_lane = (vocab + (256U * max_chunks) - 1U) / (256U * max_chunks);
+    const uint chunk_elems = 256U * elems_per_lane;
+    const uint num_chunks = (vocab + chunk_elems - 1U) / chunk_elems;
+
+    for (uint c = 0U; c < num_chunks; ++c) {
+        const uint c_base = c * chunk_elems;
+        ulong acc = 0UL;
+        for (uint e = 0U; e < elems_per_lane; ++e) {
+            const uint idx = c_base + e * 256U + lid;
+            if (idx < vocab) {
+                acc += (ulong)mf_prob_to_fixed_u32(P[idx]);
+            }
+        }
+        lds_scan[lid] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 128U; s > 0U; s >>= 1U) {
+            if (lid < s) lds_scan[lid] += lds_scan[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0U) lds_chunk_cdf[c] = lds_scan[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0U) {
+        ulong total = 0UL;
+        for (uint c = 0U; c < num_chunks; ++c) {
+            total += lds_chunk_cdf[c];
+            lds_chunk_cdf[c] = total;
+        }
+        if (total == 0UL) {
+            lds_u32_bcast[0] = 0xFFFFFFFFU;
+            lds_u64_bcast[0] = 0UL;
+        } else {
+            const ulong seed = seeds[row];
+            const uint pos = positions[row];
+            const ulong seq = (ulong)pos * 3UL + (ulong)stream_kind;
+            const ulong u = mf_philox_randint_u64(seed, seq, 0U, total);
+            uint lo = 0U;
+            uint hi = num_chunks - 1U;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1U;
+                if (lds_chunk_cdf[mid] > u) hi = mid;
+                else lo = mid + 1U;
+            }
+            const ulong base_cdf = (lo > 0U) ? lds_chunk_cdf[lo - 1U] : 0UL;
+            lds_u32_bcast[0] = lo;
+            lds_u64_bcast[0] = u - base_cdf;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint win_chunk = lds_u32_bcast[0];
+    if (win_chunk == 0xFFFFFFFFU) {
+        if (lid == 0U) {
+            out_tokens[row] = 0;
+            if (out_logprobs != 0) out_logprobs[row] = log(fmax(P[0], 0.0f));
+        }
+        return;
+    }
+
+    ulong rem = lds_u64_bcast[0];
+    const uint win_base = win_chunk * chunk_elems;
+    for (uint e = 0U; e < elems_per_lane; ++e) {
+        const uint idx = win_base + e * 256U + lid;
+        const ulong w = (idx < vocab) ? (ulong)mf_prob_to_fixed_u32(P[idx]) : 0UL;
+        lds_scan[lid] = w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint off = 1U; off < 256U; off <<= 1U) {
+            const ulong add = (lid >= off) ? lds_scan[lid - off] : 0UL;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            lds_scan[lid] += add;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const ulong step_total = lds_scan[255];
+        if (rem < step_total) {
+            const ulong cur = lds_scan[lid];
+            const ulong prev = (lid > 0U) ? lds_scan[lid - 1U] : 0UL;
+            if (idx < vocab && rem >= prev && rem < cur) {
+                out_tokens[row] = (int)idx;
+                if (out_logprobs != 0) out_logprobs[row] = log(P[idx]);
+            }
+            return;
+        }
+        rem -= step_total;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+__kernel __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rejection_sample_f32(
+    __global int *out_tokens,
+    __global int *out_accepted,
+    __global const uchar *target_probs_base,
+    __global const uchar *draft_probs_base,
+    __global const int *draft_tokens,
+    __global const ulong *seeds,
+    __global const uint *positions,
+    ulong probs_stride,
+    uint vocab,
+    uint rows) {
+    const uint lid = __builtin_amdgcn_workitem_id_x();
+    const uint row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= rows || vocab == 0U) return;
+
+    __local ulong lds_chunk_cdf[1024];
+    __local ulong lds_scan_p[256];
+    __local ulong lds_scan_q[256];
+    __local ulong lds_bcast_u64[4];
+    __local uint lds_bcast_u32[2];
+
+    __global const float *P = (__global const float *)(target_probs_base + (ulong)row * probs_stride);
+    __global const float *Q = (__global const float *)(draft_probs_base + (ulong)row * probs_stride);
+
+    ulong acc_p = 0UL;
+    ulong acc_q = 0UL;
+    for (uint idx = lid; idx < vocab; idx += 256U) {
+        acc_p += (ulong)mf_prob_to_fixed_u30(P[idx]);
+        acc_q += (ulong)mf_prob_to_fixed_u30(Q[idx]);
+    }
+    lds_scan_p[lid] = acc_p;
+    lds_scan_q[lid] = acc_q;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128U; s > 0U; s >>= 1U) {
+        if (lid < s) {
+            lds_scan_p[lid] += lds_scan_p[lid + s];
+            lds_scan_q[lid] += lds_scan_q[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0U) {
+        const ulong Zp = lds_scan_p[0];
+        const ulong Zq = lds_scan_q[0];
+        const int draft_x = draft_tokens[row];
+        const uint x_idx = (draft_x >= 0 && (uint)draft_x < vocab) ? (uint)draft_x : 0U;
+        const ulong px = Zq * (ulong)mf_prob_to_fixed_u30(P[x_idx]);
+        const ulong qx = Zp * (ulong)mf_prob_to_fixed_u30(Q[x_idx]);
+        const ulong seed = seeds[row];
+        const uint pos = positions[row];
+        const ulong seq = (ulong)pos * 3UL + 2UL;
+
+        bool accepted = false;
+        if (qx > 0UL) {
+            if (px >= qx) {
+                accepted = true;
+            } else if (px > 0UL) {
+                const ulong s = mf_philox_randint_u64(seed, seq, 0U, qx);
+                accepted = (s < px);
+            }
+        }
+        lds_bcast_u32[0] = accepted ? 1U : 0U;
+        lds_bcast_u64[0] = Zp;
+        lds_bcast_u64[1] = Zq;
+        lds_bcast_u64[2] = seed;
+        lds_bcast_u64[3] = seq;
+        if (accepted) {
+            out_tokens[row] = (int)x_idx;
+            if (out_accepted != 0) out_accepted[row] = 1;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lds_bcast_u32[0] != 0U) return;
+
+    const ulong Zp = lds_bcast_u64[0];
+    const ulong Zq = lds_bcast_u64[1];
+    const uint max_chunks = 1024U;
+    const uint elems_per_lane = (vocab + (256U * max_chunks) - 1U) / (256U * max_chunks);
+    const uint chunk_elems = 256U * elems_per_lane;
+    const uint num_chunks = (vocab + chunk_elems - 1U) / chunk_elems;
+
+    for (uint c = 0U; c < num_chunks; ++c) {
+        const uint c_base = c * chunk_elems;
+        ulong acc = 0UL;
+        for (uint e = 0U; e < elems_per_lane; ++e) {
+            const uint idx = c_base + e * 256U + lid;
+            if (idx < vocab) {
+                const ulong pt = Zq * (ulong)mf_prob_to_fixed_u30(P[idx]);
+                const ulong qt = Zp * (ulong)mf_prob_to_fixed_u30(Q[idx]);
+                acc += (pt > qt) ? (pt - qt) : 0UL;
+            }
+        }
+        lds_scan_p[lid] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 128U; s > 0U; s >>= 1U) {
+            if (lid < s) lds_scan_p[lid] += lds_scan_p[lid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0U) lds_chunk_cdf[c] = lds_scan_p[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (lid == 0U) {
+        ulong total_res = 0UL;
+        for (uint c = 0U; c < num_chunks; ++c) {
+            total_res += lds_chunk_cdf[c];
+            lds_chunk_cdf[c] = total_res;
+        }
+        if (total_res == 0UL) {
+            lds_bcast_u32[1] = 0xFFFFFFFFU;
+            out_tokens[row] = 0;
+            if (out_accepted != 0) out_accepted[row] = 0;
+        } else {
+            const ulong u = mf_philox_randint_u64(lds_bcast_u64[2], lds_bcast_u64[3], 1U, total_res);
+            uint lo = 0U;
+            uint hi = num_chunks - 1U;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1U;
+                if (lds_chunk_cdf[mid] > u) hi = mid;
+                else lo = mid + 1U;
+            }
+            const ulong base_cdf = (lo > 0U) ? lds_chunk_cdf[lo - 1U] : 0UL;
+            lds_bcast_u32[1] = lo;
+            lds_bcast_u64[2] = u - base_cdf;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint win_chunk = lds_bcast_u32[1];
+    if (win_chunk == 0xFFFFFFFFU) return;
+
+    ulong rem = lds_bcast_u64[2];
+    const uint win_base = win_chunk * chunk_elems;
+    for (uint e = 0U; e < elems_per_lane; ++e) {
+        const uint idx = win_base + e * 256U + lid;
+        ulong w = 0UL;
+        if (idx < vocab) {
+            const ulong pt = Zq * (ulong)mf_prob_to_fixed_u30(P[idx]);
+            const ulong qt = Zp * (ulong)mf_prob_to_fixed_u30(Q[idx]);
+            w = (pt > qt) ? (pt - qt) : 0UL;
+        }
+        lds_scan_p[lid] = w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint off = 1U; off < 256U; off <<= 1U) {
+            const ulong add = (lid >= off) ? lds_scan_p[lid - off] : 0UL;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            lds_scan_p[lid] += add;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const ulong step_total = lds_scan_p[255];
+        if (rem < step_total) {
+            const ulong cur = lds_scan_p[lid];
+            const ulong prev = (lid > 0U) ? lds_scan_p[lid - 1U] : 0UL;
+            if (idx < vocab && rem >= prev && rem < cur) {
+                out_tokens[row] = (int)idx;
+                if (out_accepted != 0) out_accepted[row] = 0;
+            }
+            return;
+        }
+        rem -= step_total;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}

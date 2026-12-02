@@ -1,9 +1,14 @@
+#include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
 #include "metaflux/compiler/compute.hpp"
 #include "metaflux/compiler/ptx_frontend.hpp"
 #include "metaflux/compute/amd/rdna3/worker.hpp"
 #include "metaflux/execution/amd/kfd/session.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/session.hpp"
+
+#ifdef METAFLUX_AMD_UPPER_VULKAN_UNI
+#include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
+#endif
 
 #ifdef METAFLUX_AMD_UPPER_MANAGED
 #include <cuda.h>
@@ -19,6 +24,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -212,8 +218,165 @@ void run_managed(const std::string& ptx, Buffers& direct, std::uint32_t capacity
 }
 #endif
 
+struct PluginBenchOptions {
+  std::string library_path;
+  std::string artifact = "hsaco";
+  bool async_mode = false;
+  bool no_barrier = false;
+};
+
+std::vector<std::uint8_t> make_hsaco_envelope(const std::string& symbol_name,
+                                              const unsigned char* elf_bytes,
+                                              std::size_t elf_size) {
+  constexpr char kMagic[8] = {'M', 'F', 'H', 'S', 'A', 'C', 'O', '\0'};
+  const auto name_len = static_cast<std::uint32_t>(symbol_name.size());
+  std::vector<std::uint8_t> out;
+  out.reserve(12U + name_len + elf_size);
+  out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(kMagic),
+             reinterpret_cast<const std::uint8_t*>(kMagic) + 8U);
+  const auto* len_ptr = reinterpret_cast<const std::uint8_t*>(&name_len);
+  out.insert(out.end(), len_ptr, len_ptr + sizeof(name_len));
+  out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(symbol_name.data()),
+             reinterpret_cast<const std::uint8_t*>(symbol_name.data()) + name_len);
+  out.insert(out.end(), elf_bytes, elf_bytes + elf_size);
+  return out;
+}
+
+template <typename NativeLaunch>
+void run_plugin_bench(const metaflux::compiler::Kernel& kernel, Buffers& native_buffers,
+                      std::uint32_t capacity, bool reverse, const PluginBenchOptions& opt,
+                      NativeLaunch launch_native) {
+  const std::uint64_t bytes = static_cast<std::uint64_t>(capacity) * sizeof(std::uint32_t);
+  std::string diagnostic;
+
+  rt::PluginProviderOptions spec;
+  spec.provider_id = opt.async_mode ? "plugin_async" : "plugin_sync";
+  spec.library_path = opt.library_path;
+  spec.device_index = 0U;
+  if (opt.artifact == "hsaco") {
+    spec.artifact_builder = [](const metaflux::compiler::Kernel&,
+                               std::uint32_t) -> std::optional<rt::PluginArtifact> {
+      return rt::PluginArtifact{
+          make_hsaco_envelope("elementwise_add_i32.kd",
+                              g_amdgpu_rdna3_kfd_direct_kernels_hsaco,
+                              g_amdgpu_rdna3_kfd_direct_kernels_hsaco_size),
+          0U};
+    };
+  }
+#ifdef METAFLUX_AMD_UPPER_VULKAN_UNI
+  else if (opt.artifact == "spv2") {
+    spec.artifact_builder = [](const metaflux::compiler::Kernel&,
+                               std::uint32_t) -> std::optional<rt::PluginArtifact> {
+      const auto spv = metaflux::compute::vulkan_uni::find_embedded_kernel("elementwise_add_i32");
+      if (spv.empty())
+        return std::nullopt;
+      return rt::PluginArtifact{std::vector<std::uint8_t>(spv.begin(), spv.end()), 0U};
+    };
+  }
+#endif
+  else {
+    throw std::runtime_error("unsupported --artifact (expected hsaco or spv2)");
+  }
+
+  auto reg = rt::make_registry_from_plugins(std::span<const rt::PluginProviderOptions>(&spec, 1U),
+                                            diagnostic, false);
+  require(reg.has_value(), diagnostic.empty() ? "plugin registry failed" : diagnostic.c_str());
+
+  rt::Session session(*reg);
+  auto prepared = session.prepare(kernel, 0, {});
+  require(prepared && prepared->preferred_backend() == rt::BackendKind::Plugin,
+          "Session did not prepare plugin AddU32");
+
+  auto d_out = session.allocate_buffer(*prepared, bytes, 256U);
+  auto d_lhs = session.allocate_buffer(*prepared, bytes, 256U);
+  auto d_rhs = session.allocate_buffer(*prepared, bytes, 256U);
+  require(d_out.valid() && d_lhs.valid() && d_rhs.valid(),
+          "Session::allocate_buffer failed for plugin");
+
+  Buffers plugin_buffers(capacity);
+  const std::array<backend::Argument, 4> dev_args{
+      d_out.arg(true),
+      d_lhs.arg(false),
+      d_rhs.arg(false),
+      plugin_buffers.count,
+  };
+  const std::uint32_t elems_per_wg = (opt.artifact == "hsaco") ? 1024U : 256U;
+  const std::uint32_t plugin_grid_x = (plugin_buffers.count + elems_per_wg - 1U) / elems_per_wg;
+  const backend::LaunchDimensions dims{plugin_grid_x, 256U, 1U, 1U};
+  const auto mode = opt.no_barrier ? backend::LaunchMode::AsyncNoBarrier
+                                   : backend::LaunchMode::Async;
+
+  const auto upload_all = [&] {
+    require(d_out.upload(plugin_buffers.output.data(), bytes) == MF_SHARED_SUCCESS &&
+                d_lhs.upload(plugin_buffers.left.data(), bytes) == MF_SHARED_SUCCESS &&
+                d_rhs.upload(plugin_buffers.right.data(), bytes) == MF_SHARED_SUCCESS,
+            "DeviceBuffer upload failed");
+  };
+  const auto download_out = [&] {
+    require(d_out.download(plugin_buffers.output.data(), bytes) == MF_SHARED_SUCCESS,
+            "DeviceBuffer download failed");
+  };
+
+  // Warmup both arms.
+  native_buffers.seed(0);
+  plugin_buffers.seed(0);
+  upload_all();
+  for (unsigned i = 0; i < repeat_count; ++i) {
+    require(launch_native(), "native warmup failed");
+    const auto r = opt.async_mode ? session.launch_async(*prepared, dev_args, dims, {}, mode)
+                                  : session.launch(*prepared, dev_args, dims, {});
+    require(r.ok(), "plugin warmup failed");
+  }
+  if (opt.async_mode)
+    require(session.synchronize() == MF_SHARED_SUCCESS, "plugin warmup sync failed");
+  download_out();
+  native_buffers.verify();
+  plugin_buffers.verify();
+
+  const char* arm_name = opt.async_mode ? (opt.no_barrier ? "plugin_async_nb" : "plugin_async")
+                                        : "plugin_sync";
+  const auto run_plugin_block = [&](unsigned pair) {
+    plugin_buffers.seed(pair);
+    upload_all();
+    const auto cpu_start = thread_cpu_ns();
+    const auto start = Clock::now();
+    if (opt.async_mode) {
+      for (unsigned i = 0; i < repeat_count; ++i) {
+        const auto r = session.launch_async(*prepared, dev_args, dims, {}, mode);
+        require(r.ok(), "plugin async launch failed");
+      }
+      require(session.synchronize() == MF_SHARED_SUCCESS, "plugin sync failed");
+    } else {
+      for (unsigned i = 0; i < repeat_count; ++i) {
+        const auto r = session.launch(*prepared, dev_args, dims, {});
+        require(r.ok(), "plugin sync launch failed");
+      }
+    }
+    const auto stop = Clock::now();
+    const auto cpu_time = thread_cpu_ns() - cpu_start;
+    const auto wall_time =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
+    download_out();
+    plugin_buffers.verify();
+    emit(arm_name, plugin_buffers, pair, Timing{wall_time, cpu_time});
+    std::cout << '\n';
+  };
+
+  for (unsigned pair = 0; pair < pair_count; ++pair) {
+    const auto direct = [&] { measure("native", native_buffers, pair + 1, launch_native); };
+    const auto plugin = [&] { run_plugin_block(pair + 1); };
+    if ((pair % 2 != 0) != reverse) {
+      plugin();
+      direct();
+    } else {
+      direct();
+      plugin();
+    }
+  }
+}
+
 void run(const metaflux::compiler::Kernel& kernel, const std::string& ptx, std::uint32_t capacity,
-         bool reverse, bool managed) {
+         bool reverse, bool managed, const PluginBenchOptions& plugin_opt) {
   const auto semantic = metaflux::compiler::recognize_compute(kernel);
   require(semantic && semantic->operation == MF_COMPUTE_SEMANTIC_ADD_U32, "PTX is not AddU32");
   Buffers native_buffers(capacity);
@@ -248,6 +411,10 @@ void run(const metaflux::compiler::Kernel& kernel, const std::string& ptx, std::
   (void)ptx;
   require(!managed, "managed mode requires the CUDA provider and pinned headers");
 #endif
+  if (!plugin_opt.library_path.empty()) {
+    run_plugin_bench(kernel, native_buffers, capacity, reverse, plugin_opt, launch_native);
+    return;
+  }
   Buffers session_buffers(capacity);
   rt::ProviderRegistry providers;
   require(providers.add(rt::make_amd_provider(), diagnostic), "AMD Provider registration failed");
@@ -304,13 +471,40 @@ void run(const metaflux::compiler::Kernel& kernel, const std::string& ptx, std::
 
 int main(int argc, char** argv) {
   try {
-    require(argc >= 2, "usage: amd-upper-pair ADD_PTX [--reverse] [--managed]");
+    require(argc >= 2,
+            "usage: amd-upper-pair ADD_PTX [--reverse] [--managed] "
+            "[--plugin LIB_PATH] [--plugin-mode sync|async|async-nb] [--artifact hsaco|spv2]");
     bool reverse = false, managed = false;
+    PluginBenchOptions plugin_opt;
     for (int i = 2; i < argc; ++i) {
       const std::string_view flag(argv[i]);
-      require(flag == "--reverse" || flag == "--managed", "unsupported benchmark flag");
-      reverse |= flag == "--reverse";
-      managed |= flag == "--managed";
+      if (flag == "--reverse") {
+        reverse = true;
+      } else if (flag == "--managed") {
+        managed = true;
+      } else if (flag == "--plugin") {
+        require(i + 1 < argc, "--plugin requires a library path");
+        plugin_opt.library_path = argv[++i];
+      } else if (flag == "--plugin-mode") {
+        require(i + 1 < argc, "--plugin-mode requires sync|async|async-nb");
+        const std::string_view mode(argv[++i]);
+        if (mode == "sync") {
+          plugin_opt.async_mode = false;
+        } else if (mode == "async") {
+          plugin_opt.async_mode = true;
+          plugin_opt.no_barrier = false;
+        } else if (mode == "async-nb") {
+          plugin_opt.async_mode = true;
+          plugin_opt.no_barrier = true;
+        } else {
+          throw std::runtime_error("unsupported --plugin-mode");
+        }
+      } else if (flag == "--artifact") {
+        require(i + 1 < argc, "--artifact requires hsaco|spv2");
+        plugin_opt.artifact = argv[++i];
+      } else {
+        throw std::runtime_error("unsupported benchmark flag");
+      }
     }
     std::ifstream input(argv[1]);
     require(input.good(), "cannot open PTX fixture");
@@ -318,8 +512,8 @@ int main(int argc, char** argv) {
     const auto parsed = metaflux::compiler::ptx::parse(ptx);
     require(parsed.ok(), "PTX parsing failed");
     std::cout << "arm,elements,pair,calls,wall_ns,cpu_ns" << (managed ? ",enqueue_ns\n" : "\n");
-    run(*parsed.kernel, ptx, reverse ? 4096 : 64, reverse, managed);
-    run(*parsed.kernel, ptx, reverse ? 64 : 4096, reverse, managed);
+    run(*parsed.kernel, ptx, reverse ? 4096 : 64, reverse, managed, plugin_opt);
+    run(*parsed.kernel, ptx, reverse ? 64 : 4096, reverse, managed, plugin_opt);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

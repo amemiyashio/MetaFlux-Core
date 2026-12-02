@@ -40,6 +40,10 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uv
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
   uint16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t out_addr;
@@ -48,6 +52,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t v_addr;
   uint64_t mask_addr;
   uint64_t ranges_addr;
+  uint64_t step_params_addr;
   uint n_kv;
   uint n_head;
   uint n_head_kv;
@@ -199,8 +204,16 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o7 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
+  uint eff_n_kv = pc.n_kv;
+  uint eff_mask_st_t = pc.mask_st_t;
+  if (pc.step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+    eff_n_kv = sp.n_kv;
+    eff_mask_st_t = sp.mask_st_t;
+  }
+
   uint kv_begin = 0u;
-  uint kv_end = pc.n_kv;
+  uint kv_end = eff_n_kv;
   if (has_mask && pc.ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
@@ -215,7 +228,7 @@ void main() {
     }
     if (tmax > tmin) {
       kv_begin = (tmin & ~1u) << 4u;
-      kv_end = min(pc.n_kv, tmax << 4u);
+      kv_end = min(eff_n_kv, tmax << 4u);
     } else {
       kv_begin = 0u;
       kv_end = 0u;
@@ -239,7 +252,7 @@ void main() {
       const uint mh = (tid & 1u) * 16u;
       bool any_active = false;
       if (mr < pc.n_q) {
-        const uint64_t mrow = pc.mask_addr + uint64_t(mr) * uint64_t(pc.mask_st_t) * 2ul;
+        const uint64_t mrow = pc.mask_addr + uint64_t(mr) * uint64_t(eff_mask_st_t) * 2ul;
         if (((mrow + uint64_t(kv_start + mh) * 2ul) & 15ul) == 0ul && mh + 16u <= tile_len) {
           Uvec4In M4 = Uvec4In(mrow + uint64_t(kv_start + mh) * 2ul);
           const uvec4 v0 = M4.data[0];
@@ -324,7 +337,7 @@ void main() {
 
       const uint my_q = q_row_base + row_local;
       const uint s_row_off = sg_s_base + row_local * 32u + c_base;
-      const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(pc.mask_st_t) * 2ul;
+      const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
 
       float vals[16];
       float local_max = -3.402823466e+38;

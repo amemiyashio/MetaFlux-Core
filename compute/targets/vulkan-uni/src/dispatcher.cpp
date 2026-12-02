@@ -31,6 +31,10 @@ void pack_u32(std::uint8_t* dst, std::uint32_t val) noexcept {
   pack_arg(dst, 0U, 0U, 4U, static_cast<std::uint64_t>(val));
 }
 
+void pack_u64(std::uint8_t* dst, std::uint64_t val) noexcept {
+  pack_arg(dst, 0U, 0U, 8U, val);
+}
+
 void pack_f32(std::uint8_t* dst, float val) noexcept {
   std::uint32_t bits = 0U;
   std::memcpy(&bits, &val, sizeof(bits));
@@ -76,6 +80,25 @@ public:
   }
 };
 
+class VulkanUniAttentionExecutor final : public metaflux::operators::AttentionExecutor {
+public:
+  metaflux::operators::OperatorStatus execute(const mf_paged_attention_descriptor_t& desc,
+                                              mf_compute_context* context) override {
+    if (context != nullptr) {
+      return metaflux::operators::execute_context(metaflux::operators::TargetBackend::Vulkan,
+                                                  MF_COMPUTE_ATTENTION, &desc, sizeof(desc),
+                                                  context);
+    }
+    if (desc.batch_size == 0U || desc.num_heads_q == 0U || desc.num_heads_kv == 0U ||
+        desc.head_dim == 0U || desc.head_dim > 128U || (desc.head_dim & 3U) != 0U ||
+        desc.block_size == 0U || desc.q_ptr == 0U || desc.k_cache_ptr == 0U ||
+        desc.v_cache_ptr == 0U || desc.block_tables_ptr == 0U || desc.out_ptr == 0U) {
+      return metaflux::operators::OperatorStatus::InvalidArgs;
+    }
+    return metaflux::operators::OperatorStatus::Unsupported;
+  }
+};
+
 } // namespace
 
 VulkanUniDispatcher::VulkanUniDispatcher(const mf_backend_api_v1* api,
@@ -107,12 +130,25 @@ VulkanUniDispatcher::~VulkanUniDispatcher() noexcept {
 
 mf_backend_status_v1 VulkanUniDispatcher::get_or_load_module(std::string_view kernel_name,
                                                              mf_backend_module_v1& out_mod) noexcept {
+  return get_or_load_module_spec(kernel_name, {}, out_mod);
+}
+
+mf_backend_status_v1
+VulkanUniDispatcher::get_or_load_module_spec(std::string_view kernel_name,
+                                             std::span<const SpecConstEntry> spec_consts,
+                                             mf_backend_module_v1& out_mod) noexcept {
   out_mod = 0U;
   if (api_ == nullptr || api_->load_module == nullptr || instance_ == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   try {
-    const std::string key(kernel_name);
+    std::string key(kernel_name);
+    for (const auto& sc : spec_consts) {
+      key.push_back('#');
+      key += std::to_string(sc.constant_id);
+      key.push_back('=');
+      key += std::to_string(sc.value_u32);
+    }
     const auto it = modules_.find(key);
     if (it != modules_.end()) {
       out_mod = it->second;
@@ -122,13 +158,22 @@ mf_backend_status_v1 VulkanUniDispatcher::get_or_load_module(std::string_view ke
     if (artifact.empty()) {
       return MF_BACKEND_UNSUPPORTED;
     }
+    const std::uint8_t* load_ptr = artifact.data();
+    std::size_t load_size = artifact.size();
+    std::vector<std::uint8_t> stamped;
+    if (!spec_consts.empty()) {
+      if (!stamp_mfspv2_spec_consts(artifact, spec_consts, stamped)) {
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      load_ptr = stamped.data();
+      load_size = stamped.size();
+    }
     mf_backend_module_v1 mod = 0U;
-    const auto st =
-        api_->load_module(instance_, device_index_, artifact.data(), artifact.size(), &mod);
+    const auto st = api_->load_module(instance_, device_index_, load_ptr, load_size, &mod);
     if (st != MF_BACKEND_SUCCESS || mod == 0U) {
       return st != MF_BACKEND_SUCCESS ? st : MF_BACKEND_COMPILATION_FAILED;
     }
-    modules_.emplace(key, mod);
+    modules_.emplace(std::move(key), mod);
     out_mod = mod;
     return MF_BACKEND_SUCCESS;
   } catch (...) {
@@ -360,7 +405,8 @@ mf_backend_status_v1 VulkanUniDispatcher::gemv_w4_f32(mf_backend_memory_v1 w_q4,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   mf_backend_module_v1 mod = 0U;
-  const auto st = get_or_load_module("gemv_w4_i8", mod);
+  constexpr std::array<SpecConstEntry, 1> kSpec = {{{0U, 0U}}};
+  const auto st = get_or_load_module_spec("gemv_w4", kSpec, mod);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
@@ -400,7 +446,8 @@ mf_backend_status_v1 VulkanUniDispatcher::gemv_w4_f16s(mf_backend_memory_v1 w_q4
     return MF_BACKEND_UNSUPPORTED;
   }
   mf_backend_module_v1 mod = 0U;
-  const auto st = get_or_load_module("gemv_w4_f16s", mod);
+  constexpr std::array<SpecConstEntry, 1> kSpec = {{{0U, 1U}}};
+  const auto st = get_or_load_module_spec("gemv_w4", kSpec, mod);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
@@ -580,6 +627,225 @@ mf_backend_status_v1 VulkanUniDispatcher::fma_ilp16_f32(mf_backend_memory_v1 out
   return api_->submit(instance_, queue_, &launch, ev);
 }
 
+mf_backend_status_v1 VulkanUniDispatcher::sample_fixed_f32(
+    mf_backend_memory_v1 out_tokens, mf_backend_memory_v1 out_logprobs, mf_backend_memory_v1 probs,
+    mf_backend_memory_v1 seeds, mf_backend_memory_v1 positions, std::uint64_t probs_stride,
+    std::uint32_t vocab, std::uint32_t rows, std::uint32_t stream_kind,
+    mf_backend_event_v1 ev) noexcept {
+  if (rows == 0U || vocab == 0U || probs_stride < static_cast<std::uint64_t>(vocab) * 4ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("ggml_sample_fixed_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 10U * kPackedArgBytes> args{};
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, out_tokens);
+  if (out_logprobs != 0U) {
+    pack_buf_wo(args.data() + 1U * kPackedArgBytes, out_logprobs);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, probs);
+  pack_buf_ro(args.data() + 3U * kPackedArgBytes, seeds);
+  pack_buf_ro(args.data() + 4U * kPackedArgBytes, positions);
+  pack_u64(args.data() + 5U * kPackedArgBytes, probs_stride);
+  pack_u32(args.data() + 6U * kPackedArgBytes, vocab);
+  pack_u32(args.data() + 7U * kPackedArgBytes, rows);
+  pack_u32(args.data() + 8U * kPackedArgBytes, stream_kind);
+  pack_u32(args.data() + 9U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = 1U;
+  launch.grid[1] = rows;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::rejection_sample_f32(
+    mf_backend_memory_v1 out_tokens, mf_backend_memory_v1 out_accepted,
+    mf_backend_memory_v1 target_probs, mf_backend_memory_v1 draft_probs,
+    mf_backend_memory_v1 draft_tokens, mf_backend_memory_v1 seeds, mf_backend_memory_v1 positions,
+    std::uint64_t probs_stride, std::uint32_t vocab, std::uint32_t rows,
+    mf_backend_event_v1 ev) noexcept {
+  if (rows == 0U || vocab == 0U || probs_stride < static_cast<std::uint64_t>(vocab) * 4ULL) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("ggml_rejection_sample_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 10U * kPackedArgBytes> args{};
+  pack_buf_wo(args.data() + 0U * kPackedArgBytes, out_tokens);
+  if (out_accepted != 0U) {
+    pack_buf_wo(args.data() + 1U * kPackedArgBytes, out_accepted);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, target_probs);
+  pack_buf_ro(args.data() + 3U * kPackedArgBytes, draft_probs);
+  pack_buf_ro(args.data() + 4U * kPackedArgBytes, draft_tokens);
+  pack_buf_ro(args.data() + 5U * kPackedArgBytes, seeds);
+  pack_buf_ro(args.data() + 6U * kPackedArgBytes, positions);
+  pack_u64(args.data() + 7U * kPackedArgBytes, probs_stride);
+  pack_u32(args.data() + 8U * kPackedArgBytes, vocab);
+  pack_u32(args.data() + 9U * kPackedArgBytes, rows);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = 1U;
+  launch.grid[1] = rows;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::paged_attention_f16(
+    mf_backend_memory_v1 q_f16, mf_backend_memory_v1 k_cache_f16, mf_backend_memory_v1 v_cache_f16,
+    mf_backend_memory_v1 block_tables_u32, mf_backend_memory_v1 context_lens_u32,
+    mf_backend_memory_v1 out_f32, std::uint32_t batch_size, std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t block_size,
+    std::uint32_t block_table_stride, float sm_scale, mf_backend_event_v1 ev) noexcept {
+  if (batch_size == 0U || num_q_heads == 0U || num_kv_heads == 0U || head_dim == 0U ||
+      head_dim > 128U || (head_dim & 3U) != 0U || block_size == 0U || block_table_stride == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("paged_attention_f16", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 14U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, q_f16);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, k_cache_f16);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, v_cache_f16);
+  pack_buf_ro(args.data() + 3U * kPackedArgBytes, block_tables_u32);
+  pack_buf_ro(args.data() + 4U * kPackedArgBytes, context_lens_u32);
+  pack_buf_wo(args.data() + 5U * kPackedArgBytes, out_f32);
+  pack_u32(args.data() + 6U * kPackedArgBytes, batch_size);
+  pack_u32(args.data() + 7U * kPackedArgBytes, num_q_heads);
+  pack_u32(args.data() + 8U * kPackedArgBytes, num_kv_heads);
+  pack_u32(args.data() + 9U * kPackedArgBytes, head_dim);
+  pack_u32(args.data() + 10U * kPackedArgBytes, block_size);
+  pack_u32(args.data() + 11U * kPackedArgBytes, block_table_stride);
+  pack_f32(args.data() + 12U * kPackedArgBytes, sm_scale);
+  pack_u32(args.data() + 13U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = num_q_heads;
+  launch.grid[1] = batch_size;
+  launch.grid[2] = 1U;
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::gemm_fp8_mxfp4_group32(
+    mf_backend_memory_v1 a_f16, mf_backend_memory_v1 b_quant, mf_backend_memory_v1 scales,
+    mf_backend_memory_v1 d_f32, std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t quant_format, float alpha, mf_backend_event_v1 ev) noexcept {
+  if (m == 0U || n == 0U || k == 0U || (k & 31U) != 0U || quant_format > kQuantFormatMxfp4Ue8M0) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (!supports_coopmat_fp16()) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const std::array<SpecConstEntry, 1> spec = {SpecConstEntry{0U, quant_format}};
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module_spec("gemm_fp8_mxfp4_group32", spec, mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 8U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f16);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_quant);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, scales);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, d_f32);
+  pack_u32(args.data() + 4U * kPackedArgBytes, m);
+  pack_u32(args.data() + 5U * kPackedArgBytes, n);
+  pack_u32(args.data() + 6U * kPackedArgBytes, k);
+  pack_f32(args.data() + 7U * kPackedArgBytes, alpha);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(n, 64U);
+  launch.grid[1] = div_ceil(m, 32U);
+  launch.grid[2] = 1U;
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::moe_grouped_gemm_f16(
+    mf_backend_memory_v1 a_f16, mf_backend_memory_v1 b_experts_f16, mf_backend_memory_v1 out_f32,
+    mf_backend_memory_v1 expert_offsets_u32, mf_backend_memory_v1 token_indices_u32,
+    mf_backend_memory_v1 token_weights_f32, std::uint32_t num_experts,
+    std::uint32_t max_tokens_per_expert, std::uint32_t n, std::uint32_t k,
+    mf_backend_event_v1 ev) noexcept {
+  if (num_experts == 0U || max_tokens_per_expert == 0U || n == 0U || k == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (!supports_coopmat_fp16()) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("moe_grouped_gemm_f16", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 10U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f16);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_experts_f16);
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, out_f32);
+  pack_buf_ro(args.data() + 3U * kPackedArgBytes, expert_offsets_u32);
+  pack_buf_ro(args.data() + 4U * kPackedArgBytes, token_indices_u32);
+  if (token_weights_f32 != 0U) {
+    pack_buf_ro(args.data() + 5U * kPackedArgBytes, token_weights_f32);
+  } else {
+    pack_u64(args.data() + 5U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 6U * kPackedArgBytes, num_experts);
+  pack_u32(args.data() + 7U * kPackedArgBytes, n);
+  pack_u32(args.data() + 8U * kPackedArgBytes, k);
+  pack_u32(args.data() + 9U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(n, 64U);
+  launch.grid[1] = div_ceil(max_tokens_per_expert, 32U);
+  launch.grid[2] = num_experts;
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
 mf_backend_status_v1 VulkanUniDispatcher::flush() noexcept {
   if (uni_ext_ != nullptr && uni_ext_->flush_queue != nullptr) {
     return uni_ext_->flush_queue(instance_, queue_);
@@ -598,6 +864,8 @@ void register_vulkan_uni_operators() {
   auto& registry = metaflux::operators::OperatorRegistry::instance();
   registry.register_gemm(metaflux::operators::TargetBackend::Vulkan,
                          std::make_shared<VulkanUniGemmExecutor>());
+  registry.register_attention(metaflux::operators::TargetBackend::Vulkan,
+                              std::make_shared<VulkanUniAttentionExecutor>());
   registry.register_flash_attention(metaflux::operators::TargetBackend::Vulkan,
                                     std::make_shared<VulkanUniFlashAttentionExecutor>());
 }

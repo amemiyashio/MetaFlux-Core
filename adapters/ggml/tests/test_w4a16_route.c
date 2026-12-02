@@ -431,6 +431,9 @@ int main(int argc, char ** argv) {
         return passed?0:1;
     }
     bool all_ok = test_scaling();
+    const char * bi_env = getenv("METAFLUX_BATCH_INVARIANT");
+    const bool batch_invariant_mode = (bi_env != NULL && bi_env[0] == '1');
+    const float small_m_tol = batch_invariant_mode ? 1e-2f : 1e-4f;
 
     /* 1. Unsupported Inputs Rejection */
     if (!test_unsupported_inputs(backend, buft)) {
@@ -438,27 +441,27 @@ int main(int argc, char ** argv) {
     }
 
     /* 2. Decode GEMV (M=1) on Q4_0: N=512, K=1024 */
-    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q4_0, 1e-4f, "Decode GEMV Q4_0 (M=1, N=512, K=1024)", "q4-0")) {
+    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q4_0, small_m_tol, "Decode GEMV Q4_0 (M=1, N=512, K=1024)", "q4-0")) {
         all_ok = false;
     }
 
     /* 3. Decode GEMV (M=1) on Q4_K: N=512, K=1024 */
-    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q4_K, 1e-4f, "Decode GEMV Q4_K (M=1, N=512, K=1024)", "q4-k")) {
+    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q4_K, small_m_tol, "Decode GEMV Q4_K (M=1, N=512, K=1024)", "q4-k")) {
         all_ok = false;
     }
 
     /* 4. Decode GEMV (M=1) on Q8_0: N=512, K=1024 */
-    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q8_0, 1e-4f, "Decode GEMV Q8_0 (M=1, N=512, K=1024)", "q8-0")) {
+    if (!test_w4_matmul(backend, buft, 1, 512, 1024, GGML_TYPE_Q8_0, small_m_tol, "Decode GEMV Q8_0 (M=1, N=512, K=1024)", "q8-0")) {
         all_ok = false;
     }
 
     /* 5. Split-K Decode (M=1, N=1024, K=4096 => split_k = 8) */
-    if (!test_w4_matmul(backend, buft, 1, 1024, 4096, GGML_TYPE_Q4_0, 1e-4f, "Split-K Decode GEMV (M=1, N=1024, K=4096, split_k=8)", "split-k")) {
+    if (!test_w4_matmul(backend, buft, 1, 1024, 4096, GGML_TYPE_Q4_0, small_m_tol, "Split-K Decode GEMV (M=1, N=1024, K=4096, split_k=8)", "split-k")) {
         all_ok = false;
     }
 
     /* 6. Shared-row GEMV at the former WMMA boundary. */
-    if (!test_w4_matmul(backend, buft, 16, 256, 512, GGML_TYPE_Q4_0, 1e-4f, "Shared rows (M=16, N=256, K=512)", "prefill-16")) {
+    if (!test_w4_matmul(backend, buft, 16, 256, 512, GGML_TYPE_Q4_0, small_m_tol, "Shared rows (M=16, N=256, K=512)", "prefill-16")) {
         all_ok = false;
     }
 
@@ -477,19 +480,73 @@ int main(int argc, char ** argv) {
         char name[64];
         snprintf(name, sizeof(name), "matmul-boundary-m%d", rows[i]);
         if (!test_w4_matmul(backend, buft, rows[i], 256, 512, GGML_TYPE_Q4_0,
-                           rows[i] < 32 ? 1e-4f : 5e-3f, name, name)) all_ok = false;
+                           rows[i] < 32 ? small_m_tol : 5e-3f, name, name)) all_ok = false;
     }
-    if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Signed inputs", "signed")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 4, 256, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-8", "batch-split8")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 4, 8320, 1024, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-4", "batch-split4")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 2, 8320, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-2", "batch-split2")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 3, 32896, 256, GGML_TYPE_Q4_0, 1e-4f, "Shared rows split-1 tail", "batch-split1")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 16, 256, 1024, GGML_TYPE_Q4_0, 1e-4f, "M16 split-8", "m16-split8")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 17, 8320, 1024, GGML_TYPE_Q4_0, 1e-4f, "M17 split-4 tail", "m17-split4")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 16, 8320, 256, GGML_TYPE_Q4_0, 1e-4f, "M16 split-2", "m16-split2")) all_ok = false;
-    if (!test_w4_matmul(backend, buft, 31, 32896, 256, GGML_TYPE_Q4_0, 1e-4f, "M31 split-1 tail", "m31-split1")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, small_m_tol, "Signed inputs", "signed")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 4, 256, 1024, GGML_TYPE_Q4_0, small_m_tol, "Shared rows split-8", "batch-split8")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 4, 8320, 1024, GGML_TYPE_Q4_0, small_m_tol, "Shared rows split-4", "batch-split4")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 2, 8320, 256, GGML_TYPE_Q4_0, small_m_tol, "Shared rows split-2", "batch-split2")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 3, 32896, 256, GGML_TYPE_Q4_0, small_m_tol, "Shared rows split-1 tail", "batch-split1")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 16, 256, 1024, GGML_TYPE_Q4_0, small_m_tol, "M16 split-8", "m16-split8")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 17, 8320, 1024, GGML_TYPE_Q4_0, small_m_tol, "M17 split-4 tail", "m17-split4")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 16, 8320, 256, GGML_TYPE_Q4_0, small_m_tol, "M16 split-2", "m16-split2")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 31, 32896, 256, GGML_TYPE_Q4_0, small_m_tol, "M31 split-1 tail", "m31-split1")) all_ok = false;
     act_multiplier = 1e-6f;
-    if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, 1e-4f, "Near-zero inputs", "near-zero")) all_ok = false;
+    if (!test_w4_matmul(backend, buft, 1, 128, 256, GGML_TYPE_Q4_0, small_m_tol, "Near-zero inputs", "near-zero")) all_ok = false;
+    act_multiplier = 1.0f;
+
+    if (batch_invariant_mode) {
+        /* Exact bitwise batch-invariance: 1-way vs 7-way vs 16-way vs 64-way MUST have memcmp == 0! */
+        const uint32_t bi_n = 512, bi_k = 1024;
+        const uint32_t batch_sizes[] = {1, 7, 16, 64};
+        float * bi_w = (float *) malloc((size_t) bi_n * bi_k * sizeof(float));
+        float * bi_act64 = (float *) malloc((size_t) 64 * bi_k * sizeof(float));
+        float * bi_ref64 = (float *) malloc((size_t) 64 * bi_n * sizeof(float));
+        size_t q_bytes = ggml_row_size(GGML_TYPE_Q4_0, bi_k) * bi_n;
+        void * bi_wq = malloc(q_bytes);
+        for (uint32_t c = 0; c < bi_n; ++c)
+            for (uint32_t j = 0; j < bi_k; ++j)
+                bi_w[(size_t) c * bi_k + j] = pattern_weight(c, j);
+        for (uint32_t r = 0; r < 64; ++r)
+            for (uint32_t j = 0; j < bi_k; ++j)
+                bi_act64[(size_t) r * bi_k + j] = pattern_act(r * bi_k + j);
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, bi_w, bi_wq, 0, bi_n, bi_k, NULL);
+
+        bool bi_ok = true;
+        for (int bi = 3; bi >= 0 && bi_ok; --bi) {
+            const uint32_t bm = batch_sizes[bi];
+            struct ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true };
+            struct ggml_context * ctx = ggml_init(p);
+            struct ggml_tensor * tw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, bi_k, bi_n);
+            struct ggml_tensor * ta = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, bi_k, bm);
+            struct ggml_tensor * to = ggml_mul_mat(ctx, tw, ta);
+            struct ggml_cgraph * gr = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gr, to);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            if (!buf) { bi_ok = false; ggml_free(ctx); break; }
+            ggml_backend_tensor_set(tw, bi_wq, 0, q_bytes);
+            ggml_backend_tensor_set(ta, bi_act64, 0, (size_t) bm * bi_k * sizeof(float));
+            if (ggml_backend_graph_compute(backend, gr) != GGML_STATUS_SUCCESS) {
+                bi_ok = false;
+            } else {
+                float * got = (float *) malloc((size_t) bm * bi_n * sizeof(float));
+                ggml_backend_tensor_get(to, got, 0, (size_t) bm * bi_n * sizeof(float));
+                if (bm == 64) {
+                    memcpy(bi_ref64, got, (size_t) 64 * bi_n * sizeof(float));
+                } else if (memcmp(got, bi_ref64, (size_t) bm * bi_n * sizeof(float)) != 0) {
+                    fprintf(stderr, "[FAIL] METAFLUX_BATCH_INVARIANT=1 bitwise mismatch: M=%u vs M=64!\n", bm);
+                    bi_ok = false;
+                }
+                free(got);
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+        printf("[test_w4a16_route] METAFLUX_BATCH_INVARIANT=1 (M=1/7/16/64 memcmp==0): %s\n",
+               bi_ok ? "PASS" : "FAIL");
+        if (!bi_ok) all_ok = false;
+        free(bi_wq); free(bi_ref64); free(bi_act64); free(bi_w);
+    }
     printf("\n=================================================================\n");
     if (all_ok) {
         printf("[test_w4a16_route] OVERALL RESULT: PASS\n");

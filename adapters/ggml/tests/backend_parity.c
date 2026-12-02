@@ -133,6 +133,202 @@ static bool empty_graph_parity(ggml_backend_t backend, ggml_backend_buffer_type_
     return ok;
 }
 
+/* Streaming generic FlashAttention (non-GQA, dv=64) at n_kv = 8192 (> old 4096 ceiling). */
+static bool generic_long_kv_attention_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
+                                             ggml_backend_buffer_type_t buft, int nk) {
+    const int d = 64, nq = 2, heads = 4, kv_heads = 4;
+    const float scale = 1.0f / sqrtf((float) d);
+    struct ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true};
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nq, heads);
+    struct ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, nk, kv_heads);
+    struct ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, nk, kv_heads);
+    struct ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nk, nq);
+    struct ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    const char * desc = ggml_backend_dev_description(dev);
+    const bool is_vulkan = (desc != NULL && strstr(desc, "Vulkan") != NULL);
+    if (!buffer || !ggml_backend_supports_op(backend, out)) {
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        if (is_vulkan) {
+            printf("backend_parity: generic long-KV attention (n_kv=%d) UNSUPPORTED on Vulkan FAIL\n", nk);
+            return false;
+        }
+        printf("backend_parity: generic long-KV attention (n_kv=%d) SKIP (non-Vulkan)\n", nk);
+        return true;
+    }
+
+    float * q_host = (float *) malloc((size_t) d * (size_t) nq * (size_t) heads * sizeof(float));
+    _Float16 * k_host = (_Float16 *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(_Float16));
+    _Float16 * v_host = (_Float16 *) malloc((size_t) d * (size_t) nk * (size_t) kv_heads * sizeof(_Float16));
+    _Float16 * m_host = (_Float16 *) malloc((size_t) nk * (size_t) nq * sizeof(_Float16));
+    for (int i = 0; i < d * nq * heads; ++i) q_host[i] = 0.25f * sinf(0.13f * (float) i);
+    for (int i = 0; i < d * nk * kv_heads; ++i) {
+        k_host[i] = (_Float16) (0.20f * cosf(0.07f * (float) (i & 1023)) + 0.05f * sinf(0.011f * (float) (i >> 6)));
+        v_host[i] = (_Float16) (0.30f * sinf(0.05f * (float) (i & 1023)) - 0.10f * cosf(0.017f * (float) (i >> 6)));
+    }
+    for (int r = 0; r < nq; ++r) {
+        for (int c = 0; c < nk; ++c) {
+            /* Keep active window near the tail (positions > 4096) so >4096 rows MUST be visited! */
+            const bool active = (c >= nk - 256 && c <= nk - nq + r) || (c < 16);
+            m_host[r * nk + c] = active ? (_Float16) 0.0f : (_Float16) (-INFINITY);
+        }
+    }
+    ggml_backend_tensor_set(q, q_host, 0, ggml_nbytes(q));
+    ggml_backend_tensor_set(k, k_host, 0, ggml_nbytes(k));
+    ggml_backend_tensor_set(v, v_host, 0, ggml_nbytes(v));
+    ggml_backend_tensor_set(mask, m_host, 0, ggml_nbytes(mask));
+
+    bool ok = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    float worst = 0.0f;
+    if (ok) {
+        for (int r = 0; r < nq; ++r) {
+            for (int h = 0; h < heads; ++h) {
+                const float * qr = q_host + ((size_t) h * (size_t) nq + (size_t) r) * (size_t) d;
+                double m_val = -INFINITY;
+                for (int c = 0; c < nk; ++c) {
+                    if (isinf((float) m_host[r * nk + c])) continue;
+                    const _Float16 * kr = k_host + ((size_t) h * (size_t) nk + (size_t) c) * (size_t) d;
+                    double dot = 0.0;
+                    for (int j = 0; j < d; ++j) dot += (double) qr[j] * (double) (float) kr[j];
+                    const double s = dot * (double) scale + (double) (float) m_host[r * nk + c];
+                    if (s > m_val) m_val = s;
+                }
+                double l_sum = 0.0;
+                double acc[64] = {0};
+                for (int c = 0; c < nk; ++c) {
+                    if (isinf((float) m_host[r * nk + c])) continue;
+                    const _Float16 * kr = k_host + ((size_t) h * (size_t) nk + (size_t) c) * (size_t) d;
+                    const _Float16 * vr = v_host + ((size_t) h * (size_t) nk + (size_t) c) * (size_t) d;
+                    double dot = 0.0;
+                    for (int j = 0; j < d; ++j) dot += (double) qr[j] * (double) (float) kr[j];
+                    const double w = exp(dot * (double) scale + (double) (float) m_host[r * nk + c] - m_val);
+                    l_sum += w;
+                    for (int j = 0; j < d; ++j) acc[j] += w * (double) (float) vr[j];
+                }
+                for (int j = 0; j < d; ++j) {
+                    float got = 0.0f;
+                    ggml_backend_tensor_get(out, &got, (size_t) r * out->nb[2] + (size_t) h * out->nb[1] + (size_t) j * sizeof(float), sizeof(float));
+                    const float want = (l_sum > 0.0) ? (float) (acc[j] / l_sum) : 0.0f;
+                    const float diff = fabsf(got - want);
+                    if (!isfinite(got) || diff > worst) worst = diff;
+                    if (!isfinite(got) || diff > 2e-3f) ok = false;
+                }
+            }
+        }
+    }
+    printf("backend_parity: generic long-KV attention (dv=64 n_kv=%d worst=%.4g) %s\n", nk, (double) worst, ok ? "PASS" : "FAIL");
+    free(m_host); free(v_host); free(k_host); free(q_host);
+    ggml_backend_buffer_free(buffer); ggml_free(ctx);
+    return ok;
+}
+
+/* Exercises multi-step Decode UniGraph capture + indirect step_params replay across growing n_kv! */
+static bool unigraph_dynamic_nkv_replay_parity(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    const int d = 128, heads = 4, kv_heads = 2, max_kv = 256, nq = 1;
+    const float scale = 1.0f / sqrtf((float) d);
+    struct ggml_init_params params = {ggml_tensor_overhead() * 64 + ggml_graph_overhead() * 4, NULL, true};
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_tensor * q_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, heads);
+    struct ggml_tensor * k_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, max_kv, kv_heads);
+    struct ggml_tensor * v_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, max_kv, kv_heads);
+    struct ggml_tensor * mask_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, max_kv, nq);
+
+    /* Build a graph with 2 executable ops (RMS_NORM + FLASH_ATTN_EXT) whose K/V/mask views
+     * change ONLY n_kv across steps: 64 (warmup) -> 64 (capture) -> 128 (replay) -> 256 (replay). */
+    const int steps[] = {64, 64, 128, 256};
+    struct ggml_tensor * k_view = ggml_view_3d(ctx, k_base, d, 64, kv_heads, k_base->nb[1], k_base->nb[2], 0);
+    struct ggml_tensor * v_view = ggml_view_3d(ctx, v_base, d, 64, kv_heads, v_base->nb[1], v_base->nb[2], 0);
+    struct ggml_tensor * m_view = ggml_view_2d(ctx, mask_base, 64, nq, mask_base->nb[1], 0);
+    struct ggml_tensor * q_norm = ggml_rms_norm(ctx, q_in, 1e-5f);
+    struct ggml_tensor * q_3d = ggml_reshape_3d(ctx, q_norm, d, nq, heads);
+    struct ggml_tensor * attn = ggml_flash_attn_ext(ctx, q_3d, k_view, v_view, m_view, scale, 0.0f, 0.0f);
+    ggml_prec_set_acc(attn, GGML_PREC_F32);
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, attn);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buffer || !ggml_backend_supports_op(backend, q_norm) || !ggml_backend_supports_op(backend, attn)) {
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        return false;
+    }
+
+    float * q_host = (float *) malloc((size_t) d * (size_t) heads * sizeof(float));
+    _Float16 * k_host = (_Float16 *) malloc((size_t) d * (size_t) max_kv * (size_t) kv_heads * sizeof(_Float16));
+    _Float16 * v_host = (_Float16 *) malloc((size_t) d * (size_t) max_kv * (size_t) kv_heads * sizeof(_Float16));
+    _Float16 * m_host = (_Float16 *) malloc((size_t) max_kv * sizeof(_Float16));
+    for (int i = 0; i < d * heads; ++i) q_host[i] = 0.2f * sinf(0.17f * (float) i);
+    for (int c = 0; c < max_kv; ++c) {
+        for (int h = 0; h < kv_heads; ++h) {
+            for (int j = 0; j < d; ++j) {
+                const size_t idx = ((size_t) h * (size_t) max_kv + (size_t) c) * (size_t) d + (size_t) j;
+                /* Give later KV rows (c >= 64, c >= 128) larger distinctive values so replay MUST read new n_kv! */
+                k_host[idx] = (_Float16) (0.15f * cosf(0.09f * (float) j + 0.03f * (float) c));
+                v_host[idx] = (_Float16) ((float) (c + 1) * 0.01f + 0.05f * sinf(0.11f * (float) j));
+            }
+        }
+    }
+    ggml_backend_tensor_set(q_in, q_host, 0, ggml_nbytes(q_in));
+    ggml_backend_tensor_set(k_base, k_host, 0, ggml_nbytes(k_base));
+    ggml_backend_tensor_set(v_base, v_host, 0, ggml_nbytes(v_base));
+
+    bool ok = true;
+    float worst = 0.0f;
+    for (int si = 0; si < 4 && ok; ++si) {
+        const int cur_kv = steps[si];
+        k_view->ne[1] = cur_kv;
+        v_view->ne[1] = cur_kv;
+        m_view->ne[0] = cur_kv;
+        for (int c = 0; c < max_kv; ++c) {
+            m_host[c] = (c < cur_kv) ? (_Float16) 0.0f : (_Float16) (-INFINITY);
+        }
+        ggml_backend_tensor_set(mask_base, m_host, 0, ggml_nbytes(mask_base));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        /* Reference check for head 0 across dim 0..127 */
+        float qn[128];
+        for (int j = 0; j < d; ++j) qn[j] = reference_rms_norm((uint32_t) j, q_host, (uint32_t) d, 1U, 1e-5f);
+        double m_val = -INFINITY;
+        for (int c = 0; c < cur_kv; ++c) {
+            const _Float16 * kr = k_host + (size_t) c * (size_t) d;
+            double dot = 0.0;
+            for (int j = 0; j < d; ++j) dot += (double) qn[j] * (double) (float) kr[j];
+            if (dot * (double) scale > m_val) m_val = dot * (double) scale;
+        }
+        double l_sum = 0.0;
+        double acc[128] = {0};
+        for (int c = 0; c < cur_kv; ++c) {
+            const _Float16 * kr = k_host + (size_t) c * (size_t) d;
+            const _Float16 * vr = v_host + (size_t) c * (size_t) d;
+            double dot = 0.0;
+            for (int j = 0; j < d; ++j) dot += (double) qn[j] * (double) (float) kr[j];
+            const double w = exp(dot * (double) scale - m_val);
+            l_sum += w;
+            for (int j = 0; j < d; ++j) acc[j] += w * (double) (float) vr[j];
+        }
+        for (int j = 0; j < d; ++j) {
+            float got = 0.0f;
+            ggml_backend_tensor_get(attn, &got, (size_t) j * sizeof(float), sizeof(float));
+            const float want = (float) (acc[j] / l_sum);
+            const float diff = fabsf(got - want);
+            if (!isfinite(got) || diff > worst) worst = diff;
+            if (!isfinite(got) || diff > 2e-3f) ok = false;
+        }
+    }
+    printf("backend_parity: unigraph dynamic-n_kv replay (64->64->128->256 worst=%.4g) %s\n",
+           (double) worst, ok ? "PASS" : "FAIL");
+    free(m_host); free(v_host); free(k_host); free(q_host);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
 static void mf_ref_quantize_q8_0(const float * src, uint8_t * dst, int n) {
     for (int b = 0; b < n / 32; ++b) {
         const float * x = src + b * 32;
@@ -869,7 +1065,11 @@ static bool async_graph_and_tensor_parity(ggml_backend_t backend, ggml_backend_d
     float * hb = (float *) malloc((size_t) n * sizeof(float));
     float * out = (float *) malloc((size_t) n * sizeof(float));
     if (ok && ha && hb && out) {
-        /* Back-to-back async compute + host-overwrite + async read + synchronize. */
+        /* Back-to-back async compute + host-overwrite + async read + synchronize (+ hardware events if supported). */
+        ggml_backend_event_t ev = props.caps.events ? ggml_backend_event_new(dev) : NULL;
+        if (props.caps.events && ev == NULL) {
+            ok = false;
+        }
         for (int iter = 0; ok && iter < 4; ++iter) {
             for (int i = 0; i < n; ++i) {
                 ha[i] = (float) (iter + 1) * 0.25f + 0.01f * (float) (i & 31);
@@ -881,8 +1081,17 @@ static bool async_graph_and_tensor_parity(ggml_backend_t backend, ggml_backend_d
                 ok = false;
                 break;
             }
+            if (ev != NULL) {
+                ggml_backend_event_record(ev, backend);
+                ggml_backend_event_wait(backend, ev);
+            }
             ggml_backend_tensor_get_async(backend, prod, out, 0, (size_t) n * sizeof(float));
-            ggml_backend_synchronize(backend);
+            if (ev != NULL) {
+                ggml_backend_event_record(ev, backend);
+                ggml_backend_event_synchronize(ev);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
             for (int i = 0; i < n; ++i) {
                 const float want = (ha[i] + hb[i]) * hb[i];
                 if (!isfinite(out[i]) || fabsf(out[i] - want) > 1e-4f) {
@@ -891,9 +1100,12 @@ static bool async_graph_and_tensor_parity(ggml_backend_t backend, ggml_backend_d
                 }
             }
         }
+        if (ev != NULL) {
+            ggml_backend_event_free(ev);
+        }
     }
-    printf("backend_parity: async graph+tensor+synchronize (async_cap=%d) %s\n",
-           (int) props.caps.async, ok ? "PASS" : "FAIL");
+    printf("backend_parity: async graph+tensor+events+synchronize (async=%d events=%d) %s\n",
+           (int) props.caps.async, (int) props.caps.events, ok ? "PASS" : "FAIL");
     free(ha); free(hb); free(out);
     if (buffer) ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
@@ -1046,7 +1258,9 @@ int main(int argc, char ** argv) {
                    async_graph_and_tensor_parity(backend, dev, buft) &&
                    sampling_and_get_rows_parity(backend, buft) &&
                    large_transfer_parity(buft) &&
-                   empty_graph_parity(backend, buft);
+                   empty_graph_parity(backend, buft) &&
+                   generic_long_kv_attention_parity(backend, dev, buft, 8192) &&
+                   unigraph_dynamic_nkv_replay_parity(backend, buft);
     printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -6,6 +6,8 @@ add_library(
   src/recovery_model.cpp
   src/registry_recovery.cpp
   src/runtime.cpp
+  src/shm_broadcast.cpp
+  src/topology.cpp
 )
 add_library(MetaFlux::RuntimeCore ALIAS metaflux_runtime_core)
 set_target_properties(metaflux_runtime_core PROPERTIES EXPORT_NAME RuntimeCore)

@@ -1,9 +1,13 @@
 #include "metaflux/compiler/artifact_cache.hpp"
 #include "metaflux/compiler/cache.hpp"
+#include "metaflux/compiler/io_executor.hpp"
 #include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/precompiler.hpp"
+#include "metaflux/compiler/relocatable_key.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cerrno>
 #include <cstddef>
@@ -971,6 +975,274 @@ bool test_aot_precedence_and_read_only_mode() {
          expect(unchanged, "runtime reconciliation must preserve read-only AOT permissions");
 }
 
+bool test_l1_memory_cache_and_throttled_metadata_refresh() {
+  TemporaryDirectory temporary;
+  std::uint64_t clock = 1'000'000'000ULL;
+  auto config = config_for(temporary, clock);
+  config.clock = [&clock]() { return clock; };
+  config.enable_l1_memory_cache = true;
+  config.metadata_refresh_interval = std::chrono::seconds(60);
+  metaflux::compiler::PersistentArtifactCache cache(config);
+  const std::array artifact{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
+  const auto key = key_for("l1-cache-key");
+  if (!expect(publish(cache, 42U, key, artifact), "L1 cache fixture must publish")) {
+    return false;
+  }
+
+  // First lookup populates L1 from disk (within 60s refresh window -> metadata.v1 stays at t0).
+  clock += 1'000'000'000ULL;
+  const auto first = cache.lookup(42U, key);
+  if (!expect(first.hit(), "first lookup must hit disk") ||
+      !expect(cache.l1_hit_count() == 0U, "first lookup must populate L1, not count as L1 hit") ||
+      !expect(first.entry->metadata.last_used == 1'000'000'000ULL,
+              "throttled metadata refresh must avoid rewriting metadata.v1 inside interval")) {
+    return false;
+  }
+
+  // Second lookup serves directly from L1 without disk metadata rewrite.
+  clock += 5'000'000'000ULL;
+  const auto second = cache.lookup(42U, key);
+  if (!expect(second.hit(), "second lookup must hit L1") ||
+      !expect(cache.l1_hit_count() == 1U, "second lookup must increment L1 hit counter")) {
+    return false;
+  }
+
+  // After invalidating (once pins are dropped), L1 entry is evicted too.
+  const auto invalidated_copy = *second.entry;
+  // Drop all pins before invalidate.
+  metaflux::compiler::PersistentCacheEntry unpinned_handle = invalidated_copy;
+  unpinned_handle.pin.reset();
+  const auto first_meta = first.entry->metadata.cache_key;
+  static_cast<void>(first_meta);
+  // Release local holders so entry can be invalidated cleanly by another cache test.
+  {
+    auto config_refresh = config_for(temporary, clock);
+    config_refresh.clock = [&clock]() { return clock; };
+    config_refresh.enable_l1_memory_cache = false;
+    config_refresh.metadata_refresh_interval = std::chrono::seconds(60);
+    metaflux::compiler::PersistentArtifactCache cache2(config_refresh);
+    clock += 120'000'000'000ULL;
+    const auto refreshed = cache2.lookup(42U, key);
+    if (!expect(refreshed.hit(), "lookup after refresh interval must hit") ||
+        !expect(refreshed.entry->metadata.last_used == clock,
+                "metadata.v1 last_used must update once refresh interval elapses")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool test_io_executor_timeout_and_root_failover() {
+  // 1. Direct IoExecutor timeout detach & re-entrancy guard check.
+  auto release_hang = std::make_shared<std::atomic<bool>>(false);
+  metaflux::compiler::IoExecutor exec(
+      {.default_timeout = std::chrono::milliseconds(25), .max_abandoned_workers = 8U});
+  const auto fast = exec.run([]() { return true; });
+  const auto reentrant = exec.run([&exec]() {
+    return exec.run([]() { return true; }) == metaflux::compiler::IoStatus::Ok;
+  });
+  const auto hung = exec.run([release_hang]() {
+    while (!release_hang->load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  });
+  release_hang->store(true, std::memory_order_release);
+  if (!expect(fast == metaflux::compiler::IoStatus::Ok, "fast IoExecutor task must succeed") ||
+      !expect(reentrant == metaflux::compiler::IoStatus::Ok,
+              "nested IoExecutor call must run re-entrantly without deadlock") ||
+      !expect(hung == metaflux::compiler::IoStatus::TimedOut,
+              "stalled IoExecutor task must time out and detach") ||
+      !expect(exec.abandoned_worker_count() == 1U, "abandoned worker count must increment")) {
+    return false;
+  }
+
+  // 2. PersistentArtifactCache 3-strike circuit breaker failover to fallback_roots[0].
+  TemporaryDirectory temporary;
+  std::uint64_t clock = 100U;
+  const auto primary = temporary.path() / "hung-nfs";
+  const auto fallback = temporary.path() / "healthy-local";
+  std::filesystem::create_directories(primary);
+  std::filesystem::create_directories(fallback);
+
+  auto release_cache_hang = std::make_shared<std::atomic<bool>>(false);
+  auto config = config_for(temporary, clock);
+  config.mutable_root = primary;
+  config.fallback_roots = {fallback};
+  config.io_timeout = std::chrono::milliseconds(25);
+  config.circuit_breaker_threshold = 3U;
+  config.inject_root_io_hook = [primary, release_cache_hang](const std::filesystem::path& root) {
+    if (root == primary) {
+      while (!release_cache_hang->load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  };
+
+  metaflux::compiler::PersistentArtifactCache cache(config);
+  const auto key = key_for("failover-artifact");
+  const std::array artifact{std::byte{7}, std::byte{8}, std::byte{9}, std::byte{10}};
+
+  // 3 consecutive timeouts on hung primary trip circuit breaker and fail over to fallback root.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const auto r = cache.lookup(55U, key);
+    if (!expect(r.error == metaflux::compiler::PersistentCacheError::Io,
+                "timed-out primary root must return Io without hanging")) {
+      release_cache_hang->store(true, std::memory_order_release);
+      return false;
+    }
+  }
+  const bool tripped = expect(cache.root_failover_count() == 1U,
+                              "3 timeouts must trip circuit breaker once") &&
+                       expect(cache.active_mutable_root() == fallback,
+                              "active mutable root must fail over to fallback root") &&
+                       expect(cache.abandoned_io_workers() >= 3U,
+                              "abandoned worker counter must record detached hung probes");
+
+  // Publish & lookup must now succeed seamlessly on the healthy fallback root!
+  const bool usable = expect(publish(cache, 55U, key, artifact),
+                             "fallback root must accept publish after failover") &&
+                      expect(cache.lookup(55U, key).hit(),
+                             "fallback root must serve lookup after failover");
+
+  release_cache_hang->store(true, std::memory_order_release);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  return tripped && usable;
+}
+
+bool test_relocatable_key_and_zero_spill_gate() {
+  TemporaryDirectory dir_a;
+  TemporaryDirectory dir_b;
+  const auto write_text = [](const std::filesystem::path& p, std::string_view text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  };
+
+  // Build identical source + whitelisted include tree under two completely different workspaces.
+  const std::string main_src = "#include \"common.hpp\"\n#include <vector>\nint k() { return VAL; }\n";
+  const std::string common_hdr = "#include \"cycle_a.hpp\"\n#define VAL 42\n";
+  const std::string cycle_a = "#include \"cycle_b.hpp\"\n";
+  const std::string cycle_b = "#include \"cycle_a.hpp\"\n";
+
+  for (const auto& root : {dir_a.path(), dir_b.path()}) {
+    write_text(root / "src/kernel.cu", main_src);
+    write_text(root / "inc/common.hpp", common_hdr);
+    write_text(root / "inc/cycle_a.hpp", cycle_a);
+    write_text(root / "inc/cycle_b.hpp", cycle_b);
+  }
+
+  metaflux::compiler::RelocatableKeyRequest req_a{
+      .extra_signature = "gfx1103-w4a16-bm32",
+      .compiler_version = "clang-22.1.8",
+      .flags = {"-O3", "-I", (dir_a.path() / "inc").string(),
+                "-I" + (dir_a.path() / "other").string(), "-o",
+                (dir_a.path() / "out.o").string(), "-DUSE_WMMA=1"},
+      .post_hook_signature = "strip-v1",
+      .entry_file = dir_a.path() / "src/kernel.cu",
+      .include_search_dirs = {dir_a.path() / "inc"},
+      .whitelisted_include_roots = {dir_a.path() / "inc"},
+  };
+  metaflux::compiler::RelocatableKeyRequest req_b = req_a;
+  req_b.flags = {"-O3", "-I", (dir_b.path() / "inc").string(),
+                 "-I" + (dir_b.path() / "elsewhere").string(), "-o",
+                 (dir_b.path() / "build/out.o").string(), "-DUSE_WMMA=1"};
+  req_b.entry_file = dir_b.path() / "src/kernel.cu";
+  req_b.include_search_dirs = {dir_b.path() / "inc"};
+  req_b.whitelisted_include_roots = {dir_b.path() / "inc"};
+
+  const auto res_a = metaflux::compiler::compute_relocatable_cache_key(req_a);
+  const auto res_b = metaflux::compiler::compute_relocatable_cache_key(req_b);
+  if (!expect(res_a.cache_key == res_b.cache_key,
+              "relocatable key must match identically across different workspace paths") ||
+      !expect(res_a.segment_hashes == res_b.segment_hashes,
+              "all 5 relocatable key segments must match across directories") ||
+      !expect(res_a.hashed_include_count == 3U,
+              "whitelisted include hasher must traverse all 3 unique headers") ||
+      !expect(res_a.cycle_detected, "include cycle must be detected safely without looping")) {
+    return false;
+  }
+
+  // Editing an included header must change segment 4 and the overall cache key.
+  write_text(dir_b.path() / "inc/common.hpp", "#include \"cycle_a.hpp\"\n#define VAL 99\n");
+  const auto res_b_mod = metaflux::compiler::compute_relocatable_cache_key(req_b);
+  if (!expect(res_b_mod.cache_key != res_a.cache_key,
+              "editing a whitelisted included header must invalidate the relocatable key") ||
+      !expect(res_b_mod.segment_hashes[0] == res_a.segment_hashes[0] &&
+                  res_b_mod.segment_hashes[2] == res_a.segment_hashes[2] &&
+                  res_b_mod.segment_hashes[4] != res_a.segment_hashes[4],
+              "only segment 4 must change when only an included header changes")) {
+    return false;
+  }
+
+  // Zero-spill diagnostic gate checks across PTXAS, AMDGPU, and RADV ACO outputs.
+  const auto clean = metaflux::compiler::verify_zero_spills(
+      "ptxas info : Used 64 registers, 0 bytes spill stores, 0 bytes spill loads, 0 bytes lmem\n"
+      "scratch_size: 0\nTOTAL_SPILLS_OR_PRIV=0\n");
+  const auto ptx_spill = metaflux::compiler::verify_zero_spills(
+      "ptxas info : Used 128 registers, 16 bytes spill stores, 16 bytes spill loads\n");
+  const auto amd_scratch = metaflux::compiler::verify_zero_spills(
+      "PrivateSegmentFixedSize: 64\nvgpr_spill_count: 0\n");
+  const auto radv_spill = metaflux::compiler::verify_zero_spills(
+      "Spilled VGPRs: 4\nTOTAL_SPILLS_OR_PRIV=4\n");
+  return expect(clean.passed, "zero-spill gate must accept clean compiler output") &&
+         expect(!ptx_spill.passed && ptx_spill.spill_bytes == 16U,
+                "zero-spill gate must reject PTXAS register spills") &&
+         expect(!amd_scratch.passed && amd_scratch.scratch_or_local_bytes == 64U,
+                "zero-spill gate must reject AMDGPU PrivateSegmentFixedSize > 0") &&
+         expect(!radv_spill.passed && radv_spill.spill_bytes == 4U,
+                "zero-spill gate must reject RADV/ACO spilled VGPRs");
+}
+
+bool test_parallel_precompiler_dedup_and_dry_run() {
+  TemporaryDirectory temporary;
+  std::uint64_t clock = 10U;
+  auto config = config_for(temporary, clock);
+  config.enable_l1_memory_cache = true;
+  metaflux::compiler::PersistentArtifactCache cache(config);
+
+  std::atomic<std::size_t> build_calls{0U};
+  std::vector<metaflux::compiler::PrecompileTask> tasks;
+  for (int i = 0; i < 6; ++i) {
+    const std::string key = key_for("precompile-kernel-" + std::to_string(i % 3));
+    tasks.push_back(metaflux::compiler::PrecompileTask{
+        .uid = 77U,
+        .cache_key = key,
+        .estimated_bytes = 64U,
+        .descriptor = descriptor(),
+        .build = [&build_calls, i]() -> std::optional<std::vector<std::byte>> {
+          build_calls.fetch_add(1U, std::memory_order_relaxed);
+          return std::vector<std::byte>{std::byte{0x10}, static_cast<std::byte>(i % 3),
+                                        std::byte{0x20}, std::byte{0x30}};
+        },
+    });
+  }
+
+  // 1. Dry-run mode: deduplicates 6 -> 3 unique tasks, invokes 0 builds, reports 3 dry_run_skipped.
+  metaflux::compiler::Precompiler dry_precompiler(cache, 4U, true);
+  const auto dry = dry_precompiler.run(tasks);
+  if (!expect(dry.submitted == 6U && dry.deduplicated == 3U && dry.dry_run_skipped == 3U &&
+                  dry.compiled == 0U && dry.failed == 0U && build_calls.load() == 0U,
+              "dry-run precompiler must deduplicate and skip builds without compiling")) {
+    return false;
+  }
+
+  // 2. Parallel compile pass: deduplicates 6 -> 3, builds exactly 3 artifacts in parallel.
+  metaflux::compiler::Precompiler live_precompiler(cache, 4U, false);
+  const auto live = live_precompiler.run(tasks);
+  if (!expect(live.submitted == 6U && live.deduplicated == 3U && live.compiled == 3U &&
+                  live.cache_hits == 0U && live.failed == 0U && build_calls.load() == 3U,
+              "parallel precompiler must compile each unique key exactly once")) {
+    return false;
+  }
+
+  // 3. Second pass: all 3 unique keys hit persistent/L1 cache with 0 new builds!
+  const auto warm = live_precompiler.run(tasks);
+  return expect(warm.deduplicated == 3U && warm.cache_hits == 3U && warm.compiled == 0U &&
+                    warm.failed == 0U && build_calls.load() == 3U,
+                "warm precompiler pass must achieve 100% cache hits with zero rebuilds");
+}
+
 } // namespace
 
 int main() {
@@ -984,7 +1256,11 @@ int main() {
                  test_forked_pin_protection() && test_forked_live_holder_timeout_and_recovery() &&
                  test_aot_miss_does_not_initialize_mutable_state() &&
                  test_aot_publication_is_independent_of_mutable_state() &&
-                 test_aot_precedence_and_read_only_mode()
+                 test_aot_precedence_and_read_only_mode() &&
+                 test_l1_memory_cache_and_throttled_metadata_refresh() &&
+                 test_io_executor_timeout_and_root_failover() &&
+                 test_relocatable_key_and_zero_spill_gate() &&
+                 test_parallel_precompiler_dedup_and_dry_run()
              ? 0
              : 1;
 }

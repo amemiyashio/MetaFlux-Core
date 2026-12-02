@@ -29,7 +29,9 @@ class CpuCall final : public PreparedCall {
 public:
   explicit CpuCall(CpuKernel cpu) : cpu_(cpu) {}
   BackendKind backend() const noexcept override { return BackendKind::Cpu; }
-  bool supports(const LaunchRequest&) const noexcept override { return true; }
+  bool supports(const LaunchRequest& request) const noexcept override {
+    return !request.has_device_buffers;
+  }
   LaunchResult launch(const LaunchRequest& request) override {
     LaunchResult result;
     result.executor_name = cpu_.executor_name;

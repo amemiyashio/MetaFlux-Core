@@ -62,6 +62,7 @@ struct PhysicalDeviceInfo {
   bool feat_coopmat = false;
   bool feat_push_descriptor = false;
   bool feat_ext_host_memory = false;
+  bool feat_ext_memory_fd = false;
 };
 
 class UniInstance final {
@@ -120,6 +121,7 @@ public:
   [[nodiscard]] std::uint32_t push_constant_limit() const noexcept { return push_constant_limit_; }
   [[nodiscard]] bool uses_push_descriptor() const noexcept { return uses_push_descriptor_; }
   [[nodiscard]] bool uses_ext_host_memory() const noexcept { return uses_ext_host_memory_; }
+  [[nodiscard]] bool uses_ext_memory_fd() const noexcept { return uses_ext_memory_fd_; }
 
   void mark_pipeline_cache_dirty() noexcept {
     pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
@@ -158,6 +160,7 @@ private:
   std::uint32_t push_constant_limit_ = 128U;
   bool uses_push_descriptor_ = false;
   bool uses_ext_host_memory_ = false;
+  bool uses_ext_memory_fd_ = false;
 };
 
 } // namespace metaflux::platform::vulkan_uni

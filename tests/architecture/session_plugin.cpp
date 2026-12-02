@@ -7,6 +7,7 @@
 #include "metaflux/runtime/backend_plugin.hpp"
 #include "metaflux/runtime/session.hpp"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -323,6 +325,149 @@ void test_default_registry_env_plugin_mode(const char* cpu_plugin_path) {
   }
 }
 
+void test_session_device_buffer_and_async_fastpath() {
+  struct FastpathCounts {
+    int allocs = 0, frees = 0, uploads = 0, downloads = 0, syncs = 0;
+    int async_launches = 0, async_no_barrier = 0;
+  };
+  class FastpathCall final : public rt::PreparedCall {
+    FastpathCounts& counts_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>>& mems_;
+
+  public:
+    FastpathCall(FastpathCounts& c,
+                 std::unordered_map<std::uint64_t, std::vector<std::uint8_t>>& mems)
+        : counts_(c), mems_(mems) {}
+    rt::BackendKind backend() const noexcept override { return be::BackendKind::Plugin; }
+    bool supports(const rt::LaunchRequest& r) const noexcept override {
+      return r.has_device_buffers;
+    }
+    rt::LaunchResult launch(const rt::LaunchRequest& r) override {
+      if (r.mode == be::LaunchMode::Async)
+        ++counts_.async_launches;
+      else if (r.mode == be::LaunchMode::AsyncNoBarrier)
+        ++counts_.async_no_barrier;
+      const auto dev_arg = std::get<be::DeviceBufferArgument>(r.arguments[0]);
+      const auto scalar = std::get<std::uint32_t>(r.arguments[1]);
+      auto it = mems_.find(dev_arg.handle);
+      assert(it != mems_.end() && dev_arg.writable && dev_arg.byte_count >= 4U);
+      std::uint32_t cur = 0U;
+      std::memcpy(&cur, it->second.data() + dev_arg.offset_bytes, sizeof(cur));
+      cur += scalar;
+      std::memcpy(it->second.data() + dev_arg.offset_bytes, &cur, sizeof(cur));
+      rt::LaunchResult res;
+      res.status = MF_SHARED_SUCCESS;
+      res.backend = be::BackendKind::Plugin;
+      res.executor_name = "mock-fastpath";
+      res.memory_active = true;
+      return res;
+    }
+  };
+  class FastpathProbe final : public rt::Provider {
+    FastpathCounts& counts_;
+    std::uint64_t next_handle_ = 100U;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> mems_;
+
+  public:
+    explicit FastpathProbe(FastpathCounts& c) : counts_(c) {}
+    ~FastpathProbe() override { assert(mems_.empty()); }
+    rt::ProviderDescriptor descriptor() const override {
+      return {"mock-fastpath", rt::provider_interface_version, rt::Program};
+    }
+    std::unique_ptr<rt::PreparedCall> prepare(const rt::PrepareRequest&) override {
+      return std::make_unique<FastpathCall>(counts_, mems_);
+    }
+    mf_shared_status_v1 allocate_device_buffer(std::uint64_t byte_count, std::uint64_t,
+                                               std::uint32_t,
+                                               be::DeviceBufferInfo& out_info) override {
+      const std::uint64_t h = next_handle_++;
+      auto& buf = mems_[h];
+      buf.assign(static_cast<std::size_t>(byte_count), 0U);
+      out_info.handle = h;
+      out_info.byte_count = byte_count;
+      out_info.mapped_ptr = buf.data();
+      out_info.device_address = UINT64_C(0x10000000) + h * 4096U;
+      ++counts_.allocs;
+      return MF_SHARED_SUCCESS;
+    }
+    void free_device_buffer(std::uint64_t handle) noexcept override {
+      if (mems_.erase(handle) > 0U)
+        ++counts_.frees;
+    }
+    mf_shared_status_v1 upload_device_buffer(std::uint64_t dst_handle, std::uint64_t dst_offset,
+                                             const void* src_host,
+                                             std::uint64_t byte_count) override {
+      auto it = mems_.find(dst_handle);
+      if (it == mems_.end() || dst_offset + byte_count > it->second.size())
+        return MF_SHARED_INVALID_ARGUMENT;
+      std::memcpy(it->second.data() + dst_offset, src_host, static_cast<std::size_t>(byte_count));
+      ++counts_.uploads;
+      return MF_SHARED_SUCCESS;
+    }
+    mf_shared_status_v1 download_device_buffer(std::uint64_t src_handle, std::uint64_t src_offset,
+                                               void* dst_host, std::uint64_t byte_count) override {
+      auto it = mems_.find(src_handle);
+      if (it == mems_.end() || src_offset + byte_count > it->second.size())
+        return MF_SHARED_INVALID_ARGUMENT;
+      std::memcpy(dst_host, it->second.data() + src_offset, static_cast<std::size_t>(byte_count));
+      ++counts_.downloads;
+      return MF_SHARED_SUCCESS;
+    }
+    mf_shared_status_v1 synchronize_provider() override {
+      ++counts_.syncs;
+      return MF_SHARED_SUCCESS;
+    }
+  };
+
+  FastpathCounts counts;
+  std::string diag;
+  rt::ProviderRegistry reg;
+  assert(reg.add(std::make_shared<FastpathProbe>(counts), diag));
+  assert(reg.add(rt::make_cpu_provider(), diag));
+  rt::Session session(reg), foreign, default_cpu;
+
+  cm::Kernel ir{};
+  auto mod = session.prepare(ir, 0U, {});
+  assert(mod);
+
+  auto dev_buf = session.allocate_buffer(*mod, 16U, 256U);
+  assert(dev_buf && dev_buf.valid() && dev_buf.handle() != 0U && dev_buf.byte_count() == 16U);
+  assert(dev_buf.mapped_ptr() != nullptr && dev_buf.device_address() != 0U);
+  assert(counts.allocs == 1 && counts.frees == 0);
+  assert(!foreign.allocate_buffer(*mod, 16U, 256U).valid());
+  assert(!default_cpu.allocate_buffer(16U, 256U).valid());
+
+  rt::DeviceBuffer moved = std::move(dev_buf);
+  assert(!dev_buf.valid() && moved.valid());
+
+  std::uint32_t init_val = 10U;
+  assert(moved.upload(&init_val, sizeof(init_val), 0U) == MF_SHARED_SUCCESS);
+  assert(moved.upload(&init_val, 32U, 0U) == MF_SHARED_INVALID_ARGUMENT);
+  assert(counts.uploads == 1);
+
+  const std::array<be::Argument, 2> dev_args{moved.arg(true), std::uint32_t{5U}};
+  assert(session.launch_async(*mod, dev_args, {}, {}, be::LaunchMode::Async).ok());
+  assert(session.launch_async(*mod, dev_args, {}, {}, be::LaunchMode::AsyncNoBarrier).ok());
+  assert(session.synchronize() == MF_SHARED_SUCCESS);
+  assert(counts.async_launches == 1 && counts.async_no_barrier == 1 && counts.syncs == 1);
+
+  std::uint32_t got = 0U;
+  assert(moved.download(&got, sizeof(got), 0U) == MF_SHARED_SUCCESS);
+  assert(got == 20U && counts.downloads == 1);
+  assert(moved.download(&got, 32U, 0U) == MF_SHARED_INVALID_ARGUMENT);
+
+  // Built-in CpuProvider cleanly rejects DeviceBufferArgument.
+  auto noop_cpu = [](void*, std::span<const be::Argument>, be::LaunchDimensions,
+                     std::stop_token) -> mf_shared_status_v1 { return MF_SHARED_SUCCESS; };
+  auto cpu_kernel = default_cpu.prepare(ir, 0U, {&counts, noop_cpu, "cpu", true});
+  assert(cpu_kernel);
+  const auto cpu_reject = default_cpu.launch(*cpu_kernel, dev_args, {}, {});
+  assert(cpu_reject.status == MF_SHARED_NOT_SUPPORTED);
+
+  moved.reset();
+  assert(!moved.valid() && counts.frees == 1);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -331,8 +476,9 @@ int main(int argc, char** argv) {
   test_absent_driver_rejected_and_optional_skipped(argv[1], argv[3]);
   test_multi_plugin_session_end_to_end(argv[1], argv[2], argv[3]);
   test_default_registry_env_plugin_mode(argv[3]);
+  test_session_device_buffer_and_async_fastpath();
   std::cout << "Multi-plugin self-describing Session routing (nvidia-cuda + cpu-reference), "
-               "METAFLUX_BACKEND_PLUGINS strict mode, non-retry failure semantics and ordered "
-               "teardown passed\n";
+               "METAFLUX_BACKEND_PLUGINS strict mode, persistent DeviceBuffer + launch_async, "
+               "non-retry failure semantics and ordered teardown passed\n";
   return 0;
 }

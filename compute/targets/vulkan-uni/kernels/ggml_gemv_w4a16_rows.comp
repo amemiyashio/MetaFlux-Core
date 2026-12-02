@@ -11,6 +11,9 @@
 // for bit-exact batch-serial parity.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+// SPEC_IS_W4 == 255u: read runtime pc.is_w4; 0u: W8 only; 1u: W4 only.
+layout(constant_id = 0) const uint SPEC_IS_W4 = 255u;
+
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
   float16_t data[];
 };
@@ -86,7 +89,8 @@ void main() {
       const uvec2 sp = S4.data[g * n4 + col4];
       const vec4 sc = vec4(unpackHalf2x16(sp.x), unpackHalf2x16(sp.y));
 
-      if (pc.is_w4 != 0u) {
+      const bool is_w4 = (SPEC_IS_W4 == 255u) ? (pc.is_w4 != 0u) : (SPEC_IS_W4 != 0u);
+      if (is_w4) {
         vec4 gacc[8];
         for (uint r = 0u; r < 8u; ++r) {
           gacc[r] = vec4(0.0);

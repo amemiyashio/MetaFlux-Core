@@ -36,6 +36,14 @@ int mf_vk_direct_register_host_range(const void *ptr, size_t bytes, uint64_t *ou
 int mf_vk_direct_resolve_host(uint64_t generation, uint64_t va, size_t bytes, void **out_host);
 bool mf_vk_direct_is_host_cached(const void *ptr);
 bool mf_vk_direct_copy_d2h(void *dst_host, const void *src_mapped, size_t bytes);
+bool mf_vk_direct_copy_h2d_async(void *dst_mapped, const void *src_host, size_t bytes);
+
+/* Hardware timeline event synchronization for GGML & ZOS async overlap. */
+uint64_t mf_vk_event_create(void);
+void mf_vk_event_destroy(uint64_t event_handle);
+bool mf_vk_event_record(uint64_t event_handle);
+bool mf_vk_event_wait_queue(uint64_t event_handle);
+bool mf_vk_event_synchronize(uint64_t event_handle);
 
 /* Graph-level command queue coordination and telemetry. */
 void mf_vk_queue_begin_graph(void);
@@ -49,6 +57,29 @@ uint64_t mf_vk_queue_flushes(void);
 double mf_vk_queue_wait_seconds(void);
 uint64_t mf_vk_measurement_start(void);
 void mf_vk_measurement_transfer(uint64_t started);
+
+/* Command-graph capture/replay and indirect decode step parameters. */
+uint64_t mf_vk_direct_map_epoch(void);
+bool mf_vk_graph_capture_supported(void);
+bool mf_vk_graph_is_capturing(void);
+uint32_t mf_vk_graph_capture_slot(void);
+bool mf_vk_graph_begin_capture(uint32_t slot_index);
+uint64_t mf_vk_graph_end_capture(bool commit);
+bool mf_vk_graph_replay(uint64_t graph_handle, bool flush_now);
+void mf_vk_graph_destroy(uint64_t graph_handle);
+bool mf_vk_step_params_update(const uint32_t *n_kv_arr, const uint32_t *mask_st_t_arr,
+                              uint32_t count);
+uint64_t mf_vk_step_params_ring_copies(void);
+void mf_vk_set_forbid_sync(bool forbid);
+
+/* Batch-invariant uint32 fixed-point Philox4x32-10 sampling & exact int64 rejection sampling. */
+bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,
+                            uint64_t seeds_va, uint64_t positions_va, uint64_t probs_stride,
+                            uint32_t vocab, uint32_t rows, uint32_t stream_kind);
+bool mf_vk_rejection_sample_f32(uint64_t out_tokens_va, uint64_t out_accepted_va,
+                                uint64_t target_probs_va, uint64_t draft_probs_va,
+                                uint64_t draft_tokens_va, uint64_t seeds_va, uint64_t positions_va,
+                                uint64_t probs_stride, uint32_t vocab, uint32_t rows);
 
 /* Compute operator execution and weight packing. */
 mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context *context, const mf_compute_call *call);

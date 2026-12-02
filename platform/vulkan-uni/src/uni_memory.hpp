@@ -64,6 +64,16 @@ public:
                                                       UniAllocation& out_alloc) noexcept;
   [[nodiscard]] mf_backend_status_v1 import_host_memory(void* host_ptr, std::uint64_t byte_count,
                                                         UniAllocation& out_alloc) noexcept;
+  [[nodiscard]] mf_backend_status_v1 allocate_exportable(std::uint64_t byte_count,
+                                                         std::uint64_t alignment,
+                                                         UniAllocation& out_alloc) noexcept;
+  [[nodiscard]] mf_backend_status_v1 export_memory_fd(const UniAllocation& alloc, int* out_fd,
+                                                      std::uint64_t* out_alloc_size,
+                                                      std::uint32_t* out_mem_type) noexcept;
+  [[nodiscard]] mf_backend_status_v1 import_memory_fd(int fd, std::uint64_t byte_count,
+                                                      std::uint64_t alloc_size,
+                                                      std::uint32_t preferred_mem_type,
+                                                      UniAllocation& out_alloc) noexcept;
   void free(const UniAllocation& alloc) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 ensure_staging_ring(VkDeviceSize min_slot_bytes,
@@ -95,6 +105,8 @@ private:
     bool is_host_cached = false;
     bool dedicated = false;
     bool imported_host = false;
+    bool exportable_fd = false;
+    std::uint32_t memory_type_index = UINT32_MAX;
     bool alive = false;
     // Offset-sorted coalesced free list + segregated O(1) bin mask for fast first-fit.
     std::vector<FreeBlock> free_list;

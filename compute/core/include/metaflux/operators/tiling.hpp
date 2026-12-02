@@ -1,7 +1,10 @@
 #ifndef METAFLUX_OPERATORS_TILING_HPP
 #define METAFLUX_OPERATORS_TILING_HPP
 
+#include "metaflux/compute/hw_cost_model.h"
+
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace metaflux::operators {
@@ -68,6 +71,17 @@ public:
   /// Plan 2.5D register micro-tiling: expands Wave tile to 32x32 via 2x2 WMMA 16x16 grid,
   /// reducing LDS read traffic by 50% and amortizing operand loading across 4 WMMA operations.
   static RegisterMicroTileConfig plan_2_5d_register_micro_tile(uint32_t wave_size = 32);
+
+  /// Analytical HWDesc roofline selector backed by pure-C17 hw_cost_model.
+  static mf_hw_desc_t default_rdna3_hw(uint32_t cu_count = 12U) noexcept;
+  static mf_gemm_cost_plan_t select_gemm_plan(const mf_hw_desc_t& hw, mf_gemm_kind_t kind,
+                                              uint32_t m, uint32_t n, uint32_t k,
+                                              uint32_t group_size,
+                                              std::span<const mf_gemm_tile_candidate_t> candidates,
+                                              uint32_t candidate_tag = 0U) noexcept;
+  static uint32_t select_gemv_split_k(const mf_hw_desc_t& hw, uint32_t m, uint32_t n, uint32_t k,
+                                      uint32_t group_size = 32U,
+                                      uint32_t cols_per_wg = 256U) noexcept;
 };
 
 } // namespace metaflux::operators

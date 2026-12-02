@@ -2,6 +2,9 @@ add_library(
   metaflux_compiler_core STATIC
   src/cache.cpp
   src/artifact_cache.cpp
+  src/io_executor.cpp
+  src/relocatable_key.cpp
+  src/precompiler.cpp
   src/compiler.cpp
   src/compute.cpp
   src/kernel_ir.cpp

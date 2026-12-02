@@ -124,6 +124,15 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   target_compile_features(metaflux_attention_audit_test PRIVATE c_std_17)
   target_link_libraries(metaflux_attention_audit_test PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}"
     MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution m)
+
+  add_executable(metaflux_rdna3_sampling_batch_invariant_test tests/test_rdna3_sampling_batch_invariant.c)
+  target_include_directories(metaflux_rdna3_sampling_batch_invariant_test PRIVATE
+    "${_kfd_bridge_dir}" "${_hsa_include_dir}")
+  target_compile_features(metaflux_rdna3_sampling_batch_invariant_test PRIVATE c_std_17)
+  target_link_options(metaflux_rdna3_sampling_batch_invariant_test PRIVATE "-Wl,-rpath,${_hsa_runtime_dir}")
+  target_link_libraries(metaflux_rdna3_sampling_batch_invariant_test PRIVATE
+    MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution
+    MetaFlux::ExecutionAmdKfdBridge m)
   target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
     "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
@@ -268,6 +277,10 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND TARGET metaflux_adapter_ggml)
   endforeach()
   add_test(NAME metaflux.compute-routing.ggml-ops
     COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
+  add_test(NAME metaflux.compute-routing.sampling-batch-invariant
+    COMMAND metaflux_rdna3_sampling_batch_invariant_test)
+  set_tests_properties(metaflux.compute-routing.sampling-batch-invariant
+    PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 300)
   add_test(NAME metaflux.compute-routing.ggml-w4
     COMMAND metaflux_ggml_w4a16_parity "$<TARGET_FILE:metaflux_adapter_ggml>")
   set_tests_properties(metaflux.compute-routing.ggml-ops metaflux.compute-routing.ggml-w4

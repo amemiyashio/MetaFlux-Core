@@ -54,4 +54,35 @@ int main() {
     assert(!policy.propose() && !policy.mirror());
     policy = {};
     assert(!policy.active() && policy.propose() && policy.mirror());
+
+    // P1.3 varlen runtime estimator & dynamic draft count tests.
+    {
+        metaflux_adaptive_draft vp;
+        vp.max_draft_tokens = 8;
+        // Record 1-token baseline (~1000us) and 5-token verify (~1200us -> slope ~50us/tok)
+        // plus sampler median (~30us with an outlier spike of 900us ignored by median!).
+        vp.forward_est.record(1, 1000.0);
+        vp.forward_est.record(5, 1200.0);
+        vp.forward_est.record(9, 1400.0);
+        vp.sampler_est.record(30.0);
+        vp.sampler_est.record(32.0);
+        vp.sampler_est.record(900.0);
+        assert(vp.sampler_est.median_us() < 40.0);
+
+        // High acceptance (0.9) with cheap draft (40us/tok) should pick large draft (k >= 5).
+        const int hi_k = vp.recommended_draft_tokens(0.90, 40.0, 8);
+        assert(hi_k >= 5 && hi_k <= 8);
+
+        // Low acceptance (0.05) with expensive draft (200us/tok) should disable drafting (k == 0).
+        const int lo_k = vp.recommended_draft_tokens(0.05, 200.0, 8);
+        assert(lo_k == 0);
+
+        // Medium acceptance (0.65) should choose an intermediate variable draft length.
+        const int mid_k = vp.recommended_draft_tokens(0.65, 60.0, 8);
+        assert(mid_k >= 1 && mid_k <= hi_k);
+
+        // Online observe_varlen updates EMA & dynamic draft length cleanly.
+        vp.observe_varlen(4, 5, 1200.0, 31.0, 40.0);
+        assert(vp.current_draft_tokens >= 3);
+    }
 }

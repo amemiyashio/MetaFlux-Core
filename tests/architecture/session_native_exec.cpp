@@ -231,6 +231,39 @@ int main(int argc, char** argv) {
       assert(dst[i] == lhs[i] + rhs[i]);
     }
 
+    // 3a-async. P0.4: Persistent DeviceBuffer + 64-step chained launch_async over 2-tier exec-native.
+    {
+      const std::uint64_t bytes = static_cast<std::uint64_t>(kN) * sizeof(std::uint32_t);
+      auto d_cur = session.allocate_buffer(*amd_kernel, bytes, 256U);
+      auto d_nxt = session.allocate_buffer(*amd_kernel, bytes, 256U);
+      auto d_inc = session.allocate_buffer(*amd_kernel, bytes, 256U);
+      assert(d_cur.valid() && d_nxt.valid() && d_inc.valid());
+      assert(d_cur.mapped_ptr() != nullptr && d_cur.device_address() != 0U);
+      assert(d_cur.upload(lhs.data(), bytes) == MF_SHARED_SUCCESS);
+      assert(d_inc.upload(rhs.data(), bytes) == MF_SHARED_SUCCESS);
+
+      constexpr std::uint32_t kSteps = 64U;
+      for (std::uint32_t step = 0U; step < kSteps; ++step) {
+        const bool even = (step % 2U) == 0U;
+        be::Argument step_args[4] = {
+            (even ? d_nxt : d_cur).arg(true),
+            (even ? d_cur : d_nxt).arg(false),
+            d_inc.arg(false),
+            kN,
+        };
+        const auto ares = session.launch_async(*amd_kernel, step_args,
+                                               be::LaunchDimensions{1U, 256U, 1U, 1U}, {},
+                                               be::LaunchMode::Async);
+        assert(ares.ok() && ares.executor_name == "exec-native-amd");
+      }
+      assert(session.synchronize() == MF_SHARED_SUCCESS);
+      std::vector<std::uint32_t> async_out(kN, 0U);
+      assert(d_cur.download(async_out.data(), bytes) == MF_SHARED_SUCCESS);
+      for (std::uint32_t i = 0U; i < kN; ++i) {
+        assert(async_out[i] == lhs[i] + kSteps * rhs[i]);
+      }
+    }
+
     // 3b. Execute Kernel IR on CPU driver via Session -> exec-native -> cpu driver (translating
     //     PACKED_48B -> CPU_BLOCK_V1 and emulating events cleanly).
     const auto cpu_ir = build_add_u32_ir();
