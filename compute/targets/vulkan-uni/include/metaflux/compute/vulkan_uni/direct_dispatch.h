@@ -63,6 +63,7 @@ uint64_t mf_vk_direct_map_epoch(void);
 bool mf_vk_graph_capture_supported(void);
 bool mf_vk_graph_is_capturing(void);
 uint32_t mf_vk_graph_capture_slot(void);
+uint32_t mf_vk_graph_capture_next_topk_subslot(void);
 bool mf_vk_graph_begin_capture(uint32_t slot_index);
 uint64_t mf_vk_graph_end_capture(bool commit);
 bool mf_vk_graph_replay(uint64_t graph_handle, bool flush_now);

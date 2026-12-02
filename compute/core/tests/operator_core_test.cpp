@@ -786,6 +786,29 @@ void test_hw_cost_model() {
   assert(p_prefill.valid == 1U && p_prefill.tile_m == 64U && p_prefill.tile_n == 128U &&
          p_prefill.split_k == 1U);
 
+  // Regression guard: M=64 and M=128 FFN-SwiGLU on 2 MiB APU L2 must choose BM=64 (1x weight read),
+  // never BM=32 (which doubles DRAM weight reads and VALU dequant work).
+  const mf_gemm_tile_candidate_t ffn_tiles[] = {
+      {64U, 128U, 32U, 1U, 4U, 256U, 25088U, 1U, 0U},
+      {32U, 128U, 32U, 1U, 4U, 256U, 22784U, 1U, 1U},
+      {16U, 128U, 32U, 1U, 0U, 256U, 21632U, 1U, 2U},
+  };
+  const auto p_ffn64 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_FFN_SWIGLU_W4, 64U, 18944U,
+                                                       3584U, 32U, ffn_tiles, 2U);
+  assert(p_ffn64.valid == 1U && p_ffn64.tile_m == 64U && p_ffn64.split_k == 1U);
+  const auto p_ffn128 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_FFN_SWIGLU_W4, 128U, 18944U,
+                                                        3584U, 32U, ffn_tiles, 2U);
+  assert(p_ffn128.valid == 1U && p_ffn128.tile_m == 64U && p_ffn128.split_k == 1U);
+
+  // Regression guard: deep-K Down-proj (M=16, N=3584, K=18944) must stay on BN=128 (uvec4 loads)
+  // rather than dropping to BN=64 (uvec2 loads), and Q/O M=64 must pick BM=64 BN=64 split_k=1.
+  const auto p_down16 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 16U, 3584U, 18944U,
+                                                        32U, w4_tiles, 1U);
+  assert(p_down16.valid == 1U && p_down16.tile_m == 16U && p_down16.tile_n == 128U);
+  const auto p_qo64 = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 64U, 3584U, 3584U,
+                                                      32U, w4_tiles, 1U);
+  assert(p_qo64.valid == 1U && p_qo64.tile_m == 64U && p_qo64.tile_n == 64U && p_qo64.split_k == 1U);
+
   // Narrow-N deep-K M=16, N=512, K=3584 should use split_k > 1 to saturate 12 CUs.
   const auto p_narrow = TilingPlanner::select_gemm_plan(apu, MF_GEMM_KIND_W4A16, 16U, 512U, 3584U,
                                                         32U, w4_tiles, 1U);
@@ -807,6 +830,9 @@ void test_hw_cost_model() {
   assert(TilingPlanner::select_gemv_split_k(bi_hw, 1U, 512U, 3584U) == 1U);
   assert(TilingPlanner::select_gemv_split_k(apu, 1U, 512U, 3584U) >= 4U);
   assert(TilingPlanner::select_gemv_split_k(apu, 1U, 152064U, 3584U) == 1U);
+  // Regression guard: vec4 GEMV (1024 cols/WG) on Gate/Up (N=18944, 19 WGs) must pick split_k=2.
+  assert(TilingPlanner::select_gemv_split_k(apu, 1U, 18944U, 3584U, 32U, 1024U) == 2U);
+  assert(TilingPlanner::select_gemv_split_k(apu, 1U, 3584U, 3584U, 32U, 1024U) == 8U);
 
   std::cout << "[PASS] test_hw_cost_model (HWDesc Roofline Tile & Split-K Planner)\n";
 }

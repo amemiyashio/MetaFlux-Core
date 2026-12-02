@@ -555,6 +555,7 @@ thread_local bool g_tls_capturing = false;
 thread_local bool g_tls_capture_aborted = false;
 thread_local std::uint32_t g_tls_capture_slot = 0U;
 thread_local std::uint32_t g_tls_capture_attn_idx = 0U;
+thread_local std::uint32_t g_tls_capture_topk_idx = 0U;
 thread_local bool g_tls_forbid_sync = false;
 thread_local std::array<MruEntry, 4> g_tls_mru{};
 thread_local std::uint32_t g_tls_mru_cursor = 0U;
@@ -865,7 +866,8 @@ void bind_matmul_scratch_gen(std::uint64_t gen) noexcept {
 
 std::uint32_t choose_split_k_gemv(std::uint32_t n, std::uint32_t k) noexcept {
   const auto& s = state();
-  return mf_select_gemv_split_k(&s.hw_desc, 1U, n, k, 32U, 256U);
+  // Each 256-thread vec4 GEMV workgroup covers 256 * 4 = 1024 output columns.
+  return mf_select_gemv_split_k(&s.hw_desc, 1U, n, k, 32U, 1024U);
 }
 
 struct SelectedCoopPlan {
@@ -2377,7 +2379,7 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
   const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, 256U);
   const std::uint32_t row_groups = use_coop ? div_ceil(m, aff_plan.tile_m) : div_ceil(m, 8U);
   const std::uint32_t split =
-      use_coop ? aff_plan.split_k : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, 256U);
+      use_coop ? aff_plan.split_k : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, 1024U);
 
   const std::size_t partials_bytes =
       ((static_cast<std::size_t>(m) * split * n * sizeof(float)) + 255ULL) & ~255ULL;
@@ -3075,6 +3077,10 @@ uint32_t mf_vk_graph_capture_slot(void) {
   return g_tls_capture_slot;
 }
 
+uint32_t mf_vk_graph_capture_next_topk_subslot(void) {
+  return g_tls_capture_topk_idx++;
+}
+
 static bool ensure_step_params_buffer_locked(VkDirectState& s) noexcept {
   if (s.step_params_mem != 0U && s.step_params_cpu != nullptr && s.step_params_va != 0U) {
     return true;
@@ -3170,6 +3176,7 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   g_tls_capture_aborted = false;
   g_tls_capture_slot = slot_index;
   g_tls_capture_attn_idx = 0U;
+  g_tls_capture_topk_idx = 0U;
   return true;
 }
 

@@ -39,7 +39,8 @@ uint32_t mf_matmul_choose_split_k(uint32_t n, uint32_t k) {
     const mf_rdna3_device_ops *dev = mf_rdna3_get_device_ops();
     const uint32_t cu = (dev != NULL && dev->cu_count != NULL) ? dev->cu_count() : 12U;
     const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
-    return mf_select_gemv_split_k(&hw, 1U, n, k, MF_W_GROUP_SIZE, 256U);
+    /* Each 256-thread W4 vec4 GEMV workgroup processes 256 * 4 = 1024 output columns. */
+    return mf_select_gemv_split_k(&hw, 1U, n, k, MF_W_GROUP_SIZE, 1024U);
 }
 
 void mf_matmul_bind_scratch_generation(uint64_t generation) {

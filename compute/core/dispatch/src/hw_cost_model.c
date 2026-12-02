@@ -117,21 +117,23 @@ static uint64_t weight_bytes_per_32_elems(mf_gemm_kind_t kind) {
   }
 }
 
-/* Relative dequantization/unpack overhead multiplier (base 100 = W4A16). */
-static uint64_t dequant_overhead_pct(mf_gemm_kind_t kind) {
+/* Equivalent M-rows of VALU dequantization + B-LDS unpack/barrier overhead per K-tile.
+ * Because weight unpack and B-tile LDS staging scale with tile_n*tile_k independent of
+ * tile_m, smaller BM tiles (e.g. BM=16/32) pay 2x-4x higher dequant/LDS work per row. */
+static uint64_t dequant_equiv_rows(mf_gemm_kind_t kind) {
   switch (kind) {
     case MF_GEMM_KIND_W4A16:
-      return 100ULL;
+      return 20ULL;
     case MF_GEMM_KIND_W8A16:
-      return 95ULL;
+      return 16ULL;
     case MF_GEMM_KIND_FFN_SWIGLU_W4:
-      return 108ULL;
+      return 28ULL;
     case MF_GEMM_KIND_AFFINE_U4:
-      return 115ULL;
+      return 28ULL;
     case MF_GEMM_KIND_AFFINE_I6B:
-      return 125ULL;
+      return 40ULL;
     default:
-      return 100ULL;
+      return 20ULL;
   }
 }
 
@@ -205,15 +207,25 @@ bool mf_evaluate_gemm_candidate(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uin
   const uint64_t occ_pct =
       wgs_per_cu >= 4U ? 85ULL : (wgs_per_cu == 3U ? 76ULL : (wgs_per_cu == 2U ? 64ULL : 48ULL));
   const uint64_t eff_flops_per_us = (flops_per_cu_us * active_cus * occ_pct) / 100ULL;
-  /* Quantized wave work: num_waves * concurrent_wgs tiles, amortized vs actual total_wgs. */
+  /* Quantized wave work: num_waves * concurrent_wgs tiles, amortized vs actual total_wgs.
+   * On RDNA3, workgroups retire asynchronously across CUs: partial-wave quantization is
+   * sharpest when total_wgs < concurrent_wgs (single wave) and decays rapidly for >= 2 waves. */
   const uint64_t wave_tiles = (uint64_t)num_waves * (uint64_t)concurrent_wgs;
-  /* Blend actual work and wave-quantized ceiling (70% wave ceiling, 30% exact) to reflect
-   * asynchronous wave overlap across CUs while penalizing partial tail waves. */
-  const uint64_t eff_tiles = (wave_tiles * 7ULL + (uint64_t)total_wgs * 3ULL) / 10ULL;
+  const uint64_t wave_w = (num_waves <= 1U) ? 6ULL : ((num_waves == 2U) ? 2ULL : 1ULL);
+  const uint64_t eff_tiles =
+      (wave_tiles * wave_w + (uint64_t)total_wgs * (10ULL - wave_w)) / 10ULL;
+  /* Tile work = WMMA MACs (proportional to tile_m) + B-tile dequant/LDS unpack/barrier
+   * (independent of tile_m), capturing true arithmetic-intensity advantage of larger BM. */
   const uint64_t flops_per_tile =
-      2ULL * (uint64_t)cand->tile_m * (uint64_t)cand->tile_n * (uint64_t)k_per_split * ffn_mult;
+      2ULL * ((uint64_t)cand->tile_m + dequant_equiv_rows(kind)) * (uint64_t)cand->tile_n *
+      (uint64_t)k_per_split * ffn_mult;
+  /* Narrower BN=64 tiles issue 64-bit uvec2 B loads (256B/wave) vs 128-bit uvec4 (512B/wave)
+   * on BN=128, halving B reuse per A-load and reducing deep-K DRAM load efficiency. */
+  const uint64_t bn_penalty_pct = (cand->tile_n < 128U) ? 110ULL : 100ULL;
+  /* Split-K repeats per-WG prologue/epilogue & reduces K-loop amortization per workgroup. */
+  const uint64_t sk_penalty_pct = (split_k > 1U) ? (100ULL + (uint64_t)(split_k - 1U) * 3ULL) : 100ULL;
   const uint64_t total_eff_flops =
-      (eff_tiles * flops_per_tile * dequant_overhead_pct(kind)) / 100ULL;
+      (eff_tiles * flops_per_tile * bn_penalty_pct * sk_penalty_pct) / 10000ULL;
   const uint64_t compute_ns =
       eff_flops_per_us > 0ULL ? ceil_div_u64(total_eff_flops * 1000ULL, eff_flops_per_us) : 1ULL;
 
@@ -227,39 +239,80 @@ bool mf_evaluate_gemm_candidate(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uin
   const uint64_t raw_b_reads = (uint64_t)num_m * logical_b_bytes;
   const uint64_t raw_a_reads = (uint64_t)num_n * logical_a_bytes;
 
-  /* Estimate L2 cache reuse across concurrent wave tiles. */
+  /* Estimate L2 cache reuse from the true concurrent B working set across active CUs. */
   const uint64_t l2_cap = hw->l2_size_bytes > 0U ? (uint64_t)hw->l2_size_bytes : (2ULL << 20);
   uint64_t dram_b_bytes = logical_b_bytes;
   if (num_m > 1U) {
-    /* Weight reuse across M tiles depends on swizzle & L2 capacity vs slice size. */
     const uint64_t stripe_n =
         (cand->swizzle_tx > 0U && cand->swizzle_tx < num_n) ? (uint64_t)cand->swizzle_tx : (uint64_t)num_n;
-    const uint64_t b_working_set = (stripe_n * (uint64_t)cand->tile_n * (uint64_t)k_per_split * wb32) / 32ULL;
-    const uint64_t b_hit_pct = (b_working_set <= l2_cap)
-                                   ? (cand->swizzle_tx > 0U ? 82ULL : 65ULL)
-                                   : (cand->swizzle_tx > 0U ? 45ULL : 25ULL);
+    uint64_t conc_n = (uint64_t)num_n;
+    if (cand->swizzle_tx > 0U) {
+      const uint64_t stripe_wgs = stripe_n * (uint64_t)num_m;
+      const uint64_t active_stripes =
+          ceil_div_u64((uint64_t)concurrent_wgs, stripe_wgs > 0ULL ? stripe_wgs : 1ULL);
+      const uint64_t sw_n = active_stripes * stripe_n;
+      if (sw_n < conc_n) {
+        conc_n = sw_n;
+      }
+    } else if ((uint64_t)concurrent_wgs < conc_n) {
+      conc_n = (uint64_t)concurrent_wgs;
+    }
+    const uint64_t b_working_set =
+        (conc_n * (uint64_t)cand->tile_n * (uint64_t)k_per_split * wb32) / 32ULL;
+    uint64_t b_hit_pct = 0ULL;
+    if (b_working_set <= l2_cap / 2ULL) {
+      b_hit_pct = cand->swizzle_tx > 0U ? 75ULL : 45ULL;
+    } else if (b_working_set <= l2_cap) {
+      b_hit_pct = cand->swizzle_tx > 0U ? 35ULL : 18ULL;
+    } else {
+      const uint64_t scaled =
+          (l2_cap * (cand->swizzle_tx > 0U ? 20ULL : 10ULL)) / (b_working_set > 0ULL ? b_working_set : 1ULL);
+      b_hit_pct = scaled > 20ULL ? 20ULL : scaled;
+    }
     const uint64_t extra_b = raw_b_reads - logical_b_bytes;
     dram_b_bytes = logical_b_bytes + (extra_b * (100ULL - b_hit_pct)) / 100ULL;
   }
 
+  /* Concurrent A slice in L2: WGs on the same M-tile stream K in lockstep (~4 K-tiles active
+   * per K-split). Higher split_k spreads CUs across disjoint K offsets and reduces A reuse. */
   uint64_t dram_a_bytes = logical_a_bytes;
   if (num_n > 1U) {
-    const uint64_t a_working_set = (uint64_t)m * (uint64_t)k_per_split * 2ULL;
-    const uint64_t a_hit_pct = (a_working_set <= l2_cap / 2ULL) ? 92ULL : 55ULL;
+    const uint64_t conc_m_tiles = (uint64_t)num_m < (uint64_t)concurrent_wgs
+                                      ? (uint64_t)num_m
+                                      : (uint64_t)concurrent_wgs;
+    const uint64_t active_m_rows =
+        (conc_m_tiles * (uint64_t)cand->tile_m < (uint64_t)m) ? (conc_m_tiles * (uint64_t)cand->tile_m)
+                                                              : (uint64_t)m;
+    const uint64_t k_window = (uint64_t)cand->tile_k * 4ULL;
+    const uint64_t eff_k_win = (k_window < (uint64_t)k_per_split) ? k_window : (uint64_t)k_per_split;
+    const uint64_t a_working_set = active_m_rows * eff_k_win * 2ULL * (uint64_t)split_k;
+    uint64_t a_hit_pct = 92ULL;
+    if (a_working_set <= l2_cap / 2ULL) {
+      a_hit_pct = (split_k == 1U) ? 94ULL : 88ULL;
+    } else if (a_working_set <= l2_cap) {
+      a_hit_pct = 78ULL;
+    } else {
+      const uint64_t scaled = (l2_cap * 65ULL) / (a_working_set > 0ULL ? a_working_set : 1ULL);
+      a_hit_pct = scaled > 65ULL ? 65ULL : scaled;
+    }
     const uint64_t extra_a = raw_a_reads - logical_a_bytes;
     dram_a_bytes = logical_a_bytes + (extra_a * (100ULL - a_hit_pct)) / 100ULL;
   }
 
-  const uint64_t dram_bytes = dram_b_bytes + dram_a_bytes + logical_c_bytes;
-  const uint64_t l2_bytes = (raw_b_reads + raw_a_reads + logical_c_bytes) > dram_bytes
-                                ? ((raw_b_reads + raw_a_reads + logical_c_bytes) - dram_bytes)
+  /* BN=64 uses 64-bit uvec2 B loads (2x load instructions vs 128-bit uvec4 on BN=128),
+   * reducing effective memory efficiency on deep-K weight-dominated GEMMs (e.g., Down-proj). */
+  const uint64_t eff_dram_b =
+      (cand->tile_n < 128U) ? ((dram_b_bytes * 118ULL) / 100ULL) : dram_b_bytes;
+  const uint64_t dram_bytes = eff_dram_b + dram_a_bytes + logical_c_bytes;
+  const uint64_t l2_bytes = (raw_b_reads + raw_a_reads + logical_c_bytes) > (dram_b_bytes + dram_a_bytes + logical_c_bytes)
+                                ? ((raw_b_reads + raw_a_reads + logical_c_bytes) - (dram_b_bytes + dram_a_bytes + logical_c_bytes))
                                 : 0ULL;
 
   /* Effective DRAM BW scales down when total_wgs fails to occupy enough CUs/waves. */
   const uint64_t base_dram_bw = hw->dram_bw_gbps > 0U ? (uint64_t)hw->dram_bw_gbps : 75ULL;
   const uint64_t base_l2_bw = hw->l2_bw_gbps > 0U ? (uint64_t)hw->l2_bw_gbps : 420ULL;
-  /* Saturation target: ~3 WGs/CU saturates DDR5/L2 latency hiding. */
-  const uint64_t sat_wgs = (uint64_t)cu_count * 3ULL;
+  /* Saturation target matches CU occupancy (4 WGs/CU for 4-wave W4 tiles, 3 for 8-wave FFN/Affine). */
+  const uint64_t sat_wgs = (uint64_t)cu_count * (wgs_per_cu >= 4U ? 4ULL : 3ULL);
   const uint64_t bw_eff_pct =
       total_wgs >= sat_wgs ? 100ULL
                            : (25ULL + (75ULL * (uint64_t)total_wgs) / (sat_wgs > 0ULL ? sat_wgs : 1ULL));
@@ -276,12 +329,12 @@ bool mf_evaluate_gemm_candidate(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uin
     memory_ns = (memory_ns * 95ULL) / 100ULL;
   }
 
-  /* 3. Split-K reduction pass cost (kernel launch overhead + partials read + output write). */
+  /* 3. Split-K reduction pass cost (intra-batch barrier drain + launch + partials traffic). */
   uint64_t reduce_ns = 0ULL;
   if (split_k > 1U) {
     const uint64_t reduce_bytes = (uint64_t)m * (uint64_t)n * 4ULL * (uint64_t)(split_k + 1U);
-    const uint64_t reduce_bw = (reduce_bytes <= l2_cap) ? base_l2_bw : base_dram_bw;
-    reduce_ns = 1800ULL + ceil_div_u64(reduce_bytes, reduce_bw > 0ULL ? reduce_bw : 75ULL);
+    const uint64_t reduce_bw = (reduce_bytes <= l2_cap / 2ULL) ? base_l2_bw : base_dram_bw;
+    reduce_ns = 4500ULL + ceil_div_u64(reduce_bytes, reduce_bw > 0ULL ? reduce_bw : 75ULL);
   }
 
   /* 4. Combined roofline cost with mild tail-padding penalty for oversized tile_m. */
@@ -460,8 +513,8 @@ uint32_t mf_select_gemv_split_k(const mf_hw_desc_t *hw, uint32_t m, uint32_t n, 
   }
 
   const uint32_t base_wgs = ceil_div_u32(n, cwg);
-  /* Target ~4-6 WGs/CU to hide DRAM latency without over-splitting into reduction cost. */
-  const uint32_t target_wgs = cu * 5U;
+  /* Each 256-thread GEMV WG runs 8 waves; ~2.5 WGs/CU (20+ waves/CU) saturates DRAM bandwidth. */
+  const uint32_t target_wgs = (cu * 5U + 1U) / 2U;
   const uint64_t base_dram_bw = (hw != NULL && hw->dram_bw_gbps > 0U) ? (uint64_t)hw->dram_bw_gbps : 75ULL;
   const uint64_t base_l2_bw = (hw != NULL && hw->l2_bw_gbps > 0U) ? (uint64_t)hw->l2_bw_gbps : 420ULL;
   const uint64_t l2_cap =
@@ -491,14 +544,16 @@ uint32_t mf_select_gemv_split_k(const mf_hw_desc_t *hw, uint32_t m, uint32_t n, 
     const uint64_t eff_bw = (base_dram_bw * sat_pct) / 100ULL;
     const uint64_t weight_bytes = ((uint64_t)n * (uint64_t)k * 18ULL) / 32ULL;
     const uint64_t main_ns = ceil_div_u64(weight_bytes, eff_bw > 0ULL ? eff_bw : 1ULL);
+    /* Per-WG prologue/epilogue + activation broadcast overhead discourages tiny K-slices. */
+    const uint64_t wg_overhead_ns = (uint64_t)total_wgs * 140ULL;
 
     uint64_t red_ns = 0ULL;
     if (sk > 1U) {
       const uint64_t red_bytes = (uint64_t)m_eff * (uint64_t)n * 4ULL * (uint64_t)(sk + 1U);
-      const uint64_t rbw = (red_bytes <= l2_cap) ? base_l2_bw : base_dram_bw;
-      red_ns = 1600ULL + ceil_div_u64(red_bytes, rbw > 0ULL ? rbw : 75ULL);
+      const uint64_t rbw = (red_bytes <= l2_cap / 2ULL) ? base_l2_bw : base_dram_bw;
+      red_ns = 3200ULL + ceil_div_u64(red_bytes, rbw > 0ULL ? rbw : 75ULL);
     }
-    const uint64_t cost_ns = main_ns + red_ns;
+    const uint64_t cost_ns = main_ns + wg_overhead_ns + red_ns;
     if (cost_ns < best_ns) {
       best_ns = cost_ns;
       best_split = sk;

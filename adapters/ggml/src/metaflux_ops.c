@@ -1146,7 +1146,13 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
         host_descs[i * 6U + 5U] = (uint64_t)n_bias;
     }
 
-    enum { MF_TK_RING_SLOTS = 16U, MF_TK_GRAPH_SLOTS = 8U, MF_TK_TOTAL_SLOTS = 24U, MF_TK_SLOT_U64 = 64U * 6U };
+    enum {
+        MF_TK_RING_SLOTS = 16U,
+        MF_TK_GRAPH_SLOTS = 8U,
+        MF_TK_GRAPH_SUBSLOTS = 8U,
+        MF_TK_TOTAL_SLOTS = MF_TK_RING_SLOTS + MF_TK_GRAPH_SLOTS * MF_TK_GRAPH_SUBSLOTS,
+        MF_TK_SLOT_U64 = 64U * 6U
+    };
     static _Thread_local uint32_t tk_slot;
     static _Thread_local uint64_t tk_last_flush;
     static _Thread_local uint32_t tk_in_flight;
@@ -1155,7 +1161,12 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
     const bool capturing = mf_vk_graph_is_capturing();
     if (capturing) {
-        slot = MF_TK_RING_SLOTS + (mf_vk_graph_capture_slot() % MF_TK_GRAPH_SLOTS);
+        const uint32_t sub = mf_vk_graph_capture_next_topk_subslot();
+        if (sub >= MF_TK_GRAPH_SUBSLOTS) {
+            return false;
+        }
+        slot = MF_TK_RING_SLOTS +
+               (mf_vk_graph_capture_slot() % MF_TK_GRAPH_SLOTS) * MF_TK_GRAPH_SUBSLOTS + sub;
     } else {
         const uint64_t cur_flushes = mf_queue_flushes();
         if (cur_flushes != tk_last_flush) {
