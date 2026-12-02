@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// MoE Unpermute & Weighted Combine with optional fused Shared-Expert Residual Add:
+//   For each token t in [0, num_tokens), col c in [0, hidden):
+//     out[t, c] = (shared_out ? shared_out[t, c] : 0)
+//               + sum_{slot=0..top_k-1} w_scale * expert_out[scatter_map[t * top_k + slot], c]
+//   If weights_addr == 0, assumes weights were already folded in grouped GEMM (w_scale = 1.0).
+// Grid: (div_ceil(hidden, 256), num_tokens, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ReadBuf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t expert_out_addr;  // F32[num_tokens * top_k, hidden]
+  uint64_t scatter_map_addr; // U32[num_tokens * top_k]
+  uint64_t weights_addr;     // optional F32[num_tokens * top_k] (0 if pre-weighted)
+  uint64_t shared_out_addr;  // optional F32[num_tokens, hidden] (0 if none)
+  uint64_t dst_addr;         // F32[num_tokens, hidden]
+  uint num_tokens;
+  uint hidden;
+  uint top_k;
+  uint pad0;
+} pc;
+
+void main() {
+  const uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  const uint tok = gl_WorkGroupID.y;
+  if (col >= pc.hidden || tok >= pc.num_tokens) {
+    return;
+  }
+
+  F32ReadBuf ExpOut = F32ReadBuf(pc.expert_out_addr);
+  U32ReadBuf SMap = U32ReadBuf(pc.scatter_map_addr);
+
+  float acc = 0.0;
+  if (pc.shared_out_addr != 0ul) {
+    acc = F32ReadBuf(pc.shared_out_addr).data[tok * pc.hidden + col];
+  }
+
+  const uint base_slot = tok * pc.top_k;
+  for (uint s = 0u; s < pc.top_k; ++s) {
+    const uint p = SMap.data[base_slot + s];
+    const float v = ExpOut.data[p * pc.hidden + col];
+    if (pc.weights_addr != 0ul) {
+      const float w = F32ReadBuf(pc.weights_addr).data[base_slot + s];
+      acc = fma(w, v, acc);
+    } else {
+      acc += v;
+    }
+  }
+
+  F32WriteBuf(pc.dst_addr).data[tok * pc.hidden + col] = acc;
+}

@@ -84,5 +84,21 @@ int main() {
         // Online observe_varlen updates EMA & dynamic draft length cleanly.
         vp.observe_varlen(4, 5, 1200.0, 31.0, 40.0);
         assert(vp.current_draft_tokens >= 3);
+
+        // End-to-end server-context observe_step + draft_budget integration check.
+        metaflux_adaptive_draft sp;
+        sp.start(8, true);
+        assert(sp.draft_budget(8) == 0); // baseline phase does not propose
+        for (int i = 0; i < sp.calibration_steps; ++i) {
+            sp.started_us = 1000;
+            sp.observe(1, 2000);
+        }
+        assert(sp.needs_catchup());
+        sp.finish_catchup(true, 150);
+        assert(sp.draft_budget(8) == 4);
+        sp.started_us = 1000;
+        sp.last_draft_us = 160; // 40us/draft token
+        sp.observe_step(4, 5, 2360, 25.0);
+        assert(sp.draft_budget(8) >= 4 && sp.draft_budget(8) <= 8);
     }
 }

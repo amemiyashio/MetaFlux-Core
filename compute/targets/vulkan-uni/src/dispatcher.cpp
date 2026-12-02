@@ -27,6 +27,10 @@ void pack_buf_wo(std::uint8_t* dst, mf_backend_memory_v1 mem) noexcept {
   pack_arg(dst, 1U, MF_BACKEND_ARG_BUFFER_ACCESS_WO, 8U, mem);
 }
 
+void pack_buf_rw(std::uint8_t* dst, mf_backend_memory_v1 mem) noexcept {
+  pack_arg(dst, 1U, MF_BACKEND_ARG_BUFFER_ACCESS_RW, 8U, mem);
+}
+
 void pack_u32(std::uint8_t* dst, std::uint32_t val) noexcept {
   pack_arg(dst, 0U, 0U, 4U, static_cast<std::uint64_t>(val));
 }
@@ -719,7 +723,8 @@ mf_backend_status_v1 VulkanUniDispatcher::paged_attention_f16(
     mf_backend_memory_v1 block_tables_u32, mf_backend_memory_v1 context_lens_u32,
     mf_backend_memory_v1 out_f32, std::uint32_t batch_size, std::uint32_t num_q_heads,
     std::uint32_t num_kv_heads, std::uint32_t head_dim, std::uint32_t block_size,
-    std::uint32_t block_table_stride, float sm_scale, mf_backend_event_v1 ev) noexcept {
+    std::uint32_t block_table_stride, float sm_scale, mf_backend_event_v1 ev,
+    mf_backend_memory_v1 sinks_f32) noexcept {
   if (batch_size == 0U || num_q_heads == 0U || num_kv_heads == 0U || head_dim == 0U ||
       head_dim > 128U || (head_dim & 3U) != 0U || block_size == 0U || block_table_stride == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -729,21 +734,26 @@ mf_backend_status_v1 VulkanUniDispatcher::paged_attention_f16(
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
-  std::array<std::uint8_t, 14U * kPackedArgBytes> args{};
+  std::array<std::uint8_t, 15U * kPackedArgBytes> args{};
   pack_buf_ro(args.data() + 0U * kPackedArgBytes, q_f16);
   pack_buf_ro(args.data() + 1U * kPackedArgBytes, k_cache_f16);
   pack_buf_ro(args.data() + 2U * kPackedArgBytes, v_cache_f16);
   pack_buf_ro(args.data() + 3U * kPackedArgBytes, block_tables_u32);
   pack_buf_ro(args.data() + 4U * kPackedArgBytes, context_lens_u32);
   pack_buf_wo(args.data() + 5U * kPackedArgBytes, out_f32);
-  pack_u32(args.data() + 6U * kPackedArgBytes, batch_size);
-  pack_u32(args.data() + 7U * kPackedArgBytes, num_q_heads);
-  pack_u32(args.data() + 8U * kPackedArgBytes, num_kv_heads);
-  pack_u32(args.data() + 9U * kPackedArgBytes, head_dim);
-  pack_u32(args.data() + 10U * kPackedArgBytes, block_size);
-  pack_u32(args.data() + 11U * kPackedArgBytes, block_table_stride);
-  pack_f32(args.data() + 12U * kPackedArgBytes, sm_scale);
-  pack_u32(args.data() + 13U * kPackedArgBytes, 0U);
+  if (sinks_f32 != 0U) {
+    pack_buf_ro(args.data() + 6U * kPackedArgBytes, sinks_f32);
+  } else {
+    pack_u64(args.data() + 6U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 7U * kPackedArgBytes, batch_size);
+  pack_u32(args.data() + 8U * kPackedArgBytes, num_q_heads);
+  pack_u32(args.data() + 9U * kPackedArgBytes, num_kv_heads);
+  pack_u32(args.data() + 10U * kPackedArgBytes, head_dim);
+  pack_u32(args.data() + 11U * kPackedArgBytes, block_size);
+  pack_u32(args.data() + 12U * kPackedArgBytes, block_table_stride);
+  pack_f32(args.data() + 13U * kPackedArgBytes, sm_scale);
+  pack_u32(args.data() + 14U * kPackedArgBytes, (sinks_f32 != 0U) ? 1U : 0U);
 
   mf_backend_launch_v1 launch{};
   launch.struct_size = sizeof(launch);
@@ -844,6 +854,535 @@ mf_backend_status_v1 VulkanUniDispatcher::moe_grouped_gemm_f16(
   launch.block[1] = 1U;
   launch.block[2] = 1U;
   return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::kv_quant_v41(
+    mf_backend_memory_v1 src_ckv_f32, mf_backend_memory_v1 src_kpe_f32,
+    mf_backend_memory_v1 dst_kv_bytes, mf_backend_memory_v1 slot_mapping_i32,
+    std::uint32_t n_tokens, std::uint32_t token_stride_bytes, std::uint32_t kpe_offset_bytes,
+    std::uint32_t kv_format, mf_backend_event_v1 ev) noexcept {
+  const std::uint32_t min_stride = (kv_format == kKvFormatV41Fp8) ? 528U : 288U;
+  if (n_tokens == 0U || kv_format > kKvFormatV41Fp4 || token_stride_bytes < min_stride) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const std::array<SpecConstEntry, 1> spec = {SpecConstEntry{0U, kv_format}};
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module_spec("kv_quant_v41", spec, mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 8U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, src_ckv_f32);
+  if (src_kpe_f32 != 0U) {
+    pack_buf_ro(args.data() + 1U * kPackedArgBytes, src_kpe_f32);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, dst_kv_bytes);
+  if (slot_mapping_i32 != 0U) {
+    pack_buf_ro(args.data() + 3U * kPackedArgBytes, slot_mapping_i32);
+  } else {
+    pack_u64(args.data() + 3U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 4U * kPackedArgBytes, n_tokens);
+  pack_u32(args.data() + 5U * kPackedArgBytes, token_stride_bytes);
+  pack_u32(args.data() + 6U * kPackedArgBytes, kpe_offset_bytes);
+  pack_u32(args.data() + 7U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = n_tokens;
+  launch.grid[1] = 1U;
+  launch.grid[2] = 1U;
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::mla_decode_v41(
+    mf_backend_memory_v1 q_nope_f32, mf_backend_memory_v1 q_pe_f32,
+    mf_backend_memory_v1 kv_cache_bytes, mf_backend_memory_v1 block_tables_i32,
+    mf_backend_memory_v1 context_lens_i32, mf_backend_memory_v1 out_f32,
+    mf_backend_memory_v1 sinks_f32, std::uint32_t batch_size, std::uint32_t num_heads,
+    std::uint32_t default_seq_kv, std::uint32_t block_size, std::uint32_t block_table_stride,
+    std::uint32_t token_stride_bytes, std::uint32_t kpe_offset_bytes, float sm_scale,
+    std::uint32_t kv_format, mf_backend_event_v1 ev) noexcept {
+  const std::uint32_t min_stride = (kv_format == kKvFormatV41Fp8) ? 528U : 288U;
+  if (batch_size == 0U || num_heads == 0U || kv_format > kKvFormatV41Fp4 ||
+      token_stride_bytes < min_stride || (block_tables_i32 != 0U && block_size == 0U)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const std::array<SpecConstEntry, 1> spec = {SpecConstEntry{0U, kv_format}};
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module_spec("mla_decode_v41", spec, mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 16U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, q_nope_f32);
+  if (q_pe_f32 != 0U) {
+    pack_buf_ro(args.data() + 1U * kPackedArgBytes, q_pe_f32);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, kv_cache_bytes);
+  if (block_tables_i32 != 0U) {
+    pack_buf_ro(args.data() + 3U * kPackedArgBytes, block_tables_i32);
+  } else {
+    pack_u64(args.data() + 3U * kPackedArgBytes, 0ULL);
+  }
+  if (context_lens_i32 != 0U) {
+    pack_buf_ro(args.data() + 4U * kPackedArgBytes, context_lens_i32);
+  } else {
+    pack_u64(args.data() + 4U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_wo(args.data() + 5U * kPackedArgBytes, out_f32);
+  if (sinks_f32 != 0U) {
+    pack_buf_ro(args.data() + 6U * kPackedArgBytes, sinks_f32);
+  } else {
+    pack_u64(args.data() + 6U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 7U * kPackedArgBytes, batch_size);
+  pack_u32(args.data() + 8U * kPackedArgBytes, num_heads);
+  pack_u32(args.data() + 9U * kPackedArgBytes, default_seq_kv);
+  pack_u32(args.data() + 10U * kPackedArgBytes, block_size);
+  pack_u32(args.data() + 11U * kPackedArgBytes, block_table_stride);
+  pack_u32(args.data() + 12U * kPackedArgBytes, token_stride_bytes);
+  pack_u32(args.data() + 13U * kPackedArgBytes, kpe_offset_bytes);
+  pack_f32(args.data() + 14U * kPackedArgBytes, sm_scale);
+  pack_u32(args.data() + 15U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = num_heads;
+  launch.grid[1] = batch_size;
+  launch.grid[2] = 1U;
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::deep_select_topk_f32(
+    mf_backend_memory_v1 src_f32, mf_backend_memory_v1 dst_idx_i32,
+    mf_backend_memory_v1 dst_vals_f32, std::uint32_t rows, std::uint32_t cols, std::uint32_t k,
+    std::uint32_t src_stride_elems, std::uint32_t dst_stride_elems, std::uint32_t flags,
+    mf_backend_event_v1 ev) noexcept {
+  if (rows == 0U || cols == 0U || k == 0U || k > cols || src_stride_elems < cols ||
+      dst_stride_elems < k) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("deep_select_topk_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 9U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, src_f32);
+  pack_buf_wo(args.data() + 1U * kPackedArgBytes, dst_idx_i32);
+  if (dst_vals_f32 != 0U) {
+    pack_buf_wo(args.data() + 2U * kPackedArgBytes, dst_vals_f32);
+  } else {
+    pack_u64(args.data() + 2U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 3U * kPackedArgBytes, rows);
+  pack_u32(args.data() + 4U * kPackedArgBytes, cols);
+  pack_u32(args.data() + 5U * kPackedArgBytes, k);
+  pack_u32(args.data() + 6U * kPackedArgBytes, src_stride_elems);
+  pack_u32(args.data() + 7U * kPackedArgBytes, dst_stride_elems);
+  pack_u32(args.data() + 8U * kPackedArgBytes, flags);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = rows;
+  launch.grid[1] = 1U;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::moe_topk_router_f32(
+    mf_backend_memory_v1 logits_f32, mf_backend_memory_v1 correction_bias_f32,
+    mf_backend_memory_v1 topk_ids_i32, mf_backend_memory_v1 topk_weights_f32,
+    mf_backend_memory_v1 expert_counts_u32, std::uint32_t num_tokens, std::uint32_t num_experts,
+    std::uint32_t top_k, std::uint32_t flags, float routed_scaling_factor,
+    mf_backend_event_v1 ev) noexcept {
+  if (num_tokens == 0U || num_experts == 0U || num_experts > 256U || top_k == 0U ||
+      top_k > num_experts) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("moe_topk_router_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 11U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, logits_f32);
+  if (correction_bias_f32 != 0U) {
+    pack_buf_ro(args.data() + 1U * kPackedArgBytes, correction_bias_f32);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, topk_ids_i32);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, topk_weights_f32);
+  if (expert_counts_u32 != 0U) {
+    pack_buf_rw(args.data() + 4U * kPackedArgBytes, expert_counts_u32);
+  } else {
+    pack_u64(args.data() + 4U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 5U * kPackedArgBytes, num_tokens);
+  pack_u32(args.data() + 6U * kPackedArgBytes, num_experts);
+  pack_u32(args.data() + 7U * kPackedArgBytes, top_k);
+  pack_u32(args.data() + 8U * kPackedArgBytes, flags);
+  pack_f32(args.data() + 9U * kPackedArgBytes, routed_scaling_factor);
+  pack_u32(args.data() + 10U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = num_tokens;
+  launch.grid[1] = 1U;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::moe_permute_tokens(
+    mf_backend_memory_v1 topk_ids_i32, mf_backend_memory_v1 topk_weights_f32,
+    mf_backend_memory_v1 expert_offsets_u32, mf_backend_memory_v1 token_indices_u32,
+    mf_backend_memory_v1 perm_weights_f32, mf_backend_memory_v1 scatter_map_u32,
+    std::uint32_t num_tokens, std::uint32_t num_experts, std::uint32_t top_k,
+    mf_backend_event_v1 ev) noexcept {
+  if (num_tokens == 0U || num_experts == 0U || num_experts > 256U || top_k == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("moe_permute_tokens", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 10U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, topk_ids_i32);
+  if (topk_weights_f32 != 0U) {
+    pack_buf_ro(args.data() + 1U * kPackedArgBytes, topk_weights_f32);
+  } else {
+    pack_u64(args.data() + 1U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, expert_offsets_u32);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, token_indices_u32);
+  if (perm_weights_f32 != 0U) {
+    pack_buf_wo(args.data() + 4U * kPackedArgBytes, perm_weights_f32);
+  } else {
+    pack_u64(args.data() + 4U * kPackedArgBytes, 0ULL);
+  }
+  if (scatter_map_u32 != 0U) {
+    pack_buf_wo(args.data() + 5U * kPackedArgBytes, scatter_map_u32);
+  } else {
+    pack_u64(args.data() + 5U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 6U * kPackedArgBytes, num_tokens);
+  pack_u32(args.data() + 7U * kPackedArgBytes, num_experts);
+  pack_u32(args.data() + 8U * kPackedArgBytes, top_k);
+  pack_u32(args.data() + 9U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = 1U;
+  launch.grid[1] = 1U;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::moe_grouped_gemm_quant(
+    mf_backend_memory_v1 a_f16, mf_backend_memory_v1 b_experts_quant, mf_backend_memory_v1 b_scales,
+    mf_backend_memory_v1 out_f32, mf_backend_memory_v1 expert_offsets_u32,
+    mf_backend_memory_v1 token_indices_u32, mf_backend_memory_v1 token_weights_f32,
+    mf_backend_memory_v1 task_table_uvec2, std::uint32_t num_experts,
+    std::uint32_t max_tokens_per_expert, std::uint32_t num_tasks, std::uint32_t n, std::uint32_t k,
+    std::uint32_t quant_format, mf_backend_event_v1 ev) noexcept {
+  if (num_experts == 0U || n == 0U || k == 0U || (k & 31U) != 0U ||
+      quant_format > kMoeQuantMxfp4 ||
+      (task_table_uvec2 == 0U && max_tokens_per_expert == 0U) ||
+      (task_table_uvec2 != 0U && num_tasks == 0U)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (!supports_coopmat_fp16()) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const std::array<SpecConstEntry, 1> spec = {SpecConstEntry{0U, quant_format}};
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module_spec("moe_grouped_gemm_quant", spec, mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 12U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f16);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_experts_quant);
+  pack_buf_ro(args.data() + 2U * kPackedArgBytes, b_scales);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, out_f32);
+  pack_buf_ro(args.data() + 4U * kPackedArgBytes, expert_offsets_u32);
+  pack_buf_ro(args.data() + 5U * kPackedArgBytes, token_indices_u32);
+  if (token_weights_f32 != 0U) {
+    pack_buf_ro(args.data() + 6U * kPackedArgBytes, token_weights_f32);
+  } else {
+    pack_u64(args.data() + 6U * kPackedArgBytes, 0ULL);
+  }
+  if (task_table_uvec2 != 0U) {
+    pack_buf_ro(args.data() + 7U * kPackedArgBytes, task_table_uvec2);
+  } else {
+    pack_u64(args.data() + 7U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 8U * kPackedArgBytes, num_experts);
+  pack_u32(args.data() + 9U * kPackedArgBytes, num_tasks);
+  pack_u32(args.data() + 10U * kPackedArgBytes, n);
+  pack_u32(args.data() + 11U * kPackedArgBytes, k);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(n, 64U);
+  if (task_table_uvec2 != 0U) {
+    launch.grid[1] = num_tasks;
+    launch.grid[2] = 1U;
+  } else {
+    launch.grid[1] = div_ceil(max_tokens_per_expert, 32U);
+    launch.grid[2] = num_experts;
+  }
+  launch.block[0] = 128U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::moe_unpermute_combine_f32(
+    mf_backend_memory_v1 expert_out_f32, mf_backend_memory_v1 scatter_map_u32,
+    mf_backend_memory_v1 weights_f32, mf_backend_memory_v1 shared_out_f32,
+    mf_backend_memory_v1 dst_f32, std::uint32_t num_tokens, std::uint32_t hidden,
+    std::uint32_t top_k, mf_backend_event_v1 ev) noexcept {
+  if (num_tokens == 0U || hidden == 0U || top_k == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("moe_unpermute_combine_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 9U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, expert_out_f32);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, scatter_map_u32);
+  if (weights_f32 != 0U) {
+    pack_buf_ro(args.data() + 2U * kPackedArgBytes, weights_f32);
+  } else {
+    pack_u64(args.data() + 2U * kPackedArgBytes, 0ULL);
+  }
+  if (shared_out_f32 != 0U) {
+    pack_buf_ro(args.data() + 3U * kPackedArgBytes, shared_out_f32);
+  } else {
+    pack_u64(args.data() + 3U * kPackedArgBytes, 0ULL);
+  }
+  pack_buf_wo(args.data() + 4U * kPackedArgBytes, dst_f32);
+  pack_u32(args.data() + 5U * kPackedArgBytes, num_tokens);
+  pack_u32(args.data() + 6U * kPackedArgBytes, hidden);
+  pack_u32(args.data() + 7U * kPackedArgBytes, top_k);
+  pack_u32(args.data() + 8U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(hidden, 256U);
+  launch.grid[1] = num_tokens;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::swiglu_to_fp8_certified(
+    mf_backend_memory_v1 gate_f32, mf_backend_memory_v1 up_f32, mf_backend_memory_v1 dst_fp8_u8,
+    mf_backend_memory_v1 dst_scales, mf_backend_memory_v1 cert_fallback_count_u32,
+    std::uint32_t rows, std::uint32_t cols, std::uint32_t flags,
+    mf_backend_event_v1 ev) noexcept {
+  if (rows == 0U || cols == 0U || (cols & 31U) != 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("swiglu_to_fp8_certified", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 9U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, gate_f32);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, up_f32);
+  pack_buf_wo(args.data() + 2U * kPackedArgBytes, dst_fp8_u8);
+  pack_buf_wo(args.data() + 3U * kPackedArgBytes, dst_scales);
+  if (cert_fallback_count_u32 != 0U) {
+    pack_buf_rw(args.data() + 4U * kPackedArgBytes, cert_fallback_count_u32);
+  } else {
+    pack_u64(args.data() + 4U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 5U * kPackedArgBytes, rows);
+  pack_u32(args.data() + 6U * kPackedArgBytes, cols);
+  pack_u32(args.data() + 7U * kPackedArgBytes, flags);
+  pack_u32(args.data() + 8U * kPackedArgBytes, 0U);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = cols >> 5U;
+  launch.grid[1] = rows;
+  launch.grid[2] = 1U;
+  launch.block[0] = 32U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::apply_vocab_bitmask_f32(
+    mf_backend_memory_v1 logits_f32, mf_backend_memory_v1 bitmask_u32,
+    mf_backend_memory_v1 row_mask_u32, std::uint32_t batch_size, std::uint32_t vocab_size,
+    std::uint32_t logits_stride_elems, std::uint32_t bitmask_stride_words,
+    mf_backend_event_v1 ev) noexcept {
+  const std::uint32_t min_words = (vocab_size + 31U) >> 5U;
+  if (batch_size == 0U || vocab_size == 0U || logits_stride_elems < vocab_size ||
+      bitmask_stride_words < min_words) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("apply_vocab_bitmask_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 7U * kPackedArgBytes> args{};
+  pack_buf_rw(args.data() + 0U * kPackedArgBytes, logits_f32);
+  pack_buf_ro(args.data() + 1U * kPackedArgBytes, bitmask_u32);
+  if (row_mask_u32 != 0U) {
+    pack_buf_ro(args.data() + 2U * kPackedArgBytes, row_mask_u32);
+  } else {
+    pack_u64(args.data() + 2U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 3U * kPackedArgBytes, batch_size);
+  pack_u32(args.data() + 4U * kPackedArgBytes, vocab_size);
+  pack_u32(args.data() + 5U * kPackedArgBytes, logits_stride_elems);
+  pack_u32(args.data() + 6U * kPackedArgBytes, bitmask_stride_words);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(vocab_size, 256U);
+  launch.grid[1] = batch_size;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::collective_allreduce_f32(
+    mf_backend_memory_v1 peer_ptrs_u64, mf_backend_memory_v1 dst_f32,
+    mf_backend_memory_v1 sync_word_u32, mf_backend_memory_v1 error_status_u32,
+    std::uint32_t n_elems, std::uint32_t num_ranks, std::uint32_t op_kind, std::uint32_t epoch_tag,
+    mf_backend_event_v1 ev) noexcept {
+  if (n_elems == 0U || num_ranks == 0U || op_kind > kAllReduceAvg) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_module_v1 mod = 0U;
+  const auto st = get_or_load_module("collective_allreduce_f32", mod);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  std::array<std::uint8_t, 8U * kPackedArgBytes> args{};
+  pack_buf_ro(args.data() + 0U * kPackedArgBytes, peer_ptrs_u64);
+  pack_buf_wo(args.data() + 1U * kPackedArgBytes, dst_f32);
+  if (sync_word_u32 != 0U) {
+    pack_buf_rw(args.data() + 2U * kPackedArgBytes, sync_word_u32);
+  } else {
+    pack_u64(args.data() + 2U * kPackedArgBytes, 0ULL);
+  }
+  if (error_status_u32 != 0U) {
+    pack_buf_rw(args.data() + 3U * kPackedArgBytes, error_status_u32);
+  } else {
+    pack_u64(args.data() + 3U * kPackedArgBytes, 0ULL);
+  }
+  pack_u32(args.data() + 4U * kPackedArgBytes, n_elems);
+  pack_u32(args.data() + 5U * kPackedArgBytes, num_ranks);
+  pack_u32(args.data() + 6U * kPackedArgBytes, op_kind);
+  pack_u32(args.data() + 7U * kPackedArgBytes, epoch_tag);
+
+  mf_backend_launch_v1 launch{};
+  launch.struct_size = sizeof(launch);
+  launch.module = mod;
+  launch.argument_bytes = args.data();
+  launch.argument_size = args.size();
+  launch.grid[0] = div_ceil(n_elems, 256U);
+  launch.grid[1] = 1U;
+  launch.grid[2] = 1U;
+  launch.block[0] = 256U;
+  launch.block[1] = 1U;
+  launch.block[2] = 1U;
+  return api_->submit(instance_, queue_, &launch, ev);
+}
+
+mf_backend_status_v1 VulkanUniDispatcher::prefetch_async(
+    mf_backend_queue_v1 transfer_queue, mf_backend_memory_v1 dst_dev, std::uint64_t dst_offset,
+    mf_backend_memory_v1 src_host_or_dev, std::uint64_t src_offset, std::uint64_t size_bytes,
+    mf_backend_event_v1 ready_event) noexcept {
+  if (api_ == nullptr || transfer_queue == 0U || dst_dev == 0U || src_host_or_dev == 0U ||
+      size_bytes == 0U || ready_event == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  mf_backend_copy_v1 copy{};
+  copy.struct_size = sizeof(copy);
+  copy.flags = 0U;
+  copy.destination = dst_dev;
+  copy.destination_offset = dst_offset;
+  copy.source = src_host_or_dev;
+  copy.source_offset = src_offset;
+  copy.byte_count = size_bytes;
+  auto st = api_->copy(instance_, transfer_queue, &copy, ready_event);
+  if (st != MF_BACKEND_SUCCESS) {
+    return st;
+  }
+  if (uni_ext_ != nullptr && uni_ext_->flush_queue != nullptr) {
+    st = uni_ext_->flush_queue(instance_, transfer_queue);
+    if (st != MF_BACKEND_SUCCESS) {
+      return st;
+    }
+  }
+  if (uni_ext_ != nullptr && uni_ext_->queue_wait_event != nullptr) {
+    return uni_ext_->queue_wait_event(instance_, queue_, ready_event);
+  }
+  return api_->wait_event(instance_, ready_event, UINT64_C(10000000000));
 }
 
 mf_backend_status_v1 VulkanUniDispatcher::flush() noexcept {

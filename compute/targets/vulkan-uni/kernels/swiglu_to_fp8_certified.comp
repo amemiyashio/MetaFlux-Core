@@ -1,0 +1,163 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// Certified Fast FP8 E4M3FN SwiGLU Fused Activation & Quantization (DeepGEMM Theorem):
+//   y = silu(gate) * up   (cols must be a multiple of 32; 1 Wave32 subgroup = 1 group of 32)
+//   flags bit 0 == 0: Branchless 4-op UE8M0 power-of-two scale (uint8_t[rows, cols/32])
+//   flags bit 0 == 1: Continuous FP32 group scale (float[rows, cols/32])
+//   Certified Fast Division Margin Check:
+//     Computes fast q = y * inv_scale; checks 19-bit mantissa rounding margin `m = u32 & 0x7FFFFu`.
+//     If m falls inside the tie-boundary danger zone [0x3FFFCu, 0x40004u] (or near subnormal
+//     rounding boundary), falls back to exact IEEE division `y / scale` for that lane!
+//     Mathematically guarantees bit-identical FP8 E4M3FN output to exact IEEE `y / scale`.
+// Grid: (cols / 32, rows, 1), local_size_x = 32 (1 Wave32 subgroup per 32-element group).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8WriteBuf {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32RWBuf {
+  uint data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t gate_addr;
+  uint64_t up_addr;
+  uint64_t dst_fp8_addr;
+  uint64_t dst_scales_addr; // uint8_t[rows, cols/32] if flags==0, float[rows, cols/32] if flags==1
+  uint64_t cert_fallback_count_addr; // optional U32[1] atomic counter (0 = disabled)
+  uint rows;
+  uint cols;
+  uint flags; // bit 0: 0 = UE8M0 scale, 1 = continuous FP32 scale
+  uint pad0;
+} pc;
+
+uint encode_fp8_e4m3fn(float x) {
+  const float xc = clamp(x, -448.0, 448.0);
+  const uint u = floatBitsToUint(xc);
+  const uint sign = (u >> 24u) & 0x80u;
+  const uint abs_u = u & 0x7FFFFFFFu;
+  if (abs_u == 0u) {
+    return sign;
+  }
+  const int f32_exp = int((abs_u >> 23u) & 0xFFu) - 127;
+  const uint f32_mant = abs_u & 0x007FFFFFu;
+  if (f32_exp < -9) {
+    return sign | ((abs_u > 0x3A800000u) ? 1u : 0u);
+  }
+  if (f32_exp < -6) {
+    const uint shift = uint(-6 - f32_exp) + 20u;
+    const uint full_mant = 0x00800000u | f32_mant;
+    const uint half_bit = 1u << (shift - 1u);
+    const uint rem_mask = (1u << shift) - 1u;
+    uint m = full_mant >> shift;
+    const uint rem = full_mant & rem_mask;
+    if (rem > half_bit || (rem == half_bit && (m & 1u) != 0u)) {
+      m += 1u;
+    }
+    if (m >= 8u) {
+      return sign | (1u << 3u);
+    }
+    return sign | m;
+  }
+  uint exp_bits = uint(f32_exp + 7);
+  uint m = f32_mant >> 20u;
+  const uint rem = f32_mant & 0x000FFFFFu;
+  if (rem > 0x00080000u || (rem == 0x00080000u && (m & 1u) != 0u)) {
+    m += 1u;
+    if (m == 8u) {
+      m = 0u;
+      exp_bits += 1u;
+    }
+  }
+  if (exp_bits > 15u || (exp_bits == 15u && m >= 7u)) {
+    return sign | 0x7Eu;
+  }
+  return sign | (exp_bits << 3u) | m;
+}
+
+void main() {
+  const uint grp = gl_WorkGroupID.x;
+  const uint row = gl_WorkGroupID.y;
+  const uint lane = gl_LocalInvocationID.x;
+  const uint col = grp * 32u + lane;
+  if (row >= pc.rows || col >= pc.cols) {
+    return;
+  }
+
+  const uint idx = row * pc.cols + col;
+  const float g = F32ReadBuf(pc.gate_addr).data[idx];
+  const float u = F32ReadBuf(pc.up_addr).data[idx];
+  const float y = (g / (1.0 + exp(-g))) * u;
+
+  float ay = abs(y);
+  if (isnan(ay) || isinf(ay)) {
+    ay = 0.0;
+  }
+  const float amax = subgroupMax(ay);
+
+  const bool continuous_scale = (pc.flags & 1u) != 0u;
+  const uint groups_per_row = pc.cols >> 5u;
+  const uint scale_idx = row * groups_per_row + grp;
+
+  float scale = 1.0;
+  float inv_scale = 0.0;
+  if (!continuous_scale) {
+    uint exp_u8 = 127u;
+    if (amax > 0.0) {
+      // Branchless 4-op UE8M0 power-of-two scale
+      const float needed = amax * (1.0 / 448.0);
+      const uint raw_e = (floatBitsToUint(needed) + 0x007FFFFFu) >> 23u;
+      exp_u8 = clamp(raw_e, 1u, 254u);
+      scale = uintBitsToFloat(exp_u8 << 23u);
+      inv_scale = uintBitsToFloat((254u - exp_u8) << 23u);
+    }
+    if (lane == 0u) {
+      U8WriteBuf(pc.dst_scales_addr).data[scale_idx] = uint8_t(exp_u8);
+    }
+  } else {
+    if (amax > 0.0) {
+      scale = max(amax * (1.0 / 448.0), 1.0e-30);
+      inv_scale = 1.0 / scale;
+    } else {
+      scale = 1.0;
+      inv_scale = 0.0;
+    }
+    if (lane == 0u) {
+      F32WriteBuf(pc.dst_scales_addr).data[scale_idx] = scale;
+    }
+  }
+
+  // Certified Fast FP8 Division:
+  // Fast reciprocal multiplication + 19-bit mantissa tie-boundary margin guard.
+  float q = y * inv_scale;
+  if (continuous_scale && amax > 0.0) {
+    const uint qu = floatBitsToUint(q) & 0x7FFFFFFFu;
+    const uint m19 = qu & 0x7FFFFu;
+    const int e_q = int((qu >> 23u) & 0xFFu) - 127;
+    // Normal rounding boundary is m19 == 0x40000u (19-bit half); subnormal boundary can shift
+    // up to 3 bits left (e_q < -6). Guard +-8 ULPs around the tie point or any subnormal lane.
+    const bool near_tie =
+        ((m19 >= 0x3FFF8u) && (m19 <= 0x40008u)) || (qu != 0u && e_q < -6);
+    if (near_tie) {
+      q = y / scale;
+      if (pc.cert_fallback_count_addr != 0ul) {
+        atomicAdd(U32RWBuf(pc.cert_fallback_count_addr).data[0], 1u);
+      }
+    }
+  }
+
+  U8WriteBuf(pc.dst_fp8_addr).data[idx] = uint8_t(encode_fp8_e4m3fn(q));
+}

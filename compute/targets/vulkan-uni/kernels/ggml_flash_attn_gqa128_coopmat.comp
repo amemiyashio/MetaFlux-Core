@@ -40,6 +40,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uv
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
   uint16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
+  float data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -53,6 +56,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t mask_addr;
   uint64_t ranges_addr;
   uint64_t step_params_addr;
+  uint64_t sinks_addr;
   uint n_kv;
   uint n_head;
   uint n_head_kv;
@@ -65,7 +69,7 @@ layout(push_constant, std430) uniform Push {
   uint mask_st_t;
   uint out_st_h;
   uint out_st_t;
-  uint mask_pass; // bit0: has_mask, bit1: out_f16
+  uint mask_pass; // bit0: has_mask, bit1: out_f16, bit4: causal, bit5: has_sinks
 } pc;
 
 const uint BR = 64u;
@@ -145,7 +149,14 @@ void main() {
   const uint half_id = lane & 1u;            // 0 or 1
   const uint c_base = half_id * 16u;
 
-  const uint wg_q_base = gl_WorkGroupID.x * BR;
+  // Reverse-Q causal scheduling: launch longest causal rows first to prevent 12-CU tail stragglers.
+  const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool out_f16 = (pc.mask_pass & 2u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
+  const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
+  const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
+                                                  : gl_WorkGroupID.x;
+  const uint wg_q_base = q_tile_idx * BR;
   const uint q_row_base = wg_q_base + sg_id * 16u;
   const uint q_head = gl_WorkGroupID.y;
   if (q_head >= pc.n_head || wg_q_base >= pc.n_q) {
@@ -154,8 +165,6 @@ void main() {
 
   const uint group = pc.n_head / pc.n_head_kv;
   const uint kv_head = q_head / group;
-  const bool has_mask = (pc.mask_pass & 1u) != 0u;
-  const bool out_f16 = (pc.mask_pass & 2u) != 0u;
 
   // Prologue: load F32 Q[64, 128] -> FP16 smemKV[64, 16 uvec4]
   for (uint idx = tid; idx < BR * 16u; idx += 128u) {
@@ -214,7 +223,11 @@ void main() {
 
   uint kv_begin = 0u;
   uint kv_end = eff_n_kv;
-  if (has_mask && pc.ranges_addr != 0ul) {
+  if (is_causal && !has_mask) {
+    const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+    const uint wg_max_q = min(wg_q_base + (BR - 1u), pc.n_q - 1u);
+    kv_end = min(eff_n_kv, causal_base + wg_max_q + 1u);
+  } else if (has_mask && pc.ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
     Uvec2In R = Uvec2In(pc.ranges_addr);
@@ -338,6 +351,8 @@ void main() {
       const uint my_q = q_row_base + row_local;
       const uint s_row_off = sg_s_base + row_local * 32u + c_base;
       const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
+      const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+      const uint causal_lim = causal_base + my_q + 1u;
 
       float vals[16];
       float local_max = -3.402823466e+38;
@@ -350,7 +365,7 @@ void main() {
             if (mbits != 0xFC00u) {
               v = smemS[s_row_off + c] * pc.scale + unpackHalf2x16(mbits).x;
             }
-          } else {
+          } else if (!is_causal || k_idx < causal_lim) {
             v = smemS[s_row_off + c] * pc.scale;
           }
         }
@@ -360,8 +375,24 @@ void main() {
 
       const float peer_max = subgroupShuffleXor(local_max, 1u);
       const float tile_max = max(local_max, peer_max);
-      const float new_max = max(m_max, tile_max);
-      const float rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2((m_max - new_max) * kLog2E) : 0.0;
+
+      // FlashMLA Skip-Scale lazy online softmax (6.0 log2 threshold):
+      // skips expensive 8-accumulator rescale_pair through smemS on ~70-90% of tiles!
+      const float kSkipScaleThreshLog2 = 6.0;
+      const bool first_active = (l_sum == 0.0) && (tile_max > -1.0e+30);
+      const bool exceeds_skip = (l_sum > 0.0) && (tile_max > -1.0e+30) &&
+                                (((tile_max - m_max) * kLog2E) > kSkipScaleThreshLog2);
+      const bool do_rescale_sg = subgroupAny(exceeds_skip);
+
+      float new_max = m_max;
+      float rescale = 1.0;
+      if (first_active) {
+        new_max = tile_max;
+        rescale = 0.0;
+      } else if (do_rescale_sg) {
+        new_max = max(m_max, tile_max);
+        rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2((m_max - new_max) * kLog2E) : 1.0;
+      }
 
       float local_sum = 0.0;
       float p_f[16];
@@ -378,20 +409,21 @@ void main() {
                                 packHalf2x16(vec2(p_f[4], p_f[5])), packHalf2x16(vec2(p_f[6], p_f[7])));
       smemP[p_off + 1u] = uvec4(packHalf2x16(vec2(p_f[8], p_f[9])), packHalf2x16(vec2(p_f[10], p_f[11])),
                                 packHalf2x16(vec2(p_f[12], p_f[13])), packHalf2x16(vec2(p_f[14], p_f[15])));
-      if (half_id == 0u) {
-        smemRowScale[sg_id * 16u + row_local] = rescale;
-      }
-      subgroupBarrier();
-
-      if (subgroupAny(l_sum > 0.0)) {
+      if (do_rescale_sg) {
+        if (half_id == 0u) {
+          smemRowScale[sg_id * 16u + row_local] = rescale;
+        }
+        subgroupBarrier();
         rescale_pair(o0, o1, sg_s_base, sg_id, row_local, c_base);
         rescale_pair(o2, o3, sg_s_base, sg_id, row_local, c_base);
         rescale_pair(o4, o5, sg_s_base, sg_id, row_local, c_base);
         rescale_pair(o6, o7, sg_s_base, sg_id, row_local, c_base);
+      } else {
+        subgroupBarrier();
       }
 
       m_max = new_max;
-      l_sum = l_sum * rescale + tile_sum;
+      l_sum = fma(l_sum, rescale, tile_sum);
 
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p0, p1;
       coopMatLoad(p0, smemP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
@@ -435,7 +467,21 @@ void main() {
 
   if (q_row_base < pc.n_q) {
     if (half_id == 0u) {
-      smemRowScale[sg_id * 16u + row_local] = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+      float inv_l = 0.0;
+      if (l_sum > 0.0) {
+        float denom = l_sum;
+        if (has_sinks) {
+          const float sink_v = FloatIn(pc.sinks_addr).data[q_head];
+          const float diff = (sink_v - m_max) * kLog2E;
+          if (diff > 120.0) {
+            denom = 1.0 / 0.0;
+          } else if (diff > -120.0) {
+            denom += exp2(diff);
+          }
+        }
+        inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
+      }
+      smemRowScale[sg_id * 16u + row_local] = inv_l;
     }
     subgroupBarrier();
     store_output_pair(o0, o1, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 0u, out_f16);

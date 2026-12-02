@@ -176,7 +176,12 @@ bool VkLoader::load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice de
       load_dev(gdpa, device, "vkCmdDispatch", out.cmd_dispatch) &&
       load_dev(gdpa, device, "vkCmdCopyBuffer", out.cmd_copy_buffer) &&
       load_dev(gdpa, device, "vkCmdFillBuffer", out.cmd_fill_buffer) &&
-      load_dev(gdpa, device, "vkCmdPipelineBarrier2", out.cmd_pipeline_barrier2);
+      load_dev(gdpa, device, "vkCmdPipelineBarrier2", out.cmd_pipeline_barrier2) &&
+      load_dev(gdpa, device, "vkCreateQueryPool", out.create_query_pool) &&
+      load_dev(gdpa, device, "vkDestroyQueryPool", out.destroy_query_pool) &&
+      load_dev(gdpa, device, "vkCmdResetQueryPool", out.cmd_reset_query_pool) &&
+      load_dev(gdpa, device, "vkCmdWriteTimestamp2", out.cmd_write_timestamp2) &&
+      load_dev(gdpa, device, "vkGetQueryPoolResults", out.get_query_pool_results);
 
   if (ok && has_push_descriptor) {
     (void)load_dev(gdpa, device, "vkCmdPushDescriptorSetKHR", out.cmd_push_descriptor_set_khr);

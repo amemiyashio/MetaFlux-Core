@@ -286,9 +286,12 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     std::memcpy(info.pipeline_cache_uuid.data(), p.pipelineCacheUUID, VK_UUID_SIZE);
     info.compute_family_index = chosen_compute;
     info.compute_queue_count = qfs[chosen_compute].queueCount;
+    info.timestamp_period = p.limits.timestampPeriod;
+    info.compute_timestamp_valid_bits = qfs[chosen_compute].timestampValidBits;
     if (transfer_idx != UINT32_MAX) {
       info.transfer_family_index = transfer_idx;
       info.transfer_queue_count = qfs[transfer_idx].queueCount;
+      info.transfer_timestamp_valid_bits = qfs[transfer_idx].timestampValidBits;
     }
     info.non_coherent_atom_size = std::max<VkDeviceSize>(p.limits.nonCoherentAtomSize, 1U);
     info.min_storage_buffer_offset_alignment =
@@ -399,6 +402,9 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     caps.rebar_direct_bytes = rebar_bytes;
 
     std::uint64_t cap_flags = MF_VULKAN_UNI_CAP_SHADER_BDA;
+    if (info.timestamp_period > 0.0F && info.compute_timestamp_valid_bits > 0U) {
+      cap_flags |= MF_VULKAN_UNI_CAP_TIMESTAMPS;
+    }
     if (async_compute_idx != UINT32_MAX) {
       cap_flags |= MF_VULKAN_UNI_CAP_ASYNC_COMPUTE;
     }

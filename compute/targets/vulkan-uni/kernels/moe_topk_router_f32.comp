@@ -1,0 +1,164 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Complete MoE Top-K Router (Softmax / DeepSeek-V3 Sigmoid + Aux-Loss-Free Correction Bias):
+//   - Supports num_experts <= 256 (1 workgroup per token, local_size_x = 256).
+//   - flags bit 0: 0 = Softmax routing, 1 = Sigmoid routing (DeepSeek-V3).
+//   - flags bit 1: 1 = Renormalize top-k weights so sum(w) == 1 before routed_scaling_factor.
+//   - Optional correction_bias_addr[num_experts]: added to selection scores ONLY (not output weights),
+//     matching DeepSeek-V3 auxiliary-loss-free load balancing.
+//   - Deterministic tie-breaking: strictly lowest expert ID wins on equal score.
+//   - Optional expert_counts_addr[num_experts]: atomically accumulates routed counts per expert.
+// Grid: (num_tokens, 1, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32WriteBuf {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32RWBuf {
+  uint data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t logits_addr;
+  uint64_t correction_bias_addr; // optional (0 = none)
+  uint64_t topk_ids_addr;        // I32[num_tokens, top_k]
+  uint64_t topk_weights_addr;    // F32[num_tokens, top_k]
+  uint64_t expert_counts_addr;   // optional U32[num_experts] (must be zero-initialized by caller)
+  uint num_tokens;
+  uint num_experts;
+  uint top_k;
+  uint flags;
+  float routed_scaling_factor;
+  uint pad0;
+} pc;
+
+shared float s_prob[256];
+shared float s_sel[256];
+shared float s_sg[16];
+shared float s_best_val[16];
+shared uint s_best_idx[16];
+shared float s_weight_sum;
+
+void main() {
+  const uint tok = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  if (tok >= pc.num_tokens || pc.num_experts == 0u || pc.num_experts > 256u || pc.top_k == 0u) {
+    return;
+  }
+
+  const uint k_eff = min(pc.top_k, pc.num_experts);
+  const bool use_sigmoid = (pc.flags & 1u) != 0u;
+  const bool renorm = (pc.flags & 2u) != 0u;
+
+  float logit = -3.402823466e+38;
+  if (tid < pc.num_experts) {
+    logit = F32ReadBuf(pc.logits_addr).data[tok * pc.num_experts + tid];
+    if (isnan(logit)) {
+      logit = -3.402823466e+38;
+    }
+  }
+
+  float prob = 0.0;
+  if (use_sigmoid) {
+    if (tid < pc.num_experts) {
+      prob = 1.0 / (1.0 + exp(-clamp(logit, -80.0, 80.0)));
+    }
+  } else {
+    // Numerically stable softmax across active experts
+    const float sg_max = subgroupMax(logit);
+    if (subgroupElect()) {
+      s_sg[gl_SubgroupID] = sg_max;
+    }
+    barrier();
+    float row_max = -3.402823466e+38;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+      row_max = max(row_max, s_sg[s]);
+    }
+    const float ex = (tid < pc.num_experts) ? exp(logit - row_max) : 0.0;
+    const float sg_sum = subgroupAdd(ex);
+    if (subgroupElect()) {
+      s_sg[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    float denom = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+      denom += s_sg[s];
+    }
+    prob = (tid < pc.num_experts && denom > 0.0) ? (ex / denom) : 0.0;
+  }
+
+  float sel_score = -3.402823466e+38;
+  if (tid < pc.num_experts) {
+    sel_score = prob;
+    if (pc.correction_bias_addr != 0ul) {
+      sel_score += F32ReadBuf(pc.correction_bias_addr).data[tid];
+    }
+  }
+  s_prob[tid] = prob;
+  s_sel[tid] = sel_score;
+  if (tid == 0u) {
+    s_weight_sum = 0.0;
+  }
+  barrier();
+
+  I32WriteBuf OutIds = I32WriteBuf(pc.topk_ids_addr);
+  F32WriteBuf OutW = F32WriteBuf(pc.topk_weights_addr);
+
+  // Iterative exact Top-K extraction with deterministic lowest-ID tie breaking.
+  for (uint slot = 0u; slot < k_eff; ++slot) {
+    const float my_v = s_sel[tid];
+    // Find max in subgroup
+    const float sg_max = subgroupMax(my_v);
+    const bool is_cand = (my_v == sg_max) && (tid < pc.num_experts);
+    const uint cand_idx = is_cand ? tid : 0xFFFFFFFFu;
+    const uint sg_best_idx = subgroupMin(cand_idx);
+    if (subgroupElect()) {
+      s_best_val[gl_SubgroupID] = sg_max;
+      s_best_idx[gl_SubgroupID] = sg_best_idx;
+    }
+    barrier();
+
+    if (tid == 0u) {
+      float best_v = -3.402823466e+38;
+      uint best_i = 0u;
+      for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        const float sv = s_best_val[s];
+        const uint si = s_best_idx[s];
+        if (si < pc.num_experts && (sv > best_v || (sv == best_v && si < best_i))) {
+          best_v = sv;
+          best_i = si;
+        }
+      }
+      const float chosen_w = s_prob[best_i];
+      OutIds.data[tok * pc.top_k + slot] = int(best_i);
+      OutW.data[tok * pc.top_k + slot] = chosen_w;
+      s_weight_sum += chosen_w;
+      s_sel[best_i] = -3.402823466e+38; // mask out for subsequent slots
+      if (pc.expert_counts_addr != 0ul) {
+        atomicAdd(U32RWBuf(pc.expert_counts_addr).data[best_i], 1u);
+      }
+    }
+    barrier();
+  }
+
+  // Final weight renormalization + routed_scaling_factor
+  if (tid < k_eff) {
+    float w = F32ReadBuf(pc.topk_weights_addr).data[tok * pc.top_k + tid];
+    if (renorm) {
+      const float denom = max(s_weight_sum, 1.0e-20);
+      w = w / denom;
+    }
+    OutW.data[tok * pc.top_k + tid] = w * pc.routed_scaling_factor;
+  }
+}

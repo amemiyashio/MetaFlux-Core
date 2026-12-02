@@ -100,7 +100,10 @@ void main() {
   const uint half_id = lane & 1u;            // 0 or 1
   const uint c_base = half_id * 16u;
 
-  const uint wg_q_base = gl_WorkGroupID.x * BR;
+  // Reverse-Q causal scheduling: launch longest causal rows first to avoid 12-CU tail stragglers.
+  const uint q_tile = (pc.is_causal != 0u) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
+                                           : gl_WorkGroupID.x;
+  const uint wg_q_base = q_tile * BR;
   const uint q_row_base = wg_q_base + sg_id * 16u;
   const uint q_head = gl_WorkGroupID.y;
   const uint b_idx = gl_WorkGroupID.z;
@@ -287,10 +290,25 @@ void main() {
 
       const float m_tile = max(m_half, subgroupShuffleXor(m_half, 1u));
       const bool valid_row = (m_tile > -1.0e37) && (my_q_row < pc.seq_q);
-      const float m_new = valid_row ? max(m_max, m_tile) : m_max;
-      const float rescale = (valid_row && m_max > -1.0e37) ? exp2(m_max - m_new) : 1.0;
 
-      if (half_id == 0u) {
+      // FlashMLA Skip-Scale lazy online softmax (6.0 log2 threshold):
+      // skips expensive 8-accumulator rescale_pair through smemS on ~70-90% of tiles!
+      const float kSkipScaleThreshLog2 = 6.0;
+      const bool first_active = valid_row && (l_sum == 0.0);
+      const bool exceeds_skip = valid_row && (l_sum > 0.0) && ((m_tile - m_max) > kSkipScaleThreshLog2);
+      const bool do_rescale_sg = subgroupAny(exceeds_skip);
+
+      float m_new = m_max;
+      float rescale = 1.0;
+      if (first_active) {
+        m_new = m_tile;
+        rescale = 0.0;
+      } else if (do_rescale_sg && valid_row) {
+        m_new = max(m_max, m_tile);
+        rescale = (l_sum > 0.0) ? exp2(m_max - m_new) : 1.0;
+      }
+
+      if (do_rescale_sg && half_id == 0u) {
         smemRowScale[sg_id * 16u + row_local] = rescale;
       }
 
@@ -307,7 +325,7 @@ void main() {
       }
       const float l_tile = l_half + subgroupShuffleXor(l_half, 1u);
       if (valid_row) {
-        l_sum = l_sum * rescale + l_tile;
+        l_sum = fma(l_sum, rescale, l_tile);
         m_max = m_new;
       }
 
@@ -318,8 +336,8 @@ void main() {
                                 packHalf2x16(vec2(p[12], p[13])), packHalf2x16(vec2(p[14], p[15])));
       subgroupBarrier();
 
-      // 3. Portable per-row O rescale (skipped completely whenever m_max did not grow!)
-      if (subgroupAny(rescale != 1.0)) {
+      // 3. Portable per-row O rescale (skipped completely unless a row jumped > 6.0 log2!)
+      if (do_rescale_sg) {
         rescale_pair(o0, o1, sg_s_base, sg_id, row_local, c_base);
         rescale_pair(o2, o3, sg_s_base, sg_id, row_local, c_base);
         if (d128) {

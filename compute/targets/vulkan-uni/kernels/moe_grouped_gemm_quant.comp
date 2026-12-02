@@ -1,0 +1,286 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Balanced Fractional-M Quantized MoE Grouped Wave32 CoopMat GEMM:
+//   SPEC_FORMAT == 0u : FP8 E4M3FN bytes B_experts[E, N, K] + FP16 group-32 scales [E, N, K/32]
+//   SPEC_FORMAT == 1u : MXFP4 E2M1 nibbles B_experts[E, N, K/2] + UE8M0 uint8 scales [E, N, K/32]
+//   Balanced Fractional M-Splitting (DeepGEMM):
+//     If task_table_addr != 0: gl_WorkGroupID.y indexes a pre-built flat list of active
+//       (expert_id, m_tile_start) uvec2 descriptors -> zero wasted idle workgroups on empty
+//       experts and perfectly balanced CU utilization across skewed expert token counts!
+//     Else: direct 3D grid (div_ceil(N, 64), max_m_tiles, num_experts) with 1-cycle empty early-exit.
+//   Empty-expert safe scale floor: clamps tiny/zero scales safely without NaN/Inf poisoning.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_FORMAT = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t a_addr;
+  uint64_t b_experts_addr;
+  uint64_t b_scales_addr;
+  uint64_t out_addr;
+  uint64_t expert_offsets_addr;
+  uint64_t token_indices_addr;
+  uint64_t token_weights_addr; // optional (0 = unit weights)
+  uint64_t task_table_addr;    // optional uvec2(expert_id, tile_m) for balanced M-splitting
+  uint num_experts;
+  uint num_tasks;
+  uint N;
+  uint K;
+} pc;
+
+const uint BM = 32u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint SA_STRIDE = 9u;
+const uint SB_STRIDE = 9u;
+
+shared uvec2 smemA[BM * SA_STRIDE];
+shared uvec2 smemB[BN * SB_STRIDE];
+shared uint smemTokIdx[BM];
+shared float smemTokW[BM];
+shared float smemOut[4u * 256u];
+
+float decode_fp8_e4m3fn(uint b) {
+  const float sign = ((b & 0x80u) != 0u) ? -1.0 : 1.0;
+  const uint exp = (b >> 3u) & 0x0Fu;
+  const uint mant = b & 0x07u;
+  if (exp == 0u) {
+    return sign * float(mant) * (1.0 / 512.0);
+  }
+  if (exp == 15u && mant == 7u) {
+    return 0.0;
+  }
+  return sign * (1.0 + float(mant) * 0.125) * exp2(float(int(exp) - 7));
+}
+
+float decode_fp4_e2m1(uint nibble) {
+  const float sign = ((nibble & 8u) != 0u) ? -1.0 : 1.0;
+  const uint c = nibble & 7u;
+  if (c == 0u) return 0.0;
+  if (c == 1u) return sign * 0.5;
+  if (c == 2u) return sign * 1.0;
+  if (c == 3u) return sign * 1.5;
+  if (c == 4u) return sign * 2.0;
+  if (c == 5u) return sign * 3.0;
+  if (c == 6u) return sign * 4.0;
+  return sign * 6.0;
+}
+
+float decode_ue8m0_safe(uint b) {
+  if (b == 0u || b == 255u) {
+    return 0.0;
+  }
+  return uintBitsToFloat(b << 23u);
+}
+
+void store_expert_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
+                       F32WriteBuf Out, uint sg_id, uint lane, uint row_start, uint tile_m,
+                       uint m_e, uint sg_row, uint gc_base) {
+  const uint base = sg_id * 256u;
+  coopMatStore(mat, smemOut, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint idx = lane; idx < 256u; idx += 32u) {
+    const uint r = idx >> 4u;
+    const uint c = idx & 15u;
+    const uint local_m = tile_m + sg_row + r;
+    const uint gc = gc_base + c;
+    if (local_m < m_e && gc < pc.N) {
+      const float w = smemTokW[sg_row + r];
+      Out.data[(row_start + local_m) * pc.N + gc] = smemOut[base + idx] * w;
+    }
+  }
+  subgroupBarrier();
+}
+
+void main() {
+  uint e = gl_WorkGroupID.z;
+  uint tile_m = gl_WorkGroupID.y * BM;
+  if (pc.task_table_addr != 0ul) {
+    const uint task_id = gl_WorkGroupID.y;
+    if (task_id >= pc.num_tasks) {
+      return;
+    }
+    const uvec2 desc = Uvec2Buf(pc.task_table_addr).data[task_id];
+    e = desc.x;
+    tile_m = desc.y;
+  }
+
+  const uint tile_col = gl_WorkGroupID.x * BN;
+  if (e >= pc.num_experts || tile_col >= pc.N) {
+    return;
+  }
+
+  U32Buf Offsets = U32Buf(pc.expert_offsets_addr);
+  const uint row_start = Offsets.data[e];
+  const uint row_end = Offsets.data[e + 1u];
+  if (row_end <= row_start) {
+    return;
+  }
+  const uint m_e = row_end - row_start;
+  if (tile_m >= m_e) {
+    return;
+  }
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg_id = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg_row = (sg_id >> 1u) * 16u;
+  const uint sg_col = (sg_id & 1u) * 32u;
+
+  U32Buf TokIdx = U32Buf(pc.token_indices_addr);
+  if (tid < BM) {
+    const uint local_m = tile_m + tid;
+    if (local_m < m_e) {
+      const uint p = row_start + local_m;
+      smemTokIdx[tid] = TokIdx.data[p];
+      if (pc.token_weights_addr != 0ul) {
+        smemTokW[tid] = F32ReadBuf(pc.token_weights_addr).data[p];
+      } else {
+        smemTokW[tid] = 1.0;
+      }
+    } else {
+      smemTokIdx[tid] = 0u;
+      smemTokW[tid] = 0.0;
+    }
+  }
+  barrier();
+
+  F16Buf A = F16Buf(pc.a_addr);
+  U8Buf Bq = U8Buf(pc.b_experts_addr);
+  F32WriteBuf Out = F32WriteBuf(pc.out_addr);
+
+  const uint groups_per_row = (pc.K + 31u) >> 5u;
+  const uint expert_scale_base = e * pc.N * groups_per_row;
+  const uint expert_b_stride = (SPEC_FORMAT == 0u) ? (pc.N * pc.K) : (pc.N * (pc.K >> 1u));
+  const uint expert_b_base = e * expert_b_stride;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  for (uint k_base = 0u; k_base < pc.K; k_base += BK) {
+    const uint g_idx = k_base >> 5u;
+
+    // 1. Gather A[token_indices[r], k_base..+31] -> smemA[32, 32]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      const uint idx = tid + pass * 128u;
+      const uint r = idx >> 3u;
+      const uint kv = idx & 7u;
+      const uint local_m = tile_m + r;
+      const uint k_off = k_base + (kv << 2u);
+      if (local_m < m_e) {
+        const uint src_row = smemTokIdx[r];
+        const uint a_base = src_row * pc.K + k_off;
+        f16vec4 v = f16vec4(0.0hf);
+        if (k_off + 3u < pc.K) {
+          v = f16vec4(A.data[a_base + 0u], A.data[a_base + 1u],
+                      A.data[a_base + 2u], A.data[a_base + 3u]);
+        } else {
+          if (k_off + 0u < pc.K) v.x = A.data[a_base + 0u];
+          if (k_off + 1u < pc.K) v.y = A.data[a_base + 1u];
+          if (k_off + 2u < pc.K) v.z = A.data[a_base + 2u];
+        }
+        const u16vec4 h = float16BitsToUint16(v);
+        smemA[r * SA_STRIDE + kv] = uvec2(pack32(h.xy), pack32(h.zw));
+      } else {
+        smemA[r * SA_STRIDE + kv] = uvec2(0u);
+      }
+    }
+
+    // 2. Dequantize B_experts[e, tile_col + c, k_base..+31] -> smemB[64, 32]
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      const uint idx = tid + pass * 128u;
+      const uint c = idx >> 3u;
+      const uint kv = idx & 7u;
+      const uint gc = tile_col + c;
+      const uint k_off = k_base + (kv << 2u);
+      if (gc < pc.N) {
+        float sc = 0.0;
+        if (SPEC_FORMAT == 0u) {
+          sc = float(F16Buf(pc.b_scales_addr).data[expert_scale_base + gc * groups_per_row + g_idx]);
+          if (isnan(sc) || isinf(sc)) sc = 0.0;
+        } else {
+          sc = decode_ue8m0_safe(
+              uint(U8Buf(pc.b_scales_addr).data[expert_scale_base + gc * groups_per_row + g_idx]));
+        }
+
+        vec4 dv = vec4(0.0);
+        if (SPEC_FORMAT == 0u) {
+          const uint b_base = expert_b_base + gc * pc.K + k_off;
+          if (k_off + 0u < pc.K) dv.x = decode_fp8_e4m3fn(uint(Bq.data[b_base + 0u])) * sc;
+          if (k_off + 1u < pc.K) dv.y = decode_fp8_e4m3fn(uint(Bq.data[b_base + 1u])) * sc;
+          if (k_off + 2u < pc.K) dv.z = decode_fp8_e4m3fn(uint(Bq.data[b_base + 2u])) * sc;
+          if (k_off + 3u < pc.K) dv.w = decode_fp8_e4m3fn(uint(Bq.data[b_base + 3u])) * sc;
+        } else {
+          const uint b_base = expert_b_base + gc * (pc.K >> 1u) + (k_off >> 1u);
+          if (k_off + 1u < pc.K) {
+            const uint p0 = uint(Bq.data[b_base + 0u]);
+            dv.x = decode_fp4_e2m1(p0 & 0xFu) * sc;
+            dv.y = decode_fp4_e2m1((p0 >> 4u) & 0xFu) * sc;
+          }
+          if (k_off + 3u < pc.K) {
+            const uint p1 = uint(Bq.data[b_base + 1u]);
+            dv.z = decode_fp4_e2m1(p1 & 0xFu) * sc;
+            dv.w = decode_fp4_e2m1((p1 >> 4u) & 0xFu) * sc;
+          }
+        }
+        const u16vec4 h = float16BitsToUint16(f16vec4(dv));
+        smemB[c * SB_STRIDE + kv] = uvec2(pack32(h.xy), pack32(h.zw));
+      } else {
+        smemB[c * SB_STRIDE + kv] = uvec2(0u);
+      }
+    }
+
+    barrier();
+
+    for (uint kv = 0u; kv < 8u; kv += 4u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a_mat;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_mat0, b_mat1;
+      coopMatLoad(a_mat, smemA, sg_row * SA_STRIDE + kv, SA_STRIDE,
+                  gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b_mat0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(b_mat1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      acc0 = coopMatMulAdd(a_mat, b_mat0, acc0);
+      acc1 = coopMatMulAdd(a_mat, b_mat1, acc1);
+    }
+
+    barrier();
+  }
+
+  store_expert_tile(acc0, Out, sg_id, lane, row_start, tile_m, m_e, sg_row, tile_col + sg_col + 0u);
+  store_expert_tile(acc1, Out, sg_id, lane, row_start, tile_m, m_e, sg_row,
+                    tile_col + sg_col + 16u);
+}

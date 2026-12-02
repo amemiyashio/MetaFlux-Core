@@ -119,16 +119,39 @@ struct metaflux_adaptive_draft {
     // P1.3 DeepInfer MTPVarlen dynamic draft length state & runtime estimators.
     metaflux_sampler_runtime_estimator sampler_est{};
     metaflux_forward_runtime_estimator forward_est{};
+    bool varlen_enabled = false;
     double acceptance_ema = 0.7;
     int max_draft_tokens = 8;
     int current_draft_tokens = 4;
+    std::int64_t last_draft_us = 0;
+    int last_draft_proposed = 0;
 
-    void start() { state = phase::baseline; }
+    void start(int slot_max_draft = 8, bool enable_varlen = false) {
+        state = phase::baseline;
+        varlen_enabled = enable_varlen;
+        if (slot_max_draft > 0) {
+            max_draft_tokens = slot_max_draft;
+            current_draft_tokens = std::min(current_draft_tokens, slot_max_draft);
+            if (current_draft_tokens <= 0) {
+                current_draft_tokens = std::min(4, slot_max_draft);
+            }
+        }
+    }
     bool active() const { return state != phase::fixed; }
     bool needs_catchup() const { return state == phase::catchup; }
     bool propose() const { return state == phase::fixed || state == phase::draft; }
     bool mirror() const { return propose(); }
     bool measuring() const { return state == phase::baseline || state == phase::draft; }
+
+    int draft_budget(int slot_max) const {
+        if (!propose() || slot_max <= 0) {
+            return 0;
+        }
+        if (state == phase::draft && varlen_enabled) {
+            return std::clamp(current_draft_tokens, 0, slot_max);
+        }
+        return slot_max;
+    }
 
     const char * state_name() const {
         switch (state) {
@@ -227,6 +250,25 @@ struct metaflux_adaptive_draft {
             acceptance_ema = 0.75 * acceptance_ema + 0.25 * step_alpha;
         }
         current_draft_tokens = recommended_draft_tokens(acceptance_ema, draft_step_us);
+    }
+
+    // Unified server-context observation hook: updates phase accounting and, when varlen
+    // is enabled, feeds forward/draft timing into MTPVarlen to adapt current_draft_tokens.
+    void observe_step(int proposed_draft, int committed, std::int64_t ended_us,
+                      double sampler_us = 0.0) {
+        const auto total_us = ended_us - started_us;
+        const bool was_draft = (state == phase::draft);
+        observe(committed, ended_us);
+        if (was_draft && varlen_enabled && total_us > 0) {
+            const double dft_us = (last_draft_us > 0) ? double(last_draft_us) : 0.0;
+            const double fwd_us = std::max(1.0, double(total_us) - dft_us - sampler_us);
+            const double per_dft = (proposed_draft > 0 && dft_us > 0.0)
+                                       ? (dft_us / double(proposed_draft))
+                                       : 0.0;
+            observe_varlen(proposed_draft, committed, fwd_us, sampler_us, per_dft);
+        }
+        last_draft_us = 0;
+        last_draft_proposed = 0;
     }
 
 private:

@@ -1,13 +1,15 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Unified single-pass register-cached RMSNorm / Residual+RMSNorm with optional gamma & F16 output.
+// Unified single-pass register-cached Compensated Double-FP32 RMSNorm / Residual+RMSNorm
+// with optional gamma & F16 output (Dekker TwoProd + Knuth TwoSum + compensated Newton rstd).
 // flags bit 0: has_residual (res_out = x + res_in, norm operates on res_out)
 // flags bit 1: out_f16 (y points to uint16_t FP16 buffer instead of float32)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -38,7 +40,63 @@ layout(push_constant, std430) uniform Push {
   uint pad;
 } pc;
 
-shared float s_wave[8];
+shared float s_wave_hi[8];
+shared float s_wave_lo[8];
+
+vec2 two_sum(float a, float b) {
+  precise float s = a + b;
+  precise float v = s - a;
+  precise float e = (a - (s - v)) + (b - v);
+  return vec2(s, e);
+}
+
+vec2 dd_add(vec2 a, vec2 b) {
+  vec2 s = two_sum(a.x, b.x);
+  precise float lo = s.y + a.y + b.y;
+  return two_sum(s.x, lo);
+}
+
+vec2 dd_add_sq(vec2 acc, float x) {
+  precise float p_hi = x * x;
+  precise float p_lo = fma(x, x, -p_hi);
+  return dd_add(acc, vec2(p_hi, p_lo));
+}
+
+vec2 dd_add_sq4(vec2 acc, vec4 v) {
+  acc = dd_add_sq(acc, v.x);
+  acc = dd_add_sq(acc, v.y);
+  acc = dd_add_sq(acc, v.z);
+  acc = dd_add_sq(acc, v.w);
+  return acc;
+}
+
+vec2 subgroup_dd_add(vec2 v) {
+  for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
+    const float o_hi = subgroupShuffleXor(v.x, mask);
+    const float o_lo = subgroupShuffleXor(v.y, mask);
+    v = dd_add(v, vec2(o_hi, o_lo));
+  }
+  return v;
+}
+
+float compensated_inv_rms(vec2 total_ss, uint hidden, float eps) {
+  const float inv_n = 1.0 / float(hidden);
+  const float n_f = float(hidden);
+  precise float mean_hi = total_ss.x * inv_n;
+  precise float prod_hi = mean_hi * n_f;
+  precise float prod_lo = fma(mean_hi, n_f, -prod_hi);
+  precise float rem = (total_ss.x - prod_hi) + (total_ss.y - prod_lo);
+  vec2 mean_dd = two_sum(mean_hi, rem * inv_n);
+  vec2 m = dd_add(mean_dd, vec2(eps, 0.0));
+
+  float r = inversesqrt(m.x);
+  precise float r2_hi = r * r;
+  precise float r2_lo = fma(r, r, -r2_hi);
+  precise float mr2_hi = m.x * r2_hi;
+  precise float mr2_lo = fma(m.x, r2_hi, -mr2_hi) + m.x * r2_lo + m.y * r2_hi;
+  precise float err = (1.0 - mr2_hi) - mr2_lo;
+  return fma(0.5 * r, err, r);
+}
 
 void main() {
   const uint row = gl_WorkGroupID.x;
@@ -64,7 +122,7 @@ void main() {
   const uint hidden4 = pc.hidden >> 2u;
   const bool cached_ok = vec4_ok && (hidden4 <= 1024u);
 
-  float ssq = 0.0;
+  vec2 ssq = vec2(0.0);
   vec4 cache[4];
 
   if (cached_ok) {
@@ -78,7 +136,7 @@ void main() {
           const vec4 v = vx.data[i] + vr.data[i];
           vh.data[i] = v;
           cache[k] = v;
-          ssq += dot(v, v);
+          ssq = dd_add_sq4(ssq, v);
         }
       }
     } else {
@@ -87,7 +145,7 @@ void main() {
         if (i < hidden4) {
           const vec4 v = vx.data[i];
           cache[k] = v;
-          ssq += dot(v, v);
+          ssq = dd_add_sq4(ssq, v);
         }
       }
     }
@@ -99,12 +157,12 @@ void main() {
       for (uint i = tid; i < hidden4; i += 256u) {
         const vec4 v = vx.data[i] + vr.data[i];
         vh.data[i] = v;
-        ssq += dot(v, v);
+        ssq = dd_add_sq4(ssq, v);
       }
     } else {
       for (uint i = tid; i < hidden4; i += 256u) {
         const vec4 v = vx.data[i];
-        ssq += dot(v, v);
+        ssq = dd_add_sq4(ssq, v);
       }
     }
   } else {
@@ -115,32 +173,33 @@ void main() {
       for (uint i = tid; i < pc.hidden; i += 256u) {
         const float v = fx.data[i] + fr.data[i];
         fh.data[i] = v;
-        ssq = fma(v, v, ssq);
+        ssq = dd_add_sq(ssq, v);
       }
     } else {
       for (uint i = tid; i < pc.hidden; i += 256u) {
         const float v = fx.data[i];
-        ssq = fma(v, v, ssq);
+        ssq = dd_add_sq(ssq, v);
       }
     }
   }
 
-  const float sg_sum = subgroupAdd(ssq);
+  const vec2 sg_sum = subgroup_dd_add(ssq);
   if (subgroupElect()) {
-    s_wave[gl_SubgroupID] = sg_sum;
+    s_wave_hi[gl_SubgroupID] = sg_sum.x;
+    s_wave_lo[gl_SubgroupID] = sg_sum.y;
   }
   barrier();
 
   if (tid == 0u) {
-    float total = 0.0;
+    vec2 total = vec2(0.0);
     for (uint w = 0u; w < gl_NumSubgroups; ++w) {
-      total += s_wave[w];
+      total = dd_add(total, vec2(s_wave_hi[w], s_wave_lo[w]));
     }
-    s_wave[0] = inversesqrt(total / float(pc.hidden) + pc.eps);
+    s_wave_hi[0] = compensated_inv_rms(total, pc.hidden, pc.eps);
   }
   barrier();
 
-  const float scale = s_wave[0];
+  const float scale = s_wave_hi[0];
   if (cached_ok) {
     for (uint k = 0u; k < 4u; ++k) {
       const uint i = tid + k * 256u;

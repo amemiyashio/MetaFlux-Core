@@ -182,3 +182,15 @@ set_tests_properties(
   metaflux.unit.runtime-shm-topology
   PROPERTIES LABELS "unit;runtime" TIMEOUT 60
 )
+
+add_executable(metaflux_runtime_route_c_test route_c_runtime_test.cpp)
+target_link_libraries(
+  metaflux_runtime_route_c_test
+  PRIVATE MetaFlux::RuntimeCore Threads::Threads
+)
+metaflux_configure_target(metaflux_runtime_route_c_test CXX)
+add_test(NAME metaflux.unit.runtime-route-c COMMAND metaflux_runtime_route_c_test)
+set_tests_properties(
+  metaflux.unit.runtime-route-c
+  PROPERTIES LABELS "unit;runtime" TIMEOUT 60
+)

@@ -90,6 +90,53 @@ static void metaflux_dev_props(ggml_backend_dev_t dev, struct ggml_backend_dev_p
 
 static ggml_backend_t metaflux_backend_create(ggml_backend_dev_t dev, const char * params);
 
+/* DeepGEMM disable_fallback.py-inspired hard runtime gate:
+ *   METAFLUX_DISABLE_FALLBACK=1     -> fail/abort on silent CPU or UniGraph fallback
+ *   METAFLUX_DISABLE_FALLBACK=abort -> abort immediately on any blocked fallback
+ *   METAFLUX_FALLBACK_ALLOW=a,b     -> comma/substring allowlist for tensor names */
+static int metaflux_disable_fallback_mode(void) {
+    const char * value = getenv("METAFLUX_DISABLE_FALLBACK");
+    if (value == NULL || value[0] == '\0' || strcmp(value, "0") == 0) {
+        return 0;
+    }
+    if (strcmp(value, "abort") == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+static bool metaflux_fallback_name_allowed(const struct ggml_tensor * op) {
+    const char * allow = getenv("METAFLUX_FALLBACK_ALLOW");
+    if (allow == NULL || allow[0] == '\0' || op == NULL) {
+        return false;
+    }
+    const char * tname = (op->name[0] != '\0') ? op->name : NULL;
+    const char * s0name = (op->src[0] != NULL && op->src[0]->name[0] != '\0') ? op->src[0]->name : NULL;
+    const char * p = allow;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ') ++p;
+        const char * start = p;
+        while (*p != '\0' && *p != ',') ++p;
+        size_t len = (size_t) (p - start);
+        while (len > 0 && start[len - 1] == ' ') --len;
+        if (len > 0 && len < 128) {
+            char pat[128];
+            memcpy(pat, start, len);
+            pat[len] = '\0';
+            if ((tname != NULL && strstr(tname, pat) != NULL) ||
+                (s0name != NULL && strstr(s0name, pat) != NULL)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool metaflux_is_guarded_compute_op(enum ggml_op op) {
+    return op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID || op == GGML_OP_FLASH_ATTN_EXT ||
+           op == GGML_OP_RMS_NORM || op == GGML_OP_ROPE || op == GGML_OP_GLU;
+}
+
 static void metaflux_trace_unclaimed(const struct ggml_tensor * op) {
     static long budget = -2;
     if (budget == -2) {
@@ -124,7 +171,7 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
         only_checked = 1;
     }
     if (only != NULL) {
-        const char * family = (op->op == GGML_OP_MUL_MAT) ? "matmul"
+        const char * family = (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) ? "matmul"
                             : (op->op == GGML_OP_RMS_NORM) ? "norm"
                             : (op->op == GGML_OP_ADD || op->op == GGML_OP_MUL) ? "ew"
                             : (op->op == GGML_OP_GLU) ? "glu"
@@ -164,6 +211,20 @@ static bool metaflux_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_t
     }
     if (!claimed) {
         metaflux_trace_unclaimed(op);
+        const int dfb = metaflux_disable_fallback_mode();
+        if (dfb > 0 && metaflux_is_guarded_compute_op(op->op) &&
+            op->src[0] != NULL && op->src[0]->buffer != NULL &&
+            ggml_backend_buffer_get_type(op->src[0]->buffer) == metaflux_buft(dev) &&
+            !metaflux_fallback_name_allowed(op)) {
+            fprintf(stderr,
+                    "[METAFLUX_DISABLE_FALLBACK] silent CPU fallback blocked for GPU-resident "
+                    "op=%d name='%s' src0='%s' type=%d ne=%lld,%lld,%lld,%lld\n",
+                    (int) op->op, op->name, op->src[0]->name, (int) op->type,
+                    (long long) op->ne[0], (long long) op->ne[1],
+                    (long long) op->ne[2], (long long) op->ne[3]);
+            fflush(stderr);
+            abort();
+        }
     }
     return claimed;
 }
@@ -376,7 +437,7 @@ static bool mf_vk_graph_signature(struct ggml_cgraph * cgraph, int n_nodes, int 
             mask_st_t_arr[n_attn] = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
             ++n_attn;
         }
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < 5; ++s) {
             const struct ggml_tensor * src = node->src[s];
             if (src == NULL) {
                 mf_hash_mix_u64(&h1, &h2, UINT64_C(0xdead0000) | (uint64_t) s);
@@ -609,6 +670,18 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
                     e->graph_handle = 0U;
                     e->uncapturable = true;
                     ++g_vk_graph_fallbacks;
+                    if (metaflux_disable_fallback_mode() > 0) {
+                        fprintf(stderr,
+                                "[METAFLUX_DISABLE_FALLBACK] UniGraph replay fallback blocked "
+                                "(slot=%d n_exec=%u n_attn=%u)\n",
+                                found, sig_n_exec, sig_n_attn);
+                        fflush(stderr);
+                        if (metaflux_disable_fallback_mode() >= 2) {
+                            abort();
+                        }
+                        mf_queue_set_graph_async(false);
+                        return GGML_STATUS_FAILED;
+                    }
                 } else if (!e->uncapturable && e->seen_count >= 1U) {
                     if (mf_vk_step_params_update(attn_n_kv, attn_mask_st, sig_n_attn) &&
                         mf_vk_graph_begin_capture((uint32_t) found)) {
@@ -1101,6 +1174,18 @@ vk_dispatch_retry:
                 capture_slot->uncapturable = true;
             }
             ++g_vk_graph_fallbacks;
+            if (metaflux_disable_fallback_mode() > 0) {
+                fprintf(stderr,
+                        "[METAFLUX_DISABLE_FALLBACK] UniGraph mid-capture fallback blocked at "
+                        "op=%d name='%s'\n",
+                        (int) node->op, node->name);
+                fflush(stderr);
+                if (metaflux_disable_fallback_mode() >= 2) {
+                    abort();
+                }
+                mf_queue_set_graph_async(false);
+                return GGML_STATUS_FAILED;
+            }
             positions = (struct prepared_input){0};
             activation = (struct prepared_input){0};
             mf_queue_begin_graph();
@@ -1113,15 +1198,19 @@ vk_dispatch_retry:
 #endif
         mf_queue_set_graph_async(false);
         (void)mf_queue_flush();
-        if (getenv("MF_BACKEND_TRACE_OPS") != NULL) {
+        if (metaflux_disable_fallback_mode() > 0 || getenv("MF_BACKEND_TRACE_OPS") != NULL) {
             fprintf(stderr,
-                    "MetaFlux backend: cannot dispatch op=%d type=%d ne=%lld,%lld,%lld,%lld "
+                    "%sMetaFlux backend: cannot dispatch op=%d type=%d ne=%lld,%lld,%lld,%lld "
                     "src0=%d src1=%d data=%p src0_data=%p\n",
+                    metaflux_disable_fallback_mode() > 0 ? "[METAFLUX_DISABLE_FALLBACK] " : "",
                     (int) node->op, (int) node->type, (long long) node->ne[0], (long long) node->ne[1],
                     (long long) node->ne[2], (long long) node->ne[3], node->src[0] ? (int) node->src[0]->type : -1,
                     node->src[1] ? (int) node->src[1]->type : -1, node->data,
                     node->src[0] ? node->src[0]->data : NULL);
             fflush(stderr);
+            if (metaflux_disable_fallback_mode() >= 2) {
+                abort();
+            }
         }
         return GGML_STATUS_FAILED;
     }
@@ -1148,6 +1237,16 @@ vk_dispatch_retry:
             capture_slot->uncapturable = true;
         }
         ++g_vk_graph_fallbacks;
+        if (metaflux_disable_fallback_mode() > 0) {
+            fprintf(stderr,
+                    "[METAFLUX_DISABLE_FALLBACK] UniGraph end-capture fallback blocked\n");
+            fflush(stderr);
+            if (metaflux_disable_fallback_mode() >= 2) {
+                abort();
+            }
+            mf_queue_set_graph_async(false);
+            return GGML_STATUS_FAILED;
+        }
         positions = (struct prepared_input){0};
         activation = (struct prepared_input){0};
         mf_queue_begin_graph();
@@ -1224,11 +1323,40 @@ const char * ggml_backend_metaflux_device_description(void) {
     return METAFLUX_DEVICE_DESC;
 }
 
+bool mf_ggml_sample_fixed_f32(struct ggml_tensor * out_tokens, struct ggml_tensor * out_logprobs,
+                              const struct ggml_tensor * probs, const struct ggml_tensor * seeds,
+                              const struct ggml_tensor * positions, uint32_t stream_kind) {
+    if (!metaflux_bridge_up() || mf_kfd_bridge_is_wedged()) {
+        return false;
+    }
+    return mf_ops_sample_fixed_f32(out_tokens, out_logprobs, probs, seeds, positions, stream_kind);
+}
+
+bool mf_ggml_rejection_sample_f32(struct ggml_tensor * out_tokens,
+                                  struct ggml_tensor * out_accepted,
+                                  const struct ggml_tensor * target_probs,
+                                  const struct ggml_tensor * draft_probs,
+                                  const struct ggml_tensor * draft_tokens,
+                                  const struct ggml_tensor * seeds,
+                                  const struct ggml_tensor * positions) {
+    if (!metaflux_bridge_up() || mf_kfd_bridge_is_wedged()) {
+        return false;
+    }
+    return mf_ops_rejection_sample_f32(out_tokens, out_accepted, target_probs, draft_probs,
+                                       draft_tokens, seeds, positions);
+}
+
 static void * metaflux_reg_proc_address(ggml_backend_reg_t reg, const char * name) {
     (void) reg;
     if (name == NULL) return NULL;
     if (strcmp(name, "ggml_backend_metaflux_device_description") == 0) {
         return (void *) ggml_backend_metaflux_device_description;
+    }
+    if (strcmp(name, "mf_ggml_sample_fixed_f32") == 0) {
+        return (void *) mf_ggml_sample_fixed_f32;
+    }
+    if (strcmp(name, "mf_ggml_rejection_sample_f32") == 0) {
+        return (void *) mf_ggml_rejection_sample_f32;
     }
     return NULL;
 }

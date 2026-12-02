@@ -125,6 +125,12 @@ typedef struct mf_compute_attention_request {
   float scale;
   uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 } mf_compute_attention_request;
+/* Additive attention request carrying optional per-head attention sinks
+ * (GGML_OP_FLASH_ATTN_EXT src[4], F32[n_head]) folded in the epilogue. */
+typedef struct mf_compute_attention_sinks_request {
+  mf_compute_attention_request base;
+  uint64_t sinks;
+} mf_compute_attention_sinks_request;
 /* Copy compact F32 rows into an F16 KV arena at I64 row indices. Strides are
  * bytes; the caller validates indices as part of input scheduling. */
 typedef struct mf_compute_kv_rows_request {
@@ -181,4 +187,12 @@ typedef struct mf_compute_argsort_request {
   uint64_t src_stride, dst_stride;
   uint32_t cols, rows, order, flags;
 } mf_compute_argsort_request;
+/* Indexed expert matrix-vector/matrix multiply (GGML_OP_MUL_MAT_ID):
+ * dst[N, n_used, n_tokens] = sum_k b[K, slot % b_ne1, tok] * as[K, N, ids[slot, tok]].
+ * flags bit 0: 0 = as is F16, 1 = as is F32. Strides are bytes. */
+typedef struct mf_compute_mul_mat_id_request {
+  uint64_t dst, as, b, ids;
+  uint64_t as_nb1, as_nb2, b_nb1, b_nb2, ids_nb1, dst_nb1, dst_nb2;
+  uint32_t k, n, n_experts, n_used, b_ne1, n_tokens, flags, pad;
+} mf_compute_mul_mat_id_request;
 #endif

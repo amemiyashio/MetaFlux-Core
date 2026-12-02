@@ -44,6 +44,9 @@ layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8I
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In {
   int8_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
+  float data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -57,6 +60,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t mask_addr;
   uint64_t ranges_addr;
   uint64_t step_params_addr;
+  uint64_t sinks_addr;
   uint n_kv;
   uint n_head;
   uint n_head_kv;
@@ -69,7 +73,7 @@ layout(push_constant, std430) uniform Push {
   uint mask_st_t;
   uint out_st_h;
   uint out_st_t;
-  uint mask_pass; // bit0: has_mask, bit1: out_f16, bit2: kv_q8_0, bit3: kv_q4_0
+  uint mask_pass; // bit0: has_mask, bit1: out_f16, bit2: kv_q8_0, bit3: kv_q4_0, bit4: causal, bit5: has_sinks
 } pc;
 
 // 2-stage ping-pong 16 KV rows x 32 uvec2 (128 halfs) + 3-slot compacted active-KV ring = 16.4 KiB LDS!
@@ -275,6 +279,8 @@ void main() {
   const bool out_f16 = (pc.mask_pass & 2u) != 0u;
   const bool kv_q8 = (pc.mask_pass & 4u) != 0u;
   const bool kv_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
+  const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
   const bool kv_quant = kv_q8 || kv_q4;
 
   uint eff_n_kv = pc.n_kv;
@@ -283,6 +289,10 @@ void main() {
     StepParamsIn sp = StepParamsIn(pc.step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
+  }
+  if (is_causal && !has_mask) {
+    const uint base_pos = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+    eff_n_kv = min(eff_n_kv, base_pos + token + 1u);
   }
 
   const uint64_t k_head_addr =
@@ -383,13 +393,24 @@ void main() {
         }
 
         const float tile_max = subgroupMax(my_score);
-        const float m_new = max(m_val, tile_max);
-        if (m_new > -1.0e+30) {
-          const float alpha = (l_val > 0.0) ? exp2((m_val - m_new) * kLog2E) : 0.0;
-          acc *= alpha;
-          const float my_p = (lane < cur_cnt) ? exp2((my_score - m_new) * kLog2E) : 0.0;
-          l_val = l_val * alpha + subgroupAdd(my_p);
-          m_val = m_new;
+        if (tile_max > -1.0e+30) {
+          // FlashMLA Skip-Scale lazy online softmax (6.0 log2 threshold, zero subgroup divergence).
+          const float kSkipScaleThreshLog2 = 6.0;
+          float my_p = 0.0;
+          if (l_val == 0.0) {
+            m_val = tile_max;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val = subgroupAdd(my_p);
+          } else if (((tile_max - m_val) * kLog2E) > kSkipScaleThreshLog2) {
+            const float alpha = exp2((m_val - tile_max) * kLog2E);
+            acc *= alpha;
+            m_val = tile_max;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val = fma(l_val, alpha, subgroupAdd(my_p));
+          } else {
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val += subgroupAdd(my_p);
+          }
           if (cur_cnt == 16u) {
             for (uint j = 0u; j < 16u; j += 2u) {
               const float w0 = subgroupBroadcast(my_p, j + 0u);
@@ -433,7 +454,21 @@ void main() {
   }
 
   if (active_wave) {
-    const vec4 out_v = (l_val > 0.0) ? (acc / l_val) : vec4(0.0);
+    float inv_l = 0.0;
+    if (l_val > 0.0) {
+      float denom = l_val;
+      if (has_sinks) {
+        const float sink_v = FloatIn(pc.sinks_addr).data[head];
+        const float diff = (sink_v - m_val) * kLog2E;
+        if (diff > 120.0) {
+          denom = 1.0 / 0.0;
+        } else if (diff > -120.0) {
+          denom += exp2(diff);
+        }
+      }
+      inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    }
+    const vec4 out_v = acc * inv_l;
     if (out_f16) {
       const uint64_t o_row =
           pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;

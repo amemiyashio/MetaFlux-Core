@@ -801,11 +801,82 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     api->destroy_context(inst, ctx_b);
   }
 
+  // 8. Route A.2: MF_BACKEND_EXT_PROFILING_V1 (Ping-Pong VkQueryPool GPU Timestamps)
+  {
+    const auto* prof = mf_backend_find_profiling_ext_v1(api);
+    assert(prof != nullptr && prof->query_timestamp_info != nullptr &&
+           prof->queue_set_timestamps != nullptr && prof->queue_begin_scope != nullptr &&
+           prof->queue_end_scope != nullptr && prof->queue_read_timestamps != nullptr &&
+           prof->graph_read_timestamps != nullptr);
+    float period_ns = 0.0F;
+    std::uint32_t valid_bits = 0U;
+    assert(prof->query_timestamp_info(inst, 0U, &period_ns, &valid_bits) == MF_BACKEND_SUCCESS);
+    if ((caps.capability_flags & MF_VULKAN_UNI_CAP_TIMESTAMPS) != 0U) {
+      assert(period_ns > 0.0F && valid_bits >= 32U);
+
+      // 8a. Non-graph batched queue scopes
+      std::array<std::uint8_t, 4U * 48U> ts_args{};
+      pack_add_args(ts_args, d_acc, d_acc, d_inc, kN);
+      mf_backend_launch_v1 ts_launch = launch;
+      ts_launch.argument_bytes = ts_args.data();
+      assert(prof->queue_set_timestamps(inst, q, 1U, 32U) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_begin_scope(inst, q, 77U) == MF_BACKEND_SUCCESS);
+      assert(api->submit(inst, q, &ts_launch, 0U) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_end_scope(inst, q, 77U) == MF_BACKEND_SUCCESS);
+      assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+      std::array<mf_backend_timestamp_record_v1, 16> qrecs{};
+      std::uint32_t qcnt = 0U;
+      assert(prof->queue_read_timestamps(inst, q, qrecs.data(),
+                                         static_cast<std::uint32_t>(qrecs.size()),
+                                         &qcnt) == MF_BACKEND_SUCCESS);
+      assert(qcnt == 1U);
+      assert(qrecs[0].scope_id == 77U && qrecs[0].flags == 0U && qrecs[0].duration_ns > 0U);
+
+      // 8b. Captured UniGraph Ping-Pong 2-deep replay timestamps (zero sync stall!)
+      assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_begin_scope(inst, q, 101U) == MF_BACKEND_SUCCESS);
+      assert(api->submit(inst, q, &ts_launch, 0U) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_end_scope(inst, q, 101U) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_begin_scope(inst, q, 102U) == MF_BACKEND_SUCCESS);
+      assert(api->submit(inst, q, &ts_launch, 0U) == MF_BACKEND_SUCCESS);
+      assert(prof->queue_end_scope(inst, q, 102U) == MF_BACKEND_SUCCESS);
+      mf_backend_graph_v1 ts_graph = 0U;
+      assert(ext->end_capture(inst, q, &ts_graph) == MF_BACKEND_SUCCESS && ts_graph != 0U);
+
+      std::uint32_t graph_reads = 0U;
+      for (std::uint32_t step = 0U; step < 4U; ++step) {
+        assert(ext->replay_graph(inst, q, ts_graph, 0U) == MF_BACKEND_SUCCESS);
+        assert(ext->flush_queue(inst, q) == MF_BACKEND_SUCCESS);
+        assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+        std::array<mf_backend_timestamp_record_v1, 8> grecs{};
+        std::uint32_t gcnt = 0U;
+        assert(prof->graph_read_timestamps(inst, ts_graph, grecs.data(),
+                                           static_cast<std::uint32_t>(grecs.size()),
+                                           &gcnt) == MF_BACKEND_SUCCESS);
+        assert(gcnt == 2U);
+        assert(grecs[0].scope_id == 101U &&
+               (grecs[0].flags & MF_BACKEND_TS_FLAG_FROM_GRAPH) != 0U &&
+               grecs[0].duration_ns > 0U);
+        assert(grecs[1].scope_id == 102U &&
+               (grecs[1].flags & MF_BACKEND_TS_FLAG_FROM_GRAPH) != 0U &&
+               grecs[1].duration_ns > 0U);
+        ++graph_reads;
+      }
+      assert(graph_reads == 4U);
+      ext->destroy_graph(inst, ts_graph);
+      assert(prof->queue_set_timestamps(inst, q, 0U, 0U) == MF_BACKEND_SUCCESS);
+    }
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);
   assert(metrics.committed_work_items >= kBatchIters + kReplays * kGraphSteps);
   assert(metrics.completed_work_items >= kBatchIters + kReplays * kGraphSteps);
+  if ((caps.capability_flags & MF_VULKAN_UNI_CAP_TIMESTAMPS) != 0U) {
+    assert(metrics.active_time_ns > 0U);
+  }
 
   api->destroy_event(inst, ev);
   api->free_memory(inst, d_inc);

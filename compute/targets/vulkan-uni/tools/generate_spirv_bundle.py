@@ -61,9 +61,11 @@ KERNEL_SPECS = [
     ("ggml_gemv_affine_m1", "ggml_gemv_affine_m1.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_gemv_affine", "ggml_gemv_affine.comp", "main", MODE_BDA_PUSH_CONST, 0, 60, 0),
     ("ggml_attn_mask_ranges_f16", "ggml_attn_mask_ranges_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
-    ("ggml_flash_attn_gqa128", "ggml_flash_attn_gqa128.comp", "main", MODE_BDA_PUSH_CONST, 32, 108, 0),
-    ("ggml_flash_attn_gqa128_coopmat", "ggml_flash_attn_gqa128_coopmat.comp", "main", MODE_BDA_PUSH_CONST, 32, 108, 0),
-    ("ggml_flash_attn_generic", "ggml_flash_attn_generic.comp", "main", MODE_BDA_PUSH_CONST, 32, 104, 0),
+    ("ggml_flash_attn_gqa128", "ggml_flash_attn_gqa128.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
+    ("ggml_flash_attn_gqa128_coopmat", "ggml_flash_attn_gqa128_coopmat.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
+    ("ggml_flash_attn_gqa128_split", "ggml_flash_attn_gqa128_split.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
+    ("ggml_flash_attn_gqa128_combine", "ggml_flash_attn_gqa128_combine.comp", "main", MODE_BDA_PUSH_CONST, 32, 48, 0),
+    ("ggml_flash_attn_generic", "ggml_flash_attn_generic.comp", "main", MODE_BDA_PUSH_CONST, 32, 112, 0),
     ("ggml_top_k_f32", "ggml_top_k_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 88, 0),
     ("ggml_argsort_f32", "ggml_argsort_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 48, 0),
     ("ggml_argmax_f32", "ggml_argmax_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 32, 0),
@@ -73,9 +75,22 @@ KERNEL_SPECS = [
     ("ggml_sample_fixed_f32", "ggml_sample_fixed_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 64, 0),
     ("ggml_rejection_sample_f32", "ggml_rejection_sample_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 72, 0),
     # P2.3b next-gen LLM operators (Paged Attention, SpecConst FP8/MXFP4 Group-32 GEMM, MoE Grouped GEMM).
-    ("paged_attention_f16", "paged_attention_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 80, 0),
+    ("paged_attention_f16", "paged_attention_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 88, 0),
     ("gemm_fp8_mxfp4_group32", "gemm_fp8_mxfp4_group32.comp", "main", MODE_BDA_PUSH_CONST, 32, 48, 0),
     ("moe_grouped_gemm_f16", "moe_grouped_gemm_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
+    # Route B next-gen DeepSeek-inspired operators (V41 FP8/FP4 MLA, DeepSelect, MoE chain, Certified FP8 SwiGLU).
+    ("kv_quant_v41", "kv_quant_v41.comp", "main", MODE_BDA_PUSH_CONST, 32, 48, 0),
+    ("mla_decode_v41", "mla_decode_v41.comp", "main", MODE_BDA_PUSH_CONST, 32, 92, 0),
+    ("deep_select_topk_f32", "deep_select_topk_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 48, 0),
+    ("moe_topk_router_f32", "moe_topk_router_f32.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
+    ("moe_permute_tokens", "moe_permute_tokens.comp", "main", MODE_BDA_PUSH_CONST, 0, 64, 0),
+    ("moe_unpermute_combine_f32", "moe_unpermute_combine_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 56, 0),
+    ("moe_grouped_gemm_quant", "moe_grouped_gemm_quant.comp", "main", MODE_BDA_PUSH_CONST, 32, 80, 0),
+    ("ggml_mul_mat_id_f16", "ggml_mul_mat_id_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
+    ("swiglu_to_fp8_certified", "swiglu_to_fp8_certified.comp", "main", MODE_BDA_PUSH_CONST, 32, 56, 0),
+    # Route C: Zero-copy structured output bitmask & GPU-native resilient collective allreduce.
+    ("apply_vocab_bitmask_f32", "apply_vocab_bitmask_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
+    ("collective_allreduce_f32", "collective_allreduce_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 48, 0),
 ]
 
 

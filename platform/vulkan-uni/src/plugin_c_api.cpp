@@ -1588,18 +1588,20 @@ mf_backend_status_v1 vuni_read_metrics(mf_backend_instance_v1 instance, std::uin
   std::uint64_t committed = 0U;
   std::uint64_t completed = 0U;
   std::uint64_t mem_used = 0U;
+  std::uint64_t active_ns = 0U;
   inst->contexts.for_each(
       [&](std::uint64_t, const std::unique_ptr<ContextRecord>& crec) {
         if (crec && crec->device_index == device_index && crec->device) {
           committed += crec->device->committed_work_items.load(std::memory_order_relaxed);
           completed += crec->device->completed_work_items.load(std::memory_order_relaxed);
           mem_used += crec->device->active_memory_bytes.load(std::memory_order_relaxed);
+          active_ns += crec->device->accumulated_active_ns.load(std::memory_order_relaxed);
         }
       });
   metrics->state = 1U;
   metrics->committed_work_items = committed;
   metrics->completed_work_items = completed;
-  metrics->active_time_ns = 0U;
+  metrics->active_time_ns = active_ns;
   metrics->memory_used_bytes = mem_used;
   metrics->sample_time_ns = monotonic_now_ns();
   return MF_BACKEND_SUCCESS;
@@ -2096,16 +2098,124 @@ mf_backend_status_v1 vuni_watchdog_reset(mf_backend_instance_v1 instance,
   return MF_BACKEND_SUCCESS;
 }
 
+mf_backend_status_v1 vuni_query_timestamp_info(mf_backend_instance_v1 instance,
+                                               std::uint32_t device_index, float* out_period_ns,
+                                               std::uint32_t* out_valid_bits) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_period_ns == nullptr || out_valid_bits == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (!inst->uni || device_index >= inst->uni->devices().size()) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto& info = inst->uni->devices()[device_index];
+  *out_period_ns = info.timestamp_period;
+  *out_valid_bits = info.compute_timestamp_valid_bits;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 vuni_queue_set_timestamps(mf_backend_instance_v1 instance,
+                                               mf_backend_queue_v1 queue, std::uint32_t enable,
+                                               std::uint32_t max_scopes) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec = inst->queues.find(queue);
+  if (qrec == nullptr || !(*qrec) || !(*qrec)->queue) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec)->queue->set_timestamps(enable != 0U, max_scopes);
+}
+
+mf_backend_status_v1 vuni_queue_begin_scope(mf_backend_instance_v1 instance,
+                                            mf_backend_queue_v1 queue, std::uint32_t scope_id) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec = inst->queues.find(queue);
+  if (qrec == nullptr || !(*qrec) || !(*qrec)->queue) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec)->queue->begin_scope(scope_id);
+}
+
+mf_backend_status_v1 vuni_queue_end_scope(mf_backend_instance_v1 instance,
+                                          mf_backend_queue_v1 queue, std::uint32_t scope_id) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec = inst->queues.find(queue);
+  if (qrec == nullptr || !(*qrec) || !(*qrec)->queue) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec)->queue->end_scope(scope_id);
+}
+
+mf_backend_status_v1 vuni_queue_read_timestamps(mf_backend_instance_v1 instance,
+                                                mf_backend_queue_v1 queue,
+                                                mf_backend_timestamp_record_v1* out_records,
+                                                std::uint32_t capacity,
+                                                std::uint32_t* out_count) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_count == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* qrec = inst->queues.find(queue);
+  if (qrec == nullptr || !(*qrec) || !(*qrec)->queue) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*qrec)->queue->read_timestamps(out_records, capacity, out_count);
+}
+
+mf_backend_status_v1 vuni_graph_read_timestamps(mf_backend_instance_v1 instance,
+                                                mf_backend_graph_v1 graph,
+                                                mf_backend_timestamp_record_v1* out_records,
+                                                std::uint32_t capacity,
+                                                std::uint32_t* out_count) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_count == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  auto* grec = inst->graphs.find(graph);
+  if (grec == nullptr || !(*grec) || !(*grec)->graph) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return (*grec)->graph->read_timestamps(out_records, capacity, out_count);
+}
+
 } // extern "C"
 
 } // namespace
 
 extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
+  static const mf_backend_profiling_ext_v1 kProfilingExt = [] {
+    mf_backend_profiling_ext_v1 ext = {};
+    ext.header.extension_id = MF_BACKEND_EXT_PROFILING_V1;
+    ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_profiling_ext_v1));
+    ext.header.next = nullptr;
+    ext.query_timestamp_info = &vuni_query_timestamp_info;
+    ext.queue_set_timestamps = &vuni_queue_set_timestamps;
+    ext.queue_begin_scope = &vuni_queue_begin_scope;
+    ext.queue_end_scope = &vuni_queue_end_scope;
+    ext.queue_read_timestamps = &vuni_queue_read_timestamps;
+    ext.graph_read_timestamps = &vuni_graph_read_timestamps;
+    return ext;
+  }();
+
   static const mf_backend_comm_ext_v1 kCommExt = [] {
     mf_backend_comm_ext_v1 ext = {};
     ext.header.extension_id = MF_BACKEND_EXT_COMM_V1;
     ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_comm_ext_v1));
-    ext.header.next = nullptr;
+    ext.header.next = &kProfilingExt;
     ext.query_comm_caps = &vuni_query_comm_caps;
     ext.allocate_symmetric_memory = &vuni_allocate_symmetric_memory;
     ext.export_ipc_memory = &vuni_export_ipc_memory;

@@ -1,0 +1,234 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Absorbed DeepSeek MLA Compressed-Latent Decode Attention (FlashMLA V41 & V41_FP4):
+//   - Compressed latent dimension D_nope = 512 (resident in 4 VGPRs/thread across 128 threads!)
+//   - Optional decoupled RoPE dimension D_rope = 64 (resident in threads 0..63!)
+//   - SPEC_FORMAT == 0u : Token-adjacent V41_FP8 (512B FP8_E4M3 + 16B UE8M0 = 528B/tok)
+//   - SPEC_FORMAT == 1u : Token-adjacent V41_FP4 (256B FP4_E2M1 + 32B FP8_E4M3 = 288B/tok)
+//   - Supports paged block-table KV (block_tables_addr != 0) or contiguous KV (== 0).
+//   - Features Skip-Scale Lazy Online Softmax (kSkipScaleThreshLog2 = 6.0) + Epilogue Sinks.
+// Grid: (num_heads, batch_size, 1), local_size_x = 128 (4 Wave32 subgroups).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_FORMAT = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4ReadBuf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t q_nope_addr;
+  uint64_t q_pe_addr;
+  uint64_t kv_cache_addr;
+  uint64_t block_tables_addr;
+  uint64_t context_lens_addr;
+  uint64_t out_addr;
+  uint64_t sinks_addr;
+  uint batch_size;
+  uint num_heads;
+  uint default_seq_kv;
+  uint block_size;
+  uint block_table_stride;
+  uint token_stride_bytes;
+  uint kpe_offset_bytes;
+  float sm_scale;
+  uint pad0;
+} pc;
+
+shared float s_scale[32];
+shared float s_sg[4];
+
+float decode_fp8_e4m3fn(uint b) {
+  const float sign = ((b & 0x80u) != 0u) ? -1.0 : 1.0;
+  const uint exp = (b >> 3u) & 0x0Fu;
+  const uint mant = b & 0x07u;
+  if (exp == 0u) {
+    return sign * float(mant) * (1.0 / 512.0);
+  }
+  if (exp == 15u && mant == 7u) {
+    return 0.0;
+  }
+  return sign * (1.0 + float(mant) * 0.125) * exp2(float(int(exp) - 7));
+}
+
+float decode_fp4_e2m1(uint nibble) {
+  const float sign = ((nibble & 8u) != 0u) ? -1.0 : 1.0;
+  const uint c = nibble & 7u;
+  if (c == 0u) return 0.0;
+  if (c == 1u) return sign * 0.5;
+  if (c == 2u) return sign * 1.0;
+  if (c == 3u) return sign * 1.5;
+  if (c == 4u) return sign * 2.0;
+  if (c == 5u) return sign * 3.0;
+  if (c == 6u) return sign * 4.0;
+  return sign * 6.0;
+}
+
+void main() {
+  const uint h = gl_WorkGroupID.x;
+  const uint b = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  if (h >= pc.num_heads || b >= pc.batch_size) {
+    return;
+  }
+
+  uint seq_kv = pc.default_seq_kv;
+  if (pc.context_lens_addr != 0ul) {
+    const int cl = I32Buf(pc.context_lens_addr).data[b];
+    seq_kv = (cl > 0) ? uint(cl) : 0u;
+  }
+
+  const uint q_row = b * pc.num_heads + h;
+  Vec4WriteBuf Out4 = Vec4WriteBuf(pc.out_addr);
+  if (seq_kv == 0u) {
+    Out4.data[q_row * 128u + tid] = vec4(0.0);
+    return;
+  }
+
+  // Load full 512-dim Q_nope into 4 VGPRs per thread (never reloaded!).
+  const vec4 q_nope = Vec4ReadBuf(pc.q_nope_addr).data[q_row * 128u + tid];
+  float q_pe = 0.0;
+  const bool has_kpe = (pc.q_pe_addr != 0ul);
+  if (has_kpe && tid < 64u) {
+    q_pe = F32Buf(pc.q_pe_addr).data[q_row * 64u + tid];
+  }
+
+  const float kLog2E = 1.4426950408889634;
+  const float scale_log2 = pc.sm_scale * kLog2E;
+  const float kSkipScaleThreshLog2 = 6.0;
+
+  // Online softmax state (in log2 domain with Skip-Scale Lazy Rescaling).
+  float m_max = -3.402823466e+38;
+  float l_sum = 0.0;
+  vec4 acc = vec4(0.0);
+
+  const bool paged = (pc.block_tables_addr != 0ul);
+  I32Buf BlockTables = I32Buf(pc.block_tables_addr);
+  const uint bt_row = b * pc.block_table_stride;
+
+  for (uint t = 0u; t < seq_kv; ++t) {
+    uint phys_slot = t;
+    if (paged) {
+      const uint blk_idx = t / pc.block_size;
+      const uint blk_off = t - blk_idx * pc.block_size;
+      const uint phys_blk = uint(BlockTables.data[bt_row + blk_idx]);
+      phys_slot = phys_blk * pc.block_size + blk_off;
+    }
+
+    const uint64_t tok_base =
+        pc.kv_cache_addr + uint64_t(phys_slot) * uint64_t(pc.token_stride_bytes);
+
+    vec4 c_kv;
+    if (SPEC_FORMAT == 0u) {
+      // Load 16 UE8M0 scales collaboratively into shared memory.
+      if (tid < 16u) {
+        const uint e = uint(U8Buf(tok_base + 512ul).data[tid]);
+        s_scale[tid] = (e == 0u) ? 0.0 : uintBitsToFloat(e << 23u);
+      }
+      barrier();
+      const uint packed = U32Buf(tok_base).data[tid];
+      const float sc = s_scale[tid >> 3u];
+      c_kv = vec4(decode_fp8_e4m3fn(packed & 0xFFu),
+                  decode_fp8_e4m3fn((packed >> 8u) & 0xFFu),
+                  decode_fp8_e4m3fn((packed >> 16u) & 0xFFu),
+                  decode_fp8_e4m3fn((packed >> 24u) & 0xFFu)) * sc;
+    } else {
+      // Load 32 FP8 E4M3FN scales collaboratively into shared memory.
+      if (tid < 32u) {
+        const uint sb = uint(U8Buf(tok_base + 256ul).data[tid]);
+        s_scale[tid] = decode_fp8_e4m3fn(sb);
+      }
+      barrier();
+      const uint packed16 = uint(U16Buf(tok_base).data[tid]);
+      const float sc = s_scale[tid >> 2u];
+      c_kv = vec4(decode_fp4_e2m1(packed16 & 0xFu),
+                  decode_fp4_e2m1((packed16 >> 4u) & 0xFu),
+                  decode_fp4_e2m1((packed16 >> 8u) & 0xFu),
+                  decode_fp4_e2m1((packed16 >> 12u) & 0xFu)) * sc;
+    }
+
+    float partial = dot(q_nope, c_kv);
+    if (has_kpe && tid < 64u) {
+      const float kpe = float(F16Buf(tok_base + uint64_t(pc.kpe_offset_bytes)).data[tid]);
+      partial = fma(q_pe, kpe, partial);
+    }
+
+    const float sg_dot = subgroupAdd(partial);
+    if (subgroupElect()) {
+      s_sg[gl_SubgroupID] = sg_dot;
+    }
+    barrier();
+
+    const float score_log2 = (s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) * scale_log2;
+
+    // Skip-Scale Lazy Online Softmax: skip vector rescaling when m_new - m_old < 6.0 (log2).
+    if (m_max < -1.0e30) {
+      m_max = score_log2;
+      l_sum = 1.0;
+      acc = c_kv;
+    } else if (score_log2 > m_max) {
+      const float delta = score_log2 - m_max;
+      if (delta >= kSkipScaleThreshLog2) {
+        const float alpha = exp2(-delta);
+        l_sum = fma(l_sum, alpha, 1.0);
+        acc = fma(acc, vec4(alpha), c_kv);
+        m_max = score_log2;
+      } else {
+        // Lazy: keep current scale reference m_max, accumulate exp2(delta) <= 64.0 cleanly!
+        const float p = exp2(delta);
+        l_sum += p;
+        acc = fma(vec4(p), c_kv, acc);
+      }
+    } else {
+      const float p = exp2(score_log2 - m_max);
+      l_sum += p;
+      acc = fma(vec4(p), c_kv, acc);
+    }
+  }
+
+  // Epilogue-only Attention Sink (overflow/underflow guarded by +-120 log2).
+  if (pc.sinks_addr != 0ul) {
+    const float sink_log2 = F32Buf(pc.sinks_addr).data[h] * kLog2E;
+    const float diff = sink_log2 - m_max;
+    if (diff > 120.0) {
+      l_sum = 1.0;
+      acc = vec4(0.0);
+    } else if (diff >= -120.0) {
+      l_sum += exp2(diff);
+    }
+  }
+
+  const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+  Out4.data[q_row * 128u + tid] = acc * inv_l;
+}

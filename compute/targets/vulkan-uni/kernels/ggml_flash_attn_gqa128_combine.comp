@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Split-KV FlashDecoding GQA-128 Stage 2 Combine:
+//   Grid: (n_head, n_q, 1), local_size_x = 32 (1 Wave32 subgroup per (head, token)).
+//   Combines partial records [n_q, n_head, num_splits, 132] (acc[128], m_val, l_val)
+//   with zero cross-subgroup sync and optional epilogue-only attention sink folding.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t scratch_addr;
+  uint64_t sinks_addr;
+  uint n_head;
+  uint n_q;
+  uint num_splits;
+  uint out_st_h;
+  uint out_st_t;
+  uint flags; // bit1: out_f16, bit5: has_sinks
+} pc;
+
+const float kLog2E = 1.4426950408889634;
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint head = gl_WorkGroupID.x;
+  const uint token = gl_WorkGroupID.y;
+  if (head >= pc.n_head || token >= pc.n_q || pc.num_splits == 0u) {
+    return;
+  }
+
+  const uint64_t base_rec =
+      (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) * uint64_t(pc.num_splits);
+
+  float m_glob = -3.402823466e+38;
+  for (uint s = 0u; s < pc.num_splits; ++s) {
+    const uint64_t rec_addr = pc.scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
+    const float ls = FloatIn(rec_addr).data[129u];
+    if (ls > 0.0) {
+      m_glob = max(m_glob, FloatIn(rec_addr).data[128u]);
+    }
+  }
+
+  vec4 o_final = vec4(0.0);
+  float l_final = 0.0;
+  if (m_glob > -1.0e+30) {
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+      const uint64_t rec_addr = pc.scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
+      const float ls = FloatIn(rec_addr).data[129u];
+      if (ls > 0.0) {
+        const float ms = FloatIn(rec_addr).data[128u];
+        const float w = exp2((ms - m_glob) * kLog2E);
+        o_final = fma(vec4(w), Vec4In(rec_addr).data[lane], o_final);
+        l_final = fma(w, ls, l_final);
+      }
+    }
+  }
+
+  float inv_l = 0.0;
+  if (l_final > 0.0) {
+    float denom = l_final;
+    if ((pc.flags & 32u) != 0u && pc.sinks_addr != 0ul) {
+      const float sink_v = FloatIn(pc.sinks_addr).data[head];
+      const float diff = (sink_v - m_glob) * kLog2E;
+      if (diff > 120.0) {
+        denom = 1.0 / 0.0;
+      } else if (diff > -120.0) {
+        denom += exp2(diff);
+      }
+    }
+    inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
+  }
+
+  const vec4 out_v = o_final * inv_l;
+  if ((pc.flags & 2u) != 0u) {
+    const uint64_t o_row =
+        pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;
+    Uvec2Out(o_row).data[lane] = uvec2(packHalf2x16(out_v.xy), packHalf2x16(out_v.zw));
+  } else {
+    const uint64_t o_row =
+        pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
+    Vec4Out(o_row).data[lane] = out_v;
+  }
+}

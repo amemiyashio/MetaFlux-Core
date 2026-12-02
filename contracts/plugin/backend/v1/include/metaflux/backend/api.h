@@ -41,6 +41,7 @@ typedef uint64_t mf_backend_comm_op_v1;
 #define MF_BACKEND_EXT_VULKAN_UNI_V1 UINT32_C(2)
 #define MF_BACKEND_EXT_FASTPATH_V1 UINT32_C(3)
 #define MF_BACKEND_EXT_COMM_V1 UINT32_C(4)
+#define MF_BACKEND_EXT_PROFILING_V1 UINT32_C(5)
 
 #define MF_BACKEND_COMM_CAP_IPC_FD (UINT64_C(1) << 0U)
 #define MF_BACKEND_COMM_CAP_SYMMETRIC_MEMORY (UINT64_C(1) << 1U)
@@ -105,6 +106,7 @@ typedef uint64_t mf_backend_comm_op_v1;
 #define MF_VULKAN_UNI_CAP_EXT_HOST_MEMORY (UINT64_C(1) << 13U)
 #define MF_VULKAN_UNI_CAP_SUBGROUP_SIZE_CONTROL (UINT64_C(1) << 14U)
 #define MF_VULKAN_UNI_CAP_SHADER_BDA (UINT64_C(1) << 15U)
+#define MF_VULKAN_UNI_CAP_TIMESTAMPS (UINT64_C(1) << 16U)
 
 #define MF_BACKEND_CLASS_UNKNOWN UINT32_C(0)
 #define MF_BACKEND_CLASS_NATIVE_HARDWARE UINT32_C(1)
@@ -360,6 +362,40 @@ typedef struct mf_backend_comm_ext_v1 {
                                          mf_backend_queue_v1 queue);
 } mf_backend_comm_ext_v1;
 
+#define MF_BACKEND_TS_FLAG_FROM_GRAPH UINT32_C(1)
+
+typedef struct mf_backend_timestamp_record_v1 {
+  uint32_t scope_id;
+  uint32_t flags;
+  uint64_t start_ticks;
+  uint64_t end_ticks;
+  uint64_t duration_ns;
+} mf_backend_timestamp_record_v1;
+
+/* Additive GPU hardware timestamp / ping-pong in-graph profiling extension.
+ * Zero ABI impact on backends that do not advertise MF_BACKEND_EXT_PROFILING_V1. */
+typedef struct mf_backend_profiling_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  mf_backend_status_v1 (*query_timestamp_info)(mf_backend_instance_v1 instance,
+                                               uint32_t device_index, float* out_period_ns,
+                                               uint32_t* out_valid_bits);
+  mf_backend_status_v1 (*queue_set_timestamps)(mf_backend_instance_v1 instance,
+                                               mf_backend_queue_v1 queue, uint32_t enable,
+                                               uint32_t max_scopes);
+  mf_backend_status_v1 (*queue_begin_scope)(mf_backend_instance_v1 instance,
+                                            mf_backend_queue_v1 queue, uint32_t scope_id);
+  mf_backend_status_v1 (*queue_end_scope)(mf_backend_instance_v1 instance,
+                                          mf_backend_queue_v1 queue, uint32_t scope_id);
+  mf_backend_status_v1 (*queue_read_timestamps)(mf_backend_instance_v1 instance,
+                                                mf_backend_queue_v1 queue,
+                                                mf_backend_timestamp_record_v1* out_records,
+                                                uint32_t capacity, uint32_t* out_count);
+  mf_backend_status_v1 (*graph_read_timestamps)(mf_backend_instance_v1 instance,
+                                                mf_backend_graph_v1 graph,
+                                                mf_backend_timestamp_record_v1* out_records,
+                                                uint32_t capacity, uint32_t* out_count);
+} mf_backend_profiling_ext_v1;
+
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -573,6 +609,24 @@ mf_backend_find_comm_ext_v1(const mf_backend_api_v1* api) {
     ++hops;
   }
   return (const mf_backend_comm_ext_v1*)0;
+}
+
+static inline const mf_backend_profiling_ext_v1*
+mf_backend_find_profiling_ext_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_PROFILING_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_profiling_ext_v1)) {
+      return (const mf_backend_profiling_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_profiling_ext_v1*)0;
 }
 
 #ifdef __cplusplus

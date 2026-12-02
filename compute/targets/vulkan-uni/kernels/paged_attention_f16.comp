@@ -24,6 +24,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
   uint data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+  float data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
   vec4 data[];
 };
@@ -35,6 +38,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t block_tables_addr;
   uint64_t context_lens_addr;
   uint64_t out_addr;
+  uint64_t sinks_addr;
   uint batch_size;
   uint num_q_heads;
   uint num_kv_heads;
@@ -42,7 +46,7 @@ layout(push_constant, std430) uniform Push {
   uint block_size;
   uint block_table_stride;
   float sm_scale;
-  uint pad0;
+  uint flags; // bit0: has_sinks
 } pc;
 
 shared float smemM[4];
@@ -51,6 +55,7 @@ shared vec4 smemO[4 * 32];
 
 const float kNegInf = -3.402823466e+38;
 const float kLog2E = 1.4426950408889634;
+const float kSkipScaleThreshLog2 = 6.0;
 
 void main() {
   const uint q_head = gl_WorkGroupID.x;
@@ -106,12 +111,21 @@ void main() {
       const float s = subgroupAdd(dot(q_reg, k_v)) * scale_log2;
       const vec4 v_v = lane_active ? vec4(V4.data[kv_off]) : vec4(0.0);
 
-      const float m_new = max(m_sub, s);
-      const float alpha = (l_sub > 0.0) ? exp2(m_sub - m_new) : 0.0;
-      const float p = exp2(s - m_new);
-      o_sub = fma(vec4(p), v_v, o_sub * alpha);
-      l_sub = fma(l_sub, alpha, p);
-      m_sub = m_new;
+      // FlashMLA Skip-Scale lazy online softmax (s is already in log2 domain).
+      if (l_sub == 0.0) {
+        m_sub = s;
+        o_sub = v_v;
+        l_sub = 1.0;
+      } else if ((s - m_sub) > kSkipScaleThreshLog2) {
+        const float alpha = exp2(m_sub - s);
+        m_sub = s;
+        o_sub = fma(vec4(alpha), o_sub, v_v);
+        l_sub = fma(l_sub, alpha, 1.0);
+      } else {
+        const float p = exp2(s - m_sub);
+        o_sub = fma(vec4(p), v_v, o_sub);
+        l_sub += p;
+      }
     }
   }
 
@@ -139,7 +153,20 @@ void main() {
         l_final = fma(w, ls, l_final);
       }
     }
-    const float inv_l = (l_final > 0.0) ? (1.0 / l_final) : 0.0;
+    float inv_l = 0.0;
+    if (l_final > 0.0) {
+      float denom = l_final;
+      if ((pc.flags & 1u) != 0u && pc.sinks_addr != 0ul) {
+        const float sink_log2 = F32Buf(pc.sinks_addr).data[q_head] * kLog2E;
+        const float diff = sink_log2 - m_glob;
+        if (diff > 120.0) {
+          denom = 1.0 / 0.0;
+        } else if (diff > -120.0) {
+          denom += exp2(diff);
+        }
+      }
+      inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    }
     Out4.data[out_vec_base + lane] = o_final * inv_l;
   }
 }

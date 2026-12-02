@@ -333,9 +333,35 @@ bool fsync_directory(const std::filesystem::path& path) {
   if (descriptor < 0) {
     return false;
   }
-  const bool success = fsync(descriptor) == 0;
-  static_cast<void>(close(descriptor));
-  return success;
+  const bool synced = (fsync(descriptor) == 0);
+  const bool closed = (close(descriptor) == 0);
+  return synced && closed;
+}
+
+bool fsync_directory_chain(const std::filesystem::path& leaf,
+                           const std::filesystem::path& stop_at) {
+  std::filesystem::path cur = leaf;
+  for (;;) {
+    if (!fsync_directory(cur)) {
+      return false;
+    }
+    if (cur == stop_at || !cur.has_parent_path() || cur == cur.parent_path()) {
+      break;
+    }
+    cur = cur.parent_path();
+  }
+  return true;
+}
+
+bool ensure_directory_with_sgid(const std::filesystem::path& path, mode_t mode,
+                                bool shared_group) {
+  std::error_code error;
+  std::filesystem::create_directories(path, error);
+  if (error) {
+    return false;
+  }
+  const mode_t eff_mode = shared_group ? static_cast<mode_t>(mode | S_ISGID | 0070U) : mode;
+  return chmod(path.c_str(), eff_mode) == 0;
 }
 
 std::uint64_t saturated_add(std::uint64_t left, std::uint64_t right) {
@@ -393,7 +419,8 @@ bool write_all(int descriptor, std::span<const std::byte> bytes) {
 }
 
 std::optional<std::vector<std::byte>> read_binary_descriptor(int descriptor,
-                                                             std::uint64_t maximum_size) {
+                                                             std::uint64_t maximum_size,
+                                                             bool inject_eof_mismatch = false) {
   struct stat status{};
   if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
       static_cast<std::uint64_t>(status.st_size) > maximum_size) {
@@ -415,23 +442,50 @@ std::optional<std::vector<std::byte>> read_binary_descriptor(int descriptor,
     }
     offset += static_cast<std::size_t>(count);
   }
+  // DeepJIT anti-truncation / concurrent-growth EOF-peek guard: read 1 byte past st_size and
+  // confirm exact EOF (0 bytes). Rejects files concurrently extended on shared NFS/Lustre.
+  if (inject_eof_mismatch) {
+    return std::nullopt;
+  }
+  std::byte eof_probe{};
+  for (;;) {
+    const auto extra = pread(descriptor, &eof_probe, 1U, static_cast<off_t>(offset));
+    if (extra < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    if (extra != 0) {
+      return std::nullopt;
+    }
+    break;
+  }
   return bytes;
 }
 
 bool write_synced_file(const std::filesystem::path& path, std::span<const std::byte> bytes,
-                       mode_t mode) {
+                       mode_t mode, bool inject_close_error = false,
+                       bool inject_write_eio = false) {
+  if (inject_write_eio) {
+    return false;
+  }
   const int descriptor =
       open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode);
   if (descriptor < 0) {
     return false;
   }
-  const bool success = write_all(descriptor, bytes) && fsync(descriptor) == 0;
-  static_cast<void>(close(descriptor));
-  return success;
+  const bool wrote_and_synced = write_all(descriptor, bytes) && fsync(descriptor) == 0;
+  // DeepJIT NFS/Lustre rule: ALWAYS check close(fd) == 0 because delayed writeback errors
+  // (EDQUOT/ENOSPC/EIO) can surface only on close()!
+  const bool closed = (close(descriptor) == 0) && !inject_close_error;
+  return wrote_and_synced && closed;
 }
 
-bool write_synced_text(const std::filesystem::path& path, std::string_view text, mode_t mode) {
-  return write_synced_file(path, std::as_bytes(std::span{text.data(), text.size()}), mode);
+bool write_synced_text(const std::filesystem::path& path, std::string_view text, mode_t mode,
+                       bool inject_close_error = false, bool inject_write_eio = false) {
+  return write_synced_file(path, std::as_bytes(std::span{text.data(), text.size()}), mode,
+                           inject_close_error, inject_write_eio);
 }
 
 std::optional<std::vector<std::byte>> read_binary(const std::filesystem::path& path,
@@ -1054,7 +1108,10 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
   }
   const auto final_directory = entry_directory(epoch_root, cache_key);
   const auto parent = final_directory.parent_path();
-  if (!ensure_directory(parent, read_only ? 0755 : 0700)) {
+  const bool shared_grp = !read_only && state.config.shared_group_cache;
+  const mode_t dir_mode = read_only ? 0755 : 0700;
+  const mode_t file_mode = shared_grp ? 0660 : 0600;
+  if (!ensure_directory_with_sgid(parent, dir_mode, shared_grp)) {
     return PersistentCacheError::Io;
   }
   const auto temporary = parent / (".tmp-" + std::string(cache_key) + "-" +
@@ -1063,7 +1120,7 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
   std::filesystem::remove_all(temporary, error);
   error.clear();
   if (!std::filesystem::create_directory(temporary, error) || error ||
-      chmod(temporary.c_str(), 0700) != 0) {
+      chmod(temporary.c_str(), shared_grp ? static_cast<mode_t>(02770) : static_cast<mode_t>(0700)) != 0) {
     return PersistentCacheError::Io;
   }
 
@@ -1078,7 +1135,9 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
       .artifact_sha256 = sha256_hex(artifact),
       .payload = descriptor.payload,
   };
-  if (!write_synced_file(temporary / "kernel.so", artifact, 0600)) {
+  if (!write_synced_file(temporary / "kernel.so", artifact, file_mode,
+                         fault(state.config, CacheFaultPoint::OnFileClose),
+                         fault(state.config, CacheFaultPoint::OnSimulatedEio))) {
     remove_directory(temporary);
     return PersistentCacheError::Io;
   }
@@ -1086,12 +1145,20 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
     remove_directory(temporary);
     return PersistentCacheError::Io;
   }
-  if (!write_synced_text(temporary / "metadata.v1", serialize_metadata(metadata), 0600)) {
+  if (!write_synced_text(temporary / "metadata.v1", serialize_metadata(metadata), file_mode,
+                         false, fault(state.config, CacheFaultPoint::OnSimulatedEio))) {
+    remove_directory(temporary);
+    return PersistentCacheError::Io;
+  }
+  // Write & fsync `.committed` sentinel marker inside temporary directory BEFORE atomic rename
+  // so EEXIST collisions cleanly distinguish committed entries from half-written crash dirs!
+  if (!write_synced_text(temporary / ".committed", "v1\n", file_mode)) {
     remove_directory(temporary);
     return PersistentCacheError::Io;
   }
   if (read_only && (chmod((temporary / "kernel.so").c_str(), 0444) != 0 ||
                     chmod((temporary / "metadata.v1").c_str(), 0444) != 0 ||
+                    chmod((temporary / ".committed").c_str(), 0444) != 0 ||
                     chmod(temporary.c_str(), 0555) != 0)) {
     remove_directory(temporary);
     return PersistentCacheError::Io;
@@ -1102,16 +1169,35 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
     return PersistentCacheError::Io;
   }
 
+  // Optional deterministic EEXIST fault injection for unit testing lock-free collision verification.
+  const bool sim_eexist_committed = fault(state.config, CacheFaultPoint::OnEexistCommitted);
+  const bool sim_eexist_uncommitted = fault(state.config, CacheFaultPoint::OnEexistUncommitted);
+  if (sim_eexist_committed || sim_eexist_uncommitted) {
+    std::error_code sim_ec;
+    std::filesystem::create_directory(final_directory, sim_ec);
+    static_cast<void>(write_synced_file(final_directory / "kernel.so", artifact, file_mode));
+    static_cast<void>(
+        write_synced_text(final_directory / "metadata.v1", serialize_metadata(metadata), file_mode));
+    if (sim_eexist_committed) {
+      static_cast<void>(write_synced_text(final_directory / ".committed", "v1\n", file_mode));
+    }
+  }
+
   std::filesystem::rename(temporary, final_directory, error);
   if (error) {
     if (std::filesystem::exists(final_directory)) {
       remove_directory(temporary);
+      // Lock-free EEXIST benign-collision verification: require `.committed` sentinel + exact SHA256!
+      std::error_code comm_ec;
+      const bool has_committed_marker =
+          std::filesystem::exists(final_directory / ".committed", comm_ec) && !comm_ec;
       const auto existing_text = read_text(final_directory / "metadata.v1");
       const auto existing_metadata =
           existing_text.has_value() ? parse_metadata(*existing_text) : std::nullopt;
       const auto existing_artifact =
           read_binary(final_directory / "kernel.so", state.config.limits.maximum_entry_bytes);
-      const bool equivalent = existing_metadata.has_value() && existing_artifact.has_value() &&
+      const bool equivalent = has_committed_marker && existing_metadata.has_value() &&
+                              existing_artifact.has_value() &&
                               metadata_matches(*existing_metadata, cache_key,
                                                state.config.compiler_epoch, *existing_artifact) &&
                               existing_metadata->kernel_ir_schema == descriptor.kernel_ir_schema &&
@@ -1123,7 +1209,7 @@ PersistentCacheError publish_entry(PersistentArtifactCache::State& state,
     remove_directory(temporary);
     return PersistentCacheError::Io;
   }
-  if (!fsync_directory(parent)) {
+  if (!fsync_directory_chain(parent, epoch_root)) {
     return PersistentCacheError::Io;
   }
   return fault(state.config, CacheFaultPoint::AfterRename) ? PersistentCacheError::Io
@@ -1213,8 +1299,9 @@ PersistentCacheLookup PersistentArtifactCache::lookup(std::uint32_t uid, std::st
     if (tier == PersistentCacheTier::MutableUser) {
       mutable_pin = acquire_shared_entry_pin(directory / "kernel.so");
       if (mutable_pin.has_value()) {
-        artifact =
-            read_binary_descriptor(mutable_pin->get(), state_->config.limits.maximum_entry_bytes);
+        artifact = read_binary_descriptor(
+            mutable_pin->get(), state_->config.limits.maximum_entry_bytes,
+            fault(state_->config, CacheFaultPoint::OnArtifactReadEofPeek));
       }
     } else {
       artifact = read_binary(directory / "kernel.so", state_->config.limits.maximum_entry_bytes);
@@ -1366,7 +1453,8 @@ PersistentArtifactCache::reserve(std::uint32_t uid, std::string_view cache_key, 
   }
   const auto user_epoch = user_epoch_directory(state_->config, uid);
   const auto uid_root = state_->config.mutable_root / "users" / std::to_string(uid);
-  if (!ensure_directory(uid_root, 0700) || !ensure_directory(user_epoch, 0700)) {
+  if (!ensure_directory_with_sgid(uid_root, 0700, state_->config.shared_group_cache) ||
+      !ensure_directory_with_sgid(user_epoch, 0700, state_->config.shared_group_cache)) {
     return {.error = PersistentCacheError::Io, .reservation = std::nullopt};
   }
   auto active_reservations = scan_reservations(state_->config);

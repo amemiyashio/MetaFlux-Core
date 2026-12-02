@@ -7,6 +7,7 @@ target_link_libraries(
   metaflux_compute_vulkan_uni_operators_test
   PRIVATE
     MetaFlux::ComputeVulkanUni
+    MetaFlux::ComputeDispatch
     MetaFlux::BackendPluginApi
     ${CMAKE_DL_LIBS}
 )

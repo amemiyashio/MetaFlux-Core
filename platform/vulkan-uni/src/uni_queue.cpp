@@ -57,6 +57,12 @@ UniGraph::~UniGraph() noexcept {
   }
   const VkDevice dev = device->handle();
   const auto& d = device->ddisp();
+  for (auto& qp : query_pools) {
+    if (qp != VK_NULL_HANDLE && d.destroy_query_pool != nullptr) {
+      d.destroy_query_pool(dev, qp, nullptr);
+      qp = VK_NULL_HANDLE;
+    }
+  }
   if (fallback_pool != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
     d.destroy_descriptor_pool(dev, fallback_pool, nullptr);
     fallback_pool = VK_NULL_HANDLE;
@@ -66,6 +72,81 @@ UniGraph::~UniGraph() noexcept {
     command_pool = VK_NULL_HANDLE;
   }
   cmd = VK_NULL_HANDLE;
+  pingpong_cmd = VK_NULL_HANDLE;
+}
+
+mf_backend_status_v1 UniGraph::read_timestamps(mf_backend_timestamp_record_v1* out_records,
+                                               std::uint32_t capacity,
+                                               std::uint32_t* out_count) const noexcept {
+  if (out_count == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  *out_count = 0U;
+  if (device == nullptr || device->handle() == VK_NULL_HANDLE || scope_ids.empty() ||
+      query_pools[0] == VK_NULL_HANDLE) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const auto& info = device->info();
+  if (info.timestamp_period <= 0.0F || info.compute_timestamp_valid_bits == 0U) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const auto& d = device->ddisp();
+  const VkDevice dev = device->handle();
+  const std::uint32_t num_scopes = static_cast<std::uint32_t>(scope_ids.size());
+  const std::uint32_t num_queries = num_scopes * 2U;
+  const std::uint64_t mask = (info.compute_timestamp_valid_bits >= 64U)
+                                 ? ~std::uint64_t(0U)
+                                 : ((std::uint64_t(1U) << info.compute_timestamp_valid_bits) - 1U);
+
+  // Prefer the most recently submitted half; if still in flight (2-deep ZOS overlap),
+  // seamlessly fall back to the completed alternate ping-pong half.
+  const std::array<std::uint32_t, 2> order = {next_half ^ 1U, next_half};
+  std::vector<std::uint64_t> raw(static_cast<std::size_t>(num_queries) * 2U, 0U);
+  for (std::uint32_t h : order) {
+    if (!half_submitted[h] || half_read[h] || query_pools[h] == VK_NULL_HANDLE) {
+      continue;
+    }
+    const VkResult res = d.get_query_pool_results(
+        dev, query_pools[h], 0U, num_queries, raw.size() * sizeof(std::uint64_t), raw.data(),
+        2U * sizeof(std::uint64_t),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (res != VK_SUCCESS) {
+      continue;
+    }
+    bool all_avail = true;
+    for (std::uint32_t q = 0U; q < num_queries; ++q) {
+      if (raw[static_cast<std::size_t>(q) * 2U + 1U] == 0U) {
+        all_avail = false;
+        break;
+      }
+    }
+    if (!all_avail) {
+      continue;
+    }
+    const std::uint32_t emit =
+        (out_records != nullptr) ? std::min(num_scopes, capacity) : 0U;
+    std::uint64_t total_ns = 0U;
+    for (std::uint32_t i = 0U; i < num_scopes; ++i) {
+      const std::uint64_t t0 = raw[static_cast<std::size_t>(i) * 4U + 0U];
+      const std::uint64_t t1 = raw[static_cast<std::size_t>(i) * 4U + 2U];
+      const std::uint64_t delta = (t1 - t0) & mask;
+      const std::uint64_t ns =
+          static_cast<std::uint64_t>(static_cast<double>(delta) * static_cast<double>(info.timestamp_period));
+      total_ns += ns;
+      if (i < emit) {
+        out_records[i].scope_id = scope_ids[i];
+        out_records[i].flags = MF_BACKEND_TS_FLAG_FROM_GRAPH;
+        out_records[i].start_ticks = t0;
+        out_records[i].end_ticks = t1;
+        out_records[i].duration_ns = ns;
+      }
+    }
+    device->accumulated_active_ns.fetch_add(total_ns, std::memory_order_relaxed);
+    half_read[h] = true;
+    *out_count = emit;
+    return MF_BACKEND_SUCCESS;
+  }
+  return MF_BACKEND_SUCCESS;
 }
 
 UniQueue::UniQueue(UniDevice& device) : device_(device) {
@@ -80,6 +161,12 @@ void UniQueue::abort_capture_locked() noexcept {
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   if (dev != VK_NULL_HANDLE) {
+    for (auto& qp : capture_query_pools_) {
+      if (qp != VK_NULL_HANDLE && d.destroy_query_pool != nullptr) {
+        d.destroy_query_pool(dev, qp, nullptr);
+      }
+      qp = VK_NULL_HANDLE;
+    }
     if (capture_fallback_pool_ != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
       d.destroy_descriptor_pool(dev, capture_fallback_pool_, nullptr);
     }
@@ -90,6 +177,10 @@ void UniQueue::abort_capture_locked() noexcept {
   capture_fallback_pool_ = VK_NULL_HANDLE;
   capture_pool_ = VK_NULL_HANDLE;
   capture_cmd_ = VK_NULL_HANDLE;
+  capture_pingpong_cmd_ = VK_NULL_HANDLE;
+  capture_query_capacity_ = 0U;
+  capture_scope_ids_.clear();
+  capture_open_scope_idx_ = -1;
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
@@ -116,6 +207,14 @@ void UniQueue::destroy_handles() noexcept {
     }
 
     for (auto& slot : slots_) {
+      if (slot.query_pool != VK_NULL_HANDLE && d.destroy_query_pool != nullptr) {
+        d.destroy_query_pool(dev, slot.query_pool, nullptr);
+        slot.query_pool = VK_NULL_HANDLE;
+        slot.query_capacity = 0U;
+      }
+      slot.scope_ids.clear();
+      slot.open_scope_idx = -1;
+      slot.timestamps_harvested = true;
       if (slot.fallback_pool != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
         d.destroy_descriptor_pool(dev, slot.fallback_pool, nullptr);
         slot.fallback_pool = VK_NULL_HANDLE;
@@ -390,6 +489,59 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
   return wres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
 }
 
+void UniQueue::harvest_slot_timestamps_locked(CommandSlot& slot) noexcept {
+  if (slot.timestamps_harvested || slot.query_pool == VK_NULL_HANDLE || slot.scope_ids.empty()) {
+    slot.timestamps_harvested = true;
+    return;
+  }
+  const auto& info = device_.info();
+  const std::uint32_t valid_bits =
+      is_transfer_only_ ? info.transfer_timestamp_valid_bits : info.compute_timestamp_valid_bits;
+  if (info.timestamp_period <= 0.0F || valid_bits == 0U) {
+    slot.timestamps_harvested = true;
+    return;
+  }
+  const std::uint32_t num_scopes = static_cast<std::uint32_t>(slot.scope_ids.size());
+  const std::uint32_t num_queries = num_scopes * 2U;
+  std::vector<std::uint64_t> raw(static_cast<std::size_t>(num_queries) * 2U, 0U);
+  const VkResult res = device_.ddisp().get_query_pool_results(
+      device_.handle(), slot.query_pool, 0U, num_queries, raw.size() * sizeof(std::uint64_t),
+      raw.data(), 2U * sizeof(std::uint64_t),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+  if (res != VK_SUCCESS) {
+    return;
+  }
+  for (std::uint32_t q = 0U; q < num_queries; ++q) {
+    if (raw[static_cast<std::size_t>(q) * 2U + 1U] == 0U) {
+      return;
+    }
+  }
+  const std::uint64_t mask = (valid_bits >= 64U) ? ~std::uint64_t(0U)
+                                                 : ((std::uint64_t(1U) << valid_bits) - 1U);
+  std::uint64_t total_ns = 0U;
+  constexpr std::size_t kMaxBufferedRecords = 4096U;
+  for (std::uint32_t i = 0U; i < num_scopes; ++i) {
+    const std::uint64_t t0 = raw[static_cast<std::size_t>(i) * 4U + 0U];
+    const std::uint64_t t1 = raw[static_cast<std::size_t>(i) * 4U + 2U];
+    const std::uint64_t delta = (t1 - t0) & mask;
+    const std::uint64_t ns = static_cast<std::uint64_t>(
+        static_cast<double>(delta) * static_cast<double>(info.timestamp_period));
+    total_ns += ns;
+    mf_backend_timestamp_record_v1 rec{};
+    rec.scope_id = slot.scope_ids[i];
+    rec.flags = 0U;
+    rec.start_ticks = t0;
+    rec.end_ticks = t1;
+    rec.duration_ns = ns;
+    if (completed_timestamps_.size() >= kMaxBufferedRecords) {
+      completed_timestamps_.pop_front();
+    }
+    completed_timestamps_.push_back(rec);
+  }
+  device_.accumulated_active_ns.fetch_add(total_ns, std::memory_order_relaxed);
+  slot.timestamps_harvested = true;
+}
+
 mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline_value) noexcept {
   auto& slot = slots_[active_slot_];
   if (slot.pending_timeline > retired_timeline_) {
@@ -404,9 +556,28 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
       return ret_st;
     }
   }
+  harvest_slot_timestamps_locked(slot);
 
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
+  if (timestamps_enabled_) {
+    const std::uint32_t want_queries = timestamp_max_scopes_ * 2U;
+    if (slot.query_pool != VK_NULL_HANDLE && slot.query_capacity < want_queries) {
+      d.destroy_query_pool(dev, slot.query_pool, nullptr);
+      slot.query_pool = VK_NULL_HANDLE;
+      slot.query_capacity = 0U;
+    }
+    if (slot.query_pool == VK_NULL_HANDLE) {
+      VkQueryPoolCreateInfo qpci{};
+      qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qpci.queryCount = want_queries;
+      if (d.create_query_pool(dev, &qpci, nullptr, &slot.query_pool) != VK_SUCCESS) {
+        return MF_BACKEND_OUT_OF_MEMORY;
+      }
+      slot.query_capacity = want_queries;
+    }
+  }
   if (slot.fallback_pool != VK_NULL_HANDLE) {
     if (d.reset_descriptor_pool(dev, slot.fallback_pool, 0U) != VK_SUCCESS) {
       return MF_BACKEND_INTERNAL_ERROR;
@@ -423,6 +594,12 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
+  slot.scope_ids.clear();
+  slot.open_scope_idx = -1;
+  slot.timestamps_harvested = true;
+  if (timestamps_enabled_ && slot.query_pool != VK_NULL_HANDLE) {
+    d.cmd_reset_query_pool(slot.cmd, slot.query_pool, 0U, slot.query_capacity);
+  }
   slot.pending_timeline = timeline_value;
   slot.dispatch_count = 0U;
   slot.last_pipeline = VK_NULL_HANDLE;
@@ -617,6 +794,10 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
     return MF_BACKEND_SUCCESS;
   }
 
+  if (slot.open_scope_idx >= 0 && !slot.scope_ids.empty()) {
+    slot.scope_ids.pop_back();
+    slot.open_scope_idx = -1;
+  }
   const auto& d = device_.ddisp();
   emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
   if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
@@ -859,15 +1040,43 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   };
 
   if (capturing_) {
+    const std::uint32_t prior = capture_dispatch_count_;
+    const bool had_overflow = capture_hazard_.overflow;
+    const auto prev_writes = capture_hazard_.write_count;
+    const auto prev_reads = capture_hazard_.read_count;
+    const bool need_cap_bar = [&]() noexcept {
+      if (prior == 0U) return false;
+      if (force_barrier_ || had_overflow || op_hazard_overflow) return true;
+      for (std::uint32_t r = 0U; r < op_read_count; ++r) {
+        if (capture_hazard_.contains_write(op_reads[r])) return true;
+      }
+      for (std::uint32_t w = 0U; w < op_write_count; ++w) {
+        if (capture_hazard_.contains_write(op_writes[w]) ||
+            capture_hazard_.contains_read(op_writes[w])) return true;
+      }
+      return false;
+    }();
+    (void)prev_writes;
+    (void)prev_reads;
     check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && need_cap_bar) {
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+    }
     if (capture_last_pipeline_ != pipeline.handle()) {
       d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      }
       capture_last_pipeline_ = pipeline.handle();
     }
     if (!is_bda && ssbo_count > 0U) {
       if (device_.uses_push_descriptor()) {
         d.cmd_push_descriptor_set_khr(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                       pipeline.layout(), 0U, ssbo_count, ssbo_writes.data());
+        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+          d.cmd_push_descriptor_set_khr(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        pipeline.layout(), 0U, ssbo_count, ssbo_writes.data());
+        }
       } else {
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
@@ -885,6 +1094,10 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
         d.cmd_bind_descriptor_sets(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
                                    0U, 1U, &set, 0U, nullptr);
+        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+          d.cmd_bind_descriptor_sets(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                     pipeline.layout(), 0U, 1U, &set, 0U, nullptr);
+        }
       }
     }
     const std::uint32_t push_bytes = static_cast<std::uint32_t>(align_up_sz(push_cursor, 4U));
@@ -893,8 +1106,15 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
           std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
       d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
                            send_bytes, push_buf.data());
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                             0U, send_bytes, push_buf.data());
+      }
     }
     d.cmd_dispatch(capture_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      d.cmd_dispatch(capture_pingpong_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
+    }
     ++capture_dispatch_count_;
     if (out_timeline != nullptr) {
       *out_timeline = 0U;
@@ -1016,17 +1236,30 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   if (capturing_) {
     if (capture_dispatch_count_ > 0U && !skip_barrier) {
       emit_intra_batch_barrier_locked(capture_cmd_);
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+      }
     }
     capture_hazard_.overflow = true;
     if (capture_last_pipeline_ != pipeline.handle()) {
       d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+      }
       capture_last_pipeline_ = pipeline.handle();
     }
     if (send_bytes > 0U) {
       d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
                            send_bytes, push_buf.data());
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                             0U, send_bytes, push_buf.data());
+      }
     }
     d.cmd_dispatch(capture_cmd_, gx, gy, gz);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      d.cmd_dispatch(capture_pingpong_cmd_, gx, gy, gz);
+    }
     ++capture_dispatch_count_;
     return MF_BACKEND_SUCCESS;
   }
@@ -1104,8 +1337,19 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   region.size = bytes;
 
   if (capturing_) {
+    const bool need_copy_bar =
+        capture_dispatch_count_ > 0U &&
+        (force_barrier_ || capture_hazard_.overflow || src_handle == 0U || dst_handle == 0U ||
+         capture_hazard_.contains_write(src_handle) || capture_hazard_.contains_write(dst_handle) ||
+         capture_hazard_.contains_read(dst_handle));
     check_copy_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && need_copy_bar) {
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+    }
     device_.ddisp().cmd_copy_buffer(capture_cmd_, src_buffer, dst_buffer, 1U, &region);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      device_.ddisp().cmd_copy_buffer(capture_pingpong_cmd_, src_buffer, dst_buffer, 1U, &region);
+    }
     ++capture_dispatch_count_;
     if (out_timeline != nullptr) {
       *out_timeline = 0U;
@@ -1156,14 +1400,38 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
+  const auto& info = device_.info();
+  const std::uint32_t valid_bits =
+      is_transfer_only_ ? info.transfer_timestamp_valid_bits : info.compute_timestamp_valid_bits;
+  const bool with_pingpong_ts =
+      timestamps_enabled_ && info.timestamp_period > 0.0F && valid_bits > 0U;
+
   VkCommandBufferAllocateInfo cb_alloc{};
   cb_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
   cb_alloc.commandPool = capture_pool_;
   cb_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cb_alloc.commandBufferCount = 1U;
-  if (d.allocate_command_buffers(dev, &cb_alloc, &capture_cmd_) != VK_SUCCESS) {
+  cb_alloc.commandBufferCount = with_pingpong_ts ? 2U : 1U;
+  std::array<VkCommandBuffer, 2> cbs{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  if (d.allocate_command_buffers(dev, &cb_alloc, cbs.data()) != VK_SUCCESS) {
     abort_capture_locked();
     return MF_BACKEND_INTERNAL_ERROR;
+  }
+  capture_cmd_ = cbs[0];
+  capture_pingpong_cmd_ = with_pingpong_ts ? cbs[1] : VK_NULL_HANDLE;
+
+  if (with_pingpong_ts) {
+    const std::uint32_t qcount = timestamp_max_scopes_ * 2U;
+    VkQueryPoolCreateInfo qpci{};
+    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = qcount;
+    for (std::uint32_t h = 0U; h < 2U; ++h) {
+      if (d.create_query_pool(dev, &qpci, nullptr, &capture_query_pools_[h]) != VK_SUCCESS) {
+        abort_capture_locked();
+        return MF_BACKEND_OUT_OF_MEMORY;
+      }
+    }
+    capture_query_capacity_ = qcount;
   }
 
   if (!is_transfer_only_ && !device_.uses_push_descriptor()) {
@@ -1183,12 +1451,23 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
 
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+  begin.flags = with_pingpong_ts ? 0U : VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
   if (d.begin_command_buffer(capture_cmd_, &begin) != VK_SUCCESS) {
     abort_capture_locked();
     return MF_BACKEND_INTERNAL_ERROR;
   }
+  if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+    if (d.begin_command_buffer(capture_pingpong_cmd_, &begin) != VK_SUCCESS) {
+      abort_capture_locked();
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+    d.cmd_reset_query_pool(capture_cmd_, capture_query_pools_[0], 0U, capture_query_capacity_);
+    d.cmd_reset_query_pool(capture_pingpong_cmd_, capture_query_pools_[1], 0U,
+                           capture_query_capacity_);
+  }
 
+  capture_scope_ids_.clear();
+  capture_open_scope_idx_ = -1;
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
@@ -1203,11 +1482,23 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
+  if (capture_open_scope_idx_ >= 0 && !capture_scope_ids_.empty()) {
+    capture_scope_ids_.pop_back();
+    capture_open_scope_idx_ = -1;
+  }
   const auto& d = device_.ddisp();
   if (capture_dispatch_count_ > 0U) {
     emit_intra_batch_barrier_locked(capture_cmd_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+    }
   }
   if (d.end_command_buffer(capture_cmd_) != VK_SUCCESS) {
+    abort_capture_locked();
+    return MF_BACKEND_INTERNAL_ERROR;
+  }
+  if (capture_pingpong_cmd_ != VK_NULL_HANDLE &&
+      d.end_command_buffer(capture_pingpong_cmd_) != VK_SUCCESS) {
     abort_capture_locked();
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -1217,6 +1508,10 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
     g->device = &device_;
     g->command_pool = capture_pool_;
     g->cmd = capture_cmd_;
+    g->pingpong_cmd = capture_pingpong_cmd_;
+    g->query_pools = capture_query_pools_;
+    g->query_capacity = capture_query_capacity_;
+    g->scope_ids = std::move(capture_scope_ids_);
     g->fallback_pool = capture_fallback_pool_;
     g->dispatch_count = capture_dispatch_count_;
     g->queue_family_index = queue_family_index_;
@@ -1228,6 +1523,11 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
 
   capture_pool_ = VK_NULL_HANDLE;
   capture_cmd_ = VK_NULL_HANDLE;
+  capture_pingpong_cmd_ = VK_NULL_HANDLE;
+  capture_query_pools_ = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  capture_query_capacity_ = 0U;
+  capture_scope_ids_.clear();
+  capture_open_scope_idx_ = -1;
   capture_fallback_pool_ = VK_NULL_HANDLE;
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_dispatch_count_ = 0U;
@@ -1252,11 +1552,44 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
     }
   }
 
-  // Coalesce back-to-back graph replays into ONE vkQueueSubmit2 (eliminating N-1 ioctls!).
-  if (pending_graph_count_ == 0U) {
+  VkCommandBuffer chosen_cmd = graph.cmd;
+  if (graph.pingpong_cmd != VK_NULL_HANDLE) {
+    const std::uint32_t h = graph.next_half;
+    // Never enqueue the same ping-pong half twice in one unsubmitted batch.
+    if (pending_graph_count_ > 0U && graph.half_submitted[h] &&
+        graph.half_timeline[h] == pending_graph_timeline_) {
+      const auto fl_st = flush_pending_graphs_locked(false);
+      if (fl_st != MF_BACKEND_SUCCESS) {
+        return fl_st;
+      }
+    }
+    // Under 2-deep ZOS overlap, half h finished on step t-2; wait only if still in flight.
+    if (graph.half_submitted[h] && graph.half_timeline[h] > retired_timeline_) {
+      update_completed_from_host_fence_locked();
+      if (graph.half_timeline[h] > completed_timeline_) {
+        const auto wst = wait_timeline_locked(graph.half_timeline[h], kDefaultTimeoutNs);
+        if (wst != MF_BACKEND_SUCCESS) {
+          return wst;
+        }
+      }
+      const auto rst = ensure_retired_locked(graph.half_timeline[h], kDefaultTimeoutNs);
+      if (rst != MF_BACKEND_SUCCESS) {
+        return rst;
+      }
+    }
+    chosen_cmd = (h == 0U) ? graph.cmd : graph.pingpong_cmd;
+    if (pending_graph_count_ == 0U) {
+      pending_graph_timeline_ = next_timeline_++;
+    }
+    graph.half_timeline[h] = pending_graph_timeline_;
+    graph.half_submitted[h] = true;
+    graph.half_read[h] = false;
+    graph.next_half = h ^ 1U;
+  } else if (pending_graph_count_ == 0U) {
     pending_graph_timeline_ = next_timeline_++;
   }
-  pending_graphs_[pending_graph_count_++] = graph.cmd;
+
+  pending_graphs_[pending_graph_count_++] = chosen_cmd;
   pending_graph_dispatches_ += graph.dispatch_count;
   last_recorded_timeline_ = pending_graph_timeline_;
   if (out_timeline != nullptr) {
@@ -1266,6 +1599,152 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
   if (pending_graph_count_ >= kMaxCoalescedGraphs) {
     return flush_pending_graphs_locked(false);
   }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::set_timestamps(bool enable, std::uint32_t max_scopes) noexcept {
+  std::lock_guard lock(mutex_);
+  if (capturing_) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto& info = device_.info();
+  const std::uint32_t valid_bits =
+      is_transfer_only_ ? info.transfer_timestamp_valid_bits : info.compute_timestamp_valid_bits;
+  if (enable && (info.timestamp_period <= 0.0F || valid_bits == 0U)) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (slots_[active_slot_].recording) {
+    const auto fl_st = flush_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+  timestamps_enabled_ = enable;
+  if (enable) {
+    const std::uint32_t clamped = std::clamp(max_scopes == 0U ? 64U : max_scopes, 1U, 256U);
+    timestamp_max_scopes_ = clamped;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::begin_scope(std::uint32_t scope_id) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!timestamps_enabled_) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const auto& d = device_.ddisp();
+  if (capturing_) {
+    if (capture_query_pools_[0] == VK_NULL_HANDLE || capture_open_scope_idx_ >= 0 ||
+        capture_scope_ids_.size() * 2U + 2U > capture_query_capacity_) {
+      return MF_BACKEND_SUCCESS;
+    }
+    const std::uint32_t idx = static_cast<std::uint32_t>(capture_scope_ids_.size());
+    capture_scope_ids_.push_back(scope_id);
+    capture_open_scope_idx_ = static_cast<std::int32_t>(idx);
+    d.cmd_write_timestamp2(capture_cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                           capture_query_pools_[0], idx * 2U);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      d.cmd_write_timestamp2(capture_pingpong_cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                             capture_query_pools_[1], idx * 2U);
+    }
+    return MF_BACKEND_SUCCESS;
+  }
+
+  if (pending_graph_count_ > 0U) {
+    const auto fl_st = flush_pending_graphs_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+  const auto rec_st = ensure_recording_locked();
+  if (rec_st != MF_BACKEND_SUCCESS) {
+    return rec_st;
+  }
+  auto& slot = slots_[active_slot_];
+  if (slot.query_pool == VK_NULL_HANDLE || slot.open_scope_idx >= 0 ||
+      slot.scope_ids.size() * 2U + 2U > slot.query_capacity) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const std::uint32_t idx = static_cast<std::uint32_t>(slot.scope_ids.size());
+  slot.scope_ids.push_back(scope_id);
+  slot.open_scope_idx = static_cast<std::int32_t>(idx);
+  slot.timestamps_harvested = false;
+  d.cmd_write_timestamp2(slot.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.query_pool, idx * 2U);
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::end_scope(std::uint32_t scope_id) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!timestamps_enabled_) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const auto& d = device_.ddisp();
+  if (capturing_) {
+    if (capture_open_scope_idx_ < 0 || capture_query_pools_[0] == VK_NULL_HANDLE) {
+      return MF_BACKEND_SUCCESS;
+    }
+    const std::uint32_t idx = static_cast<std::uint32_t>(capture_open_scope_idx_);
+    if (idx < capture_scope_ids_.size() && capture_scope_ids_[idx] != scope_id) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    d.cmd_write_timestamp2(capture_cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                           capture_query_pools_[0], idx * 2U + 1U);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      d.cmd_write_timestamp2(capture_pingpong_cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                             capture_query_pools_[1], idx * 2U + 1U);
+    }
+    capture_open_scope_idx_ = -1;
+    return MF_BACKEND_SUCCESS;
+  }
+
+  auto& slot = slots_[active_slot_];
+  if (!slot.recording || slot.open_scope_idx < 0 || slot.query_pool == VK_NULL_HANDLE) {
+    return MF_BACKEND_SUCCESS;
+  }
+  const std::uint32_t idx = static_cast<std::uint32_t>(slot.open_scope_idx);
+  if (idx < slot.scope_ids.size() && slot.scope_ids[idx] != scope_id) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  d.cmd_write_timestamp2(slot.cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, slot.query_pool,
+                         idx * 2U + 1U);
+  slot.open_scope_idx = -1;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::read_timestamps(mf_backend_timestamp_record_v1* out_records,
+                                               std::uint32_t capacity,
+                                               std::uint32_t* out_count) noexcept {
+  if (out_count == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  *out_count = 0U;
+  std::lock_guard lock(mutex_);
+  update_completed_from_host_fence_locked();
+  if (completed_timeline_ < submitted_timeline_ && timeline_sem_ != VK_NULL_HANDLE) {
+    std::uint64_t val = 0U;
+    if (device_.ddisp().get_semaphore_counter_value(device_.handle(), timeline_sem_, &val) ==
+        VK_SUCCESS) {
+      if (val > completed_timeline_) {
+        completed_timeline_ = val;
+      }
+      if (val > retired_timeline_) {
+        retired_timeline_ = val;
+      }
+    }
+  }
+  for (auto& slot : slots_) {
+    if (!slot.recording && !slot.timestamps_harvested && slot.pending_timeline > 0U &&
+        slot.pending_timeline <= completed_timeline_) {
+      harvest_slot_timestamps_locked(slot);
+    }
+  }
+  const std::uint32_t avail = static_cast<std::uint32_t>(completed_timestamps_.size());
+  const std::uint32_t emit = (out_records != nullptr) ? std::min(avail, capacity) : 0U;
+  for (std::uint32_t i = 0U; i < emit; ++i) {
+    out_records[i] = completed_timestamps_.front();
+    completed_timestamps_.pop_front();
+  }
+  *out_count = emit;
   return MF_BACKEND_SUCCESS;
 }
 

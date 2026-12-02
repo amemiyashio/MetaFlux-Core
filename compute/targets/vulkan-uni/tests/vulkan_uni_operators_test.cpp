@@ -3,9 +3,12 @@
 #endif
 
 #include "metaflux/backend/api.h"
+#include "metaflux/compute/hw_cost_model.h"
+#include "metaflux/compute/numerical_metrics.h"
 #include "metaflux/compute/vulkan_uni/dispatcher.hpp"
 #include "metaflux/operators/kv_block_allocator.hpp"
 #include "metaflux/operators/registry.hpp"
+#include "metaflux/operators/structured_output.hpp"
 
 #include <dlfcn.h>
 
@@ -1331,12 +1334,1002 @@ int main(int argc, char** argv) {
     std::printf("[PASS] moe_grouped_gemm_f16 (8 experts w/ empty+37tok; weighted=%.2e, unweighted=%.2e)\n",
                 max_err_w, max_err_u);
   }
+
+  // 15. Route A: kernelkit adversarial stress (NaN-poisoned unallocated KV slots, 256x outlier
+  //     spikes for Skip-Scale Lazy Online Softmax, epilogue Attention Sinks FP64 parity,
+  //     Overhead-Aware Split-KV cost model, and Schulman k3 KL / symmetric cosine diff).
+  {
+    // 15a. Overhead-aware Split-KV planner invariants
+    mf_hw_desc_t hw = mf_hw_desc_default_rdna3(12U);
+    hw.batch_invariant = 0U;
+    const auto p_small = mf_select_attn_split_kv(&hw, 1U, 4U, 7U, 128U, 64U, 16U);
+    assert(p_small.num_splits == 1U);
+    const auto p_long = mf_select_attn_split_kv(&hw, 1U, 4U, 7U, 2048U, 64U, 16U);
+    assert(p_long.num_splits >= 2U && p_long.num_splits <= 16U);
+    const auto p_wide = mf_select_attn_split_kv(&hw, 64U, 4U, 7U, 2048U, 64U, 16U);
+    assert(p_wide.num_splits == 1U);
+    hw.batch_invariant = 1U;
+    const auto p_det = mf_select_attn_split_kv(&hw, 1U, 4U, 7U, 2048U, 64U, 16U);
+    assert(p_det.num_splits == 1U);
+
+    // 15b. Paged Attention w/ NaN-poisoned tail/unused physical slots + 256x outlier spikes + Sinks
+    constexpr std::uint32_t kBatch = 2U;
+    constexpr std::uint32_t kQHeads = 8U;
+    constexpr std::uint32_t kKvHeads = 2U;
+    constexpr std::uint32_t kHeadDim = 128U;
+    constexpr std::uint32_t kBlkSz = 16U;
+    constexpr std::uint32_t kTotalBlks = 24U;
+    constexpr std::uint32_t kMaxBlks = 10U;
+    const std::vector<std::uint32_t> ctx_lens = {135U, 99U};
+    const float sm_scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+
+    // Poison ENTIRE K/V cache with FP16 NaN (0x7E00U) first — any unmasked OOB read leaks NaN!
+    const std::size_t kv_elems =
+        static_cast<std::size_t>(kTotalBlks) * kKvHeads * kBlkSz * kHeadDim;
+    std::vector<std::uint16_t> h_k(kv_elems, static_cast<std::uint16_t>(0x7E00U));
+    std::vector<std::uint16_t> h_v(kv_elems, static_cast<std::uint16_t>(0x7E00U));
+    std::vector<std::uint16_t> h_q(kBatch * kQHeads * kHeadDim);
+    std::vector<float> h_sinks(kQHeads);
+    std::mt19937 rng15(20261202U);
+    std::uniform_real_distribution<float> dist15(-0.4F, 0.4F);
+    for (auto& qv : h_q) qv = float_to_fp16(dist15(rng15));
+    for (std::uint32_t h = 0U; h < kQHeads; ++h) {
+      h_sinks[h] = (h == 0U) ? -10.0F : (h == 1U ? 8.5F : -1.5F + 0.75F * static_cast<float>(h));
+    }
+
+    std::vector<std::uint32_t> h_bt(kBatch * kMaxBlks, 0xDEADU);
+    std::uint32_t next_phys = 1U; // deliberately leave block 0 NaN-poisoned!
+    for (std::uint32_t b = 0U; b < kBatch; ++b) {
+      const std::uint32_t nblks = (ctx_lens[b] + kBlkSz - 1U) / kBlkSz;
+      for (std::uint32_t lb = 0U; lb < nblks; ++lb) {
+        const std::uint32_t pb = next_phys++;
+        h_bt[b * kMaxBlks + lb] = pb;
+        const std::uint32_t tok_end = std::min(kBlkSz, ctx_lens[b] - lb * kBlkSz);
+        for (std::uint32_t kh = 0U; kh < kKvHeads; ++kh) {
+          for (std::uint32_t t = 0U; t < tok_end; ++t) {
+            const std::uint32_t gpos = lb * kBlkSz + t;
+            // Inject k_amplifier 16x-32x outlier spikes at late blocks to trigger Skip-Scale!
+            const float amp = (gpos == 20U) ? 8.0F : ((gpos == 75U) ? 24.0F : ((gpos == 120U) ? 48.0F : 1.0F));
+            for (std::uint32_t d = 0U; d < kHeadDim; ++d) {
+              const std::size_t off =
+                  (((static_cast<std::size_t>(pb) * kKvHeads + kh) * kBlkSz + t) * kHeadDim) + d;
+              h_k[off] = float_to_fp16(dist15(rng15) * amp);
+              h_v[off] = float_to_fp16(dist15(rng15));
+            }
+          }
+        }
+      }
+    }
+
+    // Execute DUT BEFORE reference (FlashMLA anti-stale-memory discipline).
+    const auto dm_q = upload_vec(api, inst, ctx, q, h_q);
+    const auto dm_k = upload_vec(api, inst, ctx, q, h_k);
+    const auto dm_v = upload_vec(api, inst, ctx, q, h_v);
+    const auto dm_bt = upload_vec(api, inst, ctx, q, h_bt);
+    const auto dm_cl = upload_vec(api, inst, ctx, q, ctx_lens);
+    const auto dm_sinks = upload_vec(api, inst, ctx, q, h_sinks);
+    mf_backend_memory_v1 dm_out = 0U;
+    assert(api->allocate_memory(inst, ctx, kBatch * kQHeads * kHeadDim * sizeof(float), 256U,
+                                &dm_out) == MF_BACKEND_SUCCESS);
+    assert(disp.paged_attention_f16(dm_q, dm_k, dm_v, dm_bt, dm_cl, dm_out, kBatch, kQHeads,
+                                    kKvHeads, kHeadDim, kBlkSz, kMaxBlks, sm_scale, 0U,
+                                    dm_sinks) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto gpu_out = download_vec<float>(api, inst, q, dm_out, kBatch * kQHeads * kHeadDim);
+
+    // FP64 reference with sinks
+    std::vector<float> ref_out(kBatch * kQHeads * kHeadDim, 0.0F);
+    const std::uint32_t gqa = kQHeads / kKvHeads;
+    for (std::uint32_t b = 0U; b < kBatch; ++b) {
+      const std::uint32_t cl = ctx_lens[b];
+      for (std::uint32_t qh = 0U; qh < kQHeads; ++qh) {
+        const std::uint32_t kh = qh / gqa;
+        std::vector<double> scores(cl, 0.0);
+        double max_s = static_cast<double>(h_sinks[qh]);
+        for (std::uint32_t pos = 0U; pos < cl; ++pos) {
+          const std::uint32_t pb = h_bt[b * kMaxBlks + (pos / kBlkSz)];
+          const std::uint32_t t = pos % kBlkSz;
+          double dot = 0.0;
+          for (std::uint32_t d = 0U; d < kHeadDim; ++d) {
+            const float qf = fp16_to_float(h_q[(b * kQHeads + qh) * kHeadDim + d]);
+            const std::size_t off =
+                (((static_cast<std::size_t>(pb) * kKvHeads + kh) * kBlkSz + t) * kHeadDim) + d;
+            dot += static_cast<double>(qf) * static_cast<double>(fp16_to_float(h_k[off]));
+          }
+          scores[pos] = dot * static_cast<double>(sm_scale);
+          max_s = std::max(max_s, scores[pos]);
+        }
+        double denom = std::exp(static_cast<double>(h_sinks[qh]) - max_s);
+        std::vector<double> acc(kHeadDim, 0.0);
+        for (std::uint32_t pos = 0U; pos < cl; ++pos) {
+          const double w = std::exp(scores[pos] - max_s);
+          denom += w;
+          const std::uint32_t pb = h_bt[b * kMaxBlks + (pos / kBlkSz)];
+          const std::uint32_t t = pos % kBlkSz;
+          for (std::uint32_t d = 0U; d < kHeadDim; ++d) {
+            const std::size_t off =
+                (((static_cast<std::size_t>(pb) * kKvHeads + kh) * kBlkSz + t) * kHeadDim) + d;
+            acc[d] += w * static_cast<double>(fp16_to_float(h_v[off]));
+          }
+        }
+        for (std::uint32_t d = 0U; d < kHeadDim; ++d) {
+          ref_out[(b * kQHeads + qh) * kHeadDim + d] = static_cast<float>(acc[d] / denom);
+        }
+      }
+    }
+
+    bool anom = false;
+    const double sym_cos =
+        mf_symmetric_cosine_diff_f32(gpu_out.data(), ref_out.data(), ref_out.size(), &anom);
+    double max_err = 0.0;
+    for (std::size_t i = 0U; i < ref_out.size(); ++i) {
+      assert(std::isfinite(gpu_out[i]));
+      max_err = std::max(max_err, std::fabs(static_cast<double>(gpu_out[i] - ref_out[i])));
+    }
+    assert(!anom && sym_cos < 1e-6 && max_err < 1e-4);
+
+    // 15c. Schulman k3 KL & symmetric cosine diff numerical metrics sanity
+    const auto d_same = mf_compare_logits_f32(ref_out.data(), ref_out.data(), ref_out.size());
+    assert(!d_same.anomaly_mismatch && d_same.kl_k3 == 0.0 && d_same.sym_cos_diff == 0.0);
+    const auto d_gpu = mf_compare_logits_f32(gpu_out.data(), ref_out.data(), ref_out.size());
+    assert(!d_gpu.anomaly_mismatch && d_gpu.kl_k3 < 1e-7 && d_gpu.sym_cos_diff < 1e-6);
+
+    api->free_memory(inst, dm_out);
+    api->free_memory(inst, dm_sinks);
+    api->free_memory(inst, dm_cl);
+    api->free_memory(inst, dm_bt);
+    api->free_memory(inst, dm_v);
+    api->free_memory(inst, dm_k);
+    api->free_memory(inst, dm_q);
+    std::printf(
+        "[PASS] route_a_kernelkit_stress (NaN-poison+outliers+sinks+splitkv; max_err=%.2e, "
+        "sym_cos=%.2e, kl_k3=%.2e, split2048=%u)\n",
+        max_err, sym_cos, d_gpu.kl_k3, p_long.num_splits);
+  }
+
+  // 16. Route B1: Token-Adjacent Micro-Scaled FP8 (528 B/tok) & FP4 (288 B/tok) KV Cache
+  //     + Absorbed DeepSeek MLA Decode Attention (d_nope=512 + decoupled k_pe=64 + paged + sinks)
+  {
+    auto decode_e4m3_b = [](std::uint8_t b) -> float {
+      const float sign = ((b & 0x80U) != 0U) ? -1.0F : 1.0F;
+      const std::uint32_t exp = (b >> 3U) & 0x0FU;
+      const std::uint32_t mant = b & 0x07U;
+      if (exp == 0U) return sign * static_cast<float>(mant) / 512.0F;
+      if (exp == 15U && mant == 7U) return 0.0F;
+      return sign * (1.0F + static_cast<float>(mant) * 0.125F) *
+             std::ldexp(1.0F, static_cast<int>(exp) - 7);
+    };
+    auto decode_fp4_b = [](std::uint8_t n) -> float {
+      static constexpr float kTbl[8] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
+      return ((n & 8U) != 0U ? -1.0F : 1.0F) * kTbl[n & 7U];
+    };
+
+    auto run_mla_v41 = [&](std::uint32_t fmt) -> std::pair<double, double> {
+      constexpr std::uint32_t kBatch = 2U;
+      constexpr std::uint32_t kHeads = 4U;
+      constexpr std::uint32_t kBlkSz = 8U;
+      constexpr std::uint32_t kMaxBlks = 16U;
+      constexpr std::uint32_t kTotalSlots = 160U;
+      const std::uint32_t kpe_off = (fmt == 0U) ? 528U : 288U;
+      const std::uint32_t tok_stride = kpe_off + 128U; // 656 B/tok (FP8) or 416 B/tok (FP4)
+      const float sm_scale = 1.0F / std::sqrt(576.0F);
+
+      std::mt19937 rng16(16001U + fmt * 77U);
+      std::normal_distribution<float> nd16(0.0F, 0.6F);
+      const std::vector<std::int32_t> ctx_lens = {61, 45};
+      const std::uint32_t n_tok = static_cast<std::uint32_t>(ctx_lens[0] + ctx_lens[1]);
+
+      // Build non-contiguous physical block table & slot mapping
+      std::vector<std::int32_t> h_bt(kBatch * kMaxBlks, 0);
+      std::vector<std::int32_t> h_slots(n_tok, 0);
+      std::uint32_t slot_cursor = 0U;
+      for (std::uint32_t b = 0U; b < kBatch; ++b) {
+        const std::uint32_t cl = static_cast<std::uint32_t>(ctx_lens[b]);
+        const std::uint32_t nb = (cl + kBlkSz - 1U) / kBlkSz;
+        for (std::uint32_t lb = 0U; lb < nb; ++lb) {
+          // Stride physical blocks non-sequentially across [0..19]
+          const std::int32_t pb = static_cast<std::int32_t>((b * 9U + (nb - 1U - lb)) % 20U);
+          h_bt[b * kMaxBlks + lb] = pb;
+          for (std::uint32_t o = 0U; o < kBlkSz && lb * kBlkSz + o < cl; ++o) {
+            h_slots[slot_cursor++] = pb * static_cast<std::int32_t>(kBlkSz) +
+                                     static_cast<std::int32_t>(o);
+          }
+        }
+      }
+
+      std::vector<float> h_ckv(n_tok * 512U);
+      std::vector<float> h_kpe(n_tok * 64U);
+      for (auto& v : h_ckv) v = nd16(rng16);
+      for (auto& v : h_kpe) v = nd16(rng16);
+      // Inject outlier channels to test micro-scaling accuracy
+      h_ckv[7U * 512U + 13U] = 18.5F;
+      h_ckv[35U * 512U + 257U] = -24.0F;
+
+      std::vector<float> h_qnope(kBatch * kHeads * 512U);
+      std::vector<float> h_qpe(kBatch * kHeads * 64U);
+      std::vector<float> h_sinks = {-2.5F, 0.25F, 1.5F, -1.0F};
+      for (auto& v : h_qnope) v = nd16(rng16) * 0.4F;
+      for (auto& v : h_qpe) v = nd16(rng16) * 0.4F;
+
+      const auto dm_ckv = upload_vec(api, inst, ctx, q, h_ckv);
+      const auto dm_kpe = upload_vec(api, inst, ctx, q, h_kpe);
+      const auto dm_slots = upload_vec(api, inst, ctx, q, h_slots);
+      const auto dm_qnope = upload_vec(api, inst, ctx, q, h_qnope);
+      const auto dm_qpe = upload_vec(api, inst, ctx, q, h_qpe);
+      const auto dm_bt = upload_vec(api, inst, ctx, q, h_bt);
+      const auto dm_cl = upload_vec(api, inst, ctx, q, ctx_lens);
+      const auto dm_sinks = upload_vec(api, inst, ctx, q, h_sinks);
+      mf_backend_memory_v1 dm_kv = 0U, dm_out = 0U;
+      assert(api->allocate_memory(inst, ctx, kTotalSlots * tok_stride, 256U, &dm_kv) ==
+             MF_BACKEND_SUCCESS);
+      assert(api->allocate_memory(inst, ctx, kBatch * kHeads * 512U * sizeof(float), 256U,
+                                  &dm_out) == MF_BACKEND_SUCCESS);
+
+      // Quantize c_KV + k_pe into token-adjacent V41 KV cache, then run absorbed MLA decode
+      assert(disp.kv_quant_v41(dm_ckv, dm_kpe, dm_kv, dm_slots, n_tok, tok_stride, kpe_off, fmt) ==
+             MF_BACKEND_SUCCESS);
+      assert(disp.mla_decode_v41(dm_qnope, dm_qpe, dm_kv, dm_bt, dm_cl, dm_out, dm_sinks, kBatch,
+                                 kHeads, 0U, kBlkSz, kMaxBlks, tok_stride, kpe_off, sm_scale,
+                                 fmt) == MF_BACKEND_SUCCESS);
+      assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+
+      const auto gpu_kv = download_vec<std::uint8_t>(api, inst, q, dm_kv, kTotalSlots * tok_stride);
+      const auto gpu_out = download_vec<float>(api, inst, q, dm_out, kBatch * kHeads * 512U);
+
+      // FP64 reference over EXACT quantized KV bytes (verifying decode kernel) AND vs unquantized
+      std::vector<float> ref_deq_out(kBatch * kHeads * 512U, 0.0F);
+      std::vector<float> ref_orig_out(kBatch * kHeads * 512U, 0.0F);
+      std::uint32_t tok_base = 0U;
+      for (std::uint32_t b = 0U; b < kBatch; ++b) {
+        const std::uint32_t cl = static_cast<std::uint32_t>(ctx_lens[b]);
+        for (std::uint32_t h = 0U; h < kHeads; ++h) {
+          const std::size_t q_row = static_cast<std::size_t>(b) * kHeads + h;
+          std::vector<double> sc_deq(cl, 0.0), sc_orig(cl, 0.0);
+          std::vector<std::vector<double>> v_deq(cl, std::vector<double>(512U, 0.0));
+          double max_deq = static_cast<double>(h_sinks[h]);
+          double max_orig = static_cast<double>(h_sinks[h]);
+          for (std::uint32_t t = 0U; t < cl; ++t) {
+            const std::int32_t pb = h_bt[b * kMaxBlks + (t / kBlkSz)];
+            const std::uint32_t phys_slot =
+                static_cast<std::uint32_t>(pb) * kBlkSz + (t % kBlkSz);
+            const std::uint8_t* rec = gpu_kv.data() + static_cast<std::size_t>(phys_slot) * tok_stride;
+            double d_deq = 0.0, d_orig = 0.0;
+            for (std::uint32_t d = 0U; d < 512U; ++d) {
+              double cv = 0.0;
+              if (fmt == 0U) {
+                const std::uint8_t eb = rec[512U + (d >> 5U)];
+                const float sc = (eb == 0U) ? 0.0F : std::ldexp(1.0F, static_cast<int>(eb) - 127);
+                cv = static_cast<double>(decode_e4m3_b(rec[d]) * sc);
+              } else {
+                const std::uint8_t sb = rec[256U + (d >> 4U)];
+                const float sc = decode_e4m3_b(sb);
+                const std::uint8_t byte = rec[d >> 1U];
+                const std::uint8_t nib = ((d & 1U) == 0U) ? (byte & 0x0FU) : (byte >> 4U);
+                cv = static_cast<double>(decode_fp4_b(nib) * sc);
+              }
+              v_deq[t][d] = cv;
+              d_deq += static_cast<double>(h_qnope[q_row * 512U + d]) * cv;
+              d_orig += static_cast<double>(h_qnope[q_row * 512U + d]) *
+                        static_cast<double>(h_ckv[(tok_base + t) * 512U + d]);
+            }
+            for (std::uint32_t d = 0U; d < 64U; ++d) {
+              std::uint16_t kpe16 = 0U;
+              std::memcpy(&kpe16, rec + kpe_off + d * 2U, sizeof(kpe16));
+              d_deq += static_cast<double>(h_qpe[q_row * 64U + d]) *
+                       static_cast<double>(fp16_to_float(kpe16));
+              d_orig += static_cast<double>(h_qpe[q_row * 64U + d]) *
+                        static_cast<double>(h_kpe[(tok_base + t) * 64U + d]);
+            }
+            sc_deq[t] = d_deq * static_cast<double>(sm_scale);
+            sc_orig[t] = d_orig * static_cast<double>(sm_scale);
+            max_deq = std::max(max_deq, sc_deq[t]);
+            max_orig = std::max(max_orig, sc_orig[t]);
+          }
+          double den_deq = std::exp(static_cast<double>(h_sinks[h]) - max_deq);
+          double den_orig = std::exp(static_cast<double>(h_sinks[h]) - max_orig);
+          std::vector<double> acc_deq(512U, 0.0), acc_orig(512U, 0.0);
+          for (std::uint32_t t = 0U; t < cl; ++t) {
+            const double wd = std::exp(sc_deq[t] - max_deq);
+            const double wo = std::exp(sc_orig[t] - max_orig);
+            den_deq += wd;
+            den_orig += wo;
+            for (std::uint32_t d = 0U; d < 512U; ++d) {
+              acc_deq[d] += wd * v_deq[t][d];
+              acc_orig[d] += wo * static_cast<double>(h_ckv[(tok_base + t) * 512U + d]);
+            }
+          }
+          for (std::uint32_t d = 0U; d < 512U; ++d) {
+            ref_deq_out[q_row * 512U + d] = static_cast<float>(acc_deq[d] / den_deq);
+            ref_orig_out[q_row * 512U + d] = static_cast<float>(acc_orig[d] / den_orig);
+          }
+        }
+        tok_base += cl;
+      }
+
+      double max_kern_err = 0.0;
+      for (std::size_t i = 0U; i < ref_deq_out.size(); ++i) {
+        assert(std::isfinite(gpu_out[i]));
+        max_kern_err = std::max(max_kern_err, std::fabs(static_cast<double>(gpu_out[i] - ref_deq_out[i])));
+      }
+      bool anom = false;
+      const double sym_orig =
+          mf_symmetric_cosine_diff_f32(gpu_out.data(), ref_orig_out.data(), ref_orig_out.size(), &anom);
+      assert(!anom && max_kern_err < 1e-5);
+      // FP8 V41 preserves unquantized MLA attention tightly (<1e-2 sym_cos); FP4 V41 (<6e-2)
+      assert(sym_orig < (fmt == 0U ? 1e-2 : 6e-2));
+
+      api->free_memory(inst, dm_out);
+      api->free_memory(inst, dm_kv);
+      api->free_memory(inst, dm_sinks);
+      api->free_memory(inst, dm_cl);
+      api->free_memory(inst, dm_bt);
+      api->free_memory(inst, dm_qpe);
+      api->free_memory(inst, dm_qnope);
+      api->free_memory(inst, dm_slots);
+      api->free_memory(inst, dm_kpe);
+      api->free_memory(inst, dm_ckv);
+      return {max_kern_err, sym_orig};
+    };
+
+    const auto [err_fp8, cos_fp8] = run_mla_v41(0U);
+    const auto [err_fp4, cos_fp4] = run_mla_v41(1U);
+    std::printf(
+        "[PASS] mla_decode_v41 (FP8 528B+kpe: kern_err=%.2e sym_cos=%.2e; "
+        "FP4 288B+kpe: kern_err=%.2e sym_cos=%.2e)\n",
+        err_fp8, cos_fp8, err_fp4, cos_fp4);
+  }
+
+  // 17. Route B2: DeepSelect Exact Multi-Radix Sparse Top-K (6-Axiom Oracle on N=65536, k=2048)
+  {
+    constexpr std::uint32_t kRows = 3U;
+    constexpr std::uint32_t kCols = 65536U;
+    constexpr std::uint32_t kTopK = 2048U;
+    std::mt19937 rng17(17001U);
+    std::normal_distribution<float> nd17(0.0F, 5.0F);
+    std::vector<float> h_src(kRows * kCols);
+    // Row 0: random Gaussian
+    for (std::uint32_t c = 0U; c < kCols; ++c) h_src[c] = nd17(rng17);
+    // Row 1: massive tie plateau + signed zeros + subnormals + inf + NaN sentinels
+    for (std::uint32_t c = 0U; c < kCols; ++c) {
+      if (c % 97U == 0U) {
+        h_src[kCols + c] = std::numeric_limits<float>::quiet_NaN();
+      } else if (c % 31U == 0U) {
+        h_src[kCols + c] = (c % 62U == 0U) ? -0.0F : 0.0F;
+      } else if (c % 19U == 0U) {
+        h_src[kCols + c] = 3.25F; // ~3450 exact ties!
+      } else if (c == 12345U) {
+        h_src[kCols + c] = std::numeric_limits<float>::infinity();
+      } else if (c == 54321U) {
+        h_src[kCols + c] = -std::numeric_limits<float>::infinity();
+      } else {
+        h_src[kCols + c] = -1.0F + 1e-40F * static_cast<float>(c & 7U);
+      }
+    }
+    // Row 2: strictly descending with tiny subnormal differences near threshold
+    for (std::uint32_t c = 0U; c < kCols; ++c) {
+      h_src[2U * kCols + c] = static_cast<float>(kCols - c) * 1e-3F;
+    }
+
+    const auto dm_src = upload_vec(api, inst, ctx, q, h_src);
+    mf_backend_memory_v1 dm_idx = 0U, dm_vals = 0U;
+    assert(api->allocate_memory(inst, ctx, kRows * kTopK * sizeof(std::int32_t), 256U, &dm_idx) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kRows * kTopK * sizeof(float), 256U, &dm_vals) ==
+           MF_BACKEND_SUCCESS);
+    assert(disp.deep_select_topk_f32(dm_src, dm_idx, dm_vals, kRows, kCols, kTopK, kCols, kTopK,
+                                     1U) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+
+    const auto gpu_idx = download_vec<std::int32_t>(api, inst, q, dm_idx, kRows * kTopK);
+    const auto gpu_vals = download_vec<float>(api, inst, q, dm_vals, kRows * kTopK);
+
+    // 6-Axiom CPU Reference Oracle: exact rank, deterministic lowest-index tie-break, NaN exclusion,
+    // strict ascending SORT_BY_INDEX order, exact value match.
+    auto distort_cpu = [](float x) -> std::uint32_t {
+      std::uint32_t u = 0U;
+      std::memcpy(&u, &x, sizeof(u));
+      const std::uint32_t au = u & 0x7FFFFFFFU;
+      if (au > 0x7F800000U) return 0U;
+      if (au == 0U) return 0x80000000U;
+      return ((u & 0x80000000U) != 0U) ? ~u : (u | 0x80000000U);
+    };
+    for (std::uint32_t r = 0U; r < kRows; ++r) {
+      std::vector<std::uint32_t> order(kCols);
+      for (std::uint32_t c = 0U; c < kCols; ++c) order[c] = c;
+      const float* row_p = h_src.data() + static_cast<std::size_t>(r) * kCols;
+      std::nth_element(order.begin(), order.begin() + kTopK, order.end(),
+                       [&](std::uint32_t a, std::uint32_t b) {
+                         const std::uint32_t ka = distort_cpu(row_p[a]);
+                         const std::uint32_t kb = distort_cpu(row_p[b]);
+                         return (ka != kb) ? (ka > kb) : (a < b);
+                       });
+      std::vector<std::int32_t> want_idx(kTopK);
+      for (std::uint32_t i = 0U; i < kTopK; ++i) want_idx[i] = static_cast<std::int32_t>(order[i]);
+      std::sort(want_idx.begin(), want_idx.end()); // SORT_BY_INDEX ascending
+      for (std::uint32_t i = 0U; i < kTopK; ++i) {
+        const std::int32_t got_i = gpu_idx[r * kTopK + i];
+        assert(got_i == want_idx[i]);
+        if (i > 0U) assert(got_i > gpu_idx[r * kTopK + i - 1U]); // strictly ascending
+        assert(!std::isnan(gpu_vals[r * kTopK + i]));           // NaN excluded
+        assert(gpu_vals[r * kTopK + i] == row_p[static_cast<std::size_t>(got_i)]);
+      }
+    }
+
+    api->free_memory(inst, dm_vals);
+    api->free_memory(inst, dm_idx);
+    api->free_memory(inst, dm_src);
+    std::printf("[PASS] deep_select_topk_f32 (N=%u, k=%u, 3 rows incl. 3450 ties/NaN/inf/subnormals, "
+                "6/6 axioms & exact SORT_BY_INDEX)\n",
+                kCols, kTopK);
+  }
+
+  // 18. Route B3: Complete End-to-End MoE Chain
+  //     Router (Sigmoid + DeepSeek-V3 bias + renorm) -> Permute -> Balanced Fractional-M Quantized
+  //     Grouped GEMM (FP8 E4M3 + MXFP4 UE8M0) -> Unpermute + Shared-Expert Residual Combine
+  if (disp.supports_coopmat_fp16()) {
+    constexpr std::uint32_t kTok = 40U;
+    constexpr std::uint32_t kExp = 8U;
+    constexpr std::uint32_t kTopK = 2U;
+    constexpr std::uint32_t kK = 64U;
+    constexpr std::uint32_t kN = 128U;
+    constexpr float kScaleFactor = 1.5F;
+    std::mt19937 rng18(18001U);
+    std::uniform_real_distribution<float> ud18(-1.5F, 1.5F);
+
+    std::vector<float> h_logits(kTok * kExp);
+    for (auto& v : h_logits) v = ud18(rng18);
+    // Force expert 5 to receive 0 tokens (tests empty-expert safety!) and expert 0 to be hot (>32)
+    std::vector<float> h_bias(kExp, 0.0F);
+    h_bias[0] = 6.0F;
+    h_bias[5] = -20.0F;
+
+    std::vector<std::uint16_t> h_a(kTok * kK);
+    for (auto& v : h_a) v = float_to_fp16(ud18(rng18) * 0.4F);
+    std::vector<float> h_shared(kTok * kN);
+    for (auto& v : h_shared) v = ud18(rng18) * 0.2F;
+
+    const auto dm_logits = upload_vec(api, inst, ctx, q, h_logits);
+    const auto dm_bias = upload_vec(api, inst, ctx, q, h_bias);
+    const auto dm_a = upload_vec(api, inst, ctx, q, h_a);
+    const auto dm_shared = upload_vec(api, inst, ctx, q, h_shared);
+    std::vector<std::uint32_t> zeros_exp(kExp, 0U);
+    const auto dm_counts = upload_vec(api, inst, ctx, q, zeros_exp);
+
+    mf_backend_memory_v1 dm_ids = 0U, dm_w = 0U, dm_offs = 0U, dm_tokidx = 0U, dm_permw = 0U,
+                         dm_smap = 0U, dm_exp_out = 0U, dm_final = 0U;
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * sizeof(std::int32_t), 256U, &dm_ids) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * sizeof(float), 256U, &dm_w) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, (kExp + 1U) * sizeof(std::uint32_t), 256U, &dm_offs) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * sizeof(std::uint32_t), 256U, &dm_tokidx) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * sizeof(float), 256U, &dm_permw) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * sizeof(std::uint32_t), 256U, &dm_smap) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kTopK * kN * sizeof(float), 256U, &dm_exp_out) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kTok * kN * sizeof(float), 256U, &dm_final) ==
+           MF_BACKEND_SUCCESS);
+
+    // Step 1: Router (flags=3: sigmoid + renorm) + Permute
+    assert(disp.moe_topk_router_f32(dm_logits, dm_bias, dm_ids, dm_w, dm_counts, kTok, kExp, kTopK,
+                                    3U, kScaleFactor) == MF_BACKEND_SUCCESS);
+    assert(disp.moe_permute_tokens(dm_ids, dm_w, dm_offs, dm_tokidx, dm_permw, dm_smap, kTok, kExp,
+                                   kTopK) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+
+    const auto gpu_offs = download_vec<std::uint32_t>(api, inst, q, dm_offs, kExp + 1U);
+    const auto gpu_counts = download_vec<std::uint32_t>(api, inst, q, dm_counts, kExp);
+    assert(gpu_offs[kExp] == kTok * kTopK);
+    assert(gpu_counts[5] == 0U && gpu_counts[0] == kTok);
+    // Build Balanced Fractional-M task table [(expert_id, m_tile_start)] from expert_offsets!
+    std::vector<std::uint32_t> h_tasks;
+    for (std::uint32_t e = 0U; e < kExp; ++e) {
+      const std::uint32_t m_e = gpu_offs[e + 1U] - gpu_offs[e];
+      assert(m_e == gpu_counts[e]);
+      for (std::uint32_t tm = 0U; tm < m_e; tm += 32U) {
+        h_tasks.push_back(e);
+        h_tasks.push_back(tm);
+      }
+    }
+    const std::uint32_t num_tasks = static_cast<std::uint32_t>(h_tasks.size() / 2U);
+    const auto dm_tasks = upload_vec(api, inst, ctx, q, h_tasks);
+
+    // Build MXFP4 expert weights + UE8M0 scales & verify balanced grouped GEMM + combine!
+    const std::uint32_t groups = kK / 32U;
+    std::vector<std::uint8_t> h_bq(kExp * kN * (kK / 2U));
+    std::vector<std::uint8_t> h_bsc(kExp * kN * groups);
+    std::vector<float> b_deq(kExp * kN * kK, 0.0F);
+    static constexpr float kFp4Tbl[8] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
+    std::uniform_int_distribution<int> bd18(0, 255);
+    std::uniform_int_distribution<int> ue18(122, 126);
+    for (std::uint32_t e = 0U; e < kExp; ++e) {
+      for (std::uint32_t n = 0U; n < kN; ++n) {
+        for (std::uint32_t g = 0U; g < groups; ++g) {
+          const std::uint8_t u = static_cast<std::uint8_t>(ue18(rng18));
+          h_bsc[(e * kN + n) * groups + g] = u;
+          const float sc = std::ldexp(1.0F, static_cast<int>(u) - 127);
+          for (std::uint32_t p = 0U; p < 16U; ++p) {
+            const std::uint8_t pk = static_cast<std::uint8_t>(bd18(rng18));
+            h_bq[(e * kN + n) * (kK / 2U) + g * 16U + p] = pk;
+            const std::uint8_t n0 = pk & 0x0FU;
+            const std::uint8_t n1 = pk >> 4U;
+            b_deq[(e * kN + n) * kK + g * 32U + p * 2U + 0U] =
+                fp16_to_float(float_to_fp16(((n0 & 8U) ? -1.0F : 1.0F) * kFp4Tbl[n0 & 7U] * sc));
+            b_deq[(e * kN + n) * kK + g * 32U + p * 2U + 1U] =
+                fp16_to_float(float_to_fp16(((n1 & 8U) ? -1.0F : 1.0F) * kFp4Tbl[n1 & 7U] * sc));
+          }
+        }
+      }
+    }
+    const auto dm_bq = upload_vec(api, inst, ctx, q, h_bq);
+    const auto dm_bsc = upload_vec(api, inst, ctx, q, h_bsc);
+
+    assert(disp.moe_grouped_gemm_quant(dm_a, dm_bq, dm_bsc, dm_exp_out, dm_offs, dm_tokidx,
+                                       dm_permw, dm_tasks, kExp, 0U, num_tasks, kN, kK,
+                                       metaflux::compute::vulkan_uni::VulkanUniDispatcher::kMoeQuantMxfp4) ==
+           MF_BACKEND_SUCCESS);
+    // weights_f32=0 since perm_weights were already folded into dm_exp_out; fuse shared_out!
+    assert(disp.moe_unpermute_combine_f32(dm_exp_out, dm_smap, 0U, dm_shared, dm_final, kTok, kN,
+                                          kTopK) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+
+    const auto gpu_final = download_vec<float>(api, inst, q, dm_final, kTok * kN);
+    // Exact FP64 end-to-end CPU reference
+    double max_moe_err = 0.0;
+    for (std::uint32_t t = 0U; t < kTok; ++t) {
+      std::vector<std::pair<double, std::uint32_t>> cand(kExp);
+      std::vector<double> probs(kExp);
+      for (std::uint32_t e = 0U; e < kExp; ++e) {
+        const double p = 1.0 / (1.0 + std::exp(-static_cast<double>(h_logits[t * kExp + e])));
+        probs[e] = p;
+        cand[e] = {p + static_cast<double>(h_bias[e]), e};
+      }
+      std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      });
+      double wsum = 0.0;
+      for (std::uint32_t s = 0U; s < kTopK; ++s) wsum += probs[cand[s].second];
+      for (std::uint32_t n = 0U; n < kN; ++n) {
+        double want = static_cast<double>(h_shared[t * kN + n]);
+        for (std::uint32_t s = 0U; s < kTopK; ++s) {
+          const std::uint32_t e = cand[s].second;
+          const double w = (probs[e] / wsum) * static_cast<double>(kScaleFactor);
+          double dot = 0.0;
+          for (std::uint32_t k = 0U; k < kK; ++k) {
+            dot += static_cast<double>(fp16_to_float(h_a[t * kK + k])) *
+                   static_cast<double>(b_deq[(e * kN + n) * kK + k]);
+          }
+          want += w * dot;
+        }
+        const double err = std::fabs(static_cast<double>(gpu_final[t * kN + n]) - want);
+        max_moe_err = std::max(max_moe_err, err);
+      }
+    }
+    assert(max_moe_err < 3e-3);
+
+    api->free_memory(inst, dm_bsc);
+    api->free_memory(inst, dm_bq);
+    api->free_memory(inst, dm_tasks);
+    api->free_memory(inst, dm_final);
+    api->free_memory(inst, dm_exp_out);
+    api->free_memory(inst, dm_smap);
+    api->free_memory(inst, dm_permw);
+    api->free_memory(inst, dm_tokidx);
+    api->free_memory(inst, dm_offs);
+    api->free_memory(inst, dm_w);
+    api->free_memory(inst, dm_ids);
+    api->free_memory(inst, dm_counts);
+    api->free_memory(inst, dm_shared);
+    api->free_memory(inst, dm_a);
+    api->free_memory(inst, dm_bias);
+    api->free_memory(inst, dm_logits);
+    std::printf(
+        "[PASS] moe_end_to_end_chain (Router+Bias+Permute+Balanced-%uTasks-MXFP4-GEMM+Combine; "
+        "empty_e5=0, hot_e0=%u, max_err=%.2e)\n",
+        num_tasks, gpu_counts[0], max_moe_err);
+  }
+
+  // 19. Route B4: Certified Fast FP8 SwiGLU Quantization + Compensated Double-FP32 RMSNorm Stress
+  {
+    auto encode_fp8_cpu = [](float x) -> std::uint8_t {
+      const float xc = std::clamp(x, -448.0F, 448.0F);
+      std::uint32_t u = 0U;
+      std::memcpy(&u, &xc, sizeof(u));
+      const std::uint32_t sign = (u >> 24U) & 0x80U;
+      const std::uint32_t au = u & 0x7FFFFFFFU;
+      if (au == 0U) return static_cast<std::uint8_t>(sign);
+      const int e = static_cast<int>((au >> 23U) & 0xFFU) - 127;
+      const std::uint32_t m = au & 0x007FFFFFU;
+      if (e < -9) return static_cast<std::uint8_t>(sign | ((au > 0x3A800000U) ? 1U : 0U));
+      if (e < -6) {
+        const std::uint32_t sh = static_cast<std::uint32_t>(-6 - e) + 20U;
+        const std::uint32_t fm = 0x00800000U | m;
+        const std::uint32_t hb = 1U << (sh - 1U);
+        const std::uint32_t rm = (1U << sh) - 1U;
+        std::uint32_t qm = fm >> sh;
+        const std::uint32_t rem = fm & rm;
+        if (rem > hb || (rem == hb && (qm & 1U) != 0U)) ++qm;
+        return static_cast<std::uint8_t>((qm >= 8U) ? (sign | 8U) : (sign | qm));
+      }
+      std::uint32_t eb = static_cast<std::uint32_t>(e + 7);
+      std::uint32_t qm = m >> 20U;
+      const std::uint32_t rem = m & 0x000FFFFFU;
+      if (rem > 0x00080000U || (rem == 0x00080000U && (qm & 1U) != 0U)) {
+        if (++qm == 8U) {
+          qm = 0U;
+          ++eb;
+        }
+      }
+      if (eb > 15U || (eb == 15U && qm >= 7U)) return static_cast<std::uint8_t>(sign | 0x7EU);
+      return static_cast<std::uint8_t>(sign | (eb << 3U) | qm);
+    };
+
+    // 19a. Certified Fast FP8 SwiGLU (flags=1 continuous scale with adversarial mantissa midpoints)
+    constexpr std::uint32_t kRows = 4U;
+    constexpr std::uint32_t kCols = 256U;
+    std::mt19937 rng19(19001U);
+    std::uniform_real_distribution<float> ud19(-3.0F, 3.0F);
+    std::vector<float> h_g(kRows * kCols), h_u(kRows * kCols);
+    for (std::size_t i = 0U; i < h_g.size(); ++i) {
+      h_g[i] = ud19(rng19);
+      h_u[i] = ud19(rng19);
+    }
+    // Inject exact rounding tie-boundary values (scale = 448/448 = 1.0 -> y = 1.0625 hits 0x40000!)
+    h_g[0] = 20.0F;
+    h_u[0] = 448.0F / 20.0F; // amax = 448.0 -> scale = 1.0
+    h_g[1] = 20.0F;
+    h_u[1] = 1.0625F / 20.0F; // y = 1.0625 (exact FP8 tie midpoint 0x3F880000 -> m19 = 0x40000!)
+    h_g[2] = 20.0F;
+    h_u[2] = 1.1875F / 20.0F; // exact tie midpoint
+
+    const auto dm_g = upload_vec(api, inst, ctx, q, h_g);
+    const auto dm_u = upload_vec(api, inst, ctx, q, h_u);
+    std::vector<std::uint32_t> h_fb(1U, 0U);
+    const auto dm_fb = upload_vec(api, inst, ctx, q, h_fb);
+    mf_backend_memory_v1 dm_fp8 = 0U, dm_sc = 0U;
+    assert(api->allocate_memory(inst, ctx, kRows * kCols, 256U, &dm_fp8) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kRows * (kCols / 32U) * sizeof(float), 256U, &dm_sc) ==
+           MF_BACKEND_SUCCESS);
+
+    assert(disp.swiglu_to_fp8_certified(dm_g, dm_u, dm_fp8, dm_sc, dm_fb, kRows, kCols, 1U) ==
+           MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto gpu_fp8 = download_vec<std::uint8_t>(api, inst, q, dm_fp8, kRows * kCols);
+    const auto gpu_sc = download_vec<float>(api, inst, q, dm_sc, kRows * (kCols / 32U));
+    const auto gpu_fb = download_vec<std::uint32_t>(api, inst, q, dm_fb, 1U);
+    assert(gpu_fb[0] >= 2U); // Confirmed certified tie-boundary IEEE guard actually fired!
+
+    std::uint32_t mismatches = 0U;
+    for (std::uint32_t r = 0U; r < kRows; ++r) {
+      for (std::uint32_t c = 0U; c < kCols; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(r) * kCols + c;
+        const float y = (h_g[idx] / (1.0F + std::exp(-h_g[idx]))) * h_u[idx];
+        const float sc = gpu_sc[r * (kCols / 32U) + (c >> 5U)];
+        const std::uint8_t want = encode_fp8_cpu(y / sc);
+        if (gpu_fp8[idx] != want) ++mismatches;
+      }
+    }
+    assert(mismatches == 0U);
+
+    // 19b. Compensated Double-FP32 RMSNorm extreme dynamic-range stress (1e4 outlier + 1e-2 tail)
+    constexpr std::uint32_t kNormCols = 4096U;
+    std::vector<float> h_nx(kNormCols, 1.0e-2F);
+    std::vector<float> h_nw(kNormCols, 1.0F);
+    h_nx[0] = 1.0e3F;
+    h_nx[1] = -1.0e3F;
+    const auto dm_nx = upload_vec(api, inst, ctx, q, h_nx);
+    const auto dm_nw = upload_vec(api, inst, ctx, q, h_nw);
+    mf_backend_memory_v1 dm_ny = 0U;
+    assert(api->allocate_memory(inst, ctx, kNormCols * sizeof(float), 256U, &dm_ny) ==
+           MF_BACKEND_SUCCESS);
+    assert(disp.rmsnorm_f32(dm_ny, dm_nx, dm_nw, 1U, kNormCols, 1e-6F) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto gpu_ny = download_vec<float>(api, inst, q, dm_ny, kNormCols);
+    double ref_ss = 0.0;
+    for (float v : h_nx) ref_ss += static_cast<double>(v) * static_cast<double>(v);
+    const double ref_rstd = 1.0 / std::sqrt(ref_ss / static_cast<double>(kNormCols) + 1e-6);
+    double max_dd_err = 0.0;
+    for (std::uint32_t c = 0U; c < kNormCols; ++c) {
+      const double want = static_cast<double>(h_nx[c]) * ref_rstd;
+      max_dd_err = std::max(max_dd_err, std::fabs(static_cast<double>(gpu_ny[c]) - want));
+    }
+    assert(max_dd_err < 1e-5);
+
+    api->free_memory(inst, dm_ny);
+    api->free_memory(inst, dm_nw);
+    api->free_memory(inst, dm_nx);
+    api->free_memory(inst, dm_sc);
+    api->free_memory(inst, dm_fp8);
+    api->free_memory(inst, dm_fb);
+    api->free_memory(inst, dm_u);
+    api->free_memory(inst, dm_g);
+    std::printf(
+        "[PASS] certified_fp8_swiglu_and_dd_rmsnorm (0 byte mismatches, cert_fallbacks=%u; "
+        "dd_rmsnorm 4096 extreme-outlier err=%.2e)\n",
+        gpu_fb[0], max_dd_err);
+  }
+
+  // 20. Route C1: Zero-Copy GPU Bitmask Structured Output + KMP </think> Trigger
+  //     + Speculative Rollback + Bounded GrammarSchemaCache (CVE-2025-32381 guard)
+  {
+    using namespace metaflux::operators;
+    constexpr std::uint32_t kBatch = 2U;
+    constexpr std::uint32_t kVocab = 4096U;
+    constexpr std::uint32_t kWords = (kVocab + 31U) >> 5U;
+
+    // 20a. Bounded GrammarSchemaCache LRU & oversize rejection
+    GrammarSchemaCache schema_cache(2048U);
+    auto make_schema = [&](std::string key, std::uint32_t num_states, std::uint32_t vocab) {
+      auto sc = std::make_shared<CompiledGrammarSchema>();
+      sc->schema_key = std::move(key);
+      sc->vocab_size = vocab;
+      sc->num_states = num_states;
+      sc->state_masks.assign(static_cast<std::size_t>(num_states) * ((vocab + 31U) >> 5U), 0U);
+      // State 0 allows even tokens; State 1 allows tokens divisible by 4.
+      for (std::uint32_t v = 0U; v < vocab; ++v) {
+        if ((v & 1U) == 0U) {
+          sc->state_masks[v >> 5U] |= (1U << (v & 31U));
+        }
+        if (num_states > 1U && (v & 3U) == 0U) {
+          sc->state_masks[((vocab + 31U) >> 5U) + (v >> 5U)] |= (1U << (v & 31U));
+        }
+      }
+      sc->transition = [](std::uint32_t cur, std::int32_t tok) -> std::uint32_t {
+        return (cur == 0U && tok == 42) ? 1U : cur;
+      };
+      return sc;
+    };
+    auto big_rejected = schema_cache.get_or_compile(
+        "cve-oversize", [&]() { return make_schema("cve-oversize", 8U, kVocab); });
+    assert(big_rejected == nullptr && schema_cache.stats().rejected_oversize == 1U);
+
+    auto sc_json = schema_cache.get_or_compile(
+        "json-v1", [&]() { return make_schema("json-v1", 2U, kVocab); });
+    assert(sc_json != nullptr);
+    auto sc_json_hit = schema_cache.get_or_compile("json-v1", nullptr);
+    assert(sc_json_hit == sc_json && schema_cache.stats().hits == 1U);
+
+    // 20b. Streaming KMP </think> trigger + bound_token lock + O(1) speculative rollback
+    KmpTriggerGrammarMatcher m_dormant(sc_json, "</think>", 16U);
+    KmpTriggerGrammarMatcher m_active(sc_json, "</think>", 16U);
+    assert(m_active.bind_request(9001U) && !m_active.bind_request(9002U));
+    m_dormant.accept_token(1, "reasoning <");
+    m_dormant.accept_token(2, "/thi"); // partial match only -> still dormant!
+    assert(!m_dormant.is_triggered());
+
+    m_active.accept_token(1, "step1 <");
+    m_active.accept_token(2, "/thi");
+    m_active.accept_token(3, "nk>"); // cross-token KMP trigger fires!
+    assert(m_active.is_triggered() && m_active.grammar_state() == 0U);
+    m_active.accept_token(42, "{"); // advances grammar DFA state 0 -> 1
+    assert(m_active.grammar_state() == 1U);
+    // Speculative decode rejects last 2 tokens ("nk>" and "{") -> rolls back cleanly to dormant!
+    assert(m_active.rollback(2U));
+    assert(!m_active.is_triggered() && m_active.grammar_state() == 0U);
+    // Re-accept trigger + state transition
+    m_active.accept_token(3, "nk>");
+    m_active.accept_token(42, "{");
+    assert(m_active.is_triggered() && m_active.grammar_state() == 1U);
+
+    // 20c. Zero-copy HOST_VISIBLE | HOST_COHERENT bitmask + sparse row_mask on Radeon 780M!
+    const auto* uni_ext = mf_backend_find_vulkan_uni_ext_v1(api);
+    assert(uni_ext != nullptr && uni_ext->allocate_host_cached != nullptr &&
+           uni_ext->get_memory_info != nullptr);
+    mf_backend_memory_v1 dm_bitmask = 0U, dm_rowmask = 0U;
+    assert(uni_ext->allocate_host_cached(inst, ctx, kBatch * kWords * sizeof(std::uint32_t), 256U,
+                                         &dm_bitmask) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->allocate_host_cached(inst, ctx, kBatch * sizeof(std::uint32_t), 256U,
+                                         &dm_rowmask) == MF_BACKEND_SUCCESS);
+    void* bm_host = nullptr;
+    void* rm_host = nullptr;
+    std::uint64_t bm_bda = 0U, rm_bda = 0U;
+    assert(uni_ext->get_memory_info(inst, dm_bitmask, &bm_host, &bm_bda) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_rowmask, &rm_host, &rm_bda) == MF_BACKEND_SUCCESS);
+
+    auto* bm_u32 = static_cast<std::uint32_t*>(bm_host);
+    auto* rm_u32 = static_cast<std::uint32_t*>(rm_host);
+    // Poison row 0's bitmask with 0s to prove dormant row skips bitmask without touching it!
+    std::memset(bm_u32, 0, kWords * sizeof(std::uint32_t));
+    rm_u32[0] = m_dormant.fill_bitmask({bm_u32, kWords}) ? 1U : 0U;
+    rm_u32[1] = m_active.fill_bitmask({bm_u32 + kWords, kWords}) ? 1U : 0U;
+    assert(rm_u32[0] == 0U && rm_u32[1] == 1U);
+
+    std::vector<float> h_logits(kBatch * kVocab);
+    for (std::uint32_t i = 0U; i < h_logits.size(); ++i) {
+      h_logits[i] = static_cast<float>((i % 97U) - 48) * 0.125F;
+    }
+    const auto dm_logits = upload_vec(api, inst, ctx, q, h_logits);
+    assert(disp.apply_vocab_bitmask_f32(dm_logits, dm_bitmask, dm_rowmask, kBatch, kVocab, kVocab,
+                                        kWords) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto gpu_logits = download_vec<float>(api, inst, q, dm_logits, kBatch * kVocab);
+
+    for (std::uint32_t v = 0U; v < kVocab; ++v) {
+      // Row 0 dormant -> 100% unchanged!
+      assert(gpu_logits[v] == h_logits[v]);
+      // Row 1 active state 1 -> tokens divisible by 4 preserved, all others == -inf!
+      const float g1 = gpu_logits[kVocab + v];
+      if ((v & 3U) == 0U) {
+        assert(g1 == h_logits[kVocab + v]);
+      } else {
+        assert(std::isinf(g1) && g1 < 0.0F);
+      }
+    }
+    m_active.unbind_request(9001U);
+    assert(m_active.bound_request() == 0U);
+    api->free_memory(inst, dm_logits);
+    api->free_memory(inst, dm_rowmask);
+    api->free_memory(inst, dm_bitmask);
+    std::printf(
+        "[PASS] structured_output_gpu_bitmask (KMP </think>+rollback+CVE-limit+zero-copy sparse "
+        "row_mask V=%u)\n",
+        kVocab);
+  }
+
+  // 21. Route C4: GPU-Native Resilient Collective AllReduce (Bit-Packed Sync + Host Abort
+  //     Side-Channel + Standby Swap) & Engram Async Transfer-Queue Prefetch Overlap
+  {
+    const auto* uni_ext = mf_backend_find_vulkan_uni_ext_v1(api);
+    assert(uni_ext != nullptr && uni_ext->get_memory_info != nullptr);
+    constexpr std::uint32_t kElems = 2048U;
+    constexpr std::uint32_t kRanks = 4U;
+
+    std::vector<float> p0(kElems), p1(kElems), p2(kElems), p3(kElems), p_standby(kElems);
+    for (std::uint32_t i = 0U; i < kElems; ++i) {
+      p0[i] = static_cast<float>(i % 13U) * 0.25F;
+      p1[i] = static_cast<float>((i * 3U) % 17U) * 0.5F;
+      p2[i] = 100.0F; // peer 2 will fail and be replaced by p_standby
+      p3[i] = -1.25F;
+      p_standby[i] = 2.0F;
+    }
+    const auto dm_p0 = upload_vec(api, inst, ctx, q, p0);
+    const auto dm_p1 = upload_vec(api, inst, ctx, q, p1);
+    const auto dm_p2 = upload_vec(api, inst, ctx, q, p2);
+    const auto dm_p3 = upload_vec(api, inst, ctx, q, p3);
+    const auto dm_ps = upload_vec(api, inst, ctx, q, p_standby);
+
+    std::uint64_t va0 = 0U, va1 = 0U, va2 = 0U, va3 = 0U, vas = 0U;
+    void* dummy = nullptr;
+    assert(uni_ext->get_memory_info(inst, dm_p0, &dummy, &va0) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_p1, &dummy, &va1) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_p2, &dummy, &va2) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_p3, &dummy, &va3) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_ps, &dummy, &vas) == MF_BACKEND_SUCCESS);
+
+    mf_backend_memory_v1 dm_ptrs = 0U, dm_dst = 0U, dm_sync = 0U, dm_err = 0U;
+    assert(uni_ext->allocate_host_cached(inst, ctx, kRanks * sizeof(std::uint64_t), 256U,
+                                         &dm_ptrs) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kElems * sizeof(float), 256U, &dm_dst) ==
+           MF_BACKEND_SUCCESS);
+    assert(uni_ext->allocate_host_cached(inst, ctx, sizeof(std::uint32_t), 256U, &dm_sync) ==
+           MF_BACKEND_SUCCESS);
+    assert(uni_ext->allocate_host_cached(inst, ctx, sizeof(std::uint32_t), 256U, &dm_err) ==
+           MF_BACKEND_SUCCESS);
+    void* ptrs_h = nullptr;
+    void* sync_h = nullptr;
+    void* err_h = nullptr;
+    std::uint64_t tmp_va = 0U;
+    assert(uni_ext->get_memory_info(inst, dm_ptrs, &ptrs_h, &tmp_va) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_sync, &sync_h, &tmp_va) == MF_BACKEND_SUCCESS);
+    assert(uni_ext->get_memory_info(inst, dm_err, &err_h, &tmp_va) == MF_BACKEND_SUCCESS);
+
+    auto* ptrs = static_cast<std::uint64_t*>(ptrs_h);
+    auto* sync_u32 = static_cast<std::uint32_t*>(sync_h);
+    auto* err_u32 = static_cast<std::uint32_t*>(err_h);
+
+    // 21a. Normal GPU-native SUM AllReduce across 4 peers + bit-packed atomic sync verification
+    ptrs[0] = va0;
+    ptrs[1] = va1;
+    ptrs[2] = va2;
+    ptrs[3] = va3;
+    *sync_u32 = 0U;
+    *err_u32 = 0U;
+    constexpr std::uint32_t kEpochTag = 7U;
+    assert(disp.collective_allreduce_f32(dm_ptrs, dm_dst, dm_sync, dm_err, kElems, kRanks,
+                                         metaflux::compute::vulkan_uni::VulkanUniDispatcher::kAllReduceSum,
+                                         kEpochTag) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto out_sum = download_vec<float>(api, inst, q, dm_dst, kElems);
+    for (std::uint32_t i = 0U; i < kElems; ++i) {
+      const float want = p0[i] + p1[i] + p2[i] + p3[i];
+      assert(std::fabs(out_sum[i] - want) < 1e-5F);
+    }
+    const std::uint32_t expected_wgs = (kElems + 255U) / 256U;
+    assert((*sync_u32 >> 24U) == expected_wgs);
+    assert((*sync_u32 & 0x00FFFFFFU) == expected_wgs * kEpochTag);
+
+    // 21b. Host-mapped error-status side-channel abort: GPU exits cleanly without overwriting dst!
+    *sync_u32 = 0U;
+    *err_u32 = 1U;
+    assert(disp.collective_allreduce_f32(dm_ptrs, dm_dst, dm_sync, dm_err, kElems, kRanks,
+                                         metaflux::compute::vulkan_uni::VulkanUniDispatcher::kAllReduceAvg,
+                                         9U) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    assert(*sync_u32 == 0U); // Aborted immediately before atomic sync!
+
+    // 21c. Standby takeover: swap dead peer 2 -> standby (local peer 0 VA unchanged!) & AVG reduce
+    ptrs[2] = vas;
+    *sync_u32 = 0U;
+    *err_u32 = 0U;
+    assert(disp.collective_allreduce_f32(dm_ptrs, dm_dst, dm_sync, dm_err, kElems, kRanks,
+                                         metaflux::compute::vulkan_uni::VulkanUniDispatcher::kAllReduceAvg,
+                                         11U) == MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    const auto out_avg = download_vec<float>(api, inst, q, dm_dst, kElems);
+    for (std::uint32_t i = 0U; i < kElems; ++i) {
+      const float want = (p0[i] + p1[i] + p_standby[i] + p3[i]) * 0.25F;
+      assert(std::fabs(out_avg[i] - want) < 1e-5F);
+    }
+
+    // 21d. Engram / Host-KV Async Transfer-Queue Prefetch -> Compute Queue Timeline Wait Overlap
+    mf_backend_queue_v1 xfer_q = 0U;
+    const auto* fp_ext = mf_backend_find_fastpath_ext_v1(api);
+    if (fp_ext != nullptr && fp_ext->create_queue_ex != nullptr &&
+        (disp.device_caps().capability_flags & MF_VULKAN_UNI_CAP_TRANSFER_QUEUE) != 0U) {
+      assert(fp_ext->create_queue_ex(inst, ctx, MF_BACKEND_QUEUE_TRANSFER, 0U, &xfer_q) ==
+             MF_BACKEND_SUCCESS);
+    } else {
+      assert(api->create_queue(inst, ctx, &xfer_q) == MF_BACKEND_SUCCESS);
+    }
+    std::vector<float> h_engram(1024U, 0.0F);
+    std::vector<float> h_gamma(1024U, 1.0F);
+    for (std::uint32_t i = 0U; i < 1024U; ++i) h_engram[i] = static_cast<float>(i + 1U) * 0.01F;
+    const auto dm_src_engram = upload_vec(api, inst, ctx, q, h_engram);
+    const auto dm_gamma = upload_vec(api, inst, ctx, q, h_gamma);
+    mf_backend_memory_v1 dm_dev_engram = 0U, dm_norm_out = 0U;
+    assert(api->allocate_memory(inst, ctx, 1024U * sizeof(float), 256U, &dm_dev_engram) ==
+           MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, 1024U * sizeof(float), 256U, &dm_norm_out) ==
+           MF_BACKEND_SUCCESS);
+    mf_backend_event_v1 ev_prefetch = 0U;
+    assert(api->create_event(inst, ctx, &ev_prefetch) == MF_BACKEND_SUCCESS);
+
+    // Async Transfer-Queue DMA copy -> Compute-Queue GPU-side timeline wait -> RMSNorm consumer!
+    assert(disp.prefetch_async(xfer_q, dm_dev_engram, 0U, dm_src_engram, 0U,
+                               1024U * sizeof(float), ev_prefetch) == MF_BACKEND_SUCCESS);
+    assert(disp.rmsnorm_f32(dm_norm_out, dm_dev_engram, dm_gamma, 1U, 1024U, 1e-6F) ==
+           MF_BACKEND_SUCCESS);
+    assert(disp.synchronize() == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, xfer_q, UINT64_C(10000000000)) == MF_BACKEND_SUCCESS);
+    const auto out_engram = download_vec<float>(api, inst, q, dm_norm_out, 1024U);
+    double ss_e = 0.0;
+    for (float v : h_engram) ss_e += static_cast<double>(v) * static_cast<double>(v);
+    const double rstd_e = 1.0 / std::sqrt(ss_e / 1024.0 + 1e-6);
+    for (std::uint32_t i = 0U; i < 1024U; ++i) {
+      assert(std::fabs(static_cast<double>(out_engram[i]) - static_cast<double>(h_engram[i]) * rstd_e) <
+             1e-5);
+    }
+
+    api->destroy_event(inst, ev_prefetch);
+    api->destroy_queue(inst, xfer_q);
+    api->free_memory(inst, dm_norm_out);
+    api->free_memory(inst, dm_dev_engram);
+    api->free_memory(inst, dm_gamma);
+    api->free_memory(inst, dm_src_engram);
+    api->free_memory(inst, dm_err);
+    api->free_memory(inst, dm_sync);
+    api->free_memory(inst, dm_dst);
+    api->free_memory(inst, dm_ptrs);
+    api->free_memory(inst, dm_ps);
+    api->free_memory(inst, dm_p3);
+    api->free_memory(inst, dm_p2);
+    api->free_memory(inst, dm_p1);
+    api->free_memory(inst, dm_p0);
+    std::printf(
+        "[PASS] resilient_gpu_allreduce_and_engram_prefetch (4-rank GPU SUM/AVG, bit-packed "
+        "sync=%u wgs, host-abort, standby swap, async Transfer->Compute overlap)\n",
+        expected_wgs);
+  }
   }
 
   api->destroy_queue(inst, q);
   api->destroy_context(inst, ctx);
   api->destroy_instance(inst);
   dlclose(dl);
-  std::printf("metaflux.compute.vulkan-uni.operators: ALL 14 OPERATORS PASSED\n");
+  std::printf("metaflux.compute.vulkan-uni.operators: ALL 21 OPERATOR SUITES PASSED\n");
   return 0;
 }

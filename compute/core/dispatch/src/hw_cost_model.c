@@ -506,3 +506,97 @@ uint32_t mf_select_gemv_split_k(const mf_hw_desc_t *hw, uint32_t m, uint32_t n, 
   }
   return best_split;
 }
+
+mf_attn_split_kv_plan_t mf_select_attn_split_kv(const mf_hw_desc_t *hw, uint32_t n_q,
+                                                uint32_t n_head_kv, uint32_t group,
+                                                uint32_t n_kv, uint32_t kv_block_size,
+                                                uint32_t max_splits_cap) {
+  mf_attn_split_kv_plan_t plan;
+  memset(&plan, 0, sizeof(plan));
+  const uint32_t blk_sz = (kv_block_size >= 16U) ? kv_block_size : 64U;
+  const uint32_t num_blocks = (n_kv > 0U) ? ceil_div_u32(n_kv, blk_sz) : 0U;
+  const uint32_t fixed_overhead_blocks = (blk_sz <= 32U) ? 6U : 4U;
+
+  plan.num_splits = 1U;
+  plan.kv_block_size = blk_sz;
+  plan.blocks_per_split = num_blocks;
+  plan.fixed_overhead_blocks = fixed_overhead_blocks;
+
+  if ((hw != NULL && hw->batch_invariant != 0U) || n_q == 0U || n_head_kv == 0U ||
+      group == 0U || n_kv < 256U || num_blocks <= fixed_overhead_blocks) {
+    return plan;
+  }
+
+  const uint32_t cu = (hw != NULL && hw->cu_count > 0U) ? hw->cu_count : 12U;
+  const uint32_t q_chunks = ceil_div_u32(group, 8U);
+  const uint32_t base_wgs = n_q * n_head_kv * q_chunks;
+  /* Already saturating >= 3 WGs/CU with no split: avoid combine overhead. */
+  if (base_wgs >= cu * 3U) {
+    return plan;
+  }
+
+  uint32_t cap = (max_splits_cap > 0U) ? max_splits_cap : 32U;
+  if (cap > 32U) {
+    cap = 32U;
+  }
+  /* Require at least 2 KV blocks (128 tokens at blk=64) per split so no split
+   * is drowned by setup/epilogue overhead (FlashMLA remain_payload rule). */
+  const uint32_t max_legal = num_blocks / 2U;
+  if (cap > max_legal) {
+    cap = max_legal;
+  }
+  if (cap <= 1U) {
+    return plan;
+  }
+
+  const uint64_t dram_bw = (hw != NULL && hw->dram_bw_gbps > 0U) ? (uint64_t)hw->dram_bw_gbps : 75ULL;
+  const uint64_t l2_bw = (hw != NULL && hw->l2_bw_gbps > 0U) ? (uint64_t)hw->l2_bw_gbps : 420ULL;
+  /* GQA-128 KV bytes per block per KV-head (K+V FP16 = 512 B/tok). */
+  const uint64_t kv_bytes_per_block = (uint64_t)blk_sz * 512ULL;
+  const uint32_t target_wgs = cu * 3U;
+
+  uint32_t best_s = 1U;
+  uint64_t best_cost = UINT64_MAX;
+  uint32_t best_bps = num_blocks;
+
+  for (uint32_t s = 1U; s <= cap; ++s) {
+    const uint32_t bps = ceil_div_u32(num_blocks, s);
+    /* Prevent over-splitting when base_wgs already exceeds 1 wave across CUs. */
+    if (s > 1U && bps < fixed_overhead_blocks && base_wgs >= cu) {
+      break;
+    }
+    const uint32_t total_wgs = base_wgs * s;
+    const uint32_t waves = ceil_div_u32(total_wgs, cu);
+    const uint64_t sat_pct =
+        total_wgs >= target_wgs ? 100ULL
+                                : (28ULL + (72ULL * (uint64_t)total_wgs) /
+                                               (target_wgs > 0U ? (uint64_t)target_wgs : 1ULL));
+    const uint64_t eff_bw = (dram_bw * sat_pct) / 100ULL;
+    /* Effective work accounts for both bandwidth saturation and per-split fixed overhead. */
+    const uint64_t total_bytes = (uint64_t)n_q * (uint64_t)n_head_kv *
+                                 ((uint64_t)num_blocks + (uint64_t)s * (uint64_t)fixed_overhead_blocks / 2ULL) *
+                                 kv_bytes_per_block;
+    const uint64_t bw_ns = ceil_div_u64(total_bytes, eff_bw > 0ULL ? eff_bw : 1ULL);
+    const uint64_t wave_ns = (uint64_t)waves * (uint64_t)(bps + fixed_overhead_blocks) * 180ULL;
+    const uint64_t main_ns = (bw_ns > wave_ns) ? bw_ns : wave_ns;
+
+    uint64_t combine_ns = 0ULL;
+    if (s > 1U) {
+      /* Partial write + combine read: n_q * n_head * s * 132 * 4 bytes, typically L2-resident. */
+      const uint64_t scratch_bytes =
+          (uint64_t)n_q * (uint64_t)n_head_kv * (uint64_t)group * (uint64_t)s * 132ULL * 4ULL * 2ULL;
+      combine_ns = 2200ULL + ceil_div_u64(scratch_bytes, l2_bw > 0ULL ? l2_bw : 300ULL);
+    }
+    const uint64_t cost = main_ns + combine_ns;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_s = s;
+      best_bps = bps;
+    }
+  }
+
+  plan.num_splits = best_s;
+  plan.blocks_per_split = best_bps;
+  plan.est_cost_ns = best_cost;
+  return plan;
+}

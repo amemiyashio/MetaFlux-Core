@@ -1,0 +1,240 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Token-Adjacent Micro-Scaled MLA KV Cache Quantizer (FlashMLA V41 & V41_FP4):
+//   SPEC_FORMAT == 0u (V41_FP8, 528 B/tok for c_KV[512]):
+//     [0..511]   : 512 x FP8 E4M3FN elements (16 groups of 32 dims)
+//     [512..527] : 16  x UE8M0 power-of-two scales (1 byte per 32 dims)
+//   SPEC_FORMAT == 1u (V41_FP4, 288 B/tok for c_KV[512]):
+//     [0..255]   : 512 x FP4 E2M1 packed nibbles (32 groups of 16 dims, 2 nibbles/byte)
+//     [256..287] : 32  x FP8 E4M3FN scales (1 byte per 16 dims)
+//   Optional decoupled k_pe[64]:
+//     If src_kpe_addr != 0, packs 64 x FP16 (128 B) at dst_base + kpe_offset_bytes.
+// Grid: (n_tokens, 1, 1), local_size_x = 128 (4 Wave32 subgroups; each thread owns 4 dims).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_FORMAT = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8Buf {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Buf {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Buf {
+  float16_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t src_ckv_addr;
+  uint64_t src_kpe_addr;
+  uint64_t dst_kv_addr;
+  uint64_t slot_mapping_addr;
+  uint n_tokens;
+  uint token_stride_bytes;
+  uint kpe_offset_bytes;
+  uint pad0;
+} pc;
+
+// Round-to-nearest-even FP32 -> FP8 E4M3FN (max finite 448.0, bias 7, no inf).
+uint encode_fp8_e4m3fn(float x) {
+  const float xc = clamp(x, -448.0, 448.0);
+  const uint u = floatBitsToUint(xc);
+  const uint sign = (u >> 24u) & 0x80u;
+  const uint abs_u = u & 0x7FFFFFFFu;
+  if (abs_u == 0u) {
+    return sign;
+  }
+  const int f32_exp = int((abs_u >> 23u) & 0xFFu) - 127;
+  const uint f32_mant = abs_u & 0x007FFFFFu;
+  if (f32_exp < -9) {
+    // Subnormal round-to-nearest-even for 2^-9 (half ULP = 2^-10)
+    return sign | ((abs_u > 0x3A800000u) ? 1u : 0u);
+  }
+  if (f32_exp < -6) {
+    // Subnormal E4M3FN: value = mant * 2^-9, mant in [0..7]
+    const uint shift = uint(-6 - f32_exp) + 20u; // 21..23
+    const uint full_mant = 0x00800000u | f32_mant;
+    const uint half_bit = 1u << (shift - 1u);
+    const uint rem_mask = (1u << shift) - 1u;
+    uint m = full_mant >> shift;
+    const uint rem = full_mant & rem_mask;
+    if (rem > half_bit || (rem == half_bit && (m & 1u) != 0u)) {
+      m += 1u;
+    }
+    if (m >= 8u) {
+      return sign | (1u << 3u); // promoted to smallest normal
+    }
+    return sign | m;
+  }
+  // Normal E4M3FN: exp_bits in [1..15], 3 mantissa bits
+  uint exp_bits = uint(f32_exp + 7);
+  uint m = f32_mant >> 20u;
+  const uint rem = f32_mant & 0x000FFFFFu;
+  if (rem > 0x00080000u || (rem == 0x00080000u && (m & 1u) != 0u)) {
+    m += 1u;
+    if (m == 8u) {
+      m = 0u;
+      exp_bits += 1u;
+    }
+  }
+  if (exp_bits > 15u || (exp_bits == 15u && m >= 7u)) {
+    return sign | 0x7Eu; // clamp to max finite 448.0 (0x7F is NaN)
+  }
+  return sign | (exp_bits << 3u) | m;
+}
+
+float decode_fp8_e4m3fn(uint b) {
+  const float sign = ((b & 0x80u) != 0u) ? -1.0 : 1.0;
+  const uint exp = (b >> 3u) & 0x0Fu;
+  const uint mant = b & 0x07u;
+  if (exp == 0u) {
+    return sign * float(mant) * (1.0 / 512.0);
+  }
+  if (exp == 15u && mant == 7u) {
+    return 0.0;
+  }
+  return sign * (1.0 + float(mant) * 0.125) * exp2(float(int(exp) - 7));
+}
+
+// Round-to-nearest-even FP32 -> OCP FP4 E2M1 nibble:
+// magnitudes: 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0
+// midpoints : 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0 (even codes: 0, 2, 4, 6)
+uint encode_fp4_e2m1(float x) {
+  const uint s = (x < 0.0) ? 8u : 0u;
+  const float a = abs(x);
+  uint c = 0u;
+  if (a > 0.25) {
+    if (a < 0.75) {
+      c = 1u;
+    } else if (a <= 1.25) {
+      c = 2u;
+    } else if (a < 1.75) {
+      c = 3u;
+    } else if (a <= 2.5) {
+      c = 4u;
+    } else if (a < 3.5) {
+      c = 5u;
+    } else if (a <= 5.0) {
+      c = 6u;
+    } else {
+      c = 7u;
+    }
+  }
+  return s | c;
+}
+
+void main() {
+  const uint tok = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  if (tok >= pc.n_tokens) {
+    return;
+  }
+
+  int slot = int(tok);
+  if (pc.slot_mapping_addr != 0ul) {
+    slot = I32Buf(pc.slot_mapping_addr).data[tok];
+    if (slot < 0) {
+      return;
+    }
+  }
+
+  const uint64_t dst_base = pc.dst_kv_addr + uint64_t(uint(slot)) * uint64_t(pc.token_stride_bytes);
+  const vec4 v = Vec4Buf(pc.src_ckv_addr).data[tok * 128u + tid];
+  const vec4 av = abs(v);
+  float amax = max(max(av.x, av.y), max(av.z, av.w));
+  if (isnan(amax) || isinf(amax)) {
+    amax = 0.0;
+  }
+
+  if (SPEC_FORMAT == 0u) {
+    // V41_FP8: 16 groups of 32 dims -> 8 consecutive lanes per group inside Wave32
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+
+    uint exp_u8 = 127u;
+    float inv_scale = 0.0;
+    if (amax > 0.0) {
+      // Branchless power-of-two UE8M0 ceil(log2(amax / 448.0)) + 127
+      const float needed = amax * (1.0 / 448.0);
+      const uint nu = floatBitsToUint(needed);
+      const uint raw_e = (nu + 0x007FFFFFu) >> 23u;
+      exp_u8 = clamp(raw_e, 1u, 254u);
+      inv_scale = uintBitsToFloat((254u - exp_u8) << 23u);
+    }
+
+    const vec4 q = v * inv_scale;
+    const uint b0 = encode_fp8_e4m3fn(q.x);
+    const uint b1 = encode_fp8_e4m3fn(q.y);
+    const uint b2 = encode_fp8_e4m3fn(q.z);
+    const uint b3 = encode_fp8_e4m3fn(q.w);
+    const uint packed = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    U32Buf(dst_base).data[tid] = packed;
+    if ((tid & 7u) == 0u) {
+      const uint g = tid >> 3u;
+      U8Buf(dst_base + 512ul).data[g] = uint8_t(exp_u8);
+    }
+  } else {
+    // V41_FP4: 32 groups of 16 dims -> 4 consecutive lanes per group inside Wave32
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+
+    uint scale_fp8 = 0u;
+    float inv_scale = 0.0;
+    if (amax > 0.0) {
+      // Quantize positive scale to FP8 E4M3FN; guard against tiny underflow with min subnormal 1
+      const float s_raw = max(amax * (1.0 / 6.0), 1.0 / 512.0);
+      scale_fp8 = encode_fp8_e4m3fn(s_raw) & 0x7Fu;
+      if (scale_fp8 == 0u) {
+        scale_fp8 = 1u;
+      }
+      // If rounded scale is slightly below amax/6, bump by 1 ULP (still <= 0x7E) so max fits in 6.0
+      float s_dec = decode_fp8_e4m3fn(scale_fp8);
+      if (s_dec * 6.0 < amax && scale_fp8 < 0x7Eu) {
+        scale_fp8 += 1u;
+        s_dec = decode_fp8_e4m3fn(scale_fp8);
+      }
+      inv_scale = (s_dec > 0.0) ? (1.0 / s_dec) : 0.0;
+    }
+
+    const vec4 q = v * inv_scale;
+    const uint n0 = encode_fp4_e2m1(q.x);
+    const uint n1 = encode_fp4_e2m1(q.y);
+    const uint n2 = encode_fp4_e2m1(q.z);
+    const uint n3 = encode_fp4_e2m1(q.w);
+    const uint packed16 = n0 | (n1 << 4u) | (n2 << 8u) | (n3 << 12u);
+    U16Buf(dst_base).data[tid] = uint16_t(packed16);
+    if ((tid & 3u) == 0u) {
+      const uint g = tid >> 2u;
+      U8Buf(dst_base + 256ul).data[g] = uint8_t(scale_fp8);
+    }
+  }
+
+  // Optional token-adjacent decoupled RoPE key k_pe[64] stored as FP16 (128 B).
+  if (pc.src_kpe_addr != 0ul && tid < 64u) {
+    const float kpe = F32Buf(pc.src_kpe_addr).data[tok * 64u + tid];
+    F16Buf(dst_base + uint64_t(pc.kpe_offset_bytes)).data[tid] = float16_t(kpe);
+  }
+}

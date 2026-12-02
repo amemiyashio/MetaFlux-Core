@@ -8,6 +8,8 @@ add_library(
   src/runtime.cpp
   src/shm_broadcast.cpp
   src/topology.cpp
+  src/live_profiler.cpp
+  src/resilient_comm.cpp
 )
 add_library(MetaFlux::RuntimeCore ALIAS metaflux_runtime_core)
 set_target_properties(metaflux_runtime_core PROPERTIES EXPORT_NAME RuntimeCore)

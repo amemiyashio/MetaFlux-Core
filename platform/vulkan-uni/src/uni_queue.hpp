@@ -6,8 +6,10 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace metaflux::platform::vulkan_uni {
 
@@ -23,15 +25,27 @@ struct UniGraph final {
   UniDevice* device = nullptr;
   VkCommandPool command_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkCommandBuffer pingpong_cmd = VK_NULL_HANDLE;
+  std::array<VkQueryPool, 2> query_pools{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  std::uint32_t query_capacity = 0U;
+  std::vector<std::uint32_t> scope_ids{};
   VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
   std::uint32_t dispatch_count = 0U;
   std::uint32_t queue_family_index = UINT32_MAX;
+  mutable std::array<std::uint64_t, 2> half_timeline{0U, 0U};
+  mutable std::array<bool, 2> half_submitted{false, false};
+  mutable std::array<bool, 2> half_read{true, true};
+  mutable std::uint32_t next_half = 0U;
 
   UniGraph() = default;
   ~UniGraph() noexcept;
 
   UniGraph(const UniGraph&) = delete;
   UniGraph& operator=(const UniGraph&) = delete;
+
+  [[nodiscard]] mf_backend_status_v1
+  read_timestamps(mf_backend_timestamp_record_v1* out_records, std::uint32_t capacity,
+                  std::uint32_t* out_count) const noexcept;
 };
 
 class UniQueue final {
@@ -74,6 +88,15 @@ public:
   [[nodiscard]] mf_backend_status_v1 end_capture(std::unique_ptr<UniGraph>& out_graph) noexcept;
   [[nodiscard]] mf_backend_status_v1 replay_graph(const UniGraph& graph,
                                                   std::uint64_t* out_timeline) noexcept;
+
+  // Ping-pong hardware timestamp profiling (non-blocking, works inside & outside UniGraph).
+  [[nodiscard]] mf_backend_status_v1 set_timestamps(bool enable,
+                                                    std::uint32_t max_scopes) noexcept;
+  [[nodiscard]] mf_backend_status_v1 begin_scope(std::uint32_t scope_id) noexcept;
+  [[nodiscard]] mf_backend_status_v1 end_scope(std::uint32_t scope_id) noexcept;
+  [[nodiscard]] mf_backend_status_v1
+  read_timestamps(mf_backend_timestamp_record_v1* out_records, std::uint32_t capacity,
+                  std::uint32_t* out_count) noexcept;
 
   // GPU-side cross-queue dependency: wait on producer's timeline semaphore without stalling CPU.
   [[nodiscard]] mf_backend_status_v1
@@ -164,6 +187,11 @@ private:
   struct CommandSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
+    VkQueryPool query_pool = VK_NULL_HANDLE;
+    std::uint32_t query_capacity = 0U;
+    std::vector<std::uint32_t> scope_ids{};
+    std::int32_t open_scope_idx = -1;
+    bool timestamps_harvested = true;
     std::uint64_t pending_timeline = 0U;
     std::uint32_t dispatch_count = 0U;
     VkPipeline last_pipeline = VK_NULL_HANDLE;
@@ -190,6 +218,7 @@ private:
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
   void emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
                                   bool need_host_visibility) noexcept;
+  void harvest_slot_timestamps_locked(CommandSlot& slot) noexcept;
   void abort_capture_locked() noexcept;
   void destroy_handles() noexcept;
 
@@ -221,10 +250,20 @@ private:
   bool capturing_ = false;
   VkCommandPool capture_pool_ = VK_NULL_HANDLE;
   VkCommandBuffer capture_cmd_ = VK_NULL_HANDLE;
+  VkCommandBuffer capture_pingpong_cmd_ = VK_NULL_HANDLE;
+  std::array<VkQueryPool, 2> capture_query_pools_{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  std::uint32_t capture_query_capacity_ = 0U;
+  std::vector<std::uint32_t> capture_scope_ids_{};
+  std::int32_t capture_open_scope_idx_ = -1;
   VkDescriptorPool capture_fallback_pool_ = VK_NULL_HANDLE;
   VkPipeline capture_last_pipeline_ = VK_NULL_HANDLE;
   std::uint32_t capture_dispatch_count_ = 0U;
   HazardTracker capture_hazard_{};
+
+  // Ping-pong hardware timestamp profiling state.
+  bool timestamps_enabled_ = false;
+  std::uint32_t timestamp_max_scopes_ = 64U;
+  std::deque<mf_backend_timestamp_record_v1> completed_timestamps_{};
 
   std::uint32_t active_slot_ = 0U;
   std::uint32_t batch_limit_ = 64U;

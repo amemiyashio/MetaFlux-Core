@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// Zero-Copy GPU Bitmask Structured Output Masking (DeepInfer Grammar Engine):
+//   - Reads pinned HOST_VISIBLE | HOST_COHERENT uint32 bitmask directly via BDA (zero staging!).
+//   - Optional sparse row_mask[batch_size]: dormant rows (e.g. before </think> KMP trigger)
+//     early-exit in 1 cycle without touching the multi-MB bitmask buffer!
+//   - Any vocab token whose bit is 0 gets logits[b, v] = -INFINITY (0xFF800000u).
+// Grid: (div_ceil(vocab_size, 256), batch_size, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RWBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ReadBuf {
+  uint data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t logits_addr;
+  uint64_t bitmask_addr;
+  uint64_t row_mask_addr; // optional U32[batch_size] (0 = all rows active)
+  uint batch_size;
+  uint vocab_size;
+  uint logits_stride_elems;
+  uint bitmask_stride_words;
+} pc;
+
+void main() {
+  const uint b = gl_WorkGroupID.y;
+  const uint v = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (b >= pc.batch_size || v >= pc.vocab_size) {
+    return;
+  }
+
+  // Sparse row activation gate: skip dormant/unconstrained sequences in 1 cycle.
+  if (pc.row_mask_addr != 0ul) {
+    if (U32ReadBuf(pc.row_mask_addr).data[b] == 0u) {
+      return;
+    }
+  }
+
+  const uint word_idx = v >> 5u;
+  const uint bit_idx = v & 31u;
+  const uint mask_word =
+      U32ReadBuf(pc.bitmask_addr).data[b * pc.bitmask_stride_words + word_idx];
+  if (((mask_word >> bit_idx) & 1u) == 0u) {
+    F32RWBuf(pc.logits_addr).data[b * pc.logits_stride_elems + v] = uintBitsToFloat(0xFF800000u);
+  }
+}

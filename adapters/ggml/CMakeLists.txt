@@ -165,6 +165,20 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   target_compile_features(metaflux_serving_selection PRIVATE cxx_std_17)
   target_link_libraries(metaflux_serving_selection PRIVATE "${_llama_client_library}" "${_ggml_client_library}" "${METAFLUX_LLAMA_CPP_LIBRARY}" dl)
 
+  add_executable(metaflux_kl_self_consistency tests/kl_self_consistency.cpp)
+  target_include_directories(metaflux_kl_self_consistency PRIVATE
+    "${METAFLUX_LLAMA_CPP_SOURCE}/include"
+    "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+  )
+  target_compile_features(metaflux_kl_self_consistency PRIVATE cxx_std_17)
+  target_link_libraries(metaflux_kl_self_consistency PRIVATE
+    MetaFlux::ComputeDispatch
+    "${_llama_client_library}"
+    "${_ggml_client_library}"
+    "${METAFLUX_LLAMA_CPP_LIBRARY}"
+    dl
+  )
+
 
   if(BUILD_TESTING)
     add_executable(metaflux_kfd_bridge_regression tests/kfd_bridge_regression.c)
@@ -371,5 +385,37 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
       PROPERTIES RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
     set_tests_properties(metaflux.vulkan-uni.ggml-w4
       PROPERTIES ENVIRONMENT "MF_METAFLUX_W4_WMMA16=0")
+    if(NOT TARGET metaflux_kl_self_consistency)
+      get_filename_component(_vk_client_lib_dir "${METAFLUX_LLAMA_CPP_LIBRARY}" DIRECTORY)
+      find_library(_vk_llama_client_library NAMES llama PATHS "${_vk_client_lib_dir}" NO_DEFAULT_PATH)
+      find_library(_vk_ggml_client_library NAMES ggml PATHS "${_vk_client_lib_dir}" NO_DEFAULT_PATH)
+      if(_vk_llama_client_library AND _vk_ggml_client_library)
+        add_executable(metaflux_kl_self_consistency tests/kl_self_consistency.cpp)
+        target_include_directories(metaflux_kl_self_consistency PRIVATE
+          "${METAFLUX_LLAMA_CPP_SOURCE}/include"
+          "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
+        )
+        target_compile_features(metaflux_kl_self_consistency PRIVATE cxx_std_17)
+        target_link_libraries(metaflux_kl_self_consistency PRIVATE
+          MetaFlux::ComputeDispatch
+          "${_vk_llama_client_library}"
+          "${_vk_ggml_client_library}"
+          "${METAFLUX_LLAMA_CPP_LIBRARY}"
+          dl
+        )
+      endif()
+    endif()
   endif()
+endif()
+
+if(BUILD_TESTING AND METAFLUX_BUILD_TESTS AND CMAKE_CXX_COMPILER_LOADED)
+  add_executable(metaflux_adaptive_draft_policy_test adaptive_draft/policy_test.cpp)
+  target_include_directories(metaflux_adaptive_draft_policy_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/adaptive_draft"
+  )
+  target_compile_features(metaflux_adaptive_draft_policy_test PRIVATE cxx_std_20)
+  add_test(NAME metaflux.adapters.ggml.adaptive-draft-policy
+    COMMAND metaflux_adaptive_draft_policy_test)
+  set_tests_properties(metaflux.adapters.ggml.adaptive-draft-policy
+    PROPERTIES LABELS "adapters;ggml;adaptive-draft")
 endif()

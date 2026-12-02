@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// GPU-Native Multi-Peer Collective AllReduce with Bit-Packed Atomic Sync & Host Abort Side-Channel:
+//   - Reduces `num_ranks` peer device buffers (pointed to by peer_ptrs_addr[0..num_ranks-1])
+//     directly on GPU via BDA (zero CPU staging!).
+//   - op_kind: 0 = SUM, 1 = MAX, 2 = MIN, 3 = AVG
+//   - Bit-packed sync counter (`sync_word_addr`, optional):
+//       bits [31:24] = arrived workgroup/rank count (8-bit, incremented atomically)
+//       bits [23:0]  = 24-bit epoch / payload checksum accumulator
+//   - Mapped host error-status side-channel (`error_status_addr`, optional):
+//       if *error_status != 0, kernel aborts immediately without hanging GPU watchdog!
+// Grid: (div_ceil(n_elems, 256), 1, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64ReadBuf {
+  uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32CoherentBuf {
+  uint data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t peer_ptrs_addr;    // uint64_t[num_ranks] of active peer BDA source addresses
+  uint64_t dst_addr;          // float[n_elems] output (may alias one of peer_ptrs when single-pass)
+  uint64_t sync_word_addr;    // optional coherent uint32[1]: [31:24]=arrivals | [23:0]=payload
+  uint64_t error_status_addr; // optional coherent uint32[1] host-mapped abort/error side-channel
+  uint n_elems;
+  uint num_ranks;
+  uint op_kind; // 0=SUM, 1=MAX, 2=MIN, 3=AVG
+  uint epoch_tag;
+} pc;
+
+void main() {
+  // Check mapped host error-status side-channel before touching peer memory.
+  if (pc.error_status_addr != 0ul) {
+    if (U32CoherentBuf(pc.error_status_addr).data[0] != 0u) {
+      return;
+    }
+  }
+
+  const uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (idx < pc.n_elems && pc.num_ranks > 0u) {
+    U64ReadBuf Peers = U64ReadBuf(pc.peer_ptrs_addr);
+    float acc = F32ReadBuf(Peers.data[0]).data[idx];
+    for (uint r = 1u; r < pc.num_ranks; ++r) {
+      const uint64_t p_addr = Peers.data[r];
+      if (p_addr == 0ul) {
+        continue; // gracefully skip invalidated peer slot
+      }
+      const float v = F32ReadBuf(p_addr).data[idx];
+      if (pc.op_kind == 1u) {
+        acc = max(acc, v);
+      } else if (pc.op_kind == 2u) {
+        acc = min(acc, v);
+      } else {
+        acc += v;
+      }
+    }
+    if (pc.op_kind == 3u) {
+      acc /= float(pc.num_ranks);
+    }
+    F32WriteBuf(pc.dst_addr).data[idx] = acc;
+  }
+
+  // Single workgroup leader records bit-packed arrival + 24-bit epoch payload atomically.
+  if (pc.sync_word_addr != 0ul && gl_LocalInvocationID.x == 0u) {
+    memoryBarrierBuffer();
+    const uint delta = (1u << 24u) | (pc.epoch_tag & 0x00FFFFFFu);
+    atomicAdd(U32CoherentBuf(pc.sync_word_addr).data[0], delta);
+  }
+}

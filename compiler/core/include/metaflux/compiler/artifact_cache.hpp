@@ -40,6 +40,11 @@ enum class CacheFaultPoint : std::uint32_t {
   AfterMetadataFsync,
   BeforeRename,
   AfterRename,
+  OnFileClose,
+  OnArtifactReadEofPeek,
+  OnSimulatedEio,
+  OnEexistCommitted,
+  OnEexistUncommitted,
 };
 
 struct PersistentCacheLimits {
@@ -70,6 +75,7 @@ struct PersistentCacheConfig {
   std::uint32_t circuit_breaker_threshold = 3U;
   std::chrono::milliseconds metadata_refresh_interval{0};
   bool enable_l1_memory_cache = false;
+  bool shared_group_cache = false;
   std::function<void(const std::filesystem::path&)> inject_root_io_hook{};
 };
 

@@ -54,6 +54,8 @@
 #define mf_compute_activation_scratch_va    mf_compute_vk_activation_scratch_va
 #define mf_compute_reserve_activation_f16   mf_compute_vk_reserve_activation_f16
 #define mf_compute_commit_activation_f16    mf_compute_vk_commit_activation_f16
+#define mf_compute_sample_fixed_f32         mf_vk_sample_fixed_f32
+#define mf_compute_rejection_sample_f32     mf_vk_rejection_sample_f32
 
 #else
 

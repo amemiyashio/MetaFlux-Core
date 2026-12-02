@@ -38,4 +38,17 @@ bool mf_ops_dispatch_top_k_fused(struct ggml_tensor * top_k_node,
                                  bool no_barrier);
 bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t count);
 
+/* Bit-exact fixed-point Philox4x32-10 sampling & int64 speculative rejection sampling
+ * bridged cleanly onto both RDNA3 and Vulkan-Uni backends. */
+bool mf_ops_sample_fixed_f32(struct ggml_tensor * out_tokens, struct ggml_tensor * out_logprobs,
+                             const struct ggml_tensor * probs, const struct ggml_tensor * seeds,
+                             const struct ggml_tensor * positions, uint32_t stream_kind);
+bool mf_ops_rejection_sample_f32(struct ggml_tensor * out_tokens,
+                                 struct ggml_tensor * out_accepted,
+                                 const struct ggml_tensor * target_probs,
+                                 const struct ggml_tensor * draft_probs,
+                                 const struct ggml_tensor * draft_tokens,
+                                 const struct ggml_tensor * seeds,
+                                 const struct ggml_tensor * positions);
+
 #endif /* METAFLUX_LLAMA_OPS_H */

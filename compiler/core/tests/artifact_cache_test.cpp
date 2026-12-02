@@ -2,6 +2,7 @@
 #include "metaflux/compiler/cache.hpp"
 #include "metaflux/compiler/io_executor.hpp"
 #include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/perf_cache.hpp"
 #include "metaflux/compiler/precompiler.hpp"
 #include "metaflux/compiler/relocatable_key.hpp"
 
@@ -1243,6 +1244,147 @@ bool test_parallel_precompiler_dedup_and_dry_run() {
                 "warm precompiler pass must achieve 100% cache hits with zero rebuilds");
 }
 
+bool test_deepjit_shared_storage_fault_injection_and_perf_cache() {
+  using namespace metaflux::compiler;
+  const std::array<std::byte, 4> artifact{std::byte{0x7f}, std::byte{'E'}, std::byte{'L'},
+                                          std::byte{'F'}};
+  const auto key = key_for("deepjit-fault-injection");
+
+  // 1. close(fd) error fault (NFS delayed flush failure on close) must fail publish cleanly!
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 1000U;
+    auto cfg = config_for(temporary, clock);
+    cfg.inject_fault = [](CacheFaultPoint p) { return p == CacheFaultPoint::OnFileClose; };
+    PersistentArtifactCache cache(cfg);
+    auto res = cache.reserve(10U, key, artifact.size());
+    if (!expect(res.ok(), "reserve must succeed before OnFileClose fault")) return false;
+    const auto err = cache.publish(*res.reservation, artifact, {.payload = "close-fault"});
+    if (!expect(err == PersistentCacheError::Io,
+                "OnFileClose fault must reject publish with PersistentCacheError::Io")) {
+      return false;
+    }
+    const auto lu = cache.lookup(10U, key);
+    if (!expect(!lu.hit(), "failed OnFileClose publish must not leave a visible cache entry")) {
+      return false;
+    }
+  }
+
+  // 2. Simulated EIO during write must fail cleanly and leave no corrupt entry.
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 2000U;
+    auto cfg = config_for(temporary, clock);
+    cfg.inject_fault = [](CacheFaultPoint p) { return p == CacheFaultPoint::OnSimulatedEio; };
+    PersistentArtifactCache cache(cfg);
+    auto res = cache.reserve(10U, key, artifact.size());
+    if (!expect(res.ok(), "reserve must succeed before OnSimulatedEio")) return false;
+    const auto err = cache.publish(*res.reservation, artifact, {.payload = "eio-fault"});
+    if (!expect(err == PersistentCacheError::Io, "OnSimulatedEio must fail with Io")) return false;
+  }
+
+  // 3. Anti-truncation / concurrent-growth EOF-peek fault triggers self-healing recovery!
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 3000U;
+    bool inject_eof = false;
+    auto cfg = config_for(temporary, clock);
+    cfg.inject_fault = [&inject_eof](CacheFaultPoint p) {
+      return inject_eof && p == CacheFaultPoint::OnArtifactReadEofPeek;
+    };
+    PersistentArtifactCache cache(cfg);
+    if (!expect(publish(cache, 10U, key, artifact), "initial publish must succeed")) return false;
+    inject_eof = true;
+    const auto lu = cache.lookup(10U, key);
+    if (!expect(!lu.hit() && lu.corruption_recovered,
+                "EOF-peek mismatch must reject entry and trigger corruption recovery")) {
+      return false;
+    }
+  }
+
+  // 4. Lock-free EEXIST collision: `.committed` + SHA256 match = benign None; missing `.committed` = MetadataMismatch!
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 4000U;
+    auto cfg = config_for(temporary, clock);
+    cfg.inject_fault = [](CacheFaultPoint p) { return p == CacheFaultPoint::OnEexistCommitted; };
+    PersistentArtifactCache cache(cfg);
+    auto res = cache.reserve(10U, key, artifact.size());
+    if (!expect(res.ok(), "reserve must succeed for OnEexistCommitted")) return false;
+    const auto err = cache.publish(*res.reservation, artifact, {.payload = "collision-ok"});
+    if (!expect(err == PersistentCacheError::None,
+                "EEXIST collision with valid .committed + SHA256 must return benign None")) {
+      return false;
+    }
+  }
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 5000U;
+    auto cfg = config_for(temporary, clock);
+    cfg.inject_fault = [](CacheFaultPoint p) { return p == CacheFaultPoint::OnEexistUncommitted; };
+    PersistentArtifactCache cache(cfg);
+    auto res = cache.reserve(10U, key, artifact.size());
+    if (!expect(res.ok(), "reserve must succeed for OnEexistUncommitted")) return false;
+    const auto err = cache.publish(*res.reservation, artifact, {.payload = "collision-bad"});
+    if (!expect(err == PersistentCacheError::MetadataMismatch,
+                "EEXIST collision missing .committed sentinel must reject with MetadataMismatch")) {
+      return false;
+    }
+  }
+
+  // 5. SGID shared-group cache inheritance + bottom-up fsync chain
+  {
+    TemporaryDirectory temporary;
+    std::uint64_t clock = 6000U;
+    auto cfg = config_for(temporary, clock);
+    cfg.shared_group_cache = true;
+    PersistentArtifactCache cache(cfg);
+    if (!expect(publish(cache, 10U, key, artifact), "shared_group_cache publish must succeed")) {
+      return false;
+    }
+    const auto lu = cache.lookup(10U, key);
+    if (!expect(lu.hit(), "shared_group_cache lookup must hit")) return false;
+    struct stat st{};
+    const auto parent_dir = lu.entry->artifact_path.parent_path().parent_path();
+    if (!expect(stat(parent_dir.c_str(), &st) == 0 && (st.st_mode & S_ISGID) != 0U,
+                "shared_group_cache must preserve S_ISGID on bucket directory")) {
+      return false;
+    }
+  }
+
+  // 6. Wait-free DecodePerfCache 2-hour grace-window reclamation & safe shared linker flags
+  {
+    const auto flags = safe_shared_linker_flags();
+    if (!expect(flags[0] == "-Wl,--no-mmap-output-file" && flags[1] == "-Wl,-Bsymbolic",
+                "safe_shared_linker_flags must include --no-mmap-output-file and -Bsymbolic")) {
+      return false;
+    }
+    constexpr std::uint64_t kTwoHoursNs = 2ULL * 3600ULL * 1'000'000'000ULL;
+    std::uint64_t sim_now = 10'000'000'000ULL;
+    DecodePerfCache<std::uint64_t, std::uint32_t> perf(kTwoHoursNs, [&sim_now]() { return sim_now; });
+    perf.insert_or_assign(101U, 7U);
+    perf.insert_or_assign(202U, 9U);
+    if (!expect(perf.lookup(101U) == 7U && perf.lookup(202U) == 9U && perf.size() == 2U,
+                "DecodePerfCache wait-free lookup must return latest inserted values")) {
+      return false;
+    }
+    if (!expect(perf.retired_snapshot_count() == 2U, "retired snapshots must stay during grace")) {
+      return false;
+    }
+    sim_now += kTwoHoursNs - 1ULL;
+    if (!expect(perf.reclaim_expired() == 0U && perf.retired_snapshot_count() == 2U,
+                "DecodePerfCache must retain retired snapshots before 2-hour grace expires")) {
+      return false;
+    }
+    sim_now += 1ULL;
+    if (!expect(perf.reclaim_expired() == 2U && perf.retired_snapshot_count() == 0U,
+                "DecodePerfCache must reclaim retired snapshots once 2-hour grace elapses")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -1260,7 +1402,8 @@ int main() {
                  test_l1_memory_cache_and_throttled_metadata_refresh() &&
                  test_io_executor_timeout_and_root_failover() &&
                  test_relocatable_key_and_zero_spill_gate() &&
-                 test_parallel_precompiler_dedup_and_dry_run()
+                 test_parallel_precompiler_dedup_and_dry_run() &&
+                 test_deepjit_shared_storage_fault_injection_and_perf_cache()
              ? 0
              : 1;
 }

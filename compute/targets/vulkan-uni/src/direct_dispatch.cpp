@@ -77,6 +77,8 @@ enum ShaderId : std::uint32_t {
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
+  SH_FLASH_ATTN_GQA128_SPLIT,
+  SH_FLASH_ATTN_GQA128_COMBINE,
   SH_FLASH_ATTN_GENERIC,
   SH_TOP_K_F32,
   SH_ARGSORT_F32,
@@ -84,6 +86,7 @@ enum ShaderId : std::uint32_t {
   SH_FILL_F32,
   SH_PAD_F32_2D,
   SH_GEMM_F32_SMALL,
+  SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
   SH_COUNT
@@ -188,15 +191,18 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_spec_shader("ggml_gemv_affine_rows_i6b", "ggml_gemv_affine", 60U, 2U,
                      {{{0U, 3U}, {1U, 0U}, {}, {}}}),
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
-    make_shader_spec("ggml_flash_attn_gqa128", 108U),
-    make_shader_spec("ggml_flash_attn_gqa128_coopmat", 108U),
-    make_shader_spec("ggml_flash_attn_generic", 104U),
+    make_shader_spec("ggml_flash_attn_gqa128", 116U),
+    make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
+    make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
+    make_shader_spec("ggml_flash_attn_gqa128_combine", 48U),
+    make_shader_spec("ggml_flash_attn_generic", 112U),
     make_shader_spec("ggml_top_k_f32", 88U),
     make_shader_spec("ggml_argsort_f32", 48U),
     make_shader_spec("ggml_argmax_f32", 32U),
     make_shader_spec("ggml_fill_f32", 16U),
     make_shader_spec("ggml_pad_f32_2d", 56U),
     make_shader_spec("ggml_gemm_f32_small", 40U),
+    make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
 }};
@@ -277,13 +283,18 @@ struct alignas(8) PcAttnMaskRanges {
   std::uint32_t n_q, n_kv, mask_st_t, pad;
 };
 struct alignas(8) PcFlashAttnGqa128 {
-  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, ranges_addr, step_params_addr;
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, ranges_addr, step_params_addr,
+      sinks_addr;
   std::uint32_t n_kv, n_head, n_head_kv, n_q;
   float scale;
   std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 };
+struct alignas(8) PcFlashAttnCombine {
+  std::uint64_t out_addr, scratch_addr, sinks_addr;
+  std::uint32_t n_head, n_q, num_splits, out_st_h, out_st_t, flags;
+};
 struct alignas(8) PcFlashAttnGeneric {
-  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, step_params_addr;
+  std::uint64_t out_addr, q_addr, k_addr, v_addr, mask_addr, step_params_addr, sinks_addr;
   std::uint32_t dv, n_kv, n_head, n_head_kv, n_q;
   float scale;
   std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
@@ -342,8 +353,9 @@ static_assert(sizeof(PcSplitKReduceResRmsNorm) >= 60U);
 static_assert(sizeof(PcGemmAffineCoopMat) >= 56U);
 static_assert(sizeof(PcGemvAffine) >= 60U);
 static_assert(sizeof(PcAttnMaskRanges) >= 40U);
-static_assert(sizeof(PcFlashAttnGqa128) >= 108U);
-static_assert(sizeof(PcFlashAttnGeneric) >= 104U);
+static_assert(sizeof(PcFlashAttnGqa128) >= 116U);
+static_assert(sizeof(PcFlashAttnCombine) >= 48U);
+static_assert(sizeof(PcFlashAttnGeneric) >= 112U);
 static_assert(sizeof(PcTopKF32) >= 88U);
 static_assert(sizeof(PcArgsortF32) >= 48U);
 static_assert(sizeof(PcArgmaxF32) >= 32U);
@@ -435,8 +447,14 @@ struct VkDirectState {
   std::atomic<std::uint64_t> wait_ns{0U};
   std::atomic<std::uint64_t> transfer_ns{0U};
   bool profile_enabled = false;
+  const mf_backend_profiling_ext_v1* prof_ext = nullptr;
+  bool gpu_profile_enabled = false;
+  std::uint32_t gpu_profile_stride = 1U;
+  std::atomic<std::uint64_t> gpu_profile_seq{0U};
   std::array<std::atomic<std::uint64_t>, SH_COUNT> prof_calls{};
   std::array<std::atomic<std::uint64_t>, SH_COUNT> prof_ns{};
+  std::array<std::atomic<std::uint64_t>, SH_COUNT> gpu_prof_calls{};
+  std::array<std::atomic<std::uint64_t>, SH_COUNT> gpu_prof_ns{};
 
   VkDirectState() {
     for (auto& m : modules) {
@@ -555,6 +573,15 @@ struct AttnRangesTlsState {
 };
 
 thread_local AttnRangesTlsState g_attn_ranges_tls{};
+
+struct AttnSplitScratchTlsState {
+  void* cpu = nullptr;
+  std::uint64_t va = 0U;
+  std::size_t cap = 0U;
+  std::uint64_t gen = 0U;
+};
+
+thread_local AttnSplitScratchTlsState g_attn_split_scratch_tls{};
 
 struct MatmulTlsState {
   void* a_cpu = nullptr;
@@ -709,9 +736,19 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
   if (prof) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
   }
+  const bool gpu_prof = s.gpu_profile_enabled && s.prof_ext != nullptr &&
+                        ((s.gpu_profile_stride <= 1U) ||
+                         ((s.gpu_profile_seq.fetch_add(1U, std::memory_order_relaxed) %
+                           s.gpu_profile_stride) == 0U));
+  if (gpu_prof) {
+    (void)s.prof_ext->queue_begin_scope(s.instance, s.queue, static_cast<std::uint32_t>(id));
+  }
   const std::uint64_t pt0 = prof ? now_ns() : 0U;
   const mf_backend_status_v1 st =
       s.uni_ext->submit_raw_bda(s.instance, s.queue, mod, push_bytes, exact_push, gx, gy, gz, flags);
+  if (gpu_prof && st == MF_BACKEND_SUCCESS) {
+    (void)s.prof_ext->queue_end_scope(s.instance, s.queue, static_cast<std::uint32_t>(id));
+  }
   if (st != MF_BACKEND_SUCCESS) {
     if (g_tls_capturing) {
       g_tls_capture_aborted = true;
@@ -1708,7 +1745,36 @@ bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t
   return true;
 }
 
-bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
+bool ensure_attn_split_scratch_buf(std::size_t needed) noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  auto& sc = g_attn_split_scratch_tls;
+  if (sc.gen != gen) {
+    sc = AttnSplitScratchTlsState{};
+    sc.gen = gen;
+  }
+  if (sc.cpu != nullptr && sc.cap >= needed) {
+    return true;
+  }
+  if (g_tls_capturing) {
+    // Do not abort graph capture; caller cleanly falls back to single-pass GQA-128.
+    return false;
+  }
+  if (sc.cpu != nullptr) {
+    if (!mf_vk_queue_flush()) return false;
+    (void)mf_vk_direct_free(sc.cpu, sc.cap);
+    sc.cpu = nullptr;
+    sc.va = 0U;
+    sc.cap = 0U;
+  }
+  const std::size_t bytes = std::max(needed, static_cast<std::size_t>(512U * 1024U));
+  if (alloc_internal(bytes, false, &sc.cpu, &sc.va) != 0) return false;
+  sc.cap = bytes;
+  return true;
+}
+
+bool dispatch_attention(const mf_compute_attention_request* req,
+                        std::uint64_t sinks_va = 0U) noexcept {
   if (!req || !req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
       !req->n_head_kv || !req->n_q || !req->n_kv || !std::isfinite(req->scale)) {
     return false;
@@ -1718,6 +1784,9 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
   const bool kv_q4 = (req->mask_pass & 8U) != 0U;
   const bool kv_quant = kv_q8 || kv_q4;
   if (kv_q8 && kv_q4) return false;
+
+  const std::uint32_t eff_mask_pass =
+      (sinks_va != 0U) ? (req->mask_pass | 32U) : (req->mask_pass & ~32U);
 
   std::uint64_t step_params_va = 0U;
   if (g_tls_capturing) {
@@ -1757,6 +1826,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
     pc.mask_addr = req->mask;
     pc.ranges_addr = ranges_va;
     pc.step_params_addr = step_params_va;
+    pc.sinks_addr = sinks_va;
     pc.n_kv = req->n_kv;
     pc.n_head = req->n_head;
     pc.n_head_kv = req->n_head_kv;
@@ -1769,12 +1839,15 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
     pc.mask_st_t = req->mask_st_t;
     pc.out_st_h = req->out_st_h;
     pc.out_st_t = req->out_st_t;
-    pc.mask_pass = req->mask_pass;
+    pc.mask_pass = eff_mask_pass;
 
     static int coop_attn_cached = -1;
+    static int split_kv_cached = -1;
     if (coop_attn_cached < 0) {
       const char* env = std::getenv("MF_METAFLUX_ATTN_WMMA");
       coop_attn_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+      const char* senv = std::getenv("MF_METAFLUX_ATTN_SPLIT_KV");
+      split_kv_cached = (!senv || std::strcmp(senv, "0") != 0) ? 1 : 0;
     }
     if (!kv_quant && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 32U &&
         attn_mask_prefers_prefill_coopmat(req)) {
@@ -1783,6 +1856,40 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
     }
     const std::uint32_t group = req->n_head / req->n_head_kv;
     const std::uint32_t q_chunks = (group + 7U) >> 3U;
+
+    // FlashMLA-inspired overhead-aware Split-KV FlashDecoding (< 1 us CPU planner).
+    if (split_kv_cached != 0 && req->n_q <= 16U) {
+      const mf_attn_split_kv_plan_t split_plan = mf_select_attn_split_kv(
+          &state().hw_desc, req->n_q, req->n_head_kv, group, req->n_kv, 64U, 16U);
+      if (split_plan.num_splits > 1U) {
+        const std::size_t scratch_needed = static_cast<std::size_t>(req->n_q) *
+                                           static_cast<std::size_t>(req->n_head) *
+                                           static_cast<std::size_t>(split_plan.num_splits) *
+                                           132U * sizeof(float);
+        if (ensure_attn_split_scratch_buf(scratch_needed)) {
+          PcFlashAttnGqa128 spc = pc;
+          spc.out_addr = g_attn_split_scratch_tls.va;
+          if (!submit_shader(SH_FLASH_ATTN_GQA128_SPLIT, &spc, sizeof(spc),
+                             req->n_head_kv * q_chunks, req->n_q, split_plan.num_splits, false,
+                             false)) {
+            return false;
+          }
+          PcFlashAttnCombine cpc{};
+          cpc.out_addr = req->out;
+          cpc.scratch_addr = g_attn_split_scratch_tls.va;
+          cpc.sinks_addr = sinks_va;
+          cpc.n_head = req->n_head;
+          cpc.n_q = req->n_q;
+          cpc.num_splits = split_plan.num_splits;
+          cpc.out_st_h = req->out_st_h;
+          cpc.out_st_t = req->out_st_t;
+          cpc.flags = eff_mask_pass;
+          return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
+                               req->n_q, 1U, false, true);
+        }
+      }
+    }
+
     return submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
                          1U);
   }
@@ -1795,6 +1902,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
   pc.v_addr = req->v;
   pc.mask_addr = req->mask;
   pc.step_params_addr = step_params_va;
+  pc.sinks_addr = sinks_va;
   pc.dv = req->dv;
   pc.n_kv = req->n_kv;
   pc.n_head = req->n_head;
@@ -1808,7 +1916,7 @@ bool dispatch_attention(const mf_compute_attention_request* req) noexcept {
   pc.mask_st_t = req->mask_st_t;
   pc.out_st_h = req->out_st_h;
   pc.out_st_t = req->out_st_t;
-  pc.mask_pass = req->mask_pass;
+  pc.mask_pass = eff_mask_pass;
   return submit_shader(SH_FLASH_ATTN_GENERIC, &pc, sizeof(pc), req->n_head, req->n_q, 1U);
 }
 
@@ -2343,6 +2451,23 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
                        1U);
 }
 
+struct alignas(8) PcMulMatIdF16 {
+  std::uint64_t dst_addr, as_addr, b_addr, ids_addr;
+  std::uint64_t as_nb1, as_nb2, b_nb1, b_nb2, ids_nb1, dst_nb1, dst_nb2;
+  std::uint32_t K, N, n_experts, n_used, b_ne1, n_tokens, flags;
+};
+
+bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
+  if (!r || !r->dst || !r->as || !r->b || !r->ids || !r->k || !r->n || !r->n_experts ||
+      !r->n_used || !r->b_ne1 || !r->n_tokens || (r->n_used % r->b_ne1) != 0U) {
+    return false;
+  }
+  PcMulMatIdF16 pc{r->dst,     r->as,      r->b,       r->ids,     r->as_nb1, r->as_nb2,
+                   r->b_nb1,   r->b_nb2,   r->ids_nb1, r->dst_nb1, r->dst_nb2, r->k,
+                   r->n,       r->n_experts, r->n_used, r->b_ne1,  r->n_tokens, r->flags};
+  return submit_shader(SH_MUL_MAT_ID_F16, &pc, 116U, div_ceil(r->n, 4U), r->n_used, r->n_tokens);
+}
+
 bool dispatch_argmax(const mf_compute_argmax_request* r) noexcept {
   if (!r || !r->dst || !r->src || !r->cols || !r->rows ||
       r->src_stride < static_cast<std::uint64_t>(r->cols) * 4ULL || (r->src_stride & 3ULL) != 0U) {
@@ -2482,6 +2607,7 @@ int mf_vk_direct_init(void) {
 
   s.api = api;
   s.uni_ext = ext;
+  s.prof_ext = mf_backend_find_profiling_ext_v1(api);
   s.instance = inst;
   s.context = ctx;
   s.queue = q;
@@ -2496,6 +2622,55 @@ int mf_vk_direct_init(void) {
   }
   s.hw_desc = mf_hw_desc_from_vulkan_caps(&caps, cu_override);
   s.cu_count = s.hw_desc.cu_count;
+  if (const char* gp_env = std::getenv("MF_VK_GPU_PROFILE");
+      gp_env && std::strcmp(gp_env, "1") == 0 && s.prof_ext != nullptr &&
+      (caps.capability_flags & MF_VULKAN_UNI_CAP_TIMESTAMPS) != 0U) {
+    std::uint32_t stride = 1U;
+    if (const char* s_env = std::getenv("MF_VK_PROFILE_REP_STRIDE"); s_env && std::atoi(s_env) > 1) {
+      stride = static_cast<std::uint32_t>(std::atoi(s_env));
+    }
+    if (s.prof_ext->queue_set_timestamps(inst, q, 1U, 256U) == MF_BACKEND_SUCCESS) {
+      s.gpu_profile_enabled = true;
+      s.gpu_profile_stride = stride;
+      std::atexit([]() {
+        auto& st = state();
+        if (st.gpu_profile_enabled && st.prof_ext != nullptr && st.instance != 0U && st.queue != 0U) {
+          std::array<mf_backend_timestamp_record_v1, 256> recs{};
+          std::uint32_t cnt = 0U;
+          if (st.prof_ext->queue_read_timestamps(st.instance, st.queue, recs.data(),
+                                                 static_cast<std::uint32_t>(recs.size()),
+                                                 &cnt) == MF_BACKEND_SUCCESS) {
+            for (std::uint32_t i = 0U; i < cnt; ++i) {
+              if (recs[i].scope_id < SH_COUNT) {
+                st.gpu_prof_calls[recs[i].scope_id].fetch_add(1U, std::memory_order_relaxed);
+                st.gpu_prof_ns[recs[i].scope_id].fetch_add(recs[i].duration_ns,
+                                                           std::memory_order_relaxed);
+              }
+            }
+          }
+        }
+        std::uint64_t total = 0U;
+        for (std::size_t i = 0U; i < SH_COUNT; ++i) {
+          total += st.gpu_prof_ns[i].load(std::memory_order_relaxed);
+        }
+        if (total == 0U) return;
+        const double scale = static_cast<double>(st.gpu_profile_stride);
+        std::fprintf(stderr, "=== MF_VK_GPU_PROFILE (VkQueryPool hw, rep_scale=%.0fx, est %.2f ms) ===\n",
+                     scale, static_cast<double>(total) * scale * 1e-6);
+        for (std::size_t i = 0U; i < SH_COUNT; ++i) {
+          const std::uint64_t calls = st.gpu_prof_calls[i].load(std::memory_order_relaxed);
+          const std::uint64_t ns = st.gpu_prof_ns[i].load(std::memory_order_relaxed);
+          if (calls > 0U) {
+            std::fprintf(stderr, "  %-34s samples=%6llu  est=%8.2f ms (%5.1f%%)  avg=%7.1f us\n",
+                         kShaderSpecs[i].name, static_cast<unsigned long long>(calls),
+                         static_cast<double>(ns) * scale * 1e-6,
+                         100.0 * static_cast<double>(ns) / static_cast<double>(total),
+                         static_cast<double>(ns) * 1e-3 / static_cast<double>(calls));
+          }
+        }
+      });
+    }
+  }
   if (const char* prof_env = std::getenv("MF_VK_PROFILE"); prof_env && std::strcmp(prof_env, "1") == 0) {
     s.profile_enabled = true;
     std::atexit([]() {
@@ -2973,11 +3148,12 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
       return false;
     }
   }
-  // Pre-warm the mask-ranges buffer BEFORE entering capture so small-n_kv graphs
-  // (n_kv < 128) still have a stable BDA ready when replayed at larger n_kv!
+  // Pre-warm the mask-ranges and Split-KV scratch buffers BEFORE entering capture so
+  // small-n_kv graphs still have stable BDAs ready when replayed at larger n_kv!
   if (!ensure_attn_mask_ranges_buf(4096U)) {
     return false;
   }
+  (void)ensure_attn_split_scratch_buf(512U * 1024U);
   // Reset per-graph TLS caches so Layer 0 always emits RoPE table & mask ranges inside the graph.
   g_rope_tls.saved_version = 0U;
   g_mm_tls.saved_version = 0U;
@@ -3032,6 +3208,21 @@ bool mf_vk_graph_replay(uint64_t graph_handle, bool flush_now) {
     if (fst != MF_BACKEND_SUCCESS) {
       s.wedged.store(true, std::memory_order_release);
       return false;
+    }
+  }
+  if (s.gpu_profile_enabled && s.prof_ext != nullptr) {
+    std::array<mf_backend_timestamp_record_v1, 256> recs{};
+    std::uint32_t cnt = 0U;
+    if (s.prof_ext->graph_read_timestamps(s.instance, graph_handle, recs.data(),
+                                          static_cast<std::uint32_t>(recs.size()),
+                                          &cnt) == MF_BACKEND_SUCCESS) {
+      for (std::uint32_t i = 0U; i < cnt; ++i) {
+        if (recs[i].scope_id < SH_COUNT) {
+          s.gpu_prof_calls[recs[i].scope_id].fetch_add(1U, std::memory_order_relaxed);
+          s.gpu_prof_ns[recs[i].scope_id].fetch_add(recs[i].duration_ns,
+                                                    std::memory_order_relaxed);
+        }
+      }
     }
   }
   s.queued_count.fetch_add(1U, std::memory_order_relaxed);
@@ -3668,6 +3859,12 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
             static_cast<const mf_compute_dense_f32_matmul_request*>(call->arguments));
         break;
       }
+      if (call->argument_size == sizeof(mf_compute_mul_mat_id_request) &&
+          call->result_size == 0U) {
+        ok = dispatch_mul_mat_id(
+            static_cast<const mf_compute_mul_mat_id_request*>(call->arguments));
+        break;
+      }
       if (call->result_size != sizeof(mf_compute_matmul_result)) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }
@@ -3755,6 +3952,11 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
       break;
 
     case MF_COMPUTE_ATTENTION:
+      if (call->argument_size == sizeof(mf_compute_attention_sinks_request)) {
+        const auto* sreq = static_cast<const mf_compute_attention_sinks_request*>(call->arguments);
+        ok = dispatch_attention(&sreq->base, sreq->sinks);
+        break;
+      }
       if (call->argument_size != sizeof(mf_compute_attention_request)) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }

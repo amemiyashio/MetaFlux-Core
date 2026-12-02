@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// GGML_OP_MUL_MAT_ID Wave32 Subgroup-Cooperative Kernel (F16 or F32 expert weights):
+//   as[K, N, n_experts] (F16 when flags bit 0 == 0, F32 when flags bit 0 == 1)
+//   b[K, b_ne1, n_tokens] (F32, broadcast across expert slots via slot % b_ne1)
+//   ids[n_used, n_tokens] (I32, expert ID per (tok, slot))
+//   dst[N, n_used, n_tokens] (F32)
+// Grid: (div_ceil(N, 4), n_used, n_tokens), local_size_x = 128 (4 Wave32 subgroups, 1 row/subgroup).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16ReadBuf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32ReadBuf {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t as_addr;
+  uint64_t b_addr;
+  uint64_t ids_addr;
+  uint64_t as_nb1;
+  uint64_t as_nb2;
+  uint64_t b_nb1;
+  uint64_t b_nb2;
+  uint64_t ids_nb1;
+  uint64_t dst_nb1;
+  uint64_t dst_nb2;
+  uint K;
+  uint N;
+  uint n_experts;
+  uint n_used;
+  uint b_ne1;
+  uint n_tokens;
+  uint flags; // bit 0: 0 = as is F16, 1 = as is F32
+} pc;
+
+void main() {
+  const uint sg_id = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint row = gl_WorkGroupID.x * 4u + sg_id;
+  const uint slot = gl_WorkGroupID.y;
+  const uint tok = gl_WorkGroupID.z;
+  if (row >= pc.N || slot >= pc.n_used || tok >= pc.n_tokens) {
+    return;
+  }
+
+  const uint64_t ids_row_addr = pc.ids_addr + uint64_t(tok) * pc.ids_nb1;
+  const int expert_id = I32ReadBuf(ids_row_addr).data[slot];
+  if (expert_id < 0 || uint(expert_id) >= pc.n_experts) {
+    if (lane == 0u) {
+      const uint64_t out_addr =
+          pc.dst_addr + uint64_t(tok) * pc.dst_nb2 + uint64_t(slot) * pc.dst_nb1;
+      F32WriteBuf(out_addr).data[row] = 0.0;
+    }
+    return;
+  }
+
+  const uint b_slot = slot % pc.b_ne1;
+  const uint64_t b_vec_addr =
+      pc.b_addr + uint64_t(tok) * pc.b_nb2 + uint64_t(b_slot) * pc.b_nb1;
+  const uint64_t a_row_addr =
+      pc.as_addr + uint64_t(uint(expert_id)) * pc.as_nb2 + uint64_t(row) * pc.as_nb1;
+
+  F32ReadBuf Bv = F32ReadBuf(b_vec_addr);
+  const bool as_f32 = (pc.flags & 1u) != 0u;
+
+  float acc = 0.0;
+  if (as_f32) {
+    F32ReadBuf Av = F32ReadBuf(a_row_addr);
+    for (uint k = lane; k < pc.K; k += 32u) {
+      acc = fma(Av.data[k], Bv.data[k], acc);
+    }
+  } else {
+    F16ReadBuf Av = F16ReadBuf(a_row_addr);
+    for (uint k = lane; k < pc.K; k += 32u) {
+      acc = fma(float(Av.data[k]), Bv.data[k], acc);
+    }
+  }
+
+  const float sum = subgroupAdd(acc);
+  if (lane == 0u) {
+    const uint64_t out_addr =
+        pc.dst_addr + uint64_t(tok) * pc.dst_nb2 + uint64_t(slot) * pc.dst_nb1;
+    F32WriteBuf(out_addr).data[row] = sum;
+  }
+}

@@ -103,6 +103,23 @@ bool mf_select_gemm_plan_cached(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uin
 uint32_t mf_select_gemv_split_k(const mf_hw_desc_t *hw, uint32_t m, uint32_t n, uint32_t k,
                                 uint32_t group_size, uint32_t cols_per_wg);
 
+/* FlashMLA-inspired overhead-aware greedy Split-KV plan for decode attention.
+ * Runs in < 1 us on CPU (zero extra GPU kernel launch), avoids pathological
+ * tiny splits below fixed_overhead_blocks, and forces num_splits = 1 under
+ * METAFLUX_BATCH_INVARIANT=1. */
+typedef struct mf_attn_split_kv_plan_t {
+  uint32_t num_splits;
+  uint32_t kv_block_size;
+  uint32_t blocks_per_split;
+  uint32_t fixed_overhead_blocks;
+  uint64_t est_cost_ns;
+} mf_attn_split_kv_plan_t;
+
+mf_attn_split_kv_plan_t mf_select_attn_split_kv(const mf_hw_desc_t *hw, uint32_t n_q,
+                                                uint32_t n_head_kv, uint32_t group,
+                                                uint32_t n_kv, uint32_t kv_block_size,
+                                                uint32_t max_splits_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,99 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// MoE Token Permutation & Expert Offset Builder (Single Workgroup for <= 256 experts):
+//   Given topk_ids[num_tokens, top_k] and topk_weights[num_tokens, top_k]:
+//     1. Computes exact expert_offsets[num_experts + 1] (exclusive prefix sum)
+//     2. Populates token_indices[num_tokens * top_k] (original token index for each grouped row p)
+//     3. Populates perm_weights[num_tokens * top_k] (router weight aligned to grouped row p)
+//     4. Populates scatter_map[num_tokens * top_k] (grouped row p for each (tok, slot))
+//   Deterministic ordering: rows within each expert appear in ascending (tok * top_k + slot) order!
+// Grid: (1, 1, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32ReadBuf {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WriteBuf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t topk_ids_addr;
+  uint64_t topk_weights_addr;
+  uint64_t expert_offsets_addr; // U32[num_experts + 1]
+  uint64_t token_indices_addr;  // U32[num_tokens * top_k]
+  uint64_t perm_weights_addr;   // F32[num_tokens * top_k] (optional, 0 = skip)
+  uint64_t scatter_map_addr;    // U32[num_tokens * top_k] (optional, 0 = skip)
+  uint num_tokens;
+  uint num_experts;
+  uint top_k;
+  uint pad0;
+} pc;
+
+shared uint s_counts[256];
+shared uint s_cursor[256];
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  if (pc.num_experts == 0u || pc.num_experts > 256u) {
+    return;
+  }
+  const uint total = pc.num_tokens * pc.top_k;
+  I32ReadBuf Ids = I32ReadBuf(pc.topk_ids_addr);
+
+  s_counts[tid] = 0u;
+  barrier();
+
+  // Pass 1: Parallel histogram across 256 threads
+  for (uint i = tid; i < total; i += 256u) {
+    const int e = Ids.data[i];
+    if (e >= 0 && uint(e) < pc.num_experts) {
+      atomicAdd(s_counts[uint(e)], 1u);
+    }
+  }
+  barrier();
+
+  // Pass 2: Exclusive prefix sum -> expert_offsets[0..num_experts]
+  if (tid == 0u) {
+    U32WriteBuf Offs = U32WriteBuf(pc.expert_offsets_addr);
+    uint run = 0u;
+    for (uint e = 0u; e < pc.num_experts; ++e) {
+      Offs.data[e] = run;
+      s_cursor[e] = run;
+      run += s_counts[e];
+    }
+    Offs.data[pc.num_experts] = run;
+  }
+  barrier();
+
+  // Pass 3: Deterministic scatter (each thread owns expert e = tid, scans linearly so every
+  // expert's rows are strictly ordered by ascending (tok, slot) with ZERO atomics!)
+  if (tid < pc.num_experts) {
+    const uint e = tid;
+    uint pos = s_cursor[e];
+    U32WriteBuf TokIdx = U32WriteBuf(pc.token_indices_addr);
+    for (uint i = 0u; i < total; ++i) {
+      if (uint(Ids.data[i]) == e) {
+        const uint tok = i / pc.top_k;
+        TokIdx.data[pos] = tok;
+        if (pc.perm_weights_addr != 0ul) {
+          F32WriteBuf(pc.perm_weights_addr).data[pos] = F32ReadBuf(pc.topk_weights_addr).data[i];
+        }
+        if (pc.scatter_map_addr != 0ul) {
+          U32WriteBuf(pc.scatter_map_addr).data[i] = pos;
+        }
+        pos += 1u;
+      }
+    }
+  }
+}

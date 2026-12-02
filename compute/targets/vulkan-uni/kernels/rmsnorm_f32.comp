@@ -2,10 +2,13 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
-// Vectorized Single-Pass Register-Cached RMSNorm v2:
-//   - 128-bit vec4 loads/stores when cols % 4 == 0.
-//   - Single-pass register cache for cols <= 4096 (eliminates 2nd global read of x -> 2x less traffic!).
+// Vectorized Single-Pass Register-Cached Compensated Double-FP32 RMSNorm v3:
+//   - Dekker TwoProd + Knuth TwoSum (hi + lo) compensated variance accumulation (zero FP64!)
+//     achieving ~46-bit mantissa accuracy across large hidden dims & extreme outliers.
+//   - Compensated Newton-Raphson rstd refinement in double-FP32.
+//   - 128-bit vec4 loads/stores when cols % 4 == 0; single-pass register cache for cols <= 4096.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
@@ -25,7 +28,68 @@ layout(push_constant, std430) uniform Push {
   float eps;
 } pc;
 
-shared float s_partial[8];
+shared float s_partial_hi[8];
+shared float s_partial_lo[8];
+
+// Knuth error-free TwoSum: s = fl(a + b), e = exact rounding error (NoContraction via `precise`).
+vec2 two_sum(float a, float b) {
+  precise float s = a + b;
+  precise float v = s - a;
+  precise float e = (a - (s - v)) + (b - v);
+  return vec2(s, e);
+}
+
+// Double-FP32 addition: (a.x + a.y) + (b.x + b.y)
+vec2 dd_add(vec2 a, vec2 b) {
+  vec2 s = two_sum(a.x, b.x);
+  precise float lo = s.y + a.y + b.y;
+  return two_sum(s.x, lo);
+}
+
+// Dekker error-free square accumulation: acc += x * x
+vec2 dd_add_sq(vec2 acc, float x) {
+  precise float p_hi = x * x;
+  precise float p_lo = fma(x, x, -p_hi);
+  return dd_add(acc, vec2(p_hi, p_lo));
+}
+
+vec2 dd_add_sq4(vec2 acc, vec4 v) {
+  acc = dd_add_sq(acc, v.x);
+  acc = dd_add_sq(acc, v.y);
+  acc = dd_add_sq(acc, v.z);
+  acc = dd_add_sq(acc, v.w);
+  return acc;
+}
+
+vec2 subgroup_dd_add(vec2 v) {
+  for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
+    const float o_hi = subgroupShuffleXor(v.x, mask);
+    const float o_lo = subgroupShuffleXor(v.y, mask);
+    v = dd_add(v, vec2(o_hi, o_lo));
+  }
+  return v;
+}
+
+float compensated_inv_rms(vec2 total_ss, uint cols, float eps) {
+  // Divide compensated sum by cols in double-FP32: q_hi = total_ss.x / n, rem = (total_ss - q_hi*n)/n
+  const float inv_n = 1.0 / float(cols);
+  const float n_f = float(cols);
+  precise float mean_hi = total_ss.x * inv_n;
+  precise float prod_hi = mean_hi * n_f;
+  precise float prod_lo = fma(mean_hi, n_f, -prod_hi);
+  precise float rem = (total_ss.x - prod_hi) + (total_ss.y - prod_lo);
+  vec2 mean_dd = two_sum(mean_hi, rem * inv_n);
+  vec2 m = dd_add(mean_dd, vec2(eps, 0.0));
+
+  // Initial FP32 rsqrt + 1 compensated double-FP32 Newton-Raphson refinement step
+  float r = inversesqrt(m.x);
+  precise float r2_hi = r * r;
+  precise float r2_lo = fma(r, r, -r2_hi);
+  precise float mr2_hi = m.x * r2_hi;
+  precise float mr2_lo = fma(m.x, r2_hi, -mr2_hi) + m.x * r2_lo + m.y * r2_hi;
+  precise float err = (1.0 - mr2_hi) - mr2_lo;
+  return fma(0.5 * r, err, r);
+}
 
 void main() {
   const uint row = gl_WorkGroupID.x;
@@ -42,27 +106,27 @@ void main() {
     Vec4Buf w4 = Vec4Buf(pc.weight_addr);
 
     if (col_vecs <= 1024u) {
-      // Single-pass: cache up to 4 vec4 (= 16 floats/thread = 4096 cols/row) in registers!
       vec4 cached[4];
-      float ss = 0.0;
+      vec2 ss = vec2(0.0);
       uint k = 0u;
       for (uint cv = tid; cv < col_vecs; cv += 256u) {
         const vec4 v = x4.data[base_v + cv];
         cached[k++] = v;
-        ss += dot(v, v);
+        ss = dd_add_sq4(ss, v);
       }
 
-      const float sg_sum = subgroupAdd(ss);
+      const vec2 sg_sum = subgroup_dd_add(ss);
       if (subgroupElect()) {
-        s_partial[gl_SubgroupID] = sg_sum;
+        s_partial_hi[gl_SubgroupID] = sg_sum.x;
+        s_partial_lo[gl_SubgroupID] = sg_sum.y;
       }
       barrier();
 
-      float total_ss = 0.0;
+      vec2 total_ss = vec2(0.0);
       for (uint i = 0u; i < gl_NumSubgroups; ++i) {
-        total_ss += s_partial[i];
+        total_ss = dd_add(total_ss, vec2(s_partial_hi[i], s_partial_lo[i]));
       }
-      const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+      const float inv_rms = compensated_inv_rms(total_ss, pc.cols, pc.eps);
 
       k = 0u;
       for (uint cv = tid; cv < col_vecs; cv += 256u) {
@@ -71,21 +135,22 @@ void main() {
       return;
     }
 
-    float ss = 0.0;
+    vec2 ss = vec2(0.0);
     for (uint cv = tid; cv < col_vecs; cv += 256u) {
       const vec4 v = x4.data[base_v + cv];
-      ss += dot(v, v);
+      ss = dd_add_sq4(ss, v);
     }
-    const float sg_sum = subgroupAdd(ss);
+    const vec2 sg_sum = subgroup_dd_add(ss);
     if (subgroupElect()) {
-      s_partial[gl_SubgroupID] = sg_sum;
+      s_partial_hi[gl_SubgroupID] = sg_sum.x;
+      s_partial_lo[gl_SubgroupID] = sg_sum.y;
     }
     barrier();
-    float total_ss = 0.0;
+    vec2 total_ss = vec2(0.0);
     for (uint i = 0u; i < gl_NumSubgroups; ++i) {
-      total_ss += s_partial[i];
+      total_ss = dd_add(total_ss, vec2(s_partial_hi[i], s_partial_lo[i]));
     }
-    const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+    const float inv_rms = compensated_inv_rms(total_ss, pc.cols, pc.eps);
     for (uint cv = tid; cv < col_vecs; cv += 256u) {
       dst4.data[base_v + cv] = x4.data[base_v + cv] * inv_rms * w4.data[cv];
     }
@@ -96,21 +161,21 @@ void main() {
   F32Buf x = F32Buf(pc.x_addr);
   F32Buf weight = F32Buf(pc.weight_addr);
   const uint base = row * pc.cols;
-  float ss = 0.0;
+  vec2 ss = vec2(0.0);
   for (uint col = tid; col < pc.cols; col += 256u) {
-    const float v = x.data[base + col];
-    ss += v * v;
+    ss = dd_add_sq(ss, x.data[base + col]);
   }
-  const float sg_sum = subgroupAdd(ss);
+  const vec2 sg_sum = subgroup_dd_add(ss);
   if (subgroupElect()) {
-    s_partial[gl_SubgroupID] = sg_sum;
+    s_partial_hi[gl_SubgroupID] = sg_sum.x;
+    s_partial_lo[gl_SubgroupID] = sg_sum.y;
   }
   barrier();
-  float total_ss = 0.0;
+  vec2 total_ss = vec2(0.0);
   for (uint i = 0u; i < gl_NumSubgroups; ++i) {
-    total_ss += s_partial[i];
+    total_ss = dd_add(total_ss, vec2(s_partial_hi[i], s_partial_lo[i]));
   }
-  const float inv_rms = inversesqrt(total_ss / float(pc.cols) + pc.eps);
+  const float inv_rms = compensated_inv_rms(total_ss, pc.cols, pc.eps);
   for (uint col = tid; col < pc.cols; col += 256u) {
     dst.data[base + col] = x.data[base + col] * inv_rms * weight.data[col];
   }

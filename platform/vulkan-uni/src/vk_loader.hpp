@@ -84,6 +84,13 @@ struct VkDeviceDispatch {
   PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
   PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
 
+  // Core Vulkan 1.0/1.3 hardware timestamp query pool functions
+  PFN_vkCreateQueryPool create_query_pool = nullptr;
+  PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
+  PFN_vkCmdResetQueryPool cmd_reset_query_pool = nullptr;
+  PFN_vkCmdWriteTimestamp2 cmd_write_timestamp2 = nullptr;
+  PFN_vkGetQueryPoolResults get_query_pool_results = nullptr;
+
   // Optional VK_KHR_push_descriptor
   PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set_khr = nullptr;
   // Optional VK_EXT_external_memory_host

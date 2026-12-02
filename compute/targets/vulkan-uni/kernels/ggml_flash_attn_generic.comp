@@ -31,6 +31,7 @@ layout(push_constant, std430) uniform Push {
   uint64_t v_addr;
   uint64_t mask_addr;
   uint64_t step_params_addr;
+  uint64_t sinks_addr;
   uint dv;
   uint n_kv;
   uint n_head;
@@ -44,10 +45,11 @@ layout(push_constant, std430) uniform Push {
   uint mask_st_t;
   uint out_st_h;
   uint out_st_t;
-  uint mask_pass;
+  uint mask_pass; // bit0: has_mask, bit4: causal, bit5: has_sinks
 } pc;
 
 const float kLog2E = 1.4426950408889634;
+const float kSkipScaleThreshLog2 = 6.0;
 
 void main() {
   const uint lane = gl_SubgroupInvocationID;
@@ -68,6 +70,12 @@ void main() {
   const uint group = pc.n_head / pc.n_head_kv;
   const uint kv_head = head / group;
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
+  const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
+  if (is_causal && !has_mask) {
+    const uint base_pos = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+    eff_n_kv = min(eff_n_kv, base_pos + token + 1u);
+  }
 
   const uint64_t q_row = pc.q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
                                       uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
@@ -110,19 +118,52 @@ void main() {
       }
     }
     const float s = subgroupAdd(partial) * pc.scale + mv;
-    const float m_new = max(m_val, s);
-    const float alpha = (l_val > 0.0) ? exp2((m_val - m_new) * kLog2E) : 0.0;
-    const float p = exp2((s - m_new) * kLog2E);
-    for (uint e = 0u; e < elems; ++e) {
-      const uint d = e * 32u + lane;
-      const float vv = (d < pc.dv) ? unpackHalf2x16(uint(Vh.data[d])).x : 0.0;
-      acc[e] = fma(p, vv, acc[e] * alpha);
+    // FlashMLA Skip-Scale lazy online softmax (6.0 log2 threshold, zero divergence).
+    float p = 0.0;
+    if (l_val == 0.0) {
+      m_val = s;
+      p = 1.0;
+      l_val = 1.0;
+      for (uint e = 0u; e < elems; ++e) {
+        const uint d = e * 32u + lane;
+        const float vv = (d < pc.dv) ? unpackHalf2x16(uint(Vh.data[d])).x : 0.0;
+        acc[e] = vv;
+      }
+    } else if (((s - m_val) * kLog2E) > kSkipScaleThreshLog2) {
+      const float alpha = exp2((m_val - s) * kLog2E);
+      m_val = s;
+      p = 1.0;
+      for (uint e = 0u; e < elems; ++e) {
+        const uint d = e * 32u + lane;
+        const float vv = (d < pc.dv) ? unpackHalf2x16(uint(Vh.data[d])).x : 0.0;
+        acc[e] = fma(alpha, acc[e], vv);
+      }
+      l_val = fma(l_val, alpha, 1.0);
+    } else {
+      p = exp2((s - m_val) * kLog2E);
+      for (uint e = 0u; e < elems; ++e) {
+        const uint d = e * 32u + lane;
+        const float vv = (d < pc.dv) ? unpackHalf2x16(uint(Vh.data[d])).x : 0.0;
+        acc[e] = fma(p, vv, acc[e]);
+      }
+      l_val += p;
     }
-    m_val = m_new;
-    l_val = l_val * alpha + p;
   }
 
-  const float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+  float inv_l = 0.0;
+  if (l_val > 0.0) {
+    float denom = l_val;
+    if (has_sinks) {
+      const float sink_v = F32In(pc.sinks_addr).data[head];
+      const float diff = (sink_v - m_val) * kLog2E;
+      if (diff > 120.0) {
+        denom = 1.0 / 0.0;
+      } else if (diff > -120.0) {
+        denom += exp2(diff);
+      }
+    }
+    inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
+  }
   const uint64_t o_row = pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) +
                                         uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
   F32Out Out = F32Out(o_row);

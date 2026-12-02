@@ -48,7 +48,10 @@ void main() {
   const uint sg_id = gl_SubgroupID;          // 0..7
   const uint lane = gl_SubgroupInvocationID; // 0..31
 
-  const uint q_row0 = gl_WorkGroupID.x * BR + sg_id * 2u;
+  // Reverse-Q causal scheduling: launch longest causal tiles first to prevent tail stragglers.
+  const uint q_tile = (pc.is_causal != 0u) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
+                                           : gl_WorkGroupID.x;
+  const uint q_row0 = q_tile * BR + sg_id * 2u;
   const uint q_row1 = q_row0 + 1u;
   const uint q_head = gl_WorkGroupID.y;
   const uint b_idx = gl_WorkGroupID.z;
@@ -83,7 +86,7 @@ void main() {
   float l_sum1 = 0.0;
 
   const float scale_log2 = pc.scale * kLog2E;
-  const uint wg_max_q = min(gl_WorkGroupID.x * BR + (BR - 1u), pc.seq_q - 1u);
+  const uint wg_max_q = min(q_tile * BR + (BR - 1u), pc.seq_q - 1u);
   const uint kv_limit = (pc.is_causal != 0u) ? min(pc.seq_kv, wg_max_q + 1u) : pc.seq_kv;
 
   for (uint kv_start = 0u; kv_start < kv_limit; kv_start += BC) {
@@ -129,21 +132,33 @@ void main() {
       const bool do0 = (m_tile0 > -1.0e37);
       const bool do1 = active1 && (m_tile1 > -1.0e37);
 
+      // FlashMLA Skip-Scale lazy online softmax (6.0 log2 threshold, zero divergence).
+      const float kSkipScaleThreshLog2 = 6.0;
       float m_new0 = m_max0;
       float m_new1 = m_max1;
       if (do0) {
-        m_new0 = max(m_max0, m_tile0);
-        const float rs0 = exp2(m_max0 - m_new0);
-        o_acc0 *= rs0;
-        l_sum0 *= rs0;
-        m_max0 = m_new0;
+        if (l_sum0 == 0.0) {
+          m_new0 = m_tile0;
+          m_max0 = m_new0;
+        } else if ((m_tile0 - m_max0) > kSkipScaleThreshLog2) {
+          m_new0 = m_tile0;
+          const float rs0 = exp2(m_max0 - m_new0);
+          o_acc0 *= rs0;
+          l_sum0 *= rs0;
+          m_max0 = m_new0;
+        }
       }
       if (do1) {
-        m_new1 = max(m_max1, m_tile1);
-        const float rs1 = exp2(m_max1 - m_new1);
-        o_acc1 *= rs1;
-        l_sum1 *= rs1;
-        m_max1 = m_new1;
+        if (l_sum1 == 0.0) {
+          m_new1 = m_tile1;
+          m_max1 = m_new1;
+        } else if ((m_tile1 - m_max1) > kSkipScaleThreshLog2) {
+          m_new1 = m_tile1;
+          const float rs1 = exp2(m_max1 - m_new1);
+          o_acc1 *= rs1;
+          l_sum1 *= rs1;
+          m_max1 = m_new1;
+        }
       }
 
       if (do0 || do1) {

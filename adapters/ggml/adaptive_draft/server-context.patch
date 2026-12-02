@@ -43,17 +43,19 @@
                  prompt_clear();
              }
 
-@@ -630,6 +638,14 @@
+@@ -630,6 +638,16 @@
      }
 
      void print_timings() const {
 +        if (adaptive_draft.active()) {
 +            SLT_INF(*this, "adaptive_draft: state=%s baseline_steps=%d baseline_us=%" PRId64
 +                    " draft_steps=%d draft_tokens=%d draft_us=%" PRId64
-+                    " catchup_us=%" PRId64 " retired_steps=%d\n",
++                    " catchup_us=%" PRId64 " retired_steps=%d varlen=%d k=%d alpha=%.2f\n",
 +                    adaptive_draft.state_name(), adaptive_draft.baseline_steps, adaptive_draft.baseline_us,
 +                    adaptive_draft.draft_steps, adaptive_draft.draft_tokens, adaptive_draft.draft_us,
-+                    adaptive_draft.catchup_us, adaptive_draft.retired_steps);
++                    adaptive_draft.catchup_us, adaptive_draft.retired_steps,
++                    adaptive_draft.varlen_enabled ? 1 : 0, adaptive_draft.current_draft_tokens,
++                    adaptive_draft.acceptance_ema);
 +        }
          const double t_prompt_total = stats.t_prompt_ms();
          const double t_gen_total    = stats.t_gen_ms();
@@ -108,10 +110,26 @@
 +                    policy.started_us = ggml_time_us();
 +                }
 +
-+                const int n_draft_max = policy.propose() ? slot.get_n_draft_max() : 0;
++                const int n_draft_max = policy.draft_budget(slot.get_n_draft_max());
 
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
+@@ -3042,9 +3096,15 @@
+
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
++            const auto t_draft_start = ggml_time_us();
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
++            const auto t_draft_elapsed = ggml_time_us() - t_draft_start;
++            for (server_slot * s : drafting) {
++                s->adaptive_draft.last_draft_us = t_draft_elapsed;
++                s->adaptive_draft.last_draft_proposed = (int) s->spec_draft.size();
++            }
+         }
+
+         // make checkpoints if needed
 @@ -3741,7 +3793,8 @@
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
@@ -122,7 +140,7 @@
              bool ok = true;
              queue_tasks.yield_to_queue([&]() {
                  ok = common_speculative_process(spec.get(), batch_view);
-@@ -3839,6 +3892,12 @@
+@@ -3839,6 +3900,14 @@
                  if (slot.can_speculate()) {
                      common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                  }
@@ -130,7 +148,9 @@
 +                if (slot.adaptive_draft_enabled && !slot.task->params.cache_prompt && slot.lora.empty() &&
 +                        slot.n_predict_max >= 32 &&
 +                        slot.n_predict_max <= std::min(slot.n_ctx, (int) llama_n_ctx_seq(ctx_dft)) - slot.prompt.n_tokens()) {
-+                    slot.adaptive_draft.start();
++                    const char * varlen_env = std::getenv("MF_LLAMA_ADAPTIVE_VARLEN");
++                    const bool enable_varlen = (!varlen_env || std::string_view(varlen_env) != "0");
++                    slot.adaptive_draft.start(slot.get_n_draft_max(), enable_varlen);
 +                }
              } else if (slot.state != SLOT_STATE_GENERATING) {
                  return;
@@ -153,7 +173,7 @@
              slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 +
 +            if (slot.adaptive_draft.measuring()) {
-+                slot.adaptive_draft.observe(ids.size(), ggml_time_us());
++                slot.adaptive_draft.observe_step((int) n_draft, (int) ids.size(), ggml_time_us());
 +            }
 
              for (size_t i = 0; i < ids.size(); ++i) {

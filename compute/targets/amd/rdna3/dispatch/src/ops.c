@@ -1,5 +1,6 @@
 #include "metaflux/compute/amd/rdna3/dispatch.h"
 #include "metaflux/compute/amd/rdna3/device_ops.h"
+#include "metaflux/compute/hw_cost_model.h"
 #include "metaflux_queue.h"
 #include <math.h>
 #include <stdlib.h>
@@ -395,28 +396,12 @@ bool mf_compute_attention(const mf_compute_attention_request *request) {
     const uint32_t q_chunks = (group + 7U) >> 3;
     const uint32_t groups = request->n_q * request->n_head_kv * q_chunks;
     uint32_t num_splits = 1U;
-    if (split_cached != 0 &&
-        ((groups <= 4U && request->n_kv >= 256U) ||
-         (groups <= 8U && request->n_kv >= 512U) ||
-         (groups <= 32U && request->n_kv >= 1024U))) {
+    if (split_cached != 0 && request->n_q <= 16U) {
       const uint32_t cu = mf_rdna3_get_device_ops()->cu_count();
-      num_splits = (request->n_kv + 255U) / 256U;
-      if (groups <= 4U) {
-        const uint32_t max_lo = cu > 32U ? 32U : cu;
-        if (num_splits < 4U) num_splits = 4U;
-        if (num_splits > max_lo) num_splits = max_lo;
-      } else if (groups <= 8U) {
-        const uint32_t max_hi = (cu * 2U / 3U) > 24U ? 24U : ((cu * 2U / 3U) > 4U ? (cu * 2U / 3U) : 4U);
-        if (num_splits > max_hi) num_splits = max_hi;
-      } else if (groups <= 16U) {
-        const uint32_t max_mid = (request->n_kv >= 8192U) ? 8U
-            : ((request->n_kv >= 4096U) ? 6U : ((request->n_kv >= 1024U) ? 3U : 2U));
-        if (num_splits > max_mid) num_splits = max_mid;
-      } else {
-        const uint32_t max_wide = (request->n_kv >= 8192U) ? 4U : ((request->n_kv >= 2048U) ? 3U : 2U);
-        if (num_splits > max_wide) num_splits = max_wide;
-      }
-      if (num_splits < 1U) num_splits = 1U;
+      const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+      const mf_attn_split_kv_plan_t split_plan = mf_select_attn_split_kv(
+          &hw, request->n_q, request->n_head_kv, group, request->n_kv, 64U, 32U);
+      num_splits = split_plan.num_splits;
     }
     const bool use_dec_wmma = (dec_wmma_cached != 0 && group >= 4U && group <= 16U && request->n_kv >= 256U &&
                                (kv_quant || (f16_dec_wmma_cached != 0 &&

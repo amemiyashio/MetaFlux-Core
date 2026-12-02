@@ -28,6 +28,9 @@ struct PhysicalDeviceInfo {
   std::uint32_t compute_queue_count = 0U;
   std::uint32_t transfer_family_index = UINT32_MAX;
   std::uint32_t transfer_queue_count = 0U;
+  float timestamp_period = 0.0F;
+  std::uint32_t compute_timestamp_valid_bits = 0U;
+  std::uint32_t transfer_timestamp_valid_bits = 0U;
 
   VkDeviceSize non_coherent_atom_size = 1U;
   VkDeviceSize min_storage_buffer_offset_alignment = 256U;
@@ -131,6 +134,7 @@ public:
   std::atomic<std::uint64_t> committed_work_items{0U};
   std::atomic<std::uint64_t> completed_work_items{0U};
   std::atomic<std::uint64_t> active_memory_bytes{0U};
+  std::atomic<std::uint64_t> accumulated_active_ns{0U};
 
 private:
   void load_pipeline_cache() noexcept;
