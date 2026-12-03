@@ -869,6 +869,49 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     }
   }
 
+  // 9. MF_BACKEND_EXT_POWER_V1 (Model-scoped efficiency / performance hot-switching)
+  {
+    const auto* pwr = mf_backend_find_power_ext_v1(api);
+    assert(pwr != nullptr && pwr->query_power_caps != nullptr && pwr->get_power_policy != nullptr &&
+           pwr->set_power_policy != nullptr && pwr->read_power_telemetry != nullptr &&
+           pwr->restore_power_defaults != nullptr);
+
+    mf_power_caps_v1 pcaps{};
+    pcaps.struct_size = sizeof(pcaps);
+    assert(pwr->query_power_caps(inst, 0U, &pcaps) == MF_BACKEND_SUCCESS);
+    assert(pcaps.vendor_id == caps.vendor_id && pcaps.device_id == caps.device_id);
+    if (pcaps.vendor_id == 0x1002U && pcaps.device_id == 0x1900U) {
+      assert(pcaps.is_exact_model_match == 1U);
+      assert(std::strcmp(pcaps.matched_profile_id, "amd-radeon-780m-hawkpoint-0x1900") == 0);
+    }
+
+    // Dry-run / userspace-only switch to EFFICIENCY (never mutates host DPM in unit test)
+    mf_power_policy_v1 eff{};
+    eff.struct_size = sizeof(eff);
+    eff.mode = MF_POWER_MODE_EFFICIENCY;
+    eff.efficiency_tier = MF_POWER_EFF_TIER_SWEETSPOT;
+    eff.flags = MF_POWER_FLAG_DRY_RUN | MF_POWER_FLAG_NO_THRASH;
+    mf_power_telemetry_v1 tel{};
+    tel.struct_size = sizeof(tel);
+    assert(pwr->set_power_policy(inst, 0U, &eff, &tel) == MF_BACKEND_SUCCESS);
+    assert(tel.effective_mode == MF_POWER_MODE_EFFICIENCY);
+    assert(tel.effective_wait_policy == MF_POWER_WAIT_INTERRUPT_C6);
+    assert(tel.effective_spin_us == 0U);
+    assert(tel.effective_energy_weight_q8 > 0U);
+
+    // Hot-switch to PERFORMANCE (dry-run) and verify queue still executes cleanly
+    mf_power_policy_v1 perf{};
+    perf.struct_size = sizeof(perf);
+    perf.mode = MF_POWER_MODE_PERFORMANCE;
+    perf.flags = MF_POWER_FLAG_DRY_RUN | MF_POWER_FLAG_NO_THRASH;
+    assert(pwr->set_power_policy(inst, 0U, &perf, &tel) == MF_BACKEND_SUCCESS);
+    assert(tel.effective_mode == MF_POWER_MODE_PERFORMANCE);
+    assert(tel.effective_energy_weight_q8 == 0U);
+    assert(tel.effective_spin_us == 200U);
+
+    assert(pwr->restore_power_defaults(inst, 0U) == MF_BACKEND_SUCCESS);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);

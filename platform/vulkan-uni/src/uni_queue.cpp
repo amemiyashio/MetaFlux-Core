@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -150,9 +151,27 @@ mf_backend_status_v1 UniGraph::read_timestamps(mf_backend_timestamp_record_v1* o
 }
 
 UniQueue::UniQueue(UniDevice& device) : device_(device) {
-  batch_limit_ = read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 512U, 1U, 2048U);
-  spin_us_ = read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 200U, 0U, 5000U);
+  batch_limit_.store(read_env_u32("METAFLUX_VULKAN_UNI_BATCH_SIZE", 512U, 1U, 2048U),
+                     std::memory_order_relaxed);
+  spin_us_.store(read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 200U, 0U, 5000U),
+                 std::memory_order_relaxed);
   force_barrier_ = read_env_u32("METAFLUX_VULKAN_UNI_FORCE_BARRIER", 0U, 0U, 1U) != 0U;
+}
+
+void UniQueue::apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
+                                         std::uint32_t batch_limit,
+                                         std::uint32_t pace_us) noexcept {
+  std::uint32_t eff_spin = std::clamp(spin_us, 0U, 5000U);
+  if (wait_policy == MF_POWER_WAIT_INTERRUPT_C6 && spin_us == 0U) {
+    eff_spin = 0U;
+  } else if (wait_policy == MF_POWER_WAIT_ACTIVE_POLL) {
+    eff_spin = std::clamp(std::max(eff_spin, 1000U), 0U, 5000U);
+  }
+  spin_us_.store(eff_spin, std::memory_order_relaxed);
+  if (batch_limit > 0U) {
+    batch_limit_.store(std::clamp(batch_limit, 1U, 2048U), std::memory_order_relaxed);
+  }
+  inter_batch_pace_us_.store(std::min(pace_us, 50000U), std::memory_order_relaxed);
 }
 
 UniQueue::~UniQueue() noexcept { destroy_handles(); }
@@ -1199,7 +1218,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
   device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
 
-  if (cur_slot.dispatch_count >= batch_limit_) {
+  if (cur_slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
     return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;
@@ -1298,7 +1317,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   if (flush_now) {
     return flush_locked(true);
   }
-  if (slot.dispatch_count >= batch_limit_) {
+  if (slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
     return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;
@@ -1835,10 +1854,11 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
+  const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
 
-  if (spin_us_ > 0U && can_use_host_fence) {
+  if (cur_spin_us > 0U && can_use_host_fence) {
     const std::uint64_t spin_ns =
-        std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
     const auto start = std::chrono::steady_clock::now();
     const auto spin_deadline = start + std::chrono::nanoseconds(spin_ns);
     std::uint32_t iter = 0U;
@@ -1855,9 +1875,9 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
       }
       cpu_relax();
     }
-  } else if (spin_us_ > 0U && fence_mapped_ == nullptr) {
+  } else if (cur_spin_us > 0U && fence_mapped_ == nullptr) {
     const std::uint64_t spin_ns =
-        std::min<std::uint64_t>(static_cast<std::uint64_t>(spin_us_) * 1000ULL, eff_timeout);
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
     const auto start = std::chrono::steady_clock::now();
     const auto spin_deadline = start + std::chrono::nanoseconds(spin_ns);
     for (;;) {
@@ -1929,7 +1949,12 @@ mf_backend_status_v1 UniQueue::synchronize(std::uint64_t timeout_ns) noexcept {
   if (submitted_timeline_ <= completed_timeline_ && !host_visible_dirty_) {
     return MF_BACKEND_SUCCESS;
   }
-  return wait_timeline_locked(submitted_timeline_, timeout_ns);
+  const auto st = wait_timeline_locked(submitted_timeline_, timeout_ns);
+  const std::uint32_t pace_us = inter_batch_pace_us_.load(std::memory_order_relaxed);
+  if (st == MF_BACKEND_SUCCESS && pace_us > 0U) {
+    std::this_thread::sleep_for(std::chrono::microseconds(pace_us));
+  }
+  return st;
 }
 
 mf_backend_status_v1 UniQueue::wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept {

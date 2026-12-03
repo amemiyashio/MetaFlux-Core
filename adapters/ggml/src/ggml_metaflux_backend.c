@@ -8,6 +8,7 @@
 #include "metaflux_ops.h"
 #include "metaflux_quant.h"
 #include "metaflux_tensor.h"
+#include "metaflux/platform/amd_power.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,34 @@
 /* --------------------------------------------------------------- lifecycle */
 
 static int metaflux_bridge_state = -1; /* -1 unknown, 1 up, 0 unavailable */
+static int metaflux_power_logged = 0;
+
+static void metaflux_log_power_status_once(void) {
+    if (metaflux_power_logged) {
+        return;
+    }
+    mf_power_caps_v1 caps;
+    mf_power_telemetry_v1 tel;
+    memset(&caps, 0, sizeof(caps));
+    memset(&tel, 0, sizeof(tel));
+    caps.struct_size = (uint32_t)sizeof(caps);
+    tel.struct_size = (uint32_t)sizeof(tel);
+    if (mf_power_query_caps(&caps) != MF_BACKEND_SUCCESS ||
+        mf_power_read_telemetry(&tel) != MF_BACKEND_SUCCESS) {
+        return;
+    }
+    const char * verbose = getenv("METAFLUX_POWER_VERBOSE");
+    const bool show = (tel.effective_mode != MF_POWER_MODE_AUTO) ||
+                      (verbose != NULL && strcmp(verbose, "1") == 0);
+    if (!show) {
+        return;
+    }
+    metaflux_power_logged = 1;
+    char summary[384];
+    mf_amd_power_format_summary(&caps, &tel, summary, sizeof(summary));
+    fprintf(stderr, "MetaFlux power: %s\n", summary);
+    fflush(stderr);
+}
 
 bool metaflux_bridge_up(void) {
     if (metaflux_bridge_state < 0) {
@@ -23,6 +52,8 @@ bool metaflux_bridge_up(void) {
         if (metaflux_bridge_state == 0) {
             fprintf(stderr, "MetaFlux backend: the KFD bridge is unavailable, so no operator is "
                             "claimed and the client keeps the graph where it is\n");
+        } else {
+            metaflux_log_power_status_once();
         }
     }
     return metaflux_bridge_state == 1;
@@ -1290,7 +1321,24 @@ static const struct ggml_backend_i metaflux_backend_iface = {
 };
 
 static ggml_backend_t metaflux_backend_create(ggml_backend_dev_t dev, const char * params) {
-    (void) params;
+    if (params != NULL && params[0] != '\0' && metaflux_bridge_up()) {
+        mf_power_caps_v1 caps;
+        memset(&caps, 0, sizeof(caps));
+        caps.struct_size = (uint32_t)sizeof(caps);
+        if (mf_power_query_caps(&caps) == MF_BACKEND_SUCCESS) {
+            mf_power_policy_v1 pol;
+            if (mf_amd_power_resolve_from_environment(&caps, MF_BRIDGE_IS_KFD, NULL, params, &pol) ==
+                MF_BACKEND_SUCCESS) {
+                mf_power_telemetry_v1 tel;
+                memset(&tel, 0, sizeof(tel));
+                tel.struct_size = (uint32_t)sizeof(tel);
+                if (mf_power_set_policy(&pol, &tel) == MF_BACKEND_SUCCESS) {
+                    metaflux_power_logged = 0;
+                    metaflux_log_power_status_once();
+                }
+            }
+        }
+    }
     struct ggml_backend * backend = calloc(1, sizeof(struct ggml_backend));
     if (backend == NULL) return NULL;
     backend->guid = (ggml_guid_t) NULL;
@@ -1346,6 +1394,21 @@ bool mf_ggml_rejection_sample_f32(struct ggml_tensor * out_tokens,
                                        draft_tokens, seeds, positions);
 }
 
+bool mf_ggml_set_power_policy(const mf_power_policy_v1 * policy,
+                              mf_power_telemetry_v1 * out_telemetry) {
+    if (!metaflux_bridge_up() || policy == NULL) {
+        return false;
+    }
+    return mf_power_set_policy(policy, out_telemetry) == MF_BACKEND_SUCCESS;
+}
+
+bool mf_ggml_read_power_telemetry(mf_power_telemetry_v1 * out_telemetry) {
+    if (!metaflux_bridge_up() || out_telemetry == NULL) {
+        return false;
+    }
+    return mf_power_read_telemetry(out_telemetry) == MF_BACKEND_SUCCESS;
+}
+
 static void * metaflux_reg_proc_address(ggml_backend_reg_t reg, const char * name) {
     (void) reg;
     if (name == NULL) return NULL;
@@ -1357,6 +1420,12 @@ static void * metaflux_reg_proc_address(ggml_backend_reg_t reg, const char * nam
     }
     if (strcmp(name, "mf_ggml_rejection_sample_f32") == 0) {
         return (void *) mf_ggml_rejection_sample_f32;
+    }
+    if (strcmp(name, "mf_ggml_set_power_policy") == 0) {
+        return (void *) mf_ggml_set_power_policy;
+    }
+    if (strcmp(name, "mf_ggml_read_power_telemetry") == 0) {
+        return (void *) mf_ggml_read_power_telemetry;
     }
     return NULL;
 }

@@ -79,6 +79,10 @@ mf_hw_desc_t mf_hw_desc_from_vulkan_caps(const mf_backend_vulkan_uni_device_caps
   }
 
   if (is_integrated) {
+    if (vendor == 0x1002U && caps->device_id == 0x1900U) {
+      /* Measured Hawk Point Radeon 780M (0x1002:0x1900) peak SCLK is 2600 MHz. */
+      hw.clock_mhz = 2600U;
+    }
     hw.dram_bw_gbps = 75U;
     hw.l2_bw_gbps = 420U;
     hw.l2_size_bytes = 2U * 1024U * 1024U;
@@ -97,6 +101,24 @@ mf_hw_desc_t mf_hw_desc_from_vulkan_caps(const mf_backend_vulkan_uni_device_caps
 
   hw.batch_invariant = mf_hw_batch_invariant_env();
   return hw;
+}
+
+void mf_hw_desc_apply_power_policy(mf_hw_desc_t *hw, const mf_power_policy_v1 *policy) {
+  if (hw == NULL || policy == NULL) {
+    return;
+  }
+  hw->power_mode = policy->mode;
+  if (policy->mode == MF_POWER_MODE_AUTO || policy->mode == MF_POWER_MODE_PERFORMANCE) {
+    hw->energy_weight_q8 = 0U;
+  } else {
+    hw->energy_weight_q8 =
+        policy->cost_model_energy_weight_q8 > 255U ? 255U : policy->cost_model_energy_weight_q8;
+  }
+  if (policy->effective_clock_mhz > 0U) {
+    hw->clock_mhz = policy->effective_clock_mhz;
+  } else if (policy->sclk_max_mhz > 0U && (hw->clock_mhz == 0U || policy->sclk_max_mhz < hw->clock_mhz)) {
+    hw->clock_mhz = policy->sclk_max_mhz;
+  }
 }
 
 /* Weight bytes per 32 elements (scaled by 32 for exact integer math). */
@@ -350,7 +372,17 @@ bool mf_evaluate_gemm_candidate(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uin
     main_ns += (main_ns * waste_pct) / 400ULL;
   }
 
-  const uint64_t total_ns = main_ns + reduce_ns + 600ULL; /* base launch overhead */
+  uint64_t total_ns = main_ns + reduce_ns + 600ULL; /* base launch overhead */
+  if (hw->energy_weight_q8 > 0U) {
+    const uint64_t min_dram = logical_b_bytes + logical_a_bytes;
+    const uint64_t excess_dram = dram_bytes > min_dram ? (dram_bytes - min_dram) : 0ULL;
+    const uint64_t excess_dram_ns =
+        base_dram_bw > 0ULL ? ceil_div_u64(excess_dram, base_dram_bw) : 0ULL;
+    const uint64_t energy_extra_ns =
+        ((excess_dram_ns * (uint64_t)hw->energy_weight_q8) >> 8) +
+        ((reduce_ns * (uint64_t)hw->energy_weight_q8) >> 7);
+    total_ns += energy_extra_ns;
+  }
 
   memset(out_plan, 0, sizeof(*out_plan));
   out_plan->valid = 1U;
@@ -553,7 +585,10 @@ uint32_t mf_select_gemv_split_k(const mf_hw_desc_t *hw, uint32_t m, uint32_t n, 
       const uint64_t rbw = (red_bytes <= l2_cap / 2ULL) ? base_l2_bw : base_dram_bw;
       red_ns = 3200ULL + ceil_div_u64(red_bytes, rbw > 0ULL ? rbw : 75ULL);
     }
-    const uint64_t cost_ns = main_ns + wg_overhead_ns + red_ns;
+    uint64_t cost_ns = main_ns + wg_overhead_ns + red_ns;
+    if (hw != NULL && hw->energy_weight_q8 > 0U && sk > 1U) {
+      cost_ns += ((wg_overhead_ns + red_ns) * (uint64_t)hw->energy_weight_q8) >> 7;
+    }
     if (cost_ns < best_ns) {
       best_ns = cost_ns;
       best_split = sk;
@@ -642,7 +677,10 @@ mf_attn_split_kv_plan_t mf_select_attn_split_kv(const mf_hw_desc_t *hw, uint32_t
           (uint64_t)n_q * (uint64_t)n_head_kv * (uint64_t)group * (uint64_t)s * 132ULL * 4ULL * 2ULL;
       combine_ns = 2200ULL + ceil_div_u64(scratch_bytes, l2_bw > 0ULL ? l2_bw : 300ULL);
     }
-    const uint64_t cost = main_ns + combine_ns;
+    uint64_t cost = main_ns + combine_ns;
+    if (hw != NULL && hw->energy_weight_q8 > 0U && s > 1U) {
+      cost += (combine_ns * (uint64_t)hw->energy_weight_q8) >> 7;
+    }
     if (cost < best_cost) {
       best_cost = cost;
       best_s = s;

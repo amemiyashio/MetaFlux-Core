@@ -248,6 +248,30 @@ int main(int argc, char** argv) {
     assert(host_out[i] == host_a[i] + host_b[i] * 2U);
   }
 
+  // 3. Verify MF_BACKEND_EXT_POWER_V1 contract & exact 0x1002:0x1900 model matching (dry-run).
+  {
+    const auto* pwr = mf_backend_find_power_ext_v1(api);
+    assert(pwr != nullptr && pwr->query_power_caps != nullptr && pwr->set_power_policy != nullptr &&
+           pwr->read_power_telemetry != nullptr && pwr->restore_power_defaults != nullptr);
+    mf_power_caps_v1 pcaps{};
+    pcaps.struct_size = sizeof(pcaps);
+    assert(pwr->query_power_caps(inst, 0U, &pcaps) == MF_BACKEND_SUCCESS);
+    if (pcaps.vendor_id == 0x1002U && pcaps.device_id == 0x1900U) {
+      assert(pcaps.is_exact_model_match == 1U);
+      assert(std::strcmp(pcaps.matched_profile_id, "amd-radeon-780m-hawkpoint-0x1900") == 0);
+    }
+    mf_power_policy_v1 eff{};
+    eff.struct_size = sizeof(eff);
+    eff.mode = MF_POWER_MODE_EFFICIENCY;
+    eff.flags = MF_POWER_FLAG_DRY_RUN | MF_POWER_FLAG_NO_THRASH;
+    mf_power_telemetry_v1 tel{};
+    tel.struct_size = sizeof(tel);
+    assert(pwr->set_power_policy(inst, 0U, &eff, &tel) == MF_BACKEND_SUCCESS);
+    assert(tel.effective_mode == MF_POWER_MODE_EFFICIENCY);
+    assert(tel.effective_wait_policy == MF_POWER_WAIT_INTERRUPT_C6);
+    assert(pwr->restore_power_defaults(inst, 0U) == MF_BACKEND_SUCCESS);
+  }
+
   api->destroy_event(inst, ev1);
   api->destroy_event(inst, ev0);
   api->unload_module(inst, mod);

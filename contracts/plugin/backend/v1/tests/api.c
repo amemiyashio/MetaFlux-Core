@@ -14,14 +14,27 @@ _Static_assert(offsetof(mf_backend_comm_caps_v1, struct_size) == 0, "comm caps o
 _Static_assert(offsetof(mf_backend_ipc_handle_v1, fd) == 8, "ipc handle fd offset");
 _Static_assert(offsetof(mf_backend_collective_desc_v1, op) == 4, "collective op offset");
 _Static_assert(offsetof(mf_backend_watchdog_status_v1, state) == 4, "watchdog state offset");
+_Static_assert(offsetof(mf_backend_power_ext_v1, header) == 0, "power ext header offset");
+_Static_assert(offsetof(mf_power_policy_v1, struct_size) == 0, "power policy struct_size offset");
+_Static_assert(offsetof(mf_power_policy_v1, mode) == 4, "power policy mode offset");
+_Static_assert(offsetof(mf_power_caps_v1, vendor_id) == 4, "power caps vendor_id offset");
+_Static_assert(offsetof(mf_power_telemetry_v1, effective_mode) == 4, "power telemetry mode offset");
 
 int main(void) {
+  const mf_backend_power_ext_v1 power_ext = {
+      .header =
+          {
+              .extension_id = MF_BACKEND_EXT_POWER_V1,
+              .struct_size = (uint32_t)sizeof(mf_backend_power_ext_v1),
+              .next = 0,
+          },
+  };
   const mf_backend_comm_ext_v1 comm_ext = {
       .header =
           {
               .extension_id = MF_BACKEND_EXT_COMM_V1,
               .struct_size = (uint32_t)sizeof(mf_backend_comm_ext_v1),
-              .next = 0,
+              .next = &power_ext,
           },
   };
   const mf_backend_fastpath_ext_v1 fp_ext = {
@@ -74,8 +87,11 @@ int main(void) {
   if (mf_backend_find_comm_ext_v1(&api) != &comm_ext) {
     return 6;
   }
-  if (mf_backend_find_vulkan_uni_ext_v1(&api) != 0) {
+  if (mf_backend_find_power_ext_v1(&api) != &power_ext) {
     return 7;
+  }
+  if (mf_backend_find_vulkan_uni_ext_v1(&api) != 0) {
+    return 8;
   }
   return 0;
 }

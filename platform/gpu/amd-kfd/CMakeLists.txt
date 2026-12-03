@@ -31,7 +31,7 @@ target_include_directories(
 target_link_libraries(
   metaflux_execution_amd_kfd
   PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi
-  PRIVATE ${CMAKE_DL_LIBS} Threads::Threads
+  PRIVATE MetaFlux::AmdPower ${CMAKE_DL_LIBS} Threads::Threads
 )
 if(DEFINED ENV{ROCM_PATH})
   target_link_options(metaflux_execution_amd_kfd PUBLIC "-Wl,-rpath,$ENV{ROCM_PATH}/lib")
@@ -46,7 +46,7 @@ set_target_properties(
 )
 target_link_libraries(
   metaflux_execution_amd_kfd_plugin
-  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::BackendPluginApi
+  PRIVATE MetaFlux::ExecutionAmdKfd MetaFlux::AmdPower MetaFlux::BackendPluginApi
 )
 metaflux_configure_target(metaflux_execution_amd_kfd_plugin CXX)
 install(TARGETS metaflux_execution_amd_kfd EXPORT MetaFluxKfdTargets

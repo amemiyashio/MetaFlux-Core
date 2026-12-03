@@ -103,6 +103,7 @@ struct PluginContext final {
 
   std::shared_ptr<BackendInstance> instance;
   const mf_backend_fastpath_ext_v1* fastpath_ext = nullptr;
+  const mf_backend_power_ext_v1* power_ext = nullptr;
   std::uint32_t device_index = 0;
   std::uint64_t timeout_ns = UINT64_C(10000000000);
   std::uint32_t argument_format = MF_BACKEND_ARG_FORMAT_PACKED_48B;
@@ -688,6 +689,39 @@ public:
     ctx_->has_async_pending.store(false, std::memory_order_release);
     return map_backend_status(st);
   }
+
+  mf_shared_status_v1 query_power_caps(mf_power_caps_v1& out_caps) override {
+    if (!ctx_ || !ctx_->instance || ctx_->power_ext == nullptr ||
+        ctx_->power_ext->query_power_caps == nullptr)
+      return MF_SHARED_NOT_SUPPORTED;
+    return map_backend_status(
+        ctx_->power_ext->query_power_caps(ctx_->instance->handle(), ctx_->device_index, &out_caps));
+  }
+
+  mf_shared_status_v1 set_power_policy(const mf_power_policy_v1& policy,
+                                       mf_power_telemetry_v1* out_telemetry) override {
+    if (!ctx_ || !ctx_->instance || ctx_->power_ext == nullptr ||
+        ctx_->power_ext->set_power_policy == nullptr)
+      return MF_SHARED_NOT_SUPPORTED;
+    return map_backend_status(ctx_->power_ext->set_power_policy(
+        ctx_->instance->handle(), ctx_->device_index, &policy, out_telemetry));
+  }
+
+  mf_shared_status_v1 read_power_telemetry(mf_power_telemetry_v1& out_telemetry) override {
+    if (!ctx_ || !ctx_->instance || ctx_->power_ext == nullptr ||
+        ctx_->power_ext->read_power_telemetry == nullptr)
+      return MF_SHARED_NOT_SUPPORTED;
+    return map_backend_status(ctx_->power_ext->read_power_telemetry(
+        ctx_->instance->handle(), ctx_->device_index, &out_telemetry));
+  }
+
+  mf_shared_status_v1 restore_power_defaults() override {
+    if (!ctx_ || !ctx_->instance || ctx_->power_ext == nullptr ||
+        ctx_->power_ext->restore_power_defaults == nullptr)
+      return MF_SHARED_NOT_SUPPORTED;
+    return map_backend_status(
+        ctx_->power_ext->restore_power_defaults(ctx_->instance->handle(), ctx_->device_index));
+  }
 };
 
 } // namespace
@@ -751,6 +785,7 @@ std::shared_ptr<Provider> make_plugin_provider(PluginProviderOptions options,
   auto ctx = std::make_shared<PluginContext>();
   ctx->instance = std::move(instance);
   ctx->fastpath_ext = mf_backend_find_fastpath_ext_v1(&api);
+  ctx->power_ext = mf_backend_find_power_ext_v1(&api);
   ctx->device_index = options.device_index;
   ctx->timeout_ns = options.timeout_ns;
   ctx->argument_format = desc ? desc->argument_format : MF_BACKEND_ARG_FORMAT_PACKED_48B;

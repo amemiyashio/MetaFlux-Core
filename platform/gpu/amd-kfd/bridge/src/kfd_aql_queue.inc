@@ -18,7 +18,8 @@ static int bridge_signal_matches(hsa_signal_value_t val, hsa_signal_condition_t 
 static hsa_signal_value_t mf_kfd_bridge_shared_signal_wait(hsa_signal_t signal, hsa_signal_condition_t condition,
     hsa_signal_value_t expected, uint64_t timeout, hsa_wait_state_t state) {
   const mf_kfd_hsa_api api = mf_kfd_bridge_shared_api();
-  hsa_signal_value_t val = mf_kfd_signal_wait(&api, signal, condition, expected, 0, timeout, state);
+  const uint32_t spins = __atomic_load_n(&g_kfd.wait_spin_iters, __ATOMIC_RELAXED);
+  hsa_signal_value_t val = mf_kfd_signal_wait(&api, signal, condition, expected, spins, timeout, state);
   if (state != HSA_WAIT_STATE_BLOCKED || timeout == 0 || bridge_signal_matches(val, condition, expected)) {
     return val;
   }
@@ -403,8 +404,12 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
           break;
         }
         if (++sig_spins > 100000) {
+          const hsa_wait_state_t wrap_wait =
+              (__atomic_load_n(&g_kfd.wait_active_poll, __ATOMIC_RELAXED) != 0U)
+                  ? HSA_WAIT_STATE_ACTIVE
+                  : HSA_WAIT_STATE_BLOCKED;
           const hsa_signal_value_t settled = mf_kfd_bridge_shared_signal_wait(
-              completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, HSA_WAIT_STATE_ACTIVE);
+              completion, HSA_SIGNAL_CONDITION_LT, 1, 5000000000ULL, wrap_wait);
           if (!mf_kfd_bridge_completion_ok(1,completion.handle!=0,settled)) {
             __atomic_store_n(&g_kfd.queue_wedged, 1, __ATOMIC_RELEASE);
             if (has_kernarg) {
@@ -468,11 +473,13 @@ uint64_t mf_kfd_bridge_launch_bound_flags(uint64_t expected_generation,
                                       0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
 
   const uint64_t last_db = __atomic_load_n(&g_kfd.last_doorbell_ticket, __ATOMIC_ACQUIRE);
+  const uint32_t defer_lim = __atomic_load_n(&g_kfd.defer_doorbell_limit, __ATOMIC_RELAXED);
+  const uint32_t eff_defer_lim = defer_lim > 0U ? defer_lim : 16U;
   const int defer_db = (launch_flags & MF_BACKEND_LAUNCH_DEFER_DOORBELL) != 0 &&
                        !wait_completion &&
                        last_db > 0 &&
                        (my_ticket > last_db) &&
-                       ((my_ticket - last_db) < 16U);
+                       ((my_ticket - last_db) < (uint64_t)eff_defer_lim);
   if (!defer_db) {
     /* Trigger MMIO doorbell write (0 syscalls). */
     g_kfd.fn.signal_store_screlease(g_kfd.hsa_queue->doorbell_signal, (int64_t)index);
@@ -592,13 +599,9 @@ static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target,uint6
                                           0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
     }
   }
-  static int sync_wait_blocked = -1;
-  if (sync_wait_blocked < 0) {
-    const char* w = getenv("MF_KFD_SYNC_WAIT");
-    sync_wait_blocked = (w && strcmp(w, "active") == 0) ? 0 : 1;
-  }
+  const uint32_t active_poll = __atomic_load_n(&g_kfd.wait_active_poll, __ATOMIC_RELAXED);
   const hsa_wait_state_t wait_state =
-      (sync_wait_blocked != 0 && !g_kfd.test_sync_device_wait_hook)
+      (active_poll == 0U && !g_kfd.test_sync_device_wait_hook)
           ? HSA_WAIT_STATE_BLOCKED : HSA_WAIT_STATE_ACTIVE;
   int all_settled = 0;
   if (target >= start && !g_kfd.test_gpu_gate_hook && !g_kfd.test_sync_device_wait_hook &&

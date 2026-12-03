@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "mode": "efficiency",
+  "sysfs": "auto",
+  "preserve_on_exit": false,
+  "allow_platform_profile": false,
+  "devices": {
+    "0x1002:0x1900": {
+      "label": "AMD Radeon 780M Graphics (Hawk Point / Ryzen 7 H 255 / gfx1103)",
+      "efficiency": {
+        "tier": "sweetspot",
+        "wait_policy": "c6",
+        "spin_us": 0,
+        "dpm_level": "profile_standard",
+        "power_profile_mode": "power_saving",
+        "acpi_platform_profile": "balanced",
+        "ppt_watts": 33,
+        "sclk_max_mhz": 1900,
+        "mclk_min_mhz": 937,
+        "lock_mclk_high": true,
+        "batch_limit": 1024,
+        "energy_weight_q8": 96,
+        "effective_clock_mhz": 1850
+      },
+      "efficiency_eco_1100": {
+        "tier": "eco_1100",
+        "wait_policy": "c6",
+        "spin_us": 0,
+        "dpm_level": "manual",
+        "power_profile_mode": "power_saving",
+        "acpi_platform_profile": "low-power",
+        "ppt_watts": 25,
+        "sclk_max_mhz": 1100,
+        "mclk_min_mhz": 937,
+        "lock_mclk_high": true,
+        "batch_limit": 1024,
+        "energy_weight_q8": 128,
+        "effective_clock_mhz": 1100
+      },
+      "performance": {
+        "wait_policy": "hybrid",
+        "spin_us": 200,
+        "dpm_level": "high",
+        "power_profile_mode": "compute",
+        "acpi_platform_profile": "performance",
+        "ppt_watts": 55,
+        "sclk_max_mhz": 0,
+        "mclk_min_mhz": 937,
+        "batch_limit": 512,
+        "energy_weight_q8": 0,
+        "effective_clock_mhz": 2600
+      }
+    }
+  }
+}

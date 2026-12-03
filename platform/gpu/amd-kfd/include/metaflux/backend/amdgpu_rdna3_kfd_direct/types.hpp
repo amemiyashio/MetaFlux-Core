@@ -49,6 +49,8 @@ struct GpuDeviceInfo final {
   std::uint32_t gpu_id = 0;
   std::uint32_t device_id = 0;
   std::uint32_t vendor_id = 0;
+  std::uint32_t gfx_ip = 0;
+  std::int32_t drm_render_minor = -1;
   std::uint32_t simd_count = 0;
   std::uint32_t cu_count = 0;
   std::uint32_t wave_size = 32;

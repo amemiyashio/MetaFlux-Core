@@ -1,5 +1,6 @@
 #include "metaflux/platform/vulkan_uni.h"
 #include "metaflux/backend/collective_ops.hpp"
+#include "metaflux/platform/amd_power.h"
 
 #include "slot_table.hpp"
 #include "uni_device.hpp"
@@ -106,9 +107,16 @@ struct GraphRecord {
   std::unique_ptr<vu::UniGraph> graph;
 };
 
+struct PowerControllerDeleter {
+  void operator()(mf_amd_power_controller_t* ctrl) const noexcept {
+    mf_amd_power_destroy(ctrl);
+  }
+};
+
 struct VulkanUniInstance {
   std::shared_mutex table_mutex;
   std::shared_ptr<vu::UniInstance> uni;
+  std::vector<std::unique_ptr<mf_amd_power_controller_t, PowerControllerDeleter>> power_controllers;
   vu::SlotTable<std::unique_ptr<ContextRecord>> contexts;
   vu::SlotTable<std::unique_ptr<QueueRecord>> queues;
   vu::SlotTable<MemoryRecord> memories;
@@ -138,6 +146,7 @@ struct VulkanUniInstance {
     });
     memories.clear();
     contexts.clear();
+    power_controllers.clear(); // RAII restore any mutated AMD power/DPM/ACPI states.
     uni.reset();
   }
 };
@@ -484,6 +493,39 @@ mf_backend_status_v1 vuni_create_instance(const mf_backend_host_api_v1* host_api
     auto uni = std::make_shared<vu::UniInstance>();
     if (uni->initialize(nullptr)) {
       inst->uni = std::move(uni);
+      const auto& devs = inst->uni->devices();
+      inst->power_controllers.reserve(devs.size());
+      for (const auto& dinfo : devs) {
+        mf_amd_power_device_selector_t sel{};
+        sel.vendor_id = dinfo.caps.vendor_id;
+        sel.device_id = dinfo.caps.device_id;
+        sel.is_integrated_apu = (dinfo.caps.device_type == 1U) ? 1U : 0U;
+        sel.drm_render_minor = dinfo.has_drm_props ? dinfo.drm_render_minor : -1;
+        sel.drm_card_index = -1;
+        sel.has_pci_bdf = dinfo.has_pci_bus_info ? 1U : 0U;
+        sel.pci_domain = dinfo.pci_domain;
+        sel.pci_bus = dinfo.pci_bus;
+        sel.pci_device = dinfo.pci_device;
+        sel.pci_function = dinfo.pci_function;
+        sel.is_kfd_backend = 0U;
+        std::unique_ptr<mf_amd_power_controller_t, PowerControllerDeleter> ctrl(
+            mf_amd_power_create(&sel));
+        if (ctrl) {
+          mf_power_caps_v1 pcaps{};
+          pcaps.struct_size = static_cast<std::uint32_t>(sizeof(pcaps));
+          if (mf_amd_power_query_caps(ctrl.get(), &pcaps) == MF_BACKEND_SUCCESS) {
+            mf_power_policy_v1 env_pol{};
+            if (mf_amd_power_resolve_from_environment(&pcaps, 0U, nullptr, nullptr, &env_pol) ==
+                    MF_BACKEND_SUCCESS &&
+                (env_pol.mode != MF_POWER_MODE_AUTO ||
+                 (env_pol.flags & MF_POWER_FLAG_EXPLICIT_SPIN_US) != 0U ||
+                 env_pol.batch_coalesce_limit != 512U)) {
+              (void)mf_amd_power_apply_policy(ctrl.get(), &env_pol, nullptr);
+            }
+          }
+        }
+        inst->power_controllers.push_back(std::move(ctrl));
+      }
     }
     auto& reg = instance_registry();
     std::unique_lock lock(reg.mutex);
@@ -691,6 +733,17 @@ mf_backend_status_v1 create_queue_internal(mf_backend_instance_v1 instance,
   const auto st = qrec->queue->initialize(kind);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
+  }
+  const std::uint32_t dev_idx = (*crec)->device_index;
+  if (dev_idx < inst->power_controllers.size() && inst->power_controllers[dev_idx]) {
+    mf_power_policy_v1 cur_pol{};
+    cur_pol.struct_size = static_cast<std::uint32_t>(sizeof(cur_pol));
+    if (mf_amd_power_get_policy(inst->power_controllers[dev_idx].get(), &cur_pol) ==
+        MF_BACKEND_SUCCESS) {
+      qrec->queue->apply_power_runtime_hints(cur_pol.wait_policy, cur_pol.spin_threshold_us,
+                                             cur_pol.batch_coalesce_limit,
+                                             cur_pol.inter_batch_pace_us);
+    }
   }
 
   *out_queue = inst->queues.emplace(std::move(qrec));
@@ -2192,16 +2245,128 @@ mf_backend_status_v1 vuni_graph_read_timestamps(mf_backend_instance_v1 instance,
   return (*grec)->graph->read_timestamps(out_records, capacity, out_count);
 }
 
+void broadcast_queue_power_hints_locked(VulkanUniInstance& inst, std::uint32_t device_index,
+                                        const mf_power_policy_v1& pol) noexcept {
+  inst.queues.for_each([&](std::uint64_t, std::unique_ptr<QueueRecord>& qrec) {
+    if (!qrec || !qrec->queue) {
+      return;
+    }
+    const auto* crec = inst.contexts.find(qrec->context_id);
+    if (crec != nullptr && *crec && (*crec)->device_index == device_index) {
+      qrec->queue->apply_power_runtime_hints(pol.wait_policy, pol.spin_threshold_us,
+                                             pol.batch_coalesce_limit, pol.inter_batch_pace_us);
+    }
+  });
+}
+
+mf_backend_status_v1 vuni_query_power_caps(mf_backend_instance_v1 instance,
+                                           std::uint32_t device_index,
+                                           mf_power_caps_v1* out_caps) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_caps == nullptr || out_caps->struct_size < sizeof(mf_power_caps_v1)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index]) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return mf_amd_power_query_caps(inst->power_controllers[device_index].get(), out_caps);
+}
+
+mf_backend_status_v1 vuni_get_power_policy(mf_backend_instance_v1 instance,
+                                           std::uint32_t device_index,
+                                           mf_power_policy_v1* out_policy) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_policy == nullptr || out_policy->struct_size < sizeof(mf_power_policy_v1)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index]) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return mf_amd_power_get_policy(inst->power_controllers[device_index].get(), out_policy);
+}
+
+mf_backend_status_v1 vuni_set_power_policy(mf_backend_instance_v1 instance,
+                                           std::uint32_t device_index,
+                                           const mf_power_policy_v1* policy,
+                                           mf_power_telemetry_v1* out_telemetry) {
+  auto inst = lookup_instance(instance);
+  if (!inst || policy == nullptr || policy->struct_size < sizeof(mf_power_policy_v1)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index]) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  auto* ctrl = inst->power_controllers[device_index].get();
+  const auto st = mf_amd_power_apply_policy(ctrl, policy, out_telemetry);
+  mf_power_policy_v1 active{};
+  active.struct_size = static_cast<std::uint32_t>(sizeof(active));
+  if (mf_amd_power_get_policy(ctrl, &active) == MF_BACKEND_SUCCESS) {
+    broadcast_queue_power_hints_locked(*inst, device_index, active);
+  }
+  return st;
+}
+
+mf_backend_status_v1 vuni_read_power_telemetry(mf_backend_instance_v1 instance,
+                                               std::uint32_t device_index,
+                                               mf_power_telemetry_v1* out_telemetry) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_telemetry == nullptr ||
+      out_telemetry->struct_size < sizeof(mf_power_telemetry_v1)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index]) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return mf_amd_power_read_telemetry(inst->power_controllers[device_index].get(), out_telemetry);
+}
+
+mf_backend_status_v1 vuni_restore_power_defaults(mf_backend_instance_v1 instance,
+                                                 std::uint32_t device_index) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index]) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  auto* ctrl = inst->power_controllers[device_index].get();
+  const auto st = mf_amd_power_restore(ctrl);
+  mf_power_policy_v1 active{};
+  active.struct_size = static_cast<std::uint32_t>(sizeof(active));
+  if (mf_amd_power_get_policy(ctrl, &active) == MF_BACKEND_SUCCESS) {
+    broadcast_queue_power_hints_locked(*inst, device_index, active);
+  }
+  return st;
+}
+
 } // extern "C"
 
 } // namespace
 
 extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
+  static const mf_backend_power_ext_v1 kPowerExt = [] {
+    mf_backend_power_ext_v1 ext = {};
+    ext.header.extension_id = MF_BACKEND_EXT_POWER_V1;
+    ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_power_ext_v1));
+    ext.header.next = nullptr;
+    ext.query_power_caps = &vuni_query_power_caps;
+    ext.get_power_policy = &vuni_get_power_policy;
+    ext.set_power_policy = &vuni_set_power_policy;
+    ext.read_power_telemetry = &vuni_read_power_telemetry;
+    ext.restore_power_defaults = &vuni_restore_power_defaults;
+    return ext;
+  }();
+
   static const mf_backend_profiling_ext_v1 kProfilingExt = [] {
     mf_backend_profiling_ext_v1 ext = {};
     ext.header.extension_id = MF_BACKEND_EXT_PROFILING_V1;
     ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_profiling_ext_v1));
-    ext.header.next = nullptr;
+    ext.header.next = &kPowerExt;
     ext.query_timestamp_info = &vuni_query_timestamp_info;
     ext.queue_set_timestamps = &vuni_queue_set_timestamps;
     ext.queue_begin_scope = &vuni_queue_begin_scope;

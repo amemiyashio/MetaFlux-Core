@@ -8,6 +8,8 @@ metaflux_add_component(
   TARGET metaflux_execution_cpu LANGUAGE CXX
 )
 
+add_subdirectory(gpu/amd-power)
+
 if(
   METAFLUX_BUILD_CUDA_DRIVER_PROVIDER
   OR METAFLUX_BUILD_LLAMA_BACKEND

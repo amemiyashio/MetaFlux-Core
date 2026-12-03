@@ -28,6 +28,14 @@ bool mf_vk_direct_is_wedged(void);
 size_t mf_vk_direct_max_buffer_size(void);
 uint32_t mf_vk_direct_cu_count(void);
 
+/* Model-scoped AMD power policy & telemetry facade (backed by MF_BACKEND_EXT_POWER_V1). */
+mf_backend_status_v1 mf_vk_query_power_caps(mf_power_caps_v1 *out_caps);
+mf_backend_status_v1 mf_vk_get_power_policy(mf_power_policy_v1 *out_policy);
+mf_backend_status_v1 mf_vk_set_power_policy(const mf_power_policy_v1 *policy,
+                                            mf_power_telemetry_v1 *out_telemetry);
+mf_backend_status_v1 mf_vk_read_power_telemetry(mf_power_telemetry_v1 *out_telemetry);
+mf_backend_status_v1 mf_vk_restore_power(void);
+
 int mf_vk_direct_alloc(size_t bytes, void **out_host, uint64_t *out_va);
 int mf_vk_direct_alloc_device(size_t bytes, void **out_host, uint64_t *out_va);
 int mf_vk_direct_alloc_host_cached(size_t bytes, void **out_host, uint64_t *out_va);

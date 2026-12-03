@@ -114,6 +114,10 @@ public:
   [[nodiscard]] mf_backend_status_v1 synchronize(std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept;
 
+  // Hot-update wait/spin/batching hints from MF_BACKEND_EXT_POWER_V1 without recreating queue.
+  void apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
+                                 std::uint32_t batch_limit, std::uint32_t pace_us) noexcept;
+
   [[nodiscard]] bool has_pending_work() const noexcept;
   [[nodiscard]] bool is_capturing() const noexcept;
   [[nodiscard]] std::uint64_t last_recorded_timeline() const noexcept {
@@ -266,8 +270,9 @@ private:
   std::deque<mf_backend_timestamp_record_v1> completed_timestamps_{};
 
   std::uint32_t active_slot_ = 0U;
-  std::uint32_t batch_limit_ = 64U;
-  std::uint32_t spin_us_ = 50U;
+  std::atomic<std::uint32_t> batch_limit_{512U};
+  std::atomic<std::uint32_t> spin_us_{200U};
+  std::atomic<std::uint32_t> inter_batch_pace_us_{0U};
   bool force_barrier_ = false;
   bool host_visible_dirty_ = false;
   std::uint64_t next_timeline_ = 1U;

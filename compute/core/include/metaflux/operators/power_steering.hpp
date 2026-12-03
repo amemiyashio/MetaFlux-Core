@@ -1,6 +1,7 @@
 #ifndef METAFLUX_OPERATORS_POWER_STEERING_HPP
 #define METAFLUX_OPERATORS_POWER_STEERING_HPP
 
+#include "metaflux/backend/power.h"
 #include "metaflux/contracts/operator/power_steering.h"
 #include <cstdint>
 
@@ -27,6 +28,10 @@ public:
       float package_power_watts,
       mf_power_steering_mode_t mode,
       float peak_sol_tflops = 15.42f);
+
+  /// Translate an analytical SoC power-steering descriptor into a concrete C17 backend
+  /// power policy consumable by MF_BACKEND_EXT_POWER_V1 (Vulkan-Uni / AMD KFD).
+  static mf_power_policy_v1 to_backend_power_policy(const mf_power_steering_descriptor_t& desc);
 };
 
 } // namespace metaflux::operators

@@ -1,0 +1,10 @@
+# Narrow passwordless sudoers template for MetaFlux AMD GPU power management.
+# Install as /etc/sudoers.d/metaflux-power (mode 0440, validated with `visudo -cf`)
+# or run `metaflux-power-ctl install`.
+#
+# Grants %video, %render, and %metaflux permission to execute ONLY the fixed
+# root-owned narrow-allowlist binary metaflux-power-helper (zero shell execution,
+# strict vendor=0x1002 + PCI/DRM validation).
+%video ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-power-helper, /usr/local/libexec/metaflux-power-helper
+%render ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-power-helper, /usr/local/libexec/metaflux-power-helper
+%metaflux ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-power-helper, /usr/local/libexec/metaflux-power-helper

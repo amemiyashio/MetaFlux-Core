@@ -9,7 +9,7 @@ target_include_directories(metaflux_execution_amd_kfd_bridge
   PRIVATE "${HSA_HEADER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
 )
 target_link_libraries(metaflux_execution_amd_kfd_bridge
-  PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi
+  PUBLIC MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi MetaFlux::AmdPower
   PRIVATE Threads::Threads
 )
 if(CMAKE_SYSROOT)

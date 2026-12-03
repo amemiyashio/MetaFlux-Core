@@ -57,6 +57,13 @@
 #define mf_compute_sample_fixed_f32         mf_vk_sample_fixed_f32
 #define mf_compute_rejection_sample_f32     mf_vk_rejection_sample_f32
 
+#define mf_power_query_caps                 mf_vk_query_power_caps
+#define mf_power_get_policy                 mf_vk_get_power_policy
+#define mf_power_set_policy                 mf_vk_set_power_policy
+#define mf_power_read_telemetry             mf_vk_read_power_telemetry
+#define mf_power_restore                    mf_vk_restore_power
+#define MF_BRIDGE_IS_KFD                    0U
+
 #else
 
 #include "kfd_driver_bridge.h"
@@ -65,6 +72,13 @@
 #include "metaflux/runtime/amd.h"
 
 #define METAFLUX_DEVICE_DESC_IMPL "MetaFlux direct KFD execution on gfx1103"
+
+#define mf_power_query_caps                 mf_kfd_bridge_query_power_caps
+#define mf_power_get_policy                 mf_kfd_bridge_get_power_policy
+#define mf_power_set_policy                 mf_kfd_bridge_set_power_policy
+#define mf_power_read_telemetry             mf_kfd_bridge_read_power_telemetry
+#define mf_power_restore                    mf_kfd_bridge_restore_power
+#define MF_BRIDGE_IS_KFD                    1U
 
 #endif /* METAFLUX_GGML_BACKEND_VULKAN */
 

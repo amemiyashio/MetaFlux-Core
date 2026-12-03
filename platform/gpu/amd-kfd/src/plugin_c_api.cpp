@@ -9,6 +9,7 @@
 #include "metaflux/backend/api.h"
 #include "metaflux/backend/slot_table.hpp"
 #include "metaflux/backend/execution.h"
+#include "metaflux/platform/amd_power.h"
 
 #include <algorithm>
 #include <array>
@@ -120,9 +121,16 @@ mf_backend_status_v1 sync_queue_record(QueueRecord& qrec, std::uint64_t timeout_
   return MF_BACKEND_SUCCESS;
 }
 
+struct PowerControllerDeleter {
+  void operator()(mf_amd_power_controller_t* ctrl) const noexcept {
+    mf_amd_power_destroy(ctrl);
+  }
+};
+
 struct AmdKfdInstance {
   std::shared_mutex table_mutex;
   std::vector<kfd::GpuDeviceInfo> devices;
+  std::vector<std::unique_ptr<mf_amd_power_controller_t, PowerControllerDeleter>> power_controllers;
   FlatSlotTable<std::shared_ptr<ContextRecord>> contexts;
   FlatSlotTable<std::shared_ptr<QueueRecord>> queues;
   FlatSlotTable<MemoryRecord> memories;
@@ -147,6 +155,7 @@ struct AmdKfdInstance {
         crec->device->shutdown();
     });
     contexts.clear();
+    power_controllers.clear(); // RAII restore any mutated AMD power/DPM/ACPI states.
   }
 };
 
@@ -230,6 +239,36 @@ mf_backend_status_v1 amd_kfd_create_instance(const mf_backend_host_api_v1* host_
   try {
     auto inst = std::make_shared<AmdKfdInstance>();
     inst->devices = kfd::KfdDevice::enumerate_devices();
+    inst->power_controllers.reserve(inst->devices.size());
+    for (const auto& dinfo : inst->devices) {
+      mf_amd_power_device_selector_t sel{};
+      sel.vendor_id = dinfo.vendor_id != 0U ? dinfo.vendor_id : MF_AMD_PCI_VENDOR_ID;
+      sel.device_id = dinfo.device_id;
+      sel.gfx_ip = dinfo.gfx_ip;
+      sel.is_integrated_apu = (dinfo.gfx_ip == 1103U) ? 1U : 0U;
+      sel.cu_count = dinfo.cu_count;
+      sel.drm_render_minor = dinfo.drm_render_minor;
+      sel.drm_card_index = -1;
+      sel.is_kfd_backend = 1U;
+      std::unique_ptr<mf_amd_power_controller_t, PowerControllerDeleter> ctrl(
+          mf_amd_power_create(&sel));
+      if (ctrl) {
+        mf_power_caps_v1 pcaps{};
+        pcaps.struct_size = static_cast<std::uint32_t>(sizeof(pcaps));
+        if (mf_amd_power_query_caps(ctrl.get(), &pcaps) == MF_BACKEND_SUCCESS) {
+          mf_power_policy_v1 env_pol{};
+          if (mf_amd_power_resolve_from_environment(&pcaps, 1U, nullptr, nullptr, &env_pol) ==
+                  MF_BACKEND_SUCCESS &&
+              (env_pol.mode != MF_POWER_MODE_AUTO ||
+               env_pol.wait_policy != MF_POWER_WAIT_AUTO ||
+               (env_pol.flags & MF_POWER_FLAG_EXPLICIT_SPIN_US) != 0U)) {
+            (void)mf_amd_power_apply_policy(ctrl.get(), &env_pol, nullptr);
+            kfd::KfdFence::set_wait_policy(env_pol.wait_policy, env_pol.spin_threshold_us);
+          }
+        }
+      }
+      inst->power_controllers.push_back(std::move(ctrl));
+    }
     std::unique_lock lock(g_registry_mutex);
     *out_instance = g_instances.emplace(std::move(inst));
     return MF_BACKEND_SUCCESS;
@@ -948,12 +987,95 @@ mf_backend_status_v1 amd_kfd_submit_raw_unsupported(mf_backend_instance_v1, mf_b
   return MF_BACKEND_UNSUPPORTED;
 }
 
+mf_backend_status_v1 amd_kfd_query_power_caps(mf_backend_instance_v1 instance,
+                                              std::uint32_t device_index,
+                                              mf_power_caps_v1* out_caps) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_caps == nullptr || out_caps->struct_size < sizeof(mf_power_caps_v1))
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index])
+    return MF_BACKEND_INVALID_ARGUMENT;
+  return mf_amd_power_query_caps(inst->power_controllers[device_index].get(), out_caps);
+}
+
+mf_backend_status_v1 amd_kfd_get_power_policy(mf_backend_instance_v1 instance,
+                                              std::uint32_t device_index,
+                                              mf_power_policy_v1* out_policy) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_policy == nullptr || out_policy->struct_size < sizeof(mf_power_policy_v1))
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index])
+    return MF_BACKEND_INVALID_ARGUMENT;
+  return mf_amd_power_get_policy(inst->power_controllers[device_index].get(), out_policy);
+}
+
+mf_backend_status_v1 amd_kfd_set_power_policy(mf_backend_instance_v1 instance,
+                                              std::uint32_t device_index,
+                                              const mf_power_policy_v1* policy,
+                                              mf_power_telemetry_v1* out_telemetry) {
+  auto inst = lookup_instance(instance);
+  if (!inst || policy == nullptr || policy->struct_size < sizeof(mf_power_policy_v1))
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index])
+    return MF_BACKEND_INVALID_ARGUMENT;
+  auto* ctrl = inst->power_controllers[device_index].get();
+  const auto st = mf_amd_power_apply_policy(ctrl, policy, out_telemetry);
+  mf_power_policy_v1 active{};
+  active.struct_size = static_cast<std::uint32_t>(sizeof(active));
+  if (mf_amd_power_get_policy(ctrl, &active) == MF_BACKEND_SUCCESS) {
+    kfd::KfdFence::set_wait_policy(active.wait_policy, active.spin_threshold_us);
+  }
+  return st;
+}
+
+mf_backend_status_v1 amd_kfd_read_power_telemetry(mf_backend_instance_v1 instance,
+                                                  std::uint32_t device_index,
+                                                  mf_power_telemetry_v1* out_telemetry) {
+  auto inst = lookup_instance(instance);
+  if (!inst || out_telemetry == nullptr ||
+      out_telemetry->struct_size < sizeof(mf_power_telemetry_v1))
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index])
+    return MF_BACKEND_INVALID_ARGUMENT;
+  return mf_amd_power_read_telemetry(inst->power_controllers[device_index].get(), out_telemetry);
+}
+
+mf_backend_status_v1 amd_kfd_restore_power_defaults(mf_backend_instance_v1 instance,
+                                                    std::uint32_t device_index) {
+  auto inst = lookup_instance(instance);
+  if (!inst)
+    return MF_BACKEND_INVALID_ARGUMENT;
+  std::shared_lock lock(inst->table_mutex);
+  if (device_index >= inst->power_controllers.size() || !inst->power_controllers[device_index])
+    return MF_BACKEND_INVALID_ARGUMENT;
+  const auto st = mf_amd_power_restore(inst->power_controllers[device_index].get());
+  kfd::KfdFence::set_wait_policy(MF_POWER_WAIT_AUTO, 200U);
+  return st;
+}
+
 const mf_backend_api_v1* mf_backend_get_api_v1(void) {
+  static const mf_backend_power_ext_v1 kPowerExt = [] {
+    mf_backend_power_ext_v1 ext = {};
+    ext.header.extension_id = MF_BACKEND_EXT_POWER_V1;
+    ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_power_ext_v1));
+    ext.header.next = nullptr;
+    ext.query_power_caps = &amd_kfd_query_power_caps;
+    ext.get_power_policy = &amd_kfd_get_power_policy;
+    ext.set_power_policy = &amd_kfd_set_power_policy;
+    ext.read_power_telemetry = &amd_kfd_read_power_telemetry;
+    ext.restore_power_defaults = &amd_kfd_restore_power_defaults;
+    return ext;
+  }();
+
   static const mf_backend_fastpath_ext_v1 kFastpathExt = [] {
     mf_backend_fastpath_ext_v1 ext = {};
     ext.header.extension_id = MF_BACKEND_EXT_FASTPATH_V1;
     ext.header.struct_size = static_cast<std::uint32_t>(sizeof(mf_backend_fastpath_ext_v1));
-    ext.header.next = nullptr;
+    ext.header.next = &kPowerExt;
     ext.query_fastpath_caps = &amd_kfd_query_fastpath_caps;
     ext.allocate_memory_ex = &amd_kfd_allocate_memory_ex;
     ext.import_host_memory = &amd_kfd_import_host_unsupported;

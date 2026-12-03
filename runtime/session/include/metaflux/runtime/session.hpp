@@ -78,6 +78,11 @@ public:
                                           backend::LaunchDimensions, std::stop_token,
                                           backend::LaunchMode mode = backend::LaunchMode::Async);
   [[nodiscard]] mf_shared_status_v1 synchronize();
+  [[nodiscard]] mf_shared_status_v1 query_power_caps(mf_power_caps_v1& out_caps);
+  [[nodiscard]] mf_shared_status_v1 set_power_policy(const mf_power_policy_v1& policy,
+                                                     mf_power_telemetry_v1* out_telemetry = nullptr);
+  [[nodiscard]] mf_shared_status_v1 read_power_telemetry(mf_power_telemetry_v1& out_telemetry);
+  [[nodiscard]] mf_shared_status_v1 restore_power_defaults();
 
 private:
   [[nodiscard]] LaunchResult launch_impl(Kernel&, std::span<const backend::Argument>,

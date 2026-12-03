@@ -126,6 +126,13 @@ std::vector<GpuDeviceInfo> KfdDevice::enumerate_devices() {
         dev.device_id = static_cast<std::uint32_t>(std::stoul(val));
       } else if (key == "drm_render_minor") {
         drm_render_minor = static_cast<std::uint32_t>(std::stoul(val));
+      } else if (key == "gfx_target_version") {
+        const auto ver = static_cast<std::uint32_t>(std::stoul(val));
+        if (ver >= 10000U) {
+          dev.gfx_ip = (ver / 10000U) * 100U + (ver % 100U);
+        } else {
+          dev.gfx_ip = ver;
+        }
       } else if (key == "max_engine_clk_fcompute") {
         dev.max_engine_clk_mhz = static_cast<std::uint32_t>(std::stoul(val));
       } else if (key == "name") {
@@ -136,6 +143,7 @@ std::vector<GpuDeviceInfo> KfdDevice::enumerate_devices() {
     if (dev.name.empty()) {
       dev.name = "AMD Radeon GFX11 GPU (Node " + std::to_string(dev.node_id) + ")";
     }
+    dev.drm_render_minor = static_cast<std::int32_t>(drm_render_minor);
     dev.render_node_path = "/dev/dri/renderD" + std::to_string(drm_render_minor);
 
     devices.push_back(std::move(dev));

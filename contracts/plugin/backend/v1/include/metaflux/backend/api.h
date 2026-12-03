@@ -1,6 +1,8 @@
 #ifndef METAFLUX_BACKEND_API_H
 #define METAFLUX_BACKEND_API_H
 
+#include "metaflux/backend/power.h"
+
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -42,6 +44,7 @@ typedef uint64_t mf_backend_comm_op_v1;
 #define MF_BACKEND_EXT_FASTPATH_V1 UINT32_C(3)
 #define MF_BACKEND_EXT_COMM_V1 UINT32_C(4)
 #define MF_BACKEND_EXT_PROFILING_V1 UINT32_C(5)
+#define MF_BACKEND_EXT_POWER_V1 UINT32_C(6)
 
 #define MF_BACKEND_COMM_CAP_IPC_FD (UINT64_C(1) << 0U)
 #define MF_BACKEND_COMM_CAP_SYMMETRIC_MEMORY (UINT64_C(1) << 1U)
@@ -396,6 +399,24 @@ typedef struct mf_backend_profiling_ext_v1 {
                                                 uint32_t capacity, uint32_t* out_count);
 } mf_backend_profiling_ext_v1;
 
+/* Additive GPU model-scoped power/efficiency control & telemetry extension.
+ * Zero ABI impact on backends that do not advertise MF_BACKEND_EXT_POWER_V1. */
+typedef struct mf_backend_power_ext_v1 {
+  mf_backend_extension_header_v1 header;
+  mf_backend_status_v1 (*query_power_caps)(mf_backend_instance_v1 instance, uint32_t device_index,
+                                           mf_power_caps_v1* out_caps);
+  mf_backend_status_v1 (*get_power_policy)(mf_backend_instance_v1 instance, uint32_t device_index,
+                                           mf_power_policy_v1* out_policy);
+  mf_backend_status_v1 (*set_power_policy)(mf_backend_instance_v1 instance, uint32_t device_index,
+                                           const mf_power_policy_v1* policy,
+                                           mf_power_telemetry_v1* out_telemetry);
+  mf_backend_status_v1 (*read_power_telemetry)(mf_backend_instance_v1 instance,
+                                               uint32_t device_index,
+                                               mf_power_telemetry_v1* out_telemetry);
+  mf_backend_status_v1 (*restore_power_defaults)(mf_backend_instance_v1 instance,
+                                                 uint32_t device_index);
+} mf_backend_power_ext_v1;
+
 typedef struct mf_backend_api_header_v1 {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -627,6 +648,24 @@ mf_backend_find_profiling_ext_v1(const mf_backend_api_v1* api) {
     ++hops;
   }
   return (const mf_backend_profiling_ext_v1*)0;
+}
+
+static inline const mf_backend_power_ext_v1*
+mf_backend_find_power_ext_v1(const mf_backend_api_v1* api) {
+  const mf_backend_extension_header_v1* ext =
+      api != (const mf_backend_api_v1*)0
+          ? (const mf_backend_extension_header_v1*)api->header.extensions
+          : (const mf_backend_extension_header_v1*)0;
+  uint32_t hops = 0U;
+  while (ext != (const mf_backend_extension_header_v1*)0 && hops < UINT32_C(16)) {
+    if (ext->extension_id == MF_BACKEND_EXT_POWER_V1 &&
+        ext->struct_size >= (uint32_t)sizeof(mf_backend_power_ext_v1)) {
+      return (const mf_backend_power_ext_v1*)ext;
+    }
+    ext = (const mf_backend_extension_header_v1*)ext->next;
+    ++hops;
+  }
+  return (const mf_backend_power_ext_v1*)0;
 }
 
 #ifdef __cplusplus

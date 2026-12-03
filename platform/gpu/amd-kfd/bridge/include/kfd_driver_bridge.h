@@ -2,6 +2,7 @@
 #define METAFLUX_EXECUTION_AMD_KFD_BRIDGE_H
 
 #include "metaflux/backend/execution.h"
+#include "metaflux/backend/power.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -42,6 +43,14 @@ int mf_kfd_bridge_alloc_raw(size_t bytes, void** out_cpu_ptr, uint64_t* out_gpu_
 int mf_kfd_bridge_free(void* cpu_ptr, size_t bytes);
 /* Compute unit count reported by the active GPU agent (fallback 12). */
 uint32_t mf_kfd_bridge_cu_count(void);
+
+/* Model-scoped AMD power policy & telemetry controls (RAII-restored on bridge shutdown). */
+mf_backend_status_v1 mf_kfd_bridge_query_power_caps(mf_power_caps_v1* out_caps);
+mf_backend_status_v1 mf_kfd_bridge_get_power_policy(mf_power_policy_v1* out_policy);
+mf_backend_status_v1 mf_kfd_bridge_set_power_policy(const mf_power_policy_v1* policy,
+                                                    mf_power_telemetry_v1* out_telemetry);
+mf_backend_status_v1 mf_kfd_bridge_read_power_telemetry(mf_power_telemetry_v1* out_telemetry);
+mf_backend_status_v1 mf_kfd_bridge_restore_power(void);
 int mf_kfd_bridge_resolve_host(uint64_t generation,uint64_t address,size_t bytes,void** out_host);
 /* Loads an additional opaque code object searched after the initial object. */
 int mf_kfd_bridge_load_extra_code_object(const char* path);

@@ -201,11 +201,31 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     const bool has_push_desc_ext = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     const bool has_ext_host_mem = has_extension(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     const bool has_ext_mem_fd = has_extension(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    const bool has_drm_ext = has_extension(exts, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+    const bool has_pci_bus_ext = has_extension(exts, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+
+    VkPhysicalDeviceDrmPropertiesEXT drm_props{};
+    drm_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_props{};
+    pci_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+
+    void* props_chain = static_cast<void*>(&sg_ctrl_props);
+    if (has_ext_host_mem) {
+      ext_host_props.pNext = props_chain;
+      props_chain = static_cast<void*>(&ext_host_props);
+    }
+    if (has_drm_ext) {
+      drm_props.pNext = props_chain;
+      props_chain = static_cast<void*>(&drm_props);
+    }
+    if (has_pci_bus_ext) {
+      pci_props.pNext = props_chain;
+      props_chain = static_cast<void*>(&pci_props);
+    }
 
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = has_ext_host_mem ? static_cast<void*>(&ext_host_props)
-                                    : static_cast<void*>(&sg_ctrl_props);
+    props2.pNext = props_chain;
     idisp_.get_physical_device_properties2(pd, &props2);
 
     const auto& p = props2.properties;
@@ -375,6 +395,22 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.feat_push_descriptor = has_push_desc_ext;
     info.feat_ext_host_memory = has_ext_host_mem;
     info.feat_ext_memory_fd = has_ext_mem_fd;
+    if (has_drm_ext) {
+      info.has_drm_props = true;
+      if (drm_props.hasRender == VK_TRUE) {
+        info.drm_render_minor = static_cast<std::int32_t>(drm_props.renderMinor);
+      }
+      if (drm_props.hasPrimary == VK_TRUE) {
+        info.drm_primary_minor = static_cast<std::int32_t>(drm_props.primaryMinor);
+      }
+    }
+    if (has_pci_bus_ext) {
+      info.has_pci_bus_info = true;
+      info.pci_domain = pci_props.pciDomain;
+      info.pci_bus = pci_props.pciBus;
+      info.pci_device = pci_props.pciDevice;
+      info.pci_function = pci_props.pciFunction;
+    }
 
     // Populate mf_backend_vulkan_uni_device_caps_v1
     auto& caps = info.caps;

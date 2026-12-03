@@ -44,4 +44,48 @@ float PowerSteeringCoordinator::estimate_gpu_tflops(
   return peak_sol_tflops * clock_ratio;
 }
 
+mf_power_policy_v1 PowerSteeringCoordinator::to_backend_power_policy(
+    const mf_power_steering_descriptor_t& desc) {
+  mf_power_policy_v1 pol{};
+  pol.struct_size = static_cast<uint32_t>(sizeof(pol));
+  pol.flags = MF_POWER_FLAG_APPLY_SYSFS | MF_POWER_FLAG_NO_THRASH;
+  if (desc.target_package_power_watts > 0.0f) {
+    pol.target_ppt_mw = static_cast<uint32_t>(desc.target_package_power_watts * 1000.0f);
+  }
+  if (desc.target_gpu_clock_mhz > 0U) {
+    pol.sclk_max_mhz = desc.target_gpu_clock_mhz;
+    pol.effective_clock_mhz = desc.target_gpu_clock_mhz;
+  }
+  switch (desc.mode) {
+    case MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT:
+      pol.mode = MF_POWER_MODE_EFFICIENCY;
+      pol.base_preset = MF_POWER_MODE_EFFICIENCY;
+      pol.efficiency_tier = (desc.target_gpu_clock_mhz > 0U && desc.target_gpu_clock_mhz <= 1200U)
+                                ? MF_POWER_EFF_TIER_ECO_LOW_SCLK
+                                : MF_POWER_EFF_TIER_SWEETSPOT;
+      pol.wait_policy = MF_POWER_WAIT_INTERRUPT_C6;
+      pol.spin_threshold_us = 0U;
+      pol.flags |= MF_POWER_FLAG_EXPLICIT_SPIN_US | MF_POWER_FLAG_LOCK_MCLK_HIGH;
+      break;
+    case MF_POWER_STEERING_MODE_SMU_BOOST:
+      pol.mode = MF_POWER_MODE_PERFORMANCE;
+      pol.base_preset = MF_POWER_MODE_PERFORMANCE;
+      pol.wait_policy = MF_POWER_WAIT_HYBRID_SPIN;
+      pol.spin_threshold_us = 200U;
+      pol.dpm_level = MF_POWER_DPM_PROFILE_PEAK;
+      pol.flags |= MF_POWER_FLAG_EXPLICIT_SPIN_US;
+      break;
+    case MF_POWER_STEERING_MODE_ACTIVE_POLL:
+    default:
+      pol.mode = MF_POWER_MODE_PERFORMANCE;
+      pol.base_preset = MF_POWER_MODE_PERFORMANCE;
+      pol.wait_policy = MF_POWER_WAIT_ACTIVE_POLL;
+      pol.spin_threshold_us = 200U;
+      pol.dpm_level = MF_POWER_DPM_PROFILE_PEAK;
+      pol.flags |= MF_POWER_FLAG_EXPLICIT_SPIN_US;
+      break;
+  }
+  return pol;
+}
+
 } // namespace metaflux::operators

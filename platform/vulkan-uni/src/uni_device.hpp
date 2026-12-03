@@ -66,6 +66,16 @@ struct PhysicalDeviceInfo {
   bool feat_push_descriptor = false;
   bool feat_ext_host_memory = false;
   bool feat_ext_memory_fd = false;
+
+  // Optional Linux DRM / PCI bus identity for exact model-scoped power control
+  bool has_drm_props = false;
+  std::int32_t drm_render_minor = -1;
+  std::int32_t drm_primary_minor = -1;
+  bool has_pci_bus_info = false;
+  std::uint32_t pci_domain = 0U;
+  std::uint32_t pci_bus = 0U;
+  std::uint32_t pci_device = 0U;
+  std::uint32_t pci_function = 0U;
 };
 
 class UniInstance final {

@@ -49,9 +49,6 @@ int main(int argc, char** argv) {
     std::cout << "metafluxd " << METAFLUX_PROJECT_VERSION << '\n';
     return 0;
   }
-  if (argc == 3 && std::string_view(argv[1]) == "--socket") {
-    return metaflux::service::run(argv[2]);
-  }
   if (argc == 3 && std::string_view(argv[1]) == "--prewarm-aot") {
     try {
       const auto configuration = metaflux::service::cpu_execution_configuration_from_environment();
@@ -74,9 +71,99 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  if (argc == 1) {
-    return metaflux::service::run(default_socket_path());
+
+  std::string socket_path = default_socket_path();
+  auto require_arg = [&](int& i, std::string_view flag) -> const char* {
+    if (i + 1 >= argc) {
+      std::cerr << "metafluxd: missing value for " << flag << '\n';
+      return nullptr;
+    }
+    return argv[++i];
+  };
+  auto is_valid_u32 = [](std::string_view sv) -> bool {
+    std::uint32_t out = 0U;
+    const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return !sv.empty() && res.ec == std::errc{} && res.ptr == sv.data() + sv.size();
+  };
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--socket") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      socket_path = val;
+    } else if (arg == "--power-mode") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      const std::string_view sv(val);
+      if (sv != "auto" && sv != "efficiency" && sv != "performance" && sv != "custom") {
+        std::cerr << "metafluxd: invalid --power-mode: " << sv << '\n';
+        return 64;
+      }
+      setenv("METAFLUX_POWER_MODE", val, 1);
+    } else if (arg == "--power-efficiency-tier") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      const std::string_view sv(val);
+      if (sv != "auto" && sv != "sweetspot" && sv != "eco_1100") {
+        std::cerr << "metafluxd: invalid --power-efficiency-tier: " << sv << '\n';
+        return 64;
+      }
+      setenv("METAFLUX_POWER_EFFICIENCY_TIER", val, 1);
+    } else if (arg == "--power-config") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      setenv("METAFLUX_POWER_CONFIG", val, 1);
+    } else if (arg == "--power-ppt-watts") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr || !is_valid_u32(val)) {
+        std::cerr << "metafluxd: invalid --power-ppt-watts\n";
+        return 64;
+      }
+      setenv("METAFLUX_POWER_PPT_WATTS", val, 1);
+    } else if (arg == "--power-max-sclk-mhz") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr || !is_valid_u32(val)) {
+        std::cerr << "metafluxd: invalid --power-max-sclk-mhz\n";
+        return 64;
+      }
+      setenv("METAFLUX_POWER_SCLK_MAX_MHZ", val, 1);
+    } else if (arg == "--power-spin-us") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr || !is_valid_u32(val)) {
+        std::cerr << "metafluxd: invalid --power-spin-us\n";
+        return 64;
+      }
+      setenv("METAFLUX_POWER_SPIN_US", val, 1);
+    } else if (arg == "--power-sysfs") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      const std::string_view sv(val);
+      if (sv != "auto" && sv != "off" && sv != "strict") {
+        std::cerr << "metafluxd: invalid --power-sysfs: " << sv << '\n';
+        return 64;
+      }
+      setenv("METAFLUX_POWER_SYSFS", val, 1);
+    } else if (arg == "--power-allow-platform-profile") {
+      setenv("METAFLUX_POWER_ALLOW_PLATFORM_PROFILE", "1", 1);
+    } else if (arg == "--power-elevation") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      const std::string_view sv(val);
+      if (sv != "auto" && sv != "off" && sv != "helper" && sv != "pkexec" && sv != "bootstrap") {
+        std::cerr << "metafluxd: invalid --power-elevation: " << sv << '\n';
+        return 64;
+      }
+      setenv("METAFLUX_POWER_ELEVATION", val, 1);
+    } else {
+      std::cerr << "usage: metafluxd [--socket PATH] [--power-mode auto|efficiency|performance|custom] "
+                   "[--power-efficiency-tier sweetspot|eco_1100] [--power-config PATH] "
+                   "[--power-ppt-watts W] [--power-max-sclk-mhz MHZ] [--power-spin-us US] "
+                   "[--power-sysfs auto|off|strict] [--power-elevation auto|off|helper|pkexec|bootstrap] "
+                   "[--power-allow-platform-profile] "
+                   "| --prewarm-aot PTX | --version\n";
+      return 64;
+    }
   }
-  std::cerr << "usage: metafluxd [--socket PATH | --prewarm-aot PTX | --version]\n";
-  return 64;
+  return metaflux::service::run(socket_path);
 }

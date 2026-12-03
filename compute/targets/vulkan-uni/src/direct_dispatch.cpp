@@ -390,6 +390,7 @@ struct VkDirectState {
 
   const mf_backend_api_v1* api = nullptr;
   const mf_backend_vulkan_uni_ext_v1* uni_ext = nullptr;
+  const mf_backend_power_ext_v1* power_ext = nullptr;
   mf_backend_instance_v1 instance = 0U;
   mf_backend_context_v1 context = 0U;
   mf_backend_queue_v1 queue = 0U;
@@ -2610,6 +2611,7 @@ int mf_vk_direct_init(void) {
   s.api = api;
   s.uni_ext = ext;
   s.prof_ext = mf_backend_find_profiling_ext_v1(api);
+  s.power_ext = mf_backend_find_power_ext_v1(api);
   s.instance = inst;
   s.context = ctx;
   s.queue = q;
@@ -2623,6 +2625,28 @@ int mf_vk_direct_init(void) {
     cu_override = static_cast<std::uint32_t>(std::atoi(cu_env));
   }
   s.hw_desc = mf_hw_desc_from_vulkan_caps(&caps, cu_override);
+  if (s.power_ext != nullptr && s.power_ext->get_power_policy != nullptr) {
+    mf_power_policy_v1 cur_pol{};
+    cur_pol.struct_size = static_cast<std::uint32_t>(sizeof(cur_pol));
+    if (s.power_ext->get_power_policy(inst, 0U, &cur_pol) == MF_BACKEND_SUCCESS) {
+      mf_hw_desc_apply_power_policy(&s.hw_desc, &cur_pol);
+    }
+    std::atexit([]() {
+      auto& st = state();
+      if (st.power_ext == nullptr || st.instance == 0U ||
+          st.power_ext->restore_power_defaults == nullptr) {
+        return;
+      }
+      mf_power_policy_v1 active{};
+      active.struct_size = static_cast<std::uint32_t>(sizeof(active));
+      if (st.power_ext->get_power_policy != nullptr &&
+          st.power_ext->get_power_policy(st.instance, 0U, &active) == MF_BACKEND_SUCCESS &&
+          (active.flags & MF_POWER_FLAG_PRESERVE_ON_EXIT) != 0U) {
+        return;
+      }
+      (void)st.power_ext->restore_power_defaults(st.instance, 0U);
+    });
+  }
   s.cu_count = s.hw_desc.cu_count;
   if (const char* gp_env = std::getenv("MF_VK_GPU_PROFILE");
       gp_env && std::strcmp(gp_env, "1") == 0 && s.prof_ext != nullptr &&
@@ -2731,6 +2755,75 @@ size_t mf_vk_direct_max_buffer_size(void) {
 
 uint32_t mf_vk_direct_cu_count(void) {
   return state().cu_count;
+}
+
+mf_backend_status_v1 mf_vk_query_power_caps(mf_power_caps_v1* out_caps) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) && mf_vk_direct_init() != 0) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (s.power_ext == nullptr || s.power_ext->query_power_caps == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  return s.power_ext->query_power_caps(s.instance, 0U, out_caps);
+}
+
+mf_backend_status_v1 mf_vk_get_power_policy(mf_power_policy_v1* out_policy) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) && mf_vk_direct_init() != 0) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (s.power_ext == nullptr || s.power_ext->get_power_policy == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  return s.power_ext->get_power_policy(s.instance, 0U, out_policy);
+}
+
+mf_backend_status_v1 mf_vk_set_power_policy(const mf_power_policy_v1* policy,
+                                            mf_power_telemetry_v1* out_telemetry) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) && mf_vk_direct_init() != 0) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (s.power_ext == nullptr || s.power_ext->set_power_policy == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const mf_backend_status_v1 st = s.power_ext->set_power_policy(s.instance, 0U, policy, out_telemetry);
+  mf_power_policy_v1 active{};
+  active.struct_size = static_cast<std::uint32_t>(sizeof(active));
+  if (s.power_ext->get_power_policy != nullptr &&
+      s.power_ext->get_power_policy(s.instance, 0U, &active) == MF_BACKEND_SUCCESS) {
+    std::lock_guard lock(s.init_mu);
+    mf_hw_desc_t fresh = mf_hw_desc_from_vulkan_caps(&s.caps, s.cu_count);
+    mf_hw_desc_apply_power_policy(&fresh, &active);
+    s.hw_desc = fresh;
+  }
+  return st;
+}
+
+mf_backend_status_v1 mf_vk_read_power_telemetry(mf_power_telemetry_v1* out_telemetry) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) && mf_vk_direct_init() != 0) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (s.power_ext == nullptr || s.power_ext->read_power_telemetry == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  return s.power_ext->read_power_telemetry(s.instance, 0U, out_telemetry);
+}
+
+mf_backend_status_v1 mf_vk_restore_power(void) {
+  auto& s = state();
+  if (!s.initialized.load(std::memory_order_acquire) || s.power_ext == nullptr ||
+      s.power_ext->restore_power_defaults == nullptr) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const mf_backend_status_v1 st = s.power_ext->restore_power_defaults(s.instance, 0U);
+  {
+    std::lock_guard lock(s.init_mu);
+    s.hw_desc = mf_hw_desc_from_vulkan_caps(&s.caps, s.cu_count);
+  }
+  return st;
 }
 
 int mf_vk_direct_alloc(size_t bytes, void** out_host, uint64_t* out_va) {

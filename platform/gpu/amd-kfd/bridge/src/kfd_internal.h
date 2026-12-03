@@ -9,6 +9,7 @@
 #include "kfd_driver_bridge.h"
 #include "metaflux/execution/amd/kfd/core.h"
 #include "metaflux/execution/amd/kfd/lifetime.h"
+#include "metaflux/platform/amd_power.h"
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -231,6 +232,12 @@ typedef struct mf_kfd_bridge_state_t {
   uint64_t kernarg_wrap_events;
   uint64_t total_completed_dispatches;
 
+  /* Model-scoped AMD power policy & hot-updatable wait/doorbell tuning */
+  mf_amd_power_controller_t* power_ctrl;
+  uint32_t wait_active_poll;
+  uint32_t wait_spin_iters;
+  uint32_t defer_doorbell_limit;
+
   /* Deterministic test & fault-injection hooks */
   int test_resources_reclaimed;
   int inject_queue_destroy_failure;
@@ -273,6 +280,9 @@ static mf_kfd_bridge_state_t g_kfd = {
   .sync_drain_mutex = PTHREAD_MUTEX_INITIALIZER,
   .sync_cond = PTHREAD_COND_INITIALIZER,
   .symbol_cache_mutex = PTHREAD_MUTEX_INITIALIZER,
+  .wait_active_poll = 0,
+  .wait_spin_iters = 0,
+  .defer_doorbell_limit = 16,
 };
 
 /* Cross-module internal helpers */

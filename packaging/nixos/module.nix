@@ -38,6 +38,15 @@ in
       default = [ ];
       description = "Existing users added to the MetaFlux socket group.";
     };
+
+    amdPowerControl = {
+      enable = lib.mkEnableOption "udev rules and narrow privileged helper for AMD GPU power modes";
+      allowAcpiPlatformProfile = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Also grant group 'render' write access to /sys/firmware/acpi/platform_profile via systemd-tmpfiles.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -107,5 +116,28 @@ in
         SystemCallArchitectures = "native";
       };
     };
+    services.udev.extraRules = lib.mkIf cfg.amdPowerControl.enable (
+      builtins.readFile ../common/99-metaflux-amdgpu-power.rules
+    );
+
+    systemd.tmpfiles.rules = lib.mkIf (
+      cfg.amdPowerControl.enable && cfg.amdPowerControl.allowAcpiPlatformProfile
+    ) [ "z /sys/firmware/acpi/platform_profile 0664 root video -" ];
+
+    security.sudo.extraRules = lib.mkIf cfg.amdPowerControl.enable [
+      {
+        groups = [
+          "video"
+          "render"
+          cfg.group
+        ];
+        commands = [
+          {
+            command = "${cfg.package}/libexec/metaflux/metaflux-power-helper";
+            options = [ "NOPASSWD" ];
+          }
+        ];
+      }
+    ];
   };
 }

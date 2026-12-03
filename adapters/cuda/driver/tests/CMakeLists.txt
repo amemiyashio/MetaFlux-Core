@@ -173,5 +173,5 @@ set_tests_properties(
 
 
 if(TARGET metaflux_kfd_driver_repair_bridge_test)
-  target_link_libraries(metaflux_kfd_driver_repair_bridge_test PRIVATE MetaFlux::RuntimeAmd MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi)
+  target_link_libraries(metaflux_kfd_driver_repair_bridge_test PRIVATE MetaFlux::RuntimeAmd MetaFlux::ExecutionAmdKfdCore MetaFlux::BackendPluginApi MetaFlux::AmdPower)
 endif()

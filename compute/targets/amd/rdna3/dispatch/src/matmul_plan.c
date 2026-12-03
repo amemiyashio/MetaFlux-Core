@@ -1,8 +1,19 @@
 /* Thread-local scratch management, split-K heuristics, and projection plan cache. */
+#include "kfd_driver_bridge.h"
 #include "matmul_internal.h"
 #include "metaflux/compute/hw_cost_model.h"
 
 #include <stdlib.h>
+
+static mf_hw_desc_t rdna3_active_hw_desc(uint32_t cu) {
+    mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+    mf_power_policy_v1 pol;
+    pol.struct_size = (uint32_t)sizeof(pol);
+    if (mf_kfd_bridge_get_power_policy(&pol) == MF_BACKEND_SUCCESS) {
+        mf_hw_desc_apply_power_policy(&hw, &pol);
+    }
+    return hw;
+}
 
 static _Thread_local mf_matmul_tls_state g_matmul_tls;
 
@@ -38,7 +49,7 @@ bool mf_matmul_ensure_scratch(void **cpu, uint64_t *va, size_t *capacity, size_t
 uint32_t mf_matmul_choose_split_k(uint32_t n, uint32_t k) {
     const mf_rdna3_device_ops *dev = mf_rdna3_get_device_ops();
     const uint32_t cu = (dev != NULL && dev->cu_count != NULL) ? dev->cu_count() : 12U;
-    const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+    const mf_hw_desc_t hw = rdna3_active_hw_desc(cu);
     /* Each 256-thread W4 vec4 GEMV workgroup processes 256 * 4 = 1024 output columns. */
     return mf_select_gemv_split_k(&hw, 1U, n, k, MF_W_GROUP_SIZE, 1024U);
 }
@@ -164,7 +175,7 @@ const struct mf_projection_plan *mf_matmul_prepare_projection(
             plan.grid_z = plan.split;
         } else {
             const uint32_t cu = (dev != NULL && dev->cu_count != NULL) ? dev->cu_count() : 12U;
-            const mf_hw_desc_t hw = mf_hw_desc_default_rdna3(cu);
+            const mf_hw_desc_t hw = rdna3_active_hw_desc(cu);
             static const mf_gemm_tile_candidate_t kRdna3WmmaTiles[] = {
                 {16U, 128U, 32U, 1U, 0U, MF_W_GEMV_THREADS, 16384U, 8U, 0U},
                 {32U, 128U, 32U, 1U, 0U, MF_W_GEMV_THREADS, 24576U, 8U, 1U},

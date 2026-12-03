@@ -42,7 +42,7 @@ target_compile_options(
 target_link_libraries(
   metaflux_platform_vulkan_uni
   PUBLIC MetaFlux::BackendPluginApi
-  PRIVATE ${CMAKE_DL_LIBS} Threads::Threads
+  PRIVATE MetaFlux::AmdPower ${CMAKE_DL_LIBS} Threads::Threads
 )
 metaflux_configure_target(metaflux_platform_vulkan_uni CXX)
 

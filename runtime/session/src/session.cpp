@@ -203,4 +203,41 @@ LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argum
   result.diagnostic = "No prepared implementation supports this launch";
   return result;
 }
+
+mf_shared_status_v1 Session::query_power_caps(mf_power_caps_v1& out_caps) {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto st = entry.provider->query_power_caps(out_caps);
+    if (st != MF_SHARED_NOT_SUPPORTED)
+      return st;
+  }
+  return MF_SHARED_NOT_SUPPORTED;
+}
+
+mf_shared_status_v1 Session::set_power_policy(const mf_power_policy_v1& policy,
+                                              mf_power_telemetry_v1* out_telemetry) {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto st = entry.provider->set_power_policy(policy, out_telemetry);
+    if (st != MF_SHARED_NOT_SUPPORTED)
+      return st;
+  }
+  return MF_SHARED_NOT_SUPPORTED;
+}
+
+mf_shared_status_v1 Session::read_power_telemetry(mf_power_telemetry_v1& out_telemetry) {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto st = entry.provider->read_power_telemetry(out_telemetry);
+    if (st != MF_SHARED_NOT_SUPPORTED)
+      return st;
+  }
+  return MF_SHARED_NOT_SUPPORTED;
+}
+
+mf_shared_status_v1 Session::restore_power_defaults() {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto st = entry.provider->restore_power_defaults();
+    if (st != MF_SHARED_NOT_SUPPORTED)
+      return st;
+  }
+  return MF_SHARED_NOT_SUPPORTED;
+}
 } // namespace metaflux::runtime

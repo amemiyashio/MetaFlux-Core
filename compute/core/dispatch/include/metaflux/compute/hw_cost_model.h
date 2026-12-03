@@ -38,6 +38,8 @@ typedef struct mf_hw_desc_t {
   uint32_t wmma_k;                  /* Matrix instruction K (16) */
   uint32_t has_coopmat_fp16;        /* 1 if FP16 CoopMat/WMMA available */
   uint32_t batch_invariant;         /* 1 if METAFLUX_BATCH_INVARIANT=1 (locks split_k=1) */
+  uint32_t power_mode;              /* MF_POWER_MODE_* (AUTO/EFFICIENCY/PERFORMANCE/CUSTOM) */
+  uint32_t energy_weight_q8;        /* 0..255 Q8.8 energy penalty (0 = pure latency optimal) */
 } mf_hw_desc_t;
 
 typedef struct mf_gemm_tile_candidate_t {
@@ -79,6 +81,9 @@ mf_hw_desc_t mf_hw_desc_default_rdna3(uint32_t cu_count);
 /* Derive a hardware descriptor from live Vulkan-Uni device capabilities. */
 mf_hw_desc_t mf_hw_desc_from_vulkan_caps(const mf_backend_vulkan_uni_device_caps_v1 *caps,
                                          uint32_t cu_override);
+
+/* Apply an active power policy (effective sweet-spot clock + energy weight) to hw. */
+void mf_hw_desc_apply_power_policy(mf_hw_desc_t *hw, const mf_power_policy_v1 *policy);
 
 /* Evaluate one tile candidate + split_k under the integer-ns roofline model. */
 bool mf_evaluate_gemm_candidate(const mf_hw_desc_t *hw, mf_gemm_kind_t kind, uint32_t m,

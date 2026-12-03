@@ -834,6 +834,43 @@ void test_hw_cost_model() {
   assert(TilingPlanner::select_gemv_split_k(apu, 1U, 18944U, 3584U, 32U, 1024U) == 2U);
   assert(TilingPlanner::select_gemv_split_k(apu, 1U, 3584U, 3584U, 32U, 1024U) == 8U);
 
+  // Radeon 780M Hawk Point (0x1002:0x1900) exact 2600 MHz peak & energy-aware planning checks.
+  mf_backend_vulkan_uni_device_caps_v1 hp780m_caps{};
+  hp780m_caps.vendor_id = 0x1002U;
+  hp780m_caps.device_id = 0x1900U;
+  hp780m_caps.device_type = 1U; /* INTEGRATED_GPU */
+  hp780m_caps.preferred_subgroup_size = 32U;
+  hp780m_caps.capability_flags = MF_VULKAN_UNI_CAP_COOPMAT_FP16;
+  mf_hw_desc_t hp_hw = mf_hw_desc_from_vulkan_caps(&hp780m_caps, 0U);
+  assert(hp_hw.cu_count == 12U && hp_hw.clock_mhz == 2600U && hp_hw.energy_weight_q8 == 0U);
+
+  mf_power_policy_v1 eff_pol{};
+  eff_pol.struct_size = sizeof(eff_pol);
+  eff_pol.mode = MF_POWER_MODE_EFFICIENCY;
+  eff_pol.effective_clock_mhz = 1850U;
+  eff_pol.cost_model_energy_weight_q8 = 96U;
+  mf_hw_desc_t eff_hw = hp_hw;
+  mf_hw_desc_apply_power_policy(&eff_hw, &eff_pol);
+  assert(eff_hw.clock_mhz == 1850U && eff_hw.energy_weight_q8 == 96U);
+
+  // Efficiency mode must not choose MORE splits than performance mode, and must preserve BI=1.
+  const uint32_t sk_perf = TilingPlanner::select_gemv_split_k(hp_hw, 1U, 18944U, 3584U, 32U, 1024U);
+  const uint32_t sk_eff = TilingPlanner::select_gemv_split_k(eff_hw, 1U, 18944U, 3584U, 32U, 1024U);
+  assert(sk_eff <= sk_perf);
+  mf_hw_desc_t eff_bi = eff_hw;
+  eff_bi.batch_invariant = 1U;
+  assert(TilingPlanner::select_gemv_split_k(eff_bi, 1U, 3584U, 3584U, 32U, 1024U) == 1U);
+
+  // PowerSteeringCoordinator -> mf_power_policy_v1 translation check.
+  mf_power_steering_descriptor_t ps_desc{};
+  ps_desc.mode = MF_POWER_STEERING_MODE_C6_INTERRUPT_WAIT;
+  ps_desc.target_package_power_watts = 33.0f;
+  ps_desc.target_gpu_clock_mhz = 1900U;
+  const mf_power_policy_v1 translated = PowerSteeringCoordinator::to_backend_power_policy(ps_desc);
+  assert(translated.mode == MF_POWER_MODE_EFFICIENCY &&
+         translated.wait_policy == MF_POWER_WAIT_INTERRUPT_C6 &&
+         translated.spin_threshold_us == 0U && translated.target_ppt_mw == 33000U);
+
   std::cout << "[PASS] test_hw_cost_model (HWDesc Roofline Tile & Split-K Planner)\n";
 }
 

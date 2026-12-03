@@ -28,6 +28,9 @@ public:
       std::int64_t expected_value = 0,
       std::chrono::nanoseconds timeout = std::chrono::seconds(2)) noexcept;
 
+  // Hot-update wait policy (MF_POWER_WAIT_*) across KfdFence waits.
+  static void set_wait_policy(std::uint32_t wait_policy, std::uint32_t spin_us) noexcept;
+
   void set_timing_enabled(bool enabled) noexcept { timing_enabled_ = enabled; }
   void mark_dispatch_time() noexcept;
   [[nodiscard]] std::uint64_t elapsed_nanoseconds() const noexcept;

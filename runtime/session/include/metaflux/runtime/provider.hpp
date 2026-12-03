@@ -1,6 +1,7 @@
 #pragma once
 #include "metaflux/backend/buffer.h"
 #include "metaflux/backend/launch.hpp"
+#include "metaflux/backend/power.h"
 #include "metaflux/shared/device.h"
 #include <memory>
 #include <span>
@@ -102,6 +103,26 @@ public:
   }
   [[nodiscard]] virtual mf_shared_status_v1 synchronize_provider() {
     return MF_SHARED_SUCCESS;
+  }
+
+  // Optional model-scoped power/efficiency control seam (forwarded via MF_BACKEND_EXT_POWER_V1).
+  [[nodiscard]] virtual mf_shared_status_v1 query_power_caps(mf_power_caps_v1& out_caps) {
+    (void)out_caps;
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1
+  set_power_policy(const mf_power_policy_v1& policy, mf_power_telemetry_v1* out_telemetry) {
+    (void)policy;
+    (void)out_telemetry;
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1
+  read_power_telemetry(mf_power_telemetry_v1& out_telemetry) {
+    (void)out_telemetry;
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1 restore_power_defaults() {
+    return MF_SHARED_NOT_SUPPORTED;
   }
 };
 class ProviderRegistry {
