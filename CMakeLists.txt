@@ -66,6 +66,7 @@ include(MetaFluxBuildManifest)
 include(MetaFluxComponentGraph)
 
 add_subdirectory(contracts)
+add_subdirectory(os)
 
 if(
   METAFLUX_BUILD_RUNTIME_CORE

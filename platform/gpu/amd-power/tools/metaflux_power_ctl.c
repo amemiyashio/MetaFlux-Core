@@ -1,137 +1,17 @@
 #define _POSIX_C_SOURCE 200809L
 
 /*
- * metaflux-power-ctl: user-facing setup, diagnostics, and manual control CLI
- * for MetaFlux AMD GPU power modes (Option A + B).
- *
- * Subcommands:
- *   status                 Inspect detected AMD GPU, profile match, sysfs & helper readiness
- *   install [options]      One-shot interactive elevation (direct/pkexec/sudo) to install
- *                          udev rules (+ optional ACPI tmpfiles + helper sudoers/polkit policy)
- *   uninstall [options]    Remove MetaFlux-managed udev/tmpfiles/sudoers/polkit entries
- *   apply <mode> [options] Apply efficiency/performance/auto/custom policy and print telemetry
+ * metaflux-power-ctl: AMD GPU power status, mode testing, and convenience
+ * delegation to the thin Linux permission layer (os/linux/privilege).
  */
 
 #include "metaflux/platform/amd_power.h"
+#include "metaflux/os/linux/privilege.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-
-static int exec_wait(const char* exe, char* const argv[]) {
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return -errno;
-  }
-  if (pid == 0) {
-    execv(exe, argv);
-    _exit(127);
-  }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return -errno;
-    }
-  }
-  if (WIFEXITED(status)) {
-    return WEXITSTATUS(status);
-  }
-  return 1;
-}
-
-static bool has_gui_session(void) {
-  const char* disp = getenv("DISPLAY");
-  const char* way = getenv("WAYLAND_DISPLAY");
-  return (disp != NULL && disp[0] != '\0') || (way != NULL && way[0] != '\0');
-}
-
-static int run_elevated_helper(const char* method, const char* helper_path,
-                               const char* const* helper_args, size_t arg_count) {
-  char* argv_buf[24];
-  if (arg_count + 4U >= sizeof(argv_buf) / sizeof(argv_buf[0])) {
-    return 64;
-  }
-
-  const char* chosen = method;
-  if (chosen == NULL || strcmp(chosen, "auto") == 0) {
-    if (geteuid() == 0) {
-      chosen = "direct";
-    } else if (has_gui_session() && access("/usr/bin/pkexec", X_OK) == 0) {
-      chosen = "pkexec";
-    } else if (access("/usr/bin/sudo", X_OK) == 0) {
-      chosen = "sudo";
-    } else if (access("/usr/bin/pkexec", X_OK) == 0) {
-      chosen = "pkexec";
-    } else {
-      fprintf(stderr, "metaflux-power-ctl: neither root, pkexec, nor sudo is available\n");
-      return 1;
-    }
-  }
-
-  size_t k = 0U;
-  const char* exe = helper_path;
-  if (strcmp(chosen, "direct") == 0) {
-    argv_buf[k++] = (char*)helper_path;
-  } else if (strcmp(chosen, "pkexec") == 0) {
-    exe = "/usr/bin/pkexec";
-    argv_buf[k++] = (char*)"pkexec";
-    argv_buf[k++] = (char*)helper_path;
-  } else if (strcmp(chosen, "sudo") == 0) {
-    exe = "/usr/bin/sudo";
-    argv_buf[k++] = (char*)"sudo";
-    argv_buf[k++] = (char*)helper_path;
-  } else {
-    fprintf(stderr, "metaflux-power-ctl: invalid --method '%s'\n", chosen);
-    return 64;
-  }
-
-  for (size_t i = 0U; i < arg_count; ++i) {
-    argv_buf[k++] = (char*)helper_args[i];
-  }
-  argv_buf[k] = NULL;
-  return exec_wait(exe, argv_buf);
-}
-
-static bool probe_sudo_n_ready(const char* helper_path, const char* target) {
-  if (helper_path == NULL || helper_path[0] == '\0' || access("/usr/bin/sudo", X_OK) != 0) {
-    return false;
-  }
-  char* argv_cmd[] = {(char*)"sudo", (char*)"--non-interactive", (char*)helper_path, (char*)"probe",
-                      (char*)target, NULL};
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return false;
-  }
-  if (pid == 0) {
-    const int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      (void)dup2(devnull, STDOUT_FILENO);
-      (void)dup2(devnull, STDERR_FILENO);
-      if (devnull > STDERR_FILENO) {
-        close(devnull);
-      }
-    }
-    execv("/usr/bin/sudo", argv_cmd);
-    _exit(127);
-  }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return false;
-    }
-  }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
 
 static int cmd_status(void) {
   mf_amd_power_device_selector_t sel;
@@ -156,8 +36,9 @@ static int cmd_status(void) {
   tel.struct_size = (uint32_t)sizeof(tel);
   (void)mf_amd_power_read_telemetry(ctrl, &tel);
 
-  char helper_path[PATH_MAX];
-  const bool have_helper = mf_amd_power_find_helper(NULL, helper_path, sizeof(helper_path));
+  mf_os_linux_priv_status_t pst;
+  mf_os_linux_priv_probe_status(NULL, &pst);
+
   char target_tok[32];
   if (caps.drm_render_minor >= 128) {
     snprintf(target_tok, sizeof(target_tok), "renderD%d", caps.drm_render_minor);
@@ -166,7 +47,6 @@ static int cmd_status(void) {
   } else {
     snprintf(target_tok, sizeof(target_tok), "renderD128");
   }
-  const bool sudo_ready = have_helper && probe_sudo_n_ready(helper_path, target_tok);
 
   printf("MetaFlux AMD Power Status\n");
   printf("  device       : 0x%04x:0x%04x (rev 0x%02x, gfx%u, target=%s)\n", caps.vendor_id,
@@ -180,15 +60,16 @@ static int cmd_status(void) {
          (caps.capability_flags & MF_POWER_CAP_OD_SCLK_WRITE) ? "rw" : "ro",
          (caps.capability_flags & MF_POWER_CAP_PPT_CAP_WRITE) ? "rw" : "ro",
          (caps.capability_flags & MF_POWER_CAP_PLATFORM_PROFILE_WRITE) ? "rw" : "ro");
-  printf("  helper       : %s (sudo-noninteractive=%s)\n",
-         have_helper ? helper_path : "not-found", sudo_ready ? "ready" : "not-configured");
+  printf("  linux-priv   : helper=%s (sudo-noninteractive=%s)\n",
+         pst.helper_found ? pst.helper_path : "not-found",
+         pst.helper_sudo_ready ? "ready" : "not-configured");
   printf("  live-sensors : power=%.2fW sclk=%uMHz mclk=%uMHz busy=%u%% temp=%.1fC acpi=%u\n",
          (double)tel.current_power_mw / 1000.0, tel.current_sclk_mhz, tel.current_mclk_mhz,
          tel.gpu_busy_percent, (double)tel.temp_millic / 1000.0, tel.active_acpi_profile);
 
-  if ((caps.capability_flags & MF_POWER_CAP_DPM_LEVEL_WRITE) == 0ULL && !sudo_ready) {
-    printf("  hint         : run 'metaflux-power-ctl install --with-acpi' once to enable "
-           "hardware frequency/STAPM control.\n");
+  if ((caps.capability_flags & MF_POWER_CAP_DPM_LEVEL_WRITE) == 0ULL && !pst.helper_sudo_ready) {
+    printf("  hint         : run 'metaflux-priv grant --with-acpi' (or "
+           "'metaflux-power-ctl install --with-acpi') once to enable hardware frequency/STAPM control.\n");
   }
 
   mf_amd_power_destroy(ctrl);
@@ -196,14 +77,13 @@ static int cmd_status(void) {
 }
 
 static int cmd_install(int argc, char** argv) {
-  bool with_acpi = false;
-  bool with_policy = true;
+  uint32_t scope = MF_OS_PRIV_SCOPE_DEFAULT;
   const char* method = "auto";
   for (int i = 0; i < argc; ++i) {
     if (strcmp(argv[i], "--with-acpi") == 0) {
-      with_acpi = true;
+      scope |= MF_OS_PRIV_SCOPE_ACPI_TMPFILES;
     } else if (strcmp(argv[i], "--no-helper-policy") == 0) {
-      with_policy = false;
+      scope &= ~MF_OS_PRIV_SCOPE_HELPER_POLICY;
     } else if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
       method = argv[++i];
     } else {
@@ -211,34 +91,7 @@ static int cmd_install(int argc, char** argv) {
       return 64;
     }
   }
-
-  char helper_path[PATH_MAX];
-  if (!mf_amd_power_find_helper(NULL, helper_path, sizeof(helper_path))) {
-    fprintf(stderr, "metaflux-power-ctl: could not locate metaflux-power-helper binary\n");
-    return 1;
-  }
-
-  const char* udev_args[2];
-  size_t udev_argc = 0U;
-  udev_args[udev_argc++] = "install-udev";
-  if (with_acpi) {
-    udev_args[udev_argc++] = "--with-acpi-tmpfiles";
-  }
-  const int rc1 = run_elevated_helper(method, helper_path, udev_args, udev_argc);
-  if (rc1 != 0) {
-    fprintf(stderr, "metaflux-power-ctl: install-udev failed (exit %d)\n", rc1);
-    return rc1;
-  }
-
-  if (with_policy) {
-    const char* pol_args[3] = {"install-policy", "--helper-src", helper_path};
-    const int rc2 = run_elevated_helper(method, helper_path, pol_args, 3U);
-    if (rc2 != 0) {
-      fprintf(stderr, "metaflux-power-ctl: install-policy failed (exit %d)\n", rc2);
-      return rc2;
-    }
-  }
-  return 0;
+  return mf_os_linux_priv_grant_rules(NULL, scope, method);
 }
 
 static int cmd_uninstall(int argc, char** argv) {
@@ -251,13 +104,7 @@ static int cmd_uninstall(int argc, char** argv) {
       return 64;
     }
   }
-  char helper_path[PATH_MAX];
-  if (!mf_amd_power_find_helper(NULL, helper_path, sizeof(helper_path))) {
-    fprintf(stderr, "metaflux-power-ctl: could not locate metaflux-power-helper binary\n");
-    return 1;
-  }
-  const char* args[1] = {"uninstall"};
-  return run_elevated_helper(method, helper_path, args, 1U);
+  return mf_os_linux_priv_revoke_rules(NULL, method);
 }
 
 static int cmd_apply(int argc, char** argv) {

@@ -1,7 +1,6 @@
-# MetaFlux AMD GPU power-control udev rules (canonical packaging policy).
+# MetaFlux thin Linux permission layer: DRM GPU sysfs udev rules.
 # Grants group 'video' (and 'render' via ACL when available) write access to
-# AMD GPU (PCI vendor 0x1002, including Radeon 780M 0x1002:0x1900 / 0x1002:0x15bf)
-# DPM/OD/PPT sysfs nodes so runtime efficiency and performance modes execute
-# directly with zero fork/exec overhead.
+# DRM GPU sysfs nodes so unprivileged MetaFlux processes execute direct-write
+# with zero runtime fork/exec overhead.
 ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ATTRS{vendor}=="0x1002", \
   RUN+="/bin/sh -c 'for f in power_dpm_force_performance_level pp_dpm_sclk pp_dpm_mclk pp_od_clk_voltage pp_power_profile_mode; do [ -e /sys$devpath/device/$f ] && chgrp video /sys$devpath/device/$f && chmod 0664 /sys$devpath/device/$f && (command -v setfacl >/dev/null 2>&1 && setfacl -m g:render:rw /sys$devpath/device/$f || true); done; for h in /sys$devpath/device/hwmon/hwmon*/power1_cap; do [ -e $h ] && chgrp video $h && chmod 0664 $h && (command -v setfacl >/dev/null 2>&1 && setfacl -m g:render:rw $h || true); done'"

@@ -57,6 +57,7 @@ paired comparison against the integrated upper stack remains open. See the
 | [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
 | [execution](execution/README.md) | Execution model engines (`native`, `cuda`, `vulkan`) |
 | [platform](platform/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `vulkan-uni`, extensible to ARM/RISC-V/FPGA/NPU) |
+| [os](os/README.md) | Thin host OS interaction layer (`linux/privilege` sysfs permission broker & rule lifecycle; zero hardware policy) |
 | [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
 | [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
 | [services](services/README.md) | Long-lived hosts, object policy and orchestration |

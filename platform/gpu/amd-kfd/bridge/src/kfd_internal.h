@@ -295,5 +295,6 @@ static int mf_kfd_bridge_internal_sync_ticket_locked(uint64_t target);
 static int mf_kfd_bridge_internal_sync_ticket_with_timeout(uint64_t target, uint64_t requested_timeout_ns);
 static void mf_kfd_bridge_release_host_ranges(void);
 static int mf_kfd_bridge_completion_ok(int expected_present, int has_signal, hsa_signal_value_t value);
+extern void mf_kfd_bridge_publish_power_policy(const mf_power_policy_v1* policy);
 
 #endif /* METAFLUX_EXECUTION_AMD_KFD_INTERNAL_H */

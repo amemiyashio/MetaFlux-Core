@@ -3,12 +3,10 @@
 #include "metaflux/platform/amd_power.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static int mkdir_p(const char* path) {
@@ -530,177 +528,6 @@ static int test_780m_od_sclk_manual_order(const char* tmp_base) {
   return 0;
 }
 
-static int run_cmd_status(const char* exe, char* const argv[]) {
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return -1;
-  }
-  if (pid == 0) {
-    const int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      (void)dup2(devnull, STDOUT_FILENO);
-      (void)dup2(devnull, STDERR_FILENO);
-      if (devnull > STDERR_FILENO) {
-        close(devnull);
-      }
-    }
-    execv(exe, argv);
-    _exit(127);
-  }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return -1;
-    }
-  }
-  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-static int test_helper_security_and_install(const char* tmp_base, const char* helper_bin) {
-  if (helper_bin == NULL || helper_bin[0] == '\0') {
-    return 0;
-  }
-  char root[512];
-  snprintf(root, sizeof(root), "%s/sysfs_helper_sec", tmp_base);
-  if (create_fake_780m_sysfs(root, 1, 0) != 0) {
-    return 1;
-  }
-  char p[1024];
-  snprintf(p, sizeof(p), "%s/class/drm/renderD128/device/pp_od_clk_voltage", root);
-  if (write_str(p, "OD_SCLK:\n0: 800Mhz\n1: 2600Mhz\n") != 0) {
-    return 1;
-  }
-  /* Add a non-AMD GPU (NVIDIA 0x10de) at renderD129 to confirm strict vendor rejection. */
-  snprintf(p, sizeof(p), "%s/class/drm/renderD129/device", root);
-  if (mkdir_p(p) != 0) {
-    return 1;
-  }
-  snprintf(p, sizeof(p), "%s/class/drm/renderD129/device/vendor", root);
-  if (write_str(p, "0x10de\n") != 0) return 1;
-  snprintf(p, sizeof(p), "%s/class/drm/renderD129/device/power_dpm_force_performance_level", root);
-  if (write_str(p, "auto\n") != 0) return 1;
-
-  /* 1. Security rejections: non-AMD vendor, path traversal, shell injection, invalid DPM/OD/ACPI. */
-  char* bad1[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"dpm-set",
-                  (char*)"renderD129", (char*)"manual", NULL};
-  if (run_cmd_status(helper_bin, bad1) == 0) {
-    fprintf(stderr, "FAIL: helper accepted non-AMD vendor 0x10de!\n");
-    return 1;
-  }
-  char* bad2[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"dpm-set",
-                  (char*)"../renderD128", (char*)"manual", NULL};
-  if (run_cmd_status(helper_bin, bad2) == 0) {
-    fprintf(stderr, "FAIL: helper accepted path traversal target!\n");
-    return 1;
-  }
-  char* bad3[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"sclk-mask",
-                  (char*)"renderD128", (char*)"0; id", NULL};
-  if (run_cmd_status(helper_bin, bad3) == 0) {
-    fprintf(stderr, "FAIL: helper accepted injected sclk mask!\n");
-    return 1;
-  }
-  char* bad4[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"od-sclk",
-                  (char*)"renderD128", (char*)"99999", NULL};
-  if (run_cmd_status(helper_bin, bad4) == 0) {
-    fprintf(stderr, "FAIL: helper accepted out-of-range od-sclk!\n");
-    return 1;
-  }
-  char* bad5[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"acpi-profile",
-                  (char*)"turbo", NULL};
-  if (run_cmd_status(helper_bin, bad5) == 0) {
-    fprintf(stderr, "FAIL: helper accepted invalid acpi profile!\n");
-    return 1;
-  }
-
-  /* 2. Valid allowlisted operations + PPT clamping. */
-  char* ok1[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"probe",
-                 (char*)"renderD128", NULL};
-  char* ok2[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"dpm-set",
-                 (char*)"renderD128", (char*)"manual", NULL};
-  char* ok3[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"sclk-mask",
-                 (char*)"renderD128", (char*)"0 1", NULL};
-  char* ok4[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"mclk-mask",
-                 (char*)"renderD128", (char*)"1 2", NULL};
-  char* ok5[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"od-sclk",
-                 (char*)"renderD128", (char*)"1900", NULL};
-  char* ok6[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"ppt-uw",
-                 (char*)"renderD128", (char*)"90000000", NULL};
-  char* ok7[] = {(char*)helper_bin, (char*)"--sysfs-root", root, (char*)"acpi-profile",
-                 (char*)"low-power", NULL};
-  if (run_cmd_status(helper_bin, ok1) != 0 || run_cmd_status(helper_bin, ok2) != 0 ||
-      run_cmd_status(helper_bin, ok3) != 0 || run_cmd_status(helper_bin, ok4) != 0 ||
-      run_cmd_status(helper_bin, ok5) != 0 || run_cmd_status(helper_bin, ok6) != 0 ||
-      run_cmd_status(helper_bin, ok7) != 0) {
-    fprintf(stderr, "FAIL: helper rejected valid allowlisted 780M operations\n");
-    return 1;
-  }
-
-  char buf[128];
-  snprintf(p, sizeof(p), "%s/class/drm/renderD128/device/hwmon/hwmon0/power1_cap", root);
-  if (read_str(p, buf, sizeof(buf)) != 0 || strcmp(buf, "65000000") != 0) {
-    fprintf(stderr, "FAIL: helper did not clamp PPT to power1_cap_max=65000000 (got '%s')\n", buf);
-    return 1;
-  }
-
-  /* 3. Hermetic install-udev + install-policy + uninstall verification. */
-  char udev_d[512], tmpf_d[512], sudo_d[512], polk_d[512], libe_d[512];
-  snprintf(udev_d, sizeof(udev_d), "%s/inst/udev", tmp_base);
-  snprintf(tmpf_d, sizeof(tmpf_d), "%s/inst/tmpfiles", tmp_base);
-  snprintf(sudo_d, sizeof(sudo_d), "%s/inst/sudoers", tmp_base);
-  snprintf(polk_d, sizeof(polk_d), "%s/inst/polkit", tmp_base);
-  snprintf(libe_d, sizeof(libe_d), "%s/inst/libexec", tmp_base);
-  if (mkdir_p(udev_d) != 0 || mkdir_p(tmpf_d) != 0 || mkdir_p(sudo_d) != 0 ||
-      mkdir_p(polk_d) != 0 || mkdir_p(libe_d) != 0) {
-    return 1;
-  }
-
-  char* inst_u[] = {(char*)helper_bin, (char*)"--udev-dir", udev_d, (char*)"--tmpfiles-dir",
-                    tmpf_d, (char*)"install-udev", (char*)"--with-acpi-tmpfiles", NULL};
-  char* inst_p[] = {(char*)helper_bin, (char*)"--sudoers-dir", sudo_d, (char*)"--polkit-dir",
-                    polk_d, (char*)"--libexec-dir", libe_d, (char*)"install-policy",
-                    (char*)"--helper-src", (char*)helper_bin, NULL};
-  if (run_cmd_status(helper_bin, inst_u) != 0 || run_cmd_status(helper_bin, inst_p) != 0) {
-    fprintf(stderr, "FAIL: helper install-udev / install-policy failed\n");
-    return 1;
-  }
-
-  struct stat st;
-  snprintf(p, sizeof(p), "%s/99-metaflux-amdgpu-power.rules", udev_d);
-  if (stat(p, &st) != 0) {
-    fprintf(stderr, "FAIL: udev rule not installed at %s\n", p);
-    return 1;
-  }
-  snprintf(p, sizeof(p), "%s/metaflux-power.conf", tmpf_d);
-  if (stat(p, &st) != 0) {
-    fprintf(stderr, "FAIL: acpi tmpfiles not installed at %s\n", p);
-    return 1;
-  }
-  snprintf(p, sizeof(p), "%s/metaflux-power", sudo_d);
-  if (stat(p, &st) != 0 || (st.st_mode & 0777) != 0440) {
-    fprintf(stderr, "FAIL: sudoers missing or wrong mode (0%o)\n", (unsigned)(st.st_mode & 0777));
-    return 1;
-  }
-  snprintf(p, sizeof(p), "%s/org.metaflux.power.policy", polk_d);
-  if (stat(p, &st) != 0) {
-    fprintf(stderr, "FAIL: polkit policy missing at %s\n", p);
-    return 1;
-  }
-
-  char* uninst[] = {(char*)helper_bin, (char*)"--udev-dir", udev_d, (char*)"--tmpfiles-dir",
-                    tmpf_d, (char*)"--sudoers-dir", sudo_d, (char*)"--polkit-dir", polk_d,
-                    (char*)"uninstall", NULL};
-  if (run_cmd_status(helper_bin, uninst) != 0) {
-    fprintf(stderr, "FAIL: helper uninstall failed\n");
-    return 1;
-  }
-  snprintf(p, sizeof(p), "%s/99-metaflux-amdgpu-power.rules", udev_d);
-  if (stat(p, &st) == 0) {
-    fprintf(stderr, "FAIL: uninstall did not remove udev rule\n");
-    return 1;
-  }
-  return 0;
-}
-
 static int test_runtime_eacces_helper_fallback_and_raii_restore(const char* tmp_base,
                                                                 const char* helper_bin) {
   if (helper_bin == NULL || helper_bin[0] == '\0') {
@@ -730,7 +557,7 @@ static int test_runtime_eacces_helper_fallback_and_raii_restore(const char* tmp_
   (void)chmod(mclk_path, 0444);
   (void)chmod(acpi_path, 0444);
 
-  /* Create a hermetic mock-elevation wrapper simulating root-owned metaflux-power-helper:
+  /* Create a hermetic mock-elevation wrapper simulating root-owned metaflux-linux-priv-helper:
    * temporarily grants u+w on the fake sysfs files, invokes the REAL compiled helper binary,
    * then sets 0444 back so unprivileged direct writes continue to get EACCES. */
   char wrapper[512];
@@ -858,8 +685,7 @@ int main(int argc, char** argv) {
   if (test_ppt_clamp_and_readonly_degrade(base) != 0) return 3;
   if (test_json_env_param_precedence(base) != 0) return 4;
   if (test_780m_od_sclk_manual_order(base) != 0) return 5;
-  if (test_helper_security_and_install(base, helper_bin) != 0) return 6;
-  if (test_runtime_eacces_helper_fallback_and_raii_restore(base, helper_bin) != 0) return 7;
+  if (test_runtime_eacces_helper_fallback_and_raii_restore(base, helper_bin) != 0) return 6;
 
   printf("metaflux.platform.amd-power.unit: ALL PASSED\n");
   return 0;

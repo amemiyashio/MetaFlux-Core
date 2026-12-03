@@ -46,34 +46,35 @@ MetaFlux 在 `platform/vulkan-uni`（RADV）与 `platform/gpu/amd-kfd`（原生�
 | `METAFLUX_POWER_ENERGY_WEIGHT` | `0`..`255` | `hw_cost_model` 能耗权重 Q8.8 |
 | `METAFLUX_POWER_BATCH_LIMIT` | `1`..`2048` | 命令合批上限 |
 | `METAFLUX_POWER_SYSFS` | `auto` \| `off` \| `strict` | `off`=纯用户态，`auto`=降级，`strict`=只读报错 |
-| `METAFLUX_POWER_ELEVATION` | `auto`（默认） \| `off` \| `helper` \| `pkexec` \| `bootstrap` | 遇 `EACCES` 权限处理策略：`auto`/`helper` 自动回退非交互 `metaflux-power-helper`；`pkexec` 允许桌面弹窗；`bootstrap` 首次交互装 udev；`off` 仅直写 |
+| `METAFLUX_POWER_ELEVATION` | `auto`（默认） \| `off` \| `helper` \| `pkexec` \| `bootstrap` | 遇 `EACCES` 权限处理策略：`auto`/`helper` 自动回退非交互 `metaflux-linux-priv-helper`；`pkexec` 允许桌面弹窗；`bootstrap` 首次交互装 udev；`off` 仅直写 |
 | `METAFLUX_POWER_AUTO_BOOTSTRAP_UDEV` | `0`（默认） \| `1` | 显式启用运行态首次遇 `EACCES` 自动通过 `pkexec`/`sudo` 安装 udev 规则后重试直写 |
-| `METAFLUX_POWER_HELPER` | `/usr/local/libexec/metaflux-power-helper` | 指定窄白名单特权 helper 绝对路径（默认自动发现） |
+| `METAFLUX_LINUX_PRIV_HELPER` | `/usr/local/libexec/metaflux-linux-priv-helper` | 指定极薄 Linux 权限层 helper 绝对路径（默认自动发现，也兼容 `METAFLUX_POWER_HELPER`） |
 | `METAFLUX_POWER_ALLOW_PLATFORM_PROFILE` | `0`（默认） \| `1` | 显式授权操作 ACPI `platform_profile`（退出自动还原） |
 | `METAFLUX_POWER_PRESERVE_ON_EXIT` | `0`（默认） \| `1` | 退出时保留当前硬件态 |
 | `METAFLUX_POWER_DRY_RUN` | `0` \| `1` | 仅计算并记录计划动作，不写入 sysfs |
 | `METAFLUX_POWER_VERBOSE` | `0` \| `1` | 强制在 `auto` 模式下也输出功耗诊断行 |
 
-### 3.2 一键权限配置与运行态自动回退（方案 A + B）
+### 3.2 极薄 OS 权限层（`os/linux/privilege` · 方案 A + B）
 
-MetaFlux 采用 **A（打包/一键 udev + tmpfiles 零开销直写）+ B（运行态遇 `EACCES` 自动无感回退纯 C17 窄白名单 `metaflux-power-helper`）** 双轨权限体系：
+所有 Linux OS 权限与提权细节（`udev`、`tmpfiles`、`sudoers`、`polkit`、`EACCES` 回退）统一收口在位于 `platform/` 之外的独立顶层 OS 交互层 `os/linux/privilege` 中（零硬件/功耗业务语义），`platform/gpu/amd-power` 只做纯功耗策略消费：
 
 ```sh
-# 1. 查看当前 780M 识别状态、sysfs 权限与 helper 就绪度
+# 1. 查看当前 Linux 组权限、helper 与 sysfs 可写状态
+metaflux-priv status
 metaflux-power-ctl status
 
-# 2. 一次性提权安装 udev 规则 + ACPI tmpfiles + 窄白名单 sudoers/Polkit 策略
-#    （交互式环境自动选用 pkexec 或 sudo，仅确认一次，之后所有推理进程零弹窗生效）
-metaflux-power-ctl install --with-acpi
+# 2. 一次性授权安装 udev + ACPI tmpfiles + 窄白名单 sudoers/Polkit
+#    （自动选用 direct / pkexec / sudo；之后运行态直写微秒级完成，零弹窗）
+metaflux-priv grant --with-acpi
 
 # 3. 也可在交互式运行态通过 opt-in 环境变量首跑自动安装 udev 并立刻重试直写：
 METAFLUX_POWER_MODE=efficiency METAFLUX_POWER_AUTO_BOOTSTRAP_UDEV=1 llama-server ...
 
-# 4. 卸载所有 MetaFlux 托管的 udev / tmpfiles / sudoers / Polkit 规则
-metaflux-power-ctl uninstall
+# 4. 一键回收所有 MetaFlux 托管的 Linux 权限规则
+metaflux-priv revoke
 ```
 
-> **安全边界**：`metaflux-power-helper` 为纯 C17 零 shell 二进制；root 运行时禁止任何路径覆盖参数，严格校验目标必须位于 `/sys/devices/` 且 PCI `vendor == 0x1002`，并对所有 DPM 档位、SCLK/MCLK 掩码、OD 频率范围、PPT 上下限及 ACPI 固件选项白名单校验。打包产物同步提供 `packaging/common/99-metaflux-amdgpu-power.rules`、`metaflux-power.tmpfiles`、`org.metaflux.power.policy`、`metaflux-power.sudoers.example` 及 `packaging/nixos/module.nix`（`services.metaflux.amdPowerControl.enable = true;`）。
+> **安全边界**：`metaflux-linux-priv-helper` 为纯 C17 仅依赖 `libc.so.6` 的零 shell 二进制，仅暴露 4 个 Linux 权限原语（`check` / `write-sysfs` / `grant-rules` / `revoke-rules`）；root 态严禁路径覆盖参数，所有 `write-sysfs` 均按硬编码内核 sysfs 路径+值白名单校验，sudoers 经 `visudo -cf` 校验后原子落盘。打包模板统一位于 `packaging/common/99-metaflux-linux-gpu.rules`、`metaflux-linux-priv.tmpfiles`、`org.metaflux.linux-privilege.policy`、`metaflux-linux-priv.sudoers.example` 与 `packaging/nixos/module.nix`。
 
 ### 3.3 `metafluxd` 命令行示例
 

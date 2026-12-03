@@ -1,5 +1,0 @@
-# Opt-in systemd-tmpfiles entry for AMD APU ACPI platform_profile.
-# Install to /etc/tmpfiles.d/metaflux-power.conf (or via `metaflux-power-ctl install --with-acpi`)
-# so members of group 'video' can switch APU STAPM/PPT wall (low-power/balanced/performance)
-# with automatic RAII restore on process exit.
-z /sys/firmware/acpi/platform_profile 0664 root video -

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "metaflux/platform/amd_power.h"
+#include "metaflux/os/linux/privilege.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -12,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,21 +23,16 @@
 struct mf_amd_power_controller_t {
   pthread_mutex_t mutex;
   mf_amd_power_device_selector_t selector;
+  mf_os_linux_priv_ctx_t* priv;
   char sysfs_root[PATH_MAX];
   char device_dir[PATH_MAX];
   char hwmon_dir[PATH_MAX];
   char acpi_profile_path[PATH_MAX];
   char acpi_choices_path[PATH_MAX];
-  char target_token[32];
-  char helper_path[PATH_MAX];
   int has_sysfs_device;
   int has_hwmon;
   int is_synthetic_sysfs;
   int has_helper;
-  int helper_direct_exec;
-  int helper_noninteractive_failed;
-  int udev_bootstrap_attempted;
-  int udev_bootstrapped;
 
   mf_power_caps_v1 caps;
   mf_power_policy_v1 active_policy;
@@ -132,276 +127,52 @@ static int read_text_file(const char* path, char* out, size_t cap) {
   return 0;
 }
 
-static int write_text_file(const char* path, const char* text) {
-  if (path == NULL || text == NULL) {
-    return -EINVAL;
-  }
-  const int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
-  if (fd < 0) {
-    return -errno;
-  }
-  const size_t len = strlen(text);
-  size_t off = 0U;
-  while (off < len) {
-    const ssize_t n = write(fd, text + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int err = -errno;
-      close(fd);
-      return err;
-    }
-    off += (size_t)n;
-  }
-  if (close(fd) != 0) {
-    return -errno;
-  }
-  return 0;
-}
-
-static bool has_gui_session(void) {
-  const char* disp = getenv("DISPLAY");
-  const char* way = getenv("WAYLAND_DISPLAY");
-  return (disp != NULL && disp[0] != '\0') || (way != NULL && way[0] != '\0');
-}
-
 bool mf_amd_power_find_helper(const char* override_path, char* out_path, size_t cap) {
-  if (out_path == NULL || cap == 0U) {
-    return false;
-  }
-  out_path[0] = '\0';
-
-  const char* env_helper = getenv("METAFLUX_POWER_HELPER");
-  const char* fixed_candidates[] = {
-      override_path,
-      env_helper,
-      "/usr/libexec/metaflux/metaflux-power-helper",
-      "/usr/local/libexec/metaflux-power-helper",
-  };
-  for (size_t i = 0U; i < sizeof(fixed_candidates) / sizeof(fixed_candidates[0]); ++i) {
-    const char* c = fixed_candidates[i];
-    if (c != NULL && c[0] != '\0' && access(c, X_OK) == 0) {
-      snprintf(out_path, cap, "%s", c);
-      return true;
-    }
-  }
-
-  /* Check sibling next to current executable (e.g. build tree or relocatable bundle). */
-  char exe_buf[PATH_MAX];
-  const ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1U);
-  if (n > 0) {
-    exe_buf[(size_t)n] = '\0';
-    char* slash = strrchr(exe_buf, '/');
-    if (slash != NULL) {
-      *slash = '\0';
-      char sib[PATH_MAX];
-      const int w1 = snprintf(sib, sizeof(sib), "%s/metaflux-power-helper", exe_buf);
-      if (w1 > 0 && (size_t)w1 < sizeof(sib) && access(sib, X_OK) == 0) {
-        snprintf(out_path, cap, "%s", sib);
-        return true;
-      }
-      const int w2 =
-          snprintf(sib, sizeof(sib), "%s/../libexec/metaflux/metaflux-power-helper", exe_buf);
-      if (w2 > 0 && (size_t)w2 < sizeof(sib) && access(sib, X_OK) == 0) {
-        snprintf(out_path, cap, "%s", sib);
-        return true;
-      }
-    }
-  }
-  return false;
+  return mf_os_linux_priv_find_helper(override_path, out_path, cap);
 }
 
-static int exec_quiet_wait(const char* exe, char* const argv[], bool silence_stdio) {
-  if (exe == NULL || access(exe, X_OK) != 0) {
-    return -ENOENT;
+static uint32_t power_flags_to_priv_opts(uint32_t flags) {
+  uint32_t opts = 0U;
+  if ((flags & MF_POWER_FLAG_ALLOW_HELPER) != 0U) {
+    opts |= MF_OS_PRIV_OPT_ALLOW_HELPER;
   }
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return -errno;
+  if ((flags & MF_POWER_FLAG_ALLOW_PKEXEC) != 0U) {
+    opts |= MF_OS_PRIV_OPT_ALLOW_PKEXEC;
   }
-  if (pid == 0) {
-    if (silence_stdio) {
-      const int devnull = open("/dev/null", O_WRONLY);
-      if (devnull >= 0) {
-        (void)dup2(devnull, STDOUT_FILENO);
-        (void)dup2(devnull, STDERR_FILENO);
-        if (devnull > STDERR_FILENO) {
-          close(devnull);
-        }
-      }
-    }
-    execv(exe, argv);
-    _exit(127);
-  }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR) {
-      return -errno;
+  if ((flags & MF_POWER_FLAG_AUTO_BOOTSTRAP_UDEV) != 0U) {
+    opts |= MF_OS_PRIV_OPT_BOOTSTRAP_RULES;
+    if ((flags & MF_POWER_FLAG_ALLOW_PLATFORM_PROFILE) != 0U) {
+      opts |= MF_OS_PRIV_OPT_BOOTSTRAP_WITH_ACPI;
     }
   }
-  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-    return 0;
-  }
-  return -EACCES;
+  return opts;
 }
 
-static int try_bootstrap_udev_locked(struct mf_amd_power_controller_t* ctrl, uint32_t flags,
-                                     uint64_t* applied_mask) {
-  if (ctrl->udev_bootstrap_attempted || !ctrl->has_helper || ctrl->is_synthetic_sysfs) {
-    return -EACCES;
-  }
-  ctrl->udev_bootstrap_attempted = 1;
-  const bool interactive_gui = has_gui_session() && access("/usr/bin/pkexec", X_OK) == 0;
-  const bool interactive_tty = (isatty(STDIN_FILENO) == 1) && access("/usr/bin/sudo", X_OK) == 0;
-  if (!interactive_gui && !interactive_tty) {
-    return -EACCES;
-  }
-  const bool with_acpi = (flags & MF_POWER_FLAG_ALLOW_PLATFORM_PROFILE) != 0U;
-  char* argv_buf[8];
-  size_t k = 0U;
-  const char* exe = NULL;
-  if (interactive_gui) {
-    exe = "/usr/bin/pkexec";
-    argv_buf[k++] = (char*)"pkexec";
-  } else {
-    exe = "/usr/bin/sudo";
-    argv_buf[k++] = (char*)"sudo";
-  }
-  argv_buf[k++] = ctrl->helper_path;
-  argv_buf[k++] = (char*)"install-udev";
-  if (with_acpi) {
-    argv_buf[k++] = (char*)"--with-acpi-tmpfiles";
-  }
-  argv_buf[k] = NULL;
-  const int rc = exec_quiet_wait(exe, argv_buf, false);
-  if (rc == 0) {
-    ctrl->udev_bootstrapped = 1;
-    if (applied_mask != NULL) {
+static void record_priv_outcome(uint32_t priv_out, uint64_t* applied_mask,
+                                uint64_t* degraded_mask) {
+  if (applied_mask != NULL) {
+    if ((priv_out & MF_OS_PRIV_OUT_VIA_HELPER) != 0U) {
+      *applied_mask |= MF_POWER_APPLIED_VIA_HELPER;
+    }
+    if ((priv_out & MF_OS_PRIV_OUT_RULES_BOOTSTRAPPED) != 0U) {
       *applied_mask |= MF_POWER_APPLIED_UDEV_BOOTSTRAPPED;
     }
   }
-  return rc;
-}
-
-/* Invoke narrow-allowlist metaflux-power-helper for a single hardware knob action.
- * Never invokes a shell; uses sudo --non-interactive by default (and optional pkexec if enabled). */
-static int invoke_helper_action_locked(struct mf_amd_power_controller_t* ctrl,
-                                       const char* action, const char* target_or_null,
-                                       const char* value, uint32_t flags,
-                                       uint64_t* applied_mask, uint64_t* degraded_mask) {
-  if (!ctrl->has_helper || action == NULL || value == NULL) {
-    if (degraded_mask != NULL) {
-      *degraded_mask |= MF_POWER_DEGRADED_HELPER_UNAVAILABLE;
-    }
-    return -EACCES;
-  }
-
-  /* Mode 1: direct exec (setuid / root / hermetic unit-test mock helper). */
-  if (ctrl->helper_direct_exec || geteuid() == 0) {
-    char* argv_buf[8];
-    size_t k = 0U;
-    argv_buf[k++] = ctrl->helper_path;
-    if (ctrl->is_synthetic_sysfs) {
-      argv_buf[k++] = (char*)"--sysfs-root";
-      argv_buf[k++] = ctrl->sysfs_root;
-    }
-    argv_buf[k++] = (char*)action;
-    if (target_or_null != NULL && target_or_null[0] != '\0') {
-      argv_buf[k++] = (char*)target_or_null;
-    }
-    argv_buf[k++] = (char*)value;
-    argv_buf[k] = NULL;
-    const int rc = exec_quiet_wait(ctrl->helper_path, argv_buf, true);
-    if (rc == 0 && applied_mask != NULL) {
-      *applied_mask |= MF_POWER_APPLIED_VIA_HELPER;
-    }
-    return rc;
-  }
-
-  /* Mode 2: non-interactive sudo allowlist (never prompts or blocks headless servers;
-   * never invoked for synthetic test sysfs because root helper only targets real /sys). */
-  if (!ctrl->is_synthetic_sysfs && !ctrl->helper_noninteractive_failed &&
-      access("/usr/bin/sudo", X_OK) == 0) {
-    char* argv_buf[10];
-    size_t k = 0U;
-    argv_buf[k++] = (char*)"sudo";
-    argv_buf[k++] = (char*)"--non-interactive";
-    argv_buf[k++] = ctrl->helper_path;
-    argv_buf[k++] = (char*)action;
-    if (target_or_null != NULL && target_or_null[0] != '\0') {
-      argv_buf[k++] = (char*)target_or_null;
-    }
-    argv_buf[k++] = (char*)value;
-    argv_buf[k] = NULL;
-    const int rc = exec_quiet_wait("/usr/bin/sudo", argv_buf, true);
-    if (rc == 0) {
-      if (applied_mask != NULL) {
-        *applied_mask |= MF_POWER_APPLIED_VIA_HELPER;
-      }
-      return 0;
-    }
-    ctrl->helper_noninteractive_failed = 1;
-  }
-
-  /* Mode 3: opt-in interactive pkexec (only when explicitly requested via flag/env). */
-  if ((flags & MF_POWER_FLAG_ALLOW_PKEXEC) != 0U && has_gui_session() &&
-      access("/usr/bin/pkexec", X_OK) == 0) {
-    char* argv_buf[8];
-    size_t k = 0U;
-    argv_buf[k++] = (char*)"pkexec";
-    argv_buf[k++] = ctrl->helper_path;
-    argv_buf[k++] = (char*)action;
-    if (target_or_null != NULL && target_or_null[0] != '\0') {
-      argv_buf[k++] = (char*)target_or_null;
-    }
-    argv_buf[k++] = (char*)value;
-    argv_buf[k] = NULL;
-    const int rc = exec_quiet_wait("/usr/bin/pkexec", argv_buf, false);
-    if (rc == 0) {
-      if (applied_mask != NULL) {
-        *applied_mask |= MF_POWER_APPLIED_VIA_HELPER;
-      }
-      return 0;
-    }
-  }
-
-  if (degraded_mask != NULL) {
+  if (degraded_mask != NULL && (priv_out & MF_OS_PRIV_OUT_HELPER_UNAVAILABLE) != 0U) {
     *degraded_mask |= MF_POWER_DEGRADED_HELPER_UNAVAILABLE;
   }
-  return -EACCES;
 }
 
-/* Unified hardware sysfs writer:
- *   1) Direct POSIX write (fast zero-overhead path when udev rules or root apply)
- *   2) On EACCES/EPERM, optional one-shot udev bootstrap (if explicitly opted in) + retry
- *   3) Automatic non-interactive metaflux-power-helper fallback (if MF_POWER_FLAG_ALLOW_HELPER) */
+/* Delegate all Linux sysfs permissions & EACCES helper fallback to os/linux/privilege. */
 static int write_knob_locked(struct mf_amd_power_controller_t* ctrl, const char* sysfs_path,
                              const char* value, const char* helper_action, bool include_target,
                              uint32_t flags, uint64_t* applied_mask, uint64_t* degraded_mask) {
-  int rc = write_text_file(sysfs_path, value);
-  if (rc == 0) {
-    return 0;
-  }
-  if (rc != -EACCES && rc != -EPERM) {
-    return rc;
-  }
-  if ((flags & MF_POWER_FLAG_AUTO_BOOTSTRAP_UDEV) != 0U) {
-    if (try_bootstrap_udev_locked(ctrl, flags, applied_mask) == 0) {
-      rc = write_text_file(sysfs_path, value);
-      if (rc == 0) {
-        return 0;
-      }
-    }
-  }
-  if ((flags & MF_POWER_FLAG_ALLOW_HELPER) != 0U && helper_action != NULL) {
-    const char* target = include_target ? ctrl->target_token : NULL;
-    if (include_target && (target == NULL || target[0] == '\0')) {
-      return rc;
-    }
-    return invoke_helper_action_locked(ctrl, helper_action, target, value, flags, applied_mask,
-                                       degraded_mask);
-  }
+  (void)helper_action;
+  (void)include_target;
+  uint32_t priv_out = 0U;
+  const int rc = mf_os_linux_priv_write_sysfs(ctrl->priv, sysfs_path, value,
+                                              power_flags_to_priv_opts(flags), &priv_out);
+  record_priv_outcome(priv_out, applied_mask, degraded_mask);
   return rc;
 }
 
@@ -416,27 +187,10 @@ static int write_od_sclk_locked(struct mf_amd_power_controller_t* ctrl, const ch
     snprintf(cmd, sizeof(cmd), "s 1 %s", mhz_or_reset);
     first_write = cmd;
   }
-  int rc = write_text_file(od_path, first_write);
-  if (rc == 0) {
-    rc = write_text_file(od_path, "c");
-    if (rc == 0) {
-      return 0;
-    }
-  }
-  if (rc != -EACCES && rc != -EPERM) {
-    return rc;
-  }
-  if ((flags & MF_POWER_FLAG_AUTO_BOOTSTRAP_UDEV) != 0U) {
-    if (try_bootstrap_udev_locked(ctrl, flags, applied_mask) == 0) {
-      if (write_text_file(od_path, first_write) == 0 && write_text_file(od_path, "c") == 0) {
-        return 0;
-      }
-    }
-  }
-  if ((flags & MF_POWER_FLAG_ALLOW_HELPER) != 0U && ctrl->target_token[0] != '\0') {
-    return invoke_helper_action_locked(ctrl, "od-sclk", ctrl->target_token, mhz_or_reset, flags,
-                                       applied_mask, degraded_mask);
-  }
+  uint32_t priv_out = 0U;
+  const int rc = mf_os_linux_priv_write_sysfs_pair(ctrl->priv, od_path, first_write, "c",
+                                                   power_flags_to_priv_opts(flags), &priv_out);
+  record_priv_outcome(priv_out, applied_mask, degraded_mask);
   return rc;
 }
 
@@ -836,16 +590,6 @@ static void discover_sysfs_device(struct mf_amd_power_controller_t* ctrl) {
 
   if (ctrl->has_sysfs_device) {
     ctrl->has_hwmon = find_hwmon_dir(ctrl->device_dir, ctrl->hwmon_dir, sizeof(ctrl->hwmon_dir));
-    if (ctrl->caps.drm_render_minor >= 128) {
-      snprintf(ctrl->target_token, sizeof(ctrl->target_token), "renderD%d",
-               ctrl->caps.drm_render_minor);
-    } else if (ctrl->selector.has_pci_bdf) {
-      snprintf(ctrl->target_token, sizeof(ctrl->target_token), "%04x:%02x:%02x.%x",
-               ctrl->selector.pci_domain, ctrl->selector.pci_bus, ctrl->selector.pci_device,
-               ctrl->selector.pci_function);
-    } else if (ctrl->caps.drm_card_index >= 0) {
-      snprintf(ctrl->target_token, sizeof(ctrl->target_token), "card%d", ctrl->caps.drm_card_index);
-    }
   }
 }
 
@@ -1178,12 +922,18 @@ mf_amd_power_controller_t* mf_amd_power_create(const mf_amd_power_device_selecto
              "%s/firmware/acpi/platform_profile_choices", ctrl->sysfs_root);
   }
 
-  ctrl->helper_direct_exec = ctrl->selector.helper_direct_exec ? 1 : 0;
-  if (!ctrl->is_synthetic_sysfs ||
-      (ctrl->selector.helper_path != NULL && ctrl->selector.helper_path[0] != '\0')) {
-    if (mf_amd_power_find_helper(ctrl->selector.helper_path, ctrl->helper_path,
-                                 sizeof(ctrl->helper_path))) {
-      ctrl->has_helper = 1;
+  mf_os_linux_priv_config_t pcfg;
+  memset(&pcfg, 0, sizeof(pcfg));
+  pcfg.sysfs_root = ctrl->sysfs_root;
+  pcfg.helper_path = ctrl->selector.helper_path;
+  pcfg.direct_exec = ctrl->selector.helper_direct_exec;
+  ctrl->priv = mf_os_linux_priv_create(&pcfg);
+  if (ctrl->priv != NULL) {
+    char htmp[PATH_MAX];
+    if (!ctrl->is_synthetic_sysfs ||
+        (ctrl->selector.helper_path != NULL && ctrl->selector.helper_path[0] != '\0')) {
+      ctrl->has_helper =
+          mf_os_linux_priv_find_helper(ctrl->selector.helper_path, htmp, sizeof(htmp)) ? 1 : 0;
     }
   }
 
@@ -1272,6 +1022,7 @@ void mf_amd_power_destroy(mf_amd_power_controller_t* ctrl) {
   }
   pthread_mutex_unlock(&ctrl->mutex);
   pthread_mutex_destroy(&ctrl->mutex);
+  mf_os_linux_priv_destroy(ctrl->priv);
   free(ctrl);
 }
 

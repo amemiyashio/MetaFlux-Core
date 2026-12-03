@@ -1,0 +1,10 @@
+# Narrow passwordless sudoers template for MetaFlux thin Linux permission layer.
+# Install as /etc/sudoers.d/metaflux-linux-priv (mode 0440, validated via `visudo -cf`)
+# or run `metaflux-priv grant`.
+#
+# Grants %video, %render, and %metaflux permission to execute ONLY the fixed
+# root-owned libc-only metaflux-linux-priv-helper (zero shell execution, strict
+# Linux sysfs path+value allowlist).
+%video ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-linux-priv-helper, /usr/local/libexec/metaflux-linux-priv-helper
+%render ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-linux-priv-helper, /usr/local/libexec/metaflux-linux-priv-helper
+%metaflux ALL=(root) NOPASSWD: /usr/libexec/metaflux/metaflux-linux-priv-helper, /usr/local/libexec/metaflux-linux-priv-helper

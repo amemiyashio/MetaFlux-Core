@@ -44,7 +44,7 @@ in
       allowAcpiPlatformProfile = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Also grant group 'render' write access to /sys/firmware/acpi/platform_profile via systemd-tmpfiles.";
+        description = "Also grant group 'video' write access to /sys/firmware/acpi/platform_profile via systemd-tmpfiles.";
       };
     };
   };
@@ -117,7 +117,7 @@ in
       };
     };
     services.udev.extraRules = lib.mkIf cfg.amdPowerControl.enable (
-      builtins.readFile ../common/99-metaflux-amdgpu-power.rules
+      builtins.readFile ../common/99-metaflux-linux-gpu.rules
     );
 
     systemd.tmpfiles.rules = lib.mkIf (
@@ -133,7 +133,7 @@ in
         ];
         commands = [
           {
-            command = "${cfg.package}/libexec/metaflux/metaflux-power-helper";
+            command = "${cfg.package}/libexec/metaflux/metaflux-linux-priv-helper";
             options = [ "NOPASSWD" ];
           }
         ];

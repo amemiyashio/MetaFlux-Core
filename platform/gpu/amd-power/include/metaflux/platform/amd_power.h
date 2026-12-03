@@ -38,7 +38,7 @@ typedef struct mf_amd_power_device_selector_t {
   uint32_t is_kfd_backend; /* 1 for AMD KFD native/bridge, 0 for Vulkan-Uni */
   const char* sysfs_root;  /* NULL => "/sys"; injectable for hermetic tests */
   const char* acpi_profile_path; /* NULL => "<sysfs_root>/firmware/acpi/platform_profile" */
-  const char* helper_path; /* NULL => auto-discover metaflux-power-helper; injectable for tests */
+  const char* helper_path; /* NULL => auto-discover metaflux-linux-priv-helper; injectable for tests */
   uint32_t helper_direct_exec; /* 1 => exec helper_path directly without sudo/pkexec (tests/setuid) */
 } mf_amd_power_device_selector_t;
 
@@ -95,9 +95,8 @@ mf_backend_status_v1 mf_amd_power_resolve_from_environment(const mf_power_caps_v
 void mf_amd_power_format_summary(const mf_power_caps_v1* caps, const mf_power_telemetry_v1* tel,
                                  char* out_buf, size_t buf_size);
 
-/* Locate the narrow-allowlist privileged helper (metaflux-power-helper) on this host.
- * Checks override_path -> METAFLUX_POWER_HELPER -> standard libexec install locations ->
- * sibling executable next to the running binary. Returns true if an executable was found. */
+/* Locate the narrow-allowlist Linux privilege helper (metaflux-linux-priv-helper) on this host.
+ * Delegates to mf_os_linux_priv_find_helper(). Returns true if an executable was found. */
 bool mf_amd_power_find_helper(const char* override_path, char* out_path, size_t cap);
 
 /* Stateful per-device controller with non-thrashing sysfs actuation and RAII restore. */

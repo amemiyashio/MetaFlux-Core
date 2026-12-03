@@ -1,0 +1,3 @@
+# MetaFlux thin Linux permission layer: opt-in ACPI platform_profile tmpfiles rule.
+# Install to /etc/tmpfiles.d/metaflux-linux-priv.conf (or run `metaflux-priv grant --with-acpi`).
+z /sys/firmware/acpi/platform_profile 0664 root video -

@@ -5,14 +5,14 @@
 <policyconfig>
   <vendor>MetaFlux</vendor>
   <vendor_url>https://github.com/MetaFlux-Core</vendor_url>
-  <action id="org.metaflux.power.helper">
-    <description>Apply MetaFlux AMD GPU power mode</description>
-    <message>Authentication is required to configure AMD GPU power settings</message>
+  <action id="org.metaflux.linux-privilege.helper">
+    <description>MetaFlux Linux hardware permission helper</description>
+    <message>Authentication is required to update Linux hardware permission or sysfs controls</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/metaflux/metaflux-power-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/metaflux/metaflux-linux-priv-helper</annotate>
   </action>
 </policyconfig>

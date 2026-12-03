@@ -258,6 +258,7 @@ static void bridge_apply_runtime_wait_hints(const mf_power_policy_v1* pol) {
   __atomic_store_n(&g_kfd.wait_active_poll, active_poll, __ATOMIC_RELEASE);
   __atomic_store_n(&g_kfd.wait_spin_iters, spin_iters, __ATOMIC_RELEASE);
   __atomic_store_n(&g_kfd.defer_doorbell_limit, defer_lim, __ATOMIC_RELEASE);
+  mf_kfd_bridge_publish_power_policy(pol);
 }
 
 static void bridge_init_power_controller_locked(uint32_t cu_count) {
@@ -265,6 +266,7 @@ static void bridge_init_power_controller_locked(uint32_t cu_count) {
     mf_amd_power_destroy(g_kfd.power_ctrl);
     g_kfd.power_ctrl = NULL;
   }
+  mf_kfd_bridge_publish_power_policy(NULL);
   mf_amd_power_device_selector_t sel;
   memset(&sel, 0, sizeof(sel));
   sel.vendor_id = MF_AMD_PCI_VENDOR_ID;
@@ -822,6 +824,7 @@ static int mf_kfd_bridge_internal_shutdown_locked(void) {
     mf_amd_power_destroy(g_kfd.power_ctrl);
     g_kfd.power_ctrl = NULL;
   }
+  mf_kfd_bridge_publish_power_policy(NULL);
   __atomic_store_n(&g_kfd.wait_active_poll, 0U, __ATOMIC_RELEASE);
   __atomic_store_n(&g_kfd.wait_spin_iters, 0U, __ATOMIC_RELEASE);
   __atomic_store_n(&g_kfd.defer_doorbell_limit, 16U, __ATOMIC_RELEASE);
@@ -848,17 +851,6 @@ mf_backend_status_v1 mf_kfd_bridge_query_power_caps(mf_power_caps_v1* out_caps) 
     return MF_BACKEND_UNSUPPORTED;
   }
   const mf_backend_status_v1 st = mf_amd_power_query_caps(g_kfd.power_ctrl, out_caps);
-  pthread_mutex_unlock(&g_kfd.lifecycle_mutex);
-  return st;
-}
-
-mf_backend_status_v1 mf_kfd_bridge_get_power_policy(mf_power_policy_v1* out_policy) {
-  pthread_mutex_lock(&g_kfd.lifecycle_mutex);
-  if (g_kfd.power_ctrl == NULL) {
-    pthread_mutex_unlock(&g_kfd.lifecycle_mutex);
-    return MF_BACKEND_UNSUPPORTED;
-  }
-  const mf_backend_status_v1 st = mf_amd_power_get_policy(g_kfd.power_ctrl, out_policy);
   pthread_mutex_unlock(&g_kfd.lifecycle_mutex);
   return st;
 }

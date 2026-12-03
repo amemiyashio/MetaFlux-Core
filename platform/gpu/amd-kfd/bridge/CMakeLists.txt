@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 find_path(HSA_HEADER_DIR NAMES hsa/hsa.h PATHS "$ENV{ROCM_PATH}/include" /opt/rocm/include REQUIRED)
-add_library(metaflux_execution_amd_kfd_bridge STATIC src/bridge.c src/backend_api.c)
+add_library(metaflux_execution_amd_kfd_bridge STATIC src/bridge.c src/backend_api.c src/power_policy_state.c)
 add_library(MetaFlux::ExecutionAmdKfdBridge ALIAS metaflux_execution_amd_kfd_bridge)
 target_include_directories(metaflux_execution_amd_kfd_bridge
   PUBLIC
