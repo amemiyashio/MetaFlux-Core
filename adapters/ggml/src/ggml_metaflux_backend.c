@@ -639,7 +639,7 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     uint32_t attn_mask_st[MF_VK_GRAPH_MAX_ATTN];
     uint32_t sig_n_attn = 0U;
 
-    if (mf_vk_graph_capture_enabled() && !metaflux_kvtier_sparse_exec_enabled() &&
+    if (mf_vk_graph_capture_enabled() &&
         last_exec > 0 && mf_gpu_compute_enabled() &&
         mf_vk_graph_capture_supported()) {
         const uint64_t cur_gen = mf_vk_direct_generation();

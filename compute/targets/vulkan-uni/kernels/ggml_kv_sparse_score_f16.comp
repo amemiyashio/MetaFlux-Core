@@ -1,0 +1,161 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// GPU-Resident DeepSelect Landmark Builder & Page Scorer (D=128, F16 KV, 64-tok pages):
+//   Grid: (max_pages, 1, 1), local_size_x = 128 (4 x Wave32).
+//   - Self-maintaining lock-free per-page f16 landmark cache (64 KiB/layer at 16K).
+//   - GQA subspace-isolated 128-dim projection (no cross-KV-head interference).
+//   - Automatically detects slot restores / tenant switches via first-key fingerprint.
+//   - Forces leading sink_pages and trailing recent_pages to +BIG_FINITE so a single
+//     deep_select_topk_f32 pass selects [sinks + top_k_cold + recent] in ascending order.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32In {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t q_addr;
+  uint64_t k_addr;
+  uint64_t ranges_addr;
+  uint64_t step_params_addr;
+  uint64_t landmarks_addr; // [max_pages * 128] f16
+  uint64_t meta_fp_addr;   // [max_pages] uint32_t per-page validity fingerprint
+  uint64_t scores_addr;    // [max_pages] f32 output scores
+  uint n_kv;
+  uint n_head;
+  uint n_head_kv;
+  uint q_st_h;
+  uint kv_st_k;
+  uint kv_st_g;
+  uint max_pages;
+  uint sink_pages;
+  uint recent_pages;
+  uint flags; // bit0: has_mask
+} pc;
+
+shared float s_sg_sums[8];
+
+void main() {
+  const uint p = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  if (p >= pc.max_pages) {
+    return;
+  }
+
+  uint eff_n_kv = pc.n_kv;
+  if (pc.step_params_addr != 0ul) {
+    eff_n_kv = StepParamsIn(pc.step_params_addr).n_kv;
+  }
+  uint valid_tokens = eff_n_kv;
+  if ((pc.flags & 1u) != 0u && pc.ranges_addr != 0ul) {
+    const uvec2 rng = Uvec2In(pc.ranges_addr).data[0];
+    valid_tokens = min(eff_n_kv, rng.y * 16u);
+  }
+  const uint valid_pages = (valid_tokens + 63u) >> 6u;
+  if (p >= valid_pages) {
+    if (tid == 0u) {
+      F32Out(pc.scores_addr).data[p] = -3.402823466e+38;
+    }
+    return;
+  }
+
+  const uint k0_fp = U32In(pc.k_addr).data[0] ^ U32In(pc.k_addr).data[7];
+  const uint cur_tok_cnt = min(64u, valid_tokens - p * 64u);
+  const uint expected_fp = (k0_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
+  const uint cached_fp = U32Buf(pc.meta_fp_addr).data[p];
+
+  const uint heads_used = min(pc.n_head_kv, 128u);
+  const uint slice = 128u / heads_used;
+  const uint stride = (slice > 0u && 128u >= slice) ? (128u / slice) : 1u;
+  const uint g = tid / slice;
+  const uint j = tid - g * slice;
+  const uint c = min(j * stride, 127u);
+  const bool active_dim = (g < heads_used);
+
+  float lm_val = 0.0;
+  if (cached_fp != expected_fp) {
+    if (active_dim) {
+      const uint64_t k_head_base = pc.k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * 2ul;
+      const uint64_t row_bytes = uint64_t(pc.kv_st_k) * 2ul;
+      float acc = 0.0;
+      const uint t_base = p * 64u;
+      for (uint t = 0u; t < cur_tok_cnt; ++t) {
+        const uint h16 = uint(U16In(k_head_base + uint64_t(t_base + t) * row_bytes).data[c]);
+        acc += unpackHalf2x16(h16).x;
+      }
+      lm_val = acc / float(cur_tok_cnt);
+    }
+    U16Buf(pc.landmarks_addr).data[p * 128u + tid] =
+        uint16_t(packHalf2x16(vec2(lm_val, 0.0)) & 0xFFFFu);
+    barrier();
+    if (tid == 0u) {
+      U32Buf(pc.meta_fp_addr).data[p] = expected_fp;
+    }
+  } else {
+    if (active_dim) {
+      lm_val = unpackHalf2x16(uint(U16Buf(pc.landmarks_addr).data[p * 128u + tid])).x;
+    }
+  }
+
+  // Always retain attention sinks and recent sliding window.
+  if (p < pc.sink_pages || (p + pc.recent_pages) >= valid_pages) {
+    if (tid == 0u) {
+      F32Out(pc.scores_addr).data[p] = 3.402823e+30;
+    }
+    return;
+  }
+
+  float prod = 0.0;
+  if (active_dim) {
+    const uint group = pc.n_head / pc.n_head_kv;
+    float q_sum = 0.0;
+    for (uint r = 0u; r < group; ++r) {
+      const uint h = g * group + r;
+      q_sum += F32In(pc.q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[c];
+    }
+    prod = (q_sum / float(group)) * lm_val;
+  }
+
+  const float sg_sum = subgroupAdd(prod);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_sg_sums[gl_SubgroupID] = sg_sum;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float total = 0.0;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+      total += s_sg_sums[sg];
+    }
+    F32Out(pc.scores_addr).data[p] = total;
+  }
+}

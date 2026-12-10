@@ -75,12 +75,13 @@ Four isolated tenants (`7,594 + 9,033 + 8,066 + 16,234 = 40,927` tokens = **`2,2
 
 ### 3. In-Process `ggml` DeepSelect Sparse KV Execution A/B (16K Middle-Needle, `Qwen2.5-7B-Instruct-Q4_K_M`)
 
-Exercising `adapters/ggml/src/ggml_metaflux_kvtier.c` (`METAFLUX_NVME_SPARSE_EXEC=1`, `METAFLUX_NVME_SPARSE_TOPK=24`, GQA subspace-preserving `128`-dim landmarks, `64`-token pages, `ImportedHost` GPU BDA compact staging) with a secret passkey (`MF-NEEDLE-DEEPSELECT-16K`) planted in the **middle (~token 8,000)** of a `16,248`-token prompt (outside both sinks and recent window):
+Exercising the **100% GPU-resident 4-stage DeepSelect pipeline** (`ggml_kv_sparse_score_f16.comp` → `deep_select_topk_f32.comp` → `ggml_flash_attn_gqa128_sparse.comp` → `ggml_flash_attn_gqa128_combine.comp`, `METAFLUX_NVME_SPARSE_EXEC=1`, `METAFLUX_NVME_SPARSE_TOPK=24`, GQA subspace-isolated `128`-dim `f16` GPU landmark cache, zero CPU-GPU flushes, zero CPU gather, full Vulkan UniGraph replay) with a secret passkey (`MF-NEEDLE-DEEPSELECT-16K`) planted in the **middle (~token 8,000)** of a `16,248`-token prompt (outside both sinks and recent window):
 
-| Mode | Avg Attended Tokens / Layer | KV Reduction | Middle-Needle Retrieval | 64-tok Decode Speed | Notes |
-|---|---:|---:|---|---:|---|
-| Dense Baseline (`METAFLUX_NVME_SPARSE_EXEC=0`) | `16,303` | `1.0x` | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `16.91 tok/s` | Single replayed UniGraph (`0` mid-token flushes) |
-| DeepSelect Sparse (`METAFLUX_NVME_SPARSE_EXEC=1`) | **`2,017`** (`1,764` dispatches, `28` layers) | **`8.1x`** | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `8.59 tok/s` | CPU-side router adds 28 `mf_queue_flush()` stalls + `112 MiB/tok` CPU gather |
+| Mode | Avg Attended Tokens / Layer | KV Reduction | Middle-Needle Retrieval | 64-tok Decode Speed | Speedup vs Dense |
+|---|---:|---:|---|---:|---:|
+| CPU-Side DeepSelect Sparse (v4a, 28 flushes + CPU gather) | `2,017` | `8.1x` | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `8.59 tok/s` (`7,330.3 ms`) | `0.51x` |
+| Dense 16K Baseline (`METAFLUX_NVME_SPARSE_EXEC=0`, UniGraph) | `16,384` | `1.0x` | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `16.88 tok/s` (`3,731.4 ms`) | `1.00x` |
+| **GPU-Resident 4-Stage DeepSelect Sparse (v4b, UniGraph)** | **`2,048`** (`1,764` dispatches, `28` layers) | **`8.0x`** | **`MF-NEEDLE-DEEPSELECT-16K` (PASS)** | **`19.39 tok/s` (`3,248.7 ms`)** | **`+14.9%` (`2.26x` vs CPU-Sparse)** |
 
-- **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-integrated`)**: `16,384 -> 2,048` tokens (`8.0x`), planted page-100 needle `worst_needle_err = 0.001006` (`PASS`).
-- **Architectural takeaway**: GQA subspace-preserving DeepSelect achieves lossless middle-needle recall at `8.1x` KV compression on real 7B inference. For in-RAM `<= 16K` contexts, Dense UniGraph remains the default (`METAFLUX_NVME_SPARSE_EXEC=0`); the clear next step to unlock both `> 20 tok/s` sparse decode speed AND `64K–256K` NVMe-paged contexts is moving landmark scoring + indirect page-table FlashAttention directly onto GPU shaders (eliminating the 28 CPU-GPU flushes and CPU gather copy).
+- **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-integrated`)**: `16,384 -> 2,048` tokens (`8.0x`), planted page-100 needle `worst_needle_err = 0.001006` (`PASS`), `59` validated MFSPV2 SPIR-V kernels.
+- **Bandwidth analysis**: On Radeon 780M UMA (`4.4 GiB` Q4_K_M weights ≈ `44 ms/tok` floor), 16K Dense pays `+15.2 ms/tok` for `939 MiB/tok` KV reads; GPU-resident DeepSelect cuts attended KV `8.0x` (`117 MiB/tok`) inside the same replayed UniGraph (`~51.5 ms/tok`, `19.39 tok/s`) with lossless middle-needle recall and near-constant decode speed scaling to 32K–64K.

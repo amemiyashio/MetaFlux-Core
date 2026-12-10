@@ -1,0 +1,370 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// Indirect Page-Table Sparse Split-KV FlashDecoding GQA-128 Stage 1 (D=128, F16 KV):
+//   Grid: (n_head_kv * ceil(group/8), 1, num_splits).
+//   Reads selected 64-token page IDs directly from selected_pages_addr (emitted by
+//   deep_select_topk_f32.comp in ascending order) and attends ONLY those pages directly
+//   from the live K/V/Mask buffers (0 CPU gather, 0 CPU-GPU flushes, UniGraph replayable).
+//   Writes partial (acc[128], m_val, l_val) records into out_addr for ggml_flash_attn_gqa128_combine.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatOut {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In {
+  uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;             // Partial split scratch: [1, n_head, num_splits, 132] f32
+  uint64_t q_addr;
+  uint64_t k_addr;
+  uint64_t v_addr;
+  uint64_t mask_addr;
+  uint64_t ranges_addr;
+  uint64_t step_params_addr;
+  uint64_t selected_pages_addr;  // int32_t[num_selected_pages] ascending page IDs
+  uint n_kv;
+  uint n_head;
+  uint n_head_kv;
+  uint n_q;
+  float scale;
+  uint q_st_t;
+  uint q_st_h;
+  uint kv_st_k;
+  uint kv_st_g;
+  uint mask_st_t;
+  uint out_st_h;
+  uint out_st_t;
+  uint mask_pass; // low 16 bits: flags (bit0: has_mask), high 16 bits: num_selected_pages
+} pc;
+
+const uint KV_STAGE = 16u * 32u;
+shared uvec2 smemK[2u * KV_STAGE];
+shared uvec2 smemV[2u * KV_STAGE];
+shared uint smemKv[3u * 16u];
+shared float smemMv[3u * 16u];
+shared uint smemCnt[3u];
+
+const float kLog2E = 1.4426950408889634;
+const float kSkipScaleThreshLog2 = 6.0;
+
+void advance_sparse_tile(uint64_t sel_addr, uint p_end, uint t_end, inout uint p_idx,
+                         inout uint sub_tile) {
+  ++sub_tile;
+  if (sub_tile >= 4u) {
+    sub_tile = 0u;
+    ++p_idx;
+  }
+  while (p_idx < p_end) {
+    const int pid = I32In(sel_addr).data[p_idx];
+    if (pid >= 0 && (uint(pid) * 4u + sub_tile) < t_end) {
+      return;
+    }
+    sub_tile = 0u;
+    ++p_idx;
+  }
+}
+
+void collect_batch16_sparse(uint slot, uint64_t sel_addr, uint p_end, uint64_t mask_row_addr,
+                            uint t_end, uint n_kv, bool has_mask, uint lane, inout uint p_idx,
+                            inout uint sub_tile, inout uint cur_tile_id, inout uint rem_bits,
+                            inout float rem_mv) {
+  uint cnt = 0u;
+  const uint s_off = slot * 16u;
+  U16In M16 = U16In(mask_row_addr);
+
+  while (cnt < 16u) {
+    while (rem_bits == 0u) {
+      if (p_idx >= p_end) {
+        break;
+      }
+      const int pid = I32In(sel_addr).data[p_idx];
+      if (pid < 0) {
+        sub_tile = 0u;
+        ++p_idx;
+        continue;
+      }
+      const uint tile = uint(pid) * 4u + sub_tile;
+      if (tile >= t_end) {
+        sub_tile = 0u;
+        ++p_idx;
+        continue;
+      }
+      const uint kv = (tile << 4u) + lane;
+      bool ok = (lane < 16u && kv < n_kv);
+      float mv = ok ? 0.0 : -3.402823466e+38;
+      if (has_mask && ok) {
+        const uint mb = uint(M16.data[kv]);
+        ok = (mb != 0xFC00u);
+        mv = ok ? unpackHalf2x16(mb).x : -3.402823466e+38;
+      }
+      const uint bits = subgroupBallot(ok).x;
+      if (bits != 0u) {
+        cur_tile_id = tile;
+        rem_bits = bits;
+        rem_mv = mv;
+        break;
+      }
+      advance_sparse_tile(sel_addr, p_end, t_end, p_idx, sub_tile);
+    }
+
+    if (rem_bits == 0u) {
+      break;
+    }
+
+    const uint n_act = uint(bitCount(rem_bits));
+    const uint take = min(16u - cnt, n_act);
+    const bool my_act = ((rem_bits >> lane) & 1u) != 0u;
+    const uint pos = uint(bitCount(rem_bits & ((1u << lane) - 1u)));
+    if (my_act && pos < take) {
+      smemKv[s_off + cnt + pos] = (cur_tile_id << 4u) + lane;
+      smemMv[s_off + cnt + pos] = rem_mv;
+    }
+    cnt += take;
+    if (take == n_act) {
+      rem_bits = 0u;
+      advance_sparse_tile(sel_addr, p_end, t_end, p_idx, sub_tile);
+    } else {
+      rem_bits = subgroupBallot(my_act && pos >= take).x;
+    }
+  }
+  if (lane == 0u) {
+    smemCnt[slot] = cnt;
+  }
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint wave = gl_SubgroupID;          // 0..7
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+
+  const uint token = gl_WorkGroupID.y;
+  const uint split_id = gl_WorkGroupID.z;
+  const uint num_splits = gl_NumWorkGroups.z;
+  if (token >= pc.n_q || split_id >= num_splits) {
+    return;
+  }
+  const uint group = pc.n_head / pc.n_head_kv;
+  const uint q_chunks = (group + 7u) >> 3u;
+  const uint kv_head = gl_WorkGroupID.x / q_chunks;
+  const uint chunk_idx = gl_WorkGroupID.x - kv_head * q_chunks;
+  if (kv_head >= pc.n_head_kv) {
+    return;
+  }
+  const uint head_in_group = chunk_idx * 8u + wave;
+  const bool active_wave = (head_in_group < group);
+  const uint head = kv_head * group + head_in_group;
+
+  vec4 qv = vec4(0.0);
+  if (active_wave) {
+    const uint64_t q_row = pc.q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
+                                        uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
+    qv = Vec4In(q_row).data[lane];
+  }
+
+  const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const uint num_sel_pages = pc.mask_pass >> 16u;
+
+  uint eff_n_kv = pc.n_kv;
+  uint eff_mask_st_t = pc.mask_st_t;
+  if (pc.step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+    eff_n_kv = sp.n_kv;
+    eff_mask_st_t = sp.mask_st_t;
+  }
+
+  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
+  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
+  const uint64_t kv_row_bytes = uint64_t(pc.kv_st_k) * 2ul;
+  const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
+
+  uint t_end = (eff_n_kv + 15u) >> 4u;
+  if (has_mask && pc.ranges_addr != 0ul) {
+    const uvec2 rng = Uvec2In(pc.ranges_addr).data[token];
+    t_end = min(t_end, rng.y);
+  }
+
+  const uint pages_per_split = (num_sel_pages + num_splits - 1u) / num_splits;
+  const uint my_p_start = min(num_sel_pages, split_id * pages_per_split);
+  const uint my_p_end = min(num_sel_pages, my_p_start + pages_per_split);
+
+  float m_val = -3.402823466e+38;
+  float l_val = 0.0;
+  vec4 acc = vec4(0.0);
+
+  const uint load_t = lid >> 4u;
+  const uint load_d = lid & 15u;
+  const uint load_u2 = load_t * 32u + (load_d << 1u);
+
+  uint p_idx = my_p_start;
+  uint sub_tile = 0u;
+  uint cur_tile_id = 0u;
+  uint rem_bits = 0u;
+  float rem_mv = -3.402823466e+38;
+
+  if (wave == 0u) {
+    collect_batch16_sparse(0u, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
+                           has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
+  }
+  barrier();
+
+  uint cur_cnt = smemCnt[0u];
+  if (cur_cnt > 0u) {
+    if (load_t < cur_cnt) {
+      const uint kv = smemKv[load_t];
+      const uint64_t k_row = k_head_addr + uint64_t(kv) * kv_row_bytes;
+      const uint64_t v_row = v_head_addr + uint64_t(kv) * kv_row_bytes;
+      const uvec4 k4 = Uvec4In(k_row).data[load_d];
+      const uvec4 v4 = Uvec4In(v_row).data[load_d];
+      smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
+      smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
+    }
+    if (wave == 0u) {
+      collect_batch16_sparse(1u, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
+                             has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
+    }
+    barrier();
+
+    uint kv_stage = 0u;
+    uint cur_slot = 0u;
+    while (true) {
+      const uint pref_slot = (cur_slot == 2u) ? 0u : (cur_slot + 1u);
+      const uint write_slot = (pref_slot == 2u) ? 0u : (pref_slot + 1u);
+      const uint next_cnt = smemCnt[pref_slot];
+      const float cur_mv = (lane < cur_cnt) ? smemMv[cur_slot * 16u + lane] : -3.402823466e+38;
+
+      uvec4 k_pref = uvec4(0u);
+      uvec4 v_pref = uvec4(0u);
+      if (load_t < next_cnt) {
+        const uint nkv = smemKv[pref_slot * 16u + load_t];
+        const uint64_t k_row = k_head_addr + uint64_t(nkv) * kv_row_bytes;
+        const uint64_t v_row = v_head_addr + uint64_t(nkv) * kv_row_bytes;
+        k_pref = Uvec4In(k_row).data[load_d];
+        v_pref = Uvec4In(v_row).data[load_d];
+      }
+
+      if (active_wave) {
+        const uint sbase = kv_stage * KV_STAGE + lane;
+        float my_score = -3.402823466e+38;
+        if (cur_cnt == 16u) {
+          for (uint j = 0u; j < 16u; j += 2u) {
+            const uvec2 p0 = smemK[sbase + (j + 0u) * 32u];
+            const uvec2 p1 = smemK[sbase + (j + 1u) * 32u];
+            const vec4 k0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
+            const vec4 k1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
+            const float s0 = subgroupAdd(dot(qv, k0)) * pc.scale + subgroupBroadcast(cur_mv, j + 0u);
+            const float s1 = subgroupAdd(dot(qv, k1)) * pc.scale + subgroupBroadcast(cur_mv, j + 1u);
+            if (lane == j + 0u) my_score = s0;
+            if (lane == j + 1u) my_score = s1;
+          }
+        } else {
+          for (uint j = 0u; j < cur_cnt; ++j) {
+            const uvec2 pair = smemK[sbase + j * 32u];
+            const vec4 k4 = vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
+            const float s = subgroupAdd(dot(qv, k4)) * pc.scale + subgroupShuffle(cur_mv, j);
+            if (lane == j) my_score = s;
+          }
+        }
+
+        const float tile_max = subgroupMax(my_score);
+        if (tile_max > -1.0e+30) {
+          float my_p = 0.0;
+          if (l_val == 0.0) {
+            m_val = tile_max;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val = subgroupAdd(my_p);
+          } else if (((tile_max - m_val) * kLog2E) > kSkipScaleThreshLog2) {
+            const float alpha = exp2((m_val - tile_max) * kLog2E);
+            acc *= alpha;
+            m_val = tile_max;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val = fma(l_val, alpha, subgroupAdd(my_p));
+          } else {
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            l_val += subgroupAdd(my_p);
+          }
+          if (cur_cnt == 16u) {
+            for (uint j = 0u; j < 16u; j += 2u) {
+              const float w0 = subgroupBroadcast(my_p, j + 0u);
+              const float w1 = subgroupBroadcast(my_p, j + 1u);
+              const uvec2 p0 = smemV[sbase + (j + 0u) * 32u];
+              const uvec2 p1 = smemV[sbase + (j + 1u) * 32u];
+              const vec4 v0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
+              const vec4 v1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
+              acc = fma(vec4(w0), v0, acc);
+              acc = fma(vec4(w1), v1, acc);
+            }
+          } else {
+            for (uint j = 0u; j < cur_cnt; ++j) {
+              const float w = subgroupShuffle(my_p, j);
+              const uvec2 pair = smemV[sbase + j * 32u];
+              const vec4 v4 = vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
+              acc = fma(vec4(w), v4, acc);
+            }
+          }
+        }
+      }
+
+      if (next_cnt == 0u) {
+        break;
+      }
+      const uint next_kv_stage = kv_stage ^ 1u;
+      if (load_t < next_cnt) {
+        const uint nb = next_kv_stage * KV_STAGE + load_u2;
+        smemK[nb + 0u] = k_pref.xy; smemK[nb + 1u] = k_pref.zw;
+        smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
+      }
+      if (wave == 0u) {
+        collect_batch16_sparse(write_slot, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end,
+                               eff_n_kv, has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits,
+                               rem_mv);
+      }
+      barrier();
+      kv_stage = next_kv_stage;
+      cur_slot = pref_slot;
+      cur_cnt = next_cnt;
+    }
+  }
+
+  if (active_wave) {
+    const uint64_t rec_idx = (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) *
+                                 uint64_t(num_splits) + uint64_t(split_id);
+    const uint64_t rec_addr = pc.out_addr + rec_idx * (132ul * 4ul);
+    Vec4Out(rec_addr).data[lane] = acc;
+    if (lane == 0u) {
+      FloatOut(rec_addr).data[128u] = m_val;
+      FloatOut(rec_addr).data[129u] = l_val;
+    }
+  }
+}

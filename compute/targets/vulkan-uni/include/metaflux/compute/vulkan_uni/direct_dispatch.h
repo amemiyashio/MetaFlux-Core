@@ -81,6 +81,20 @@ bool mf_vk_step_params_update(const uint32_t *n_kv_arr, const uint32_t *mask_st_
 uint64_t mf_vk_step_params_ring_copies(void);
 void mf_vk_set_forbid_sync(bool forbid);
 
+/* GPU-resident DeepSelect sparse attention telemetry. */
+typedef struct mf_vk_sparse_attn_stats_s {
+  uint32_t enabled;
+  uint32_t top_k_cold;
+  uint32_t min_ctx_tokens;
+  uint32_t active_layers;
+  uint64_t pages_allocated;
+  uint64_t dispatches;
+  uint64_t tokens_evaluated;
+  uint64_t tokens_selected;
+  uint64_t landmark_gpu_va;
+} mf_vk_sparse_attn_stats_t;
+void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t *out_stats);
+
 /* Batch-invariant uint32 fixed-point Philox4x32-10 sampling & exact int64 rejection sampling. */
 bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,
                             uint64_t seeds_va, uint64_t positions_va, uint64_t probs_stride,

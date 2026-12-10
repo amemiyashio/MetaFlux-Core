@@ -507,6 +507,14 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
         (n_head % n_head_kv) != 0U) {
         return false;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    /* On Vulkan-Uni, GQA-128 F16 decode runs the 100% GPU-resident 4-stage
+     * DeepSelect sparse pipeline directly inside direct_dispatch (0 CPU flushes,
+     * 0 CPU gather, full UniGraph capture/replay). */
+    if (d == 128U && (n_head / n_head_kv) >= 2U) {
+        return false;
+    }
+#endif
     float op_f1 = 0.0f, op_f2 = 0.0f, scale = 0.0f;
     memcpy(&scale, &node->op_params[0], sizeof(scale));
     memcpy(&op_f1, &node->op_params[1], sizeof(op_f1));
@@ -807,20 +815,38 @@ void metaflux_ggml_kvtier_sparse_stats(mf_ggml_kvtier_sparse_stats_v1 * out) {
     out->tokens_selected_total = g_sparse_tokens_selected;
     out->compact_k_gpu_va = g_compact_k_va;
     out->compact_v_gpu_va = g_compact_v_va;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_sparse_attn_stats_t vk_st;
+    mf_vk_direct_sparse_attn_stats(&vk_st);
+    if (vk_st.dispatches > 0ULL) {
+        out->sparse_exec_enabled = vk_st.enabled;
+        out->top_k_cold = vk_st.top_k_cold;
+        out->min_sparse_ctx_tokens = vk_st.min_ctx_tokens;
+        out->active_layers += vk_st.active_layers;
+        out->pages_indexed += vk_st.pages_allocated;
+        out->sparse_exec_dispatches += vk_st.dispatches;
+        out->tokens_evaluated_total += vk_st.tokens_evaluated;
+        out->tokens_selected_total += vk_st.tokens_selected;
+        if (out->compact_k_gpu_va == 0ULL) out->compact_k_gpu_va = vk_st.landmark_gpu_va;
+        if (out->compact_v_gpu_va == 0ULL) out->compact_v_gpu_va = vk_st.landmark_gpu_va;
+    }
+#endif
 }
 
 __attribute__((destructor))
 static void metaflux_kvtier_shutdown(void) {
-    if (g_sparse_exec_dispatches > 0ULL) {
-        const double avg_eval = (double)g_sparse_tokens_evaluated / (double)g_sparse_exec_dispatches;
-        const double avg_sel = (double)g_sparse_tokens_selected / (double)g_sparse_exec_dispatches;
+    mf_ggml_kvtier_sparse_stats_v1 sp_sum;
+    metaflux_ggml_kvtier_sparse_stats(&sp_sum);
+    if (sp_sum.sparse_exec_dispatches > 0ULL) {
+        const double avg_eval = (double)sp_sum.tokens_evaluated_total / (double)sp_sum.sparse_exec_dispatches;
+        const double avg_sel = (double)sp_sum.tokens_selected_total / (double)sp_sum.sparse_exec_dispatches;
         fprintf(stderr,
                 "MetaFlux NVMe KV summary: sparse_dispatches=%llu dense_bypasses=%llu "
                 "layers=%u pages_indexed=%llu avg_tokens=%.0f->%.0f (%.1fx reduction)\n",
-                (unsigned long long)g_sparse_exec_dispatches,
-                (unsigned long long)g_dense_bypass_dispatches,
-                g_num_layers,
-                (unsigned long long)g_sparse_pages_indexed,
+                (unsigned long long)sp_sum.sparse_exec_dispatches,
+                (unsigned long long)sp_sum.dense_bypass_dispatches,
+                sp_sum.active_layers,
+                (unsigned long long)sp_sum.pages_indexed,
                 avg_eval, avg_sel, avg_eval / (avg_sel > 1.0 ? avg_sel : 1.0));
         fflush(stderr);
     }
