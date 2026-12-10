@@ -90,6 +90,8 @@ class KvHttpServer {
                              int& out_status, std::string& out_content_type);
   bool http_post_upstream(const std::string& path, const std::string& body,
                           int& out_status, std::string& out_resp_body);
+  bool http_get_upstream(const std::string& path, int& out_status,
+                         std::string& out_resp_body);
 
   KvDaemonEngine& engine_;
   KvHttpServerConfig cfg_;

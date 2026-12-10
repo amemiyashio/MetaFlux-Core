@@ -143,6 +143,8 @@ struct MockUpstream {
           assert(got == expected_slot);
           slot_restored_in_ram.store(true);
           resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
+        } else if (req.find("GET /v1/models") != std::string::npos) {
+          resp_body = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B\"}]}";
         } else if (req.find("POST /completion") != std::string::npos ||
                    req.find("POST /v1/chat/completions") != std::string::npos) {
           if (req.find("SLOW_PROBE_250MS") != std::string::npos) {
@@ -221,6 +223,14 @@ int main() {
     std::string health =
         http_request(static_cast<uint16_t>(port), "GET", "/health", "", st);
     assert(st == 200 && health.find("metaflux-kvd") != std::string::npos);
+
+    std::string models =
+        http_request(static_cast<uint16_t>(port), "GET", "/v1/models", "", st);
+    assert(st == 200 && models.find("Qwen2.5-7B") != std::string::npos);
+
+    (void)http_request(static_cast<uint16_t>(port), "OPTIONS",
+                       "/v1/chat/completions", "", st);
+    assert(st == 204);
 
     std::string status = http_request(static_cast<uint16_t>(port), "GET",
                                       "/v1/nvme/status", "", st);
@@ -332,13 +342,14 @@ int main() {
     assert(upstream.restore_calls.load() == 2);
     assert(upstream.save_calls.load() == 4); /* no redundant save on hit */
 
-    /* Long user-message RAG cold-restart hit with DIFFERENT trailing question
-     * AND reversed JSON key order ({"content":...,"role":"user"}). */
+    /* Long user-message RAG cold-restart hit with DIFFERENT trailing question,
+     * reversed JSON key order, AND OpenAI SDK content-block array format! */
     upstream.slot_restored_in_ram.store(false);
     std::string long_usr_doc(2400, 'U');
     std::string rag_body2 =
         "{\"messages\":[{\"content\":\"Short helper.\",\"role\":\"system\"},"
-        "{\"content\":\"" + long_usr_doc + " Completely different Question 2!\",\"role\":\"user\"}]}";
+        "{\"content\":[{\"type\":\"text\",\"text\":\"" + long_usr_doc +
+        "\"},{\"type\":\"text\",\"text\":\" Completely different Question 2!\"}],\"role\":\"user\"}]}";
     std::string rag2 = http_request(static_cast<uint16_t>(port), "POST",
                                     "/v1/chat/completions", rag_body2, st);
     assert(st == 200 && rag2.find("\"warm\"") != std::string::npos);

@@ -236,9 +236,71 @@ static bool json_has_stream_true(const std::string& json) {
   return json.compare(pos, 4U, "true") == 0;
 }
 
+static std::string strip_query_path(const std::string& path) {
+  auto q = path.find('?');
+  return (q == std::string::npos) ? path : path.substr(0, q);
+}
+
+/* Extract message "content" supporting BOTH plain JSON strings ("content":"...")
+ * AND OpenAI SDK content-block arrays ("content":[{"type":"text","text":"..."}]). */
+static bool extract_message_content(const std::string& obj,
+                                    std::string& out_content) {
+  if (extract_json_string_field(obj, "content", out_content)) {
+    return true;
+  }
+  size_t pos = obj.find("\"content\"");
+  if (pos == std::string::npos) return false;
+  pos = obj.find(':', pos + 9U);
+  if (pos == std::string::npos) return false;
+  pos++;
+  while (pos < obj.size() &&
+         (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\n' ||
+          obj[pos] == '\r')) {
+    pos++;
+  }
+  if (pos >= obj.size() || obj[pos] != '[') return false;
+
+  out_content.clear();
+  bool in_str = false;
+  int brace_depth = 0;
+  size_t block_start = std::string::npos;
+  bool found_text = false;
+  for (size_t i = pos + 1U; i < obj.size(); ++i) {
+    char c = obj[i];
+    if (in_str) {
+      if (c == '\\' && i + 1U < obj.size()) {
+        i++;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+    } else if (c == '{') {
+      if (brace_depth == 0) block_start = i;
+      brace_depth++;
+    } else if (c == '}') {
+      brace_depth--;
+      if (brace_depth == 0 && block_start != std::string::npos) {
+        std::string blk = obj.substr(block_start, i - block_start + 1U);
+        std::string txt;
+        if (extract_json_string_field(blk, "text", txt)) {
+          out_content.append(txt);
+          found_text = true;
+        }
+        block_start = std::string::npos;
+      }
+    } else if (c == ']' && brace_depth == 0) {
+      break;
+    }
+  }
+  return found_text;
+}
+
 /* Scan top-level objects inside the "messages":[...] array to find the first
  * message matching `target_role`, independent of JSON key order ("role" before
- * or after "content") and immune to role words appearing inside content text. */
+ * or after "content") and supporting both string and array content blocks. */
 static bool extract_chat_message_by_role(const std::string& json,
                                          const char* target_role,
                                          std::string& out_content) {
@@ -272,7 +334,7 @@ static bool extract_chat_message_by_role(const std::string& json,
         std::string role;
         if (extract_json_string_field(obj, "role", role) &&
             role == target_role &&
-            extract_json_string_field(obj, "content", out_content)) {
+            extract_message_content(obj, out_content)) {
           return true;
         }
         obj_start = std::string::npos;
@@ -328,6 +390,7 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
 static const char* status_text(int code) {
   switch (code) {
     case 200: return "OK";
+    case 204: return "No Content";
     case 400: return "Bad Request";
     case 404: return "Not Found";
     case 502: return "Bad Gateway";
@@ -807,6 +870,32 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
   return false;
 }
 
+bool KvHttpServer::http_get_upstream(const std::string& path, int& out_status,
+                                     std::string& out_resp_body) {
+  out_status = 502;
+  out_resp_body.clear();
+  int fd = connect_upstream();
+  if (fd < 0) return false;
+  std::ostringstream req;
+  req << "GET " << path << " HTTP/1.1\r\n"
+      << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
+      << "Connection: close\r\n\r\n";
+  std::string wire = req.str();
+  if (!send_all(fd, wire.data(), wire.size())) {
+    close(fd);
+    return false;
+  }
+  std::string head;
+  bool ok = read_http_message(fd, head, out_resp_body, nullptr);
+  close(fd);
+  if (!ok) return false;
+  auto sp1 = head.find(' ');
+  if (sp1 != std::string::npos) {
+    out_status = std::atoi(head.c_str() + sp1 + 1U);
+  }
+  return true;
+}
+
 bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
                                          const std::string& body,
                                          bool* out_http_ok) {
@@ -859,12 +948,25 @@ void KvHttpServer::handle_client(int client_fd) {
   std::istringstream rl(req_line);
   std::string method, path;
   rl >> method >> path;
+  std::string route_path = strip_query_path(path);
+
+  if (method == "OPTIONS") {
+    const char* cors =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-MetaFlux-Force-Restore\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    (void)send_all(client_fd, cors, std::strlen(cors));
+    return;
+  }
 
   /* Fast SSE streaming pass-through with zero-disk memfd NVMe prefix restore
    * AND automatic async NVMe slot persistence on cold SSE miss! */
   if (method == "POST" &&
-      (path == "/completion" || path == "/v1/completions" ||
-       path == "/v1/chat/completions") &&
+      (route_path == "/completion" || route_path == "/v1/completions" ||
+       route_path == "/v1/chat/completions") &&
       json_has_stream_true(body)) {
     std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
@@ -873,7 +975,7 @@ void KvHttpServer::handle_client(int client_fd) {
     (void)extract_json_string_field(body, "model", model);
     (void)extract_json_u64_field(body, "id_slot", slot_id);
     bool force_restore = header_has_force_restore(head);
-    bool has_key = derive_prefix_key(path, body, prefix_key);
+    bool has_key = derive_prefix_key(route_path, body, prefix_key);
     bool restored_from_nvme = false;
     bool resident_hit = false;
     std::string res_key = has_key ? (model + "|" + prefix_key) : std::string{};
@@ -924,6 +1026,7 @@ void KvHttpServer::handle_client(int client_fd) {
 
   std::ostringstream resp;
   resp << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
+       << "Access-Control-Allow-Origin: *\r\n"
        << "Content-Type: " << ctype << "\r\n"
        << "Content-Length: " << resp_body.size() << "\r\n"
        << "Connection: close\r\n\r\n"
@@ -939,13 +1042,26 @@ std::string KvHttpServer::handle_request(const std::string& method,
                                          int& out_status,
                                          std::string& out_content_type) {
   out_content_type = "application/json";
+  std::string route_path = strip_query_path(path);
 
-  if (method == "GET" && path == "/health") {
+  if (method == "GET" && route_path == "/health") {
     out_status = 200;
     return "{\"status\":\"ok\",\"service\":\"metaflux-kvd\"}";
   }
 
-  if (method == "GET" && path == "/v1/nvme/status") {
+  /* Lock-free passthrough for standard OpenAI discovery & llama-server metadata. */
+  if (method == "GET" &&
+      (route_path == "/v1/models" || route_path == "/models" ||
+       route_path == "/props" || route_path == "/slots")) {
+    std::string up_resp;
+    if (!http_get_upstream(path, out_status, up_resp)) {
+      out_status = 502;
+      return "{\"error\":\"upstream unreachable\"}";
+    }
+    return up_resp;
+  }
+
+  if (method == "GET" && route_path == "/v1/nvme/status") {
     out_status = 200;
     mf_kvstore_stats_t st = engine_.stats();
     std::ostringstream os;
@@ -1034,15 +1150,15 @@ std::string KvHttpServer::handle_request(const std::string& method,
   /* Transparent prefix-caching proxy for /completion, /v1/completions,
    * /v1/chat/completions with zero-disk memfd IPC and async NVMe persist. */
   if (method == "POST" &&
-      (path == "/completion" || path == "/v1/completions" ||
-       path == "/v1/chat/completions")) {
+      (route_path == "/completion" || route_path == "/v1/completions" ||
+       route_path == "/v1/chat/completions")) {
     std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
     std::string prefix_key;
     uint64_t slot_id = cfg_.default_slot_id;
     (void)extract_json_string_field(body, "model", model);
     (void)extract_json_u64_field(body, "id_slot", slot_id);
-    bool has_key = derive_prefix_key(path, body, prefix_key);
+    bool has_key = derive_prefix_key(route_path, body, prefix_key);
     bool force_restore = header_has_force_restore(head);
 
     bool restored_from_nvme = false;
