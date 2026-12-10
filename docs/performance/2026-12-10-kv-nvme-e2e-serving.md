@@ -142,3 +142,25 @@ Extended RDNA3 Wave32 `ggml_mul_mat_id_f16.comp` (`pc.flags & 7u`: `0=F16, 1=F32
 - **Real-Scale `Qwen3-30B-A3B-Q4_K_M` MoE NVMe Benchmark (`metaflux.vulkan-uni.moe-q4k-nvme-tier`)**:
   - Geometry: `4` MoE layers × `64` `Q4_K` experts `[K=2048, N=768]` (`864 KiB`/expert, `3.55x` smaller than `F16`) = **`216.0 MiB` cold NVMe** streaming through a bounded **`13.5 MiB` (`16` hot slots) `ImportedHost` GPU BDA hot slab (`16.0x` physical MoE overcommit)** with double-buffered layer-overlapped Top-8 routing (`32` cold expert loads = `27.0 MiB` `io_uring` `O_DIRECT` DMA).
   - **Steady-state 4-layer cold `Q4_K` streaming + GPU GEMV**: **`5.04 ms`** (`1.26 ms/layer`, **`5.23 GB/s`** sustained end-to-end NVMe→GPU→`Q4_K` GEMV throughput — saturating WD_BLACK SN7100 peak!), `24,576` floats verified vs float64 CPU `Q4_K` reference (**`worst_err = 2.670e-05` PASS**).
+
+## 12. Live 6-Stage Paged X-Ray, Runner-Up + `L_last→L0` Spec-Prefetch & 28K `94.1x` Overcommit Audit
+
+After eliminating tail-page write amplification (`mf_kv_pager_discard_page()`) and raising `kv_pager` / `moe_tier` single-wave `io_uring` `read_qd` (`>= 48` / `>= 32`, `sqpoll=0` default), we instrumented a 6-stage per-layer microsecond profiler (`flush`, `spec_reap`, `pack`, `route`, `delta_io`, `dispatch+spec_launch`) in `adapters/ggml/src/ggml_metaflux_kvtier.c` and resolved the next two dominant bottlenecks:
+
+1. **Runner-up speculative NVMe prefetch (`+12` runner-up pages = up to `43` pages/layer via `mf_kv_sparse_router_select_ex()` + single-wave `rQD >= 48`)**: raises cross-layer speculative hit rate from **`83.9%` → `93.7%`** at 16K (**`92.1%`** at 28K) while `spec_reap` stays **`5 us/layer`** (100% hidden behind Layer `L-1` GPU compute).
+2. **`L_last → L0` inter-token wrap-around prefetch**: launches Layer 0's speculative NVMe wave on Layer 27 so Layer 0 DMA hides behind `lm_head` + sampling (`spec_overlap = 3,527 / 3,528 = 99.97%` at 16K; `2,603 / 2,604 = 99.96%` at 28K), cutting synchronous `delta_io` by **`-52.1%`** (`284 → 136 us/layer` at 16K).
+3. **Inline `O(M log K)` min-heap Top-K selection (`select_top_k_desc`)** in `transports/kvstore/src/kv_sparse_router.c`: replaces full `O(M log M)` `qsort()` (`route`: `93 → 81–84 us/layer`).
+
+### Live Stock `llama-server` 3-Path + 28K `94.1x` Overcommit E2E Audit (`Qwen2.5-7B-Instruct-Q4_K_M`, Radeon 780M + WD_BLACK SN7100)
+
+| Path / Configuration | Context / KV Size | GPU KV Slab | Cold / Restart TTFT | Steady Decode (`tok/s`) | Spec Overlap & Hit % | Per-Layer Profile (`us/layer`: `flush / reap / route / delta_io`) | Write Amp / Needle Recall |
+| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| **Dense Baseline** (`-c 16384`) | `16,258` tok (`889.5 MiB`) | Full VRAM | `37,627.9 ms` (cold) | `17.12 tok/s` | — | — | `memfd` `slot_symlinks=1`, `0` disk files / **PASS** |
+| **Cold Restart + Sparse GPU** (`METAFLUX_NVME_SPARSE_EXEC=1`) | `16,384 → 2,048` (`8.0x`) | Full VRAM | **`814.1 ms` (`46.2x`)** | **`19.68 tok/s` (`+15.0%`)** | `dense_bypasses=0` | 100% GPU UniGraph (`replays=123`) | SSE + Turn 2 **PASS** |
+| **16K Live NVMe-Paged (v1 baseline)** | `16,282` tok (`889.5 MiB`) | `16.0 MiB` (`55.6x`) | — | `6.56 tok/s` | `0%` | Synchronous cold read | `3,468` extra tail writes / PASS |
+| **16K Live NVMe-Paged (zero write-amp + `rQD=32`)** | `16,282` tok (`889.5 MiB`) | `16.0 MiB` (`55.6x`) | — | `12.06 tok/s` | `3,375 (83.9%)` | `2040 / 5 / 93 / 284` | `writebacks=7,280 == pages_indexed` / PASS |
+| **16K Live NVMe-Paged (+12 runner-up + `L27→L0` + heap)** | `16,282 → 1,991` (`8.2x`) | **`16.0 MiB` (`55.6x`)** | — | **`12.39–12.40 tok/s` (`+89.0%` vs v1)** | **`3,527/3,528 (93.7%)`** | **`1983 / 5 / 84 / 136`** (`-52.1%` `delta_io`) | `writebacks=7,280 == pages_indexed` (`910 MiB` exact) / **2/2 PASS** |
+| **28K Live NVMe-Paged (`-c 32768`, `94.1x` overcommit!)** | **`27,531 → 1,996` (`13.8x`, `1,506.2 MiB`)** | **`16.0 MiB` (`94.1x`)** | `82,297.8 ms` (cold) | **`11.73–11.90 tok/s`** | **`2,603/2,604 (92.1%)`** | **`2118 / 5 / 120 / 167`** | `writebacks=12,208 == pages_indexed` (`1,526 MiB` exact) / **2/2 PASS** |
+
+- **Key Result**: A `16.0 MiB` (`128`-slot) GPU BDA slab now sustains **`12.40 tok/s` at 16K (`55.6x` overcommit — beating the earlier `128 MiB` slab's `12.32 tok/s` in `8x` less VRAM!)** and **`11.90 tok/s` at 28K (`1.51 GiB` KV in `16 MiB` = `94.1x` physical NVMe overcommit, only `-4.0%` from 16K despite `1.7x` longer context)** with **zero tail-page write amplification** and **100% middle-needle accuracy**.
+- **Cross-Preset Regression**: `11/11` `dev` CTests + `7/7` `vulkan-uni` CTests (**`18/18` PASS**) + `agentctl --json index --repo-verify` (`0` errors, `37` checks).

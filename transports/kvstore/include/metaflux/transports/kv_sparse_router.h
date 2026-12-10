@@ -91,6 +91,16 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
                                uint32_t top_k_cold,
                                mf_kv_sparse_selection_t* out_sel);
 
+/* Extended selection that also emits up to spec_extra highest-scoring runner-up
+ * middle pages (ranks top_k_cold .. top_k_cold+spec_extra-1) for cross-layer
+ * speculative NVMe prefetch overlap. */
+int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id,
+                                  uint32_t layer_id, const float* query_vec,
+                                  uint32_t top_k_cold, uint32_t spec_extra,
+                                  mf_kv_sparse_selection_t* out_sel,
+                                  mf_vkv_page_id_t* out_runner_ups,
+                                  uint32_t* out_runner_up_count);
+
 void mf_kv_sparse_router_get_stats(const mf_kv_sparse_router_t* router,
                                    mf_kv_sparse_router_stats_t* out_stats);
 

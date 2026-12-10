@@ -374,10 +374,11 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     p->hot_slot_owner[s] = UINT32_MAX;
   }
 
-  /* Ensure sparse Top-K waves (up to 32 pages/layer) submit in one single io_uring
-   * wave, and avoid spinning SQPOLL kthread CPU contention unless explicitly opted in. */
+  /* Ensure sparse Top-K + runner-up speculative waves (up to 48 pages/layer) submit
+   * in one single io_uring wave, and avoid spinning SQPOLL kthread CPU contention
+   * unless explicitly opted in. */
   mf_nvme_optimal_config_v1 io_cfg = p->config;
-  if (io_cfg.read_qd < 32U) io_cfg.read_qd = 32U;
+  if (io_cfg.read_qd < 48U) io_cfg.read_qd = 48U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
     io_cfg.use_sqpoll = 0U;

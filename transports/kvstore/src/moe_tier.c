@@ -289,7 +289,16 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
     t->experts[i].nvme_offset = (uint64_t)i * (uint64_t)t->expert_bytes_aligned;
   }
 
-  if (mf_blockio_open(t->cold_path, 0ULL, &t->config, &t->cold_io) != 0 ||
+  /* Ensure Top-K expert waves submit in a single io_uring wave and avoid
+   * spinning SQPOLL kthread CPU contention unless explicitly opted in. */
+  mf_nvme_optimal_config_v1 io_cfg = t->config;
+  if (io_cfg.read_qd < 32U) io_cfg.read_qd = 32U;
+  const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
+  if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
+    io_cfg.use_sqpoll = 0U;
+  }
+
+  if (mf_blockio_open(t->cold_path, 0ULL, &io_cfg, &t->cold_io) != 0 ||
       t->cold_io == NULL) {
     free(t->experts);
     free(t->hot_slot_owner);

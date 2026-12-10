@@ -13,6 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+
+static inline uint64_t kvtier_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
 
 #define MF_KVTIER_SUMMARY_DIM 128U
 #define MF_KVTIER_PAGE_TOKENS 64U
@@ -82,9 +89,19 @@ static mf_vkv_page_id_t g_paged_spec_pids[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_spec_n = 0U;
 static uint32_t g_paged_spec_target_layer = UINT32_MAX;
 static int g_paged_spec_active = 0;
+static uint32_t g_paged_reaped_chunks[MF_SPARSE_MAX_SELECTED];
+static uint32_t g_paged_reaped_n = 0U;
+static uint32_t g_paged_reaped_layer = UINT32_MAX;
 static uint64_t g_paged_spec_launches = 0ULL;
 static uint64_t g_paged_spec_pages_prefetched = 0ULL;
+static uint64_t g_paged_spec_pages_needed = 0ULL;
 static uint64_t g_paged_spec_pages_hit = 0ULL;
+static uint64_t g_paged_us_flush = 0ULL;
+static uint64_t g_paged_us_spec_reap = 0ULL;
+static uint64_t g_paged_us_pack = 0ULL;
+static uint64_t g_paged_us_route = 0ULL;
+static uint64_t g_paged_us_delta_io = 0ULL;
+static uint64_t g_paged_us_dispatch = 0ULL;
 
 static mf_kvtier_layer_state_t g_layers[MF_KVTIER_MAX_LAYERS];
 static uint32_t g_num_layers = 0U;
@@ -587,6 +604,11 @@ static void kvtier_finish_and_release_spec_prefetch(void) {
     mf_vkv_slot_view_t tmp_slots[MF_SPARSE_MAX_SELECTED];
     if (mf_kv_pager_finish_prefetch(g_kv_pager, &g_paged_spec_ph, tmp_slots) == MF_KV_OK) {
         (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_spec_pids, g_paged_spec_n);
+        g_paged_reaped_layer = g_paged_spec_target_layer;
+        g_paged_reaped_n = g_paged_spec_n;
+        for (uint32_t i = 0U; i < g_paged_spec_n; ++i) {
+            g_paged_reaped_chunks[i] = g_paged_spec_pids[i].chunk_idx;
+        }
     }
     g_paged_spec_active = 0;
     g_paged_spec_n = 0U;
@@ -769,9 +791,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         return false;
     }
 
+    const uint64_t t0_fl = kvtier_now_us();
     if (!mf_queue_flush()) {
         return false;
     }
+    const uint64_t t1_fl = kvtier_now_us();
+    g_paged_us_flush += (t1_fl - t0_fl);
     /* Previous layer's GPU attention is now guaranteed complete: release its pins
      * and reap any in-flight cross-layer speculative NVMe prefetch that overlapped
      * with Layer L-1's GPU FFN/MatMul! */
@@ -784,17 +809,11 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
         g_paged_prev_tail_valid = 0;
     }
-    uint32_t spec_loaded_chunks[MF_SPARSE_MAX_SELECTED];
-    uint32_t spec_loaded_n = 0U;
-    uint32_t spec_loaded_layer = UINT32_MAX;
     if (g_paged_spec_active) {
-        spec_loaded_layer = g_paged_spec_target_layer;
-        spec_loaded_n = g_paged_spec_n;
-        for (uint32_t i = 0U; i < spec_loaded_n; ++i) {
-            spec_loaded_chunks[i] = g_paged_spec_pids[i].chunk_idx;
-        }
         kvtier_finish_and_release_spec_prefetch();
     }
+    const uint64_t t2_reap = kvtier_now_us();
+    g_paged_us_spec_reap += (t2_reap - t1_fl);
 
     const uint32_t thresh = kvtier_effective_sparse_thresh();
     const uint32_t n_valid = kvtier_count_valid_tokens(mask, n_kv);
@@ -877,14 +896,21 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     }
     layer->indexed_pages = total_pages;
     layer->indexed_tokens = n_valid;
+    const uint64_t t3_pack = kvtier_now_us();
+    g_paged_us_pack += (t3_pack - t2_reap);
 
-    /* 3. Route Top-K sparse pages (2 sinks + top_k_cold + 6 recent). */
+    /* 3. Route Top-K sparse pages (2 sinks + top_k_cold + 6 recent) + runner-ups for spec overlap. */
     float q_lm[MF_KVTIER_SUMMARY_DIM];
     kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
     mf_kv_sparse_selection_t sel;
     memset(&sel, 0, sizeof(sel));
-    if (mf_kv_sparse_router_select(g_kv_router, seq_id, layer->layer_id, q_lm,
-                                   g_sparse_top_k_cold, &sel) != MF_KV_OK ||
+    mf_vkv_page_id_t runner_ups[16];
+    uint32_t runner_up_n = 0U;
+    const uint32_t want_extra = g_paged_spec_prefetch_flag ? 12U : 0U;
+    if (mf_kv_sparse_router_select_ex(g_kv_router, seq_id, layer->layer_id, q_lm,
+                                      g_sparse_top_k_cold, want_extra, &sel,
+                                      want_extra ? runner_ups : NULL,
+                                      want_extra ? &runner_up_n : NULL) != MF_KV_OK ||
         sel.dense_bypass || sel.count == 0U) {
         g_dense_bypass_dispatches++;
         return false;
@@ -915,27 +941,37 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         sel_tokens += cnt;
     }
 
-    /* Account for cross-layer speculative prefetch accuracy on this layer. */
-    if (spec_loaded_layer == layer->layer_id && spec_loaded_n > 0U) {
+    /* Account for cross-layer speculative prefetch coverage (including L_last -> L_0 wrap-around). */
+    if (g_paged_reaped_layer == layer->layer_id && g_paged_reaped_n > 0U) {
         uint32_t hits = 0U;
+        uint32_t needed = 0U;
         for (uint32_t i = 0U; i < n_sel; ++i) {
-            for (uint32_t j = 0U; j < spec_loaded_n; ++j) {
-                if (chunks[i] == spec_loaded_chunks[j]) {
+            if (chunks[i] >= full_pages) continue;
+            needed++;
+            for (uint32_t j = 0U; j < g_paged_reaped_n; ++j) {
+                if (chunks[i] == g_paged_reaped_chunks[j]) {
                     hits++;
                     break;
                 }
             }
         }
+        g_paged_spec_pages_needed += needed;
         g_paged_spec_pages_hit += hits;
+        g_paged_reaped_layer = UINT32_MAX;
+        g_paged_reaped_n = 0U;
     }
 
     /* 4. Batched async io_uring O_DIRECT DMA into ImportedHost GPU BDA hot slab. */
+    const uint64_t t4_route = kvtier_now_us();
+    g_paged_us_route += (t4_route - t3_pack);
     mf_kv_prefetch_handle_t ph;
     mf_vkv_slot_view_t slots[MF_SPARSE_MAX_SELECTED];
     if (mf_kv_pager_begin_prefetch(g_kv_pager, sel_pids, n_sel, 0ULL, &ph) != MF_KV_OK ||
         mf_kv_pager_finish_prefetch(g_kv_pager, &ph, slots) != MF_KV_OK) {
         return false;
     }
+    const uint64_t t5_io = kvtier_now_us();
+    g_paged_us_delta_io += (t5_io - t4_route);
 
     mf_kv_pager_stats_t pst;
     mf_kv_pager_get_stats(g_kv_pager, &pst);
@@ -1002,20 +1038,32 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     }
     g_paged_buf_idx ^= 1U;
 
-    /* Record this layer's completed full pages for next-token temporal speculation
-     * (exclude ephemeral partial tail page which is packed fresh from RAM). */
+    /* Record this layer's completed full pages + runner-ups for next-token temporal
+     * speculation (exclude ephemeral partial tail page which is packed fresh from RAM). */
     uint32_t spec_save_n = 0U;
-    for (uint32_t i = 0U; i < n_sel; ++i) {
+    for (uint32_t i = 0U; i < n_sel && spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
         if (sel_pids[i].chunk_idx < full_pages) {
             g_paged_last_sel[layer->layer_id][spec_save_n++] = sel_pids[i];
+        }
+    }
+    const uint32_t spec_cap =
+        (pst.hot_slot_count >= 128U) ? 48U : MF_SPARSE_MAX_SELECTED;
+    for (uint32_t i = 0U; i < runner_up_n && spec_save_n < spec_cap &&
+                          spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
+        if (runner_ups[i].chunk_idx < full_pages) {
+            g_paged_last_sel[layer->layer_id][spec_save_n++] = runner_ups[i];
         }
     }
     g_paged_last_sel_n[layer->layer_id] = spec_save_n;
 
     /* Launch Layer L+1's async io_uring O_DIRECT NVMe prefetch NOW so NVMe DMA
      * overlaps in hardware parallel with Layer L's GPU FlashAttention + O_proj +
-     * FFN + Layer L+1 Q_proj/RoPE! */
-    const uint32_t next_l = layer->layer_id + 1U;
+     * FFN + Layer L+1 Q_proj/RoPE (and on the last layer, wraps to Layer 0 so
+     * Layer 0's NVMe DMA hides behind lm_head + sampling + next-token embed!). */
+    uint32_t next_l = layer->layer_id + 1U;
+    if (next_l >= g_num_layers && g_num_layers > 1U && g_paged_last_sel_n[0] > 0U) {
+        next_l = 0U;
+    }
     if (g_paged_spec_prefetch_flag && pst.hot_slot_count >= 96U &&
         next_l < MF_KVTIER_MAX_LAYERS && g_paged_last_sel_n[next_l] > 0U) {
         const uint32_t sn = g_paged_last_sel_n[next_l];
@@ -1031,6 +1079,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         }
     }
 
+    g_paged_us_dispatch += (kvtier_now_us() - t5_io);
     g_paged_exec_dispatches++;
     g_sparse_exec_dispatches++;
     g_sparse_tokens_evaluated += n_valid;
@@ -1835,15 +1884,17 @@ static void metaflux_kvtier_shutdown(void) {
     if (g_paged_exec_dispatches > 0ULL && g_kv_pager != NULL) {
         mf_kv_pager_stats_t pst;
         mf_kv_pager_get_stats(g_kv_pager, &pst);
-        const double spec_hr = (g_paged_spec_pages_prefetched > 0ULL)
+        const double spec_hr = (g_paged_spec_pages_needed > 0ULL)
                                    ? (100.0 * (double)g_paged_spec_pages_hit /
-                                      (double)g_paged_spec_pages_prefetched)
+                                      (double)g_paged_spec_pages_needed)
                                    : 0.0;
         fprintf(stderr,
                 "MetaFlux NVMe Paged KV summary: paged_dispatches=%llu pages_packed=%llu "
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
-                "spec_overlap=%llu(hit=%.1f%%)\n",
+                "spec_overlap=%llu(hit=%.1f%%)\n"
+                "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
+                "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
                 (unsigned long long)g_paged_pages_packed,
                 pst.hot_slot_count,
@@ -1855,7 +1906,13 @@ static void metaflux_kvtier_shutdown(void) {
                 (double)pst.bytes_dma_read / (1024.0 * 1024.0),
                 (double)pst.bytes_dma_written / (1024.0 * 1024.0),
                 (unsigned long long)g_paged_spec_launches,
-                spec_hr);
+                spec_hr,
+                (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
+                (double)g_paged_us_spec_reap / (double)g_paged_exec_dispatches,
+                (double)g_paged_us_pack / (double)g_paged_exec_dispatches,
+                (double)g_paged_us_route / (double)g_paged_exec_dispatches,
+                (double)g_paged_us_delta_io / (double)g_paged_exec_dispatches,
+                (double)g_paged_us_dispatch / (double)g_paged_exec_dispatches);
         fflush(stderr);
     }
     mf_ggml_kvtier_sparse_stats_v1 sp_sum;

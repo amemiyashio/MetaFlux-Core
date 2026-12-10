@@ -247,10 +247,64 @@ static int cmp_cand_chunk_asc(const void* a, const void* b) {
   return 0;
 }
 
-int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
-                               uint32_t layer_id, const float* query_vec,
-                               uint32_t top_k_cold,
-                               mf_kv_sparse_selection_t* out_sel) {
+static inline int cand_better(mf_cand_t a, mf_cand_t b) {
+  if (a.score != b.score) return a.score > b.score;
+  return a.id.chunk_idx < b.id.chunk_idx;
+}
+
+/* Extract exact top-K candidates in descending order in O(n * log K) using a
+ * tiny inline min-heap (avoids O(n log n) qsort callback overhead). */
+static uint32_t select_top_k_desc(const mf_cand_t* middle, uint32_t n_mid,
+                                  uint32_t k, mf_cand_t* out_top) {
+  if (n_mid == 0U || k == 0U) return 0U;
+  if (k > n_mid) k = n_mid;
+  uint32_t hsz = 0U;
+  for (uint32_t i = 0U; i < n_mid; ++i) {
+    mf_cand_t c = middle[i];
+    if (hsz < k) {
+      uint32_t pos = hsz++;
+      out_top[pos] = c;
+      while (pos > 0U) {
+        uint32_t par = (pos - 1U) >> 1U;
+        if (cand_better(out_top[par], out_top[pos])) {
+          mf_cand_t tmp = out_top[par];
+          out_top[par] = out_top[pos];
+          out_top[pos] = tmp;
+          pos = par;
+        } else {
+          break;
+        }
+      }
+    } else if (cand_better(c, out_top[0])) {
+      out_top[0] = c;
+      uint32_t pos = 0U;
+      for (;;) {
+        uint32_t l = (pos << 1U) + 1U;
+        if (l >= k) break;
+        uint32_t r = l + 1U;
+        uint32_t worst = (r < k && cand_better(out_top[l], out_top[r])) ? r : l;
+        if (cand_better(out_top[pos], out_top[worst])) {
+          mf_cand_t tmp = out_top[pos];
+          out_top[pos] = out_top[worst];
+          out_top[worst] = tmp;
+          pos = worst;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  qsort(out_top, hsz, sizeof(mf_cand_t), cmp_cand_score_desc);
+  return hsz;
+}
+
+int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id,
+                                  uint32_t layer_id, const float* query_vec,
+                                  uint32_t top_k_cold, uint32_t spec_extra,
+                                  mf_kv_sparse_selection_t* out_sel,
+                                  mf_vkv_page_id_t* out_runner_ups,
+                                  uint32_t* out_runner_up_count) {
+  if (out_runner_up_count != NULL) *out_runner_up_count = 0U;
   if (router == NULL || query_vec == NULL || out_sel == NULL) {
     return MF_KV_ERR_INVALID_ARG;
   }
@@ -343,7 +397,14 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
   }
 
   qsort(mandatory, n_mand, sizeof(mf_cand_t), cmp_cand_chunk_asc);
-  qsort(middle, n_mid, sizeof(mf_cand_t), cmp_cand_score_desc);
+
+  uint32_t take_mid = top_k_cold;
+  if (take_mid > n_mid) take_mid = n_mid;
+  uint32_t want_total = take_mid + ((out_runner_ups != NULL) ? spec_extra : 0U);
+  if (want_total > MF_SPARSE_MAX_SELECTED) want_total = MF_SPARSE_MAX_SELECTED;
+  if (want_total > n_mid) want_total = n_mid;
+  mf_cand_t top_buf[MF_SPARSE_MAX_SELECTED];
+  uint32_t got_mid = select_top_k_desc(middle, n_mid, want_total, top_buf);
 
   uint32_t out_n = 0U;
   for (uint32_t i = 0U; i < n_mand && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
@@ -351,12 +412,18 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
     out_sel->scores[out_n] = mandatory[i].score;
     out_n++;
   }
-  uint32_t take_mid = top_k_cold;
-  if (take_mid > n_mid) take_mid = n_mid;
-  for (uint32_t i = 0U; i < take_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
-    out_sel->pages[out_n] = middle[i].id;
-    out_sel->scores[out_n] = middle[i].score;
+  uint32_t emit_mid = (take_mid < got_mid) ? take_mid : got_mid;
+  for (uint32_t i = 0U; i < emit_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+    out_sel->pages[out_n] = top_buf[i].id;
+    out_sel->scores[out_n] = top_buf[i].score;
     out_n++;
+  }
+  if (out_runner_ups != NULL && out_runner_up_count != NULL && got_mid > emit_mid) {
+    uint32_t r_cnt = 0U;
+    for (uint32_t i = emit_mid; i < got_mid && r_cnt < spec_extra; ++i) {
+      out_runner_ups[r_cnt++] = top_buf[i].id;
+    }
+    *out_runner_up_count = r_cnt;
   }
 
   /* Sort final selection by chunk_idx ascending so KV token order stays causal. */
@@ -376,6 +443,14 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
   router->sparse_calls++;
   router->total_pages_selected += out_n;
   return MF_KV_OK;
+}
+
+int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
+                               uint32_t layer_id, const float* query_vec,
+                               uint32_t top_k_cold,
+                               mf_kv_sparse_selection_t* out_sel) {
+  return mf_kv_sparse_router_select_ex(router, seq_id, layer_id, query_vec,
+                                       top_k_cold, 0U, out_sel, NULL, NULL);
 }
 
 void mf_kv_sparse_router_get_stats(const mf_kv_sparse_router_t* router,
