@@ -266,6 +266,17 @@ int main() {
     assert(st == 200 && rag1.find("\"cold\"") != std::string::npos);
     assert(upstream.save_calls.load() == 3);
 
+    /* Multi-tenant disambiguation: a long user doc paired with a 320B shared
+     * system prompt MUST NOT collide with chat_body's chat-sys key! */
+    std::string long_usr_doc_b(2400, 'V');
+    std::string rag_shared_sys =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"" + long_sys +
+        "\"},{\"role\":\"user\",\"content\":\"" + long_usr_doc_b + " Q?\"}]}";
+    std::string rag_b = http_request(static_cast<uint16_t>(port), "POST",
+                                     "/v1/chat/completions", rag_shared_sys, st);
+    assert(st == 200 && rag_b.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 4);
+
     /* Test cold SSE ("stream":true) automatic async slot save + non-blocking
      * concurrent /health & /v1/nvme/status during a 250ms in-flight upstream! */
     std::string sse_cold_body =
@@ -293,8 +304,8 @@ int main() {
     slow_th.join();
     assert(sse_st1 == 200 && sse_resp1.find("cold-sse") != std::string::npos);
     /* Wait briefly for post-shutdown async save_slot_from_upstream to enqueue. */
-    for (int w = 0; w < 50 && upstream.save_calls.load() < 4; ++w) usleep(10000);
-    assert(upstream.save_calls.load() == 4);
+    for (int w = 0; w < 50 && upstream.save_calls.load() < 5; ++w) usleep(10000);
+    assert(upstream.save_calls.load() == 5);
 
     /* Drain background async persist worker cleanly before shutdown. */
     srv.drain_persist_queue();
@@ -340,7 +351,7 @@ int main() {
                                      "/v1/chat/completions", chat_body2, st);
     assert(st == 200 && chat2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 2);
-    assert(upstream.save_calls.load() == 4); /* no redundant save on hit */
+    assert(upstream.save_calls.load() == 5); /* no redundant save on hit */
 
     /* Long user-message RAG cold-restart hit with DIFFERENT trailing question,
      * reversed JSON key order, AND OpenAI SDK content-block array format! */
@@ -354,7 +365,7 @@ int main() {
                                     "/v1/chat/completions", rag_body2, st);
     assert(st == 200 && rag2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 3);
-    assert(upstream.save_calls.load() == 4);
+    assert(upstream.save_calls.load() == 5);
 
     /* Verify cold-SSE prefix saved in Phase 1 restores cleanly on Phase 2 SSE! */
     upstream.slot_restored_in_ram.store(false);
@@ -364,7 +375,7 @@ int main() {
                                     "/completion", sse_warm_body, st);
     assert(st == 200 && sse2.find("warm-sse") != std::string::npos);
     assert(upstream.restore_calls.load() == 4);
-    assert(upstream.save_calls.load() == 4);
+    assert(upstream.save_calls.load() == 5);
 
     /* Repeat same prefix -> slot-residency fast path MUST skip NVMe restore! */
     std::string chat3 = http_request(static_cast<uint16_t>(port), "POST",

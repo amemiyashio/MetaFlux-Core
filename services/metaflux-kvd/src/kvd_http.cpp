@@ -359,7 +359,7 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
   if (path == "/v1/chat/completions") {
     std::string sys_content;
     bool has_sys = extract_chat_message_by_role(body, "system", sys_content);
-    if (has_sys && sys_content.size() >= 256U) {
+    if (has_sys && sys_content.size() >= 2048U) {
       uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
       out_key = "chat-sys-" + std::to_string(h);
       return true;
@@ -374,6 +374,11 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
       combined.append(user_content.data(), 2048U);
       uint64_t h = mf_kvstore_hash64(combined.data(), combined.size());
       out_key = "chat-usr-" + std::to_string(h);
+      return true;
+    }
+    if (has_sys && sys_content.size() >= 256U) {
+      uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
+      out_key = "chat-sys-" + std::to_string(h);
       return true;
     }
   }
@@ -1086,14 +1091,15 @@ std::string KvHttpServer::handle_request(const std::string& method,
     return os.str();
   }
 
-  if (method == "POST" && path == "/v1/kv/invalidate") {
+  if (method == "POST" && route_path == "/v1/kv/invalidate") {
     std::lock_guard<std::mutex> up_lk(upstream_mu_);
     slot_resident_keys_.clear();
     out_status = 200;
     return "{\"invalidated\":true}";
   }
 
-  if (method == "POST" && (path == "/v1/kv/save" || path == "/v1/kv/restore")) {
+  if (method == "POST" &&
+      (route_path == "/v1/kv/save" || route_path == "/v1/kv/restore")) {
     std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
     std::string prefix_key;
@@ -1106,7 +1112,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
     }
     (void)extract_json_u64_field(body, "slot_id", slot_id);
 
-    if (path == "/v1/kv/save") {
+    if (route_path == "/v1/kv/save") {
       double up_ms = 0.0;
       double nvme_ms = 0.0;
       bool used_memfd = false;
