@@ -8,6 +8,7 @@
 #include <string.h>
 
 #define MF_SPARSE_DEFAULT_MAX_PAGES 65536U
+#define MF_SPARSE_FAST_LAYERS 256U
 
 typedef struct mf_landmark_entry_s {
   mf_vkv_page_id_t id;
@@ -15,6 +16,11 @@ typedef struct mf_landmark_entry_s {
   uint8_t occupied;
   uint8_t reserved[3];
 } mf_landmark_entry_t;
+
+typedef struct mf_cand_s {
+  mf_vkv_page_id_t id;
+  float score;
+} mf_cand_t;
 
 struct mf_kv_sparse_router {
   uint32_t summary_dim;
@@ -27,6 +33,13 @@ struct mf_kv_sparse_router {
 
   mf_landmark_entry_t* entries;
   float* landmarks; /* [max_pages * summary_dim] contiguous for cache locality */
+  int32_t* next_in_layer;
+  int32_t layer_head[MF_SPARSE_FAST_LAYERS];
+
+  mf_cand_t* scratch_all;
+  mf_cand_t* scratch_mand;
+  mf_cand_t* scratch_mid;
+  uint32_t scratch_cap;
 
   uint64_t select_calls;
   uint64_t sparse_calls;
@@ -112,12 +125,16 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
       (mf_landmark_entry_t*)calloc(r->max_pages, sizeof(mf_landmark_entry_t));
   r->landmarks =
       (float*)calloc((size_t)r->max_pages * (size_t)r->summary_dim, sizeof(float));
-  if (r->entries == NULL || r->landmarks == NULL) {
+  r->next_in_layer = (int32_t*)malloc((size_t)r->max_pages * sizeof(int32_t));
+  if (r->entries == NULL || r->landmarks == NULL || r->next_in_layer == NULL) {
+    free(r->next_in_layer);
     free(r->landmarks);
     free(r->entries);
     free(r);
     return MF_KV_ERR_NOMEM;
   }
+  for (uint32_t i = 0U; i < r->max_pages; ++i) r->next_in_layer[i] = -1;
+  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) r->layer_head[l] = -1;
 
   *out_router = r;
   return MF_KV_OK;
@@ -125,6 +142,10 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
 
 void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router) {
   if (router == NULL) return;
+  free(router->scratch_mid);
+  free(router->scratch_mand);
+  free(router->scratch_all);
+  free(router->next_in_layer);
   free(router->landmarks);
   free(router->entries);
   free(router);
@@ -162,6 +183,12 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
   router->entries[slot].occupied = 1U;
   memcpy(router->landmarks + (size_t)slot * (size_t)router->summary_dim,
          landmark_vec, (size_t)router->summary_dim * sizeof(float));
+  if (page_id.layer_id < MF_SPARSE_FAST_LAYERS) {
+    router->next_in_layer[slot] = router->layer_head[page_id.layer_id];
+    router->layer_head[page_id.layer_id] = (int32_t)slot;
+  } else {
+    router->next_in_layer[slot] = -1;
+  }
   router->indexed_pages++;
   return MF_KV_OK;
 }
@@ -170,20 +197,39 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
                                            uint64_t seq_id) {
   if (router == NULL) return 0U;
   uint32_t freed = 0U;
+  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) router->layer_head[l] = -1;
   for (uint32_t i = 0U; i < router->max_pages; ++i) {
+    router->next_in_layer[i] = -1;
     if (router->entries[i].occupied && router->entries[i].id.seq_id == seq_id) {
       memset(&router->entries[i], 0, sizeof(router->entries[i]));
       if (router->indexed_pages > 0U) router->indexed_pages--;
       freed++;
+    } else if (router->entries[i].occupied &&
+               router->entries[i].id.layer_id < MF_SPARSE_FAST_LAYERS) {
+      uint32_t lid = router->entries[i].id.layer_id;
+      router->next_in_layer[i] = router->layer_head[lid];
+      router->layer_head[lid] = (int32_t)i;
     }
   }
   return freed;
 }
 
-typedef struct mf_cand_s {
-  mf_vkv_page_id_t id;
-  float score;
-} mf_cand_t;
+static int ensure_router_scratch(mf_kv_sparse_router_t* r, uint32_t need) {
+  if (need <= r->scratch_cap) return 0;
+  uint32_t cap = (r->scratch_cap > 0U) ? r->scratch_cap : 1024U;
+  while (cap < need) cap *= 2U;
+  mf_cand_t* a = (mf_cand_t*)realloc(r->scratch_all, (size_t)cap * sizeof(mf_cand_t));
+  if (a == NULL) return -1;
+  r->scratch_all = a;
+  mf_cand_t* m = (mf_cand_t*)realloc(r->scratch_mand, (size_t)cap * sizeof(mf_cand_t));
+  if (m == NULL) return -1;
+  r->scratch_mand = m;
+  mf_cand_t* d = (mf_cand_t*)realloc(r->scratch_mid, (size_t)cap * sizeof(mf_cand_t));
+  if (d == NULL) return -1;
+  r->scratch_mid = d;
+  r->scratch_cap = cap;
+  return 0;
+}
 
 static int cmp_cand_score_desc(const void* a, const void* b) {
   const mf_cand_t* ca = (const mf_cand_t*)a;
@@ -210,18 +256,46 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
   }
   memset(out_sel, 0, sizeof(*out_sel));
 
-  /* Collect all indexed chunks for (seq_id, layer_id). */
+  /* Collect & score all indexed chunks for (seq_id, layer_id) in ONE O(layer_pages) pass. */
   uint32_t match_count = 0U;
   uint32_t max_chunk_idx = 0U;
   uint32_t total_tokens = 0U;
-  for (uint32_t i = 0U; i < router->max_pages; ++i) {
-    const mf_landmark_entry_t* e = &router->entries[i];
-    if (!e->occupied || e->id.seq_id != seq_id || e->id.layer_id != layer_id) {
-      continue;
+
+  if (layer_id < MF_SPARSE_FAST_LAYERS) {
+    for (int32_t idx = router->layer_head[layer_id]; idx >= 0;
+         idx = router->next_in_layer[idx]) {
+      const mf_landmark_entry_t* e = &router->entries[idx];
+      if (!e->occupied || e->id.seq_id != seq_id) continue;
+      if (match_count >= router->scratch_cap &&
+          ensure_router_scratch(router, match_count + 1U) != 0) {
+        return MF_KV_ERR_NOMEM;
+      }
+      router->scratch_all[match_count].id = e->id;
+      router->scratch_all[match_count].score = dot_f32(
+          query_vec, router->landmarks + (size_t)idx * (size_t)router->summary_dim,
+          router->summary_dim);
+      match_count++;
+      total_tokens += e->token_count;
+      if (e->id.chunk_idx > max_chunk_idx) max_chunk_idx = e->id.chunk_idx;
     }
-    match_count++;
-    total_tokens += e->token_count;
-    if (e->id.chunk_idx > max_chunk_idx) max_chunk_idx = e->id.chunk_idx;
+  } else {
+    for (uint32_t i = 0U; i < router->max_pages; ++i) {
+      const mf_landmark_entry_t* e = &router->entries[i];
+      if (!e->occupied || e->id.seq_id != seq_id || e->id.layer_id != layer_id) {
+        continue;
+      }
+      if (match_count >= router->scratch_cap &&
+          ensure_router_scratch(router, match_count + 1U) != 0) {
+        return MF_KV_ERR_NOMEM;
+      }
+      router->scratch_all[match_count].id = e->id;
+      router->scratch_all[match_count].score = dot_f32(
+          query_vec, router->landmarks + (size_t)i * (size_t)router->summary_dim,
+          router->summary_dim);
+      match_count++;
+      total_tokens += e->token_count;
+      if (e->id.chunk_idx > max_chunk_idx) max_chunk_idx = e->id.chunk_idx;
+    }
   }
 
   router->select_calls++;
@@ -230,21 +304,7 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
   router->total_pages_evaluated += match_count;
   if (match_count == 0U) return MF_KV_OK;
 
-  mf_cand_t* all = (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
-  if (all == NULL) return MF_KV_ERR_NOMEM;
-
-  uint32_t pos = 0U;
-  for (uint32_t i = 0U; i < router->max_pages; ++i) {
-    const mf_landmark_entry_t* e = &router->entries[i];
-    if (!e->occupied || e->id.seq_id != seq_id || e->id.layer_id != layer_id) {
-      continue;
-    }
-    all[pos].id = e->id;
-    all[pos].score = dot_f32(
-        query_vec, router->landmarks + (size_t)i * (size_t)router->summary_dim,
-        router->summary_dim);
-    pos++;
-  }
+  mf_cand_t* all = router->scratch_all;
 
   /* Dense bypass if context is shorter than min_sparse_ctx_tokens AND fits in
    * one prefetch batch. */
@@ -259,7 +319,6 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
     out_sel->dense_bypass = 1U;
     router->dense_bypass_calls++;
     router->total_pages_selected += match_count;
-    free(all);
     return MF_KV_OK;
   }
 
@@ -269,16 +328,8 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
                               ? (max_chunk_idx + 1U - router->recent_pages)
                               : 0U;
 
-  mf_cand_t* mandatory =
-      (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
-  mf_cand_t* middle =
-      (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
-  if (mandatory == NULL || middle == NULL) {
-    free(middle);
-    free(mandatory);
-    free(all);
-    return MF_KV_ERR_NOMEM;
-  }
+  mf_cand_t* mandatory = router->scratch_mand;
+  mf_cand_t* middle = router->scratch_mid;
 
   uint32_t n_mand = 0U;
   uint32_t n_mid = 0U;
@@ -324,10 +375,6 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
   out_sel->dense_bypass = 0U;
   router->sparse_calls++;
   router->total_pages_selected += out_n;
-
-  free(middle);
-  free(mandatory);
-  free(all);
   return MF_KV_OK;
 }
 

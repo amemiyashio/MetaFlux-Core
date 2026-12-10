@@ -399,7 +399,7 @@ static bool mf_vk_graph_capture_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char * env = getenv("METAFLUX_VULKAN_GRAPH_CAPTURE");
-        cached = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+        cached = (env != NULL && strcmp(env, "1") == 0 && !metaflux_kvtier_paged_exec_enabled()) ? 1 : 0;
         if (cached != 0 && !g_vk_graph_stats_reg) {
             g_vk_graph_stats_reg = 1;
             atexit(mf_vk_graph_report_stats);
@@ -1303,7 +1303,9 @@ vk_dispatch_retry:
     if (metaflux_async_backend_enabled()) {
         return GGML_STATUS_SUCCESS;
     }
-    return mf_queue_flush() ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    const bool ok = mf_queue_flush();
+    metaflux_kvtier_end_graph();
+    return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static const struct ggml_backend_i metaflux_backend_iface = {

@@ -3408,13 +3408,17 @@ void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t* out_stats) {
   out_stats->landmark_gpu_va = g_gpu_sparse.first_lm_va.load(std::memory_order_relaxed);
 }
 
-bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
-                                        uint64_t pager_slab_va,
-                                        uint64_t hot_slot_ids_va,
-                                        uint32_t num_selected_slots,
-                                        uint32_t total_hot_slots,
-                                        uint32_t n_head, uint32_t n_head_kv,
-                                        float scale) {
+bool mf_vk_direct_nvme_paged_flash_attn_ex(uint64_t out_va, uint64_t q_va,
+                                           uint64_t pager_slab_va,
+                                           uint64_t hot_slot_ids_va,
+                                           uint64_t slab_mask_va,
+                                           uint64_t sinks_va,
+                                           uint32_t num_selected_slots,
+                                           uint32_t total_hot_slots,
+                                           uint32_t n_head, uint32_t n_head_kv,
+                                           uint32_t q_st_t, uint32_t q_st_h,
+                                           uint32_t out_st_h, uint32_t out_st_t,
+                                           uint32_t out_is_f16, float scale) {
   if (!ensure_initialized() || out_va == 0U || q_va == 0U || pager_slab_va == 0U ||
       hot_slot_ids_va == 0U || num_selected_slots == 0U || num_selected_slots > 1024U ||
       total_hot_slots == 0U || n_head == 0U || n_head_kv == 0U ||
@@ -3437,7 +3441,7 @@ bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
   spc.q_addr = q_va;
   spc.k_addr = pager_slab_va;
   spc.v_addr = pager_slab_va + k_page_bytes;
-  spc.mask_addr = 0U;
+  spc.mask_addr = slab_mask_va;
   spc.ranges_addr = 0U;
   spc.step_params_addr = 0U;
   spc.sinks_addr = hot_slot_ids_va; // selected hot_slot_id[0..num_selected_slots-1]
@@ -3446,14 +3450,15 @@ bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
   spc.n_head_kv = n_head_kv;
   spc.n_q = 1U;
   spc.scale = scale;
-  spc.q_st_t = n_head * 128U;
-  spc.q_st_h = 128U;
+  spc.q_st_t = q_st_t;
+  spc.q_st_h = q_st_h;
   spc.kv_st_k = 128U;
   spc.kv_st_g = 64U * 128U;
-  spc.mask_st_t = 0U;
-  spc.out_st_h = 128U;
-  spc.out_st_t = n_head * 128U;
-  spc.mask_pass = 64U | (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
+  spc.mask_st_t = (slab_mask_va != 0U) ? (total_hot_slots * 64U) : 0U;
+  spc.out_st_h = out_st_h;
+  spc.out_st_t = out_st_t;
+  spc.mask_pass = (slab_mask_va != 0U ? 1U : 0U) | 64U |
+                  (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
   if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), n_head_kv * q_chunks, 1U,
                      num_splits, false, false)) {
     return false;
@@ -3462,15 +3467,27 @@ bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
   PcFlashAttnCombine cpc{};
   cpc.out_addr = out_va;
   cpc.scratch_addr = g_attn_split_scratch_tls.va;
-  cpc.sinks_addr = 0U;
+  cpc.sinks_addr = sinks_va;
   cpc.n_head = n_head;
   cpc.n_q = 1U;
   cpc.num_splits = num_splits;
-  cpc.out_st_h = 128U;
-  cpc.out_st_t = n_head * 128U;
-  cpc.flags = 0U;
+  cpc.out_st_h = out_st_h;
+  cpc.out_st_t = out_st_t;
+  cpc.flags = (out_is_f16 != 0U ? 2U : 0U) | (sinks_va != 0U ? 32U : 0U);
   return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, 1U, 1U, false,
                        true);
+}
+
+bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
+                                        uint64_t pager_slab_va,
+                                        uint64_t hot_slot_ids_va,
+                                        uint32_t num_selected_slots,
+                                        uint32_t total_hot_slots,
+                                        uint32_t n_head, uint32_t n_head_kv,
+                                        float scale) {
+  return mf_vk_direct_nvme_paged_flash_attn_ex(
+      out_va, q_va, pager_slab_va, hot_slot_ids_va, 0ULL, 0ULL, num_selected_slots,
+      total_hot_slots, n_head, n_head_kv, n_head * 128U, 128U, 128U, n_head * 128U, 0U, scale);
 }
 
 bool mf_vk_queue_flush(void) {

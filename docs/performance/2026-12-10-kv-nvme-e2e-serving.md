@@ -113,7 +113,19 @@ Direct indirect slot-interleaved NVMe-paged FlashAttention (`ggml_flash_attn_gqa
 | Bounded `ImportedHost` GPU BDA Hot Slab | **`16 MiB`** (`128` hot slots × `128 KiB`) → **`224x` virtual context-to-VRAM expansion** |
 | Physical Cold NVMe Store Populated | `1,792` pages = **`224.0 MiB`** (`14.0x` physical overcommit; `100%` cold `resident_pages == 0` before decode) |
 | Sparse Attention Selection / Layer | `32` pages/layer (`2` sinks + `24` cold Top-K + `6` recent = `2,048` tok, **`32.0x` KV reduction**) |
-| **Steady-State 28-Layer 64K Cold Decode Pass** | **`32.91 ms`** (`1.18 ms/layer`, `112.0 MiB` cold `io_uring` `O_DIRECT` DMA, **`3.32 GB/s`** sustained end-to-end NVMe→GPU→FlashAttention) |
+| **Steady-State 28-Layer 64K Cold Decode Pass** | **`32.62 ms`** (`1.17 ms/layer`, `112.0 MiB` cold `io_uring` `O_DIRECT` DMA, **`3.35 GB/s`** sustained end-to-end NVMe→GPU→FlashAttention) |
 | Pager Efficiency (`896` cold faults / pass) | **`768` clean LRU evictions skipped**, **`0` dirty writebacks** (zero write amplification) |
 | Numerical Parity (all `28 × 28 × 128 = 100,352` floats) | **`worst_f64_ref_err = 5.245e-06`** vs float64 CPU FlashAttention reference |
 | Planted 64K Needle Recall (tokens `6,400..54,784`) | **`28/28` layers PASS**, **`worst_64k_needle_err = 1.207e-03`** |
+
+### 6. Live Real-Model 16K NVMe-Paged Streaming Inside Stock `llama-server` (`METAFLUX_NVME_PAGED_EXEC=1`, `Qwen2.5-7B-Instruct-Q4_K_M`)
+
+End-to-end live `GGML_OP_FLASH_ATTN_EXT` integration in `adapters/ggml/src/ggml_metaflux_kvtier.c` (`mf_kv_pager_t` + `O(layer_pages)` zero-malloc `mf_kv_sparse_router_t` + deferred-unpin double-buffered `hot_slot_ids` + `mf_vk_direct_nvme_paged_flash_attn_ex` with per-slot exact `f16` mask & `dst_f16_va` fused activation) running stock `llama-server` on **`Qwen2.5-7B-Instruct-Q4_K_M`** (`-c 18432`, `16,248` prompt tokens = `~889 MiB` KV across 28 layers, middle needle `MF-NEEDLE-DEEPSELECT-16K` at ~token 8,000):
+
+| Mode (`METAFLUX_NVME_PAGED_EXEC=1`) | Bounded GPU BDA Hot Slab | Physical NVMe Overcommit | Steady 64-tok Decode | Hot-Hit Rate / Real NVMe DMA (`3,528` dispatches) | Middle Needle (`MF-NEEDLE-DEEPSELECT-16K`) |
+|---|---:|---:|---:|---|---|
+| **Ultra-Bounded Streaming (`HOT_SLOTS=128`)** | **`16 MiB`** (`128 × 128 KiB`) | **`55.6x`** | **`8.64 tok/s`** (`7,294.8 ms`, `115.8 ms/tok`) | `110,781` cold faults, `107,073` clean evicts, **`13,847.6 MiB` (`13.52 GiB`) `io_uring` `O_DIRECT` DMA** | **100% PASS (2/2 turns)** |
+| **Working-Set Cached (`HOT_SLOTS=1024`)** | **`128 MiB`** (`1,024 × 128 KiB`) | **`7.0x`** | **`12.32 tok/s`** (`5,112.9 ms`, `81.2 ms/tok`) | **`87.6%` hot hits (`100,646` hits / `14,266` faults)**, `13,251` clean evicts, **`1,783.2 MiB` DMA** | **100% PASS (2/2 turns)** |
+
+- **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-paged`)**: `METAFLUX_NVME_PAGED_EXEC=1 METAFLUX_NVME_PAGED_FORCE_COLD=1 METAFLUX_NVME_PAGED_HOT_SLOTS=64` (`8 MiB` slab) + `METAFLUX_NVME_MOE_EXEC=1`: `16,384 -> 2,048` tok (`8.0x`), `cold_faults=32`, `dma_read=4.0 MiB`, **`worst_needle_err = 0.001006` PASS** (`0.52 s`).
+- **Hot-path optimization impact**: Replacing `mf_kv_sparse_router_select()`'s `O(65,536)` dual full-table scan with an `O(layer_pages)` zero-malloc intrusive list, eliminating the 2nd per-layer `mf_queue_flush()` via deferred unpin (`56 → 28` GPU syncs/tok), and preserving shared prefix pages across multi-turn prompts lifted live `16 MiB` decode by **`+31.7%`** (`6.56 → 8.64 tok/s`) and `128 MiB` decode by **`+86.7%`** (`6.60 → 12.32 tok/s`).

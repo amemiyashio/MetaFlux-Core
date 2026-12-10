@@ -445,6 +445,13 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
       PROPERTIES LABELS "vulkan;vulkan-uni;nvme;ggml;integration;check:vulkan-ggml-nvme-integrated"
                  ENVIRONMENT "METAFLUX_NVME_AUTO=1;METAFLUX_NVME_MOE_TIER=1;METAFLUX_NVME_MOE_EXEC=1;METAFLUX_NVME_MOE_HOT_SLOTS=8;METAFLUX_NVME_SPARSE_EXEC=1;METAFLUX_NVME_SPARSE_MIN_CTX=10000;METAFLUX_VERIFY_NVME_TELEMETRY=1;METAFLUX_NVME_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_int_tmp;METAFLUX_NVME_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_int_tmp"
                  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
+
+    add_test(NAME metaflux.vulkan-uni.ggml-nvme-paged
+      COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
+    set_tests_properties(metaflux.vulkan-uni.ggml-nvme-paged
+      PROPERTIES LABELS "vulkan;vulkan-uni;nvme;ggml;integration;check:vulkan-ggml-nvme-paged"
+                 ENVIRONMENT "METAFLUX_NVME_AUTO=1;METAFLUX_NVME_MOE_TIER=1;METAFLUX_NVME_MOE_EXEC=1;METAFLUX_NVME_MOE_HOT_SLOTS=8;METAFLUX_NVME_PAGED_EXEC=1;METAFLUX_NVME_PAGED_FORCE_COLD=1;METAFLUX_NVME_PAGED_HOT_SLOTS=64;METAFLUX_NVME_SPARSE_MIN_CTX=10000;METAFLUX_VERIFY_NVME_TELEMETRY=1;METAFLUX_NVME_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_paged_tmp;METAFLUX_NVME_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_paged_tmp"
+                 RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
     set_tests_properties(metaflux.vulkan-uni.ggml-w4
       PROPERTIES ENVIRONMENT "MF_METAFLUX_W4_WMMA16=0")
     if(NOT TARGET metaflux_kl_self_consistency)
