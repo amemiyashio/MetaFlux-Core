@@ -398,6 +398,197 @@ static void run_gpu_yarn_rope_parity_test(void) {
   (void)mf_vk_direct_free(src_host, x_bytes);
 }
 
+static uint16_t test_f32_to_f16(float x) {
+  uint32_t u = 0U;
+  memcpy(&u, &x, sizeof(u));
+  uint32_t sign = (u >> 16) & 0x8000U;
+  int32_t exp = (int32_t)((u >> 23) & 0xFFU) - 127 + 15;
+  uint32_t mant = u & 0x7FFFFFU;
+  if (exp <= 0) return (uint16_t)sign;
+  if (exp >= 31) return (uint16_t)(sign | 0x7C00U);
+  return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000U) >> 13));
+}
+
+static float test_f16_to_f32(uint16_t h) {
+  uint32_t sign = (uint32_t)(h & 0x8000U) << 16;
+  uint32_t exp = (uint32_t)(h >> 10) & 0x1FU;
+  uint32_t mant = (uint32_t)(h & 0x3FFU);
+  uint32_t u = 0U;
+  if (exp == 0U) {
+    u = sign;
+  } else if (exp == 31U) {
+    u = sign | 0x7F800000U | (mant << 13);
+  } else {
+    u = sign | ((exp + 112U) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
+  const uint32_t n_q = 64U;
+  const uint32_t n_kv = 192U;
+  const uint32_t n_head = 8U;
+  const uint32_t n_head_kv = 2U;
+  const uint32_t dv = 128U;
+  const uint32_t group = n_head / n_head_kv;
+  const float scale = 1.0f / sqrtf((float)dv);
+
+  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t o_bytes = q_bytes;
+  void *q_host = NULL, *o_host = NULL;
+  uint64_t q_va = 0ULL, o_va = 0ULL;
+  assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_host, &q_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_host, &o_va) == 0);
+
+  float* q = (float*)q_host;
+  for (uint32_t i = 0U; i < n_q * n_head * dv; ++i) {
+    q[i] = sinf((float)i * 0.071f) * 0.45f + cosf((float)i * 0.029f) * 0.25f;
+  }
+
+  float* k_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
+  float* v_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
+  assert(k_ref != NULL && v_ref != NULL);
+
+  for (uint32_t fmt = 0U; fmt < 2U; ++fmt) {
+    const int is_q4 = (fmt == 1U);
+    const size_t blk_bytes = is_q4 ? 18U : 34U;
+    const size_t row_bytes = 4U * blk_bytes; /* D=128 = 4 blocks of 32 */
+    const size_t kv_st_g = row_bytes;
+    const size_t kv_st_k = (size_t)n_head_kv * row_bytes;
+    const size_t kv_bytes = (size_t)n_kv * kv_st_k;
+
+    void *k_host = NULL, *v_host = NULL;
+    uint64_t k_va = 0ULL, v_va = 0ULL;
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &k_host, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &v_host, &v_va) == 0);
+    uint8_t* kb = (uint8_t*)k_host;
+    uint8_t* vb = (uint8_t*)v_host;
+
+    for (uint32_t t = 0U; t < n_kv; ++t) {
+      for (uint32_t g = 0U; g < n_head_kv; ++g) {
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kb + (size_t)t * kv_st_k + (size_t)g * kv_st_g + b * blk_bytes;
+          uint8_t* vp = vb + (size_t)t * kv_st_k + (size_t)g * kv_st_g + b * blk_bytes;
+          const float kd_raw = 0.012f + 0.004f * (float)((t + g + b) & 7U);
+          const float vd_raw = 0.015f + 0.003f * (float)((t * 3U + g + b) & 7U);
+          const uint16_t kd_h = test_f32_to_f16(kd_raw);
+          const uint16_t vd_h = test_f32_to_f16(vd_raw);
+          const float kd = test_f16_to_f32(kd_h);
+          const float vd = test_f16_to_f32(vd_h);
+          memcpy(kp, &kd_h, 2U);
+          memcpy(vp, &vd_h, 2U);
+          float* kr = k_ref + ((size_t)t * n_head_kv + g) * dv + b * 32U;
+          float* vr = v_ref + ((size_t)t * n_head_kv + g) * dv + b * 32U;
+          if (!is_q4) {
+            int8_t* kq = (int8_t*)(kp + 2U);
+            int8_t* vq = (int8_t*)(vp + 2U);
+            for (uint32_t e = 0U; e < 32U; ++e) {
+              const int8_t kv_i = (int8_t)(((int)((t * 17U + g * 31U + b * 13U + e * 7U) % 121U)) - 60);
+              const int8_t vv_i = (int8_t)(((int)((t * 23U + g * 19U + b * 11U + e * 5U) % 121U)) - 60);
+              kq[e] = kv_i;
+              vq[e] = vv_i;
+              kr[e] = kd * (float)kv_i;
+              vr[e] = vd * (float)vv_i;
+            }
+          } else {
+            uint8_t* kq = kp + 2U;
+            uint8_t* vq = vp + 2U;
+            for (uint32_t e = 0U; e < 16U; ++e) {
+              const uint8_t klo = (uint8_t)((t * 7U + g * 5U + b * 3U + e) & 15U);
+              const uint8_t khi = (uint8_t)((t * 11U + g * 3U + b * 7U + e + 5U) & 15U);
+              const uint8_t vlo = (uint8_t)((t * 13U + g * 9U + b * 5U + e + 2U) & 15U);
+              const uint8_t vhi = (uint8_t)((t * 5U + g * 11U + b * 9U + e + 7U) & 15U);
+              kq[e] = (uint8_t)(klo | (khi << 4));
+              vq[e] = (uint8_t)(vlo | (vhi << 4));
+              kr[e] = kd * (float)((int)klo - 8);
+              kr[16U + e] = kd * (float)((int)khi - 8);
+              vr[e] = vd * (float)((int)vlo - 8);
+              vr[16U + e] = vd * (float)((int)vhi - 8);
+            }
+          }
+        }
+      }
+    }
+
+    memset(o_host, 0, o_bytes);
+    mf_compute_attention_request areq;
+    memset(&areq, 0, sizeof(areq));
+    areq.out = o_va;
+    areq.q = q_va;
+    areq.k = k_va;
+    areq.v = v_va;
+    areq.mask = 0ULL;
+    areq.dv = dv;
+    areq.n_kv = n_kv;
+    areq.n_head = n_head;
+    areq.n_head_kv = n_head_kv;
+    areq.n_q = n_q;
+    areq.scale = scale;
+    areq.q_st_t = n_head * dv;
+    areq.q_st_h = dv;
+    areq.kv_st_k = (uint32_t)kv_st_k;
+    areq.kv_st_g = (uint32_t)kv_st_g;
+    areq.mask_st_t = 0U;
+    areq.out_st_h = dv;
+    areq.out_st_t = n_head * dv;
+    areq.mask_pass = (is_q4 ? 8U : 4U) | 16U; /* kv_q4_0/kv_q8_0 + causal */
+
+    mf_compute_context ctx = mf_vk_direct_context();
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq),
+                                NULL, 0U) == MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    const float* out = (const float*)o_host;
+    const uint32_t causal_base = n_kv - n_q;
+    double worst = 0.0;
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      const uint32_t k_lim = causal_base + tq + 1U;
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        const uint32_t g = h / group;
+        const float* qr = q + ((size_t)tq * n_head + h) * dv;
+        double scores[192];
+        double smax = -1e30;
+        for (uint32_t tk = 0U; tk < k_lim; ++tk) {
+          const float* kr = k_ref + ((size_t)tk * n_head_kv + g) * dv;
+          double dot = 0.0;
+          for (uint32_t d = 0U; d < dv; ++d) dot += (double)qr[d] * (double)kr[d];
+          scores[tk] = dot * (double)scale;
+          if (scores[tk] > smax) smax = scores[tk];
+        }
+        double denom = 0.0;
+        for (uint32_t tk = 0U; tk < k_lim; ++tk) {
+          scores[tk] = exp(scores[tk] - smax);
+          denom += scores[tk];
+        }
+        const float* orow = out + ((size_t)tq * n_head + h) * dv;
+        for (uint32_t d = 0U; d < dv; ++d) {
+          double acc = 0.0;
+          for (uint32_t tk = 0U; tk < k_lim; ++tk) {
+            const float* vr = v_ref + ((size_t)tk * n_head_kv + g) * dv;
+            acc += (scores[tk] / denom) * (double)vr[d];
+          }
+          const double err = fabs((double)orow[d] - acc);
+          if (err > worst) worst = err;
+        }
+      }
+    }
+    printf("WMMA CoopMat FlashAttn-2 %s KV Parity (n_q=%u, n_kv=%u, causal): worst_err=%.3e (PASS)\n",
+           is_q4 ? "Q4_0" : "Q8_0", n_q, n_kv, worst);
+    fflush(stdout);
+    assert(worst < 2.5e-3);
+
+    (void)mf_vk_direct_free(v_host, kv_bytes);
+    (void)mf_vk_direct_free(k_host, kv_bytes);
+  }
+
+  free(v_ref);
+  free(k_ref);
+  (void)mf_vk_direct_free(o_host, o_bytes);
+  (void)mf_vk_direct_free(q_host, q_bytes);
+}
+
 int main(void) {
   if (mf_vk_direct_init() != 0) {
     fprintf(stderr, "test_vulkan_sparse_moe_e2e: Vulkan-Uni init failed\n");
@@ -427,6 +618,7 @@ int main(void) {
   rmdir(dir);
 
   run_gpu_yarn_rope_parity_test();
+  run_gpu_quant_coopmat_flash_attn_parity_test();
   run_p3_live_sparse_kv_gpu_test(&cfg);
   run_p4_live_moe_nvme_gemm_test(&cfg);
   printf("metaflux.vulkan-uni.kv-sparse-moe-e2e: ALL PASSED\n");
