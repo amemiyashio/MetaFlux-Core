@@ -451,10 +451,7 @@ size_t KvHttpServer::memfd_bucket_index(uint32_t payload_bytes) {
 }
 
 bool KvHttpServer::has_memfd_ipc() const {
-  for (size_t i = 0U; i < kNumMemfdBuckets; ++i) {
-    if (memfd_buckets_[i].fd >= 0) return true;
-  }
-  return false;
+  return memfd_ipc_used_.load(std::memory_order_acquire);
 }
 
 bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
@@ -480,6 +477,7 @@ bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
     }
     b.symlink_fname = std::move(fname);
   }
+  memfd_ipc_used_.store(true, std::memory_order_release);
   return true;
 }
 
@@ -525,6 +523,7 @@ void KvHttpServer::release_memfd_buckets() {
       b.fd = -1;
     }
   }
+  memfd_ipc_used_.store(false, std::memory_order_release);
 }
 
 bool KvHttpServer::restore_slot_into_upstream(
@@ -718,6 +717,10 @@ void KvHttpServer::stop() {
     close(listen_fd_);
     listen_fd_ = -1;
   }
+  {
+    std::unique_lock<std::mutex> lk(clients_mu_);
+    clients_cv_.wait(lk, [this]() { return active_clients_ == 0U; });
+  }
   if (persist_thread_.joinable()) {
     {
       std::lock_guard<std::mutex> lk(persist_mu_);
@@ -742,8 +745,17 @@ void KvHttpServer::serve_forever() {
       break;
     }
     set_tcp_nodelay(cfd);
-    handle_client(cfd);
-    close(cfd);
+    {
+      std::lock_guard<std::mutex> lk(clients_mu_);
+      active_clients_++;
+    }
+    std::thread([this, cfd]() {
+      handle_client(cfd);
+      close(cfd);
+      std::lock_guard<std::mutex> lk(clients_mu_);
+      if (active_clients_ > 0U) active_clients_--;
+      if (active_clients_ == 0U) clients_cv_.notify_all();
+    }).detach();
   }
 }
 
@@ -796,7 +808,9 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
 }
 
 bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
-                                         const std::string& body) {
+                                         const std::string& body,
+                                         bool* out_http_ok) {
+  if (out_http_ok != nullptr) *out_http_ok = false;
   int fd = connect_upstream();
   if (fd < 0) return false;
   std::ostringstream req;
@@ -813,11 +827,25 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
   }
   char buf[8192];
   ssize_t n;
+  bool checked_status = false;
+  bool client_ok = true;
   while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
-    if (!send_all(client_fd, buf, static_cast<size_t>(n))) break;
+    if (!checked_status) {
+      checked_status = true;
+      std::string first(buf, static_cast<size_t>(n < 32 ? n : 32));
+      if (out_http_ok != nullptr &&
+          (first.find(" 200 ") != std::string::npos ||
+           first.find(" 200\r") != std::string::npos)) {
+        *out_http_ok = true;
+      }
+    }
+    if (!send_all(client_fd, buf, static_cast<size_t>(n))) {
+      client_ok = false;
+      break;
+    }
   }
   close(fd);
-  return true;
+  return client_ok;
 }
 
 void KvHttpServer::handle_client(int client_fd) {
@@ -832,26 +860,33 @@ void KvHttpServer::handle_client(int client_fd) {
   std::string method, path;
   rl >> method >> path;
 
-  /* Fast SSE streaming pass-through with zero-disk memfd NVMe prefix restore. */
+  /* Fast SSE streaming pass-through with zero-disk memfd NVMe prefix restore
+   * AND automatic async NVMe slot persistence on cold SSE miss! */
   if (method == "POST" &&
       (path == "/completion" || path == "/v1/completions" ||
        path == "/v1/chat/completions") &&
       json_has_stream_true(body)) {
+    std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
     std::string prefix_key;
     uint64_t slot_id = cfg_.default_slot_id;
     (void)extract_json_string_field(body, "model", model);
     (void)extract_json_u64_field(body, "id_slot", slot_id);
     bool force_restore = header_has_force_restore(head);
-    if (derive_prefix_key(path, body, prefix_key)) {
-      std::string res_key = model + "|" + prefix_key;
+    bool has_key = derive_prefix_key(path, body, prefix_key);
+    bool restored_from_nvme = false;
+    bool resident_hit = false;
+    std::string res_key = has_key ? (model + "|" + prefix_key) : std::string{};
+    if (has_key) {
       auto it = slot_resident_keys_.find(slot_id);
       if (!force_restore && it != slot_resident_keys_.end() &&
           it->second == res_key) {
+        resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
         if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                        nullptr, nullptr)) {
+          restored_from_nvme = true;
           slot_resident_keys_[slot_id] = res_key;
         }
       } else {
@@ -860,11 +895,24 @@ void KvHttpServer::handle_client(int client_fd) {
     } else {
       slot_resident_keys_.erase(slot_id);
     }
-    if (!stream_proxy_upstream(client_fd, path, body)) {
+    bool http_ok = false;
+    bool streamed_ok = stream_proxy_upstream(client_fd, path, body, &http_ok);
+    if (!streamed_ok && !http_ok) {
       const char* err =
           "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 31\r\nConnection: "
           "close\r\n\r\n{\"error\":\"upstream unreachable\"}";
       (void)send_all(client_fd, err, std::strlen(err));
+      return;
+    }
+    /* Close client write side immediately so client sees zero added latency,
+     * then persist newly warmed cold SSE prefix asynchronously via memfd. */
+    shutdown(client_fd, SHUT_WR);
+    if (streamed_ok && http_ok && has_key && !restored_from_nvme &&
+        !resident_hit) {
+      if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                  nullptr, nullptr)) {
+        slot_resident_keys_[slot_id] = res_key;
+      }
     }
     return;
   }
@@ -919,12 +967,14 @@ std::string KvHttpServer::handle_request(const std::string& method,
   }
 
   if (method == "POST" && path == "/v1/kv/invalidate") {
+    std::lock_guard<std::mutex> up_lk(upstream_mu_);
     slot_resident_keys_.clear();
     out_status = 200;
     return "{\"invalidated\":true}";
   }
 
   if (method == "POST" && (path == "/v1/kv/save" || path == "/v1/kv/restore")) {
+    std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
     std::string prefix_key;
     uint64_t slot_id = cfg_.default_slot_id;
@@ -986,6 +1036,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
   if (method == "POST" &&
       (path == "/completion" || path == "/v1/completions" ||
        path == "/v1/chat/completions")) {
+    std::lock_guard<std::mutex> up_lk(upstream_mu_);
     std::string model = cfg_.default_model;
     std::string prefix_key;
     uint64_t slot_id = cfg_.default_slot_id;

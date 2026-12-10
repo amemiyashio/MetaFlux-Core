@@ -84,7 +84,7 @@ class KvHttpServer {
 
   void handle_client(int client_fd);
   bool stream_proxy_upstream(int client_fd, const std::string& path,
-                             const std::string& body);
+                             const std::string& body, bool* out_http_ok = nullptr);
   std::string handle_request(const std::string& method, const std::string& path,
                              const std::string& head, const std::string& body,
                              int& out_status, std::string& out_content_type);
@@ -98,10 +98,16 @@ class KvHttpServer {
   MemfdBucket memfd_buckets_[kNumMemfdBuckets];
   uint16_t bound_port_ = 0;
   std::atomic<bool> running_{false};
+  std::atomic<bool> memfd_ipc_used_{false};
   std::atomic<uint64_t> save_seq_{0};
   std::atomic<uint64_t> slot_resident_skips_{0};
 
+  std::mutex upstream_mu_;
   std::unordered_map<uint64_t, std::string> slot_resident_keys_;
+
+  std::mutex clients_mu_;
+  std::condition_variable clients_cv_;
+  uint32_t active_clients_ = 0U;
 
   mutable std::mutex persist_mu_;
   std::condition_variable persist_cv_;

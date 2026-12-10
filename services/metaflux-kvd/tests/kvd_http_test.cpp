@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -144,7 +145,14 @@ struct MockUpstream {
           resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
         } else if (req.find("POST /completion") != std::string::npos ||
                    req.find("POST /v1/chat/completions") != std::string::npos) {
-          if (slot_restored_in_ram.load()) {
+          if (req.find("SLOW_PROBE_250MS") != std::string::npos) {
+            usleep(250000);
+          }
+          if (req.find("\"stream\":true") != std::string::npos) {
+            resp_body = slot_restored_in_ram.load()
+                            ? "data: {\"choices\":[{\"delta\":{\"content\":\"warm-sse\"}}]}\n\ndata: [DONE]\n\n"
+                            : "data: {\"choices\":[{\"delta\":{\"content\":\"cold-sse\"}}]}\n\ndata: [DONE]\n\n";
+          } else if (slot_restored_in_ram.load()) {
             resp_body = "{\"content\":\"warm\",\"timings\":{\"prompt_n\":1}}";
           } else {
             resp_body = "{\"content\":\"cold\",\"timings\":{\"prompt_n\":4096}}";
@@ -248,6 +256,36 @@ int main() {
     assert(st == 200 && rag1.find("\"cold\"") != std::string::npos);
     assert(upstream.save_calls.load() == 3);
 
+    /* Test cold SSE ("stream":true) automatic async slot save + non-blocking
+     * concurrent /health & /v1/nvme/status during a 250ms in-flight upstream! */
+    std::string sse_cold_body =
+        "{\"kv_prefix_key\":\"sse-cold-key\",\"stream\":true,"
+        "\"prompt\":\"SLOW_PROBE_250MS\"}";
+    std::string sse_resp1;
+    int sse_st1 = 0;
+    std::thread slow_th([&]() {
+      sse_resp1 = http_request(static_cast<uint16_t>(port), "POST",
+                               "/completion", sse_cold_body, sse_st1);
+    });
+    usleep(40000); /* let slow request enter upstream */
+    auto t0 = std::chrono::steady_clock::now();
+    int hst = 0, sst = 0;
+    std::string h_conc =
+        http_request(static_cast<uint16_t>(port), "GET", "/health", "", hst);
+    std::string s_conc = http_request(static_cast<uint16_t>(port), "GET",
+                                      "/v1/nvme/status", "", sst);
+    auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    assert(hst == 200 && h_conc.find("metaflux-kvd") != std::string::npos);
+    assert(sst == 200 && s_conc.find("optimal_config") != std::string::npos);
+    assert(dt_ms < 150); /* MUST NOT block behind the 250ms upstream request! */
+    slow_th.join();
+    assert(sse_st1 == 200 && sse_resp1.find("cold-sse") != std::string::npos);
+    /* Wait briefly for post-shutdown async save_slot_from_upstream to enqueue. */
+    for (int w = 0; w < 50 && upstream.save_calls.load() < 4; ++w) usleep(10000);
+    assert(upstream.save_calls.load() == 4);
+
     /* Drain background async persist worker cleanly before shutdown. */
     srv.drain_persist_queue();
     assert(srv.pending_persist_jobs() == 0);
@@ -292,7 +330,7 @@ int main() {
                                      "/v1/chat/completions", chat_body2, st);
     assert(st == 200 && chat2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 2);
-    assert(upstream.save_calls.load() == 3); /* no redundant save on hit */
+    assert(upstream.save_calls.load() == 4); /* no redundant save on hit */
 
     /* Long user-message RAG cold-restart hit with DIFFERENT trailing question
      * AND reversed JSON key order ({"content":...,"role":"user"}). */
@@ -305,13 +343,23 @@ int main() {
                                     "/v1/chat/completions", rag_body2, st);
     assert(st == 200 && rag2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 3);
-    assert(upstream.save_calls.load() == 3);
+    assert(upstream.save_calls.load() == 4);
+
+    /* Verify cold-SSE prefix saved in Phase 1 restores cleanly on Phase 2 SSE! */
+    upstream.slot_restored_in_ram.store(false);
+    std::string sse_warm_body =
+        "{\"kv_prefix_key\":\"sse-cold-key\",\"stream\":true,\"prompt\":\"q2\"}";
+    std::string sse2 = http_request(static_cast<uint16_t>(port), "POST",
+                                    "/completion", sse_warm_body, st);
+    assert(st == 200 && sse2.find("warm-sse") != std::string::npos);
+    assert(upstream.restore_calls.load() == 4);
+    assert(upstream.save_calls.load() == 4);
 
     /* Repeat same prefix -> slot-residency fast path MUST skip NVMe restore! */
     std::string chat3 = http_request(static_cast<uint16_t>(port), "POST",
-                                     "/v1/chat/completions", rag_body2, st);
-    assert(st == 200 && chat3.find("\"warm\"") != std::string::npos);
-    assert(upstream.restore_calls.load() == 3);
+                                     "/completion", sse_warm_body, st);
+    assert(st == 200 && chat3.find("warm-sse") != std::string::npos);
+    assert(upstream.restore_calls.load() == 4);
 
     std::string status2 = http_request(static_cast<uint16_t>(port), "GET",
                                        "/v1/nvme/status", "", st);
@@ -326,7 +374,7 @@ int main() {
     std::string chat4 = http_request(static_cast<uint16_t>(port), "POST",
                                      "/v1/chat/completions", chat_body2, st);
     assert(st == 200 && chat4.find("\"warm\"") != std::string::npos);
-    assert(upstream.restore_calls.load() == 4);
+    assert(upstream.restore_calls.load() == 5);
 
     srv.stop();
     srv_th.join();
