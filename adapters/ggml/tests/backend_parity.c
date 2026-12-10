@@ -1554,6 +1554,70 @@ int main(int argc, char ** argv) {
     int nvme_ok = 1;
     const char * verify_nvme = getenv("METAFLUX_VERIFY_NVME_TELEMETRY");
     if (verify_nvme != NULL && strcmp(verify_nvme, "1") == 0) {
+        /* Live 16K Qwen2.5-7B-shape planted-needle DeepSelect sparse decode test. */
+        {
+            const int d = 128, nq = 1, heads = 28, kv_heads = 4, nk = 16384;
+            const float scale = 1.0f / sqrtf((float) d);
+            struct ggml_init_params sp = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true};
+            struct ggml_context * sctx = ggml_init(sp);
+            struct ggml_tensor * sq = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, d, nq, heads);
+            struct ggml_tensor * sk = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, d, nk, kv_heads);
+            struct ggml_tensor * sv = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, d, nk, kv_heads);
+            struct ggml_tensor * sm = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, nk, nq);
+            struct ggml_tensor * sout = ggml_flash_attn_ext(sctx, sq, sk, sv, sm, scale, 0.0f, 0.0f);
+            ggml_prec_set_acc(sout, GGML_PREC_F32);
+            struct ggml_cgraph * sgraph = ggml_new_graph(sctx);
+            ggml_build_forward_expand(sgraph, sout);
+            ggml_backend_buffer_t sbuf = ggml_backend_alloc_ctx_tensors_from_buft(sctx, buft);
+
+            float * qh = (float *) calloc((size_t) d * (size_t) heads, sizeof(float));
+            _Float16 * kh = (_Float16 *) calloc((size_t) d * (size_t) nk * (size_t) kv_heads, sizeof(_Float16));
+            _Float16 * vh = (_Float16 *) calloc((size_t) d * (size_t) nk * (size_t) kv_heads, sizeof(_Float16));
+            _Float16 * mh = (_Float16 *) calloc((size_t) nk, sizeof(_Float16));
+            for (int h = 0; h < heads; ++h) {
+                for (int j = 0; j < d; ++j) qh[h * d + j] = ((j % 2) == 0) ? 1.0f : -1.0f;
+            }
+            for (int g = 0; g < kv_heads; ++g) {
+                for (int c = 0; c < nk; ++c) {
+                    const bool needle = (c >= 6400 && c < 6464);
+                    _Float16 * kr = kh + ((size_t) g * (size_t) nk + (size_t) c) * (size_t) d;
+                    _Float16 * vr = vh + ((size_t) g * (size_t) nk + (size_t) c) * (size_t) d;
+                    for (int j = 0; j < d; ++j) {
+                        const float sign = ((j % 2) == 0) ? 1.0f : -1.0f;
+                        kr[j] = (_Float16) (needle ? (1.25f * sign) : (0.01f * sinf(0.13f * (float) (c + j))));
+                        vr[j] = (_Float16) (needle ? (1.5f + 0.01f * (float) j) : -0.5f);
+                    }
+                }
+            }
+            for (int c = 0; c < nk; ++c) mh[c] = (_Float16) 0.0f;
+            ggml_backend_tensor_set(sq, qh, 0, ggml_nbytes(sq));
+            ggml_backend_tensor_set(sk, kh, 0, ggml_nbytes(sk));
+            ggml_backend_tensor_set(sv, vh, 0, ggml_nbytes(sv));
+            ggml_backend_tensor_set(sm, mh, 0, ggml_nbytes(sm));
+
+            const bool s_ok = (sbuf != NULL) && (ggml_backend_graph_compute(backend, sgraph) == GGML_STATUS_SUCCESS);
+            float worst_needle_err = 0.0f;
+            if (s_ok) {
+                float got_row[128];
+                ggml_backend_tensor_get(sout, got_row, 0, sizeof(got_row));
+                for (int j = 0; j < d; ++j) {
+                    const float want = 1.5f + 0.01f * (float) j;
+                    const float diff = fabsf(got_row[j] - want);
+                    if (diff > worst_needle_err) worst_needle_err = diff;
+                }
+            }
+            printf("backend_parity: 16K DeepSelect sparse needle test ok=%d worst_needle_err=%.4g\n",
+                   s_ok ? 1 : 0, (double) worst_needle_err);
+            if (!s_ok || worst_needle_err > 0.05f) nvme_ok = 0;
+
+            free(qh);
+            free(kh);
+            free(vh);
+            free(mh);
+            if (sbuf) ggml_backend_buffer_free(sbuf);
+            ggml_free(sctx);
+        }
+
         typedef struct {
             uint32_t struct_size, nvme_resolved, nvme_active, pager_active;
             uint32_t router_active, moe_tier_active, chunk_bytes, min_sparse_ctx_tokens;
@@ -1561,15 +1625,27 @@ int main(int argc, char ** argv) {
             uint64_t pager_gpu_va, moe_gpu_va, attn_nodes_observed;
             uint64_t sparse_threshold_hits, moe_nodes_observed;
         } mf_kvtier_tel_t;
+        typedef struct {
+            uint32_t struct_size, sparse_exec_enabled, top_k_cold, page_tokens;
+            uint32_t min_sparse_ctx_tokens, active_layers;
+            uint64_t pages_indexed, sparse_exec_dispatches, dense_bypass_dispatches;
+            uint64_t tokens_evaluated_total, tokens_selected_total;
+            uint64_t compact_k_gpu_va, compact_v_gpu_va;
+        } mf_kvtier_sparse_t;
         typedef void (*mf_kvtier_tel_fn)(mf_kvtier_tel_t *);
+        typedef void (*mf_kvtier_sparse_fn)(mf_kvtier_sparse_t *);
         mf_kvtier_tel_fn tel_fn = (mf_kvtier_tel_fn) dlsym(module, "metaflux_ggml_kvtier_telemetry");
-        if (tel_fn == NULL) {
-            fprintf(stderr, "backend_parity: missing metaflux_ggml_kvtier_telemetry symbol\n");
+        mf_kvtier_sparse_fn sp_fn = (mf_kvtier_sparse_fn) dlsym(module, "metaflux_ggml_kvtier_sparse_stats");
+        if (tel_fn == NULL || sp_fn == NULL) {
+            fprintf(stderr, "backend_parity: missing metaflux_ggml_kvtier telemetry symbols\n");
             nvme_ok = 0;
         } else {
             mf_kvtier_tel_t tel;
+            mf_kvtier_sparse_t spst;
             memset(&tel, 0, sizeof(tel));
+            memset(&spst, 0, sizeof(spst));
             tel_fn(&tel);
+            sp_fn(&spst);
             printf("backend_parity: NVMe kvtier telemetry resolved=%u active=%u pager=%u(va=0x%llx) "
                    "router=%u moe=%u(va=0x%llx) attn=%llu sparse_hits=%llu max_n_kv=%u moe_ops=%llu\n",
                    tel.nvme_resolved, tel.nvme_active, tel.pager_active,
@@ -1577,12 +1653,27 @@ int main(int argc, char ** argv) {
                    (unsigned long long) tel.moe_gpu_va, (unsigned long long) tel.attn_nodes_observed,
                    (unsigned long long) tel.sparse_threshold_hits, tel.max_n_kv_seen,
                    (unsigned long long) tel.moe_nodes_observed);
-            nvme_ok = (tel.nvme_resolved == 1U && tel.nvme_active == 1U &&
+            printf("backend_parity: DeepSelect sparse stats enabled=%u dispatches=%llu pages=%llu "
+                   "tokens=%llu->%llu (%.1fx) compact_k_va=0x%llx\n",
+                   spst.sparse_exec_enabled, (unsigned long long) spst.sparse_exec_dispatches,
+                   (unsigned long long) spst.pages_indexed,
+                   (unsigned long long) spst.tokens_evaluated_total,
+                   (unsigned long long) spst.tokens_selected_total,
+                   spst.tokens_selected_total ? ((double) spst.tokens_evaluated_total / (double) spst.tokens_selected_total) : 0.0,
+                   (unsigned long long) spst.compact_k_gpu_va);
+            nvme_ok = nvme_ok &&
+                      (tel.nvme_resolved == 1U && tel.nvme_active == 1U &&
                        tel.pager_active == 1U && tel.router_active == 1U &&
-                       tel.pager_gpu_va != 0ULL && tel.max_n_kv_seen >= 8192U &&
+                       tel.pager_gpu_va != 0ULL && tel.max_n_kv_seen >= 16384U &&
                        tel.sparse_threshold_hits >= 1ULL &&
                        tel.moe_nodes_observed >= 1ULL &&
-                       tel.moe_tier_active == 1U && tel.moe_gpu_va != 0ULL);
+                       tel.moe_tier_active == 1U && tel.moe_gpu_va != 0ULL &&
+                       spst.sparse_exec_enabled == 1U &&
+                       spst.sparse_exec_dispatches >= 1ULL &&
+                       spst.pages_indexed == 256ULL &&
+                       spst.tokens_evaluated_total == 16384ULL &&
+                       spst.tokens_selected_total == 2048ULL &&
+                       spst.compact_k_gpu_va != 0ULL && spst.compact_v_gpu_va != 0ULL);
         }
     }
     const int all_ok = ok && nvme_ok;

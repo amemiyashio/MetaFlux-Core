@@ -72,3 +72,15 @@ Four isolated tenants (`7,594 + 9,033 + 8,066 + 16,234 = 40,927` tokens = **`2,2
 | `#6` Multi-Turn Resident `T_16K_D` (`0 ms` IPC fast path) | `39,337.1 ms` | **`411.3 ms`** | **`95.6x`** | `MF-DELTA-16K-NVME` (PASS) |
 
 - Live `libggml-metaflux-vulkan.so` telemetry confirmed automatic sparse tier arming at `n_kv=16384 (>= 8192), pager_gpu_va=0xffff800353400000` with `cache-hit` NVMe profile reload.
+
+### 3. In-Process `ggml` DeepSelect Sparse KV Execution A/B (16K Middle-Needle, `Qwen2.5-7B-Instruct-Q4_K_M`)
+
+Exercising `adapters/ggml/src/ggml_metaflux_kvtier.c` (`METAFLUX_NVME_SPARSE_EXEC=1`, `METAFLUX_NVME_SPARSE_TOPK=24`, GQA subspace-preserving `128`-dim landmarks, `64`-token pages, `ImportedHost` GPU BDA compact staging) with a secret passkey (`MF-NEEDLE-DEEPSELECT-16K`) planted in the **middle (~token 8,000)** of a `16,248`-token prompt (outside both sinks and recent window):
+
+| Mode | Avg Attended Tokens / Layer | KV Reduction | Middle-Needle Retrieval | 64-tok Decode Speed | Notes |
+|---|---:|---:|---|---:|---|
+| Dense Baseline (`METAFLUX_NVME_SPARSE_EXEC=0`) | `16,303` | `1.0x` | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `16.91 tok/s` | Single replayed UniGraph (`0` mid-token flushes) |
+| DeepSelect Sparse (`METAFLUX_NVME_SPARSE_EXEC=1`) | **`2,017`** (`1,764` dispatches, `28` layers) | **`8.1x`** | `MF-NEEDLE-DEEPSELECT-16K` (PASS) | `8.59 tok/s` | CPU-side router adds 28 `mf_queue_flush()` stalls + `112 MiB/tok` CPU gather |
+
+- **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-integrated`)**: `16,384 -> 2,048` tokens (`8.0x`), planted page-100 needle `worst_needle_err = 0.001006` (`PASS`).
+- **Architectural takeaway**: GQA subspace-preserving DeepSelect achieves lossless middle-needle recall at `8.1x` KV compression on real 7B inference. For in-RAM `<= 16K` contexts, Dense UniGraph remains the default (`METAFLUX_NVME_SPARSE_EXEC=0`); the clear next step to unlock both `> 20 tok/s` sparse decode speed AND `64K–256K` NVMe-paged contexts is moving landmark scoring + indirect page-table FlashAttention directly onto GPU shaders (eliminating the 28 CPU-GPU flushes and CPU gather copy).

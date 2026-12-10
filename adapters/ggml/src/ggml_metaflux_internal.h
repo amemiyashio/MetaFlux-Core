@@ -50,6 +50,22 @@ typedef struct mf_ggml_kvtier_telemetry_v1 {
     uint64_t moe_nodes_observed;
 } mf_ggml_kvtier_telemetry_v1;
 
+typedef struct mf_ggml_kvtier_sparse_stats_v1 {
+    uint32_t struct_size;
+    uint32_t sparse_exec_enabled;
+    uint32_t top_k_cold;
+    uint32_t page_tokens;
+    uint32_t min_sparse_ctx_tokens;
+    uint32_t active_layers;
+    uint64_t pages_indexed;
+    uint64_t sparse_exec_dispatches;
+    uint64_t dense_bypass_dispatches;
+    uint64_t tokens_evaluated_total;
+    uint64_t tokens_selected_total;
+    uint64_t compact_k_gpu_va;
+    uint64_t compact_v_gpu_va;
+} mf_ggml_kvtier_sparse_stats_v1;
+
 /* Device/bridge lifecycle (ggml_metaflux_backend.c) */
 bool metaflux_bridge_up(void);
 
@@ -63,6 +79,9 @@ mf_moe_tier_t * metaflux_ggml_moe_tier(uint32_t num_layers, uint32_t num_experts
 void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node);
 void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node);
 void metaflux_ggml_kvtier_telemetry(mf_ggml_kvtier_telemetry_v1 * out);
+void metaflux_ggml_kvtier_sparse_stats(mf_ggml_kvtier_sparse_stats_v1 * out);
+bool metaflux_kvtier_sparse_exec_enabled(void);
+bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va);
 
 /* Host-visible KFD buffer type & parallel/async transfers (ggml_metaflux_buffer.c) */
 ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);

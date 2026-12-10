@@ -639,7 +639,8 @@ static enum ggml_status metaflux_backend_graph_compute(ggml_backend_t backend, s
     uint32_t attn_mask_st[MF_VK_GRAPH_MAX_ATTN];
     uint32_t sig_n_attn = 0U;
 
-    if (mf_vk_graph_capture_enabled() && last_exec > 0 && mf_gpu_compute_enabled() &&
+    if (mf_vk_graph_capture_enabled() && !metaflux_kvtier_sparse_exec_enabled() &&
+        last_exec > 0 && mf_gpu_compute_enabled() &&
         mf_vk_graph_capture_supported()) {
         const uint64_t cur_gen = mf_vk_direct_generation();
         const uint64_t cur_map_epoch = mf_vk_direct_map_epoch();
@@ -1023,7 +1024,8 @@ vk_dispatch_retry:
                     const uint32_t k_cols = (uint32_t)attn_view->ne[0];
                     if (mf_tensor_address(attn_view, &src_va) &&
                         mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
-                        mf_ops_dispatch_attn_f16(node, f16_va)) {
+                        (metaflux_kvtier_try_sparse_attention(node, f16_va) ||
+                         mf_ops_dispatch_attn_f16(node, f16_va))) {
                         retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
                         activation.tensor = NULL;
                         const uint64_t v = input_version(&activation, attn_view);
@@ -1033,7 +1035,8 @@ vk_dispatch_retry:
                         continue;
                     }
                 }
-                dispatched = mf_ops_dispatch_versioned(node, 0);
+                dispatched = metaflux_kvtier_try_sparse_attention(node, 0ULL) ||
+                             mf_ops_dispatch_versioned(node, 0);
                 break;
             }
             case GGML_OP_ROPE: {
