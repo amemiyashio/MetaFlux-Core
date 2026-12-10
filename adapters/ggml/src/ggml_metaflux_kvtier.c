@@ -1343,19 +1343,38 @@ void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node) {
 
 typedef struct {
     const void * as_base;
+    const void * last_ids_ptr;
+    mf_moe_tier_t * tier;
     uint32_t layer_id;
     uint32_t n_experts;
     uint32_t expert_bytes;
     uint32_t as_fmt;
+    uint32_t last_uniq_ids[MF_MOE_MAX_TOPK];
+    uint32_t last_uniq_cnt;
     uint64_t first_hash;
 } mf_kvtier_moe_layer_t;
 
 static mf_kvtier_moe_layer_t g_moe_layers[64];
 static uint32_t g_moe_num_layers = 0U;
-static int32_t * g_moe_hot_ids = NULL;
-static size_t g_moe_hot_ids_bytes = 0U;
-static uint64_t g_moe_hot_ids_va = 0ULL;
+static int32_t * g_moe_hot_ids[2] = {NULL, NULL};
+static size_t g_moe_hot_ids_bytes[2] = {0U, 0U};
+static uint64_t g_moe_hot_ids_va[2] = {0ULL, 0ULL};
+static uint32_t g_moe_buf_idx = 0U;
+static mf_moe_tier_t * g_moe_prev_tier = NULL;
+static uint32_t g_moe_prev_layer_id = 0U;
+static uint32_t g_moe_prev_ids[MF_MOE_MAX_TOPK];
+static uint32_t g_moe_prev_cnt = 0U;
+static mf_moe_tier_t * g_moe_spec_tier = NULL;
+static uint32_t g_moe_spec_layer_id = UINT32_MAX;
+static mf_moe_prefetch_handle_t g_moe_spec_ph;
+static uint32_t g_moe_spec_ids[MF_MOE_MAX_TOPK];
+static uint32_t g_moe_spec_cnt = 0U;
+static int g_moe_spec_active = 0;
+static int g_moe_spec_prefetch_flag = 1;
 static uint64_t g_moe_exec_dispatches = 0ULL;
+static uint64_t g_moe_spec_launches = 0ULL;
+static uint64_t g_moe_spec_experts_prefetched = 0ULL;
+static uint64_t g_moe_spec_experts_hit = 0ULL;
 
 static bool kvtier_moe_exec_enabled(void) {
     static int checked = 0;
@@ -1363,19 +1382,49 @@ static bool kvtier_moe_exec_enabled(void) {
     if (!checked) {
         const char * env = getenv("METAFLUX_NVME_MOE_EXEC");
         enabled = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+        const char * sp = getenv("METAFLUX_NVME_MOE_SPEC_PREFETCH");
+        g_moe_spec_prefetch_flag = (sp != NULL && strcmp(sp, "0") == 0) ? 0 : 1;
         checked = 1;
     }
     return enabled != 0;
 }
 
-static bool kvtier_ensure_moe_hot_ids(size_t need_bytes) {
+static void kvtier_moe_finish_and_release_spec(void) {
+    if (!g_moe_spec_active || g_moe_spec_tier == NULL) {
+        g_moe_spec_active = 0;
+        g_moe_spec_tier = NULL;
+        g_moe_spec_layer_id = UINT32_MAX;
+        g_moe_spec_cnt = 0U;
+        return;
+    }
+    mf_moe_expert_view_t tmp_views[MF_MOE_MAX_TOPK];
+    if (mf_moe_tier_finish_prefetch(g_moe_spec_tier, &g_moe_spec_ph, tmp_views) == MF_KV_OK) {
+        (void)mf_moe_tier_unpin_experts(g_moe_spec_tier, g_moe_spec_layer_id,
+                                        g_moe_spec_ids, g_moe_spec_cnt);
+    }
+    g_moe_spec_active = 0;
+    g_moe_spec_tier = NULL;
+    g_moe_spec_layer_id = UINT32_MAX;
+    g_moe_spec_cnt = 0U;
+}
+
+static void kvtier_moe_release_prev(void) {
+    if (g_moe_prev_cnt > 0U && g_moe_prev_tier != NULL) {
+        (void)mf_moe_tier_unpin_experts(g_moe_prev_tier, g_moe_prev_layer_id,
+                                        g_moe_prev_ids, g_moe_prev_cnt);
+        g_moe_prev_cnt = 0U;
+        g_moe_prev_tier = NULL;
+    }
+}
+
+static bool kvtier_ensure_moe_hot_ids(uint32_t bidx, size_t need_bytes) {
     if (!metaflux_bridge_up()) return false;
     const size_t aligned = (need_bytes + 4095U) & ~((size_t)4095U);
-    if (g_moe_hot_ids != NULL && g_moe_hot_ids_bytes >= aligned) return true;
-    free(g_moe_hot_ids);
-    g_moe_hot_ids = NULL;
-    g_moe_hot_ids_bytes = 0U;
-    g_moe_hot_ids_va = 0ULL;
+    if (g_moe_hot_ids[bidx] != NULL && g_moe_hot_ids_bytes[bidx] >= aligned) return true;
+    free(g_moe_hot_ids[bidx]);
+    g_moe_hot_ids[bidx] = NULL;
+    g_moe_hot_ids_bytes[bidx] = 0U;
+    g_moe_hot_ids_va[bidx] = 0ULL;
     void * ptr = NULL;
     if (posix_memalign(&ptr, 4096U, aligned) != 0 || ptr == NULL) return false;
     memset(ptr, 0, aligned);
@@ -1384,9 +1433,9 @@ static bool kvtier_ensure_moe_hot_ids(size_t need_bytes) {
         free(ptr);
         return false;
     }
-    g_moe_hot_ids = (int32_t *)ptr;
-    g_moe_hot_ids_bytes = aligned;
-    g_moe_hot_ids_va = va;
+    g_moe_hot_ids[bidx] = (int32_t *)ptr;
+    g_moe_hot_ids_bytes[bidx] = aligned;
+    g_moe_hot_ids_va[bidx] = va;
     return true;
 }
 
@@ -1440,8 +1489,19 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
         return false;
     }
 
-    /* Flush pending GPU ops so ids tensor and weights are coherent in UMA RAM. */
+    /* Flush pending GPU ops so ids tensor and previous MoE GPU GEMV are complete. */
     if (!mf_queue_flush()) return false;
+    kvtier_moe_release_prev();
+
+    uint32_t spec_loaded_layer = UINT32_MAX;
+    uint32_t spec_loaded_ids[MF_MOE_MAX_TOPK];
+    uint32_t spec_loaded_cnt = 0U;
+    if (g_moe_spec_active) {
+        spec_loaded_layer = g_moe_spec_layer_id;
+        spec_loaded_cnt = g_moe_spec_cnt;
+        memcpy(spec_loaded_ids, g_moe_spec_ids, (size_t)spec_loaded_cnt * sizeof(uint32_t));
+        kvtier_moe_finish_and_release_spec();
+    }
 
     /* Find or persist this MoE weight tensor's experts into cold NVMe store. */
     mf_kvtier_moe_layer_t * ml = NULL;
@@ -1458,13 +1518,16 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     if (ml == NULL) {
         if (g_moe_num_layers >= 64U) return false;
         ml = &g_moe_layers[g_moe_num_layers];
+        memset(ml, 0, sizeof(*ml));
         ml->as_base = as->data;
+        ml->tier = tier;
         ml->layer_id = g_moe_num_layers++;
         ml->n_experts = n_experts;
         ml->expert_bytes = expert_bytes;
         ml->as_fmt = as_fmt;
         ml->first_hash = 0ULL;
     }
+    ml->tier = tier;
     if (ml->first_hash != fhash) {
         const uint8_t * base_bytes = (const uint8_t *)as->data;
         for (uint32_t e = 0U; e < n_experts; ++e) {
@@ -1491,9 +1554,8 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
                 if (uniq_ids[k] == (uint32_t)eid) { dup = true; break; }
             }
             if (!dup) {
-                if (u_cnt >= MF_MOE_MAX_TOPK || u_cnt >= mst.hot_expert_slots) {
-                    /* wait: allow up to exact mst.hot_expert_slots unique experts */
-                    if (u_cnt >= MF_MOE_MAX_TOPK || (u_cnt + 1U) > mst.hot_expert_slots) return false;
+                if (u_cnt >= MF_MOE_MAX_TOPK || (u_cnt + 1U) > mst.hot_expert_slots) {
+                    return false;
                 }
                 uniq_ids[u_cnt++] = (uint32_t)eid;
             }
@@ -1501,8 +1563,22 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     }
     if (u_cnt == 0U) return false;
 
+    if (spec_loaded_layer == ml->layer_id && spec_loaded_cnt > 0U) {
+        uint32_t hits = 0U;
+        for (uint32_t i = 0U; i < u_cnt; ++i) {
+            for (uint32_t j = 0U; j < spec_loaded_cnt; ++j) {
+                if (uniq_ids[i] == spec_loaded_ids[j]) {
+                    hits++;
+                    break;
+                }
+            }
+        }
+        g_moe_spec_experts_hit += hits;
+    }
+
+    const uint32_t bidx = g_moe_buf_idx & 1U;
     const size_t ids_need = (size_t)n_tokens * (size_t)n_used * sizeof(int32_t);
-    if (!kvtier_ensure_moe_hot_ids(ids_need)) return false;
+    if (!kvtier_ensure_moe_hot_ids(bidx, ids_need)) return false;
 
     /* Stream cold routed experts from NVMe -> ImportedHost GPU BDA hot slab. */
     mf_moe_prefetch_handle_t ph;
@@ -1515,7 +1591,7 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     /* Remap expert IDs -> resident hot_slot_id inside tier's ImportedHost GPU BDA slab. */
     for (uint32_t t = 0U; t < n_tokens; ++t) {
         const int32_t * src_row = (const int32_t *)(ids_bytes + (size_t)t * ids->nb[1]);
-        int32_t * dst_row = g_moe_hot_ids + (size_t)t * (size_t)n_used;
+        int32_t * dst_row = g_moe_hot_ids[bidx] + (size_t)t * (size_t)n_used;
         for (uint32_t u = 0U; u < n_used; ++u) {
             const uint32_t eid = (uint32_t)src_row[u];
             uint32_t hslot = 0U;
@@ -1533,7 +1609,7 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
         return false;
     }
     req.as = mst.base_gpu_va;
-    req.ids = g_moe_hot_ids_va;
+    req.ids = g_moe_hot_ids_va[bidx];
     req.as_nb1 = (uint64_t)as->nb[1];
     req.as_nb2 = (uint64_t)mst.expert_bytes_aligned;
     req.b_nb1 = (uint64_t)b->nb[1];
@@ -1550,12 +1626,61 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     req.flags = as_fmt;
 
     const bool ok = mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
-    if (ok) {
-        (void)mf_queue_flush();
-        g_moe_exec_dispatches++;
+    if (!ok) {
+        (void)mf_moe_tier_unpin_experts(tier, ml->layer_id, uniq_ids, u_cnt);
+        return false;
     }
-    (void)mf_moe_tier_unpin_experts(tier, ml->layer_id, uniq_ids, u_cnt);
-    return ok;
+
+    /* Defer unpin until next MoE node's opening flush or graph end (halves GPU flushes!),
+     * and record routing metadata for intra-layer exact (gate->up->down) / temporal overlap. */
+    g_moe_prev_tier = tier;
+    g_moe_prev_layer_id = ml->layer_id;
+    memcpy(g_moe_prev_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
+    g_moe_prev_cnt = u_cnt;
+    g_moe_buf_idx ^= 1U;
+    ml->last_ids_ptr = ids->data;
+    memcpy(ml->last_uniq_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
+    ml->last_uniq_cnt = u_cnt;
+    g_moe_exec_dispatches++;
+
+    /* Launch next MoE node's async io_uring O_DIRECT prefetch in hardware parallel
+     * with this node's GPU Q4_K/Q6_K/F16 MUL_MAT_ID execution! */
+    const uint32_t next_idx = ml->layer_id + 1U;
+    if (g_moe_spec_prefetch_flag && next_idx < g_moe_num_layers) {
+        const mf_kvtier_moe_layer_t * next_ml = &g_moe_layers[next_idx];
+        if (next_ml->tier != NULL) {
+            const uint32_t * pred_ids = NULL;
+            uint32_t pred_cnt = 0U;
+            if (next_ml->last_ids_ptr == ids->data && next_ml->n_experts == n_experts) {
+                /* Same ids tensor (e.g. gate->up->down within one MoE layer): 100% exact! */
+                pred_ids = uniq_ids;
+                pred_cnt = u_cnt;
+            } else if (next_ml->last_uniq_cnt > 0U) {
+                /* Cross-layer temporal speculation (down_L -> gate_{L+1}). */
+                pred_ids = next_ml->last_uniq_ids;
+                pred_cnt = next_ml->last_uniq_cnt;
+            }
+            if (pred_ids != NULL && pred_cnt > 0U) {
+                mf_moe_tier_stats_t nmst;
+                mf_moe_tier_get_stats(next_ml->tier, &nmst);
+                const uint32_t pinned_need =
+                    (next_ml->tier == tier) ? (u_cnt + pred_cnt) : pred_cnt;
+                if (pinned_need <= nmst.hot_expert_slots &&
+                    mf_moe_tier_begin_prefetch(next_ml->tier, next_ml->layer_id,
+                                               pred_ids, pred_cnt, 0ULL,
+                                               &g_moe_spec_ph) == MF_KV_OK) {
+                    g_moe_spec_tier = next_ml->tier;
+                    g_moe_spec_layer_id = next_ml->layer_id;
+                    memcpy(g_moe_spec_ids, pred_ids, (size_t)pred_cnt * sizeof(uint32_t));
+                    g_moe_spec_cnt = pred_cnt;
+                    g_moe_spec_active = 1;
+                    g_moe_spec_launches++;
+                    g_moe_spec_experts_prefetched += pred_cnt;
+                }
+            }
+        }
+    }
+    return true;
 #endif
 }
 
@@ -1622,6 +1747,9 @@ void metaflux_ggml_kvtier_moe_stats(mf_ggml_kvtier_moe_stats_v1 * out) {
     out->struct_size = (uint32_t)sizeof(*out);
     out->moe_exec_enabled = (uint32_t)kvtier_moe_exec_enabled();
     out->moe_exec_dispatches = g_moe_exec_dispatches;
+    out->spec_prefetches = g_moe_spec_launches;
+    out->spec_experts_prefetched = g_moe_spec_experts_prefetched;
+    out->spec_experts_hit = g_moe_spec_experts_hit;
     for (uint32_t b = 0U; b < g_moe_num_buckets; ++b) {
         if (g_moe_buckets[b].tier == NULL) continue;
         mf_moe_tier_stats_t mst;
@@ -1670,6 +1798,8 @@ void metaflux_kvtier_end_graph(void) {
         (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
         g_paged_prev_n = 0U;
     }
+    kvtier_moe_finish_and_release_spec();
+    kvtier_moe_release_prev();
 }
 
 __attribute__((destructor))
@@ -1725,10 +1855,12 @@ static void metaflux_kvtier_shutdown(void) {
     g_paged_slab_mask = NULL;
     g_paged_slab_mask_bytes = 0U;
     g_paged_slab_mask_va = 0ULL;
-    free(g_moe_hot_ids);
-    g_moe_hot_ids = NULL;
-    g_moe_hot_ids_bytes = 0U;
-    g_moe_hot_ids_va = 0ULL;
+    for (int b = 0; b < 2; ++b) {
+        free(g_moe_hot_ids[b]);
+        g_moe_hot_ids[b] = NULL;
+        g_moe_hot_ids_bytes[b] = 0U;
+        g_moe_hot_ids_va[b] = 0ULL;
+    }
     free(g_compact_k);
     free(g_compact_v);
     free(g_compact_mask);

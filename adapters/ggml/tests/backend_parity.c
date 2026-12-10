@@ -1415,6 +1415,118 @@ static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
     return true;
 }
 
+/* Live multi-node quantized MoE FFN pipeline (gate Q4_K -> up Q4_K -> mul -> down Q6_K)
+ * sharing one ids tensor across 2 tokens with disjoint expert routes, verifying
+ * deferred-unpin + 100%-exact intra-layer async NVMe expert prefetch overlap. */
+static bool moe_gate_up_down_pipeline_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
+                                             ggml_backend_buffer_type_t buft) {
+    const int K = 256, H = 256, N = 64, n_experts = 8, n_used = 2;
+    struct ggml_init_params params = {
+        ggml_tensor_overhead() * 24 + ggml_graph_overhead(), NULL, true,
+    };
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, K, H, n_experts);
+    struct ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, K, H, n_experts);
+    struct ggml_tensor * w_down = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, H, N, n_experts);
+    struct ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 1);
+    struct ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+    struct ggml_tensor * gate   = ggml_mul_mat_id(ctx, w_gate, x, ids);
+    struct ggml_tensor * up     = ggml_mul_mat_id(ctx, w_up, x, ids);
+    struct ggml_tensor * act    = ggml_mul(ctx, gate, up);
+    struct ggml_tensor * down   = ggml_mul_mat_id(ctx, w_down, act, ids);
+    if (!ggml_backend_dev_supports_op(dev, gate) || !ggml_backend_dev_supports_op(dev, down)) {
+        ggml_free(ctx);
+        return true;
+    }
+    struct ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, down);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (buf == NULL) {
+        ggml_free(ctx);
+        return false;
+    }
+
+    const size_t gh_elems = (size_t) K * H * n_experts;
+    const size_t dn_elems = (size_t) H * N * n_experts;
+    float * fg_src = (float *) malloc(gh_elems * sizeof(float));
+    float * fu_src = (float *) malloc(gh_elems * sizeof(float));
+    float * fd_src = (float *) malloc(dn_elems * sizeof(float));
+    float * fg_ref = (float *) malloc(gh_elems * sizeof(float));
+    float * fu_ref = (float *) malloc(gh_elems * sizeof(float));
+    float * fd_ref = (float *) malloc(dn_elems * sizeof(float));
+    void * wg_raw = malloc(ggml_nbytes(w_gate));
+    void * wu_raw = malloc(ggml_nbytes(w_up));
+    void * wd_raw = malloc(ggml_nbytes(w_down));
+    float x_h[256];
+    float got[64 * 2];
+
+    for (size_t i = 0; i < gh_elems; ++i) {
+        fg_src[i] = (float) (((int) ((i * 29 + 5) % 83)) - 41) * 0.015f;
+        fu_src[i] = (float) (((int) ((i * 41 + 11) % 79)) - 39) * 0.015f;
+    }
+    for (size_t i = 0; i < dn_elems; ++i) {
+        fd_src[i] = (float) (((int) ((i * 31 + 17) % 89)) - 44) * 0.015f;
+    }
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, fg_src, wg_raw, 0, (int64_t) H * n_experts, K, NULL);
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, fu_src, wu_raw, 0, (int64_t) H * n_experts, K, NULL);
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, fd_src, wd_raw, 0, (int64_t) N * n_experts, H, NULL);
+    ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(wg_raw, fg_ref, (int64_t) gh_elems);
+    ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(wu_raw, fu_ref, (int64_t) gh_elems);
+    ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(wd_raw, fd_ref, (int64_t) dn_elems);
+    ggml_backend_tensor_set(w_gate, wg_raw, 0, ggml_nbytes(w_gate));
+    ggml_backend_tensor_set(w_up,   wu_raw, 0, ggml_nbytes(w_up));
+    ggml_backend_tensor_set(w_down, wd_raw, 0, ggml_nbytes(w_down));
+
+    const int32_t tok_routes[2][2] = {{1, 5}, {2, 6}}; /* completely disjoint expert routes! */
+    bool ok = true;
+    float worst = 0.0f;
+    for (int tok = 0; tok < 2 && ok; ++tok) {
+        for (int k = 0; k < K; ++k) {
+            x_h[k] = (float) (((k * 17 + tok * 13 + 3) % 71) - 35) * 0.025f;
+        }
+        ggml_backend_tensor_set(x, x_h, 0, sizeof(x_h));
+        ggml_backend_tensor_set(ids, tok_routes[tok], 0, sizeof(tok_routes[tok]));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        ggml_backend_tensor_get(down, got, 0, sizeof(got));
+        for (int s = 0; s < n_used; ++s) {
+            const int e = tok_routes[tok][s];
+            double act_ref[256];
+            for (int h = 0; h < H; ++h) {
+                double g_acc = 0.0, u_acc = 0.0;
+                const float * gr = fg_ref + ((size_t) e * H + (size_t) h) * K;
+                const float * ur = fu_ref + ((size_t) e * H + (size_t) h) * K;
+                for (int k = 0; k < K; ++k) {
+                    g_acc += (double) gr[k] * (double) x_h[k];
+                    u_acc += (double) ur[k] * (double) x_h[k];
+                }
+                act_ref[h] = g_acc * u_acc;
+            }
+            for (int n = 0; n < N; ++n) {
+                double d_acc = 0.0;
+                const float * dr = fd_ref + ((size_t) e * N + (size_t) n) * H;
+                for (int h = 0; h < H; ++h) {
+                    d_acc += (double) dr[h] * act_ref[h];
+                }
+                const float diff = fabsf(got[s * N + n] - (float) d_acc);
+                if (diff > worst) worst = diff;
+            }
+        }
+    }
+    if (!isfinite(worst) || worst > 2e-4f) ok = false;
+    printf("backend_parity: moe gate(Q4_K)->up(Q4_K)->down(Q6_K) 2-tok pipeline worst=%.4g %s\n",
+           (double) worst, ok ? "PASS" : "FAIL");
+
+    free(wd_raw); free(wu_raw); free(wg_raw);
+    free(fd_ref); free(fu_ref); free(fg_ref);
+    free(fd_src); free(fu_src); free(fg_src);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: backend_parity <libggml-metaflux.so>\n");
@@ -1566,7 +1678,8 @@ int main(int argc, char ** argv) {
                    unigraph_dynamic_nkv_replay_parity(backend, buft) &&
                    fixed_sampling_proc_parity(reg, backend, buft) &&
                    attention_sinks_parity(backend, dev, buft) &&
-                   mul_mat_id_parity(backend, dev, buft);
+                   mul_mat_id_parity(backend, dev, buft) &&
+                   moe_gate_up_down_pipeline_parity(backend, dev, buft);
 
     int nvme_ok = 1;
     const char * verify_nvme = getenv("METAFLUX_VERIFY_NVME_TELEMETRY");
@@ -1653,6 +1766,7 @@ int main(int argc, char ** argv) {
             uint32_t struct_size, moe_exec_enabled, hot_expert_slots, stored_experts;
             uint64_t moe_exec_dispatches, hot_hits, cold_loads, evictions;
             uint64_t bytes_dma_read, base_gpu_va;
+            uint64_t spec_prefetches, spec_experts_prefetched, spec_experts_hit;
         } mf_kvtier_moe_t;
         typedef void (*mf_kvtier_tel_fn)(mf_kvtier_tel_t *);
         typedef void (*mf_kvtier_sparse_fn)(mf_kvtier_sparse_t *);
@@ -1689,11 +1803,15 @@ int main(int argc, char ** argv) {
                    spst.tokens_selected_total ? ((double) spst.tokens_evaluated_total / (double) spst.tokens_selected_total) : 0.0,
                    (unsigned long long) spst.compact_k_gpu_va);
             printf("backend_parity: MoE NVMe exec stats enabled=%u dispatches=%llu hot_slots=%u "
-                   "stored=%u cold_loads=%llu evictions=%llu dma_read=%lluB va=0x%llx\n",
+                   "stored=%u cold_loads=%llu evictions=%llu dma_read=%lluB va=0x%llx "
+                   "spec_overlap=%llu(%llu/%llu hit)\n",
                    moest.moe_exec_enabled, (unsigned long long) moest.moe_exec_dispatches,
                    moest.hot_expert_slots, moest.stored_experts,
                    (unsigned long long) moest.cold_loads, (unsigned long long) moest.evictions,
-                   (unsigned long long) moest.bytes_dma_read, (unsigned long long) moest.base_gpu_va);
+                   (unsigned long long) moest.bytes_dma_read, (unsigned long long) moest.base_gpu_va,
+                   (unsigned long long) moest.spec_prefetches,
+                   (unsigned long long) moest.spec_experts_hit,
+                   (unsigned long long) moest.spec_experts_prefetched);
             nvme_ok = nvme_ok &&
                       (tel.nvme_resolved == 1U && tel.nvme_active == 1U &&
                        tel.pager_active == 1U && tel.router_active == 1U &&
@@ -1708,11 +1826,13 @@ int main(int argc, char ** argv) {
                        spst.tokens_selected_total == 2048ULL &&
                        spst.compact_k_gpu_va != 0ULL && spst.compact_v_gpu_va != 0ULL &&
                        moest.moe_exec_enabled == 1U &&
-                       moest.moe_exec_dispatches >= 2ULL &&
-                       moest.stored_experts >= 16U &&
-                       moest.cold_loads >= 8ULL &&
+                       moest.moe_exec_dispatches >= 12ULL &&
+                       moest.stored_experts >= 72U &&
+                       moest.cold_loads >= 36ULL &&
                        moest.bytes_dma_read > 0ULL &&
-                       moest.base_gpu_va != 0ULL);
+                       moest.base_gpu_va != 0ULL &&
+                       moest.spec_prefetches >= 2ULL &&
+                       moest.spec_experts_hit >= 4ULL);
         }
     }
     const int all_ok = ok && nvme_ok;

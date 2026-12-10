@@ -77,6 +77,9 @@ typedef struct mf_ggml_kvtier_moe_stats_v1 {
     uint64_t evictions;
     uint64_t bytes_dma_read;
     uint64_t base_gpu_va;
+    uint64_t spec_prefetches;
+    uint64_t spec_experts_prefetched;
+    uint64_t spec_experts_hit;
 } mf_ggml_kvtier_moe_stats_v1;
 
 typedef struct mf_ggml_kvtier_paged_stats_v1 {

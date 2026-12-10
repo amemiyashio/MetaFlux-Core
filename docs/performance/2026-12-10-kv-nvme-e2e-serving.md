@@ -136,8 +136,9 @@ End-to-end live `GGML_OP_FLASH_ATTN_EXT` integration in `adapters/ggml/src/ggml_
 
 Extended RDNA3 Wave32 `ggml_mul_mat_id_f16.comp` (`pc.flags & 7u`: `0=F16, 1=F32, 2=Q8_0, 3=Q4_0, 4=Q4_K, 5=Q6_K`, zero CPU dequantization) and `adapters/ggml` (`metaflux_ops.c` + size-bucketed `mf_moe_tier_t` in `ggml_metaflux_kvtier.c` + hot-slot invalidation on expert overwrite in `transports/kvstore/src/moe_tier.c`):
 
-- **All-6-Format `GGML_OP_MUL_MAT_ID` NVMe Streaming Parity (`metaflux.vulkan-uni.ggml-nvme-integrated`, `48` experts across 6 formats sharing `8` hot slots, `cold_loads=36`, `evictions=28`, `dma_read=2.25 MiB`)**:
+- **All-6-Format `GGML_OP_MUL_MAT_ID` NVMe Streaming Parity + Intra-Layer Exact Overlap (`metaflux.vulkan-uni.ggml-nvme-integrated`, `72` cold experts across 9 mixed-quant layers sharing `8` hot slots, `cold_loads=48`, `evictions=40`, `dma_read=3.00 MiB`)**:
   - `f16` (`worst=1.907e-06`), `f32` (`worst=2.384e-06`), `q8_0` (`worst=1.907e-06`), `q4_0` (`worst=1.550e-06`), `q4_k` (`worst=1.431e-06`), `q6_k` (`worst=1.669e-06`) — **6/6 PASS**.
+  - **2-token `gate(Q4_K) → up(Q4_K) → mul → down(Q6_K)` pipeline** with completely disjoint expert routes (`{1,5}` → `{2,6}`): deferred-unpin + exact intra-layer shared-`ids` async NVMe prefetch overlap achieved **`spec_overlap=2 (4/4 hit = 100.0% exact)`**, **`worst = 2.098e-05` PASS**.
 - **Real-Scale `Qwen3-30B-A3B-Q4_K_M` MoE NVMe Benchmark (`metaflux.vulkan-uni.moe-q4k-nvme-tier`)**:
   - Geometry: `4` MoE layers × `64` `Q4_K` experts `[K=2048, N=768]` (`864 KiB`/expert, `3.55x` smaller than `F16`) = **`216.0 MiB` cold NVMe** streaming through a bounded **`13.5 MiB` (`16` hot slots) `ImportedHost` GPU BDA hot slab (`16.0x` physical MoE overcommit)** with double-buffered layer-overlapped Top-8 routing (`32` cold expert loads = `27.0 MiB` `io_uring` `O_DIRECT` DMA).
   - **Steady-state 4-layer cold `Q4_K` streaming + GPU GEMV**: **`5.04 ms`** (`1.26 ms/layer`, **`5.23 GB/s`** sustained end-to-end NVMe→GPU→`Q4_K` GEMV throughput — saturating WD_BLACK SN7100 peak!), `24,576` floats verified vs float64 CPU `Q4_K` reference (**`worst_err = 2.670e-05` PASS**).
