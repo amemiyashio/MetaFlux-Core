@@ -1165,9 +1165,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
     mf_kv_sparse_selection_t sel;
     memset(&sel, 0, sizeof(sel));
-    mf_vkv_page_id_t runner_ups[16];
+    mf_vkv_page_id_t runner_ups[32];
     uint32_t runner_up_n = 0U;
-    const uint32_t want_extra = g_paged_spec_prefetch_flag ? 12U : 0U;
+    const uint32_t want_extra = g_paged_spec_prefetch_flag ? 24U : 0U;
     if (mf_kv_sparse_router_select_ex(g_kv_router, seq_id, layer->layer_id, q_lm,
                                       g_sparse_top_k_cold, want_extra, &sel,
                                       want_extra ? runner_ups : NULL,
@@ -1323,7 +1323,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         }
     }
     const uint32_t spec_cap =
-        (pst.hot_slot_count >= 128U) ? 48U : MF_SPARSE_MAX_SELECTED;
+        (pst.hot_slot_count >= 128U) ? 56U : MF_SPARSE_MAX_SELECTED;
     for (uint32_t i = 0U; i < runner_up_n && spec_save_n < spec_cap &&
                           spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
         if (runner_ups[i].chunk_idx < full_pages) {

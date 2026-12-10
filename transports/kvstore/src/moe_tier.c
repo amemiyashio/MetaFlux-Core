@@ -59,6 +59,7 @@ struct mf_moe_tier {
   uint32_t* hot_slot_owner;
   mf_moe_meta_t* experts;
   uint64_t clock_tick;
+  uint64_t cold_preallocated_bytes;
 
   uint32_t resident_experts;
   uint32_t pinned_experts;
@@ -308,6 +309,20 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
     return MF_KV_ERR_IO;
   }
 
+  /* Optionally register a single contiguous hot-slab prefix as an io_uring fixed
+   * buffer within fixed_buffer_budget_bytes (O(1) range check -> IORING_OP_READ_FIXED). */
+  if (t->config.use_fixed_buffers &&
+      t->config.fixed_buffer_budget_bytes >= t->expert_bytes_aligned) {
+    size_t reg_len =
+        (size_t)(t->config.fixed_buffer_budget_bytes / t->expert_bytes_aligned) *
+        (size_t)t->expert_bytes_aligned;
+    if (reg_len > t->slab_bytes) reg_len = t->slab_bytes;
+    if (reg_len >= t->expert_bytes_aligned) {
+      void* base = (void*)t->slab_base;
+      (void)mf_blockio_register_buffers(t->cold_io, &base, &reg_len, 1U);
+    }
+  }
+
   *out_tier = t;
   return MF_KV_OK;
 }
@@ -352,6 +367,20 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
   pthread_mutex_lock(&tier->mu);
   uint32_t gidx = layer_id * tier->num_experts_per_layer + expert_id;
   mf_moe_meta_t* m = &tier->experts[gidx];
+
+  const uint64_t need_bytes = m->nvme_offset + (uint64_t)tier->expert_bytes_aligned;
+  if (need_bytes > tier->cold_preallocated_bytes) {
+    const uint64_t chunk = 64ULL * 1024ULL * 1024ULL;
+    const uint64_t cap =
+        (uint64_t)tier->total_experts * (uint64_t)tier->expert_bytes_aligned;
+    uint64_t target = ((need_bytes + chunk - 1ULL) / chunk) * chunk;
+    if (target > cap) target = cap;
+    if (mf_blockio_preallocate(tier->cold_io, target) == 0) {
+      tier->cold_preallocated_bytes = target;
+    } else {
+      tier->cold_preallocated_bytes = cap;
+    }
+  }
 
   int wrc = mf_blockio_rw_sync(tier->cold_io, MF_KV_IO_WRITE, m->nvme_offset,
                                aligned_buf, tier->expert_bytes_aligned,
