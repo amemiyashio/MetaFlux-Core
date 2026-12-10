@@ -13,9 +13,18 @@
 typedef struct mf_landmark_entry_s {
   mf_vkv_page_id_t id;
   uint32_t token_count;
+  uint32_t dense_pos;
   uint8_t occupied;
   uint8_t reserved[3];
 } mf_landmark_entry_t;
+
+typedef struct mf_layer_dense_s {
+  uint32_t count;
+  uint32_t cap;
+  mf_vkv_page_id_t* ids;
+  uint32_t* token_counts;
+  float* vecs; /* [count * summary_dim] contiguous for L2 sequential dot_f32 */
+} mf_layer_dense_t;
 
 typedef struct mf_cand_s {
   mf_vkv_page_id_t id;
@@ -32,9 +41,8 @@ struct mf_kv_sparse_router {
   uint32_t indexed_pages;
 
   mf_landmark_entry_t* entries;
-  float* landmarks; /* [max_pages * summary_dim] contiguous for cache locality */
-  int32_t* next_in_layer;
-  int32_t layer_head[MF_SPARSE_FAST_LAYERS];
+  float* landmarks; /* fallback for layer_id >= MF_SPARSE_FAST_LAYERS */
+  mf_layer_dense_t layers[MF_SPARSE_FAST_LAYERS];
 
   mf_cand_t* scratch_all;
   mf_cand_t* scratch_mand;
@@ -90,6 +98,33 @@ void mf_kv_sparse_router_opts_init_default(mf_kv_sparse_router_opts_t* out_opts,
   out_opts->max_indexed_pages = MF_SPARSE_DEFAULT_MAX_PAGES;
 }
 
+static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim,
+                              mf_vkv_page_id_t id, uint32_t token_count,
+                              const float* vec, uint32_t* out_pos) {
+  if (dl->count >= dl->cap) {
+    uint32_t new_cap = (dl->cap > 0U) ? (dl->cap * 2U) : 256U;
+    mf_vkv_page_id_t* n_ids =
+        (mf_vkv_page_id_t*)realloc(dl->ids, (size_t)new_cap * sizeof(*n_ids));
+    if (n_ids == NULL) return -1;
+    dl->ids = n_ids;
+    uint32_t* n_tc =
+        (uint32_t*)realloc(dl->token_counts, (size_t)new_cap * sizeof(*n_tc));
+    if (n_tc == NULL) return -1;
+    dl->token_counts = n_tc;
+    float* n_vecs = (float*)realloc(
+        dl->vecs, (size_t)new_cap * (size_t)dim * sizeof(float));
+    if (n_vecs == NULL) return -1;
+    dl->vecs = n_vecs;
+    dl->cap = new_cap;
+  }
+  uint32_t pos = dl->count++;
+  dl->ids[pos] = id;
+  dl->token_counts[pos] = token_count;
+  memcpy(dl->vecs + (size_t)pos * (size_t)dim, vec, (size_t)dim * sizeof(float));
+  if (out_pos != NULL) *out_pos = pos;
+  return 0;
+}
+
 int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
                                const mf_kv_pager_t* pager,
                                mf_kv_sparse_router_t** out_router) {
@@ -125,16 +160,12 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
       (mf_landmark_entry_t*)calloc(r->max_pages, sizeof(mf_landmark_entry_t));
   r->landmarks =
       (float*)calloc((size_t)r->max_pages * (size_t)r->summary_dim, sizeof(float));
-  r->next_in_layer = (int32_t*)malloc((size_t)r->max_pages * sizeof(int32_t));
-  if (r->entries == NULL || r->landmarks == NULL || r->next_in_layer == NULL) {
-    free(r->next_in_layer);
+  if (r->entries == NULL || r->landmarks == NULL) {
     free(r->landmarks);
     free(r->entries);
     free(r);
     return MF_KV_ERR_NOMEM;
   }
-  for (uint32_t i = 0U; i < r->max_pages; ++i) r->next_in_layer[i] = -1;
-  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) r->layer_head[l] = -1;
 
   *out_router = r;
   return MF_KV_OK;
@@ -142,10 +173,14 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
 
 void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router) {
   if (router == NULL) return;
+  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) {
+    free(router->layers[l].vecs);
+    free(router->layers[l].token_counts);
+    free(router->layers[l].ids);
+  }
   free(router->scratch_mid);
   free(router->scratch_mand);
   free(router->scratch_all);
-  free(router->next_in_layer);
   free(router->landmarks);
   free(router->entries);
   free(router);
@@ -157,16 +192,25 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
                                       uint32_t token_count) {
   if (router == NULL || landmark_vec == NULL) return MF_KV_ERR_INVALID_ARG;
 
+  const uint32_t tc = (token_count > 0U) ? token_count : router->tokens_per_page;
   uint32_t start = page_hash(page_id) % router->max_pages;
   int first_free = -1;
   for (uint32_t step = 0U; step < router->max_pages; ++step) {
     uint32_t idx = (start + step) % router->max_pages;
     if (router->entries[idx].occupied) {
       if (page_id_eq(router->entries[idx].id, page_id)) {
-        router->entries[idx].token_count =
-            (token_count > 0U) ? token_count : router->tokens_per_page;
+        router->entries[idx].token_count = tc;
         memcpy(router->landmarks + (size_t)idx * (size_t)router->summary_dim,
                landmark_vec, (size_t)router->summary_dim * sizeof(float));
+        if (page_id.layer_id < MF_SPARSE_FAST_LAYERS) {
+          mf_layer_dense_t* dl = &router->layers[page_id.layer_id];
+          uint32_t dp = router->entries[idx].dense_pos;
+          if (dp < dl->count) {
+            dl->token_counts[dp] = tc;
+            memcpy(dl->vecs + (size_t)dp * (size_t)router->summary_dim,
+                   landmark_vec, (size_t)router->summary_dim * sizeof(float));
+          }
+        }
         return MF_KV_OK;
       }
     } else if (first_free < 0) {
@@ -177,18 +221,19 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
   if (first_free < 0) return MF_KV_ERR_QUOTA;
 
   uint32_t slot = (uint32_t)first_free;
+  uint32_t dense_pos = UINT32_MAX;
+  if (page_id.layer_id < MF_SPARSE_FAST_LAYERS) {
+    if (layer_dense_append(&router->layers[page_id.layer_id], router->summary_dim,
+                           page_id, tc, landmark_vec, &dense_pos) != 0) {
+      return MF_KV_ERR_NOMEM;
+    }
+  }
   router->entries[slot].id = page_id;
-  router->entries[slot].token_count =
-      (token_count > 0U) ? token_count : router->tokens_per_page;
+  router->entries[slot].token_count = tc;
+  router->entries[slot].dense_pos = dense_pos;
   router->entries[slot].occupied = 1U;
   memcpy(router->landmarks + (size_t)slot * (size_t)router->summary_dim,
          landmark_vec, (size_t)router->summary_dim * sizeof(float));
-  if (page_id.layer_id < MF_SPARSE_FAST_LAYERS) {
-    router->next_in_layer[slot] = router->layer_head[page_id.layer_id];
-    router->layer_head[page_id.layer_id] = (int32_t)slot;
-  } else {
-    router->next_in_layer[slot] = -1;
-  }
   router->indexed_pages++;
   return MF_KV_OK;
 }
@@ -197,9 +242,10 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
                                            uint64_t seq_id) {
   if (router == NULL) return 0U;
   uint32_t freed = 0U;
-  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) router->layer_head[l] = -1;
+  for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) {
+    router->layers[l].count = 0U;
+  }
   for (uint32_t i = 0U; i < router->max_pages; ++i) {
-    router->next_in_layer[i] = -1;
     if (router->entries[i].occupied && router->entries[i].id.seq_id == seq_id) {
       memset(&router->entries[i], 0, sizeof(router->entries[i]));
       if (router->indexed_pages > 0U) router->indexed_pages--;
@@ -207,8 +253,12 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
     } else if (router->entries[i].occupied &&
                router->entries[i].id.layer_id < MF_SPARSE_FAST_LAYERS) {
       uint32_t lid = router->entries[i].id.layer_id;
-      router->next_in_layer[i] = router->layer_head[lid];
-      router->layer_head[lid] = (int32_t)i;
+      uint32_t dp = UINT32_MAX;
+      (void)layer_dense_append(
+          &router->layers[lid], router->summary_dim, router->entries[i].id,
+          router->entries[i].token_count,
+          router->landmarks + (size_t)i * (size_t)router->summary_dim, &dp);
+      router->entries[i].dense_pos = dp;
     }
   }
   return freed;
@@ -316,21 +366,23 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
   uint32_t total_tokens = 0U;
 
   if (layer_id < MF_SPARSE_FAST_LAYERS) {
-    for (int32_t idx = router->layer_head[layer_id]; idx >= 0;
-         idx = router->next_in_layer[idx]) {
-      const mf_landmark_entry_t* e = &router->entries[idx];
-      if (!e->occupied || e->id.seq_id != seq_id) continue;
-      if (match_count >= router->scratch_cap &&
-          ensure_router_scratch(router, match_count + 1U) != 0) {
-        return MF_KV_ERR_NOMEM;
-      }
-      router->scratch_all[match_count].id = e->id;
-      router->scratch_all[match_count].score = dot_f32(
-          query_vec, router->landmarks + (size_t)idx * (size_t)router->summary_dim,
-          router->summary_dim);
+    const mf_layer_dense_t* dl = &router->layers[layer_id];
+    const uint32_t n = dl->count;
+    if (n > 0U && n > router->scratch_cap && ensure_router_scratch(router, n) != 0) {
+      return MF_KV_ERR_NOMEM;
+    }
+    const mf_vkv_page_id_t* ids = dl->ids;
+    const uint32_t* tcs = dl->token_counts;
+    const float* vecs = dl->vecs;
+    const uint32_t dim = router->summary_dim;
+    mf_cand_t* dst = router->scratch_all;
+    for (uint32_t i = 0U; i < n; ++i) {
+      if (ids[i].seq_id != seq_id) continue;
+      dst[match_count].id = ids[i];
+      dst[match_count].score = dot_f32(query_vec, vecs + (size_t)i * (size_t)dim, dim);
       match_count++;
-      total_tokens += e->token_count;
-      if (e->id.chunk_idx > max_chunk_idx) max_chunk_idx = e->id.chunk_idx;
+      total_tokens += tcs[i];
+      if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;
     }
   } else {
     for (uint32_t i = 0U; i < router->max_pages; ++i) {

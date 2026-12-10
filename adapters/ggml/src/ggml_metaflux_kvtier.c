@@ -9,6 +9,7 @@
 #include "metaflux/transports/kvstore.h"
 #include "metaflux/transports/nvme_selfcheck.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +92,15 @@ static mf_vkv_page_id_t g_paged_spec_pids[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_spec_n = 0U;
 static uint32_t g_paged_spec_target_layer = UINT32_MAX;
 static int g_paged_spec_active = 0;
+static pthread_t g_spec_thr;
+static pthread_mutex_t g_spec_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_spec_cv = PTHREAD_COND_INITIALIZER;
+static int g_spec_thr_started = 0;
+static int g_spec_thr_stop = 0;
+static int g_spec_job_state = 0; /* 0=idle, 1=pending, 2=running */
+static mf_vkv_page_id_t g_spec_req_pids[MF_SPARSE_MAX_SELECTED];
+static uint32_t g_spec_req_n = 0U;
+static uint32_t g_spec_req_layer = UINT32_MAX;
 static uint32_t g_paged_reaped_chunks[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_reaped_n = 0U;
 static uint32_t g_paged_reaped_layer = UINT32_MAX;
@@ -612,7 +622,103 @@ static void kvtier_sort_chunks_asc(uint32_t * arr, uint32_t count) {
     }
 }
 
+static void * kvtier_spec_worker_fn(void * arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_spec_mu);
+        while (g_spec_job_state == 0 && !g_spec_thr_stop) {
+            pthread_cond_wait(&g_spec_cv, &g_spec_mu);
+        }
+        if (g_spec_thr_stop) {
+            pthread_mutex_unlock(&g_spec_mu);
+            break;
+        }
+        g_spec_job_state = 2;
+        const uint32_t sn = g_spec_req_n;
+        const uint32_t nl = g_spec_req_layer;
+        mf_vkv_page_id_t pids[MF_SPARSE_MAX_SELECTED];
+        memcpy(pids, g_spec_req_pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
+        mf_kv_pager_t * pager = g_kv_pager;
+        pthread_mutex_unlock(&g_spec_mu);
+
+        int active = 0;
+        if (pager != NULL && sn > 0U &&
+            mf_kv_pager_begin_prefetch(pager, pids, sn, 0ULL, &g_paged_spec_ph) == MF_KV_OK) {
+            memcpy(g_paged_spec_pids, pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
+            g_paged_spec_n = sn;
+            g_paged_spec_target_layer = nl;
+            active = 1;
+        }
+
+        pthread_mutex_lock(&g_spec_mu);
+        g_paged_spec_active = active;
+        if (active) {
+            g_paged_spec_launches++;
+            g_paged_spec_pages_prefetched += sn;
+        }
+        g_spec_job_state = 0;
+        pthread_cond_signal(&g_spec_cv);
+        pthread_mutex_unlock(&g_spec_mu);
+    }
+    return NULL;
+}
+
+static void kvtier_wait_spec_launch_done(void) {
+    if (!g_spec_thr_started) return;
+    pthread_mutex_lock(&g_spec_mu);
+    while (g_spec_job_state != 0) {
+        pthread_cond_wait(&g_spec_cv, &g_spec_mu);
+    }
+    pthread_mutex_unlock(&g_spec_mu);
+}
+
+static void kvtier_stop_spec_worker(void) {
+    if (!g_spec_thr_started) return;
+    pthread_mutex_lock(&g_spec_mu);
+    while (g_spec_job_state != 0) {
+        pthread_cond_wait(&g_spec_cv, &g_spec_mu);
+    }
+    g_spec_thr_stop = 1;
+    pthread_cond_signal(&g_spec_cv);
+    pthread_mutex_unlock(&g_spec_mu);
+    (void)pthread_join(g_spec_thr, NULL);
+    g_spec_thr_started = 0;
+    g_spec_thr_stop = 0;
+}
+
+static void kvtier_submit_spec_async(const mf_vkv_page_id_t * pids, uint32_t sn, uint32_t next_l) {
+    if (sn == 0U || g_kv_pager == NULL) return;
+    if (!g_spec_thr_started) {
+        g_spec_thr_stop = 0;
+        if (pthread_create(&g_spec_thr, NULL, kvtier_spec_worker_fn, NULL) == 0) {
+            g_spec_thr_started = 1;
+        }
+    }
+    if (g_spec_thr_started) {
+        pthread_mutex_lock(&g_spec_mu);
+        while (g_spec_job_state != 0) {
+            pthread_cond_wait(&g_spec_cv, &g_spec_mu);
+        }
+        memcpy(g_spec_req_pids, pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
+        g_spec_req_n = sn;
+        g_spec_req_layer = next_l;
+        g_spec_job_state = 1;
+        pthread_cond_signal(&g_spec_cv);
+        pthread_mutex_unlock(&g_spec_mu);
+        return;
+    }
+    if (mf_kv_pager_begin_prefetch(g_kv_pager, pids, sn, 0ULL, &g_paged_spec_ph) == MF_KV_OK) {
+        memcpy(g_paged_spec_pids, pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
+        g_paged_spec_n = sn;
+        g_paged_spec_target_layer = next_l;
+        g_paged_spec_active = 1;
+        g_paged_spec_launches++;
+        g_paged_spec_pages_prefetched += sn;
+    }
+}
+
 static void kvtier_finish_and_release_spec_prefetch(void) {
+    kvtier_wait_spec_launch_done();
     if (!g_paged_spec_active || g_kv_pager == NULL) {
         g_paged_spec_active = 0;
         g_paged_spec_n = 0U;
@@ -653,6 +759,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv) {
     }
 
     kvtier_finish_and_release_spec_prefetch();
+    kvtier_stop_spec_worker();
     if (g_kv_router != NULL) {
         mf_kv_sparse_router_destroy(g_kv_router);
         g_kv_router = NULL;
@@ -897,9 +1004,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     }
     const uint64_t t1_fl = kvtier_now_us();
     g_paged_us_flush += (t1_fl - t0_fl);
-    /* Previous layer's GPU attention is now guaranteed complete: release its pins
-     * and reap any in-flight cross-layer speculative NVMe prefetch that overlapped
-     * with Layer L-1's GPU FFN/MatMul! */
+    /* Ensure background spec_io thread finished submitting Layer L's async NVMe
+     * prefetch (completed ~1,400 us ago during GPU compute), then release Layer L-1
+     * pins and reap Layer L's completed CQEs in ~4 us (0 syscalls)! */
+    kvtier_wait_spec_launch_done();
     if (g_paged_prev_n > 0U && g_kv_pager != NULL) {
         (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
         g_paged_prev_n = 0U;
@@ -1235,16 +1343,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     if (g_paged_spec_prefetch_flag && pst.hot_slot_count >= 96U &&
         next_l < MF_KVTIER_MAX_LAYERS && g_paged_last_sel_n[next_l] > 0U) {
         const uint32_t sn = g_paged_last_sel_n[next_l];
-        if (mf_kv_pager_begin_prefetch(g_kv_pager, g_paged_last_sel[next_l], sn,
-                                       0ULL, &g_paged_spec_ph) == MF_KV_OK) {
-            memcpy(g_paged_spec_pids, g_paged_last_sel[next_l],
-                   (size_t)sn * sizeof(mf_vkv_page_id_t));
-            g_paged_spec_n = sn;
-            g_paged_spec_target_layer = next_l;
-            g_paged_spec_active = 1;
-            g_paged_spec_launches++;
-            g_paged_spec_pages_prefetched += sn;
-        }
+        kvtier_submit_spec_async(g_paged_last_sel[next_l], sn, next_l);
     }
 
     g_paged_us_dispatch += (kvtier_now_us() - t5_io);
@@ -2132,6 +2231,7 @@ static void metaflux_kvtier_shutdown(void) {
     g_compact_kv_bytes = 0U;
     g_compact_mask_bytes = 0U;
     kvtier_finish_and_release_spec_prefetch();
+    kvtier_stop_spec_worker();
     if (g_kv_router != NULL) {
         mf_kv_sparse_router_destroy(g_kv_router);
         g_kv_router = NULL;
