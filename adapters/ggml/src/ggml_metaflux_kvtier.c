@@ -83,6 +83,33 @@ static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
 static uint8_t * g_paged_pack_stage[2] = {NULL, NULL};
 static size_t g_paged_pack_stage_bytes = 0U;
+
+/* Persistent 4-thread (main + 3 worker pthreads) parallel cold-ingest pack pool:
+ * splits BULK_N=32 page waves (4 MiB) across 4 cores so CPU memcpy + F16-LUT
+ * landmark projection + 64-bit page hashing run in parallel AND overlap with
+ * double-buffered wQD=32 NVMe O_DIRECT writes (0 overhead on steady decode). */
+enum { MF_PACK_WORKERS = 3U, MF_PACK_MAX_BULK = 32U };
+typedef struct {
+    const struct ggml_tensor * k;
+    const struct ggml_tensor * v;
+    uint32_t n_head_kv;
+    uint32_t base_page;
+    uint32_t count;
+    uint8_t * stage_base;
+    uint32_t page_bytes;
+    float (*lms)[MF_KVTIER_SUMMARY_DIM];
+    uint32_t * hashes;
+} mf_pack_wave_job_t;
+static pthread_t g_pack_thr[MF_PACK_WORKERS];
+static pthread_mutex_t g_pack_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pack_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_pack_done_cv = PTHREAD_COND_INITIALIZER;
+static int g_pack_pool_started = 0;
+static int g_pack_pool_stop = 0;
+static uint64_t g_pack_wave_gen = 0ULL;
+static uint32_t g_pack_workers_done = 0U;
+static mf_pack_wave_job_t g_pack_job;
+static void kvtier_stop_pack_pool(void);
 static uint64_t g_paged_exec_dispatches = 0ULL;
 static uint64_t g_paged_pages_packed = 0ULL;
 static mf_vkv_page_id_t g_paged_last_sel[MF_KVTIER_MAX_LAYERS][MF_SPARSE_MAX_SELECTED];
@@ -784,6 +811,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv) {
 
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+    kvtier_stop_pack_pool();
     for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
         kvtier_tenant_free_hashes(&g_tenants[ti]);
     }
@@ -1000,6 +1028,123 @@ static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page
         }
     }
     return (uint32_t)(h ^ (h >> 32));
+}
+
+static void kvtier_pack_run_slice(const mf_pack_wave_job_t * job,
+                                  uint32_t tid, uint32_t nthreads) {
+    const uint32_t begin = (job->count * tid) / nthreads;
+    const uint32_t end = (job->count * (tid + 1U)) / nthreads;
+    for (uint32_t bi = begin; bi < end; ++bi) {
+        const uint32_t cp = job->base_page + bi;
+        const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
+        void * dst = job->stage_base + (size_t)bi * (size_t)job->page_bytes;
+        kvtier_pack_ggml_kv_page(job->k, job->v, job->n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, dst);
+        kvtier_build_page_landmark(job->k, 128U, job->n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS,
+                                   job->lms[bi]);
+        job->hashes[bi] = kvtier_page_k_hash32(job->k, cp);
+    }
+}
+
+static void * kvtier_pack_worker_fn(void * arg) {
+    const uint32_t tid = (uint32_t)(uintptr_t)arg;
+    uint64_t seen_gen = 0ULL;
+    for (;;) {
+        pthread_mutex_lock(&g_pack_mu);
+        while (g_pack_wave_gen == seen_gen && !g_pack_pool_stop) {
+            pthread_cond_wait(&g_pack_cv, &g_pack_mu);
+        }
+        if (g_pack_pool_stop) {
+            pthread_mutex_unlock(&g_pack_mu);
+            break;
+        }
+        seen_gen = g_pack_wave_gen;
+        const mf_pack_wave_job_t job = g_pack_job;
+        pthread_mutex_unlock(&g_pack_mu);
+
+        kvtier_pack_run_slice(&job, tid, MF_PACK_WORKERS + 1U);
+
+        pthread_mutex_lock(&g_pack_mu);
+        g_pack_workers_done++;
+        if (g_pack_workers_done == MF_PACK_WORKERS) {
+            pthread_cond_signal(&g_pack_done_cv);
+        }
+        pthread_mutex_unlock(&g_pack_mu);
+    }
+    return NULL;
+}
+
+static bool kvtier_ensure_pack_pool(void) {
+    if (g_pack_pool_started) return true;
+    g_pack_pool_stop = 0;
+    g_pack_wave_gen = 0ULL;
+    g_pack_workers_done = 0U;
+    for (uint32_t w = 0U; w < MF_PACK_WORKERS; ++w) {
+        if (pthread_create(&g_pack_thr[w], NULL, kvtier_pack_worker_fn,
+                           (void *)(uintptr_t)(w + 1U)) != 0) {
+            pthread_mutex_lock(&g_pack_mu);
+            g_pack_pool_stop = 1;
+            pthread_cond_broadcast(&g_pack_cv);
+            pthread_mutex_unlock(&g_pack_mu);
+            for (uint32_t j = 0U; j < w; ++j) {
+                pthread_join(g_pack_thr[j], NULL);
+            }
+            return false;
+        }
+    }
+    g_pack_pool_started = 1;
+    return true;
+}
+
+static void kvtier_stop_pack_pool(void) {
+    if (!g_pack_pool_started) return;
+    pthread_mutex_lock(&g_pack_mu);
+    g_pack_pool_stop = 1;
+    pthread_cond_broadcast(&g_pack_cv);
+    pthread_mutex_unlock(&g_pack_mu);
+    for (uint32_t w = 0U; w < MF_PACK_WORKERS; ++w) {
+        pthread_join(g_pack_thr[w], NULL);
+    }
+    g_pack_pool_started = 0;
+}
+
+static void kvtier_pack_wave_parallel(const struct ggml_tensor * k,
+                                      const struct ggml_tensor * v,
+                                      uint32_t n_head_kv,
+                                      uint32_t base_page,
+                                      uint32_t count,
+                                      uint8_t * stage_base,
+                                      uint32_t page_bytes,
+                                      float (*lms)[MF_KVTIER_SUMMARY_DIM],
+                                      uint32_t * hashes) {
+    kvtier_ensure_f16_lut();
+    mf_pack_wave_job_t job;
+    job.k = k;
+    job.v = v;
+    job.n_head_kv = n_head_kv;
+    job.base_page = base_page;
+    job.count = count;
+    job.stage_base = stage_base;
+    job.page_bytes = page_bytes;
+    job.lms = lms;
+    job.hashes = hashes;
+    if (count >= 8U && kvtier_ensure_pack_pool()) {
+        pthread_mutex_lock(&g_pack_mu);
+        g_pack_job = job;
+        g_pack_workers_done = 0U;
+        g_pack_wave_gen++;
+        pthread_cond_broadcast(&g_pack_cv);
+        pthread_mutex_unlock(&g_pack_mu);
+
+        kvtier_pack_run_slice(&job, 0U, MF_PACK_WORKERS + 1U);
+
+        pthread_mutex_lock(&g_pack_mu);
+        while (g_pack_workers_done < MF_PACK_WORKERS) {
+            pthread_cond_wait(&g_pack_done_cv, &g_pack_mu);
+        }
+        pthread_mutex_unlock(&g_pack_mu);
+    } else {
+        kvtier_pack_run_slice(&job, 0U, 1U);
+    }
 }
 
 static uint64_t kvtier_compute_prefix_hash(const struct ggml_tensor * k, uint32_t n_valid) {
@@ -1245,17 +1390,18 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                 if (bn > BULK_N) bn = BULK_N;
                 mf_vkv_page_id_t bpids[BULK_N];
                 void * bptrs[BULK_N];
+                float blms[BULK_N][MF_KVTIER_SUMMARY_DIM];
+                uint32_t bhashes[BULK_N];
+                kvtier_pack_wave_parallel(k, v, n_head_kv, p, bn, g_paged_pack_stage[sb],
+                                          g_paged_page_bytes, blms, bhashes);
                 for (uint32_t bi = 0U; bi < bn; ++bi) {
                     const uint32_t cp = p + bi;
-                    const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
                     bpids[bi].seq_id = seq_id;
                     bpids[bi].layer_id = lid;
                     bpids[bi].chunk_idx = cp;
                     bptrs[bi] = g_paged_pack_stage[sb] + (size_t)bi * (size_t)g_paged_page_bytes;
-                    kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, bptrs[bi]);
-                    kvtier_build_page_landmark(k, 128U, n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS, lm);
-                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], lm, MF_KVTIER_PAGE_TOKENS);
-                    kvtier_tenant_set_page_hash(ten, lid, cp, kvtier_page_k_hash32(k, cp));
+                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
+                    kvtier_tenant_set_page_hash(ten, lid, cp, bhashes[bi]);
                 }
                 if (store_active) {
                     if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
@@ -2422,6 +2568,7 @@ static void metaflux_kvtier_shutdown(void) {
     g_compact_mask_bytes = 0U;
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+    kvtier_stop_pack_pool();
     for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
         kvtier_tenant_free_hashes(&g_tenants[ti]);
     }

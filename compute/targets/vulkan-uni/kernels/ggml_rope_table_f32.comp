@@ -45,8 +45,13 @@ void main() {
     const float ramp_mix = (1.0 - min(1.0, max(0.0, y))) * pc.ext_factor;
     angle = theta_interp * (1.0 - ramp_mix) + theta * ramp_mix;
   }
+  /* 3-part exact Cody-Waite 2*pi range reduction (C1 & C2 have <= 9 mantissa bits,
+   * so k*C1 and k*C2 are bit-exact in FP32 up to pos ~205K tokens -> eliminates
+   * RDNA3 v_cos_f32/v_sin_f32 high-angle phase drift at 32K-128K contexts!). */
+  const float k = round(angle * 0.15915494309189533577);
+  const float r = ((angle - k * 6.28125) - k * 0.001934051513671875) - k * 1.2556659146019253e-6;
   const uint off = token * pc.dims + (pair << 1u);
   F32Out tbl = F32Out(pc.table_addr);
-  tbl.data[off + 0u] = cos(angle) * pc.attn_factor;
-  tbl.data[off + 1u] = sin(angle) * pc.attn_factor;
+  tbl.data[off + 0u] = cos(r) * pc.attn_factor;
+  tbl.data[off + 1u] = sin(r) * pc.attn_factor;
 }

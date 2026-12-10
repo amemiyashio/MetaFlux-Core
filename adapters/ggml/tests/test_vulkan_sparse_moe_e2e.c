@@ -300,6 +300,104 @@ static void run_p4_live_moe_nvme_gemm_test(
   rmdir(dir);
 }
 
+static float yarn_corr_dim_ref(int n_dims, int n_ctx_orig, float n_rot, float base) {
+  return (float)n_dims * logf((float)n_ctx_orig / (n_rot * 6.28318530717958647692f)) /
+         (2.0f * logf(base));
+}
+
+static void run_gpu_yarn_rope_parity_test(void) {
+  const uint32_t n_tokens = 6U;
+  const uint32_t n_head = 4U;
+  const uint32_t head_dim = 128U;
+  const uint32_t pairs = head_dim / 2U;
+  const uint32_t rows = n_tokens * n_head;
+  const int n_ctx_orig = 32768;
+  const float freq_base = 1000000.0f;
+  const float freq_scale = 0.5f;
+  const float ext_factor = 1.0f;
+  const float beta_fast = 32.0f;
+  const float beta_slow = 1.0f;
+  const float mscale = 1.0f + 0.1f * logf(1.0f / freq_scale);
+  float corr_low = floorf(yarn_corr_dim_ref((int)head_dim, n_ctx_orig, beta_fast, freq_base));
+  float corr_high = ceilf(yarn_corr_dim_ref((int)head_dim, n_ctx_orig, beta_slow, freq_base));
+  if (corr_low < 0.0f) corr_low = 0.0f;
+  if (corr_high > (float)(head_dim - 1U)) corr_high = (float)(head_dim - 1U);
+
+  void *src_host = NULL, *dst_host = NULL, *pos_host = NULL;
+  uint64_t src_va = 0ULL, dst_va = 0ULL, pos_va = 0ULL;
+  const size_t x_bytes = (size_t)rows * head_dim * sizeof(float);
+  const size_t p_bytes = 4096U;
+  assert(mf_vk_direct_alloc_host_cached(x_bytes, &src_host, &src_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(x_bytes, &dst_host, &dst_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(p_bytes, &pos_host, &pos_va) == 0);
+
+  float* x = (float*)src_host;
+  float* y = (float*)dst_host;
+  int32_t* pos = (int32_t*)pos_host;
+  const int32_t test_pos[6] = {0, 17, 1024, 32767, 49152, 65535};
+  for (uint32_t t = 0U; t < n_tokens; ++t) pos[t] = test_pos[t];
+  for (uint32_t i = 0U; i < rows * head_dim; ++i) {
+    x[i] = sinf((float)i * 0.137f) * 0.8f + cosf((float)i * 0.053f) * 0.25f;
+    y[i] = 0.0f;
+  }
+
+  mf_compute_rope_yarn_request yreq;
+  memset(&yreq, 0, sizeof(yreq));
+  yreq.base.dst = dst_va;
+  yreq.base.src = src_va;
+  yreq.base.rows = rows;
+  yreq.base.n_head = n_head;
+  yreq.base.head_dim = head_dim;
+  yreq.base.n_dims = head_dim;
+  yreq.base.n_tokens = n_tokens;
+  yreq.base.positions = pos;
+  yreq.base.freq_base = freq_base;
+  yreq.base.freq_scale = freq_scale;
+  yreq.base.attn_factor = mscale;
+  yreq.base.positions_va = pos_va;
+  yreq.ext_factor = ext_factor;
+  yreq.corr_low = corr_low;
+  yreq.corr_high = corr_high;
+
+  mf_compute_context ctx = mf_vk_direct_context();
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &yreq, sizeof(yreq),
+                              NULL, 0U) == MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  const float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+  float worst = 0.0f;
+  for (uint32_t t = 0U; t < n_tokens; ++t) {
+    float theta = (float)pos[t];
+    for (uint32_t j = 0U; j < pairs; ++j) {
+      const float theta_interp = freq_scale * theta;
+      const float span = fmaxf(0.001f, corr_high - corr_low);
+      const float ry = ((float)j - corr_low) / span;
+      const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, ry))) * ext_factor;
+      const float angle = theta_interp * (1.0f - ramp_mix) + theta * ramp_mix;
+      const float c = cosf(angle) * mscale;
+      const float s = sinf(angle) * mscale;
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        const size_t base = ((size_t)t * n_head + h) * head_dim;
+        const float ref0 = x[base + j] * c - x[base + j + pairs] * s;
+        const float ref1 = x[base + j] * s + x[base + j + pairs] * c;
+        const float e0 = fabsf(y[base + j] - ref0);
+        const float e1 = fabsf(y[base + j + pairs] - ref1);
+        if (e0 > worst) worst = e0;
+        if (e1 > worst) worst = e1;
+      }
+      theta *= theta_scale;
+    }
+  }
+  printf("GPU-Native YaRN RoPE Parity (pos=0..65535, 2x scale): worst_err=%.3e (PASS)\n",
+         (double)worst);
+  fflush(stdout);
+  assert(worst < 1e-4f);
+
+  (void)mf_vk_direct_free(pos_host, p_bytes);
+  (void)mf_vk_direct_free(dst_host, x_bytes);
+  (void)mf_vk_direct_free(src_host, x_bytes);
+}
+
 int main(void) {
   if (mf_vk_direct_init() != 0) {
     fprintf(stderr, "test_vulkan_sparse_moe_e2e: Vulkan-Uni init failed\n");
@@ -328,6 +426,7 @@ int main(void) {
   printf("Self-check: %s\n", summary);
   rmdir(dir);
 
+  run_gpu_yarn_rope_parity_test();
   run_p3_live_sparse_kv_gpu_test(&cfg);
   run_p4_live_moe_nvme_gemm_test(&cfg);
   printf("metaflux.vulkan-uni.kv-sparse-moe-e2e: ALL PASSED\n");
