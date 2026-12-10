@@ -80,6 +80,8 @@ static int g_paged_prev_tail_valid = 0;
 static uint16_t * g_paged_slab_mask = NULL;
 static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
+static uint8_t * g_paged_pack_stage = NULL;
+static size_t g_paged_pack_stage_bytes = 0U;
 static uint64_t g_paged_exec_dispatches = 0ULL;
 static uint64_t g_paged_pages_packed = 0ULL;
 static mf_vkv_page_id_t g_paged_last_sel[MF_KVTIER_MAX_LAYERS][MF_SPARSE_MAX_SELECTED];
@@ -854,8 +856,53 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     }
 
     /* 1. Incrementally pack newly completed 64-token full pages into mf_kv_pager
-     *    (spilling cold to NVMe via LRU or explicit force_cold) & index landmarks. */
+     *    & index landmarks. When >= 4 pages need packing (Turn 1 cold ingest or
+     *    multi-turn boundary refresh), stream batches of 16 directly to NVMe via
+     *    one wQD>=16 async io_uring write wave without thrashing the GPU hot slab! */
     float lm[MF_KVTIER_SUMMARY_DIM];
+    const uint32_t new_full =
+        (full_pages > layer->paged_full_pages) ? (full_pages - layer->paged_full_pages) : 0U;
+    if (new_full >= 4U) {
+        enum { BULK_N = 16U };
+        const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
+        if (g_paged_pack_stage == NULL || g_paged_pack_stage_bytes < need_stage) {
+            free(g_paged_pack_stage);
+            g_paged_pack_stage = NULL;
+            g_paged_pack_stage_bytes = 0U;
+            void * stg = NULL;
+            if (posix_memalign(&stg, 4096U, need_stage) == 0 && stg != NULL) {
+                g_paged_pack_stage = (uint8_t *)stg;
+                g_paged_pack_stage_bytes = need_stage;
+            }
+        }
+        if (g_paged_pack_stage != NULL) {
+            uint32_t p = layer->paged_full_pages;
+            while (p < full_pages) {
+                uint32_t bn = full_pages - p;
+                if (bn > BULK_N) bn = BULK_N;
+                mf_vkv_page_id_t bpids[BULK_N];
+                void * bptrs[BULK_N];
+                for (uint32_t bi = 0U; bi < bn; ++bi) {
+                    const uint32_t cp = p + bi;
+                    const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
+                    bpids[bi].seq_id = seq_id;
+                    bpids[bi].layer_id = layer->layer_id;
+                    bpids[bi].chunk_idx = cp;
+                    bptrs[bi] = g_paged_pack_stage + (size_t)bi * (size_t)g_paged_page_bytes;
+                    kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, bptrs[bi]);
+                    kvtier_build_page_landmark(k, 128U, n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS, lm);
+                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], lm, MF_KVTIER_PAGE_TOKENS);
+                }
+                if (mf_kv_pager_store_cold_batch(g_kv_pager, bpids, bptrs, bn) != MF_KV_OK) {
+                    return false;
+                }
+                g_paged_pages_packed += bn;
+                g_sparse_pages_indexed += bn;
+                p += bn;
+            }
+            layer->paged_full_pages = full_pages;
+        }
+    }
     for (uint32_t p = layer->paged_full_pages; p < full_pages; ++p) {
         const uint32_t t0 = p * MF_KVTIER_PAGE_TOKENS;
         mf_vkv_page_id_t pid = {seq_id, layer->layer_id, p};
@@ -966,8 +1013,23 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     g_paged_us_route += (t4_route - t3_pack);
     mf_kv_prefetch_handle_t ph;
     mf_vkv_slot_view_t slots[MF_SPARSE_MAX_SELECTED];
-    if (mf_kv_pager_begin_prefetch(g_kv_pager, sel_pids, n_sel, 0ULL, &ph) != MF_KV_OK ||
-        mf_kv_pager_finish_prefetch(g_kv_pager, &ph, slots) != MF_KV_OK) {
+    int p_rc1 = mf_kv_pager_begin_prefetch(g_kv_pager, sel_pids, n_sel, 0ULL, &ph);
+    int p_rc2 = (p_rc1 == MF_KV_OK)
+                    ? mf_kv_pager_finish_prefetch(g_kv_pager, &ph, slots)
+                    : p_rc1;
+    if (p_rc1 != MF_KV_OK || p_rc2 != MF_KV_OK) {
+        static uint32_t err_log_cnt = 0U;
+        if (err_log_cnt < 10U) {
+            err_log_cnt++;
+            mf_kv_pager_stats_t est;
+            mf_kv_pager_get_stats(g_kv_pager, &est);
+            fprintf(stderr,
+                    "MetaFlux NVMe Paged WARN: prefetch failed layer=%u n_sel=%u "
+                    "rc1=%d rc2=%d res=%u cold=%u pin=%u hot=%u\n",
+                    layer->layer_id, n_sel, p_rc1, p_rc2,
+                    est.resident_pages, est.cold_pages, est.pinned_pages, est.hot_slot_count);
+            fflush(stderr);
+        }
         return false;
     }
     const uint64_t t5_io = kvtier_now_us();
@@ -1939,6 +2001,9 @@ static void metaflux_kvtier_shutdown(void) {
     g_paged_slab_mask = NULL;
     g_paged_slab_mask_bytes = 0U;
     g_paged_slab_mask_va = 0ULL;
+    free(g_paged_pack_stage);
+    g_paged_pack_stage = NULL;
+    g_paged_pack_stage_bytes = 0U;
     for (int b = 0; b < 2; ++b) {
         free(g_moe_hot_ids[b]);
         g_moe_hot_ids[b] = NULL;

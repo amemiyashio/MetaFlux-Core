@@ -214,6 +214,44 @@ static void test_virtual_kv_expansion_and_overlapped_topk_prefetch(void) {
   assert(st_post_disc.dirty_writebacks == st_pre_disc.dirty_writebacks);
   assert(st_post_disc.total_virtual_pages == st_pre_disc.total_virtual_pages);
 
+  /* 7. Bulk async wQD>=16 cold-batch write (incl. multi-batch hash-collision stress) + read-back. */
+  const uint32_t bulk_n = 16U;
+  const uint32_t bulk_waves = 8U; /* 128 pages across 8 waves on small hash table forces collisions */
+  void* bulk_slab = NULL;
+  assert(posix_memalign(&bulk_slab, 4096U, (size_t)bulk_n * 65536U) == 0 && bulk_slab != NULL);
+  mf_vkv_page_id_t bulk_pids[16];
+  void* bulk_ptrs[16];
+  for (uint32_t w = 0U; w < bulk_waves; ++w) {
+    for (uint32_t i = 0U; i < bulk_n; ++i) {
+      uint32_t chunk = w * bulk_n + i;
+      bulk_pids[i].seq_id = 777ULL;
+      bulk_pids[i].layer_id = 1U;
+      bulk_pids[i].chunk_idx = chunk;
+      bulk_ptrs[i] = (uint8_t*)bulk_slab + (size_t)i * 65536U;
+      fill_page_pattern(bulk_ptrs[i], 65536U, 1U, chunk);
+    }
+    assert(mf_kv_pager_store_cold_batch(pager, bulk_pids, bulk_ptrs, bulk_n) == MF_KV_OK);
+  }
+  /* Verify EVERY single one of the 128 bulk-written pages exists and matches its exact pattern. */
+  for (uint32_t c = 0U; c < bulk_n * bulk_waves; c += 4U) {
+    mf_kv_prefetch_handle_t bulk_ph;
+    mf_vkv_slot_view_t bulk_slots[4];
+    mf_vkv_page_id_t bulk_check[4];
+    for (uint32_t j = 0U; j < 4U; ++j) {
+      bulk_check[j].seq_id = 777ULL;
+      bulk_check[j].layer_id = 1U;
+      bulk_check[j].chunk_idx = c + j;
+    }
+    assert(mf_kv_pager_begin_prefetch(pager, bulk_check, 4U, 0ULL, &bulk_ph) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &bulk_ph, bulk_slots) == MF_KV_OK);
+    for (uint32_t j = 0U; j < 4U; ++j) {
+      verify_page_pattern(bulk_slots[j].host_ptr, 65536U, 1U, c + j);
+    }
+    assert(mf_kv_pager_unpin_batch(pager, bulk_check, 4U) == MF_KV_OK);
+  }
+  assert(mf_kv_pager_free_sequence(pager, 777ULL) == bulk_n * bulk_waves);
+  free(bulk_slab);
+
   mf_kv_pager_close(pager);
   cleanup_dir(dir);
 }

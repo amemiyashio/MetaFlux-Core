@@ -119,6 +119,14 @@ void mf_kv_pager_close(mf_kv_pager_t* pager);
 int mf_kv_pager_acquire_write(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id,
                               mf_vkv_slot_view_t* out_slot);
 
+/* Bulk-write up to MF_VKV_MAX_PREFETCH_BATCH newly packed 4 KiB-aligned pages
+ * directly to the NVMe cold tier in a single async io_uring write wave (wQD>=16)
+ * without polluting or evicting the GPU hot slab. */
+int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
+                                 const mf_vkv_page_id_t* page_ids,
+                                 void* const* aligned_page_bufs,
+                                 uint32_t count);
+
 /* Stage 1 (Non-blocking): Submit async NVMe->ImportedHost DMA for all cold
  * pages in a layer's Top-K sparse attention set; hot pages are pinned immediately. */
 int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,

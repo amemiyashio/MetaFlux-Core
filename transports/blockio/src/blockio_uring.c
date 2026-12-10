@@ -21,6 +21,8 @@ typedef struct {
   int       active;
 } mf_wave_state_t;
 
+#define MF_BLOCKIO_MAX_REG_BUFS 64U
+
 struct mf_blockio_t {
   int fd;
   int used_direct;
@@ -28,6 +30,9 @@ struct mf_blockio_t {
   int read_fixed_file;
   int write_fixed_file;
   int fixed_buffers_active;
+  uint32_t reg_buf_count;
+  uintptr_t reg_buf_base[MF_BLOCKIO_MAX_REG_BUFS];
+  size_t reg_buf_len[MF_BLOCKIO_MAX_REG_BUFS];
   uint32_t read_qd;
   uint32_t write_qd;
   int sticky_fault;
@@ -150,8 +155,37 @@ int mf_blockio_register_buffers(mf_blockio_t* io, void* const* bases,
   if (rc == 0) {
     io->fixed_buffers_active = 1;
     io->stats.using_fixed_buffers = 1U;
+    uint32_t save_n = (count <= MF_BLOCKIO_MAX_REG_BUFS) ? count : MF_BLOCKIO_MAX_REG_BUFS;
+    io->reg_buf_count = save_n;
+    for (uint32_t i = 0U; i < save_n; ++i) {
+      io->reg_buf_base[i] = (uintptr_t)bases[i];
+      io->reg_buf_len[i] = lengths[i];
+    }
   }
   return rc;
+}
+
+int mf_blockio_preallocate(mf_blockio_t* io, uint64_t total_bytes) {
+  if (!io || io->fd < 0 || total_bytes == 0ULL) {
+    return -EINVAL;
+  }
+  return mf_os_preallocate(io->fd, total_bytes);
+}
+
+static int find_fixed_buf_index(const mf_blockio_t* io, const void* buf, uint32_t len,
+                                uint16_t* out_idx) {
+  if (!io->fixed_buffers_active || io->reg_buf_count == 0U) {
+    return 0;
+  }
+  const uintptr_t addr = (uintptr_t)buf;
+  for (uint32_t i = 0U; i < io->reg_buf_count; ++i) {
+    const uintptr_t base = io->reg_buf_base[i];
+    if (addr >= base && (size_t)(addr - base) + (size_t)len <= io->reg_buf_len[i]) {
+      *out_idx = (uint16_t)i;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static int submit_uring_wave(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
@@ -161,10 +195,12 @@ static int submit_uring_wave(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   uint32_t qd = is_write ? io->write_qd : io->read_qd;
   if (qd == 0U) qd = 1U;
 
-  mf_os_uring_op_t uop = is_write ? MF_OS_URING_OP_WRITE : MF_OS_URING_OP_READ;
+  mf_os_uring_op_t uop_plain = is_write ? MF_OS_URING_OP_WRITE : MF_OS_URING_OP_READ;
+  mf_os_uring_op_t uop_fixed = is_write ? MF_OS_URING_OP_WRITE_FIXED : MF_OS_URING_OP_READ_FIXED;
   uint32_t sqe_flags = (fixed_file ? MF_OS_URING_SQE_FIXED_FILE : 0U) |
                        ((is_write && io->cfg.write_ioprio_low) ? MF_OS_URING_SQE_LOW_IOPRIO : 0U);
   int fd_arg = fixed_file ? 0 : io->fd;
+  const uint64_t wave_start_ns = mf_os_monotonic_ns();
 
   uint32_t enqueued = 0U;
   while (io->wave.next_submit < io->wave.total && io->wave.inflight < qd) {
@@ -178,8 +214,13 @@ static int submit_uring_wave(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       io->stats.io_errors++;
       continue;
     }
+    uint16_t buf_idx = 0U;
+    mf_os_uring_op_t uop =
+        find_fixed_buf_index(io, req->buffer, req->byte_len, &buf_idx)
+            ? uop_fixed
+            : uop_plain;
     int rc = mf_os_uring_prep_rw(ring, uop, fd_arg, req->buffer, req->byte_len,
-                                 req->file_offset, 0U, sqe_flags, (uint64_t)idx);
+                                 req->file_offset, buf_idx, sqe_flags, (uint64_t)idx);
     if (rc == -ENOSPC) {
       break;
     }
@@ -191,7 +232,7 @@ static int submit_uring_wave(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
     }
     batch->results[idx].code = MF_KV_IO_PENDING;
     batch->results[idx].user_tag = req->user_tag;
-    io->wave.start_ns[idx] = mf_os_monotonic_ns();
+    io->wave.start_ns[idx] = wave_start_ns;
     io->wave.next_submit++;
     io->wave.inflight++;
     ++enqueued;
@@ -337,16 +378,25 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
         break;
       }
     }
-    int rc = mf_os_uring_submit_and_wait(ring, 1U);
-    if (rc < 0) {
-      io->sticky_fault = 1;
-      io->stats.sticky_fault = 1U;
-      io->stats.fault_count++;
-      mark_remaining_status(batch->results, 0U, io->wave.total, MF_KV_IO_TRANSPORT_ERROR, -rc);
-      overall_rc = rc;
-      break;
-    }
     uint32_t got = mf_os_uring_drain_cq(ring, cqes, 64U);
+    if (got == 0U) {
+      uint32_t min_wait = 1U;
+      if (io->wave.deadline_ns == 0ULL &&
+          io->wave.next_submit == io->wave.total &&
+          io->wave.inflight > 1U) {
+        min_wait = (io->wave.inflight <= 64U) ? io->wave.inflight : 64U;
+      }
+      int rc = mf_os_uring_submit_and_wait(ring, min_wait);
+      if (rc < 0) {
+        io->sticky_fault = 1;
+        io->stats.sticky_fault = 1U;
+        io->stats.fault_count++;
+        mark_remaining_status(batch->results, 0U, io->wave.total, MF_KV_IO_TRANSPORT_ERROR, -rc);
+        overall_rc = rc;
+        break;
+      }
+      got = mf_os_uring_drain_cq(ring, cqes, 64U);
+    }
     uint64_t now = mf_os_monotonic_ns();
     for (uint32_t i = 0U; i < got; ++i) {
       uint32_t idx = (uint32_t)cqes[i].user_data;

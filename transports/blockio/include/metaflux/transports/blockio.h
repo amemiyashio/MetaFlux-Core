@@ -46,6 +46,9 @@ void mf_blockio_close(mf_blockio_t* io);
 int mf_blockio_register_buffers(mf_blockio_t* io, void* const* bases,
                                 const size_t* lengths, uint32_t count);
 
+/* Grow backing file to at least total_bytes with contiguous extent preallocation. */
+int mf_blockio_preallocate(mf_blockio_t* io, uint64_t total_bytes);
+
 /* Two-stage IoBatch-style execution:
  *   1. mf_blockio_submit: validates batch, reads *batch->count_ptr, submits first wave.
  *   2. mf_blockio_finish: completes first wave and drains any remaining waves up to deadline. */
