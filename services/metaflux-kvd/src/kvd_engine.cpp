@@ -89,11 +89,16 @@ bool KvDaemonEngine::has_prefix_state(std::string_view model_id,
 int KvDaemonEngine::save_slot_file(std::string_view model_id,
                                    std::string_view prefix_key,
                                    const std::string& slot_file_path) {
-  std::ifstream in(slot_file_path, std::ios::binary);
+  std::ifstream in(slot_file_path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) return MF_KV_ERR_IO;
-  std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
-                            std::istreambuf_iterator<char>());
-  if (in.bad()) return MF_KV_ERR_IO;
+  std::streamoff sz = in.tellg();
+  if (sz < 0) return MF_KV_ERR_IO;
+  std::vector<uint8_t> data(static_cast<size_t>(sz));
+  in.seekg(0, std::ios::beg);
+  if (sz > 0) {
+    in.read(reinterpret_cast<char*>(data.data()), sz);
+    if (!in.good()) return MF_KV_ERR_IO;
+  }
   int rc = save_prefix_state(model_id, prefix_key, data, MF_KV_NS_KV_PREFIX);
   if (rc == MF_KV_OK) {
     rc = flush();

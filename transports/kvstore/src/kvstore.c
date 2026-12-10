@@ -117,14 +117,41 @@ static uint64_t align_down_u64(uint64_t v, uint64_t a) {
 }
 
 static uint32_t crc32_ieee(const void* data, size_t len) {
+  static uint32_t tbl[8][256];
+  static int initialized = 0;
+  if (!initialized) {
+    for (uint32_t i = 0; i < 256U; ++i) {
+      uint32_t c = i;
+      for (int b = 0; b < 8; ++b) {
+        c = (c >> 1) ^ (0xEDB88320U & -(c & 1U));
+      }
+      tbl[0][i] = c;
+    }
+    for (uint32_t t = 1; t < 8U; ++t) {
+      for (uint32_t i = 0; i < 256U; ++i) {
+        uint32_t c = tbl[t - 1U][i];
+        tbl[t][i] = (c >> 8) ^ tbl[0][c & 0xFFU];
+      }
+    }
+    initialized = 1;
+  }
+
   const uint8_t* p = (const uint8_t*)data;
   uint32_t crc = 0xFFFFFFFFU;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= p[i];
-    for (int b = 0; b < 8; ++b) {
-      uint32_t mask = -(crc & 1U);
-      crc = (crc >> 1) ^ (0xEDB88320U & mask);
-    }
+  while (len >= 8U) {
+    uint32_t lo, hi;
+    memcpy(&lo, p, 4U);
+    memcpy(&hi, p + 4U, 4U);
+    lo ^= crc;
+    crc = tbl[7][lo & 0xFFU] ^ tbl[6][(lo >> 8) & 0xFFU] ^
+          tbl[5][(lo >> 16) & 0xFFU] ^ tbl[4][(lo >> 24) & 0xFFU] ^
+          tbl[3][hi & 0xFFU] ^ tbl[2][(hi >> 8) & 0xFFU] ^
+          tbl[1][(hi >> 16) & 0xFFU] ^ tbl[0][(hi >> 24) & 0xFFU];
+    p += 8U;
+    len -= 8U;
+  }
+  while (len-- > 0U) {
+    crc = (crc >> 8) ^ tbl[0][(crc ^ *p++) & 0xFFU];
   }
   return ~crc;
 }
@@ -470,7 +497,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   if (seg_cap > s->disk_quota_bytes) seg_cap = s->disk_quota_bytes;
   if (opts->segment_cap_bytes == 0 && seg_cap > MF_KVSTORE_DEFAULT_SEG_CAP &&
       opts->override_disk_quota_bytes == 0) {
-    uint64_t max_default = 256ULL * 1024ULL * 1024ULL;
+    uint64_t max_default = 2048ULL * 1024ULL * 1024ULL;
     if (seg_cap > max_default) seg_cap = max_default;
   }
   seg_cap = align_down_u64(seg_cap, MF_KVSTORE_ALIGN);

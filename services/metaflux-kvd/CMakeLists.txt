@@ -1,6 +1,7 @@
 add_library(
   metaflux_kvd_runtime STATIC
   src/kvd_engine.cpp
+  src/kvd_http.cpp
 )
 add_library(MetaFlux::KvdRuntime ALIAS metaflux_kvd_runtime)
 
@@ -70,5 +71,21 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   set_tests_properties(
     metaflux.integration.kvd-persist
     PROPERTIES LABELS "integration;service;nvme;check:kvnvme-persist" TIMEOUT 60
+  )
+
+  find_package(Threads REQUIRED)
+  add_executable(metaflux_kvd_http_test tests/kvd_http_test.cpp)
+  target_link_libraries(
+    metaflux_kvd_http_test
+    PRIVATE MetaFlux::KvdRuntime Threads::Threads
+  )
+  metaflux_configure_target(metaflux_kvd_http_test CXX)
+  add_test(
+    NAME metaflux.integration.kvd-http-proxy
+    COMMAND metaflux_kvd_http_test
+  )
+  set_tests_properties(
+    metaflux.integration.kvd-http-proxy
+    PROPERTIES LABELS "integration;service;nvme;check:kvnvme-http-proxy" TIMEOUT 60
   )
 endif()

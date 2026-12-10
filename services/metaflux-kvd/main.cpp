@@ -1,8 +1,19 @@
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 #include "kvd_engine.hpp"
+#include "kvd_http.hpp"
+
+static metaflux::kvd::KvHttpServer* g_active_server = nullptr;
+
+static void handle_signal(int /*sig*/) {
+  if (g_active_server != nullptr) {
+    g_active_server->stop();
+  }
+}
 
 static void print_usage(void) {
   std::fprintf(
@@ -10,11 +21,16 @@ static void print_usage(void) {
       "Usage: metaflux-kvd <command> [options]\n"
       "Commands:\n"
       "  --check                           Run NVMe self-check & open KV store\n"
+      "  --serve                           Run HTTP prefix-caching sidecar proxy\n"
       "  --save-slot MODEL KEY FILE        Persist llama-server slot file\n"
       "  --restore-slot MODEL KEY OUTFILE  Restore persisted slot file\n"
       "Options:\n"
       "  --store-dir DIR                   KV store directory (default: .)\n"
       "  --cache-dir DIR                   Profile cache directory\n"
+      "  --slot-cache-dir DIR              Shared llama-server --slot-save-path\n"
+      "  --listen-port PORT                HTTP listen port (default: 8090)\n"
+      "  --upstream-port PORT              Upstream llama-server port (default: 8080)\n"
+      "  --model NAME                      Default model tag (default: default)\n"
       "  --skip-calib                      Static probe only\n"
       "  --json                            Emit JSON report for --check\n");
 }
@@ -22,7 +38,10 @@ static void print_usage(void) {
 int main(int argc, char** argv) {
   metaflux::kvd::KvDaemonOptions opts;
   opts.store_dir = ".";
+  metaflux::kvd::KvHttpServerConfig http_cfg;
+
   bool cmd_check = false;
+  bool cmd_serve = false;
   bool cmd_save = false;
   bool cmd_restore = false;
   bool emit_json = false;
@@ -33,6 +52,8 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--check") == 0) {
       cmd_check = true;
+    } else if (std::strcmp(argv[i], "--serve") == 0) {
+      cmd_serve = true;
     } else if (std::strcmp(argv[i], "--save-slot") == 0 && i + 3 < argc) {
       cmd_save = true;
       model_id = argv[++i];
@@ -47,6 +68,14 @@ int main(int argc, char** argv) {
       opts.store_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
       opts.cache_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--slot-cache-dir") == 0 && i + 1 < argc) {
+      http_cfg.slot_cache_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--listen-port") == 0 && i + 1 < argc) {
+      http_cfg.listen_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--upstream-port") == 0 && i + 1 < argc) {
+      http_cfg.upstream_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+      http_cfg.default_model = argv[++i];
     } else if (std::strcmp(argv[i], "--skip-calib") == 0) {
       opts.skip_calibration = true;
     } else if (std::strcmp(argv[i], "--json") == 0) {
@@ -61,7 +90,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (!cmd_check && !cmd_save && !cmd_restore) {
+  if (!cmd_check && !cmd_serve && !cmd_save && !cmd_restore) {
     cmd_check = true;
   }
 
@@ -70,6 +99,34 @@ int main(int argc, char** argv) {
   if (rc != MF_KV_OK) {
     std::fprintf(stderr, "metaflux-kvd: initialize failed (rc=%d)\n", rc);
     return 1;
+  }
+
+  if (cmd_serve) {
+    if (http_cfg.slot_cache_dir.empty()) {
+      http_cfg.slot_cache_dir = opts.store_dir + "/slots";
+    }
+    metaflux::kvd::KvHttpServer server(engine, http_cfg);
+    int bound = server.start();
+    if (bound <= 0) {
+      std::fprintf(stderr, "metaflux-kvd: failed to bind HTTP port %u\n",
+                   static_cast<unsigned>(http_cfg.listen_port));
+      return 1;
+    }
+    g_active_server = &server;
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+    std::fprintf(stderr,
+                 "metaflux-kvd: listening on %s:%d -> upstream %s:%u\n"
+                 "metaflux-kvd: %s\n",
+                 http_cfg.listen_host.c_str(), bound,
+                 http_cfg.upstream_host.c_str(),
+                 static_cast<unsigned>(http_cfg.upstream_port),
+                 engine.summary_line().c_str());
+    std::fflush(stderr);
+    server.serve_forever();
+    g_active_server = nullptr;
+    engine.flush();
+    return 0;
   }
 
   if (cmd_check) {

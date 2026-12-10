@@ -1,0 +1,256 @@
+#undef NDEBUG
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "kvd_engine.hpp"
+#include "kvd_http.hpp"
+
+namespace fs = std::filesystem;
+
+static std::string make_temp_dir(const char* tag) {
+  const char* base = std::getenv("TMPDIR");
+  if (base == nullptr || base[0] == '\0') base = "/tmp";
+  std::string tmpl = std::string(base) + "/mf_kvd_http_" + tag + "_XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  char* res = mkdtemp(buf.data());
+  assert(res != nullptr);
+  return std::string(res);
+}
+
+static std::string http_request(uint16_t port, const std::string& method,
+                                const std::string& path,
+                                const std::string& body, int& out_status) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  assert(fd >= 0);
+  sockaddr_in addr;
+  std::memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  assert(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+  std::ostringstream req;
+  req << method << " " << path << " HTTP/1.1\r\n"
+      << "Host: 127.0.0.1:" << port << "\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n\r\n"
+      << body;
+  std::string w = req.str();
+  assert(send(fd, w.data(), w.size(), 0) == static_cast<ssize_t>(w.size()));
+
+  std::string raw;
+  char buf[4096];
+  ssize_t n;
+  while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+    raw.append(buf, static_cast<size_t>(n));
+  }
+  close(fd);
+  auto sp = raw.find(' ');
+  assert(sp != std::string::npos);
+  out_status = std::atoi(raw.c_str() + sp + 1U);
+  auto sep = raw.find("\r\n\r\n");
+  assert(sep != std::string::npos);
+  return raw.substr(sep + 4U);
+}
+
+/* Minimal mock upstream llama-server supporting /slots/0?action=save|restore
+ * and /completion. */
+struct MockUpstream {
+  std::string slot_dir;
+  std::vector<uint8_t> expected_slot;
+  std::atomic<int> save_calls{0};
+  std::atomic<int> restore_calls{0};
+  std::atomic<bool> slot_restored_in_ram{false};
+  std::atomic<bool> stop{false};
+  int lfd = -1;
+  uint16_t port = 0;
+  std::thread th;
+
+  void start() {
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(listen(lfd, 16) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    port = ntohs(addr.sin_port);
+
+    th = std::thread([this]() {
+      while (!stop.load()) {
+        int cfd = accept(lfd, nullptr, nullptr);
+        if (cfd < 0) break;
+        char buf[8192];
+        ssize_t n = recv(cfd, buf, sizeof(buf) - 1U, 0);
+        if (n <= 0) {
+          close(cfd);
+          continue;
+        }
+        buf[n] = '\0';
+        std::string req(buf, static_cast<size_t>(n));
+        std::string resp_body = "{}";
+        if (req.find("POST /slots/0?action=save") != std::string::npos) {
+          save_calls++;
+          std::ofstream out(slot_dir + "/mf_slot_0.bin",
+                            std::ios::binary | std::ios::trunc);
+          out.write(reinterpret_cast<const char*>(expected_slot.data()),
+                    static_cast<std::streamsize>(expected_slot.size()));
+          out.close();
+          resp_body = "{\"id_slot\":0,\"n_saved\":4096}";
+        } else if (req.find("POST /slots/0?action=restore") !=
+                   std::string::npos) {
+          restore_calls++;
+          std::ifstream in(slot_dir + "/mf_slot_0.bin", std::ios::binary);
+          std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+          assert(got == expected_slot);
+          slot_restored_in_ram.store(true);
+          resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
+        } else if (req.find("POST /completion") != std::string::npos) {
+          if (slot_restored_in_ram.load()) {
+            resp_body = "{\"content\":\"warm\",\"timings\":{\"prompt_n\":1}}";
+          } else {
+            resp_body = "{\"content\":\"cold\",\"timings\":{\"prompt_n\":4096}}";
+          }
+        }
+        std::ostringstream resp;
+        resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+             << "Content-Length: " << resp_body.size()
+             << "\r\nConnection: close\r\n\r\n"
+             << resp_body;
+        std::string w = resp.str();
+        (void)send(cfd, w.data(), w.size(), 0);
+        close(cfd);
+      }
+    });
+  }
+
+  void shutdown() {
+    stop.store(true);
+    if (lfd >= 0) {
+      ::shutdown(lfd, SHUT_RDWR);
+      close(lfd);
+      lfd = -1;
+    }
+    if (th.joinable()) th.join();
+  }
+};
+
+int main() {
+  const std::string dir = make_temp_dir("e2e");
+  const std::string slot_dir = dir + "/slots";
+  fs::create_directories(slot_dir);
+
+  MockUpstream upstream;
+  upstream.slot_dir = slot_dir;
+  upstream.expected_slot.resize(128U * 1024U);
+  for (size_t i = 0; i < upstream.expected_slot.size(); ++i) {
+    upstream.expected_slot[i] = static_cast<uint8_t>((i * 29U + 5U) & 0xFFU);
+  }
+  upstream.start();
+
+  metaflux::kvd::KvDaemonOptions dopts;
+  dopts.store_dir = dir;
+  dopts.cache_dir = dir;
+  dopts.skip_calibration = true;
+  dopts.override_disk_quota_bytes = 16ULL * 1024ULL * 1024ULL;
+  dopts.segment_cap_bytes = 16ULL * 1024ULL * 1024ULL;
+
+  /* Phase 1: Cold request -> miss -> upstream evaluates 4096 tokens ->
+   * metaflux-kvd automatically saves slot to NVMe kvstore! */
+  {
+    metaflux::kvd::KvDaemonEngine engine;
+    assert(engine.initialize(dopts) == MF_KV_OK);
+
+    metaflux::kvd::KvHttpServerConfig hcfg;
+    hcfg.listen_port = 0;
+    hcfg.upstream_port = upstream.port;
+    hcfg.slot_cache_dir = slot_dir;
+    hcfg.default_model = "Qwen2.5-7B";
+    metaflux::kvd::KvHttpServer srv(engine, hcfg);
+    int port = srv.start();
+    assert(port > 0);
+    std::thread srv_th([&]() { srv.serve_forever(); });
+
+    int st = 0;
+    std::string health =
+        http_request(static_cast<uint16_t>(port), "GET", "/health", "", st);
+    assert(st == 200 && health.find("metaflux-kvd") != std::string::npos);
+
+    std::string status = http_request(static_cast<uint16_t>(port), "GET",
+                                      "/v1/nvme/status", "", st);
+    assert(st == 200 && status.find("optimal_config") != std::string::npos);
+
+    std::string comp1 = http_request(
+        static_cast<uint16_t>(port), "POST", "/completion",
+        "{\"kv_prefix_key\":\"sys-4k\",\"prompt\":\"hello\",\"n_predict\":1}",
+        st);
+    assert(st == 200 && comp1.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 1);
+    assert(upstream.restore_calls.load() == 0);
+
+    srv.stop();
+    srv_th.join();
+    engine.shutdown();
+  }
+
+  /* Phase 2: Full restart of metaflux-kvd + reset mock upstream RAM!
+   * Same prefix request MUST auto-restore bit-exact slot from NVMe before
+   * forwarding /completion -> upstream returns "warm" with prompt_n=1! */
+  upstream.slot_restored_in_ram.store(false);
+  {
+    metaflux::kvd::KvDaemonEngine engine;
+    assert(engine.initialize(dopts) == MF_KV_OK);
+
+    metaflux::kvd::KvHttpServerConfig hcfg;
+    hcfg.listen_port = 0;
+    hcfg.upstream_port = upstream.port;
+    hcfg.slot_cache_dir = slot_dir;
+    hcfg.default_model = "Qwen2.5-7B";
+    metaflux::kvd::KvHttpServer srv(engine, hcfg);
+    int port = srv.start();
+    assert(port > 0);
+    std::thread srv_th([&]() { srv.serve_forever(); });
+
+    int st = 0;
+    std::string comp2 = http_request(
+        static_cast<uint16_t>(port), "POST", "/completion",
+        "{\"kv_prefix_key\":\"sys-4k\",\"prompt\":\"hello+q2\",\"n_predict\":1}",
+        st);
+    assert(st == 200 && comp2.find("\"warm\"") != std::string::npos);
+    assert(upstream.restore_calls.load() == 1);
+    assert(upstream.save_calls.load() == 1); /* no redundant save on hit */
+
+    srv.stop();
+    srv_th.join();
+    engine.shutdown();
+  }
+
+  upstream.shutdown();
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  std::printf("metaflux.integration.kvd-http-proxy: ALL PASSED\n");
+  return 0;
+}
