@@ -2758,6 +2758,10 @@ bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
       !r->n_used || !r->b_ne1 || !r->n_tokens || (r->n_used % r->b_ne1) != 0U) {
     return false;
   }
+  const std::uint32_t fmt = r->flags & 7U;
+  if (fmt > 5U) return false;
+  if ((fmt == 2U || fmt == 3U) && (r->k % 32U) != 0U) return false;
+  if ((fmt == 4U || fmt == 5U) && (r->k % 256U) != 0U) return false;
   PcMulMatIdF16 pc{r->dst,     r->as,      r->b,       r->ids,     r->as_nb1, r->as_nb2,
                    r->b_nb1,   r->b_nb2,   r->ids_nb1, r->dst_nb1, r->dst_nb2, r->k,
                    r->n,       r->n_experts, r->n_used, r->b_ne1,  r->n_tokens, r->flags};

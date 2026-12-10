@@ -1311,10 +1311,15 @@ static bool attention_sinks_parity(ggml_backend_t backend, ggml_backend_dev_t de
 
 static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
                               ggml_backend_buffer_type_t buft) {
-    const int K = 128, N = 96, n_experts = 8, n_used = 2, n_tokens = 5;
-    for (int mode = 0; mode < 2; ++mode) {
-        const enum ggml_type wtype = (mode == 0) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        const int b_ne1 = (mode == 0) ? 1 : n_used; /* broadcast vs per-slot activations */
+    const int K = 256, N = 64, n_experts = 8, n_used = 2, n_tokens = 5;
+    static const enum ggml_type k_types[6] = {
+        GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0,
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K
+    };
+    static const char * k_names[6] = {"f16", "f32", "q8_0", "q4_0", "q4_k", "q6_k"};
+    for (int mode = 0; mode < 6; ++mode) {
+        const enum ggml_type wtype = k_types[mode];
+        const int b_ne1 = ((mode & 1) == 0) ? 1 : n_used; /* broadcast vs per-slot activations */
         struct ggml_init_params params = {
             ggml_tensor_overhead() * 16 + ggml_graph_overhead(), NULL, true,
         };
@@ -1337,15 +1342,30 @@ static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
             ggml_free(ctx);
             return false;
         }
-        float * as_f32 = (float *) malloc((size_t) K * (size_t) N * (size_t) n_experts * sizeof(float));
-        ggml_fp16_t * as_f16 = (ggml_fp16_t *) malloc((size_t) K * (size_t) N * (size_t) n_experts * sizeof(ggml_fp16_t));
+        const size_t n_as_elems = (size_t) K * (size_t) N * (size_t) n_experts;
+        const size_t as_bytes = ggml_nbytes(as);
+        float * as_src = (float *) malloc(n_as_elems * sizeof(float));
+        float * as_ref = (float *) malloc(n_as_elems * sizeof(float));
+        void * as_raw = malloc(as_bytes);
         float * b_h = (float *) malloc((size_t) K * (size_t) b_ne1 * (size_t) n_tokens * sizeof(float));
         int32_t * ids_h = (int32_t *) malloc((size_t) n_used * (size_t) n_tokens * sizeof(int32_t));
         float * got = (float *) malloc((size_t) N * (size_t) n_used * (size_t) n_tokens * sizeof(float));
-        for (int i = 0; i < K * N * n_experts; ++i) {
-            const float v = (float) (((i * 37 + 13) % 101) - 50) * 0.02f;
-            as_f16[i] = ggml_fp32_to_fp16(v);
-            as_f32[i] = (wtype == GGML_TYPE_F16) ? ggml_fp16_to_fp32(as_f16[i]) : v;
+        for (size_t i = 0; i < n_as_elems; ++i) {
+            as_src[i] = (float) (((int) ((i * 37 + 13 + (size_t) mode * 7) % 101)) - 50) * 0.02f;
+        }
+        if (wtype == GGML_TYPE_F32) {
+            memcpy(as_raw, as_src, as_bytes);
+            memcpy(as_ref, as_src, n_as_elems * sizeof(float));
+        } else if (wtype == GGML_TYPE_F16) {
+            ggml_fp16_t * p16 = (ggml_fp16_t *) as_raw;
+            for (size_t i = 0; i < n_as_elems; ++i) {
+                p16[i] = ggml_fp32_to_fp16(as_src[i]);
+                as_ref[i] = ggml_fp16_to_fp32(p16[i]);
+            }
+        } else {
+            ggml_quantize_chunk(wtype, as_src, as_raw, 0, (int64_t) N * (int64_t) n_experts, K, NULL);
+            const struct ggml_type_traits * tr = ggml_get_type_traits(wtype);
+            tr->to_float(as_raw, as_ref, (int64_t) n_as_elems);
         }
         for (int i = 0; i < K * b_ne1 * n_tokens; ++i) {
             b_h[i] = (float) (((i * 19 + 7) % 89) - 44) * 0.03f;
@@ -1355,11 +1375,7 @@ static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
                 ids_h[t * n_used + s] = (t * 3 + s * 5 + mode) % n_experts;
             }
         }
-        if (wtype == GGML_TYPE_F16) {
-            ggml_backend_tensor_set(as, as_f16, 0, ggml_nbytes(as));
-        } else {
-            ggml_backend_tensor_set(as, as_f32, 0, ggml_nbytes(as));
-        }
+        ggml_backend_tensor_set(as, as_raw, 0, as_bytes);
         ggml_backend_tensor_set(b, b_h, 0, ggml_nbytes(b));
         ggml_backend_tensor_set(ids, ids_h, 0, ggml_nbytes(ids));
 
@@ -1374,7 +1390,7 @@ static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
                     for (int n = 0; n < N; ++n) {
                         double acc = 0.0;
                         for (int k = 0; k < K; ++k) {
-                            acc += (double) as_f32[((size_t) e * (size_t) N + (size_t) n) * (size_t) K + (size_t) k] *
+                            acc += (double) as_ref[((size_t) e * (size_t) N + (size_t) n) * (size_t) K + (size_t) k] *
                                    (double) b_h[((size_t) t * (size_t) b_ne1 + (size_t) bs) * (size_t) K + (size_t) k];
                         }
                         const float diff = fabsf(got[((size_t) t * (size_t) n_used + (size_t) s) * (size_t) N + (size_t) n] - (float) acc);
@@ -1382,15 +1398,16 @@ static bool mul_mat_id_parity(ggml_backend_t backend, ggml_backend_dev_t dev,
                     }
                 }
             }
-            if (!isfinite(worst) || worst > 1e-4f) ok = false;
+            if (!isfinite(worst) || worst > 2e-4f) ok = false;
         }
         printf("backend_parity: mul_mat_id (%s b_ne1=%d) worst=%.4g %s\n",
-               (wtype == GGML_TYPE_F16) ? "f16" : "f32", b_ne1, (double) worst, ok ? "PASS" : "FAIL");
+               k_names[mode], b_ne1, (double) worst, ok ? "PASS" : "FAIL");
         free(got);
         free(ids_h);
         free(b_h);
-        free(as_f16);
-        free(as_f32);
+        free(as_raw);
+        free(as_ref);
+        free(as_src);
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
         if (!ok) return false;

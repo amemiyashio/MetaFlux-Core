@@ -819,6 +819,20 @@ static bool mf_small_f32_matmul_dispatch(struct ggml_tensor * node) {
 }
 
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
+static int mf_mul_mat_id_fmt(const struct ggml_tensor * as) {
+    const int64_t k = as->ne[0];
+    if (k <= 0) return -1;
+    switch (as->type) {
+        case GGML_TYPE_F16:  return ((size_t)as->nb[0] == sizeof(uint16_t)) ? 0 : -1;
+        case GGML_TYPE_F32:  return ((size_t)as->nb[0] == sizeof(float)) ? 1 : -1;
+        case GGML_TYPE_Q8_0: return ((k % 32) == 0 && (size_t)as->nb[0] == 34U) ? 2 : -1;
+        case GGML_TYPE_Q4_0: return ((k % 32) == 0 && (size_t)as->nb[0] == 18U) ? 3 : -1;
+        case GGML_TYPE_Q4_K: return ((k % 256) == 0 && (size_t)as->nb[0] == 144U) ? 4 : -1;
+        case GGML_TYPE_Q6_K: return ((k % 256) == 0 && (size_t)as->nb[0] == 210U) ? 5 : -1;
+        default: return -1;
+    }
+}
+
 static bool mf_mul_mat_id_supported(const struct ggml_tensor * node) {
     if (!node || node->op != GGML_OP_MUL_MAT_ID ||
         !node->src[0] || !node->src[1] || !node->src[2]) {
@@ -827,9 +841,7 @@ static bool mf_mul_mat_id_supported(const struct ggml_tensor * node) {
     const struct ggml_tensor * as = node->src[0];
     const struct ggml_tensor * b = node->src[1];
     const struct ggml_tensor * ids = node->src[2];
-    const bool as_f16 = (as->type == GGML_TYPE_F16 && (size_t)as->nb[0] == sizeof(uint16_t));
-    const bool as_f32 = (as->type == GGML_TYPE_F32 && (size_t)as->nb[0] == sizeof(float));
-    if ((!as_f16 && !as_f32) || b->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+    if (mf_mul_mat_id_fmt(as) < 0 || b->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         node->type != GGML_TYPE_F32) {
         return false;
     }
@@ -854,6 +866,8 @@ static bool mf_mul_mat_id_dispatch(struct ggml_tensor * node) {
     const struct ggml_tensor * as = node->src[0];
     const struct ggml_tensor * b = node->src[1];
     const struct ggml_tensor * ids = node->src[2];
+    const int fmt = mf_mul_mat_id_fmt(as);
+    if (fmt < 0) return false;
     mf_compute_mul_mat_id_request req = {0};
     if (!mf_tensor_address(node, &req.dst) || !mf_tensor_address(as, &req.as) ||
         !mf_tensor_address(b, &req.b) || !mf_tensor_address(ids, &req.ids)) {
@@ -872,7 +886,7 @@ static bool mf_mul_mat_id_dispatch(struct ggml_tensor * node) {
     req.n_used = (uint32_t)ids->ne[0];
     req.b_ne1 = (uint32_t)b->ne[1];
     req.n_tokens = (uint32_t)b->ne[2];
-    req.flags = (as->type == GGML_TYPE_F32) ? 1U : 0U;
+    req.flags = (uint32_t)fmt;
     return mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
 }
 #endif

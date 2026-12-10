@@ -356,6 +356,13 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
   if (m->state == MF_MOE_UNSTORED) {
     m->state = MF_MOE_COLD;
     tier->stored_experts++;
+  } else if (m->state == MF_MOE_RESIDENT && m->hot_slot != UINT32_MAX &&
+             m->pin_count == 0U) {
+    /* Invalidate stale hot-slot copy so subsequent prefetch loads updated weights. */
+    tier->hot_slot_owner[m->hot_slot] = UINT32_MAX;
+    m->hot_slot = UINT32_MAX;
+    m->state = MF_MOE_COLD;
+    if (tier->resident_experts > 0U) tier->resident_experts--;
   }
   m->payload_bytes = byte_len;
   m->crc32 = crc;

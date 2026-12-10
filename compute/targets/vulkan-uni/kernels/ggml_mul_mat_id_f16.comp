@@ -2,13 +2,17 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
 
-// GGML_OP_MUL_MAT_ID Wave32 Subgroup-Cooperative Kernel (F16 or F32 expert weights):
-//   as[K, N, n_experts] (F16 when flags bit 0 == 0, F32 when flags bit 0 == 1)
+// GGML_OP_MUL_MAT_ID Wave32 Subgroup-Cooperative Kernel:
+//   as[K, N, n_experts] with format in (pc.flags & 7u):
+//     0 = F16, 1 = F32, 2 = Q8_0 (K%32==0), 3 = Q4_0 (K%32==0),
+//     4 = Q4_K (K%256==0), 5 = Q6_K (K%256==0)
 //   b[K, b_ne1, n_tokens] (F32, broadcast across expert slots via slot % b_ne1)
 //   ids[n_used, n_tokens] (I32, expert ID per (tok, slot))
 //   dst[N, n_used, n_tokens] (F32)
@@ -23,6 +27,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32ReadBuf {
   int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8ReadBuf {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8ReadBuf {
+  int8_t data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
   float data[];
@@ -46,8 +56,14 @@ layout(push_constant, std430) uniform Push {
   uint n_used;
   uint b_ne1;
   uint n_tokens;
-  uint flags; // bit 0: 0 = as is F16, 1 = as is F32
+  uint flags; // bits 0..2: 0=F16, 1=F32, 2=Q8_0, 3=Q4_0, 4=Q4_K, 5=Q6_K
 } pc;
+
+float read_f16_unaligned(uint64_t addr) {
+  U8ReadBuf b = U8ReadBuf(addr);
+  const uint bits = uint(b.data[0]) | (uint(b.data[1]) << 8u);
+  return unpackHalf2x16(bits).x;
+}
 
 void main() {
   const uint sg_id = gl_SubgroupID;
@@ -77,18 +93,85 @@ void main() {
       pc.as_addr + uint64_t(uint(expert_id)) * pc.as_nb2 + uint64_t(row) * pc.as_nb1;
 
   F32ReadBuf Bv = F32ReadBuf(b_vec_addr);
-  const bool as_f32 = (pc.flags & 1u) != 0u;
+  const uint fmt = pc.flags & 7u;
 
   float acc = 0.0;
-  if (as_f32) {
+  if (fmt == 0u) {
+    F16ReadBuf Av = F16ReadBuf(a_row_addr);
+    for (uint k = lane; k < pc.K; k += 32u) {
+      acc = fma(float(Av.data[k]), Bv.data[k], acc);
+    }
+  } else if (fmt == 1u) {
     F32ReadBuf Av = F32ReadBuf(a_row_addr);
     for (uint k = lane; k < pc.K; k += 32u) {
       acc = fma(Av.data[k], Bv.data[k], acc);
     }
-  } else {
-    F16ReadBuf Av = F16ReadBuf(a_row_addr);
-    for (uint k = lane; k < pc.K; k += 32u) {
-      acc = fma(float(Av.data[k]), Bv.data[k], acc);
+  } else if (fmt == 2u) {
+    // Q8_0: 32 elements / 34 B block (f16 scale + 32 x int8)
+    const uint n_blk = pc.K >> 5u;
+    for (uint blk = 0u; blk < n_blk; ++blk) {
+      const uint64_t ba = a_row_addr + uint64_t(blk) * 34ul;
+      const float d = read_f16_unaligned(ba);
+      const float q = float(I8ReadBuf(ba + 2ul).data[lane]);
+      acc = fma(d * q, Bv.data[(blk << 5u) + lane], acc);
+    }
+  } else if (fmt == 3u) {
+    // Q4_0: 32 elements / 18 B block (f16 scale + 16 B split nibbles)
+    const uint n_blk = pc.K >> 5u;
+    for (uint blk = 0u; blk < n_blk; ++blk) {
+      const uint64_t ba = a_row_addr + uint64_t(blk) * 18ul;
+      const float d = read_f16_unaligned(ba);
+      const uint bv = uint(U8ReadBuf(ba + 2ul).data[lane & 15u]);
+      const int q = int((lane < 16u) ? (bv & 15u) : (bv >> 4u)) - 8;
+      acc = fma(d * float(q), Bv.data[(blk << 5u) + lane], acc);
+    }
+  } else if (fmt == 4u) {
+    // Q4_K: 256 elements / 144 B super-block (d, dmin, 12B packed scales/mins, 128B qs)
+    const uint n_blk = pc.K >> 8u;
+    for (uint blk = 0u; blk < n_blk; ++blk) {
+      const uint64_t ba = a_row_addr + uint64_t(blk) * 144ul;
+      const float d = read_f16_unaligned(ba);
+      const float dmin = read_f16_unaligned(ba + 2ul);
+      U8ReadBuf p = U8ReadBuf(ba + 4ul);
+      U8ReadBuf qs = U8ReadBuf(ba + 16ul);
+      for (uint sub = 0u; sub < 8u; ++sub) {
+        const uint sc = (sub < 4u)
+                            ? (uint(p.data[sub]) & 63u)
+                            : ((uint(p.data[sub + 4u]) & 15u) |
+                               ((uint(p.data[sub - 4u]) >> 6u) << 4u));
+        const uint mn = (sub < 4u)
+                            ? (uint(p.data[sub + 4u]) & 63u)
+                            : ((uint(p.data[sub + 4u]) >> 4u) |
+                               ((uint(p.data[sub]) >> 6u) << 4u));
+        const float ds = d * float(sc);
+        const float dm = dmin * float(mn);
+        const uint qbyte = uint(qs.data[(sub >> 1u) * 32u + lane]);
+        const uint q = ((sub & 1u) == 0u) ? (qbyte & 15u) : (qbyte >> 4u);
+        const float w = ds * float(q) - dm;
+        acc = fma(w, Bv.data[(blk << 8u) + (sub << 5u) + lane], acc);
+      }
+    }
+  } else if (fmt == 5u) {
+    // Q6_K: 256 elements / 210 B super-block (128B ql, 64B qh, 16B scales, f16 d)
+    const uint n_blk = pc.K >> 8u;
+    for (uint blk = 0u; blk < n_blk; ++blk) {
+      const uint64_t ba = a_row_addr + uint64_t(blk) * 210ul;
+      const float d = read_f16_unaligned(ba + 208ul);
+      U8ReadBuf ql_buf = U8ReadBuf(ba);
+      U8ReadBuf qh_buf = U8ReadBuf(ba + 128ul);
+      I8ReadBuf sc_buf = I8ReadBuf(ba + 192ul);
+      for (uint sub = 0u; sub < 8u; ++sub) {
+        const uint idx = (sub << 5u) + lane;
+        const uint h = sub >> 2u;
+        const uint part = sub & 3u;
+        const uint ql = uint(ql_buf.data[h * 64u + (part & 1u) * 32u + lane]);
+        const uint low = (part >= 2u) ? (ql >> 4u) : (ql & 15u);
+        const uint qh = uint(qh_buf.data[h * 32u + lane]);
+        const uint high = (qh >> (part * 2u)) & 3u;
+        const int q = int(low | (high << 4u)) - 32;
+        const float sc = float(sc_buf.data[idx >> 4u]);
+        acc = fma(d * sc * float(q), Bv.data[(blk << 8u) + idx], acc);
+      }
     }
   }
 

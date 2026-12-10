@@ -131,3 +131,13 @@ End-to-end live `GGML_OP_FLASH_ATTN_EXT` integration in `adapters/ggml/src/ggml_
 
 - **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-paged`)**: `METAFLUX_NVME_PAGED_EXEC=1 METAFLUX_NVME_PAGED_FORCE_COLD=1 METAFLUX_NVME_PAGED_HOT_SLOTS=64` (`8 MiB` slab) + `METAFLUX_NVME_MOE_EXEC=1`: `16,384 -> 2,048` tok (`8.0x`), `cold_faults=32`, `dma_read=4.0 MiB`, **`worst_needle_err = 0.001006` PASS** (`0.52 s`).
 - **Hot-path optimization impact**: Replacing `mf_kv_sparse_router_select()`'s `O(65,536)` dual full-table scan with an `O(layer_pages)` zero-malloc intrusive list, eliminating the 2nd per-layer `mf_queue_flush()` via deferred unpin (`56 → 28` GPU syncs/tok), and preserving shared prefix pages across multi-turn prompts lifted live `16 MiB` decode by **`+31.7%`** (`6.56 → 8.64 tok/s`) and `128 MiB` decode by **`+86.7%`** (`6.60 → 12.32 tok/s`).
+
+### 7. Quantized MoE Expert NVMe Tiering (`F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`)
+
+Extended RDNA3 Wave32 `ggml_mul_mat_id_f16.comp` (`pc.flags & 7u`: `0=F16, 1=F32, 2=Q8_0, 3=Q4_0, 4=Q4_K, 5=Q6_K`, zero CPU dequantization) and `adapters/ggml` (`metaflux_ops.c` + size-bucketed `mf_moe_tier_t` in `ggml_metaflux_kvtier.c` + hot-slot invalidation on expert overwrite in `transports/kvstore/src/moe_tier.c`):
+
+- **All-6-Format `GGML_OP_MUL_MAT_ID` NVMe Streaming Parity (`metaflux.vulkan-uni.ggml-nvme-integrated`, `48` experts across 6 formats sharing `8` hot slots, `cold_loads=36`, `evictions=28`, `dma_read=2.25 MiB`)**:
+  - `f16` (`worst=1.907e-06`), `f32` (`worst=2.384e-06`), `q8_0` (`worst=1.907e-06`), `q4_0` (`worst=1.550e-06`), `q4_k` (`worst=1.431e-06`), `q6_k` (`worst=1.669e-06`) — **6/6 PASS**.
+- **Real-Scale `Qwen3-30B-A3B-Q4_K_M` MoE NVMe Benchmark (`metaflux.vulkan-uni.moe-q4k-nvme-tier`)**:
+  - Geometry: `4` MoE layers × `64` `Q4_K` experts `[K=2048, N=768]` (`864 KiB`/expert, `3.55x` smaller than `F16`) = **`216.0 MiB` cold NVMe** streaming through a bounded **`13.5 MiB` (`16` hot slots) `ImportedHost` GPU BDA hot slab (`16.0x` physical MoE overcommit)** with double-buffered layer-overlapped Top-8 routing (`32` cold expert loads = `27.0 MiB` `io_uring` `O_DIRECT` DMA).
+  - **Steady-state 4-layer cold `Q4_K` streaming + GPU GEMV**: **`5.04 ms`** (`1.26 ms/layer`, **`5.23 GB/s`** sustained end-to-end NVMe→GPU→`Q4_K` GEMV throughput — saturating WD_BLACK SN7100 peak!), `24,576` floats verified vs float64 CPU `Q4_K` reference (**`worst_err = 2.670e-05` PASS**).
