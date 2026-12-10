@@ -23,6 +23,7 @@ add_executable(
   src/server_authority.cpp
   src/server_cdev.cpp
   src/server_ipc.cpp
+  src/server_nvme.cpp
   src/server_session.cpp
 )
 target_compile_definitions(
@@ -42,6 +43,7 @@ target_link_libraries(
     MetaFlux::CompilerPtx
     MetaFlux::CompilerCpu
     MetaFlux::ExecutionCpu
+    MetaFlux::KvdRuntime
     Threads::Threads
     ZLIB::ZLIB
 )

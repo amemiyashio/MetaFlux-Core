@@ -127,3 +127,14 @@ set_tests_properties(
   metaflux.integration.daemon-compiler-worker
   PROPERTIES LABELS "integration;runtime;daemon;compiler;cpu;isolation" TIMEOUT 180
 )
+
+add_executable(metafluxd_nvme_tier_test nvme_tier_test.cpp)
+metaflux_configure_target(metafluxd_nvme_tier_test CXX)
+add_test(
+  NAME metaflux.integration.daemon-nvme-tier
+  COMMAND metafluxd_nvme_tier_test $<TARGET_FILE:metafluxd>
+)
+set_tests_properties(
+  metaflux.integration.daemon-nvme-tier
+  PROPERTIES LABELS "integration;runtime;daemon;nvme;check:daemon-nvme-tier" TIMEOUT 60
+)

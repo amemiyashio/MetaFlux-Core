@@ -1550,6 +1550,42 @@ int main(int argc, char ** argv) {
                    fixed_sampling_proc_parity(reg, backend, buft) &&
                    attention_sinks_parity(backend, dev, buft) &&
                    mul_mat_id_parity(backend, dev, buft);
-    printf("backend_parity: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+
+    int nvme_ok = 1;
+    const char * verify_nvme = getenv("METAFLUX_VERIFY_NVME_TELEMETRY");
+    if (verify_nvme != NULL && strcmp(verify_nvme, "1") == 0) {
+        typedef struct {
+            uint32_t struct_size, nvme_resolved, nvme_active, pager_active;
+            uint32_t router_active, moe_tier_active, chunk_bytes, min_sparse_ctx_tokens;
+            uint32_t max_n_kv_seen, reserved;
+            uint64_t pager_gpu_va, moe_gpu_va, attn_nodes_observed;
+            uint64_t sparse_threshold_hits, moe_nodes_observed;
+        } mf_kvtier_tel_t;
+        typedef void (*mf_kvtier_tel_fn)(mf_kvtier_tel_t *);
+        mf_kvtier_tel_fn tel_fn = (mf_kvtier_tel_fn) dlsym(module, "metaflux_ggml_kvtier_telemetry");
+        if (tel_fn == NULL) {
+            fprintf(stderr, "backend_parity: missing metaflux_ggml_kvtier_telemetry symbol\n");
+            nvme_ok = 0;
+        } else {
+            mf_kvtier_tel_t tel;
+            memset(&tel, 0, sizeof(tel));
+            tel_fn(&tel);
+            printf("backend_parity: NVMe kvtier telemetry resolved=%u active=%u pager=%u(va=0x%llx) "
+                   "router=%u moe=%u(va=0x%llx) attn=%llu sparse_hits=%llu max_n_kv=%u moe_ops=%llu\n",
+                   tel.nvme_resolved, tel.nvme_active, tel.pager_active,
+                   (unsigned long long) tel.pager_gpu_va, tel.router_active, tel.moe_tier_active,
+                   (unsigned long long) tel.moe_gpu_va, (unsigned long long) tel.attn_nodes_observed,
+                   (unsigned long long) tel.sparse_threshold_hits, tel.max_n_kv_seen,
+                   (unsigned long long) tel.moe_nodes_observed);
+            nvme_ok = (tel.nvme_resolved == 1U && tel.nvme_active == 1U &&
+                       tel.pager_active == 1U && tel.router_active == 1U &&
+                       tel.pager_gpu_va != 0ULL && tel.max_n_kv_seen >= 8192U &&
+                       tel.sparse_threshold_hits >= 1ULL &&
+                       tel.moe_nodes_observed >= 1ULL &&
+                       tel.moe_tier_active == 1U && tel.moe_gpu_va != 0ULL);
+        }
+    }
+    const int all_ok = ok && nvme_ok;
+    printf("backend_parity: %s\n", all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 1;
 }

@@ -9,7 +9,6 @@
 #include "metaflux_quant.h"
 #include "metaflux_tensor.h"
 #include "metaflux/platform/amd_power.h"
-#include "metaflux/transports/nvme_selfcheck.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,114 +18,6 @@
 
 static int metaflux_bridge_state = -1; /* -1 unknown, 1 up, 0 unavailable */
 static int metaflux_power_logged = 0;
-static int metaflux_nvme_resolved = 0;
-static mf_nvme_optimal_config_v1 metaflux_nvme_cfg;
-static mf_nvme_selfcheck_report_v1 metaflux_nvme_rep;
-static mf_kv_pager_t * metaflux_kv_pager = NULL;
-
-static int metaflux_kv_pager_gpu_register(void * ctx, const void * host_ptr,
-                                          size_t bytes, uint64_t * out_va) {
-    (void) ctx;
-    if (!metaflux_bridge_up()) {
-        return -1;
-    }
-    return mf_kfd_bridge_register_host_range(host_ptr, bytes, out_va);
-}
-
-static int metaflux_nvme_gpu_buf_alloc(void * ctx, size_t bytes, void ** out_buf) {
-    (void) ctx;
-    void * base = NULL;
-    uint64_t va = 0;
-    if (mf_kfd_bridge_alloc(bytes, &base, &va) != 0 || base == NULL) {
-        return -1;
-    }
-    *out_buf = base;
-    return 0;
-}
-
-static void metaflux_nvme_gpu_buf_free(void * ctx, void * buf, size_t bytes) {
-    (void) ctx;
-    if (buf != NULL) {
-        mf_kfd_bridge_free(buf, bytes);
-    }
-}
-
-static void metaflux_resolve_nvme_config_once(bool force_resolve) {
-    if (metaflux_nvme_resolved) {
-        return;
-    }
-    const char * nvme_dir = getenv("METAFLUX_NVME_DIR");
-    const char * nvme_tier = getenv("METAFLUX_NVME_TIER_MODE");
-    const char * nvme_auto = getenv("METAFLUX_NVME_AUTO");
-    const char * nvme_verbose = getenv("METAFLUX_NVME_VERBOSE");
-    const bool requested =
-        force_resolve ||
-        (nvme_dir != NULL && nvme_dir[0] != '\0') ||
-        (nvme_tier != NULL && nvme_tier[0] != '\0' && strcmp(nvme_tier, "disabled") != 0 && strcmp(nvme_tier, "0") != 0) ||
-        (nvme_auto != NULL && strcmp(nvme_auto, "1") == 0) ||
-        (nvme_verbose != NULL && strcmp(nvme_verbose, "1") == 0);
-    if (!requested) {
-        return;
-    }
-
-    mf_nvme_resolve_opts_t ropts;
-    memset(&ropts, 0, sizeof(ropts));
-    ropts.probe.target_dir = (nvme_dir != NULL && nvme_dir[0] != '\0') ? nvme_dir : ".";
-    ropts.probe.quick_mode = 1U;
-    if (metaflux_bridge_state == 1) {
-        ropts.probe.gpu_buf_alloc = metaflux_nvme_gpu_buf_alloc;
-        ropts.probe.gpu_buf_free = metaflux_nvme_gpu_buf_free;
-    }
-    mf_nvme_policy_bounds_init_default(&ropts.bounds);
-    ropts.cache_dir = getenv("METAFLUX_NVME_CACHE_DIR");
-    const char * calib_env = getenv("METAFLUX_NVME_CALIBRATE");
-    ropts.allow_auto_calibrate = (calib_env != NULL && strcmp(calib_env, "0") == 0) ? 0U : 1U;
-    ropts.save_cache = ropts.allow_auto_calibrate;
-    ropts.apply_env_overrides = 1U;
-
-    memset(&metaflux_nvme_cfg, 0, sizeof(metaflux_nvme_cfg));
-    memset(&metaflux_nvme_rep, 0, sizeof(metaflux_nvme_rep));
-    if (mf_nvme_resolve_runtime_config(&ropts, &metaflux_nvme_cfg, &metaflux_nvme_rep) == 0) {
-        metaflux_nvme_resolved = 1;
-        char summary[512];
-        mf_nvme_format_summary(&metaflux_nvme_rep, summary, sizeof(summary));
-        fprintf(stderr, "MetaFlux NVMe: %s\n", summary);
-        fflush(stderr);
-    }
-}
-
-const mf_nvme_optimal_config_v1 * metaflux_ggml_nvme_config(void) {
-    if (!metaflux_nvme_resolved) {
-        metaflux_resolve_nvme_config_once(true);
-    }
-    return metaflux_nvme_resolved ? &metaflux_nvme_cfg : NULL;
-}
-
-const mf_nvme_selfcheck_report_v1 * metaflux_ggml_nvme_report(void) {
-    if (!metaflux_nvme_resolved) {
-        metaflux_resolve_nvme_config_once(true);
-    }
-    return metaflux_nvme_resolved ? &metaflux_nvme_rep : NULL;
-}
-
-mf_kv_pager_t * metaflux_ggml_kv_pager(void) {
-    if (metaflux_kv_pager != NULL) {
-        return metaflux_kv_pager;
-    }
-    const mf_nvme_optimal_config_v1 * cfg = metaflux_ggml_nvme_config();
-    if (cfg == NULL || cfg->effective_tier_mode != MF_NVME_TIER_FULL_TIERED) {
-        return NULL;
-    }
-    const char * dir = getenv("METAFLUX_NVME_DIR");
-    mf_kv_pager_opts_t popts;
-    mf_kv_pager_opts_init_default(&popts, (dir != NULL && dir[0] != '\0') ? dir : ".");
-    popts.explicit_config = cfg;
-    popts.gpu_register = metaflux_kv_pager_gpu_register;
-    if (mf_kv_pager_open(&popts, &metaflux_kv_pager) != MF_KV_OK) {
-        metaflux_kv_pager = NULL;
-    }
-    return metaflux_kv_pager;
-}
 
 static void metaflux_log_power_status_once(void) {
     if (metaflux_power_logged) {
@@ -163,7 +54,7 @@ bool metaflux_bridge_up(void) {
                             "claimed and the client keeps the graph where it is\n");
         } else {
             metaflux_log_power_status_once();
-            metaflux_resolve_nvme_config_once(false);
+            metaflux_kvtier_init_once(false);
         }
     }
     return metaflux_bridge_state == 1;
@@ -1123,6 +1014,7 @@ vk_dispatch_retry:
                 break;
             }
             case GGML_OP_FLASH_ATTN_EXT: {
+                metaflux_kvtier_observe_attention(node);
                 struct ggml_tensor * attn_view = NULL;
                 if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&
                     metaflux_can_fuse_attn_f16(cgraph, i, n_nodes, last_exec, &uses, f16_cast_allow_m1, &attn_view)) {
@@ -1293,6 +1185,10 @@ vk_dispatch_retry:
                              mf_ops_dispatch_versioned(node, 0);
                 break;
             }
+            case GGML_OP_MUL_MAT_ID:
+                metaflux_kvtier_observe_moe(node);
+                dispatched = mf_ops_dispatch_versioned(node, 0);
+                break;
             default:
                 dispatched = mf_ops_dispatch_versioned(node, 0);
                 break;

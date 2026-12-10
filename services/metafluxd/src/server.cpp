@@ -1,4 +1,5 @@
 #include "server_internal.hpp"
+#include "server_nvme.hpp"
 
 namespace metaflux::service::detail {
 
@@ -455,6 +456,8 @@ int run(std::string_view socket_path) {
     std::cerr << "metafluxd: registry authority initialization failed\n";
     return 1;
   }
+  NvmeTierSupervisor nvme_supervisor;
+  (void)nvme_supervisor.start_from_environment();
   while (shutdown_requested == 0) {
     std::erase_if(sessions, [](const ActiveSession& session) {
       return session.finished->load(std::memory_order_acquire);
@@ -529,6 +532,7 @@ int run(std::string_view socket_path) {
     }
   }
 
+  nvme_supervisor.stop();
   sessions.clear();
   const auto statistics = execution->statistics();
   std::cerr

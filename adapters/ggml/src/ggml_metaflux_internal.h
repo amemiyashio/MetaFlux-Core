@@ -6,6 +6,8 @@
 #include "metaflux_backend_bridge.h"
 #include "metaflux/contracts/kvtier/kvtier.h"
 #include "metaflux/transports/kv_pager.h"
+#include "metaflux/transports/kv_sparse_router.h"
+#include "metaflux/transports/moe_tier.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,11 +32,37 @@ typedef struct {
     bool valid;
 } mf_use_table_t;
 
+typedef struct mf_ggml_kvtier_telemetry_v1 {
+    uint32_t struct_size;
+    uint32_t nvme_resolved;
+    uint32_t nvme_active;
+    uint32_t pager_active;
+    uint32_t router_active;
+    uint32_t moe_tier_active;
+    uint32_t chunk_bytes;
+    uint32_t min_sparse_ctx_tokens;
+    uint32_t max_n_kv_seen;
+    uint32_t reserved;
+    uint64_t pager_gpu_va;
+    uint64_t moe_gpu_va;
+    uint64_t attn_nodes_observed;
+    uint64_t sparse_threshold_hits;
+    uint64_t moe_nodes_observed;
+} mf_ggml_kvtier_telemetry_v1;
+
 /* Device/bridge lifecycle (ggml_metaflux_backend.c) */
 bool metaflux_bridge_up(void);
+
+/* Integrated NVMe KV & MoE tiering (ggml_metaflux_kvtier.c) */
+void metaflux_kvtier_init_once(bool force_resolve);
 const mf_nvme_optimal_config_v1 * metaflux_ggml_nvme_config(void);
 const mf_nvme_selfcheck_report_v1 * metaflux_ggml_nvme_report(void);
 mf_kv_pager_t * metaflux_ggml_kv_pager(void);
+mf_kv_sparse_router_t * metaflux_ggml_kv_sparse_router(void);
+mf_moe_tier_t * metaflux_ggml_moe_tier(uint32_t num_layers, uint32_t num_experts, uint32_t expert_bytes);
+void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node);
+void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node);
+void metaflux_ggml_kvtier_telemetry(mf_ggml_kvtier_telemetry_v1 * out);
 
 /* Host-visible KFD buffer type & parallel/async transfers (ggml_metaflux_buffer.c) */
 ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);

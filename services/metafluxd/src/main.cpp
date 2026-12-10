@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "server_nvme.hpp"
 
 #include "compiler_worker.hpp"
 #include "execution.hpp"
@@ -73,6 +74,8 @@ int main(int argc, char** argv) {
   }
 
   std::string socket_path = default_socket_path();
+  bool nvme_check_only = false;
+  bool nvme_check_json = false;
   auto require_arg = [&](int& i, std::string_view flag) -> const char* {
     if (i + 1 >= argc) {
       std::cerr << "metafluxd: missing value for " << flag << '\n';
@@ -155,15 +158,56 @@ int main(int argc, char** argv) {
         return 64;
       }
       setenv("METAFLUX_POWER_ELEVATION", val, 1);
+    } else if (arg == "--nvme-auto") {
+      setenv("METAFLUX_NVME_AUTO", "1", 1);
+    } else if (arg == "--nvme-check") {
+      nvme_check_only = true;
+    } else if (arg == "--json") {
+      nvme_check_json = true;
+    } else if (arg == "--nvme-dir") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      setenv("METAFLUX_NVME_DIR", val, 1);
+    } else if (arg == "--nvme-cache-dir") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      setenv("METAFLUX_NVME_CACHE_DIR", val, 1);
+    } else if (arg == "--nvme-slot-dir") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      setenv("METAFLUX_NVME_SLOT_DIR", val, 1);
+    } else if (arg == "--nvme-http-port") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr || !is_valid_u32(val)) {
+        std::cerr << "metafluxd: invalid --nvme-http-port\n";
+        return 64;
+      }
+      setenv("METAFLUX_NVME_HTTP_PORT", val, 1);
+    } else if (arg == "--nvme-upstream-port") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr || !is_valid_u32(val)) {
+        std::cerr << "metafluxd: invalid --nvme-upstream-port\n";
+        return 64;
+      }
+      setenv("METAFLUX_NVME_UPSTREAM_PORT", val, 1);
+    } else if (arg == "--nvme-model") {
+      const char* val = require_arg(i, arg);
+      if (val == nullptr) return 64;
+      setenv("METAFLUX_NVME_MODEL", val, 1);
     } else {
       std::cerr << "usage: metafluxd [--socket PATH] [--power-mode auto|efficiency|performance|custom] "
                    "[--power-efficiency-tier sweetspot|eco_1100] [--power-config PATH] "
                    "[--power-ppt-watts W] [--power-max-sclk-mhz MHZ] [--power-spin-us US] "
                    "[--power-sysfs auto|off|strict] [--power-elevation auto|off|helper|pkexec|bootstrap] "
                    "[--power-allow-platform-profile] "
-                   "| --prewarm-aot PTX | --version\n";
+                   "[--nvme-auto] [--nvme-dir DIR] [--nvme-cache-dir DIR] [--nvme-slot-dir DIR] "
+                   "[--nvme-http-port PORT] [--nvme-upstream-port PORT] [--nvme-model NAME] "
+                   "| --nvme-check [--json] | --prewarm-aot PTX | --version\n";
       return 64;
     }
+  }
+  if (nvme_check_only) {
+    return metaflux::service::run_nvme_check_cli(nvme_check_json);
   }
   return metaflux::service::run(socket_path);
 }

@@ -65,6 +65,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     src/ggml_metaflux_backend.c
     src/ggml_metaflux_buffer.c
     src/ggml_metaflux_fusion.c
+    src/ggml_metaflux_kvtier.c
     src/metaflux_matmul.c
     src/metaflux_quant.c
     src/metaflux_ops.c
@@ -314,6 +315,7 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     src/ggml_metaflux_backend.c
     src/ggml_metaflux_buffer.c
     src/ggml_metaflux_fusion.c
+    src/ggml_metaflux_kvtier.c
     src/metaflux_matmul.c
     src/metaflux_quant.c
     src/metaflux_ops.c
@@ -420,6 +422,13 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     set_tests_properties(metaflux.vulkan-uni.kv-sparse-moe-e2e
       PROPERTIES LABELS "vulkan;vulkan-uni;nvme;moe;integration;check:vulkan-kv-sparse-moe-e2e"
                  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
+
+    add_test(NAME metaflux.vulkan-uni.ggml-nvme-integrated
+      COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
+    set_tests_properties(metaflux.vulkan-uni.ggml-nvme-integrated
+      PROPERTIES LABELS "vulkan;vulkan-uni;nvme;ggml;integration;check:vulkan-ggml-nvme-integrated"
+                 ENVIRONMENT "METAFLUX_NVME_AUTO=1;METAFLUX_NVME_MOE_TIER=1;METAFLUX_VERIFY_NVME_TELEMETRY=1;METAFLUX_NVME_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_int_tmp;METAFLUX_NVME_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/nvme_int_tmp"
+                 RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 600)
     set_tests_properties(metaflux.vulkan-uni.ggml-w4
       PROPERTIES ENVIRONMENT "MF_METAFLUX_W4_WMMA16=0")
     if(NOT TARGET metaflux_kl_self_consistency)
