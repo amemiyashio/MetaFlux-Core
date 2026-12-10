@@ -118,7 +118,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_cast_f32_to_f16", 24U),
     make_shader_spec("ggml_rmsnorm_f32", 60U),
     make_shader_spec("ggml_elementwise_f32", 40U),
-    make_shader_spec("ggml_rope_table_f32", 40U),
+    make_shader_spec("ggml_rope_table_f32", 48U),
     make_shader_spec("ggml_rope_neox_f32", 40U),
     make_shader_spec("ggml_rope_neox_kv", 64U),
     make_shader_spec("ggml_kv_set_rows", 56U),
@@ -231,8 +231,8 @@ struct alignas(8) PcElementwiseF32 {
 struct alignas(8) PcRopeTableF32 {
   std::uint64_t table_addr, positions_addr;
   std::uint32_t tokens, dims;
-  float freq_base, freq_scale, attn_factor;
-  std::uint32_t pad;
+  float freq_base, freq_scale, attn_factor, ext_factor;
+  float corr_low, corr_high;
 };
 struct alignas(8) PcRopeNeoxF32 {
   std::uint64_t dst_addr, src_addr, table_addr;
@@ -355,7 +355,7 @@ struct alignas(8) PcRejectionSampleF32 {
 static_assert(sizeof(PcCastF32ToF16) >= 24U);
 static_assert(sizeof(PcRmsNormF32) >= 60U);
 static_assert(sizeof(PcElementwiseF32) >= 40U);
-static_assert(sizeof(PcRopeTableF32) >= 40U);
+static_assert(sizeof(PcRopeTableF32) >= 48U);
 static_assert(sizeof(PcRopeNeoxF32) >= 40U);
 static_assert(sizeof(PcRopeNeoxKv) >= 64U);
 static_assert(sizeof(PcKvSetRows) >= 56U);
@@ -1427,6 +1427,9 @@ bool dispatch_binary(mf_compute_binary_kind kind, const mf_compute_binary_reques
 struct RopeTlsState {
   std::uint64_t saved_version = 0U;
   mf_compute_rope_request saved{};
+  float saved_ext_factor = 0.0f;
+  float saved_corr_low = 0.0f;
+  float saved_corr_high = 0.0f;
   float* table_cpu = nullptr;
   std::uint64_t table_va = 0U;
   std::size_t table_cap = 0U;
@@ -1435,6 +1438,7 @@ struct RopeTlsState {
 thread_local RopeTlsState g_rope_tls{};
 
 bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t version,
+                        float ext_factor, float corr_low, float corr_high,
                         bool* out_reused) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen) return false;
@@ -1471,7 +1475,10 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
       req->n_tokens == g_rope_tls.saved.n_tokens && req->n_dims == g_rope_tls.saved.n_dims &&
       std::memcmp(&req->freq_base, &g_rope_tls.saved.freq_base, sizeof(float)) == 0 &&
       std::memcmp(&req->freq_scale, &g_rope_tls.saved.freq_scale, sizeof(float)) == 0 &&
-      std::memcmp(&req->attn_factor, &g_rope_tls.saved.attn_factor, sizeof(float)) == 0;
+      std::memcmp(&req->attn_factor, &g_rope_tls.saved.attn_factor, sizeof(float)) == 0 &&
+      std::memcmp(&ext_factor, &g_rope_tls.saved_ext_factor, sizeof(float)) == 0 &&
+      std::memcmp(&corr_low, &g_rope_tls.saved_corr_low, sizeof(float)) == 0 &&
+      std::memcmp(&corr_high, &g_rope_tls.saved_corr_high, sizeof(float)) == 0;
   if (!reuse) {
     g_rope_tls.saved_version = 0U;
   }
@@ -1484,12 +1491,18 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
     pc.freq_base = req->freq_base;
     pc.freq_scale = req->freq_scale;
     pc.attn_factor = req->attn_factor;
+    pc.ext_factor = ext_factor;
+    pc.corr_low = corr_low;
+    pc.corr_high = corr_high;
     if (!submit_shader(SH_ROPE_TABLE_F32, &pc, sizeof(pc), div_ceil(pairs, 64U), req->n_tokens, 1U,
                        false, false)) {
       return false;
     }
     if (version != 0U) {
       g_rope_tls.saved = *req;
+      g_rope_tls.saved_ext_factor = ext_factor;
+      g_rope_tls.saved_corr_low = corr_low;
+      g_rope_tls.saved_corr_high = corr_high;
       g_rope_tls.saved_version = version;
     }
   } else if (!reuse) {
@@ -1502,7 +1515,14 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
     for (std::uint32_t token = 0U; token < req->n_tokens; ++token) {
       float theta = static_cast<float>(req->positions[token]);
       for (std::uint32_t j = 0U; j < pairs; ++j) {
-        const float ti = req->freq_scale * theta;
+        const float theta_interp = req->freq_scale * theta;
+        float ti = theta_interp;
+        if (ext_factor != 0.0f) {
+          const float span = std::max(0.001f, corr_high - corr_low);
+          const float y = (static_cast<float>(j) - corr_low) / span;
+          const float ramp_mix = (1.0f - std::min(1.0f, std::max(0.0f, y))) * ext_factor;
+          ti = theta_interp * (1.0f - ramp_mix) + theta * ramp_mix;
+        }
         g_rope_tls.table_cpu[static_cast<std::size_t>(token) * req->n_dims + 2U * j] =
             std::cos(ti) * req->attn_factor;
         g_rope_tls.table_cpu[static_cast<std::size_t>(token) * req->n_dims + 2U * j + 1U] =
@@ -1515,15 +1535,18 @@ bool rope_prepare_table(const mf_compute_rope_request* req, std::uint64_t versio
   return true;
 }
 
-bool dispatch_rope(const mf_compute_rope_request* req, std::uint64_t version) noexcept {
+bool dispatch_rope(const mf_compute_rope_request* req, std::uint64_t version,
+                   float ext_factor = 0.0f, float corr_low = 0.0f,
+                   float corr_high = 0.0f) noexcept {
   if (!req || !req->dst || !req->src || !req->positions || !req->rows || !req->n_dims ||
       (req->n_dims & 1U) != 0U || !req->n_tokens || !req->head_dim || req->n_dims > req->head_dim ||
       !req->n_head || req->rows != req->n_tokens * req->n_head ||
       !std::isfinite(req->freq_base) || req->freq_base <= 0.0f ||
-      !std::isfinite(req->freq_scale) || !std::isfinite(req->attn_factor)) {
+      !std::isfinite(req->freq_scale) || !std::isfinite(req->attn_factor) ||
+      !std::isfinite(ext_factor) || !std::isfinite(corr_low) || !std::isfinite(corr_high)) {
     return false;
   }
-  if (!rope_prepare_table(req, version, nullptr)) {
+  if (!rope_prepare_table(req, version, ext_factor, corr_low, corr_high, nullptr)) {
     return false;
   }
   const std::uint32_t pairs = req->n_dims / 2U;
@@ -1543,7 +1566,9 @@ bool dispatch_rope(const mf_compute_rope_request* req, std::uint64_t version) no
   return ok;
 }
 
-bool dispatch_rope_kv(const mf_compute_rope_kv_request* req) noexcept {
+bool dispatch_rope_kv(const mf_compute_rope_kv_request* req,
+                      float ext_factor = 0.0f, float corr_low = 0.0f,
+                      float corr_high = 0.0f) noexcept {
   if (!req || !req->kv_dst || !req->kv_indices || !req->kv_dst_rows) return false;
   const mf_compute_rope_request* r = &req->rope;
   const bool kv_q8 = (req->flags & 2U) != 0U;
@@ -1554,11 +1579,14 @@ bool dispatch_rope_kv(const mf_compute_rope_kv_request* req) noexcept {
       (kv_quant && (r->n_dims % 64U) != 0U) || !r->n_tokens || !r->head_dim ||
       r->n_dims != r->head_dim || !r->n_head || r->rows != r->n_tokens * r->n_head ||
       !std::isfinite(r->freq_base) || r->freq_base <= 0.0f ||
-      !std::isfinite(r->freq_scale) || !std::isfinite(r->attn_factor)) {
+      !std::isfinite(r->freq_scale) || !std::isfinite(r->attn_factor) ||
+      !std::isfinite(ext_factor) || !std::isfinite(corr_low) || !std::isfinite(corr_high)) {
     return false;
   }
   bool reused = false;
-  if (!rope_prepare_table(r, req->input_version, &reused)) return false;
+  if (!rope_prepare_table(r, req->input_version, ext_factor, corr_low, corr_high, &reused)) {
+    return false;
+  }
   const std::uint32_t pairs = r->n_dims / 2U;
   const bool no_barrier = reused && ((req->flags & 1U) != 0U);
   PcRopeNeoxKv pc{};
@@ -4462,8 +4490,18 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
     }
 
     case MF_COMPUTE_ROPE:
+      if (call->argument_size == sizeof(mf_compute_rope_kv_yarn_request)) {
+        const auto* y = static_cast<const mf_compute_rope_kv_yarn_request*>(call->arguments);
+        ok = dispatch_rope_kv(&y->base, y->ext_factor, y->corr_low, y->corr_high);
+        break;
+      }
       if (call->argument_size == sizeof(mf_compute_rope_kv_request)) {
         ok = dispatch_rope_kv(static_cast<const mf_compute_rope_kv_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_rope_yarn_request)) {
+        const auto* y = static_cast<const mf_compute_rope_yarn_request*>(call->arguments);
+        ok = dispatch_rope(&y->base, y->input_version, y->ext_factor, y->corr_low, y->corr_high);
         break;
       }
       if (call->argument_size == sizeof(mf_compute_versioned_rope)) {

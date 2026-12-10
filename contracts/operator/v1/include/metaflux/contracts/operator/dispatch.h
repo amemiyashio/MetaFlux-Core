@@ -119,6 +119,24 @@ typedef struct mf_compute_rope_kv_request {
   uint32_t flags;
   uint64_t kv_dst_stride;
 } mf_compute_rope_kv_request;
+/* Additive YaRN RoPE scaling extensions (GGML_OP_ROPE ext_factor != 0):
+ * attn_factor in base already folds YaRN mscale; corr_low/corr_high are the
+ * exact ggml_rope_yarn_corr_dims bounds. */
+typedef struct mf_compute_rope_yarn_request {
+  mf_compute_rope_request base;
+  uint64_t input_version;
+  float ext_factor;
+  float corr_low;
+  float corr_high;
+  float pad;
+} mf_compute_rope_yarn_request;
+typedef struct mf_compute_rope_kv_yarn_request {
+  mf_compute_rope_kv_request base;
+  float ext_factor;
+  float corr_low;
+  float corr_high;
+  float pad;
+} mf_compute_rope_kv_yarn_request;
 typedef struct mf_compute_attention_request {
   uint64_t out, q, k, v, mask;
   uint32_t dv, n_kv, n_head, n_head_kv, n_q;

@@ -545,7 +545,8 @@ bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
 }
 
 void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
-  if (payload_bytes == 0U || payload_bytes > 1024U * 1024U * 1024U) return;
+  constexpr uint64_t kMaxPrewarmBytes = 3584ULL * 1024ULL * 1024ULL; /* 3.5 GiB */
+  if (payload_bytes == 0U || static_cast<uint64_t>(payload_bytes) > kMaxPrewarmBytes) return;
   size_t idx = memfd_bucket_index(payload_bytes);
   if (!ensure_bucket_ready(idx)) return;
   MemfdBucket& b = memfd_buckets_[idx];
@@ -559,6 +560,9 @@ void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
   if (ftruncate(b.fd, static_cast<off_t>(aligned)) != 0) return;
   void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, b.fd, 0);
   if (ptr == MAP_FAILED) return;
+#if defined(MADV_HUGEPAGE)
+  (void)madvise(ptr, aligned, MADV_HUGEPAGE);
+#endif
   b.map = ptr;
   b.cap = aligned;
   /* Touch 1 byte per page so shmem pages are faulted before first request. */

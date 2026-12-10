@@ -21,7 +21,9 @@ layout(push_constant, std430) uniform Push {
   float freq_base;
   float freq_scale;
   float attn_factor;
-  uint pad;
+  float ext_factor;
+  float corr_low;
+  float corr_high;
 } pc;
 
 void main() {
@@ -36,7 +38,13 @@ void main() {
   for (uint p = 0u; p < pair; ++p) {
     theta *= theta_scale;
   }
-  const float angle = pc.freq_scale * theta;
+  const float theta_interp = pc.freq_scale * theta;
+  float angle = theta_interp;
+  if (pc.ext_factor != 0.0) {
+    const float y = (float(pair) - pc.corr_low) / max(0.001, pc.corr_high - pc.corr_low);
+    const float ramp_mix = (1.0 - min(1.0, max(0.0, y))) * pc.ext_factor;
+    angle = theta_interp * (1.0 - ramp_mix) + theta * ramp_mix;
+  }
   const uint off = token * pc.dims + (pair << 1u);
   F32Out tbl = F32Out(pc.table_addr);
   tbl.data[off + 0u] = cos(angle) * pc.attn_factor;

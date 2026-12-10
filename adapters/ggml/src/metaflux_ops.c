@@ -72,9 +72,14 @@ static float mf_op_param_f32(const struct ggml_tensor * node, int index) {
 
 /* ------------------------------------------------------------- rotation */
 
+static float mf_yarn_corr_dim(int n_dims, int n_ctx_orig, float n_rot, float base) {
+    return (float) n_dims * logf((float) n_ctx_orig / (n_rot * 6.28318530717958647692f)) /
+           (2.0f * logf(base));
+}
+
 static bool mf_rope_shape(const struct ggml_tensor * node, uint32_t * rows, uint32_t * n_head,
                           uint32_t * n_dims, uint32_t * n_tokens, float * freq_base, float * freq_scale,
-                          float * attn_factor) {
+                          float * attn_factor, float * ext_factor, float * corr_low, float * corr_high) {
     if (node == NULL || node->op != GGML_OP_ROPE || node->src[0] == NULL || node->src[1] == NULL) {
         return false;
     }
@@ -110,16 +115,39 @@ static bool mf_rope_shape(const struct ggml_tensor * node, uint32_t * rows, uint
         (size_t) node->nb[2] != head_bytes * (size_t) node->ne[1]) {
         return false;
     }
-    if (mf_op_param_f32(node, 7) != 0.0f) {
+    const float fb = mf_op_param_f32(node, 5);
+    const float fs = mf_op_param_f32(node, 6);
+    const float ef = mf_op_param_f32(node, 7);
+    float af = mf_op_param_f32(node, 8);
+    float cl = 0.0f;
+    float ch = 0.0f;
+    if (ef != 0.0f) {
+#ifndef METAFLUX_GGML_BACKEND_VULKAN
         return false;
+#else
+        const int32_t n_ctx_orig = node->op_params[4];
+        const float beta_fast = mf_op_param_f32(node, 9);
+        const float beta_slow = mf_op_param_f32(node, 10);
+        if (n_ctx_orig <= 0 || fb <= 1.0f || fs <= 0.0f || beta_fast <= 0.0f || beta_slow <= 0.0f) {
+            return false;
+        }
+        const float start = floorf(mf_yarn_corr_dim(n_dims_param, n_ctx_orig, beta_fast, fb));
+        const float end = ceilf(mf_yarn_corr_dim(n_dims_param, n_ctx_orig, beta_slow, fb));
+        cl = (start > 0.0f) ? start : 0.0f;
+        ch = (end < (float) (n_dims_param - 1)) ? end : (float) (n_dims_param - 1);
+        af *= 1.0f + 0.1f * logf(1.0f / fs);
+#endif
     }
     *rows = (uint32_t) (x->ne[1] * x->ne[2]);
     *n_head = (uint32_t) x->ne[1];
     *n_dims = (uint32_t) n_dims_param;
     *n_tokens = (uint32_t) x->ne[2];
-    *freq_base = mf_op_param_f32(node, 5);
-    *freq_scale = mf_op_param_f32(node, 6);
-    *attn_factor = mf_op_param_f32(node, 8);
+    *freq_base = fb;
+    *freq_scale = fs;
+    *attn_factor = af;
+    if (ext_factor) *ext_factor = ef;
+    if (corr_low) *corr_low = cl;
+    if (corr_high) *corr_high = ch;
     return true;
 }
 
@@ -128,7 +156,9 @@ static bool mf_rope_shape(const struct ggml_tensor * node, uint32_t * rows, uint
 static bool mf_rope_dispatch(struct ggml_tensor * node, uint64_t version) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
-    if (!mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor)) {
+    float ext_factor = 0.0f, corr_low = 0.0f, corr_high = 0.0f;
+    if (!mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale,
+                       &attn_factor, &ext_factor, &corr_low, &corr_high)) {
         return false;
     }
     const struct ggml_tensor * x = node->src[0];
@@ -149,6 +179,15 @@ static bool mf_rope_dispatch(struct ggml_tensor * node, uint64_t version) {
     request.freq_base=freq_base; request.freq_scale=freq_scale; request.attn_factor=attn_factor;
     if (mf_gpu_compute_enabled() && !mf_tensor_address(node->src[1],&request.positions_va)) return false;
     if (!mf_tensor_address(node,&request.dst) || !mf_tensor_address(x,&request.src)) return false;
+    if (ext_factor != 0.0f) {
+        mf_compute_rope_yarn_request yreq = {0};
+        yreq.base = request;
+        yreq.input_version = version;
+        yreq.ext_factor = ext_factor;
+        yreq.corr_low = corr_low;
+        yreq.corr_high = corr_high;
+        return mf_adapter_compute(MF_COMPUTE_ROPE, &yreq, sizeof(yreq), NULL, 0);
+    }
     if (version) {
         const mf_compute_versioned_rope prepared={request,version};
         return mf_adapter_compute(MF_COMPUTE_ROPE,&prepared,sizeof(prepared),NULL,0);
@@ -630,7 +669,9 @@ bool mf_ops_dispatch_rope_kv(struct ggml_tensor *rope_node, struct ggml_tensor *
                              uint64_t version, bool no_barrier) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
-    if (!mf_rope_shape(rope_node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor) ||
+    float ext_factor = 0.0f, corr_low = 0.0f, corr_high = 0.0f;
+    if (!mf_rope_shape(rope_node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale,
+                       &attn_factor, &ext_factor, &corr_low, &corr_high) ||
         !mf_kv_rows_supported(kv_node) || !kv_node->src[1]->data) {
         return false;
     }
@@ -665,6 +706,14 @@ bool mf_ops_dispatch_rope_kv(struct ggml_tensor *rope_node, struct ggml_tensor *
         !mf_tensor_address(kv_node, &req.kv_dst) ||
         !mf_tensor_address(kv_node->src[1], &req.kv_indices)) {
         return false;
+    }
+    if (ext_factor != 0.0f) {
+        mf_compute_rope_kv_yarn_request yreq = {0};
+        yreq.base = req;
+        yreq.ext_factor = ext_factor;
+        yreq.corr_low = corr_low;
+        yreq.corr_high = corr_high;
+        return mf_adapter_compute(MF_COMPUTE_ROPE, &yreq, sizeof(yreq), NULL, 0);
     }
     return mf_adapter_compute(MF_COMPUTE_ROPE, &req, sizeof(req), NULL, 0);
 }
@@ -1319,7 +1368,8 @@ bool mf_ops_supported(const struct ggml_tensor * node) {
         case GGML_OP_ROPE: {
             uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
             float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
-            return mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale, &attn_factor);
+            return mf_rope_shape(node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale,
+                                 &attn_factor, NULL, NULL, NULL);
         }
         case GGML_OP_GLU: {
             uint32_t elements = 0;

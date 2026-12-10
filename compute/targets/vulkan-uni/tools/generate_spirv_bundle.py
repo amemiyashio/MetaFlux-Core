@@ -45,7 +45,7 @@ KERNEL_SPECS = [
     ("ggml_cast_f32_to_f16", "ggml_cast_f32_to_f16.comp", "main", MODE_BDA_PUSH_CONST, 0, 24, 0),
     ("ggml_rmsnorm_f32", "ggml_rmsnorm_f32.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_elementwise_f32", "ggml_elementwise_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
-    ("ggml_rope_table_f32", "ggml_rope_table_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
+    ("ggml_rope_table_f32", "ggml_rope_table_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 48, 0),
     ("ggml_rope_neox_f32", "ggml_rope_neox_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
     ("ggml_rope_neox_kv", "ggml_rope_neox_kv.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
     ("ggml_kv_set_rows", "ggml_kv_set_rows.comp", "main", MODE_BDA_PUSH_CONST, 32, 56, 0),

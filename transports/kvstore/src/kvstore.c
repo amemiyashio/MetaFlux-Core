@@ -25,26 +25,28 @@
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
-#define MF_KVSTORE_WAVE_MAX_SQES 16U
+#define MF_KVSTORE_WAVE_MAX_SQES 32U
 
 static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
                                  uint64_t file_offset, void* aligned_buf,
-                                 uint32_t total_len) {
+                                 uint64_t total_len) {
   if (total_len <= MF_KVSTORE_STRIPE_BYTES) {
-    return mf_blockio_rw_sync(bio, op, file_offset, aligned_buf, total_len,
-                              MF_KVSTORE_IO_TIMEOUT_NS);
+    return mf_blockio_rw_sync(bio, op, file_offset, aligned_buf,
+                              (uint32_t)total_len, MF_KVSTORE_IO_TIMEOUT_NS);
   }
   uint8_t* base = (uint8_t*)aligned_buf;
-  uint32_t done = 0U;
+  uint64_t done = 0ULL;
   mf_kv_chunk_req_v1 reqs[MF_KVSTORE_WAVE_MAX_SQES];
   mf_kv_status_v1 statuses[MF_KVSTORE_WAVE_MAX_SQES];
 
   while (done < total_len) {
     uint32_t n = 0U;
     while (done < total_len && n < MF_KVSTORE_WAVE_MAX_SQES) {
-      uint32_t chunk = total_len - done;
-      if (chunk > MF_KVSTORE_STRIPE_BYTES) chunk = MF_KVSTORE_STRIPE_BYTES;
-      reqs[n].file_offset = file_offset + (uint64_t)done;
+      uint64_t rem = total_len - done;
+      uint32_t chunk = (rem > MF_KVSTORE_STRIPE_BYTES)
+                           ? MF_KVSTORE_STRIPE_BYTES
+                           : (uint32_t)rem;
+      reqs[n].file_offset = file_offset + done;
       reqs[n].buffer = base + done;
       reqs[n].byte_len = chunk;
       reqs[n].flags = 0U;
@@ -722,7 +724,16 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   s->auto_flush_on_close = opts->auto_flush_index_on_close;
   s->day_epoch = current_day_epoch();
 
-  int brc = mf_blockio_open(s->seg_path, 0ULL, &s->config, &s->bio);
+  mf_nvme_optimal_config_v1 bio_cfg = s->config;
+  if (bio_cfg.read_qd < MF_KVSTORE_WAVE_MAX_SQES) {
+    bio_cfg.read_qd = MF_KVSTORE_WAVE_MAX_SQES;
+  }
+  if (bio_cfg.write_qd < 16U) bio_cfg.write_qd = 16U;
+  const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
+  if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
+    bio_cfg.use_sqpoll = 0U;
+  }
+  int brc = mf_blockio_open(s->seg_path, 0ULL, &bio_cfg, &s->bio);
   if (brc != 0 || s->bio == NULL) {
     free(s->entries);
     pthread_mutex_destroy(&s->mu);
@@ -1118,14 +1129,14 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     if (fallback_buf != NULL) {
       io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
                                     write_off + MF_KVSTORE_HDR_STRIDE,
-                                    fallback_buf, (uint32_t)payload_aligned);
+                                    fallback_buf, payload_aligned);
     } else {
       uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
       uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
       if (full_blocks > 0U) {
         io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
                                       write_off + MF_KVSTORE_HDR_STRIDE,
-                                      map_ptr, (uint32_t)full_blocks);
+                                      map_ptr, full_blocks);
       }
       if (io_rc == 0 && tail_bytes > 0U) {
         memset(hdr_blk, 0, MF_KVSTORE_ALIGN);
@@ -1259,6 +1270,9 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
         map_ptr = mmap(NULL, (size_t)payload_aligned, PROT_READ | PROT_WRITE,
                        MAP_SHARED, dst_fd, 0);
         if (map_ptr != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+          (void)madvise(map_ptr, (size_t)payload_aligned, MADV_HUGEPAGE);
+#endif
           map_len = (size_t)payload_aligned;
           if (persist_map) {
             *io_map_ptr = map_ptr;
@@ -1271,7 +1285,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
       if (map_ptr != NULL) {
         int io_rc = bio_transfer_parallel(
             store->bio, MF_KV_IO_READ, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
-            (uint32_t)payload_aligned);
+            payload_aligned);
         if (io_rc != 0) {
           if (!persist_map) munmap(map_ptr, map_len);
           pthread_mutex_unlock(&store->mu);
