@@ -81,7 +81,7 @@ static int g_paged_prev_tail_valid = 0;
 static uint16_t * g_paged_slab_mask = NULL;
 static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
-static uint8_t * g_paged_pack_stage = NULL;
+static uint8_t * g_paged_pack_stage[2] = {NULL, NULL};
 static size_t g_paged_pack_stage_bytes = 0U;
 static uint64_t g_paged_exec_dispatches = 0ULL;
 static uint64_t g_paged_pages_packed = 0ULL;
@@ -194,6 +194,17 @@ static inline float mf_f16_to_f32(uint16_t h) {
     float f;
     memcpy(&f, &bits, sizeof(f));
     return f;
+}
+
+static float g_f16_to_f32_lut[65536];
+static int g_f16_lut_ready = 0;
+
+static void kvtier_ensure_f16_lut(void) {
+    if (g_f16_lut_ready) return;
+    for (uint32_t i = 0U; i < 65536U; ++i) {
+        g_f16_to_f32_lut[i] = mf_f16_to_f32((uint16_t)i);
+    }
+    g_f16_lut_ready = 1;
 }
 
 static inline bool mf_f16_is_neg_inf_or_nan(uint16_t h) {
@@ -575,6 +586,8 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
     const size_t nb1 = k->nb[1];
     const size_t nb2 = k->nb[2];
 
+    kvtier_ensure_f16_lut();
+    const float * lut = g_f16_to_f32_lut;
     for (uint32_t g = 0U; g < heads_used; ++g) {
         float * dst = out_lm + g * slice;
         const uint8_t * head_base = k_bytes + (size_t)g * nb2;
@@ -582,7 +595,7 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
             const uint16_t * row = (const uint16_t *)(head_base + (size_t)t * nb1);
             for (uint32_t j = 0U; j < slice; ++j) {
                 const uint32_t c = (j * stride < d) ? (j * stride) : (d - 1U);
-                dst[j] += mf_f16_to_f32(row[c]);
+                dst[j] += lut[row[c]];
             }
         }
         for (uint32_t j = 0U; j < slice; ++j) {
@@ -936,6 +949,40 @@ static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
     t->page_hashes[lid][page_idx] = h;
 }
 
+static inline uint64_t kvtier_fast_hash64(const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *)data;
+    uint64_t h0 = 0x517CC1B727220A95ULL ^ (uint64_t)len;
+    uint64_t h1 = 0x9E3779B97F4A7C15ULL;
+    uint64_t h2 = 0xBF58476D1CE4E5B9ULL;
+    uint64_t h3 = 0x94D049BB133111EBULL;
+    while (len >= 32U) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, p, 8U);
+        memcpy(&v1, p + 8U, 8U);
+        memcpy(&v2, p + 16U, 8U);
+        memcpy(&v3, p + 24U, 8U);
+        h0 = (h0 ^ v0) * 0x9E3779B97F4A7C15ULL;
+        h1 = (h1 ^ v1) * 0xBF58476D1CE4E5B9ULL;
+        h2 = (h2 ^ v2) * 0x94D049BB133111EBULL;
+        h3 = (h3 ^ v3) * 0xD6E8FEB86659FD93ULL;
+        p += 32U;
+        len -= 32U;
+    }
+    while (len >= 8U) {
+        uint64_t v;
+        memcpy(&v, p, 8U);
+        h0 = (h0 ^ v) * 0x9E3779B97F4A7C15ULL;
+        p += 8U;
+        len -= 8U;
+    }
+    uint64_t h = (h0 ^ (h1 >> 17)) ^ ((h2 << 13) ^ h3);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
 static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page_idx) {
     const uint8_t * base = (const uint8_t *)k->data;
     const size_t row_bytes = 128U * sizeof(uint16_t);
@@ -943,12 +990,12 @@ static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page
     const uint32_t t0 = page_idx * MF_KVTIER_PAGE_TOKENS;
     uint64_t h;
     if (st_t == row_bytes) {
-        h = mf_kvstore_hash64(base + (size_t)t0 * row_bytes,
-                              (size_t)MF_KVTIER_PAGE_TOKENS * row_bytes);
+        h = kvtier_fast_hash64(base + (size_t)t0 * row_bytes,
+                               (size_t)MF_KVTIER_PAGE_TOKENS * row_bytes);
     } else {
         h = 0x517CC1B727220A95ULL;
         for (uint32_t t = 0U; t < MF_KVTIER_PAGE_TOKENS; ++t) {
-            const uint64_t s = mf_kvstore_hash64(base + (size_t)(t0 + t) * st_t, row_bytes);
+            const uint64_t s = kvtier_fast_hash64(base + (size_t)(t0 + t) * st_t, row_bytes);
             h ^= s + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
         }
     }
@@ -1160,26 +1207,39 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
 
     /* 1. Incrementally pack newly completed 64-token full pages into mf_kv_pager
      *    & index landmarks. When >= 4 pages need packing (Turn 1 cold ingest or
-     *    multi-turn boundary refresh), stream batches of 16 directly to NVMe via
-     *    one wQD>=16 async io_uring write wave without thrashing the GPU hot slab! */
+     *    multi-turn branch refresh), double-buffer batches of 32 directly to NVMe
+     *    via overlapped wQD>=32 async io_uring write waves (CPU pack + NVMe DMA
+     *    execute in hardware parallel without touching the GPU hot slab!). */
     float lm[MF_KVTIER_SUMMARY_DIM];
     const uint32_t new_full =
         (full_pages > ten->paged_full_pages[lid]) ? (full_pages - ten->paged_full_pages[lid]) : 0U;
     if (new_full >= 4U) {
-        enum { BULK_N = 16U };
+        enum { BULK_N = 32U };
         const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
-        if (g_paged_pack_stage == NULL || g_paged_pack_stage_bytes < need_stage) {
-            free(g_paged_pack_stage);
-            g_paged_pack_stage = NULL;
+        if (g_paged_pack_stage[0] == NULL || g_paged_pack_stage[1] == NULL ||
+            g_paged_pack_stage_bytes < need_stage) {
+            for (int sb = 0; sb < 2; ++sb) {
+                free(g_paged_pack_stage[sb]);
+                g_paged_pack_stage[sb] = NULL;
+            }
             g_paged_pack_stage_bytes = 0U;
-            void * stg = NULL;
-            if (posix_memalign(&stg, 4096U, need_stage) == 0 && stg != NULL) {
-                g_paged_pack_stage = (uint8_t *)stg;
+            void * stg0 = NULL;
+            void * stg1 = NULL;
+            if (posix_memalign(&stg0, 4096U, need_stage) == 0 && stg0 != NULL &&
+                posix_memalign(&stg1, 4096U, need_stage) == 0 && stg1 != NULL) {
+                g_paged_pack_stage[0] = (uint8_t *)stg0;
+                g_paged_pack_stage[1] = (uint8_t *)stg1;
                 g_paged_pack_stage_bytes = need_stage;
+            } else {
+                free(stg0);
+                free(stg1);
             }
         }
-        if (g_paged_pack_stage != NULL) {
+        if (g_paged_pack_stage[0] != NULL && g_paged_pack_stage[1] != NULL) {
             uint32_t p = ten->paged_full_pages[lid];
+            mf_kv_prefetch_handle_t store_h;
+            int store_active = 0;
+            uint32_t sb = 0U;
             while (p < full_pages) {
                 uint32_t bn = full_pages - p;
                 if (bn > BULK_N) bn = BULK_N;
@@ -1191,18 +1251,31 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                     bpids[bi].seq_id = seq_id;
                     bpids[bi].layer_id = lid;
                     bpids[bi].chunk_idx = cp;
-                    bptrs[bi] = g_paged_pack_stage + (size_t)bi * (size_t)g_paged_page_bytes;
+                    bptrs[bi] = g_paged_pack_stage[sb] + (size_t)bi * (size_t)g_paged_page_bytes;
                     kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, bptrs[bi]);
                     kvtier_build_page_landmark(k, 128U, n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS, lm);
                     (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], lm, MF_KVTIER_PAGE_TOKENS);
                     kvtier_tenant_set_page_hash(ten, lid, cp, kvtier_page_k_hash32(k, cp));
                 }
-                if (mf_kv_pager_store_cold_batch(g_kv_pager, bpids, bptrs, bn) != MF_KV_OK) {
+                if (store_active) {
+                    if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
+                        return false;
+                    }
+                    store_active = 0;
+                }
+                if (mf_kv_pager_begin_store_cold_batch(g_kv_pager, bpids, bptrs, bn, &store_h) != MF_KV_OK) {
                     return false;
                 }
+                store_active = 1;
+                sb ^= 1U;
                 g_paged_pages_packed += bn;
                 g_sparse_pages_indexed += bn;
                 p += bn;
+            }
+            if (store_active) {
+                if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
+                    return false;
+                }
             }
             ten->paged_full_pages[lid] = full_pages;
         }
@@ -2328,8 +2401,10 @@ static void metaflux_kvtier_shutdown(void) {
     g_paged_slab_mask = NULL;
     g_paged_slab_mask_bytes = 0U;
     g_paged_slab_mask_va = 0ULL;
-    free(g_paged_pack_stage);
-    g_paged_pack_stage = NULL;
+    for (int sb = 0; sb < 2; ++sb) {
+        free(g_paged_pack_stage[sb]);
+        g_paged_pack_stage[sb] = NULL;
+    }
     g_paged_pack_stage_bytes = 0U;
     for (int b = 0; b < 2; ++b) {
         free(g_moe_hot_ids[b]);

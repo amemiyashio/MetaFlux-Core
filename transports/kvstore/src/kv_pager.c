@@ -418,11 +418,11 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
   }
 
   /* Ensure sparse Top-K + runner-up speculative waves (up to 64 pages/layer) submit
-   * in one single io_uring read wave, bulk cold packing submits at wQD>=16, and
+   * in one single io_uring read wave, bulk cold packing submits at wQD>=32, and
    * avoid spinning SQPOLL kthread CPU contention unless explicitly opted in. */
   mf_nvme_optimal_config_v1 io_cfg = p->config;
   if (io_cfg.read_qd < 64U) io_cfg.read_qd = 64U;
-  if (io_cfg.write_qd < 16U) io_cfg.write_qd = 16U;
+  if (io_cfg.write_qd < 32U) io_cfg.write_qd = 32U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
     io_cfg.use_sqpoll = 0U;
@@ -543,15 +543,19 @@ int mf_kv_pager_acquire_write(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id,
   return MF_KV_OK;
 }
 
-int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
-                                 const mf_vkv_page_id_t* page_ids,
-                                 void* const* aligned_page_bufs,
-                                 uint32_t count) {
-  if (pager == NULL || (count > 0U && (page_ids == NULL || aligned_page_bufs == NULL)) ||
+int mf_kv_pager_begin_store_cold_batch(mf_kv_pager_t* pager,
+                                       const mf_vkv_page_id_t* page_ids,
+                                       void* const* aligned_page_bufs,
+                                       uint32_t count,
+                                       mf_kv_prefetch_handle_t* out_handle) {
+  if (pager == NULL || out_handle == NULL ||
+      (count > 0U && (page_ids == NULL || aligned_page_bufs == NULL)) ||
       count > MF_VKV_MAX_PREFETCH_BATCH) {
     return MF_KV_ERR_INVALID_ARG;
   }
+  memset(out_handle, 0, sizeof(*out_handle));
   if (count == 0U) {
+    out_handle->active = 1U;
     return MF_KV_OK;
   }
 
@@ -561,13 +565,16 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
     return MF_KV_ERR_READ_ONLY;
   }
 
-  uint32_t entry_idxs[MF_VKV_MAX_PREFETCH_BATCH];
-  mf_kv_chunk_req_v1 reqs[MF_VKV_MAX_PREFETCH_BATCH];
-  mf_kv_status_v1 statuses[MF_VKV_MAX_PREFETCH_BATCH];
-  memset(statuses, 0, sizeof(statuses));
-
   for (uint32_t i = 0U; i < count; ++i) {
     if (aligned_page_bufs[i] == NULL) {
+      for (uint32_t j = 0U; j < i; ++j) {
+        mf_vkv_page_entry_t* pe = &pager->pages[out_handle->io_entry_idx[j]];
+        if (pe->state == MF_VKV_PREFETCHING) {
+          pe->state = pe->has_cold_copy ? MF_VKV_COLD : MF_VKV_TOMBSTONE;
+          if (pe->state == MF_VKV_COLD) pager->cold_pages++;
+          else if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
+        }
+      }
       pthread_mutex_unlock(&pager->mu);
       return MF_KV_ERR_INVALID_ARG;
     }
@@ -575,12 +582,28 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
     if (idx < 0) {
       idx = alloc_page_entry_locked(pager, page_ids[i]);
       if (idx < 0) {
+        for (uint32_t j = 0U; j < i; ++j) {
+          mf_vkv_page_entry_t* pe = &pager->pages[out_handle->io_entry_idx[j]];
+          if (pe->state == MF_VKV_PREFETCHING) {
+            pe->state = pe->has_cold_copy ? MF_VKV_COLD : MF_VKV_TOMBSTONE;
+            if (pe->state == MF_VKV_COLD) pager->cold_pages++;
+            else if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
+          }
+        }
         pthread_mutex_unlock(&pager->mu);
         return MF_KV_ERR_QUOTA;
       }
     }
     mf_vkv_page_entry_t* e = &pager->pages[idx];
     if (e->state == MF_VKV_PREFETCHING || e->pin_count > 0U) {
+      for (uint32_t j = 0U; j < i; ++j) {
+        mf_vkv_page_entry_t* pe = &pager->pages[out_handle->io_entry_idx[j]];
+        if (pe->state == MF_VKV_PREFETCHING) {
+          pe->state = pe->has_cold_copy ? MF_VKV_COLD : MF_VKV_TOMBSTONE;
+          if (pe->state == MF_VKV_COLD) pager->cold_pages++;
+          else if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
+        }
+      }
       pthread_mutex_unlock(&pager->mu);
       return MF_KV_ERR_INVALID_ARG;
     }
@@ -595,12 +618,11 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
       int crc = alloc_cold_slot_locked(pager, &e->cold_slot);
       if (crc != 0) {
         for (uint32_t j = 0U; j < i; ++j) {
-          mf_vkv_page_entry_t* pe = &pager->pages[entry_idxs[j]];
+          mf_vkv_page_entry_t* pe = &pager->pages[out_handle->io_entry_idx[j]];
           if (pe->state == MF_VKV_PREFETCHING) {
             pe->state = pe->has_cold_copy ? MF_VKV_COLD : MF_VKV_TOMBSTONE;
-            if (pe->state == MF_VKV_TOMBSTONE && pager->total_virtual_pages > 0U) {
-              pager->total_virtual_pages--;
-            }
+            if (pe->state == MF_VKV_COLD) pager->cold_pages++;
+            else if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
           }
         }
         pthread_mutex_unlock(&pager->mu);
@@ -613,34 +635,65 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
       pager->cold_pages--;
     }
     e->state = MF_VKV_PREFETCHING;
-    entry_idxs[i] = (uint32_t)idx;
-    reqs[i].file_offset = (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
-    reqs[i].buffer = aligned_page_bufs[i];
-    reqs[i].byte_len = pager->page_bytes;
-    reqs[i].flags = 0U;
-    reqs[i].user_tag = (uint64_t)idx;
+    out_handle->io_entry_idx[i] = (uint32_t)idx;
+    out_handle->io_reqs[i].file_offset =
+        (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
+    out_handle->io_reqs[i].buffer = aligned_page_bufs[i];
+    out_handle->io_reqs[i].byte_len = pager->page_bytes;
+    out_handle->io_reqs[i].flags = 0U;
+    out_handle->io_reqs[i].user_tag = (uint64_t)idx;
   }
 
-  uint32_t cnt_indirect = count;
-  mf_kv_batch_v1 batch;
-  memset(&batch, 0, sizeof(batch));
-  batch.items = reqs;
-  batch.count_ptr = &cnt_indirect;
-  batch.capacity = count;
-  batch.op = MF_KV_IO_WRITE;
-  batch.results = statuses;
-  batch.deadline_ns = 0ULL;
+  out_handle->io_count = count;
+  out_handle->io_count_indirect = count;
+  out_handle->batch.items = out_handle->io_reqs;
+  out_handle->batch.count_ptr = &out_handle->io_count_indirect;
+  out_handle->batch.capacity = count;
+  out_handle->batch.op = MF_KV_IO_WRITE;
+  out_handle->batch.results = out_handle->io_statuses;
+  out_handle->batch.deadline_ns = 0ULL;
+  out_handle->active = 1U;
+
+  if (mf_blockio_submit(pager->cold_io, &out_handle->batch) != 0) {
+    for (uint32_t i = 0U; i < count; ++i) {
+      mf_vkv_page_entry_t* e = &pager->pages[out_handle->io_entry_idx[i]];
+      if (e->has_cold_copy) {
+        e->state = MF_VKV_COLD;
+        pager->cold_pages++;
+      } else {
+        e->state = MF_VKV_TOMBSTONE;
+        if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
+      }
+    }
+    out_handle->active = 0U;
+    pthread_mutex_unlock(&pager->mu);
+    return MF_KV_ERR_IO;
+  }
+
+  pthread_mutex_unlock(&pager->mu);
+  return MF_KV_OK;
+}
+
+int mf_kv_pager_finish_store_cold_batch(mf_kv_pager_t* pager,
+                                        mf_kv_prefetch_handle_t* handle) {
+  if (pager == NULL || handle == NULL || !handle->active) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  if (handle->io_count == 0U) {
+    handle->active = 0U;
+    return MF_KV_OK;
+  }
 
   int rc = MF_KV_OK;
-  if (mf_blockio_submit(pager->cold_io, &batch) != 0 ||
-      mf_blockio_finish(pager->cold_io, &batch) != 0) {
+  if (mf_blockio_finish(pager->cold_io, &handle->batch) != 0) {
     rc = MF_KV_ERR_IO;
   }
 
-  for (uint32_t i = 0U; i < count; ++i) {
-    mf_vkv_page_entry_t* e = &pager->pages[entry_idxs[i]];
-    if (statuses[i].code == MF_KV_IO_SUCCESS &&
-        statuses[i].bytes_transferred == pager->page_bytes) {
+  pthread_mutex_lock(&pager->mu);
+  for (uint32_t i = 0U; i < handle->io_count; ++i) {
+    mf_vkv_page_entry_t* e = &pager->pages[handle->io_entry_idx[i]];
+    if (handle->io_statuses[i].code == MF_KV_IO_SUCCESS &&
+        handle->io_statuses[i].bytes_transferred == pager->page_bytes) {
       e->state = MF_VKV_COLD;
       pager->cold_pages++;
       e->dirty = 0U;
@@ -658,9 +711,20 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
       }
     }
   }
-
+  handle->active = 0U;
   pthread_mutex_unlock(&pager->mu);
   return rc;
+}
+
+int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
+                                 const mf_vkv_page_id_t* page_ids,
+                                 void* const* aligned_page_bufs,
+                                 uint32_t count) {
+  mf_kv_prefetch_handle_t h;
+  int rc = mf_kv_pager_begin_store_cold_batch(pager, page_ids, aligned_page_bufs,
+                                              count, &h);
+  if (rc != MF_KV_OK) return rc;
+  return mf_kv_pager_finish_store_cold_batch(pager, &h);
 }
 
 int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,

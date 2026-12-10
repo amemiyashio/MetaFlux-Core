@@ -252,6 +252,54 @@ static void test_virtual_kv_expansion_and_overlapped_topk_prefetch(void) {
   assert(mf_kv_pager_free_sequence(pager, 777ULL) == bulk_n * bulk_waves);
   free(bulk_slab);
 
+  /* Double-buffered async begin/finish store_cold_batch (2 x 32 = 64 pages
+   * ping-pong overlapping CPU fill with wQD=32 NVMe io_uring writes). */
+  const uint32_t ab_n = 32U;
+  void* ab_slab[2] = {NULL, NULL};
+  assert(posix_memalign(&ab_slab[0], 4096U, (size_t)ab_n * 65536U) == 0);
+  assert(posix_memalign(&ab_slab[1], 4096U, (size_t)ab_n * 65536U) == 0);
+  mf_kv_prefetch_handle_t sh;
+  int sh_active = 0;
+  for (uint32_t w = 0U; w < 2U; ++w) {
+    mf_vkv_page_id_t pids[32];
+    void* ptrs[32];
+    for (uint32_t i = 0U; i < ab_n; ++i) {
+      pids[i].seq_id = 888ULL;
+      pids[i].layer_id = 2U;
+      pids[i].chunk_idx = w * ab_n + i;
+      ptrs[i] = (uint8_t*)ab_slab[w] + (size_t)i * 65536U;
+      fill_page_pattern(ptrs[i], 65536U, 2U, w * ab_n + i);
+    }
+    if (sh_active) {
+      assert(mf_kv_pager_finish_store_cold_batch(pager, &sh) == MF_KV_OK);
+      sh_active = 0;
+    }
+    assert(mf_kv_pager_begin_store_cold_batch(pager, pids, ptrs, ab_n, &sh) == MF_KV_OK);
+    sh_active = 1;
+  }
+  if (sh_active) {
+    assert(mf_kv_pager_finish_store_cold_batch(pager, &sh) == MF_KV_OK);
+  }
+  for (uint32_t c = 0U; c < ab_n * 2U; c += 8U) {
+    mf_kv_prefetch_handle_t rph;
+    mf_vkv_slot_view_t rslots[8];
+    mf_vkv_page_id_t rcheck[8];
+    for (uint32_t j = 0U; j < 8U; ++j) {
+      rcheck[j].seq_id = 888ULL;
+      rcheck[j].layer_id = 2U;
+      rcheck[j].chunk_idx = c + j;
+    }
+    assert(mf_kv_pager_begin_prefetch(pager, rcheck, 8U, 0ULL, &rph) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &rph, rslots) == MF_KV_OK);
+    for (uint32_t j = 0U; j < 8U; ++j) {
+      verify_page_pattern(rslots[j].host_ptr, 65536U, 2U, c + j);
+    }
+    assert(mf_kv_pager_unpin_batch(pager, rcheck, 8U) == MF_KV_OK);
+  }
+  assert(mf_kv_pager_free_sequence(pager, 888ULL) == ab_n * 2U);
+  free(ab_slab[0]);
+  free(ab_slab[1]);
+
   mf_kv_pager_close(pager);
   cleanup_dir(dir);
 }
