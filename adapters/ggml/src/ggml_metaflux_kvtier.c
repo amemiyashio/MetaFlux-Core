@@ -1,7 +1,7 @@
 /* MetaFlux ggml backend: integrated NVMe self-check, P2 virtual KV pager,
  * P3 online DeepSelect sparse Top-K KV execution, and P4 MoE expert NVMe
  * tiering lifecycle (pure C17). */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "ggml_metaflux_internal.h"
 #include "metaflux_compute.h"
@@ -15,6 +15,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 static inline uint64_t kvtier_now_us(void) {
     struct timespec ts;
@@ -84,11 +90,11 @@ static uint64_t g_paged_slab_mask_va = 0ULL;
 static uint8_t * g_paged_pack_stage[2] = {NULL, NULL};
 static size_t g_paged_pack_stage_bytes = 0U;
 
-/* Persistent 4-thread (main + 3 worker pthreads) parallel cold-ingest pack pool:
- * splits BULK_N=32 page waves (4 MiB) across 4 cores so CPU memcpy + F16-LUT
- * landmark projection + 64-bit page hashing run in parallel AND overlap with
- * double-buffered wQD=32 NVMe O_DIRECT writes (0 overhead on steady decode). */
-enum { MF_PACK_WORKERS = 3U, MF_PACK_MAX_BULK = 32U };
+/* Persistent 8-thread (main + 7 worker pthreads) parallel cold-ingest pack pool:
+ * splits BULK_N=64 page waves (8 MiB) across 8 cores so AVX2+F16C dequant /
+ * memcpy + landmark projection + 64-bit page hashing run in parallel AND overlap
+ * with double-buffered wQD=64 NVMe O_DIRECT writes (0 overhead on steady decode). */
+enum { MF_PACK_WORKERS = 7U, MF_PACK_MAX_BULK = 64U };
 typedef struct {
     const struct ggml_tensor * k;
     const struct ggml_tensor * v;
@@ -285,6 +291,76 @@ static inline void mf_q4_0_row128_to_f16(const uint8_t * src_q4, uint16_t * dst_
         }
     }
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static int g_kvtier_avx2_f16c = -1;
+
+static bool kvtier_has_avx2_f16c(void) {
+    if (g_kvtier_avx2_f16c < 0) {
+        __builtin_cpu_init();
+        g_kvtier_avx2_f16c =
+            (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c")) ? 1 : 0;
+    }
+    return g_kvtier_avx2_f16c != 0;
+}
+
+__attribute__((target("avx2,f16c")))
+static void mf_q8_0_row128_to_f16_avx2(const uint8_t * src_q8, uint16_t * dst_f16,
+                                       const float * f16_lut) {
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        const uint8_t * blk = src_q8 + (size_t)b * 34U;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk, sizeof(d_bits));
+        const __m256 vd = _mm256_set1_ps(f16_lut[d_bits]);
+        const uint8_t * qs = blk + 2U;
+        uint16_t * out = dst_f16 + b * 32U;
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            const __m128i q8 = _mm_loadl_epi64((const __m128i *)(qs + g * 8U));
+            const __m256i q32 = _mm256_cvtepi8_epi32(q8);
+            const __m256 vf = _mm256_mul_ps(_mm256_cvtepi32_ps(q32), vd);
+            _mm_storeu_si128((__m128i *)(out + g * 8U),
+                             _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT));
+        }
+    }
+}
+
+__attribute__((target("avx2,f16c")))
+static void mf_q4_0_row128_to_f16_avx2(const uint8_t * src_q4, uint16_t * dst_f16,
+                                       const float * f16_lut) {
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m128i sub8 = _mm_set1_epi8(8);
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        const uint8_t * blk = src_q4 + (size_t)b * 18U;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk, sizeof(d_bits));
+        const __m256 vd = _mm256_set1_ps(f16_lut[d_bits]);
+        const __m128i raw = _mm_loadu_si128((const __m128i *)(blk + 2U));
+        const __m128i lo16 = _mm_sub_epi8(_mm_and_si128(raw, mask_lo), sub8);
+        const __m128i hi16 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo), sub8);
+        uint16_t * out = dst_f16 + b * 32U;
+        _mm_storeu_si128(
+            (__m128i *)(out + 0U),
+            _mm256_cvtps_ph(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16)), vd),
+                            _MM_FROUND_TO_NEAREST_INT));
+        _mm_storeu_si128(
+            (__m128i *)(out + 8U),
+            _mm256_cvtps_ph(
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8))),
+                              vd),
+                _MM_FROUND_TO_NEAREST_INT));
+        _mm_storeu_si128(
+            (__m128i *)(out + 16U),
+            _mm256_cvtps_ph(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16)), vd),
+                            _MM_FROUND_TO_NEAREST_INT));
+        _mm_storeu_si128(
+            (__m128i *)(out + 24U),
+            _mm256_cvtps_ph(
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8))),
+                              vd),
+                _MM_FROUND_TO_NEAREST_INT));
+    }
+}
+#endif
 
 static inline size_t kvtier_kv_row_bytes(enum ggml_type type) {
     if (type == GGML_TYPE_Q8_0) return 136U;
@@ -681,26 +757,34 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
         if (is_q8) {
             for (uint32_t t = t0; t < t1; ++t) {
                 const uint8_t * row = head_base + (size_t)t * nb1;
+                float scales[4];
+                for (uint32_t b = 0U; b < 4U; ++b) {
+                    uint16_t d_bits;
+                    memcpy(&d_bits, row + (size_t)b * 34U, sizeof(d_bits));
+                    scales[b] = lut[d_bits];
+                }
                 for (uint32_t j = 0U; j < slice; ++j) {
                     const uint32_t c = (j * stride < d) ? (j * stride) : (d - 1U);
-                    const uint8_t * blk = row + (size_t)(c >> 5U) * 34U;
-                    uint16_t d_bits;
-                    memcpy(&d_bits, blk, sizeof(d_bits));
-                    dst[j] += lut[d_bits] * (float)((int8_t)blk[2U + (c & 31U)]);
+                    const uint32_t blk_i = c >> 5U;
+                    dst[j] += scales[blk_i] * (float)((int8_t)row[(size_t)blk_i * 34U + 2U + (c & 31U)]);
                 }
             }
         } else if (is_q4) {
             for (uint32_t t = t0; t < t1; ++t) {
                 const uint8_t * row = head_base + (size_t)t * nb1;
+                float scales[4];
+                for (uint32_t b = 0U; b < 4U; ++b) {
+                    uint16_t d_bits;
+                    memcpy(&d_bits, row + (size_t)b * 18U, sizeof(d_bits));
+                    scales[b] = lut[d_bits];
+                }
                 for (uint32_t j = 0U; j < slice; ++j) {
                     const uint32_t c = (j * stride < d) ? (j * stride) : (d - 1U);
-                    const uint8_t * blk = row + (size_t)(c >> 5U) * 18U;
-                    uint16_t d_bits;
-                    memcpy(&d_bits, blk, sizeof(d_bits));
+                    const uint32_t blk_i = c >> 5U;
                     const uint32_t off = c & 31U;
-                    const uint8_t bv = blk[2U + (off & 15U)];
+                    const uint8_t bv = row[(size_t)blk_i * 18U + 2U + (off & 15U)];
                     const int qi = (int)((off < 16U) ? (bv & 0x0FU) : (bv >> 4U)) - 8;
-                    dst[j] += lut[d_bits] * (float)qi;
+                    dst[j] += scales[blk_i] * (float)qi;
                 }
             }
         } else {
@@ -1024,6 +1108,9 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     const bool v_contig = (!v_q8 && !v_q4 && v->nb[1] == row_bytes);
     if (k_q8 || v_q8 || k_q4 || v_q4) kvtier_ensure_f16_lut();
     const float * lut = g_f16_to_f32_lut;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_avx2 = (k_q8 || v_q8 || k_q4 || v_q4) && kvtier_has_avx2_f16c();
+#endif
 
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
         uint8_t * kd = k_dst_base + (size_t)g * head_page_bytes;
@@ -1031,11 +1118,27 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
         const uint8_t * ks = k_src + (size_t)g * k->nb[2];
         const uint8_t * vs = v_src + (size_t)g * v->nb[2];
         if (k_q8) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    mf_q8_0_row128_to_f16_avx2(ks + (size_t)(t0 + t) * k->nb[1],
+                                               (uint16_t *)(kd + (size_t)t * row_bytes), lut);
+                }
+            } else
+#endif
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q8_0_row128_to_f16(ks + (size_t)(t0 + t) * k->nb[1],
                                       (uint16_t *)(kd + (size_t)t * row_bytes), lut);
             }
         } else if (k_q4) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    mf_q4_0_row128_to_f16_avx2(ks + (size_t)(t0 + t) * k->nb[1],
+                                               (uint16_t *)(kd + (size_t)t * row_bytes), lut);
+                }
+            } else
+#endif
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q4_0_row128_to_f16(ks + (size_t)(t0 + t) * k->nb[1],
                                       (uint16_t *)(kd + (size_t)t * row_bytes), lut);
@@ -1049,11 +1152,27 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
             }
         }
         if (v_q8) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    mf_q8_0_row128_to_f16_avx2(vs + (size_t)(t0 + t) * v->nb[1],
+                                               (uint16_t *)(vd + (size_t)t * row_bytes), lut);
+                }
+            } else
+#endif
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q8_0_row128_to_f16(vs + (size_t)(t0 + t) * v->nb[1],
                                       (uint16_t *)(vd + (size_t)t * row_bytes), lut);
             }
         } else if (v_q4) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    mf_q4_0_row128_to_f16_avx2(vs + (size_t)(t0 + t) * v->nb[1],
+                                               (uint16_t *)(vd + (size_t)t * row_bytes), lut);
+                }
+            } else
+#endif
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q4_0_row128_to_f16(vs + (size_t)(t0 + t) * v->nb[1],
                                       (uint16_t *)(vd + (size_t)t * row_bytes), lut);
@@ -1473,7 +1592,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint32_t new_full =
         (full_pages > ten->paged_full_pages[lid]) ? (full_pages - ten->paged_full_pages[lid]) : 0U;
     if (new_full >= 4U) {
-        enum { BULK_N = 32U };
+        enum { BULK_N = 64U };
         const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
         if (g_paged_pack_stage[0] == NULL || g_paged_pack_stage[1] == NULL ||
             g_paged_pack_stage_bytes < need_stage) {
@@ -1486,6 +1605,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
             void * stg1 = NULL;
             if (posix_memalign(&stg0, 4096U, need_stage) == 0 && stg0 != NULL &&
                 posix_memalign(&stg1, 4096U, need_stage) == 0 && stg1 != NULL) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                (void)madvise(stg0, need_stage, MADV_HUGEPAGE);
+                (void)madvise(stg1, need_stage, MADV_HUGEPAGE);
+#endif
                 g_paged_pack_stage[0] = (uint8_t *)stg0;
                 g_paged_pack_stage[1] = (uint8_t *)stg1;
                 g_paged_pack_stage_bytes = need_stage;

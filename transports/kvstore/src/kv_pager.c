@@ -422,7 +422,7 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
    * avoid spinning SQPOLL kthread CPU contention unless explicitly opted in. */
   mf_nvme_optimal_config_v1 io_cfg = p->config;
   if (io_cfg.read_qd < 64U) io_cfg.read_qd = 64U;
-  if (io_cfg.write_qd < 32U) io_cfg.write_qd = 32U;
+  if (io_cfg.write_qd < 64U) io_cfg.write_qd = 64U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
     io_cfg.use_sqpoll = 0U;
