@@ -236,8 +236,58 @@ static bool json_has_stream_true(const std::string& json) {
   return json.compare(pos, 4U, "true") == 0;
 }
 
+/* Scan top-level objects inside the "messages":[...] array to find the first
+ * message matching `target_role`, independent of JSON key order ("role" before
+ * or after "content") and immune to role words appearing inside content text. */
+static bool extract_chat_message_by_role(const std::string& json,
+                                         const char* target_role,
+                                         std::string& out_content) {
+  size_t mpos = json.find("\"messages\"");
+  if (mpos == std::string::npos) return false;
+  size_t arr = json.find('[', mpos + 10U);
+  if (arr == std::string::npos) return false;
+
+  bool in_str = false;
+  int brace_depth = 0;
+  size_t obj_start = std::string::npos;
+  for (size_t i = arr + 1U; i < json.size(); ++i) {
+    char c = json[i];
+    if (in_str) {
+      if (c == '\\' && i + 1U < json.size()) {
+        i++;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+    } else if (c == '{') {
+      if (brace_depth == 0) obj_start = i;
+      brace_depth++;
+    } else if (c == '}') {
+      brace_depth--;
+      if (brace_depth == 0 && obj_start != std::string::npos) {
+        std::string obj = json.substr(obj_start, i - obj_start + 1U);
+        std::string role;
+        if (extract_json_string_field(obj, "role", role) &&
+            role == target_role &&
+            extract_json_string_field(obj, "content", out_content)) {
+          return true;
+        }
+        obj_start = std::string::npos;
+      }
+    } else if (c == ']' && brace_depth == 0) {
+      break;
+    }
+  }
+  return false;
+}
+
 /* Extract automatic prefix key from explicit kv_prefix_key, /v1/chat/completions
- * system message (>= 256B), or /completion prompt (>= 512B). */
+ * system message (>= 256B), long first user message (>= 2048B, hashing leading
+ * 2048B so trailing questions & multi-turn follow-ups hit automatically), or
+ * /completion prompt (>= 512B). */
 static bool derive_prefix_key(const std::string& path, const std::string& body,
                               std::string& out_key) {
   if (extract_json_string_field(body, "kv_prefix_key", out_key) &&
@@ -245,15 +295,24 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
     return true;
   }
   if (path == "/v1/chat/completions") {
-    size_t sys_pos = body.find("\"system\"");
-    if (sys_pos != std::string::npos) {
-      std::string sys_content;
-      if (extract_json_string_from(body, sys_pos, "content", sys_content) &&
-          sys_content.size() >= 256U) {
-        uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
-        out_key = "chat-sys-" + std::to_string(h);
-        return true;
-      }
+    std::string sys_content;
+    bool has_sys = extract_chat_message_by_role(body, "system", sys_content);
+    if (has_sys && sys_content.size() >= 256U) {
+      uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
+      out_key = "chat-sys-" + std::to_string(h);
+      return true;
+    }
+    std::string user_content;
+    if (extract_chat_message_by_role(body, "user", user_content) &&
+        user_content.size() >= 2048U) {
+      std::string combined;
+      combined.reserve(sys_content.size() + 1U + 2048U);
+      combined.append(sys_content);
+      combined.push_back('\x1f');
+      combined.append(user_content.data(), 2048U);
+      uint64_t h = mf_kvstore_hash64(combined.data(), combined.size());
+      out_key = "chat-usr-" + std::to_string(h);
+      return true;
     }
   }
   std::string prompt;

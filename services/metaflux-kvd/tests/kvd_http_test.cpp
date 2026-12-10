@@ -237,6 +237,17 @@ int main() {
     assert(st == 200 && chat1.find("\"cold\"") != std::string::npos);
     assert(upstream.save_calls.load() == 2);
 
+    /* Also test automatic long user-message RAG prefix caching (>= 2048B) with
+     * a short system prompt (standard OpenAI client layout). */
+    std::string long_usr_doc(2400, 'U');
+    std::string rag_body1 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"Short helper.\"},"
+        "{\"role\":\"user\",\"content\":\"" + long_usr_doc + " Question 1?\"}]}";
+    std::string rag1 = http_request(static_cast<uint16_t>(port), "POST",
+                                    "/v1/chat/completions", rag_body1, st);
+    assert(st == 200 && rag1.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 3);
+
     /* Drain background async persist worker cleanly before shutdown. */
     srv.drain_persist_queue();
     assert(srv.pending_persist_jobs() == 0);
@@ -281,13 +292,26 @@ int main() {
                                      "/v1/chat/completions", chat_body2, st);
     assert(st == 200 && chat2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 2);
-    assert(upstream.save_calls.load() == 2); /* no redundant save on hit */
+    assert(upstream.save_calls.load() == 3); /* no redundant save on hit */
+
+    /* Long user-message RAG cold-restart hit with DIFFERENT trailing question
+     * AND reversed JSON key order ({"content":...,"role":"user"}). */
+    upstream.slot_restored_in_ram.store(false);
+    std::string long_usr_doc(2400, 'U');
+    std::string rag_body2 =
+        "{\"messages\":[{\"content\":\"Short helper.\",\"role\":\"system\"},"
+        "{\"content\":\"" + long_usr_doc + " Completely different Question 2!\",\"role\":\"user\"}]}";
+    std::string rag2 = http_request(static_cast<uint16_t>(port), "POST",
+                                    "/v1/chat/completions", rag_body2, st);
+    assert(st == 200 && rag2.find("\"warm\"") != std::string::npos);
+    assert(upstream.restore_calls.load() == 3);
+    assert(upstream.save_calls.load() == 3);
 
     /* Repeat same prefix -> slot-residency fast path MUST skip NVMe restore! */
     std::string chat3 = http_request(static_cast<uint16_t>(port), "POST",
-                                     "/v1/chat/completions", chat_body2, st);
+                                     "/v1/chat/completions", rag_body2, st);
     assert(st == 200 && chat3.find("\"warm\"") != std::string::npos);
-    assert(upstream.restore_calls.load() == 2);
+    assert(upstream.restore_calls.load() == 3);
 
     std::string status2 = http_request(static_cast<uint16_t>(port), "GET",
                                        "/v1/nvme/status", "", st);
@@ -302,7 +326,7 @@ int main() {
     std::string chat4 = http_request(static_cast<uint16_t>(port), "POST",
                                      "/v1/chat/completions", chat_body2, st);
     assert(st == 200 && chat4.find("\"warm\"") != std::string::npos);
-    assert(upstream.restore_calls.load() == 3);
+    assert(upstream.restore_calls.load() == 4);
 
     srv.stop();
     srv_th.join();
