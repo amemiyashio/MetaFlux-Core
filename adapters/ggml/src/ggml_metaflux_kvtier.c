@@ -1179,7 +1179,16 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     memset(&sel, 0, sizeof(sel));
     mf_vkv_page_id_t runner_ups[32];
     uint32_t runner_up_n = 0U;
-    const uint32_t want_extra = g_paged_spec_prefetch_flag ? 24U : 0U;
+    mf_kv_pager_stats_t pre_pst;
+    mf_kv_pager_get_stats(g_kv_pager, &pre_pst);
+    uint32_t want_extra = 0U;
+    if (g_paged_spec_prefetch_flag) {
+        if (pre_pst.hot_slot_count >= 128U) {
+            want_extra = 24U;
+        } else if (pre_pst.hot_slot_count >= 96U) {
+            want_extra = 12U;
+        }
+    }
     if (mf_kv_sparse_router_select_ex(g_kv_router, seq_id, layer->layer_id, q_lm,
                                       g_sparse_top_k_cold, want_extra, &sel,
                                       want_extra ? runner_ups : NULL,
@@ -1328,14 +1337,26 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
 
     /* Record this layer's completed full pages + runner-ups for next-token temporal
      * speculation (exclude ephemeral partial tail page which is packed fresh from RAM). */
+    uint32_t spec_cap = 0U;
+    if (pst.hot_slot_count >= 128U) {
+        spec_cap = 56U;
+    } else if (pst.hot_slot_count >= 96U) {
+        spec_cap = 44U;
+    } else if (pst.hot_slot_count >= 64U) {
+        spec_cap = 31U; /* 32 pinned (Layer L) + 31 spec (Layer L+1) = 63 <= 64 slots */
+    }
+    const uint32_t max_safe =
+        (pst.hot_slot_count > n_sel + 1U) ? (pst.hot_slot_count - n_sel - 1U) : 0U;
+    if (spec_cap > max_safe) {
+        spec_cap = max_safe;
+    }
     uint32_t spec_save_n = 0U;
-    for (uint32_t i = 0U; i < n_sel && spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
+    for (uint32_t i = 0U; i < n_sel && spec_save_n < spec_cap &&
+                          spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
         if (sel_pids[i].chunk_idx < full_pages) {
             g_paged_last_sel[layer->layer_id][spec_save_n++] = sel_pids[i];
         }
     }
-    const uint32_t spec_cap =
-        (pst.hot_slot_count >= 128U) ? 56U : MF_SPARSE_MAX_SELECTED;
     for (uint32_t i = 0U; i < runner_up_n && spec_save_n < spec_cap &&
                           spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
         if (runner_ups[i].chunk_idx < full_pages) {
@@ -1352,7 +1373,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     if (next_l >= g_num_layers && g_num_layers > 1U && g_paged_last_sel_n[0] > 0U) {
         next_l = 0U;
     }
-    if (g_paged_spec_prefetch_flag && pst.hot_slot_count >= 96U &&
+    if (g_paged_spec_prefetch_flag && pst.hot_slot_count >= 64U &&
         next_l < MF_KVTIER_MAX_LAYERS && g_paged_last_sel_n[next_l] > 0U) {
         const uint32_t sn = g_paged_last_sel_n[next_l];
         kvtier_submit_spec_async(g_paged_last_sel[next_l], sn, next_l);
