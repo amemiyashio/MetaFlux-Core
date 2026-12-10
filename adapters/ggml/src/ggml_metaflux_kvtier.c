@@ -776,7 +776,19 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv) {
     popts.gpu_register = kvtier_gpu_register_host;
     popts.override_page_bytes = page_bytes;
     popts.override_hot_pool_bytes = (uint64_t)hot_slots * (uint64_t)page_bytes;
-    popts.override_cold_cap_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t cold_cap_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    const char * cap_env = getenv("METAFLUX_NVME_PAGED_COLD_CAP_MIB");
+    if (cap_env != NULL && cap_env[0] != '\0') {
+        long mib = strtol(cap_env, NULL, 10);
+        if (mib >= 256 && mib <= 65536) {
+            cold_cap_bytes = (uint64_t)mib * 1024ULL * 1024ULL;
+        }
+    }
+    if (cfg->disk_quota_bytes >= 256ULL * 1024ULL * 1024ULL &&
+        cold_cap_bytes > cfg->disk_quota_bytes) {
+        cold_cap_bytes = cfg->disk_quota_bytes;
+    }
+    popts.override_cold_cap_bytes = cold_cap_bytes;
     popts.max_virtual_pages = 65536U;
 
     if (mf_kv_pager_open(&popts, &g_kv_pager) != MF_KV_OK || g_kv_pager == NULL) {

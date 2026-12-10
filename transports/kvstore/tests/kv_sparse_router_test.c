@@ -178,8 +178,50 @@ static void test_64k_sparse_routing_and_pipeline_overlap(void) {
   cleanup_dir(dir);
 }
 
+static void test_multitenant_eviction_tombstone_no_dup(void) {
+  /* Small max_indexed_pages=64 forces heavy linear-probing collisions across 2 tenants.
+   * Freeing tenant 1 must leave tombstones so updating tenant 2's colliding pages
+   * updates in-place instead of inserting duplicate entries into dense layers[]. */
+  mf_kv_sparse_router_opts_t ropts;
+  mf_kv_sparse_router_opts_init_default(&ropts, 16U, 64U);
+  ropts.sink_pages = 1U;
+  ropts.recent_pages = 1U;
+  ropts.min_sparse_ctx_tokens = 64U;
+  ropts.max_indexed_pages = 64U;
+  mf_kv_sparse_router_t* router = NULL;
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &router) == MF_KV_OK);
+
+  float v1[16], v2[16], q[16];
+  for (uint32_t i = 0U; i < 16U; ++i) { v1[i] = 1.0f; v2[i] = 2.0f; q[i] = 1.0f; }
+
+  for (uint32_t c = 0U; c < 24U; ++c) {
+    mf_vkv_page_id_t p1 = {101ULL, 0U, c};
+    mf_vkv_page_id_t p2 = {202ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, p1, v1, 64U) == MF_KV_OK);
+    assert(mf_kv_sparse_router_register_page(router, p2, v1, 64U) == MF_KV_OK);
+  }
+  /* Evict tenant 101 -> creates tombstones throughout the 64-slot table. */
+  assert(mf_kv_sparse_router_free_sequence(router, 101ULL) == 24U);
+  /* Update EVERY page of tenant 202: must update in-place, never duplicate! */
+  for (uint32_t c = 0U; c < 24U; ++c) {
+    mf_vkv_page_id_t p2 = {202ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, p2, v2, 64U) == MF_KV_OK);
+  }
+  mf_kv_sparse_selection_t sel;
+  assert(mf_kv_sparse_router_select(router, 202ULL, 0U, q, 8U, &sel) == MF_KV_OK);
+  assert(sel.evaluated_pages == 24U);
+  assert(sel.total_ctx_tokens == 24U * 64U);
+  mf_kv_sparse_router_stats_t st;
+  mf_kv_sparse_router_get_stats(router, &st);
+  assert(st.indexed_pages == 24U);
+
+  assert(mf_kv_sparse_router_free_sequence(router, 202ULL) == 24U);
+  mf_kv_sparse_router_destroy(router);
+}
+
 int main(void) {
   test_64k_sparse_routing_and_pipeline_overlap();
+  test_multitenant_eviction_tombstone_no_dup();
   printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
   return 0;
 }
