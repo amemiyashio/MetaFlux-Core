@@ -113,7 +113,14 @@ struct MockUpstream {
         std::string resp_body = "{}";
         if (req.find("POST /slots/0?action=save") != std::string::npos) {
           save_calls++;
-          std::ofstream out(slot_dir + "/mf_slot_0.bin",
+          std::string fname = "mf_slot_0.bin";
+          auto fpos = req.find("\"filename\":\"");
+          if (fpos != std::string::npos) {
+            fpos += 12U;
+            auto fend = req.find('"', fpos);
+            if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
+          }
+          std::ofstream out(slot_dir + "/" + fname,
                             std::ios::binary | std::ios::trunc);
           out.write(reinterpret_cast<const char*>(expected_slot.data()),
                     static_cast<std::streamsize>(expected_slot.size()));
@@ -122,13 +129,21 @@ struct MockUpstream {
         } else if (req.find("POST /slots/0?action=restore") !=
                    std::string::npos) {
           restore_calls++;
-          std::ifstream in(slot_dir + "/mf_slot_0.bin", std::ios::binary);
+          std::string fname = "mf_slot_0.bin";
+          auto fpos = req.find("\"filename\":\"");
+          if (fpos != std::string::npos) {
+            fpos += 12U;
+            auto fend = req.find('"', fpos);
+            if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
+          }
+          std::ifstream in(slot_dir + "/" + fname, std::ios::binary);
           std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
                                    std::istreambuf_iterator<char>());
           assert(got == expected_slot);
           slot_restored_in_ram.store(true);
           resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
-        } else if (req.find("POST /completion") != std::string::npos) {
+        } else if (req.find("POST /completion") != std::string::npos ||
+                   req.find("POST /v1/chat/completions") != std::string::npos) {
           if (slot_restored_in_ram.load()) {
             resp_body = "{\"content\":\"warm\",\"timings\":{\"prompt_n\":1}}";
           } else {
@@ -211,6 +226,21 @@ int main() {
     assert(upstream.save_calls.load() == 1);
     assert(upstream.restore_calls.load() == 0);
 
+    /* Also test automatic /v1/chat/completions system-message prefix caching
+     * (zero custom fields required by OpenAI SDK clients!). */
+    std::string long_sys(320, 'S');
+    std::string chat_body =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"" + long_sys +
+        "\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
+    std::string chat1 = http_request(static_cast<uint16_t>(port), "POST",
+                                     "/v1/chat/completions", chat_body, st);
+    assert(st == 200 && chat1.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 2);
+
+    /* Drain background async persist worker cleanly before shutdown. */
+    srv.drain_persist_queue();
+    assert(srv.pending_persist_jobs() == 0);
+
     srv.stop();
     srv_th.join();
     engine.shutdown();
@@ -218,7 +248,7 @@ int main() {
 
   /* Phase 2: Full restart of metaflux-kvd + reset mock upstream RAM!
    * Same prefix request MUST auto-restore bit-exact slot from NVMe before
-   * forwarding /completion -> upstream returns "warm" with prompt_n=1! */
+   * forwarding /completion and /v1/chat/completions! */
   upstream.slot_restored_in_ram.store(false);
   {
     metaflux::kvd::KvDaemonEngine engine;
@@ -241,7 +271,17 @@ int main() {
         st);
     assert(st == 200 && comp2.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 1);
-    assert(upstream.save_calls.load() == 1); /* no redundant save on hit */
+
+    upstream.slot_restored_in_ram.store(false);
+    std::string long_sys(320, 'S');
+    std::string chat_body2 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"" + long_sys +
+        "\"},{\"role\":\"user\",\"content\":\"follow-up\"}]}";
+    std::string chat2 = http_request(static_cast<uint16_t>(port), "POST",
+                                     "/v1/chat/completions", chat_body2, st);
+    assert(st == 200 && chat2.find("\"warm\"") != std::string::npos);
+    assert(upstream.restore_calls.load() == 2);
+    assert(upstream.save_calls.load() == 2); /* no redundant save on hit */
 
     srv.stop();
     srv_th.join();
