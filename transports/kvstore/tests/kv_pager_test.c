@@ -199,6 +199,21 @@ static void test_virtual_kv_expansion_and_overlapped_topk_prefetch(void) {
   assert(st.resident_pages == 0U);
   assert(st.cold_pages == 0U);
 
+  /* 6. Ephemeral page discard: zero NVMe writeback & clean hot-slot reuse. */
+  mf_kv_pager_stats_t st_pre_disc;
+  mf_kv_pager_get_stats(pager, &st_pre_disc);
+  mf_vkv_page_id_t eph = {999ULL, 0U, 777U};
+  mf_vkv_slot_view_t eph_slot;
+  assert(mf_kv_pager_acquire_write(pager, eph, &eph_slot) == MF_KV_OK);
+  memset(eph_slot.host_ptr, 0xAB, 65536U);
+  assert(mf_kv_pager_discard_page(pager, eph) == MF_KV_ERR_INVALID_ARG); /* still pinned */
+  assert(mf_kv_pager_unpin_batch(pager, &eph, 1U) == MF_KV_OK);
+  assert(mf_kv_pager_discard_page(pager, eph) == MF_KV_OK);
+  mf_kv_pager_stats_t st_post_disc;
+  mf_kv_pager_get_stats(pager, &st_post_disc);
+  assert(st_post_disc.dirty_writebacks == st_pre_disc.dirty_writebacks);
+  assert(st_post_disc.total_virtual_pages == st_pre_disc.total_virtual_pages);
+
   mf_kv_pager_close(pager);
   cleanup_dir(dir);
 }

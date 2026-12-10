@@ -22,7 +22,8 @@ typedef enum mf_vkv_state_e {
   MF_VKV_EMPTY = 0,
   MF_VKV_RESIDENT = 1,
   MF_VKV_PREFETCHING = 2,
-  MF_VKV_COLD = 3
+  MF_VKV_COLD = 3,
+  MF_VKV_TOMBSTONE = 4
 } mf_vkv_state_t;
 
 typedef struct mf_vkv_page_entry_s {
@@ -118,8 +119,11 @@ static int find_page_locked(const mf_kv_pager_t* p, mf_vkv_page_id_t id) {
   uint32_t start = page_id_hash(id) % cap;
   for (uint32_t step = 0; step < cap; ++step) {
     uint32_t idx = (start + step) % cap;
-    if (p->pages[idx].state != MF_VKV_EMPTY &&
-        page_id_equal(p->pages[idx].id, id)) {
+    uint8_t st = p->pages[idx].state;
+    if (st == MF_VKV_EMPTY) {
+      return -1;
+    }
+    if (st != MF_VKV_TOMBSTONE && page_id_equal(p->pages[idx].id, id)) {
       return (int)idx;
     }
   }
@@ -131,7 +135,8 @@ static int alloc_page_entry_locked(mf_kv_pager_t* p, mf_vkv_page_id_t id) {
   uint32_t start = page_id_hash(id) % cap;
   for (uint32_t step = 0; step < cap; ++step) {
     uint32_t idx = (start + step) % cap;
-    if (p->pages[idx].state == MF_VKV_EMPTY) {
+    if (p->pages[idx].state == MF_VKV_EMPTY ||
+        p->pages[idx].state == MF_VKV_TOMBSTONE) {
       mf_vkv_page_entry_t* e = &p->pages[idx];
       memset(e, 0, sizeof(*e));
       e->id = id;
@@ -369,7 +374,16 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     p->hot_slot_owner[s] = UINT32_MAX;
   }
 
-  if (mf_blockio_open(p->cold_path, 0ULL, &p->config, &p->cold_io) != 0 ||
+  /* Ensure sparse Top-K waves (up to 32 pages/layer) submit in one single io_uring
+   * wave, and avoid spinning SQPOLL kthread CPU contention unless explicitly opted in. */
+  mf_nvme_optimal_config_v1 io_cfg = p->config;
+  if (io_cfg.read_qd < 32U) io_cfg.read_qd = 32U;
+  const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
+  if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
+    io_cfg.use_sqpoll = 0U;
+  }
+
+  if (mf_blockio_open(p->cold_path, 0ULL, &io_cfg, &p->cold_io) != 0 ||
       p->cold_io == NULL) {
     free(p->pages);
     free(p->cold_slot_used);
@@ -706,13 +720,45 @@ int mf_kv_pager_evict_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
   return rc;
 }
 
+int mf_kv_pager_discard_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
+  if (pager == NULL) return MF_KV_ERR_INVALID_ARG;
+  pthread_mutex_lock(&pager->mu);
+  int eidx = find_page_locked(pager, page_id);
+  if (eidx < 0) {
+    pthread_mutex_unlock(&pager->mu);
+    return MF_KV_ERR_NOT_FOUND;
+  }
+  mf_vkv_page_entry_t* e = &pager->pages[eidx];
+  if (e->pin_count > 0U || e->state == MF_VKV_PREFETCHING) {
+    pthread_mutex_unlock(&pager->mu);
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  if (e->state == MF_VKV_RESIDENT && pager->resident_pages > 0U) {
+    pager->resident_pages--;
+  } else if (e->state == MF_VKV_COLD && pager->cold_pages > 0U) {
+    pager->cold_pages--;
+  }
+  if (e->hot_slot != UINT32_MAX) {
+    pager->hot_slot_owner[e->hot_slot] = UINT32_MAX;
+  }
+  if (e->cold_slot != UINT32_MAX && e->cold_slot < pager->cold_slot_count) {
+    pager->cold_slot_used[e->cold_slot] = 0U;
+  }
+  memset(e, 0, sizeof(*e));
+  e->state = MF_VKV_TOMBSTONE;
+  if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
+  pthread_mutex_unlock(&pager->mu);
+  return MF_KV_OK;
+}
+
 uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id) {
   if (pager == NULL) return 0U;
   uint32_t freed = 0U;
   pthread_mutex_lock(&pager->mu);
   for (uint32_t i = 0; i < pager->max_virtual_pages; ++i) {
     mf_vkv_page_entry_t* e = &pager->pages[i];
-    if (e->state == MF_VKV_EMPTY || e->id.seq_id != seq_id) continue;
+    if (e->state == MF_VKV_EMPTY || e->state == MF_VKV_TOMBSTONE ||
+        e->id.seq_id != seq_id) continue;
     if (e->state == MF_VKV_RESIDENT && pager->resident_pages > 0U) {
       pager->resident_pages--;
     } else if (e->state == MF_VKV_COLD && pager->cold_pages > 0U) {
@@ -728,8 +774,12 @@ uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id) {
       pager->cold_slot_used[e->cold_slot] = 0U;
     }
     memset(e, 0, sizeof(*e));
+    e->state = MF_VKV_TOMBSTONE;
     if (pager->total_virtual_pages > 0U) pager->total_virtual_pages--;
     freed++;
+  }
+  if (pager->total_virtual_pages == 0U) {
+    memset(pager->pages, 0, (size_t)pager->max_virtual_pages * sizeof(*pager->pages));
   }
   pthread_mutex_unlock(&pager->mu);
   return freed;

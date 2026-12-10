@@ -280,6 +280,7 @@ int mf_nvme_run_calibration(const mf_nvme_probe_opts_t* opts,
         {65536U,  16U, 4000U},
         {65536U,  32U, 4000U},
         {131072U, 16U, 2000U},
+        {131072U, 32U, 2000U},
         {262144U, 16U, 1000U},
     };
     uint32_t bw_64k_nofixed = 0U, bw_64k_fixed = 0U, bw_64k_sqpoll = 0U;

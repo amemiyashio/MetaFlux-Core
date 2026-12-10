@@ -68,6 +68,8 @@ static uint64_t g_paged_hot_ids_va[2] = {0ULL, 0ULL};
 static uint32_t g_paged_buf_idx = 0U;
 static mf_vkv_page_id_t g_paged_prev_pids[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_prev_n = 0U;
+static mf_vkv_page_id_t g_paged_prev_tail_pid;
+static int g_paged_prev_tail_valid = 0;
 static uint16_t * g_paged_slab_mask = NULL;
 static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
@@ -777,6 +779,11 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
         g_paged_prev_n = 0U;
     }
+    if (g_paged_prev_tail_valid && g_kv_pager != NULL) {
+        /* Discard ephemeral growing tail page with zero NVMe writeback (eliminates 64x write amp!). */
+        (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
+        g_paged_prev_tail_valid = 0;
+    }
     uint32_t spec_loaded_chunks[MF_SPARSE_MAX_SELECTED];
     uint32_t spec_loaded_n = 0U;
     uint32_t spec_loaded_layer = UINT32_MAX;
@@ -981,14 +988,29 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         return false;
     }
     /* Keep pins alive until next layer's opening flush (or graph end): eliminates
-     * 28 synchronous GPU flushes per decode token! */
+     * 28 synchronous GPU flushes per decode token! Mark incomplete tail page for O(1)
+     * discard on release so decode incurs zero tail-page NVMe write amplification. */
     memcpy(g_paged_prev_pids, sel_pids, (size_t)n_sel * sizeof(mf_vkv_page_id_t));
     g_paged_prev_n = n_sel;
+    if (tail_tokens > 0U) {
+        g_paged_prev_tail_pid.seq_id = seq_id;
+        g_paged_prev_tail_pid.layer_id = layer->layer_id;
+        g_paged_prev_tail_pid.chunk_idx = full_pages;
+        g_paged_prev_tail_valid = 1;
+    } else {
+        g_paged_prev_tail_valid = 0;
+    }
     g_paged_buf_idx ^= 1U;
 
-    /* Record this layer's Top-K selection for next-token temporal speculation. */
-    memcpy(g_paged_last_sel[layer->layer_id], sel_pids, (size_t)n_sel * sizeof(mf_vkv_page_id_t));
-    g_paged_last_sel_n[layer->layer_id] = n_sel;
+    /* Record this layer's completed full pages for next-token temporal speculation
+     * (exclude ephemeral partial tail page which is packed fresh from RAM). */
+    uint32_t spec_save_n = 0U;
+    for (uint32_t i = 0U; i < n_sel; ++i) {
+        if (sel_pids[i].chunk_idx < full_pages) {
+            g_paged_last_sel[layer->layer_id][spec_save_n++] = sel_pids[i];
+        }
+    }
+    g_paged_last_sel_n[layer->layer_id] = spec_save_n;
 
     /* Launch Layer L+1's async io_uring O_DIRECT NVMe prefetch NOW so NVMe DMA
      * overlaps in hardware parallel with Layer L's GPU FlashAttention + O_proj +
@@ -1797,6 +1819,11 @@ void metaflux_kvtier_end_graph(void) {
     if (g_paged_prev_n > 0U && g_kv_pager != NULL) {
         (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
         g_paged_prev_n = 0U;
+    }
+    if (g_paged_prev_tail_valid && g_kv_pager != NULL) {
+        /* Discard ephemeral growing tail page with zero NVMe writeback (eliminates 64x write amp!). */
+        (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
+        g_paged_prev_tail_valid = 0;
     }
     kvtier_moe_finish_and_release_spec();
     kvtier_moe_release_prev();

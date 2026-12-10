@@ -141,6 +141,10 @@ int mf_kv_pager_unpin_batch(mf_kv_pager_t* pager,
  * write if clean and already backed on NVMe). */
 int mf_kv_pager_evict_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id);
 
+/* Discard an unpinned ephemeral page (e.g. an incomplete growing tail page)
+ * releasing its hot/cold slot immediately with zero NVMe writeback. */
+int mf_kv_pager_discard_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id);
+
 /* Free all virtual pages (hot + cold) belonging to a finished sequence. */
 uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id);
 

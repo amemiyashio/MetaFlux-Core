@@ -206,10 +206,11 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
     out_cfg->fixed_buffer_budget_bytes = 0U;
   }
 
-  /* 5. SQPOLL & IOPOLL gating (only enable SQPOLL when measured gain >= 10%). */
+  /* 5. SQPOLL & IOPOLL gating (only enable SQPOLL when measured gain >= 20%
+   *    to avoid spinning kernel-thread CPU contention on desktop/APU servers). */
   out_cfg->use_sqpoll = (out_cfg->io_engine == MF_NVME_ENGINE_IO_URING &&
                          info->sqpoll_supported && metrics && metrics->valid &&
-                         metrics->sqpoll_gain_pct >= 10U)
+                         metrics->sqpoll_gain_pct >= 20U)
                             ? 1U
                             : 0U;
   out_cfg->use_iopoll = (out_cfg->io_engine == MF_NVME_ENGINE_IO_URING &&
