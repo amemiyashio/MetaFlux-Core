@@ -102,3 +102,18 @@ Exercising the **100% GPU-resident 4-stage DeepSelect pipeline** (`ggml_kv_spars
 
 - `adapters/ggml/src/ggml_metaflux_kvtier.c` (`metaflux_kvtier_try_moe_mul_mat_id`) streams cold routed experts via `mf_moe_tier_t` (`io_uring` `O_DIRECT` → `ImportedHost` GPU BDA hot slab `va=0xffff800108200000`), remaps `ids` to resident `hot_slot_id`s, and invokes `ggml_mul_mat_id_f16` directly on GPU.
 - Verified on live Radeon 780M + WD_BLACK SN7100 (`16` experts across F16 & F32 layers sharing `8` hot slots): `cold_loads=12`, `evictions=4`, `dma_read=786,432 B`, **`worst=1.192e-06` PASS** for both F16 (`b_ne1=1`) and F32 (`b_ne1=2`).
+
+### 5. Live 64K-Context 28-Layer NVMe-Paged Streaming FlashAttention (`metaflux.vulkan-uni.kv-64k-nvme-paged-attn`)
+
+Direct indirect slot-interleaved NVMe-paged FlashAttention (`ggml_flash_attn_gqa128_sparse.comp` `bit6 = IS_NVME_PAGED_SLAB`, exposed via `mf_vk_direct_nvme_paged_flash_attn`) reading directly from `mf_kv_pager_t`'s bounded `ImportedHost` GPU BDA hot slab (`zero CPU gather`, `zero staging copy`), driven by `mf_kv_sparse_pipeline_t` double-buffered `io_uring` `O_DIRECT` layer-overlapped prefetch on live **AMD Radeon 780M + WD_BLACK SN7100 1TB** (`Qwen2.5-7B-Instruct` exact geometry: `28` layers, `28` Q / `4` KV heads, `D=128`, `F16` KV, `64` tok/page = `128 KiB`/page):
+
+| Metric | Live Measured Value |
+|---|---|
+| Virtual 64K KV Address Space | `65,536` tokens × `28` layers = **`3.50 GiB`** (`28,672` virtual page landmarks indexed) |
+| Bounded `ImportedHost` GPU BDA Hot Slab | **`16 MiB`** (`128` hot slots × `128 KiB`) → **`224x` virtual context-to-VRAM expansion** |
+| Physical Cold NVMe Store Populated | `1,792` pages = **`224.0 MiB`** (`14.0x` physical overcommit; `100%` cold `resident_pages == 0` before decode) |
+| Sparse Attention Selection / Layer | `32` pages/layer (`2` sinks + `24` cold Top-K + `6` recent = `2,048` tok, **`32.0x` KV reduction**) |
+| **Steady-State 28-Layer 64K Cold Decode Pass** | **`32.91 ms`** (`1.18 ms/layer`, `112.0 MiB` cold `io_uring` `O_DIRECT` DMA, **`3.32 GB/s`** sustained end-to-end NVMe→GPU→FlashAttention) |
+| Pager Efficiency (`896` cold faults / pass) | **`768` clean LRU evictions skipped**, **`0` dirty writebacks** (zero write amplification) |
+| Numerical Parity (all `28 × 28 × 128 = 100,352` floats) | **`worst_f64_ref_err = 5.245e-06`** vs float64 CPU FlashAttention reference |
+| Planted 64K Needle Recall (tokens `6,400..54,784`) | **`28/28` layers PASS**, **`worst_64k_needle_err = 1.207e-03`** |

@@ -3408,6 +3408,71 @@ void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t* out_stats) {
   out_stats->landmark_gpu_va = g_gpu_sparse.first_lm_va.load(std::memory_order_relaxed);
 }
 
+bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
+                                        uint64_t pager_slab_va,
+                                        uint64_t hot_slot_ids_va,
+                                        uint32_t num_selected_slots,
+                                        uint32_t total_hot_slots,
+                                        uint32_t n_head, uint32_t n_head_kv,
+                                        float scale) {
+  if (!ensure_initialized() || out_va == 0U || q_va == 0U || pager_slab_va == 0U ||
+      hot_slot_ids_va == 0U || num_selected_slots == 0U || num_selected_slots > 1024U ||
+      total_hot_slots == 0U || n_head == 0U || n_head_kv == 0U ||
+      (n_head % n_head_kv) != 0U || (n_head / n_head_kv) < 2U || !std::isfinite(scale)) {
+    return false;
+  }
+  const std::uint32_t group = n_head / n_head_kv;
+  const std::uint32_t q_chunks = (group + 7U) >> 3U;
+  const std::uint32_t num_splits = std::min<std::uint32_t>(8U, num_selected_slots);
+  const std::size_t scratch_needed =
+      static_cast<std::size_t>(n_head) * static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+  if (!ensure_attn_split_scratch_buf(scratch_needed)) {
+    return false;
+  }
+  const std::uint64_t k_page_bytes =
+      static_cast<std::uint64_t>(n_head_kv) * 64ULL * 128ULL * 2ULL;
+
+  PcFlashAttnGqa128 spc{};
+  spc.out_addr = g_attn_split_scratch_tls.va;
+  spc.q_addr = q_va;
+  spc.k_addr = pager_slab_va;
+  spc.v_addr = pager_slab_va + k_page_bytes;
+  spc.mask_addr = 0U;
+  spc.ranges_addr = 0U;
+  spc.step_params_addr = 0U;
+  spc.sinks_addr = hot_slot_ids_va; // selected hot_slot_id[0..num_selected_slots-1]
+  spc.n_kv = total_hot_slots * 64U;
+  spc.n_head = n_head;
+  spc.n_head_kv = n_head_kv;
+  spc.n_q = 1U;
+  spc.scale = scale;
+  spc.q_st_t = n_head * 128U;
+  spc.q_st_h = 128U;
+  spc.kv_st_k = 128U;
+  spc.kv_st_g = 64U * 128U;
+  spc.mask_st_t = 0U;
+  spc.out_st_h = 128U;
+  spc.out_st_t = n_head * 128U;
+  spc.mask_pass = 64U | (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
+  if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), n_head_kv * q_chunks, 1U,
+                     num_splits, false, false)) {
+    return false;
+  }
+
+  PcFlashAttnCombine cpc{};
+  cpc.out_addr = out_va;
+  cpc.scratch_addr = g_attn_split_scratch_tls.va;
+  cpc.sinks_addr = 0U;
+  cpc.n_head = n_head;
+  cpc.n_q = 1U;
+  cpc.num_splits = num_splits;
+  cpc.out_st_h = 128U;
+  cpc.out_st_t = n_head * 128U;
+  cpc.flags = 0U;
+  return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, 1U, 1U, false,
+                       true);
+}
+
 bool mf_vk_queue_flush(void) {
   auto& s = state();
   if (!s.initialized.load(std::memory_order_acquire)) {

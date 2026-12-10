@@ -423,6 +423,22 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
       PROPERTIES LABELS "vulkan;vulkan-uni;nvme;moe;integration;check:vulkan-kv-sparse-moe-e2e"
                  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
 
+    add_executable(metaflux_vulkan_64k_nvme_paged_attn_test tests/test_vulkan_64k_nvme_paged_attn.c)
+    target_compile_features(metaflux_vulkan_64k_nvme_paged_attn_test PRIVATE c_std_17)
+    target_link_libraries(metaflux_vulkan_64k_nvme_paged_attn_test PRIVATE
+      MetaFlux::ComputeVulkanUniDirect
+      MetaFlux::TransportKvStore
+      MetaFlux::TransportBlockIo
+      m
+      dl
+    )
+    set_target_properties(metaflux_vulkan_64k_nvme_paged_attn_test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME metaflux.vulkan-uni.kv-64k-nvme-paged-attn
+      COMMAND metaflux_vulkan_64k_nvme_paged_attn_test)
+    set_tests_properties(metaflux.vulkan-uni.kv-64k-nvme-paged-attn
+      PROPERTIES LABELS "vulkan;vulkan-uni;nvme;integration;check:vulkan-kv-64k-nvme-paged-attn"
+                 RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 180)
+
     add_test(NAME metaflux.vulkan-uni.ggml-nvme-integrated
       COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
     set_tests_properties(metaflux.vulkan-uni.ggml-nvme-integrated

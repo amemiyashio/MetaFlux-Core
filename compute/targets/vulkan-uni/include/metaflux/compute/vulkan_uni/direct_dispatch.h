@@ -95,6 +95,16 @@ typedef struct mf_vk_sparse_attn_stats_s {
 } mf_vk_sparse_attn_stats_t;
 void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t *out_stats);
 
+/* Launch indirect NVMe-paged Sparse FlashAttention (D=128, F16 KV, 64-tok pages)
+ * directly on a mf_kv_pager_t ImportedHost GPU BDA hot slab. */
+bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,
+                                        uint64_t pager_slab_va,
+                                        uint64_t hot_slot_ids_va,
+                                        uint32_t num_selected_slots,
+                                        uint32_t total_hot_slots,
+                                        uint32_t n_head, uint32_t n_head_kv,
+                                        float scale);
+
 /* Batch-invariant uint32 fixed-point Philox4x32-10 sampling & exact int64 rejection sampling. */
 bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,
                             uint64_t seeds_va, uint64_t positions_va, uint64_t probs_stride,
