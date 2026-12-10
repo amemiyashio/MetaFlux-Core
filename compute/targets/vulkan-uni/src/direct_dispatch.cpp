@@ -725,7 +725,8 @@ mf_backend_module_v1 get_shader_module(ShaderId id) noexcept {
 
 bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
                    std::uint32_t gx, std::uint32_t gy, std::uint32_t gz,
-                   bool no_barrier = false, bool is_tail_op = true) noexcept {
+                   bool no_barrier = false, bool is_tail_op = true,
+                   bool kick_async = false) noexcept {
   auto& s = state();
   if (gx == 0U || gy == 0U || gz == 0U) {
     return true;
@@ -745,10 +746,13 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
   if (no_barrier && g_tls_graph_async) {
     flags |= MF_VULKAN_UNI_DISPATCH_NO_BARRIER;
   }
-  const bool flush_now = !g_tls_capturing && is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
+  const bool flush_now =
+      !g_tls_capturing && is_tail_op && (kick_async || !g_tls_graph_async || g_tls_graph_final);
   if (flush_now) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
-    g_tls_graph_final = false;
+    if (!kick_async) {
+      g_tls_graph_final = false;
+    }
   }
   const bool prof = !g_tls_capturing && s.profile_enabled;
   if (prof) {
@@ -3478,8 +3482,11 @@ bool mf_vk_direct_nvme_paged_flash_attn_ex(uint64_t out_va, uint64_t q_va,
   cpc.out_st_h = out_st_h;
   cpc.out_st_t = out_st_t;
   cpc.flags = (out_is_f16 != 0U ? 2U : 0U) | (sinks_va != 0U ? 32U : 0U);
+  /* Kick the GPU command buffer asynchronously immediately after FlashAttention
+   * combine so the Radeon GPU executes Layer L Attention in hardware parallel
+   * with the CPU's ~300 us io_uring NVMe prefetch submission for Layer L+1. */
   return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, 1U, 1U, false,
-                       true);
+                       true, true);
 }
 
 bool mf_vk_direct_nvme_paged_flash_attn(uint64_t out_va, uint64_t q_va,

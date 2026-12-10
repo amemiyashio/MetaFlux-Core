@@ -105,6 +105,22 @@ static uint64_t g_paged_us_route = 0ULL;
 static uint64_t g_paged_us_delta_io = 0ULL;
 static uint64_t g_paged_us_dispatch = 0ULL;
 
+#define MF_KVTIER_MAX_TENANTS 8U
+
+typedef struct {
+    uint64_t seq_id;
+    uint64_t last_use;
+    uint32_t paged_full_pages[MF_KVTIER_MAX_LAYERS];
+    uint32_t indexed_pages[MF_KVTIER_MAX_LAYERS];
+    uint32_t indexed_tokens[MF_KVTIER_MAX_LAYERS];
+} mf_kvtier_tenant_t;
+
+static mf_kvtier_tenant_t g_tenants[MF_KVTIER_MAX_TENANTS];
+static uint64_t g_tenant_clock = 0ULL;
+static int g_active_tenant_idx = -1;
+static uint64_t g_paged_tenant_hits = 0ULL;
+static uint64_t g_paged_tenant_evicts = 0ULL;
+
 static mf_kvtier_layer_state_t g_layers[MF_KVTIER_MAX_LAYERS];
 static uint32_t g_num_layers = 0U;
 
@@ -771,6 +787,88 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     }
 }
 
+static uint64_t kvtier_compute_prefix_hash(const struct ggml_tensor * k, uint32_t n_valid) {
+    const uint8_t * base = (const uint8_t *)k->data;
+    const size_t st_t = k->nb[1];
+    const uint32_t probes[5] = {0U, 32U, 64U, 128U, 192U};
+    uint64_t h = 0x517CC1B727220A95ULL;
+    for (uint32_t i = 0U; i < 5U; ++i) {
+        if (probes[i] >= n_valid) break;
+        const uint64_t s = mf_kvstore_hash64(base + (size_t)probes[i] * st_t, 256U);
+        h ^= s + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    }
+    return (h | 1ULL);
+}
+
+static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pages) {
+    if (g_active_tenant_idx >= 0 && g_tenants[g_active_tenant_idx].seq_id == sig) {
+        g_tenants[g_active_tenant_idx].last_use = ++g_tenant_clock;
+        return &g_tenants[g_active_tenant_idx];
+    }
+
+    /* Tenant switch: clear cross-tenant speculative history so Layer L+1 never
+     * speculatively prefetches another tenant's chunk indices. */
+    memset(g_paged_last_sel_n, 0, sizeof(g_paged_last_sel_n));
+    g_paged_reaped_layer = UINT32_MAX;
+    g_paged_reaped_n = 0U;
+
+    for (uint32_t i = 0U; i < MF_KVTIER_MAX_TENANTS; ++i) {
+        if (g_tenants[i].seq_id == sig) {
+            g_active_tenant_idx = (int)i;
+            g_tenants[i].last_use = ++g_tenant_clock;
+            g_paged_tenant_hits++;
+            return &g_tenants[i];
+        }
+    }
+
+    /* Evict LRU tenants if table is full or virtual page budget (~56K of 64K) is tight. */
+    const uint32_t est_need = est_pages * ((g_num_layers > 0U) ? g_num_layers : 32U);
+    for (;;) {
+        int free_slot = -1;
+        for (uint32_t i = 0U; i < MF_KVTIER_MAX_TENANTS; ++i) {
+            if (g_tenants[i].seq_id == 0ULL) {
+                free_slot = (int)i;
+                break;
+            }
+        }
+        mf_kv_pager_stats_t pst;
+        mf_kv_pager_get_stats(g_kv_pager, &pst);
+        const uint32_t cold_budget =
+            (pst.cold_slot_count > 1024U) ? (pst.cold_slot_count - 1024U) : 1024U;
+        const uint32_t virt_budget = (cold_budget < 56000U) ? cold_budget : 56000U;
+        const bool over_budget = (pst.total_virtual_pages + est_need > virt_budget);
+        if (free_slot >= 0 && !over_budget) {
+            mf_kvtier_tenant_t * t = &g_tenants[free_slot];
+            memset(t, 0, sizeof(*t));
+            t->seq_id = sig;
+            t->last_use = ++g_tenant_clock;
+            g_active_tenant_idx = free_slot;
+            return t;
+        }
+        int victim = -1;
+        uint64_t best_use = UINT64_MAX;
+        for (uint32_t i = 0U; i < MF_KVTIER_MAX_TENANTS; ++i) {
+            if (g_tenants[i].seq_id != 0ULL && g_tenants[i].last_use < best_use) {
+                best_use = g_tenants[i].last_use;
+                victim = (int)i;
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        const uint64_t vseq = g_tenants[victim].seq_id;
+        if (g_kv_router != NULL) {
+            (void)mf_kv_sparse_router_free_sequence(g_kv_router, vseq);
+        }
+        if (g_kv_pager != NULL) {
+            (void)mf_kv_pager_free_sequence(g_kv_pager, vseq);
+        }
+        memset(&g_tenants[victim], 0, sizeof(g_tenants[victim]));
+        g_paged_tenant_evicts++;
+    }
+    return NULL;
+}
+
 static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t dst_f16_va) {
     const struct ggml_tensor * q = node->src[0];
     const struct ggml_tensor * k = node->src[1];
@@ -835,24 +933,29 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint32_t full_pages = n_valid / MF_KVTIER_PAGE_TOKENS;
     const uint32_t tail_tokens = n_valid % MF_KVTIER_PAGE_TOKENS;
     const uint32_t total_pages = full_pages + (tail_tokens > 0U ? 1U : 0U);
-    const uint64_t p0_hash = mf_kvstore_hash64(k->data, 256U);
-    const uint64_t seq_id = 1ULL;
+    const uint32_t lid = layer->layer_id;
+    mf_kvtier_tenant_t * ten = NULL;
+    if (lid == 0U || g_active_tenant_idx < 0) {
+        const uint64_t sig = kvtier_compute_prefix_hash(k, n_valid);
+        ten = kvtier_activate_tenant(sig, total_pages);
+    } else {
+        ten = &g_tenants[g_active_tenant_idx];
+    }
+    if (ten == NULL) {
+        return false;
+    }
+    const uint64_t seq_id = ten->seq_id;
 
-    if (layer->first_page_hash != p0_hash) {
-        layer->indexed_pages = 0U;
-        layer->paged_full_pages = 0U;
-        layer->indexed_tokens = 0U;
-        layer->first_page_hash = p0_hash;
-        g_paged_last_sel_n[layer->layer_id] = 0U;
-    } else if (n_valid < layer->indexed_tokens) {
-        /* Multi-turn shared prefix: keep already-packed prefix pages, refresh only tail boundary. */
+    if (n_valid < ten->indexed_tokens[lid]) {
+        /* Multi-turn or tenant-return shared prefix: keep already-packed NVMe pages,
+         * refresh only the 4-page tail boundary (zero full-context rewrite!). */
         const uint32_t keep = (full_pages > 4U) ? (full_pages - 4U) : 0U;
-        if (layer->paged_full_pages > keep) {
-            layer->paged_full_pages = keep;
+        if (ten->paged_full_pages[lid] > keep) {
+            ten->paged_full_pages[lid] = keep;
         }
-        layer->indexed_pages = layer->paged_full_pages;
-        layer->indexed_tokens = layer->paged_full_pages * MF_KVTIER_PAGE_TOKENS;
-        g_paged_last_sel_n[layer->layer_id] = 0U;
+        ten->indexed_pages[lid] = ten->paged_full_pages[lid];
+        ten->indexed_tokens[lid] = ten->paged_full_pages[lid] * MF_KVTIER_PAGE_TOKENS;
+        g_paged_last_sel_n[lid] = 0U;
     }
 
     /* 1. Incrementally pack newly completed 64-token full pages into mf_kv_pager
@@ -861,7 +964,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
      *    one wQD>=16 async io_uring write wave without thrashing the GPU hot slab! */
     float lm[MF_KVTIER_SUMMARY_DIM];
     const uint32_t new_full =
-        (full_pages > layer->paged_full_pages) ? (full_pages - layer->paged_full_pages) : 0U;
+        (full_pages > ten->paged_full_pages[lid]) ? (full_pages - ten->paged_full_pages[lid]) : 0U;
     if (new_full >= 4U) {
         enum { BULK_N = 16U };
         const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
@@ -876,7 +979,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
             }
         }
         if (g_paged_pack_stage != NULL) {
-            uint32_t p = layer->paged_full_pages;
+            uint32_t p = ten->paged_full_pages[lid];
             while (p < full_pages) {
                 uint32_t bn = full_pages - p;
                 if (bn > BULK_N) bn = BULK_N;
@@ -886,7 +989,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                     const uint32_t cp = p + bi;
                     const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
                     bpids[bi].seq_id = seq_id;
-                    bpids[bi].layer_id = layer->layer_id;
+                    bpids[bi].layer_id = lid;
                     bpids[bi].chunk_idx = cp;
                     bptrs[bi] = g_paged_pack_stage + (size_t)bi * (size_t)g_paged_page_bytes;
                     kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, bptrs[bi]);
@@ -900,12 +1003,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                 g_sparse_pages_indexed += bn;
                 p += bn;
             }
-            layer->paged_full_pages = full_pages;
+            ten->paged_full_pages[lid] = full_pages;
         }
     }
-    for (uint32_t p = layer->paged_full_pages; p < full_pages; ++p) {
+    for (uint32_t p = ten->paged_full_pages[lid]; p < full_pages; ++p) {
         const uint32_t t0 = p * MF_KVTIER_PAGE_TOKENS;
-        mf_vkv_page_id_t pid = {seq_id, layer->layer_id, p};
+        mf_vkv_page_id_t pid = {seq_id, lid, p};
         mf_vkv_slot_view_t slot;
         if (mf_kv_pager_acquire_write(g_kv_pager, pid, &slot) != MF_KV_OK) {
             return false;
@@ -922,13 +1025,14 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         g_paged_pages_packed++;
         g_sparse_pages_indexed++;
     }
+    ten->paged_full_pages[lid] = full_pages;
     layer->paged_full_pages = full_pages;
 
     /* 2. Pack/refresh the single active partial tail page (1..63 tokens). */
     if (tail_tokens > 0U) {
         const uint32_t tail_p = full_pages;
         const uint32_t t0 = tail_p * MF_KVTIER_PAGE_TOKENS;
-        mf_vkv_page_id_t pid = {seq_id, layer->layer_id, tail_p};
+        mf_vkv_page_id_t pid = {seq_id, lid, tail_p};
         mf_vkv_slot_view_t slot;
         if (mf_kv_pager_acquire_write(g_kv_pager, pid, &slot) != MF_KV_OK) {
             return false;
@@ -941,6 +1045,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         (void)mf_kv_sparse_router_register_page(g_kv_router, pid, lm, tail_tokens);
         g_paged_pages_packed++;
     }
+    ten->indexed_pages[lid] = total_pages;
+    ten->indexed_tokens[lid] = n_valid;
     layer->indexed_pages = total_pages;
     layer->indexed_tokens = n_valid;
     const uint64_t t3_pack = kvtier_now_us();
@@ -1950,11 +2056,15 @@ static void metaflux_kvtier_shutdown(void) {
                                    ? (100.0 * (double)g_paged_spec_pages_hit /
                                       (double)g_paged_spec_pages_needed)
                                    : 0.0;
+        uint32_t active_tenants = 0U;
+        for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
+            if (g_tenants[ti].seq_id != 0ULL) active_tenants++;
+        }
         fprintf(stderr,
                 "MetaFlux NVMe Paged KV summary: paged_dispatches=%llu pages_packed=%llu "
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
-                "spec_overlap=%llu(hit=%.1f%%)\n"
+                "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu)\n"
                 "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
                 "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
@@ -1969,6 +2079,9 @@ static void metaflux_kvtier_shutdown(void) {
                 (double)pst.bytes_dma_written / (1024.0 * 1024.0),
                 (unsigned long long)g_paged_spec_launches,
                 spec_hr,
+                active_tenants,
+                (unsigned long long)g_paged_tenant_hits,
+                (unsigned long long)g_paged_tenant_evicts,
                 (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_spec_reap / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_pack / (double)g_paged_exec_dispatches,
