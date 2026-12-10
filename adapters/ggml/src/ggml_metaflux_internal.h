@@ -4,6 +4,7 @@
 
 #include "ggml-backend-impl.h"
 #include "metaflux_backend_bridge.h"
+#include "metaflux/contracts/kvtier/kvtier.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,6 +31,8 @@ typedef struct {
 
 /* Device/bridge lifecycle (ggml_metaflux_backend.c) */
 bool metaflux_bridge_up(void);
+const mf_nvme_optimal_config_v1 * metaflux_ggml_nvme_config(void);
+const mf_nvme_selfcheck_report_v1 * metaflux_ggml_nvme_report(void);
 
 /* Host-visible KFD buffer type & parallel/async transfers (ggml_metaflux_buffer.c) */
 ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);

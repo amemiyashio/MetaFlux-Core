@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "metaflux/contracts/kvtier/kvtier.h"
+#include "metaflux/transports/kvstore.h"
+
+namespace metaflux::kvd {
+
+struct KvDaemonOptions {
+  std::string store_dir;
+  std::string cache_dir;
+  uint64_t override_disk_quota_bytes = 0;
+  uint64_t override_daily_write_budget_bytes = 0;
+  uint64_t segment_cap_bytes = 0;
+  bool quick_calibrate = true;
+  bool skip_calibration = false;
+  bool allow_read_only = true;
+};
+
+class KvDaemonEngine {
+ public:
+  KvDaemonEngine() = default;
+  ~KvDaemonEngine();
+
+  KvDaemonEngine(const KvDaemonEngine&) = delete;
+  KvDaemonEngine& operator=(const KvDaemonEngine&) = delete;
+
+  int initialize(const KvDaemonOptions& opts);
+  void shutdown();
+  bool is_open() const { return store_ != nullptr; }
+
+  int save_prefix_state(std::string_view model_id, std::string_view prefix_key,
+                        const std::vector<uint8_t>& payload,
+                        uint16_t namespace_id = MF_KV_NS_KV_PREFIX);
+
+  int restore_prefix_state(std::string_view model_id,
+                           std::string_view prefix_key,
+                           std::vector<uint8_t>& out_payload,
+                           uint16_t namespace_id = MF_KV_NS_KV_PREFIX);
+
+  bool has_prefix_state(std::string_view model_id, std::string_view prefix_key,
+                        uint16_t namespace_id = MF_KV_NS_KV_PREFIX) const;
+
+  int save_slot_file(std::string_view model_id, std::string_view prefix_key,
+                     const std::string& slot_file_path);
+
+  int restore_slot_file(std::string_view model_id, std::string_view prefix_key,
+                        const std::string& slot_file_path);
+
+  int flush();
+
+  mf_kvstore_stats_t stats() const;
+  mf_nvme_optimal_config_v1 optimal_config() const;
+  mf_nvme_selfcheck_report_v1 selfcheck_report() const;
+  std::string summary_line() const;
+  std::string report_json() const;
+
+ private:
+  static mf_kv_key_v1 build_key(std::string_view model_id,
+                                std::string_view prefix_key,
+                                uint16_t namespace_id);
+
+  mf_kvstore_t* store_ = nullptr;
+};
+
+}  // namespace metaflux::kvd

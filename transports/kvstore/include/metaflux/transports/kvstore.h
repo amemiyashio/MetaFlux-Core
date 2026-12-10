@@ -1,0 +1,119 @@
+#ifndef METAFLUX_TRANSPORTS_KVSTORE_H
+#define METAFLUX_TRANSPORTS_KVSTORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "metaflux/contracts/kvtier/kvtier.h"
+#include "metaflux/transports/nvme_selfcheck.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct mf_kvstore mf_kvstore_t;
+
+typedef enum mf_kvstore_err_e {
+  MF_KV_OK = 0,
+  MF_KV_ERR_INVALID_ARG = -1,
+  MF_KV_ERR_IO = -2,
+  MF_KV_ERR_NOT_FOUND = -3,
+  MF_KV_ERR_TOO_SMALL = -4,
+  MF_KV_ERR_CORRUPT = -5,
+  MF_KV_ERR_DISABLED = -6,
+  MF_KV_ERR_READ_ONLY = -7,
+  MF_KV_ERR_QUOTA = -8,
+  MF_KV_ERR_NOMEM = -9
+} mf_kvstore_err_t;
+
+typedef struct mf_kvstore_opts_s {
+  const char* store_dir;
+  const char* cache_dir; /* optional; NULL uses default XDG/HOME cache dir */
+  const mf_nvme_optimal_config_v1* explicit_config; /* NULL => auto resolve */
+  const mf_nvme_policy_bounds_v1* policy_bounds;    /* NULL => defaults */
+  mf_nvme_gpu_buf_alloc_fn gpu_buf_alloc;           /* optional S1 hook */
+  mf_nvme_gpu_buf_free_fn gpu_buf_free;
+  void* gpu_buf_ctx;
+  uint64_t override_disk_quota_bytes;         /* 0 => use optimal_config */
+  uint64_t override_daily_write_budget_bytes; /* 0 => use optimal_config */
+  uint64_t segment_cap_bytes;                 /* 0 => derive from quota */
+  uint32_t max_entries;                       /* 0 => default 65536 */
+  uint8_t quick_calibrate;                    /* 1 => fast bounded calib */
+  uint8_t skip_calibration;                   /* 1 => static probe only */
+  uint8_t allow_read_only;                    /* 1 => allow READ_ONLY_ONLY */
+  uint8_t auto_flush_index_on_close;          /* 1 => flush index on close */
+} mf_kvstore_opts_t;
+
+typedef struct mf_kvstore_stats_s {
+  uint64_t entry_count;
+  uint64_t live_bytes;
+  uint64_t segment_cap_bytes;
+  uint64_t disk_quota_bytes;
+  uint64_t daily_write_budget_bytes;
+  uint64_t bytes_written_today;
+  uint64_t bytes_read_total;
+  uint64_t hit_count;
+  uint64_t miss_count;
+  uint64_t put_count;
+  uint64_t eviction_count;
+  uint64_t hotpool_budget_bytes;
+  uint64_t hotpool_used_bytes;
+  uint32_t hotpool_resident_count;
+  uint8_t read_only_active;
+  uint8_t tbw_budget_tripped;
+  uint8_t reserved[2];
+} mf_kvstore_stats_t;
+
+void mf_kvstore_opts_init_default(mf_kvstore_opts_t* out_opts,
+                                  const char* store_dir);
+
+/* Deterministic 64-bit content hash for prefix / model keys (pure C17). */
+uint64_t mf_kvstore_hash64(const void* data, size_t len);
+
+mf_kv_key_v1 mf_kvstore_make_key(uint16_t namespace_id, uint64_t model_hash,
+                                 const void* prefix_bytes, size_t prefix_len,
+                                 uint32_t layer_id, uint32_t chunk_index,
+                                 uint16_t kv_dtype);
+
+/* Open/create persistent KV store; resolves optimal NVMe config automatically
+ * when opts->explicit_config == NULL. */
+int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store);
+
+void mf_kvstore_close(mf_kvstore_t* store);
+
+int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                   const void* data, uint32_t len);
+
+int mf_kvstore_get(mf_kvstore_t* store, const mf_kv_key_v1* key, void* out_buf,
+                   uint32_t out_cap, uint32_t* out_len);
+
+int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,
+                        uint32_t* out_payload_len);
+
+int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key);
+
+/* Atomically persist live index to <store_dir>/kvstore.idx. */
+int mf_kvstore_flush_index(mf_kvstore_t* store);
+
+/* Hot-pool residency metadata (tracks RAM/GPU hot tier sized by
+ * optimal_config.hot_pool_bytes; ready for P2 virtual KV paging). */
+int mf_kvstore_hotpool_pin(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           uint32_t byte_len, uint32_t slot_id);
+int mf_kvstore_hotpool_unpin(mf_kvstore_t* store, const mf_kv_key_v1* key);
+int mf_kvstore_hotpool_lookup(const mf_kvstore_t* store,
+                              const mf_kv_key_v1* key, uint32_t* out_slot_id);
+
+void mf_kvstore_get_stats(const mf_kvstore_t* store,
+                          mf_kvstore_stats_t* out_stats);
+
+const mf_nvme_optimal_config_v1* mf_kvstore_get_config(
+    const mf_kvstore_t* store);
+
+const mf_nvme_selfcheck_report_v1* mf_kvstore_get_selfcheck_report(
+    const mf_kvstore_t* store);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* METAFLUX_TRANSPORTS_KVSTORE_H */

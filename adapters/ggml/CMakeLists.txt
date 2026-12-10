@@ -90,6 +90,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     "${METAFLUX_LLAMA_CPP_LIBRARY}"
     MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution
     MetaFlux::ExecutionAmdKfdBridge
+    MetaFlux::TransportBlockIo
   )
   set_target_properties(metaflux_adapter_ggml PROPERTIES
     PREFIX "" OUTPUT_NAME "libggml-metaflux"
@@ -328,6 +329,7 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     "${METAFLUX_LLAMA_CPP_LIBRARY}"
     MetaFlux::ComputeVulkanUniDirect
     MetaFlux::AmdPower
+    MetaFlux::TransportBlockIo
     m
     dl
   )

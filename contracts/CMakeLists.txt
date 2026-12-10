@@ -218,6 +218,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/op
   )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kvtier/v1/include/metaflux/contracts/kvtier/kvtier.h")
+  add_library(metaflux_kvtier_contract INTERFACE)
+  add_library(MetaFlux::KvTierContract ALIAS metaflux_kvtier_contract)
+  set_target_properties(metaflux_kvtier_contract PROPERTIES EXPORT_NAME KvTierContract)
+  metaflux_register_component_graph_entry(
+    metaflux_kvtier_contract
+    contracts.kvtier
+    backend-plugin-api
+    C
+  )
+  target_include_directories(
+    metaflux_kvtier_contract
+    INTERFACE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kvtier/v1/include>"
+      "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+  )
+  list(APPEND metaflux_runtime_contract_targets metaflux_kvtier_contract)
+  install(
+    DIRECTORY kvtier/v1/include/
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    COMPONENT Runtime
+  )
+endif()
+
 if(
   TARGET metaflux_backend_plugin_api
   AND TARGET metaflux_client_protocol
@@ -252,4 +276,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(shared/device/v1/tests)
   add_subdirectory(protocol/client/v1/tests)
   add_subdirectory(plugin/backend/v1/tests)
+  if(TARGET metaflux_kvtier_contract)
+    add_subdirectory(kvtier/v1/tests)
+  endif()
 endif()

@@ -1,0 +1,101 @@
+#define _GNU_SOURCE
+
+#include "metaflux/transports/blockio.h"
+#include "metaflux/os/linux/uring.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
+  char tmpl[] = "mf_blockio_XXXXXX";
+  int tfd = mkstemp(tmpl);
+  assert(tfd >= 0);
+  close(tfd);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = (uint32_t)engine;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 8U;
+  cfg.write_qd = 4U;
+  cfg.write_ioprio_low = 1U;
+  cfg.use_o_direct = 1U;
+
+  const uint32_t nchunks = 20U; /* Exceeds read_qd/write_qd to exercise multi-wave submit+finish */
+  const uint32_t bs = cfg.chunk_bytes;
+  mf_blockio_t* io = NULL;
+  assert(mf_blockio_open(tmpl, (uint64_t)nchunks * bs, &cfg, &io) == 0);
+
+  uint8_t* wbuf = (uint8_t*)mf_os_aligned_alloc(4096U, (size_t)nchunks * bs);
+  uint8_t* rbuf = (uint8_t*)mf_os_aligned_alloc(4096U, (size_t)nchunks * bs);
+  assert(wbuf && rbuf);
+  for (uint32_t i = 0U; i < nchunks; ++i) {
+    memset(wbuf + (size_t)i * bs, (int)(0x20U + i), bs);
+    memset(rbuf + (size_t)i * bs, 0, bs);
+  }
+
+  mf_kv_chunk_req_v1 wreqs[20], rreqs[20];
+  mf_kv_status_v1 statuses[20];
+  for (uint32_t i = 0U; i < nchunks; ++i) {
+    wreqs[i] = (mf_kv_chunk_req_v1){(uint64_t)i * bs, wbuf + (size_t)i * bs, bs, 0U, 1000ULL + i};
+    rreqs[i] = (mf_kv_chunk_req_v1){(uint64_t)i * bs, rbuf + (size_t)i * bs, bs, 0U, 2000ULL + i};
+  }
+
+  uint32_t count = nchunks;
+  mf_kv_batch_v1 wb = {wreqs, &count, nchunks, MF_KV_IO_WRITE, statuses,
+                       mf_os_monotonic_ns() + UINT64_C(5000000000)};
+  assert(mf_blockio_submit(io, &wb) == 0);
+  assert(mf_blockio_finish(io, &wb) == 0);
+  for (uint32_t i = 0U; i < nchunks; ++i) {
+    assert(statuses[i].code == MF_KV_IO_SUCCESS);
+    assert(statuses[i].bytes_transferred == bs);
+    assert(statuses[i].user_tag == 1000ULL + i);
+  }
+  assert(mf_blockio_fdatasync(io) == 0);
+
+  mf_kv_batch_v1 rb = {rreqs, &count, nchunks, MF_KV_IO_READ, statuses,
+                       mf_os_monotonic_ns() + UINT64_C(5000000000)};
+  assert(mf_blockio_submit(io, &rb) == 0);
+  assert(mf_blockio_finish(io, &rb) == 0);
+  for (uint32_t i = 0U; i < nchunks; ++i) {
+    assert(statuses[i].code == MF_KV_IO_SUCCESS);
+    assert(statuses[i].bytes_transferred == bs);
+    assert(memcmp(wbuf + (size_t)i * bs, rbuf + (size_t)i * bs, bs) == 0);
+  }
+
+  /* Verify expired deadline sets sticky fault and rejects subsequent submits. */
+  uint32_t one = 1U;
+  mf_kv_batch_v1 expired = {rreqs, &one, 1U, MF_KV_IO_READ, statuses, 1ULL /* already expired */};
+  assert(mf_blockio_submit(io, &expired) == 0);
+  assert(mf_blockio_finish(io, &expired) == -ETIMEDOUT);
+  assert(mf_blockio_is_faulted(io));
+  assert(statuses[0].code == MF_KV_IO_TRANSPORT_ERROR);
+  assert(mf_blockio_submit(io, &rb) == -EIO);
+
+  mf_blockio_stats_v1 st;
+  mf_blockio_get_stats(io, &st);
+  assert(st.write_ops == nchunks);
+  assert(st.read_ops == nchunks);
+  assert(st.sticky_fault == 1U);
+
+  mf_blockio_close(io);
+  mf_os_aligned_free(wbuf);
+  mf_os_aligned_free(rbuf);
+  unlink(tmpl);
+}
+
+int main(void) {
+  run_batch_roundtrip(MF_NVME_ENGINE_IO_URING);
+  run_batch_roundtrip(MF_NVME_ENGINE_PREAD);
+  printf("[PASS] metaflux.transport.blockio.unit\n");
+  return 0;
+}
