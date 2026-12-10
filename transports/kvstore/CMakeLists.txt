@@ -4,6 +4,8 @@ add_library(
   metaflux_transport_kvstore STATIC
   src/kvstore.c
   src/kv_pager.c
+  src/kv_sparse_router.c
+  src/moe_tier.c
 )
 add_library(MetaFlux::TransportKvStore ALIAS metaflux_transport_kvstore)
 
@@ -77,5 +79,35 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   set_tests_properties(
     metaflux.transport.kv-pager.unit
     PROPERTIES LABELS "transport;unit;nvme;check:transport-kv-pager" TIMEOUT 60
+  )
+
+  add_executable(metaflux_kv_sparse_router_test tests/kv_sparse_router_test.c)
+  target_link_libraries(
+    metaflux_kv_sparse_router_test
+    PRIVATE MetaFlux::TransportKvStore
+  )
+  metaflux_configure_target(metaflux_kv_sparse_router_test C)
+  add_test(
+    NAME metaflux.transport.kv-sparse-router.unit
+    COMMAND metaflux_kv_sparse_router_test
+  )
+  set_tests_properties(
+    metaflux.transport.kv-sparse-router.unit
+    PROPERTIES LABELS "transport;unit;nvme;check:transport-kv-sparse-router" TIMEOUT 60
+  )
+
+  add_executable(metaflux_moe_tier_test tests/moe_tier_test.c)
+  target_link_libraries(
+    metaflux_moe_tier_test
+    PRIVATE MetaFlux::TransportKvStore
+  )
+  metaflux_configure_target(metaflux_moe_tier_test C)
+  add_test(
+    NAME metaflux.transport.moe-tier.unit
+    COMMAND metaflux_moe_tier_test
+  )
+  set_tests_properties(
+    metaflux.transport.moe-tier.unit
+    PROPERTIES LABELS "transport;unit;nvme;check:transport-moe-tier" TIMEOUT 60
   )
 endif()

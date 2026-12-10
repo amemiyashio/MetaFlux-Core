@@ -1,0 +1,539 @@
+#define _GNU_SOURCE
+
+#include "metaflux/transports/moe_tier.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "metaflux/transports/blockio.h"
+#include "metaflux/transports/nvme_selfcheck.h"
+
+#define MF_MOE_ALIGN 4096U
+#define MF_MOE_IO_TIMEOUT_NS (5000ULL * 1000ULL * 1000ULL)
+
+typedef enum mf_moe_state_e {
+  MF_MOE_UNSTORED = 0,
+  MF_MOE_COLD = 1,
+  MF_MOE_PREFETCHING = 2,
+  MF_MOE_RESIDENT = 3
+} mf_moe_state_t;
+
+typedef struct mf_moe_meta_s {
+  uint64_t nvme_offset;
+  uint64_t last_touch;
+  uint32_t payload_bytes;
+  uint32_t crc32;
+  uint32_t hot_slot;
+  uint32_t pin_count;
+  uint32_t freq_score;
+  uint8_t state;
+  uint8_t reserved[3];
+} mf_moe_meta_t;
+
+struct mf_moe_tier {
+  pthread_mutex_t mu;
+  char tier_dir[PATH_MAX];
+  char cold_path[PATH_MAX];
+
+  mf_nvme_optimal_config_v1 config;
+  mf_blockio_t* cold_io;
+
+  uint32_t num_layers;
+  uint32_t num_experts_per_layer;
+  uint32_t total_experts;
+  uint32_t expert_bytes_aligned;
+  uint32_t hot_expert_slots;
+  uint8_t verify_crc32;
+
+  uint8_t* slab_base;
+  size_t slab_bytes;
+  uint64_t base_gpu_va;
+  uint8_t gpu_va_registered;
+
+  uint32_t* hot_slot_owner;
+  mf_moe_meta_t* experts;
+  uint64_t clock_tick;
+
+  uint32_t resident_experts;
+  uint32_t pinned_experts;
+  uint32_t stored_experts;
+  uint64_t hot_hits;
+  uint64_t cold_loads;
+  uint64_t evictions;
+  uint64_t bytes_dma_read;
+  uint64_t bytes_dma_written;
+};
+
+static uint32_t align_up_u32(uint32_t v, uint32_t a) {
+  return (v + a - 1U) & ~(a - 1U);
+}
+
+static uint32_t crc32_ieee(const void* data, size_t len) {
+  const uint8_t* p = (const uint8_t*)data;
+  uint32_t crc = 0xFFFFFFFFU;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= p[i];
+    for (int b = 0; b < 8; ++b) {
+      uint32_t mask = -(crc & 1U);
+      crc = (crc >> 1) ^ (0xEDB88320U & mask);
+    }
+  }
+  return ~crc;
+}
+
+static int ensure_dir_exists(const char* path) {
+  struct stat st;
+  if (stat(path, &st) == 0) {
+    return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+  }
+  if (mkdir(path, 0755) == 0) return 0;
+  return -errno;
+}
+
+static void* slot_host_ptr(const mf_moe_tier_t* t, uint32_t slot) {
+  return (void*)(t->slab_base + (size_t)slot * (size_t)t->expert_bytes_aligned);
+}
+
+static uint64_t slot_gpu_va(const mf_moe_tier_t* t, uint32_t slot) {
+  if (!t->gpu_va_registered) return 0ULL;
+  return t->base_gpu_va + (uint64_t)slot * (uint64_t)t->expert_bytes_aligned;
+}
+
+static int acquire_hot_slot_lfu_lru_locked(mf_moe_tier_t* t,
+                                           uint32_t* out_slot) {
+  for (uint32_t s = 0U; s < t->hot_expert_slots; ++s) {
+    if (t->hot_slot_owner[s] == UINT32_MAX) {
+      *out_slot = s;
+      return MF_KV_OK;
+    }
+  }
+
+  /* Frequency-biased LRU eviction (keeps Zipfian-hot experts resident). */
+  int best_slot = -1;
+  uint64_t best_key = UINT64_MAX;
+  for (uint32_t s = 0U; s < t->hot_expert_slots; ++s) {
+    uint32_t gidx = t->hot_slot_owner[s];
+    if (gidx == UINT32_MAX) continue;
+    const mf_moe_meta_t* m = &t->experts[gidx];
+    if (m->state != MF_MOE_RESIDENT || m->pin_count > 0U) continue;
+    uint64_t age = (t->clock_tick > m->last_touch)
+                       ? (t->clock_tick - m->last_touch)
+                       : 0ULL;
+    uint64_t score = (uint64_t)m->freq_score * 16ULL;
+    /* Lower score - age penalty => evict cold infrequent/old experts first. */
+    uint64_t key = (score > age) ? (score - age) : 0ULL;
+    if (best_slot < 0 || key < best_key ||
+        (key == best_key &&
+         m->last_touch < t->experts[t->hot_slot_owner[best_slot]].last_touch)) {
+      best_key = key;
+      best_slot = (int)s;
+    }
+  }
+  if (best_slot < 0) return MF_KV_ERR_QUOTA;
+
+  /* Weights are read-only -> zero NVMe writeback on eviction! */
+  uint32_t victim_gidx = t->hot_slot_owner[best_slot];
+  mf_moe_meta_t* vm = &t->experts[victim_gidx];
+  vm->hot_slot = UINT32_MAX;
+  vm->state = MF_MOE_COLD;
+  t->hot_slot_owner[best_slot] = UINT32_MAX;
+  if (t->resident_experts > 0U) t->resident_experts--;
+  t->evictions++;
+  *out_slot = (uint32_t)best_slot;
+  return MF_KV_OK;
+}
+
+void mf_moe_tier_opts_init_default(mf_moe_tier_opts_t* out_opts,
+                                   const char* tier_dir, uint32_t num_layers,
+                                   uint32_t num_experts_per_layer,
+                                   uint32_t expert_bytes) {
+  if (out_opts == NULL) return;
+  memset(out_opts, 0, sizeof(*out_opts));
+  out_opts->tier_dir = tier_dir;
+  out_opts->num_layers = num_layers;
+  out_opts->num_experts_per_layer = num_experts_per_layer;
+  out_opts->expert_bytes = expert_bytes;
+  out_opts->verify_crc32_on_load = 0U;
+  out_opts->quick_calibrate = 1U;
+}
+
+int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
+  if (opts == NULL || opts->tier_dir == NULL || opts->tier_dir[0] == '\0' ||
+      out_tier == NULL || opts->num_layers == 0U ||
+      opts->num_experts_per_layer == 0U || opts->expert_bytes == 0U) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  *out_tier = NULL;
+
+  uint64_t total_u64 =
+      (uint64_t)opts->num_layers * (uint64_t)opts->num_experts_per_layer;
+  if (total_u64 == 0ULL || total_u64 > 262144ULL) return MF_KV_ERR_INVALID_ARG;
+  if (ensure_dir_exists(opts->tier_dir) != 0) return MF_KV_ERR_IO;
+
+  mf_moe_tier_t* t = (mf_moe_tier_t*)calloc(1U, sizeof(*t));
+  if (t == NULL) return MF_KV_ERR_NOMEM;
+  pthread_mutex_init(&t->mu, NULL);
+  snprintf(t->tier_dir, sizeof(t->tier_dir), "%s", opts->tier_dir);
+  snprintf(t->cold_path, sizeof(t->cold_path), "%s/moe_experts.seg",
+           opts->tier_dir);
+
+  if (opts->explicit_config != NULL) {
+    t->config = *opts->explicit_config;
+  } else {
+    mf_nvme_resolve_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.probe.target_dir = opts->tier_dir;
+    ropts.probe.quick_mode = opts->quick_calibrate;
+    mf_nvme_policy_bounds_init_default(&ropts.bounds);
+    ropts.cache_dir = opts->cache_dir;
+    ropts.allow_auto_calibrate = opts->skip_calibration ? 0U : 1U;
+    ropts.save_cache = opts->skip_calibration ? 0U : 1U;
+    ropts.apply_env_overrides = 1U;
+    if (mf_nvme_resolve_runtime_config(&ropts, &t->config, NULL) != 0) {
+      pthread_mutex_destroy(&t->mu);
+      free(t);
+      return MF_KV_ERR_IO;
+    }
+  }
+
+  if (t->config.effective_tier_mode == MF_NVME_TIER_DISABLED ||
+      t->config.health_state == MF_NVME_HEALTH_UNAVAILABLE) {
+    pthread_mutex_destroy(&t->mu);
+    free(t);
+    return MF_KV_ERR_DISABLED;
+  }
+
+  t->num_layers = opts->num_layers;
+  t->num_experts_per_layer = opts->num_experts_per_layer;
+  t->total_experts = (uint32_t)total_u64;
+  t->expert_bytes_aligned = align_up_u32(opts->expert_bytes, MF_MOE_ALIGN);
+  t->verify_crc32 = opts->verify_crc32_on_load;
+
+  uint32_t slots = opts->hot_expert_slots;
+  if (slots == 0U) {
+    uint64_t budget = t->config.hot_pool_bytes;
+    uint64_t soft_cap = 128ULL * 1024ULL * 1024ULL;
+    if (budget == 0ULL || budget > soft_cap) budget = soft_cap;
+    slots = (uint32_t)(budget / (uint64_t)t->expert_bytes_aligned);
+    if (slots < 4U) slots = 4U;
+    if (slots > t->total_experts) slots = t->total_experts;
+  }
+  t->hot_expert_slots = slots;
+  t->slab_bytes = (size_t)slots * (size_t)t->expert_bytes_aligned;
+
+  void* slab = NULL;
+  if (posix_memalign(&slab, MF_MOE_ALIGN, t->slab_bytes) != 0 || slab == NULL) {
+    pthread_mutex_destroy(&t->mu);
+    free(t);
+    return MF_KV_ERR_NOMEM;
+  }
+  memset(slab, 0, t->slab_bytes);
+  t->slab_base = (uint8_t*)slab;
+
+  if (opts->gpu_register != NULL) {
+    uint64_t va = 0ULL;
+    if (opts->gpu_register(opts->gpu_register_ctx, t->slab_base, t->slab_bytes,
+                           &va) == 0 &&
+        va != 0ULL) {
+      t->base_gpu_va = va;
+      t->gpu_va_registered = 1U;
+    }
+  }
+
+  t->hot_slot_owner = (uint32_t*)malloc((size_t)slots * sizeof(uint32_t));
+  t->experts = (mf_moe_meta_t*)calloc(t->total_experts, sizeof(mf_moe_meta_t));
+  if (t->hot_slot_owner == NULL || t->experts == NULL) {
+    free(t->experts);
+    free(t->hot_slot_owner);
+    free(t->slab_base);
+    pthread_mutex_destroy(&t->mu);
+    free(t);
+    return MF_KV_ERR_NOMEM;
+  }
+  for (uint32_t s = 0U; s < slots; ++s) t->hot_slot_owner[s] = UINT32_MAX;
+  for (uint32_t i = 0U; i < t->total_experts; ++i) {
+    t->experts[i].hot_slot = UINT32_MAX;
+    t->experts[i].nvme_offset = (uint64_t)i * (uint64_t)t->expert_bytes_aligned;
+  }
+
+  if (mf_blockio_open(t->cold_path, 0ULL, &t->config, &t->cold_io) != 0 ||
+      t->cold_io == NULL) {
+    free(t->experts);
+    free(t->hot_slot_owner);
+    free(t->slab_base);
+    pthread_mutex_destroy(&t->mu);
+    free(t);
+    return MF_KV_ERR_IO;
+  }
+
+  *out_tier = t;
+  return MF_KV_OK;
+}
+
+void mf_moe_tier_close(mf_moe_tier_t* tier) {
+  if (tier == NULL) return;
+  pthread_mutex_lock(&tier->mu);
+  if (tier->cold_io != NULL) {
+    mf_blockio_close(tier->cold_io);
+    tier->cold_io = NULL;
+  }
+  free(tier->experts);
+  free(tier->hot_slot_owner);
+  free(tier->slab_base);
+  tier->experts = NULL;
+  tier->hot_slot_owner = NULL;
+  tier->slab_base = NULL;
+  pthread_mutex_unlock(&tier->mu);
+  pthread_mutex_destroy(&tier->mu);
+  free(tier);
+}
+
+int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
+                             uint32_t expert_id, const void* weight_data,
+                             uint32_t byte_len) {
+  if (tier == NULL || weight_data == NULL || layer_id >= tier->num_layers ||
+      expert_id >= tier->num_experts_per_layer ||
+      byte_len > tier->expert_bytes_aligned) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+
+  void* aligned_buf = NULL;
+  if (posix_memalign(&aligned_buf, MF_MOE_ALIGN, tier->expert_bytes_aligned) !=
+          0 ||
+      aligned_buf == NULL) {
+    return MF_KV_ERR_NOMEM;
+  }
+  memset(aligned_buf, 0, tier->expert_bytes_aligned);
+  memcpy(aligned_buf, weight_data, byte_len);
+  uint32_t crc = crc32_ieee(aligned_buf, byte_len);
+
+  pthread_mutex_lock(&tier->mu);
+  uint32_t gidx = layer_id * tier->num_experts_per_layer + expert_id;
+  mf_moe_meta_t* m = &tier->experts[gidx];
+
+  int wrc = mf_blockio_rw_sync(tier->cold_io, MF_KV_IO_WRITE, m->nvme_offset,
+                               aligned_buf, tier->expert_bytes_aligned,
+                               MF_MOE_IO_TIMEOUT_NS);
+  free(aligned_buf);
+  if (wrc != 0) {
+    pthread_mutex_unlock(&tier->mu);
+    return MF_KV_ERR_IO;
+  }
+
+  if (m->state == MF_MOE_UNSTORED) {
+    m->state = MF_MOE_COLD;
+    tier->stored_experts++;
+  }
+  m->payload_bytes = byte_len;
+  m->crc32 = crc;
+  tier->bytes_dma_written += tier->expert_bytes_aligned;
+
+  pthread_mutex_unlock(&tier->mu);
+  return MF_KV_OK;
+}
+
+int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,
+                               const uint32_t* expert_ids, uint32_t top_k,
+                               uint64_t deadline_ns,
+                               mf_moe_prefetch_handle_t* out_handle) {
+  if (tier == NULL || out_handle == NULL || layer_id >= tier->num_layers ||
+      (top_k > 0U && expert_ids == NULL) || top_k > MF_MOE_MAX_TOPK) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+
+  memset(out_handle, 0, sizeof(*out_handle));
+  out_handle->layer_id = layer_id;
+
+  pthread_mutex_lock(&tier->mu);
+  for (uint32_t i = 0U; i < top_k; ++i) {
+    uint32_t eid = expert_ids[i];
+    if (eid >= tier->num_experts_per_layer) {
+      pthread_mutex_unlock(&tier->mu);
+      return MF_KV_ERR_INVALID_ARG;
+    }
+    uint32_t gidx = layer_id * tier->num_experts_per_layer + eid;
+    mf_moe_meta_t* m = &tier->experts[gidx];
+    if (m->state == MF_MOE_UNSTORED) {
+      pthread_mutex_unlock(&tier->mu);
+      return MF_KV_ERR_NOT_FOUND;
+    }
+
+    out_handle->req_expert_ids[i] = eid;
+    out_handle->req_global_idx[i] = gidx;
+
+    if (m->state == MF_MOE_RESIDENT || m->state == MF_MOE_PREFETCHING) {
+      if (m->pin_count == 0U) tier->pinned_experts++;
+      m->pin_count++;
+      m->last_touch = ++tier->clock_tick;
+      if (m->freq_score < UINT32_MAX - 1U) m->freq_score++;
+      out_handle->req_slot_id[i] = m->hot_slot;
+      out_handle->req_was_hit[i] = (m->state == MF_MOE_RESIDENT) ? 1U : 0U;
+      if (m->state == MF_MOE_RESIDENT) tier->hot_hits++;
+      continue;
+    }
+
+    uint32_t hslot = UINT32_MAX;
+    int arc = acquire_hot_slot_lfu_lru_locked(tier, &hslot);
+    if (arc != MF_KV_OK) {
+      pthread_mutex_unlock(&tier->mu);
+      return arc;
+    }
+
+    m->hot_slot = hslot;
+    m->state = MF_MOE_PREFETCHING;
+    if (m->pin_count == 0U) tier->pinned_experts++;
+    m->pin_count++;
+    m->last_touch = ++tier->clock_tick;
+    if (m->freq_score < UINT32_MAX - 1U) m->freq_score++;
+    tier->hot_slot_owner[hslot] = gidx;
+
+    out_handle->req_slot_id[i] = hslot;
+    out_handle->req_was_hit[i] = 0U;
+
+    uint32_t io_i = out_handle->io_count++;
+    out_handle->io_global_idx[io_i] = gidx;
+    out_handle->io_reqs[io_i].file_offset = m->nvme_offset;
+    out_handle->io_reqs[io_i].buffer = slot_host_ptr(tier, hslot);
+    out_handle->io_reqs[io_i].byte_len = tier->expert_bytes_aligned;
+    out_handle->io_reqs[io_i].flags = 0U;
+    out_handle->io_reqs[io_i].user_tag = (uint64_t)gidx;
+  }
+
+  out_handle->req_count = top_k;
+  out_handle->io_count_indirect = out_handle->io_count;
+  out_handle->active = 1U;
+
+  if (out_handle->io_count > 0U) {
+    out_handle->batch.items = out_handle->io_reqs;
+    out_handle->batch.count_ptr = &out_handle->io_count_indirect;
+    out_handle->batch.capacity = out_handle->io_count;
+    out_handle->batch.op = MF_KV_IO_READ;
+    out_handle->batch.results = out_handle->io_statuses;
+    out_handle->batch.deadline_ns = deadline_ns;
+
+    if (mf_blockio_submit(tier->cold_io, &out_handle->batch) != 0) {
+      out_handle->active = 0U;
+      pthread_mutex_unlock(&tier->mu);
+      return MF_KV_ERR_IO;
+    }
+  }
+
+  pthread_mutex_unlock(&tier->mu);
+  return MF_KV_OK;
+}
+
+int mf_moe_tier_finish_prefetch(mf_moe_tier_t* tier,
+                                mf_moe_prefetch_handle_t* handle,
+                                mf_moe_expert_view_t* out_views) {
+  if (tier == NULL || handle == NULL || !handle->active) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+
+  int io_err = MF_KV_OK;
+  if (handle->io_count > 0U) {
+    if (mf_blockio_finish(tier->cold_io, &handle->batch) != 0) {
+      io_err = MF_KV_ERR_IO;
+    }
+  }
+
+  pthread_mutex_lock(&tier->mu);
+  for (uint32_t k = 0U; k < handle->io_count; ++k) {
+    uint32_t gidx = handle->io_global_idx[k];
+    mf_moe_meta_t* m = &tier->experts[gidx];
+    if (handle->io_statuses[k].code == MF_KV_IO_SUCCESS &&
+        handle->io_statuses[k].bytes_transferred == tier->expert_bytes_aligned) {
+      if (tier->verify_crc32) {
+        uint32_t actual =
+            crc32_ieee(slot_host_ptr(tier, m->hot_slot), m->payload_bytes);
+        if (actual != m->crc32) io_err = MF_KV_ERR_CORRUPT;
+      }
+      m->state = MF_MOE_RESIDENT;
+      tier->resident_experts++;
+      tier->cold_loads++;
+      tier->bytes_dma_read += tier->expert_bytes_aligned;
+    } else {
+      io_err = MF_KV_ERR_IO;
+      if (m->hot_slot != UINT32_MAX) {
+        tier->hot_slot_owner[m->hot_slot] = UINT32_MAX;
+        m->hot_slot = UINT32_MAX;
+      }
+      m->state = MF_MOE_COLD;
+    }
+  }
+
+  if (out_views != NULL && io_err == MF_KV_OK) {
+    for (uint32_t i = 0U; i < handle->req_count; ++i) {
+      uint32_t gidx = handle->req_global_idx[i];
+      uint32_t hslot = handle->req_slot_id[i];
+      out_views[i].host_ptr = slot_host_ptr(tier, hslot);
+      out_views[i].gpu_va = slot_gpu_va(tier, hslot);
+      out_views[i].hot_slot_id = hslot;
+      out_views[i].layer_id = handle->layer_id;
+      out_views[i].expert_id = handle->req_expert_ids[i];
+      out_views[i].byte_len = tier->experts[gidx].payload_bytes;
+      out_views[i].was_hot_hit = handle->req_was_hit[i];
+    }
+  }
+
+  handle->active = 0U;
+  pthread_mutex_unlock(&tier->mu);
+  return io_err;
+}
+
+int mf_moe_tier_unpin_experts(mf_moe_tier_t* tier, uint32_t layer_id,
+                              const uint32_t* expert_ids, uint32_t top_k) {
+  if (tier == NULL || layer_id >= tier->num_layers ||
+      (top_k > 0U && expert_ids == NULL)) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  pthread_mutex_lock(&tier->mu);
+  for (uint32_t i = 0U; i < top_k; ++i) {
+    if (expert_ids[i] >= tier->num_experts_per_layer) continue;
+    uint32_t gidx = layer_id * tier->num_experts_per_layer + expert_ids[i];
+    mf_moe_meta_t* m = &tier->experts[gidx];
+    if (m->pin_count > 0U) {
+      m->pin_count--;
+      if (m->pin_count == 0U && tier->pinned_experts > 0U) {
+        tier->pinned_experts--;
+      }
+    }
+  }
+  pthread_mutex_unlock(&tier->mu);
+  return MF_KV_OK;
+}
+
+void mf_moe_tier_get_stats(const mf_moe_tier_t* tier,
+                           mf_moe_tier_stats_t* out_stats) {
+  if (tier == NULL || out_stats == NULL) return;
+  mf_moe_tier_t* mut = (mf_moe_tier_t*)tier;
+  pthread_mutex_lock(&mut->mu);
+  memset(out_stats, 0, sizeof(*out_stats));
+  out_stats->num_layers = mut->num_layers;
+  out_stats->num_experts_per_layer = mut->num_experts_per_layer;
+  out_stats->expert_bytes_aligned = mut->expert_bytes_aligned;
+  out_stats->hot_expert_slots = mut->hot_expert_slots;
+  out_stats->resident_experts = mut->resident_experts;
+  out_stats->pinned_experts = mut->pinned_experts;
+  out_stats->stored_experts = mut->stored_experts;
+  out_stats->namespace_id = MF_KV_NS_MOE_EXPERT;
+  out_stats->hot_slab_bytes = (uint64_t)mut->slab_bytes;
+  out_stats->base_gpu_va = mut->base_gpu_va;
+  out_stats->hot_hits = mut->hot_hits;
+  out_stats->cold_loads = mut->cold_loads;
+  out_stats->evictions = mut->evictions;
+  out_stats->bytes_dma_read = mut->bytes_dma_read;
+  out_stats->bytes_dma_written = mut->bytes_dma_written;
+  out_stats->gpu_va_registered = mut->gpu_va_registered;
+
+  mf_blockio_stats_v1 bst;
+  mf_blockio_get_stats(mut->cold_io, &bst);
+  out_stats->using_io_uring = (uint8_t)bst.using_io_uring;
+  out_stats->using_o_direct = (uint8_t)bst.using_o_direct;
+  pthread_mutex_unlock(&mut->mu);
+}

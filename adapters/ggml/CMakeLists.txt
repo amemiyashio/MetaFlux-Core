@@ -404,6 +404,22 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     set_tests_properties(metaflux.vulkan-uni.kv-nvme-dma
       PROPERTIES LABELS "vulkan;vulkan-uni;nvme;integration;check:vulkan-kv-nvme-dma"
                  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
+
+    add_executable(metaflux_vulkan_sparse_moe_e2e_test tests/test_vulkan_sparse_moe_e2e.c)
+    target_compile_features(metaflux_vulkan_sparse_moe_e2e_test PRIVATE c_std_17)
+    target_link_libraries(metaflux_vulkan_sparse_moe_e2e_test PRIVATE
+      MetaFlux::ComputeVulkanUniDirect
+      MetaFlux::TransportKvStore
+      MetaFlux::TransportBlockIo
+      m
+      dl
+    )
+    set_target_properties(metaflux_vulkan_sparse_moe_e2e_test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME metaflux.vulkan-uni.kv-sparse-moe-e2e
+      COMMAND metaflux_vulkan_sparse_moe_e2e_test)
+    set_tests_properties(metaflux.vulkan-uni.kv-sparse-moe-e2e
+      PROPERTIES LABELS "vulkan;vulkan-uni;nvme;moe;integration;check:vulkan-kv-sparse-moe-e2e"
+                 RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 120)
     set_tests_properties(metaflux.vulkan-uni.ggml-w4
       PROPERTIES ENVIRONMENT "MF_METAFLUX_W4_WMMA16=0")
     if(NOT TARGET metaflux_kl_self_consistency)

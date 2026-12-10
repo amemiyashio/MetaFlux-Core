@@ -1,0 +1,419 @@
+#define _GNU_SOURCE
+
+#include "metaflux/transports/kv_sparse_router.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MF_SPARSE_DEFAULT_MAX_PAGES 65536U
+
+typedef struct mf_landmark_entry_s {
+  mf_vkv_page_id_t id;
+  uint32_t token_count;
+  uint8_t occupied;
+  uint8_t reserved[3];
+} mf_landmark_entry_t;
+
+struct mf_kv_sparse_router {
+  uint32_t summary_dim;
+  uint32_t tokens_per_page;
+  uint32_t sink_pages;
+  uint32_t recent_pages;
+  uint32_t min_sparse_ctx_tokens;
+  uint32_t max_pages;
+  uint32_t indexed_pages;
+
+  mf_landmark_entry_t* entries;
+  float* landmarks; /* [max_pages * summary_dim] contiguous for cache locality */
+
+  uint64_t select_calls;
+  uint64_t sparse_calls;
+  uint64_t dense_bypass_calls;
+  uint64_t total_pages_evaluated;
+  uint64_t total_pages_selected;
+};
+
+static int page_id_eq(mf_vkv_page_id_t a, mf_vkv_page_id_t b) {
+  return a.seq_id == b.seq_id && a.layer_id == b.layer_id &&
+         a.chunk_idx == b.chunk_idx;
+}
+
+static uint32_t page_hash(mf_vkv_page_id_t id) {
+  uint64_t h = id.seq_id ^ ((uint64_t)id.layer_id << 32) ^
+               ((uint64_t)id.chunk_idx * 0x9E3779B97F4A7C15ULL);
+  h ^= h >> 30;
+  h *= 0xBF58476D1CE4E5B9ULL;
+  return (uint32_t)(h ^ (h >> 27));
+}
+
+static float dot_f32(const float* a, const float* b, uint32_t n) {
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  uint32_t i = 0U;
+  for (; i + 4U <= n; i += 4U) {
+    acc0 += a[i] * b[i];
+    acc1 += a[i + 1U] * b[i + 1U];
+    acc2 += a[i + 2U] * b[i + 2U];
+    acc3 += a[i + 3U] * b[i + 3U];
+  }
+  float sum = (acc0 + acc1) + (acc2 + acc3);
+  for (; i < n; ++i) {
+    sum += a[i] * b[i];
+  }
+  return sum;
+}
+
+void mf_kv_sparse_router_opts_init_default(mf_kv_sparse_router_opts_t* out_opts,
+                                           uint32_t summary_dim,
+                                           uint32_t tokens_per_page) {
+  if (out_opts == NULL) return;
+  memset(out_opts, 0, sizeof(*out_opts));
+  out_opts->summary_dim = (summary_dim > 0U) ? summary_dim : 64U;
+  out_opts->tokens_per_page = (tokens_per_page > 0U) ? tokens_per_page : 64U;
+  out_opts->sink_pages = 1U;
+  out_opts->recent_pages = 2U;
+  out_opts->min_sparse_ctx_tokens = 0U; /* inherit from optimal_config */
+  out_opts->max_indexed_pages = MF_SPARSE_DEFAULT_MAX_PAGES;
+}
+
+int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
+                               const mf_kv_pager_t* pager,
+                               mf_kv_sparse_router_t** out_router) {
+  if (opts == NULL || out_router == NULL || opts->summary_dim == 0U ||
+      opts->summary_dim > 4096U) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  *out_router = NULL;
+
+  mf_kv_sparse_router_t* r = (mf_kv_sparse_router_t*)calloc(1U, sizeof(*r));
+  if (r == NULL) return MF_KV_ERR_NOMEM;
+
+  r->summary_dim = opts->summary_dim;
+  r->tokens_per_page = (opts->tokens_per_page > 0U) ? opts->tokens_per_page : 64U;
+  r->sink_pages = opts->sink_pages;
+  r->recent_pages = opts->recent_pages;
+  r->max_pages = (opts->max_indexed_pages > 0U) ? opts->max_indexed_pages
+                                                : MF_SPARSE_DEFAULT_MAX_PAGES;
+
+  if (opts->min_sparse_ctx_tokens > 0U) {
+    r->min_sparse_ctx_tokens = opts->min_sparse_ctx_tokens;
+  } else if (pager != NULL) {
+    const mf_nvme_optimal_config_v1* cfg = mf_kv_pager_get_config(pager);
+    r->min_sparse_ctx_tokens =
+        (cfg != NULL && cfg->min_sparse_ctx_tokens > 0U)
+            ? cfg->min_sparse_ctx_tokens
+            : 8192U;
+  } else {
+    r->min_sparse_ctx_tokens = 8192U;
+  }
+
+  r->entries =
+      (mf_landmark_entry_t*)calloc(r->max_pages, sizeof(mf_landmark_entry_t));
+  r->landmarks =
+      (float*)calloc((size_t)r->max_pages * (size_t)r->summary_dim, sizeof(float));
+  if (r->entries == NULL || r->landmarks == NULL) {
+    free(r->landmarks);
+    free(r->entries);
+    free(r);
+    return MF_KV_ERR_NOMEM;
+  }
+
+  *out_router = r;
+  return MF_KV_OK;
+}
+
+void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router) {
+  if (router == NULL) return;
+  free(router->landmarks);
+  free(router->entries);
+  free(router);
+}
+
+int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
+                                      mf_vkv_page_id_t page_id,
+                                      const float* landmark_vec,
+                                      uint32_t token_count) {
+  if (router == NULL || landmark_vec == NULL) return MF_KV_ERR_INVALID_ARG;
+
+  uint32_t start = page_hash(page_id) % router->max_pages;
+  int first_free = -1;
+  for (uint32_t step = 0U; step < router->max_pages; ++step) {
+    uint32_t idx = (start + step) % router->max_pages;
+    if (router->entries[idx].occupied) {
+      if (page_id_eq(router->entries[idx].id, page_id)) {
+        router->entries[idx].token_count =
+            (token_count > 0U) ? token_count : router->tokens_per_page;
+        memcpy(router->landmarks + (size_t)idx * (size_t)router->summary_dim,
+               landmark_vec, (size_t)router->summary_dim * sizeof(float));
+        return MF_KV_OK;
+      }
+    } else if (first_free < 0) {
+      first_free = (int)idx;
+      break;
+    }
+  }
+  if (first_free < 0) return MF_KV_ERR_QUOTA;
+
+  uint32_t slot = (uint32_t)first_free;
+  router->entries[slot].id = page_id;
+  router->entries[slot].token_count =
+      (token_count > 0U) ? token_count : router->tokens_per_page;
+  router->entries[slot].occupied = 1U;
+  memcpy(router->landmarks + (size_t)slot * (size_t)router->summary_dim,
+         landmark_vec, (size_t)router->summary_dim * sizeof(float));
+  router->indexed_pages++;
+  return MF_KV_OK;
+}
+
+uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
+                                           uint64_t seq_id) {
+  if (router == NULL) return 0U;
+  uint32_t freed = 0U;
+  for (uint32_t i = 0U; i < router->max_pages; ++i) {
+    if (router->entries[i].occupied && router->entries[i].id.seq_id == seq_id) {
+      memset(&router->entries[i], 0, sizeof(router->entries[i]));
+      if (router->indexed_pages > 0U) router->indexed_pages--;
+      freed++;
+    }
+  }
+  return freed;
+}
+
+typedef struct mf_cand_s {
+  mf_vkv_page_id_t id;
+  float score;
+} mf_cand_t;
+
+static int cmp_cand_score_desc(const void* a, const void* b) {
+  const mf_cand_t* ca = (const mf_cand_t*)a;
+  const mf_cand_t* cb = (const mf_cand_t*)b;
+  if (ca->score > cb->score) return -1;
+  if (ca->score < cb->score) return 1;
+  return (ca->id.chunk_idx < cb->id.chunk_idx) ? -1 : 1;
+}
+
+static int cmp_cand_chunk_asc(const void* a, const void* b) {
+  const mf_cand_t* ca = (const mf_cand_t*)a;
+  const mf_cand_t* cb = (const mf_cand_t*)b;
+  if (ca->id.chunk_idx < cb->id.chunk_idx) return -1;
+  if (ca->id.chunk_idx > cb->id.chunk_idx) return 1;
+  return 0;
+}
+
+int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
+                               uint32_t layer_id, const float* query_vec,
+                               uint32_t top_k_cold,
+                               mf_kv_sparse_selection_t* out_sel) {
+  if (router == NULL || query_vec == NULL || out_sel == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  memset(out_sel, 0, sizeof(*out_sel));
+
+  /* Collect all indexed chunks for (seq_id, layer_id). */
+  uint32_t match_count = 0U;
+  uint32_t max_chunk_idx = 0U;
+  uint32_t total_tokens = 0U;
+  for (uint32_t i = 0U; i < router->max_pages; ++i) {
+    const mf_landmark_entry_t* e = &router->entries[i];
+    if (!e->occupied || e->id.seq_id != seq_id || e->id.layer_id != layer_id) {
+      continue;
+    }
+    match_count++;
+    total_tokens += e->token_count;
+    if (e->id.chunk_idx > max_chunk_idx) max_chunk_idx = e->id.chunk_idx;
+  }
+
+  router->select_calls++;
+  out_sel->evaluated_pages = match_count;
+  out_sel->total_ctx_tokens = total_tokens;
+  router->total_pages_evaluated += match_count;
+  if (match_count == 0U) return MF_KV_OK;
+
+  mf_cand_t* all = (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
+  if (all == NULL) return MF_KV_ERR_NOMEM;
+
+  uint32_t pos = 0U;
+  for (uint32_t i = 0U; i < router->max_pages; ++i) {
+    const mf_landmark_entry_t* e = &router->entries[i];
+    if (!e->occupied || e->id.seq_id != seq_id || e->id.layer_id != layer_id) {
+      continue;
+    }
+    all[pos].id = e->id;
+    all[pos].score = dot_f32(
+        query_vec, router->landmarks + (size_t)i * (size_t)router->summary_dim,
+        router->summary_dim);
+    pos++;
+  }
+
+  /* Dense bypass if context is shorter than min_sparse_ctx_tokens AND fits in
+   * one prefetch batch. */
+  if (total_tokens < router->min_sparse_ctx_tokens &&
+      match_count <= MF_SPARSE_MAX_SELECTED) {
+    qsort(all, match_count, sizeof(mf_cand_t), cmp_cand_chunk_asc);
+    for (uint32_t i = 0U; i < match_count; ++i) {
+      out_sel->pages[i] = all[i].id;
+      out_sel->scores[i] = all[i].score;
+    }
+    out_sel->count = match_count;
+    out_sel->dense_bypass = 1U;
+    router->dense_bypass_calls++;
+    router->total_pages_selected += match_count;
+    free(all);
+    return MF_KV_OK;
+  }
+
+  /* Sparse selection: mandatory sinks + mandatory recent window + Top-K middle. */
+  uint32_t sink_end = router->sink_pages;
+  uint32_t recent_start = (max_chunk_idx + 1U > router->recent_pages)
+                              ? (max_chunk_idx + 1U - router->recent_pages)
+                              : 0U;
+
+  mf_cand_t* mandatory =
+      (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
+  mf_cand_t* middle =
+      (mf_cand_t*)malloc((size_t)match_count * sizeof(mf_cand_t));
+  if (mandatory == NULL || middle == NULL) {
+    free(middle);
+    free(mandatory);
+    free(all);
+    return MF_KV_ERR_NOMEM;
+  }
+
+  uint32_t n_mand = 0U;
+  uint32_t n_mid = 0U;
+  for (uint32_t i = 0U; i < match_count; ++i) {
+    uint32_t cidx = all[i].id.chunk_idx;
+    if (cidx < sink_end || cidx >= recent_start) {
+      mandatory[n_mand++] = all[i];
+    } else {
+      middle[n_mid++] = all[i];
+    }
+  }
+
+  qsort(mandatory, n_mand, sizeof(mf_cand_t), cmp_cand_chunk_asc);
+  qsort(middle, n_mid, sizeof(mf_cand_t), cmp_cand_score_desc);
+
+  uint32_t out_n = 0U;
+  for (uint32_t i = 0U; i < n_mand && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+    out_sel->pages[out_n] = mandatory[i].id;
+    out_sel->scores[out_n] = mandatory[i].score;
+    out_n++;
+  }
+  uint32_t take_mid = top_k_cold;
+  if (take_mid > n_mid) take_mid = n_mid;
+  for (uint32_t i = 0U; i < take_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+    out_sel->pages[out_n] = middle[i].id;
+    out_sel->scores[out_n] = middle[i].score;
+    out_n++;
+  }
+
+  /* Sort final selection by chunk_idx ascending so KV token order stays causal. */
+  mf_cand_t final_buf[MF_SPARSE_MAX_SELECTED];
+  for (uint32_t i = 0U; i < out_n; ++i) {
+    final_buf[i].id = out_sel->pages[i];
+    final_buf[i].score = out_sel->scores[i];
+  }
+  qsort(final_buf, out_n, sizeof(mf_cand_t), cmp_cand_chunk_asc);
+  for (uint32_t i = 0U; i < out_n; ++i) {
+    out_sel->pages[i] = final_buf[i].id;
+    out_sel->scores[i] = final_buf[i].score;
+  }
+
+  out_sel->count = out_n;
+  out_sel->dense_bypass = 0U;
+  router->sparse_calls++;
+  router->total_pages_selected += out_n;
+
+  free(middle);
+  free(mandatory);
+  free(all);
+  return MF_KV_OK;
+}
+
+void mf_kv_sparse_router_get_stats(const mf_kv_sparse_router_t* router,
+                                   mf_kv_sparse_router_stats_t* out_stats) {
+  if (router == NULL || out_stats == NULL) return;
+  memset(out_stats, 0, sizeof(*out_stats));
+  out_stats->indexed_pages = router->indexed_pages;
+  out_stats->summary_dim = router->summary_dim;
+  out_stats->min_sparse_ctx_tokens = router->min_sparse_ctx_tokens;
+  out_stats->select_calls = router->select_calls;
+  out_stats->sparse_calls = router->sparse_calls;
+  out_stats->dense_bypass_calls = router->dense_bypass_calls;
+  out_stats->total_pages_evaluated = router->total_pages_evaluated;
+  out_stats->total_pages_selected = router->total_pages_selected;
+}
+
+void mf_kv_sparse_pipeline_init(mf_kv_sparse_pipeline_t* pipe,
+                                mf_kv_pager_t* pager,
+                                mf_kv_sparse_router_t* router) {
+  if (pipe == NULL) return;
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->pager = pager;
+  pipe->router = router;
+}
+
+int mf_kv_sparse_pipeline_prime(mf_kv_sparse_pipeline_t* pipe, uint64_t seq_id,
+                                uint32_t layer_id, const float* query_vec,
+                                uint32_t top_k_cold, uint64_t deadline_ns) {
+  if (pipe == NULL || pipe->pager == NULL || pipe->router == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  uint32_t b = 0U;
+  pipe->cur_buf = b;
+  int src = mf_kv_sparse_router_select(pipe->router, seq_id, layer_id, query_vec,
+                                       top_k_cold, &pipe->selections[b]);
+  if (src != MF_KV_OK) return src;
+  int prc = mf_kv_pager_begin_prefetch(pipe->pager, pipe->selections[b].pages,
+                                       pipe->selections[b].count, deadline_ns,
+                                       &pipe->handles[b]);
+  if (prc != MF_KV_OK) return prc;
+  pipe->slot_active[b] = 1U;
+  return MF_KV_OK;
+}
+
+int mf_kv_sparse_pipeline_step(mf_kv_sparse_pipeline_t* pipe, uint64_t seq_id,
+                               int has_next, uint32_t next_layer_id,
+                               const float* next_query_vec, uint32_t top_k_cold,
+                               uint64_t deadline_ns,
+                               mf_vkv_slot_view_t* out_cur_slots,
+                               uint32_t* out_cur_count,
+                               mf_kv_sparse_selection_t* out_cur_sel) {
+  if (pipe == NULL || !pipe->slot_active[pipe->cur_buf]) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  uint32_t b = pipe->cur_buf;
+  int frc = mf_kv_pager_finish_prefetch(pipe->pager, &pipe->handles[b],
+                                        out_cur_slots);
+  pipe->slot_active[b] = 0U;
+  if (frc != MF_KV_OK) return frc;
+
+  if (out_cur_count != NULL) *out_cur_count = pipe->selections[b].count;
+  if (out_cur_sel != NULL) *out_cur_sel = pipe->selections[b];
+
+  if (has_next) {
+    uint32_t nb = b ^ 1U;
+    int src = mf_kv_sparse_router_select(pipe->router, seq_id, next_layer_id,
+                                         next_query_vec, top_k_cold,
+                                         &pipe->selections[nb]);
+    if (src != MF_KV_OK) return src;
+    int prc = mf_kv_pager_begin_prefetch(
+        pipe->pager, pipe->selections[nb].pages, pipe->selections[nb].count,
+        deadline_ns, &pipe->handles[nb]);
+    if (prc != MF_KV_OK) return prc;
+    pipe->slot_active[nb] = 1U;
+    pipe->cur_buf = nb;
+    pipe->overlap_launches++;
+  }
+  return MF_KV_OK;
+}
+
+int mf_kv_sparse_pipeline_release(mf_kv_sparse_pipeline_t* pipe,
+                                  const mf_kv_sparse_selection_t* finished_sel) {
+  if (pipe == NULL || pipe->pager == NULL || finished_sel == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  return mf_kv_pager_unpin_batch(pipe->pager, finished_sel->pages,
+                                 finished_sel->count);
+}

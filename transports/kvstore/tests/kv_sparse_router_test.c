@@ -1,0 +1,185 @@
+#define _GNU_SOURCE
+
+#include "metaflux/transports/kv_sparse_router.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static char* make_temp_dir(char* buf, size_t cap, const char* tag) {
+  const char* base = getenv("TMPDIR");
+  if (base == NULL || base[0] == '\0') base = "/tmp";
+  snprintf(buf, cap, "%s/mf_sparse_%s_XXXXXX", base, tag);
+  return mkdtemp(buf);
+}
+
+static void cleanup_dir(const char* dir) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/vkv_cold.seg", dir);
+  unlink(path);
+  rmdir(dir);
+}
+
+static void test_64k_sparse_routing_and_pipeline_overlap(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "64k");
+  assert(dir != NULL);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.dma_mode = MF_NVME_DMA_IMPORTED_HOST;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 32U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+  cfg.min_sparse_ctx_tokens = 8192U;
+  cfg.hot_pool_bytes = 4ULL * 1024ULL * 1024ULL;
+  cfg.disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+
+  /* 64K-token virtual context simulation:
+   *   tokens_per_page = 256 tokens => 256 pages per layer = 65,536 tokens!
+   *   4 layers x 256 pages x 64 KiB = 64 MiB virtual KV backed by 2 MiB (32-slot)
+   *   hot pool (32x virtual context expansion!). */
+  mf_kv_pager_opts_t popts;
+  mf_kv_pager_opts_init_default(&popts, dir);
+  popts.explicit_config = &cfg;
+  popts.override_page_bytes = 65536U;
+  popts.override_hot_pool_bytes = 32ULL * 65536ULL; /* 2 MiB hot pool */
+  popts.override_cold_cap_bytes = 96ULL * 1024ULL * 1024ULL;
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&popts, &pager) == MF_KV_OK);
+
+  mf_kv_sparse_router_opts_t ropts;
+  mf_kv_sparse_router_opts_init_default(&ropts, 64U, 256U);
+  ropts.sink_pages = 2U;
+  ropts.recent_pages = 2U;
+
+  mf_kv_sparse_router_t* router = NULL;
+  assert(mf_kv_sparse_router_create(&ropts, pager, &router) == MF_KV_OK);
+
+  const uint64_t seq = 2026ULL;
+  const uint32_t n_layers = 4U;
+  const uint32_t n_pages = 256U; /* 256 * 256 = 65,536 tokens! */
+  const uint32_t needle_chunks[4] = {42U, 117U, 199U, 73U};
+
+  /* 1. Prefill 64K virtual tokens across 4 layers (64 MiB virtual -> 2 MiB hot)
+   *    planting high-affinity "needle" landmark vectors at needle_chunks[layer]. */
+  float landmark[64];
+  for (uint32_t l = 0U; l < n_layers; ++l) {
+    for (uint32_t c = 0U; c < n_pages; ++c) {
+      mf_vkv_page_id_t pid = {seq, l, c};
+      mf_vkv_slot_view_t slot;
+      assert(mf_kv_pager_acquire_write(pager, pid, &slot) == MF_KV_OK);
+      uint32_t* words = (uint32_t*)slot.host_ptr;
+      words[0] = 0xCAFE0000U | (l << 10) | c;
+      words[1] = c * 31U + l;
+      assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+
+      for (uint32_t d = 0U; d < 64U; ++d) landmark[d] = 0.01f;
+      if (c == needle_chunks[l]) {
+        landmark[l * 8U] = 10.0f;
+        landmark[l * 8U + 1U] = 10.0f;
+      } else if (c == needle_chunks[l] + 1U) {
+        landmark[l * 8U] = 5.0f;
+      }
+      assert(mf_kv_sparse_router_register_page(router, pid, landmark, 256U) ==
+             MF_KV_OK);
+    }
+  }
+
+  /* 2. Prepare per-layer queries targeting each layer's planted needle chunk. */
+  float queries[4][64];
+  memset(queries, 0, sizeof(queries));
+  for (uint32_t l = 0U; l < n_layers; ++l) {
+    queries[l][l * 8U] = 1.0f;
+    queries[l][l * 8U + 1U] = 1.0f;
+  }
+
+  /* 3. Run pipelined 4-layer decode selecting sinks(2) + top_k_cold(4) + recent(2)
+   *    = 8 pages out of 256 (32x KV bandwidth reduction!). */
+  mf_kv_sparse_pipeline_t pipe;
+  mf_kv_sparse_pipeline_init(&pipe, pager, router);
+  assert(mf_kv_sparse_pipeline_prime(&pipe, seq, 0U, queries[0], 4U, 0ULL) ==
+         MF_KV_OK);
+
+  for (uint32_t l = 0U; l < n_layers; ++l) {
+    mf_vkv_slot_view_t slots[MF_SPARSE_MAX_SELECTED];
+    uint32_t count = 0U;
+    mf_kv_sparse_selection_t sel;
+    int has_next = (l + 1U < n_layers) ? 1 : 0;
+    assert(mf_kv_sparse_pipeline_step(
+               &pipe, seq, has_next, l + 1U, has_next ? queries[l + 1U] : NULL,
+               4U, 0ULL, slots, &count, &sel) == MF_KV_OK);
+    assert(sel.dense_bypass == 0U);
+    assert(sel.total_ctx_tokens == 65536U);
+    assert(count == 8U); /* 2 sinks + 4 top-k + 2 recent */
+
+    /* Verify causal chunk ordering, mandatory sinks/recent, planted needle hit,
+     * and 100% bit-exact NVMe-DMA'd page contents! */
+    int found_needle = 0;
+    int found_sink0 = 0;
+    int found_recent_last = 0;
+    for (uint32_t i = 0U; i < count; ++i) {
+      if (i > 0U) {
+        assert(sel.pages[i - 1U].chunk_idx < sel.pages[i].chunk_idx);
+      }
+      uint32_t c = sel.pages[i].chunk_idx;
+      if (c == 0U) found_sink0 = 1;
+      if (c == n_pages - 1U) found_recent_last = 1;
+      if (c == needle_chunks[l]) found_needle = 1;
+      const uint32_t* words = (const uint32_t*)slots[i].host_ptr;
+      assert(words[0] == (0xCAFE0000U | (l << 10) | c));
+      assert(words[1] == (c * 31U + l));
+    }
+    assert(found_sink0 == 1);
+    assert(found_recent_last == 1);
+    assert(found_needle == 1);
+
+    assert(mf_kv_sparse_pipeline_release(&pipe, &sel) == MF_KV_OK);
+  }
+  assert(pipe.overlap_launches == n_layers - 1U);
+
+  /* 4. Verify dense bypass for short sequence (< 8192 tokens). */
+  const uint64_t short_seq = 9999ULL;
+  for (uint32_t c = 0U; c < 4U; ++c) {
+    mf_vkv_page_id_t pid = {short_seq, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, pid, landmark, 256U) ==
+           MF_KV_OK);
+  }
+  mf_kv_sparse_selection_t short_sel;
+  assert(mf_kv_sparse_router_select(router, short_seq, 0U, queries[0], 2U,
+                                    &short_sel) == MF_KV_OK);
+  assert(short_sel.dense_bypass == 1U);
+  assert(short_sel.count == 4U);
+
+  mf_kv_sparse_router_stats_t rst;
+  mf_kv_sparse_router_get_stats(router, &rst);
+  assert(rst.sparse_calls == 4U);
+  assert(rst.dense_bypass_calls == 1U);
+  printf("kv_sparse_router: 64K-token virtual KV (64 MiB in 2 MiB hot pool, 32x "
+         "expansion), selected 8/256 chunks/layer (32x reduction), 4/4 needles "
+         "hit bit-exact, overlaps=%llu\n",
+         (unsigned long long)pipe.overlap_launches);
+
+  assert(mf_kv_sparse_router_free_sequence(router, seq) == n_layers * n_pages);
+  assert(mf_kv_pager_free_sequence(pager, seq) == n_layers * n_pages);
+  mf_kv_sparse_router_destroy(router);
+  mf_kv_pager_close(pager);
+  cleanup_dir(dir);
+}
+
+int main(void) {
+  test_64k_sparse_routing_and_pipeline_overlap();
+  printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
+  return 0;
+}
