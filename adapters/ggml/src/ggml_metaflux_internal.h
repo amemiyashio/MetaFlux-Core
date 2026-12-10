@@ -66,6 +66,19 @@ typedef struct mf_ggml_kvtier_sparse_stats_v1 {
     uint64_t compact_v_gpu_va;
 } mf_ggml_kvtier_sparse_stats_v1;
 
+typedef struct mf_ggml_kvtier_moe_stats_v1 {
+    uint32_t struct_size;
+    uint32_t moe_exec_enabled;
+    uint32_t hot_expert_slots;
+    uint32_t stored_experts;
+    uint64_t moe_exec_dispatches;
+    uint64_t hot_hits;
+    uint64_t cold_loads;
+    uint64_t evictions;
+    uint64_t bytes_dma_read;
+    uint64_t base_gpu_va;
+} mf_ggml_kvtier_moe_stats_v1;
+
 /* Device/bridge lifecycle (ggml_metaflux_backend.c) */
 bool metaflux_bridge_up(void);
 
@@ -80,8 +93,10 @@ void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node);
 void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node);
 void metaflux_ggml_kvtier_telemetry(mf_ggml_kvtier_telemetry_v1 * out);
 void metaflux_ggml_kvtier_sparse_stats(mf_ggml_kvtier_sparse_stats_v1 * out);
+void metaflux_ggml_kvtier_moe_stats(mf_ggml_kvtier_moe_stats_v1 * out);
 bool metaflux_kvtier_sparse_exec_enabled(void);
 bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va);
+bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node);
 
 /* Host-visible KFD buffer type & parallel/async transfers (ggml_metaflux_buffer.c) */
 ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);

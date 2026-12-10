@@ -1190,7 +1190,8 @@ vk_dispatch_retry:
             }
             case GGML_OP_MUL_MAT_ID:
                 metaflux_kvtier_observe_moe(node);
-                dispatched = mf_ops_dispatch_versioned(node, 0);
+                dispatched = metaflux_kvtier_try_moe_mul_mat_id(node) ||
+                             mf_ops_dispatch_versioned(node, 0);
                 break;
             default:
                 dispatched = mf_ops_dispatch_versioned(node, 0);

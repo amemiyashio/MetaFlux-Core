@@ -85,3 +85,20 @@ Exercising the **100% GPU-resident 4-stage DeepSelect pipeline** (`ggml_kv_spars
 
 - **Synthetic 16K CTest (`metaflux.vulkan-uni.ggml-nvme-integrated`)**: `16,384 -> 2,048` tokens (`8.0x`), planted page-100 needle `worst_needle_err = 0.001006` (`PASS`), `59` validated MFSPV2 SPIR-V kernels.
 - **Bandwidth analysis**: On Radeon 780M UMA (`4.4 GiB` Q4_K_M weights ≈ `44 ms/tok` floor), 16K Dense pays `+15.2 ms/tok` for `939 MiB/tok` KV reads; GPU-resident DeepSelect cuts attended KV `8.0x` (`117 MiB/tok`) inside the same replayed UniGraph (`~51.5 ms/tok`, `19.39 tok/s`) with lossless middle-needle recall and near-constant decode speed scaling to 32K–64K.
+
+### 4. Live 28K–32K Scaling Proof & Live `MUL_MAT_ID` MoE NVMe Expert Tiering
+
+#### 28K (`-c 32768`, `-b 1024 -ub 256`, `27,970` tokens = `1,530.4 MiB` single KV slot, middle needle `MF-NEEDLE-DEEPSELECT-32K`)
+
+| Metric | Dense Baseline (`SPARSE_EXEC=0`) | GPU-Resident 4-Stage DeepSelect (`SPARSE_EXEC=1`) | Delta / Speedup |
+|---|---:|---:|---:|
+| Cold 28K Prefill (`27,970` tok) | `84,484.8 ms` (`84.5 s`) | — (restored from `1.50 GiB` NVMe `memfd` slot) | — |
+| Cold-Restart 28K SSE `stream: true` TTFT | `84,484.8 ms` (cold) | **`1,803.0 ms`** (`MF-NEEDLE-DEEPSELECT-32K` ✓) | **`46.9x` TTFT** |
+| Attended KV Tokens / Layer | `28,160` | **`2,048`** (`2,128` dispatches, `28` layers) | **`13.8x` KV reduction** |
+| 64-tok Decode Speed | `15.11 tok/s` (`4,170.4 ms`) | **`19.33 tok/s` (`3,259.4 ms`)** | **`+27.9%` faster than Dense** |
+| 16K → 28K Decode Speed Flatness | `16.88 → 15.11 tok/s` (`-10.5%`) | **`19.39 → 19.33 tok/s` (`-0.3%`, O(1) flat!)** | Middle needle 100% PASS |
+
+#### Live `GGML_OP_MUL_MAT_ID` MoE Expert NVMe Tiering (`METAFLUX_NVME_MOE_EXEC=1`, `metaflux.vulkan-uni.ggml-nvme-integrated`)
+
+- `adapters/ggml/src/ggml_metaflux_kvtier.c` (`metaflux_kvtier_try_moe_mul_mat_id`) streams cold routed experts via `mf_moe_tier_t` (`io_uring` `O_DIRECT` → `ImportedHost` GPU BDA hot slab `va=0xffff800108200000`), remaps `ids` to resident `hot_slot_id`s, and invokes `ggml_mul_mat_id_f16` directly on GPU.
+- Verified on live Radeon 780M + WD_BLACK SN7100 (`16` experts across F16 & F32 layers sharing `8` hot slots): `cold_loads=12`, `evictions=4`, `dma_read=786,432 B`, **`worst=1.192e-06` PASS** for both F16 (`b_ne1=1`) and F32 (`b_ne1=2`).

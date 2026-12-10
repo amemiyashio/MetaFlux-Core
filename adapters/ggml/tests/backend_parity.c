@@ -1632,20 +1632,30 @@ int main(int argc, char ** argv) {
             uint64_t tokens_evaluated_total, tokens_selected_total;
             uint64_t compact_k_gpu_va, compact_v_gpu_va;
         } mf_kvtier_sparse_t;
+        typedef struct {
+            uint32_t struct_size, moe_exec_enabled, hot_expert_slots, stored_experts;
+            uint64_t moe_exec_dispatches, hot_hits, cold_loads, evictions;
+            uint64_t bytes_dma_read, base_gpu_va;
+        } mf_kvtier_moe_t;
         typedef void (*mf_kvtier_tel_fn)(mf_kvtier_tel_t *);
         typedef void (*mf_kvtier_sparse_fn)(mf_kvtier_sparse_t *);
+        typedef void (*mf_kvtier_moe_fn)(mf_kvtier_moe_t *);
         mf_kvtier_tel_fn tel_fn = (mf_kvtier_tel_fn) dlsym(module, "metaflux_ggml_kvtier_telemetry");
         mf_kvtier_sparse_fn sp_fn = (mf_kvtier_sparse_fn) dlsym(module, "metaflux_ggml_kvtier_sparse_stats");
-        if (tel_fn == NULL || sp_fn == NULL) {
+        mf_kvtier_moe_fn moe_fn = (mf_kvtier_moe_fn) dlsym(module, "metaflux_ggml_kvtier_moe_stats");
+        if (tel_fn == NULL || sp_fn == NULL || moe_fn == NULL) {
             fprintf(stderr, "backend_parity: missing metaflux_ggml_kvtier telemetry symbols\n");
             nvme_ok = 0;
         } else {
             mf_kvtier_tel_t tel;
             mf_kvtier_sparse_t spst;
+            mf_kvtier_moe_t moest;
             memset(&tel, 0, sizeof(tel));
             memset(&spst, 0, sizeof(spst));
+            memset(&moest, 0, sizeof(moest));
             tel_fn(&tel);
             sp_fn(&spst);
+            moe_fn(&moest);
             printf("backend_parity: NVMe kvtier telemetry resolved=%u active=%u pager=%u(va=0x%llx) "
                    "router=%u moe=%u(va=0x%llx) attn=%llu sparse_hits=%llu max_n_kv=%u moe_ops=%llu\n",
                    tel.nvme_resolved, tel.nvme_active, tel.pager_active,
@@ -1661,6 +1671,12 @@ int main(int argc, char ** argv) {
                    (unsigned long long) spst.tokens_selected_total,
                    spst.tokens_selected_total ? ((double) spst.tokens_evaluated_total / (double) spst.tokens_selected_total) : 0.0,
                    (unsigned long long) spst.compact_k_gpu_va);
+            printf("backend_parity: MoE NVMe exec stats enabled=%u dispatches=%llu hot_slots=%u "
+                   "stored=%u cold_loads=%llu evictions=%llu dma_read=%lluB va=0x%llx\n",
+                   moest.moe_exec_enabled, (unsigned long long) moest.moe_exec_dispatches,
+                   moest.hot_expert_slots, moest.stored_experts,
+                   (unsigned long long) moest.cold_loads, (unsigned long long) moest.evictions,
+                   (unsigned long long) moest.bytes_dma_read, (unsigned long long) moest.base_gpu_va);
             nvme_ok = nvme_ok &&
                       (tel.nvme_resolved == 1U && tel.nvme_active == 1U &&
                        tel.pager_active == 1U && tel.router_active == 1U &&
@@ -1673,7 +1689,13 @@ int main(int argc, char ** argv) {
                        spst.pages_indexed == 256ULL &&
                        spst.tokens_evaluated_total == 16384ULL &&
                        spst.tokens_selected_total == 2048ULL &&
-                       spst.compact_k_gpu_va != 0ULL && spst.compact_v_gpu_va != 0ULL);
+                       spst.compact_k_gpu_va != 0ULL && spst.compact_v_gpu_va != 0ULL &&
+                       moest.moe_exec_enabled == 1U &&
+                       moest.moe_exec_dispatches >= 2ULL &&
+                       moest.stored_experts >= 16U &&
+                       moest.cold_loads >= 8ULL &&
+                       moest.bytes_dma_read > 0ULL &&
+                       moest.base_gpu_va != 0ULL);
         }
     }
     const int all_ok = ok && nvme_ok;
