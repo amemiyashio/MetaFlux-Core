@@ -84,6 +84,13 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
 uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
                                            uint64_t seq_id);
 
+/* Remove landmark entries for (seq_id, layer_id) with chunk_idx >= keep_chunks
+ * so shorter/branched turns never select stale trailing pages as recent_pages. */
+uint32_t mf_kv_sparse_router_truncate_layer(mf_kv_sparse_router_t* router,
+                                            uint64_t seq_id,
+                                            uint32_t layer_id,
+                                            uint32_t keep_chunks);
+
 /* Select [sinks + top_k_cold + recent] pages for (seq_id, layer_id) using
  * dot-product similarity against query_vec[summary_dim]. */
 int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,

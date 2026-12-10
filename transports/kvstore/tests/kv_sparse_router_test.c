@@ -219,9 +219,69 @@ static void test_multitenant_eviction_tombstone_no_dup(void) {
   mf_kv_sparse_router_destroy(router);
 }
 
+static void test_layer_truncate_preserves_recent_and_other_tenants(void) {
+  mf_kv_sparse_router_opts_t ropts;
+  mf_kv_sparse_router_opts_init_default(&ropts, 16U, 64U);
+  ropts.sink_pages = 2U;
+  ropts.recent_pages = 6U;
+  ropts.min_sparse_ctx_tokens = 256U;
+  ropts.max_indexed_pages = 1024U;
+
+  mf_kv_sparse_router_t* router = NULL;
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &router) == MF_KV_OK);
+
+  float v1[16], v2[16], q[16];
+  for (uint32_t i = 0U; i < 16U; ++i) {
+    v1[i] = (i == 0U) ? 1.0f : 0.05f;
+    v2[i] = (i == 1U) ? 1.0f : 0.05f;
+    q[i] = (i == 0U) ? 1.0f : 0.0f;
+  }
+
+  for (uint32_t c = 0U; c < 250U; ++c) {
+    mf_vkv_page_id_t p1 = {101ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, p1, v1, 64U) == MF_KV_OK);
+  }
+  for (uint32_t c = 0U; c < 200U; ++c) {
+    mf_vkv_page_id_t p2 = {202ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, p2, v2, 64U) == MF_KV_OK);
+  }
+
+  /* Shorter multi-turn branch on tenant 101: truncate chunks >= 235. */
+  assert(mf_kv_sparse_router_truncate_layer(router, 101ULL, 0U, 235U) == 15U);
+
+  mf_kv_sparse_selection_t sel;
+  assert(mf_kv_sparse_router_select(router, 101ULL, 0U, q, 8U, &sel) == MF_KV_OK);
+  assert(!sel.dense_bypass);
+  assert(sel.evaluated_pages == 235U);
+  assert(sel.total_ctx_tokens == 235U * 64U);
+  /* Every selected chunk must be < 235 and all 6 new recent pages (229..234) must appear! */
+  uint32_t recent_found = 0U;
+  for (uint32_t i = 0U; i < sel.count; ++i) {
+    assert(sel.pages[i].chunk_idx < 235U);
+    if (sel.pages[i].chunk_idx >= 229U && sel.pages[i].chunk_idx <= 234U) {
+      recent_found++;
+    }
+  }
+  assert(recent_found == 6U);
+
+  /* Tenant 202 must remain completely intact and updatable in-place after compaction. */
+  for (uint32_t c = 0U; c < 200U; ++c) {
+    mf_vkv_page_id_t p2 = {202ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(router, p2, v1, 64U) == MF_KV_OK);
+  }
+  assert(mf_kv_sparse_router_select(router, 202ULL, 0U, q, 8U, &sel) == MF_KV_OK);
+  assert(sel.evaluated_pages == 200U);
+  mf_kv_sparse_router_stats_t st;
+  mf_kv_sparse_router_get_stats(router, &st);
+  assert(st.indexed_pages == 435U);
+
+  mf_kv_sparse_router_destroy(router);
+}
+
 int main(void) {
   test_64k_sparse_routing_and_pipeline_overlap();
   test_multitenant_eviction_tombstone_no_dup();
+  test_layer_truncate_preserves_recent_and_other_tenants();
   printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
   return 0;
 }

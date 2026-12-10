@@ -123,6 +123,8 @@ typedef struct {
     uint32_t paged_full_pages[MF_KVTIER_MAX_LAYERS];
     uint32_t indexed_pages[MF_KVTIER_MAX_LAYERS];
     uint32_t indexed_tokens[MF_KVTIER_MAX_LAYERS];
+    uint32_t * page_hashes[MF_KVTIER_MAX_LAYERS];
+    uint32_t page_hash_cap[MF_KVTIER_MAX_LAYERS];
 } mf_kvtier_tenant_t;
 
 static mf_kvtier_tenant_t g_tenants[MF_KVTIER_MAX_TENANTS];
@@ -130,6 +132,15 @@ static uint64_t g_tenant_clock = 0ULL;
 static int g_active_tenant_idx = -1;
 static uint64_t g_paged_tenant_hits = 0ULL;
 static uint64_t g_paged_tenant_evicts = 0ULL;
+
+static void kvtier_tenant_free_hashes(mf_kvtier_tenant_t * t) {
+    if (t == NULL) return;
+    for (uint32_t l = 0U; l < MF_KVTIER_MAX_LAYERS; ++l) {
+        free(t->page_hashes[l]);
+        t->page_hashes[l] = NULL;
+        t->page_hash_cap[l] = 0U;
+    }
+}
 
 static mf_kvtier_layer_state_t g_layers[MF_KVTIER_MAX_LAYERS];
 static uint32_t g_num_layers = 0U;
@@ -760,6 +771,9 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv) {
 
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+    for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
+        kvtier_tenant_free_hashes(&g_tenants[ti]);
+    }
     if (g_kv_router != NULL) {
         mf_kv_sparse_router_destroy(g_kv_router);
         g_kv_router = NULL;
@@ -906,6 +920,41 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     }
 }
 
+static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
+                                        uint32_t page_idx, uint32_t h) {
+    if (t == NULL || lid >= MF_KVTIER_MAX_LAYERS) return;
+    if (page_idx >= t->page_hash_cap[lid]) {
+        uint32_t cap = (t->page_hash_cap[lid] > 0U) ? t->page_hash_cap[lid] : 512U;
+        while (cap <= page_idx) cap *= 2U;
+        uint32_t * arr = (uint32_t *)realloc(t->page_hashes[lid], (size_t)cap * sizeof(uint32_t));
+        if (arr == NULL) return;
+        memset(arr + t->page_hash_cap[lid], 0,
+               (size_t)(cap - t->page_hash_cap[lid]) * sizeof(uint32_t));
+        t->page_hashes[lid] = arr;
+        t->page_hash_cap[lid] = cap;
+    }
+    t->page_hashes[lid][page_idx] = h;
+}
+
+static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page_idx) {
+    const uint8_t * base = (const uint8_t *)k->data;
+    const size_t row_bytes = 128U * sizeof(uint16_t);
+    const size_t st_t = k->nb[1];
+    const uint32_t t0 = page_idx * MF_KVTIER_PAGE_TOKENS;
+    uint64_t h;
+    if (st_t == row_bytes) {
+        h = mf_kvstore_hash64(base + (size_t)t0 * row_bytes,
+                              (size_t)MF_KVTIER_PAGE_TOKENS * row_bytes);
+    } else {
+        h = 0x517CC1B727220A95ULL;
+        for (uint32_t t = 0U; t < MF_KVTIER_PAGE_TOKENS; ++t) {
+            const uint64_t s = mf_kvstore_hash64(base + (size_t)(t0 + t) * st_t, row_bytes);
+            h ^= s + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        }
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
 static uint64_t kvtier_compute_prefix_hash(const struct ggml_tensor * k, uint32_t n_valid) {
     const uint8_t * base = (const uint8_t *)k->data;
     const size_t st_t = k->nb[1];
@@ -982,6 +1031,7 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
         if (g_kv_pager != NULL) {
             (void)mf_kv_pager_free_sequence(g_kv_pager, vseq);
         }
+        kvtier_tenant_free_hashes(&g_tenants[victim]);
         memset(&g_tenants[victim], 0, sizeof(g_tenants[victim]));
         g_paged_tenant_evicts++;
     }
@@ -1066,16 +1116,46 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     }
     const uint64_t seq_id = ten->seq_id;
 
-    if (n_valid < ten->indexed_tokens[lid]) {
-        /* Multi-turn or tenant-return shared prefix: keep already-packed NVMe pages,
-         * refresh only the 4-page tail boundary (zero full-context rewrite!). */
-        const uint32_t keep = (full_pages > 4U) ? (full_pages - 4U) : 0U;
-        if (ten->paged_full_pages[lid] > keep) {
-            ten->paged_full_pages[lid] = keep;
+    if (ten->indexed_tokens[lid] > 0U && n_valid != ten->indexed_tokens[lid] + 1U) {
+        /* Once-per-turn boundary coherence check (0 overhead during steady +1 decode):
+         * catches BOTH shorter branches, same-length edits, AND longer branches replacing
+         * an earlier question! Pure multi-turn appends verify 1 page hash (~2 us) with 0
+         * re-packs; branches binary-search the exact diverged page in <= 10 checks (~15 us)
+         * and truncate stale router/pager pages so recent_pages never see stale turns. */
+        const uint32_t prev_full = ten->paged_full_pages[lid];
+        const uint32_t prev_indexed = ten->indexed_pages[lid];
+        const uint32_t overlap = (full_pages < prev_full) ? full_pages : prev_full;
+        uint32_t keep = overlap;
+        if (overlap > 0U && ten->page_hashes[lid] != NULL &&
+            overlap <= ten->page_hash_cap[lid]) {
+            if (kvtier_page_k_hash32(k, overlap - 1U) != ten->page_hashes[lid][overlap - 1U]) {
+                uint32_t lo = 0U;
+                uint32_t hi = overlap - 1U;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1U);
+                    if (kvtier_page_k_hash32(k, mid) == ten->page_hashes[lid][mid]) {
+                        lo = mid + 1U;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                keep = lo;
+            }
+        } else if (n_valid < ten->indexed_tokens[lid]) {
+            keep = (full_pages > 4U) ? (full_pages - 4U) : 0U;
         }
-        ten->indexed_pages[lid] = ten->paged_full_pages[lid];
-        ten->indexed_tokens[lid] = ten->paged_full_pages[lid] * MF_KVTIER_PAGE_TOKENS;
-        g_paged_last_sel_n[lid] = 0U;
+        if (keep < prev_full || total_pages < prev_indexed) {
+            const uint32_t trunc_at = (keep < total_pages) ? keep : total_pages;
+            (void)mf_kv_sparse_router_truncate_layer(g_kv_router, seq_id, lid, trunc_at);
+            for (uint32_t dp = keep; dp < prev_full; ++dp) {
+                mf_vkv_page_id_t dpid = {seq_id, lid, dp};
+                (void)mf_kv_pager_discard_page(g_kv_pager, dpid);
+            }
+            ten->paged_full_pages[lid] = keep;
+            ten->indexed_pages[lid] = keep;
+            ten->indexed_tokens[lid] = keep * MF_KVTIER_PAGE_TOKENS;
+            g_paged_last_sel_n[lid] = 0U;
+        }
     }
 
     /* 1. Incrementally pack newly completed 64-token full pages into mf_kv_pager
@@ -1115,6 +1195,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                     kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, bptrs[bi]);
                     kvtier_build_page_landmark(k, 128U, n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS, lm);
                     (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], lm, MF_KVTIER_PAGE_TOKENS);
+                    kvtier_tenant_set_page_hash(ten, lid, cp, kvtier_page_k_hash32(k, cp));
                 }
                 if (mf_kv_pager_store_cold_batch(g_kv_pager, bpids, bptrs, bn) != MF_KV_OK) {
                     return false;
@@ -1142,6 +1223,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         }
         kvtier_build_page_landmark(k, 128U, n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS, lm);
         (void)mf_kv_sparse_router_register_page(g_kv_router, pid, lm, MF_KVTIER_PAGE_TOKENS);
+        kvtier_tenant_set_page_hash(ten, lid, p, kvtier_page_k_hash32(k, p));
         g_paged_pages_packed++;
         g_sparse_pages_indexed++;
     }
@@ -2265,6 +2347,9 @@ static void metaflux_kvtier_shutdown(void) {
     g_compact_mask_bytes = 0U;
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+    for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
+        kvtier_tenant_free_hashes(&g_tenants[ti]);
+    }
     if (g_kv_router != NULL) {
         mf_kv_sparse_router_destroy(g_kv_router);
         g_kv_router = NULL;

@@ -277,6 +277,76 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
   return freed;
 }
 
+static int find_live_entry(const mf_kv_sparse_router_t* router,
+                           mf_vkv_page_id_t page_id) {
+  uint32_t start = page_hash(page_id) % router->max_pages;
+  for (uint32_t step = 0U; step < router->max_pages; ++step) {
+    uint32_t idx = (start + step) % router->max_pages;
+    uint8_t occ = router->entries[idx].occupied;
+    if (occ == MF_LM_EMPTY) break;
+    if (occ == MF_LM_LIVE && page_id_eq(router->entries[idx].id, page_id)) {
+      return (int)idx;
+    }
+  }
+  return -1;
+}
+
+uint32_t mf_kv_sparse_router_truncate_layer(mf_kv_sparse_router_t* router,
+                                            uint64_t seq_id,
+                                            uint32_t layer_id,
+                                            uint32_t keep_chunks) {
+  if (router == NULL) return 0U;
+  uint32_t freed = 0U;
+  if (layer_id < MF_SPARSE_FAST_LAYERS) {
+    mf_layer_dense_t* dl = &router->layers[layer_id];
+    const uint32_t dim = router->summary_dim;
+    uint32_t w = 0U;
+    for (uint32_t i = 0U; i < dl->count; ++i) {
+      mf_vkv_page_id_t id = dl->ids[i];
+      if (id.seq_id == seq_id && id.chunk_idx >= keep_chunks) {
+        int slot = find_live_entry(router, id);
+        if (slot >= 0) {
+          memset(&router->entries[slot], 0, sizeof(router->entries[slot]));
+          router->entries[slot].occupied = MF_LM_TOMBSTONE;
+          if (router->indexed_pages > 0U) router->indexed_pages--;
+          freed++;
+        }
+        continue;
+      }
+      if (w != i) {
+        dl->ids[w] = id;
+        dl->token_counts[w] = dl->token_counts[i];
+        memcpy(dl->vecs + (size_t)w * (size_t)dim,
+               dl->vecs + (size_t)i * (size_t)dim,
+               (size_t)dim * sizeof(float));
+        int slot = find_live_entry(router, id);
+        if (slot >= 0) {
+          router->entries[slot].dense_pos = w;
+        }
+      }
+      w++;
+    }
+    dl->count = w;
+  } else {
+    for (uint32_t i = 0U; i < router->max_pages; ++i) {
+      if (router->entries[i].occupied == MF_LM_LIVE &&
+          router->entries[i].id.seq_id == seq_id &&
+          router->entries[i].id.layer_id == layer_id &&
+          router->entries[i].id.chunk_idx >= keep_chunks) {
+        memset(&router->entries[i], 0, sizeof(router->entries[i]));
+        router->entries[i].occupied = MF_LM_TOMBSTONE;
+        if (router->indexed_pages > 0U) router->indexed_pages--;
+        freed++;
+      }
+    }
+  }
+  if (router->indexed_pages == 0U) {
+    memset(router->entries, 0,
+           (size_t)router->max_pages * sizeof(mf_landmark_entry_t));
+  }
+  return freed;
+}
+
 static int ensure_router_scratch(mf_kv_sparse_router_t* r, uint32_t need) {
   if (need <= r->scratch_cap) return 0;
   uint32_t cap = (r->scratch_cap > 0U) ? r->scratch_cap : 1024U;
