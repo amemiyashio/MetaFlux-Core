@@ -368,6 +368,19 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
     return true;
 }
 
+/* Prevent Linux AMDGPU 10s CS lockup_timeout during long quantized KV prefill
+ * (Q8_0/Q4_0 attention uses scalar dequant rather than WMMA coopmat). Only fires
+ * when n_q > 1 && kv_quant && n_q * n_kv >= 2M (~8K+ ctx), flushing every 4
+ * attention layers so every GPU command submission stays well under ~1.5s. */
+static void mf_maybe_flush_heavy_quant_prefill(uint32_t n_q, uint32_t n_kv, bool kv_quant) {
+    if (n_q > 1U && kv_quant && (uint64_t) n_q * (uint64_t) n_kv >= 2000000ULL) {
+        static uint32_t heavy_cnt = 0U;
+        if ((++heavy_cnt & 3U) == 0U) {
+            (void) mf_queue_flush();
+        }
+    }
+}
+
 static bool mf_attn_dispatch(struct ggml_tensor * node) {
     uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
     float scale = 0.0f;
@@ -434,6 +447,9 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     if (launched && audit) {
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
     }
+    if (launched) {
+        mf_maybe_flush_heavy_quant_prefill(n_q, n_kv, kv_quant);
+    }
     return launched;
 }
 
@@ -488,9 +504,13 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     args->mask_pass = mask_pass | 2U | (kv_q8_0 ? 4U : 0U) | (kv_q4_0 ? 8U : 0U) |
                       (sinks_va != 0ULL ? 32U : 0U);
     sargs.sinks = sinks_va;
-    return (sinks_va != 0ULL)
+    const bool launched = (sinks_va != 0ULL)
         ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
         : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+    if (launched) {
+        mf_maybe_flush_heavy_quant_prefill(n_q, n_kv, kv_quant);
+    }
+    return launched;
 }
 
 /* ----------------------------------------------------------- metadata ops */
