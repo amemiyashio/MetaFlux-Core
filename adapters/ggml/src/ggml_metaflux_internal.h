@@ -95,6 +95,9 @@ typedef struct mf_ggml_kvtier_paged_stats_v1 {
     uint64_t bytes_dma_read;
     uint64_t bytes_dma_written;
     uint64_t base_gpu_va;
+    uint64_t spec_prefetches;
+    uint64_t spec_pages_prefetched;
+    uint64_t spec_pages_hit;
 } mf_ggml_kvtier_paged_stats_v1;
 
 /* Device/bridge lifecycle (ggml_metaflux_backend.c) */
