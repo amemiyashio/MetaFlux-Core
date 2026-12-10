@@ -1,0 +1,210 @@
+#define _GNU_SOURCE
+
+#include "metaflux/transports/kv_pager.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static char* make_temp_dir(char* buf, size_t cap, const char* tag) {
+  const char* base = getenv("TMPDIR");
+  if (base == NULL || base[0] == '\0') base = "/tmp";
+  snprintf(buf, cap, "%s/mf_kvpager_%s_XXXXXX", base, tag);
+  return mkdtemp(buf);
+}
+
+static void cleanup_dir(const char* dir) {
+  char path[512];
+  snprintf(path, sizeof(path), "%s/vkv_cold.seg", dir);
+  unlink(path);
+  rmdir(dir);
+}
+
+static int mock_gpu_register(void* ctx, const void* host_ptr, size_t bytes,
+                             uint64_t* out_va) {
+  (void)ctx;
+  assert(((uintptr_t)host_ptr & 4095U) == 0U);
+  assert((bytes & 4095U) == 0U);
+  *out_va = 0x700000000000ULL;
+  return 0;
+}
+
+static uint64_t now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void fill_page_pattern(void* buf, uint32_t bytes, uint32_t layer,
+                              uint32_t chunk) {
+  uint32_t* words = (uint32_t*)buf;
+  uint32_t n = bytes / 4U;
+  uint32_t seed = (layer << 16) ^ (chunk * 2654435761U);
+  for (uint32_t i = 0; i < n; ++i) {
+    words[i] = seed ^ (i * 0x9E3779B9U);
+  }
+}
+
+static void verify_page_pattern(const void* buf, uint32_t bytes, uint32_t layer,
+                                uint32_t chunk) {
+  const uint32_t* words = (const uint32_t*)buf;
+  uint32_t n = bytes / 4U;
+  uint32_t seed = (layer << 16) ^ (chunk * 2654435761U);
+  for (uint32_t i = 0; i < n; ++i) {
+    assert(words[i] == (seed ^ (i * 0x9E3779B9U)));
+  }
+}
+
+static void test_virtual_kv_expansion_and_overlapped_topk_prefetch(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "exp");
+  assert(dir != NULL);
+
+  /* Simulate 16x virtual context expansion:
+   *   - page_bytes = 64 KiB (matches WD_BLACK SN7100 optimal knee)
+   *   - hot_pool = 16 slots (1 MiB)
+   *   - virtual KV written = 256 pages across 8 layers x 32 chunks = 16 MiB! */
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.dma_mode = MF_NVME_DMA_IMPORTED_HOST;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 32U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+  cfg.use_fixed_buffers = 1U;
+  cfg.fixed_buffer_budget_bytes = 1024U * 1024U;
+  cfg.min_sparse_ctx_tokens = 8192U;
+  cfg.hot_pool_bytes = 1024ULL * 1024ULL;
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+
+  mf_kv_pager_opts_t opts;
+  mf_kv_pager_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.gpu_register = mock_gpu_register;
+  opts.override_hot_pool_bytes = 16ULL * 65536ULL; /* 16 hot slots = 1 MiB */
+  opts.override_cold_cap_bytes = 32ULL * 1024ULL * 1024ULL;
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&opts, &pager) == MF_KV_OK);
+
+  const uint64_t seq = 1001ULL;
+  const uint32_t n_layers = 8U;
+  const uint32_t n_chunks = 32U;
+
+  /* 1. Prefill 256 virtual pages (16 MiB into 1 MiB hot pool -> 240 evictions
+   * automatically spilled to NVMe cold tier). Pin chunk 0 of layer 0 as an
+   * attention sink to prove pinned pages are NEVER evicted! */
+  mf_vkv_page_id_t sink_id = {seq, 0U, 0U};
+  for (uint32_t l = 0; l < n_layers; ++l) {
+    for (uint32_t c = 0; c < n_chunks; ++c) {
+      mf_vkv_page_id_t pid = {seq, l, c};
+      mf_vkv_slot_view_t slot;
+      assert(mf_kv_pager_acquire_write(pager, pid, &slot) == MF_KV_OK);
+      assert(slot.byte_len == 65536U);
+      assert(slot.gpu_va == 0x700000000000ULL + (uint64_t)slot.hot_slot_id * 65536ULL);
+      fill_page_pattern(slot.host_ptr, slot.byte_len, l, c);
+      /* Keep sink page pinned throughout; unpin all other pages. */
+      if (!(l == 0U && c == 0U)) {
+        assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+      }
+    }
+  }
+
+  mf_kv_pager_stats_t st;
+  mf_kv_pager_get_stats(pager, &st);
+  assert(st.total_virtual_pages == n_layers * n_chunks);
+  assert(st.resident_pages == 16U);
+  assert(st.cold_pages == n_layers * n_chunks - 16U);
+  assert(st.pinned_pages == 1U);
+  assert(st.dirty_writebacks == 240U);
+  assert(st.gpu_va_registered == 1U);
+
+  /* 2. Overlapped layer-by-layer Top-K sparse decode simulation:
+   *    For each layer L, fetch Top-6 cold chunks while overlapping L+1's
+   *    async io_uring prefetch with L's compute verification! */
+  const uint32_t topk = 6U;
+  mf_vkv_page_id_t layer_topk[8][6];
+  for (uint32_t l = 0; l < n_layers; ++l) {
+    for (uint32_t k = 0; k < topk; ++k) {
+      layer_topk[l][k].seq_id = seq;
+      layer_topk[l][k].layer_id = l;
+      layer_topk[l][k].chunk_idx = (k * 5U + l) % n_chunks;
+    }
+  }
+
+  uint64_t t0 = now_us();
+  mf_kv_prefetch_handle_t handles[2];
+  mf_vkv_slot_view_t slots[6];
+  assert(mf_kv_pager_begin_prefetch(pager, layer_topk[0], topk, 0ULL,
+                                    &handles[0]) == MF_KV_OK);
+
+  for (uint32_t l = 0; l < n_layers; ++l) {
+    mf_kv_prefetch_handle_t* cur = &handles[l & 1U];
+    mf_kv_prefetch_handle_t* next = &handles[(l + 1U) & 1U];
+    assert(mf_kv_pager_finish_prefetch(pager, cur, slots) == MF_KV_OK);
+
+    /* Launch layer L+1 async NVMe DMA BEFORE verifying/computing layer L! */
+    if (l + 1U < n_layers) {
+      assert(mf_kv_pager_begin_prefetch(pager, layer_topk[l + 1U], topk, 0ULL,
+                                        next) == MF_KV_OK);
+    }
+
+    /* Verify 100% bit-exact KV data directly in the ImportedHost hot slots. */
+    for (uint32_t k = 0; k < topk; ++k) {
+      verify_page_pattern(slots[k].host_ptr, slots[k].byte_len,
+                          layer_topk[l][k].layer_id,
+                          layer_topk[l][k].chunk_idx);
+    }
+    assert(mf_kv_pager_unpin_batch(pager, layer_topk[l], topk) == MF_KV_OK);
+  }
+  uint64_t elapsed_us = now_us() - t0;
+
+  /* Verify clean eviction skip worked (clean prefetched pages evicted without
+   * writing back to NVMe!) and sink page stayed hot the entire time. */
+  mf_kv_prefetch_handle_t h_sink;
+  mf_vkv_slot_view_t sink_view;
+  assert(mf_kv_pager_begin_prefetch(pager, &sink_id, 1U, 0ULL, &h_sink) ==
+         MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h_sink, &sink_view) == MF_KV_OK);
+  assert(sink_view.was_hot_hit == 1U);
+  verify_page_pattern(sink_view.host_ptr, sink_view.byte_len, 0U, 0U);
+  assert(mf_kv_pager_unpin_batch(pager, &sink_id, 1U) == MF_KV_OK);
+  assert(mf_kv_pager_unpin_batch(pager, &sink_id, 1U) == MF_KV_OK);
+
+  mf_kv_pager_get_stats(pager, &st);
+  assert(st.clean_evictions_skipped > 0U);
+  assert(st.prefetch_dma_pages > 0U);
+  printf("kv_pager: 16x virtual expansion (256x64KiB=16MiB in 1MiB hot pool), "
+         "8-layer Top-6 overlapped prefetch=%llu us, dma_read=%llu KiB, "
+         "clean_evict_skipped=%llu, io_uring=%u, o_direct=%u\n",
+         (unsigned long long)elapsed_us,
+         (unsigned long long)(st.bytes_dma_read / 1024ULL),
+         (unsigned long long)st.clean_evictions_skipped, st.using_io_uring,
+         st.using_o_direct);
+
+  /* 3. Free entire sequence and verify zero leaked hot/cold slots. */
+  uint32_t freed = mf_kv_pager_free_sequence(pager, seq);
+  assert(freed == n_layers * n_chunks);
+  mf_kv_pager_get_stats(pager, &st);
+  assert(st.total_virtual_pages == 0U);
+  assert(st.resident_pages == 0U);
+  assert(st.cold_pages == 0U);
+
+  mf_kv_pager_close(pager);
+  cleanup_dir(dir);
+}
+
+int main(void) {
+  test_virtual_kv_expansion_and_overlapped_topk_prefetch();
+  printf("metaflux.transport.kv-pager.unit: ALL PASSED\n");
+  return 0;
+}

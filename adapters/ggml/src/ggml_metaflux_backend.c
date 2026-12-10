@@ -22,6 +22,16 @@ static int metaflux_power_logged = 0;
 static int metaflux_nvme_resolved = 0;
 static mf_nvme_optimal_config_v1 metaflux_nvme_cfg;
 static mf_nvme_selfcheck_report_v1 metaflux_nvme_rep;
+static mf_kv_pager_t * metaflux_kv_pager = NULL;
+
+static int metaflux_kv_pager_gpu_register(void * ctx, const void * host_ptr,
+                                          size_t bytes, uint64_t * out_va) {
+    (void) ctx;
+    if (!metaflux_bridge_up()) {
+        return -1;
+    }
+    return mf_kfd_bridge_register_host_range(host_ptr, bytes, out_va);
+}
 
 static int metaflux_nvme_gpu_buf_alloc(void * ctx, size_t bytes, void ** out_buf) {
     (void) ctx;
@@ -97,6 +107,25 @@ const mf_nvme_selfcheck_report_v1 * metaflux_ggml_nvme_report(void) {
         metaflux_resolve_nvme_config_once(true);
     }
     return metaflux_nvme_resolved ? &metaflux_nvme_rep : NULL;
+}
+
+mf_kv_pager_t * metaflux_ggml_kv_pager(void) {
+    if (metaflux_kv_pager != NULL) {
+        return metaflux_kv_pager;
+    }
+    const mf_nvme_optimal_config_v1 * cfg = metaflux_ggml_nvme_config();
+    if (cfg == NULL || cfg->effective_tier_mode != MF_NVME_TIER_FULL_TIERED) {
+        return NULL;
+    }
+    const char * dir = getenv("METAFLUX_NVME_DIR");
+    mf_kv_pager_opts_t popts;
+    mf_kv_pager_opts_init_default(&popts, (dir != NULL && dir[0] != '\0') ? dir : ".");
+    popts.explicit_config = cfg;
+    popts.gpu_register = metaflux_kv_pager_gpu_register;
+    if (mf_kv_pager_open(&popts, &metaflux_kv_pager) != MF_KV_OK) {
+        metaflux_kv_pager = NULL;
+    }
+    return metaflux_kv_pager;
 }
 
 static void metaflux_log_power_status_once(void) {

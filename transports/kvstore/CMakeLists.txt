@@ -3,6 +3,7 @@ find_package(Threads REQUIRED)
 add_library(
   metaflux_transport_kvstore STATIC
   src/kvstore.c
+  src/kv_pager.c
 )
 add_library(MetaFlux::TransportKvStore ALIAS metaflux_transport_kvstore)
 
@@ -61,5 +62,20 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   set_tests_properties(
     metaflux.transport.kvstore.unit
     PROPERTIES LABELS "transport;unit;nvme;check:transport-kvstore" TIMEOUT 60
+  )
+
+  add_executable(metaflux_kv_pager_test tests/kv_pager_test.c)
+  target_link_libraries(
+    metaflux_kv_pager_test
+    PRIVATE MetaFlux::TransportKvStore
+  )
+  metaflux_configure_target(metaflux_kv_pager_test C)
+  add_test(
+    NAME metaflux.transport.kv-pager.unit
+    COMMAND metaflux_kv_pager_test
+  )
+  set_tests_properties(
+    metaflux.transport.kv-pager.unit
+    PROPERTIES LABELS "transport;unit;nvme;check:transport-kv-pager" TIMEOUT 60
   )
 endif()

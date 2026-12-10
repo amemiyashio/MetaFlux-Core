@@ -1,0 +1,157 @@
+#ifndef METAFLUX_TRANSPORTS_KV_PAGER_H
+#define METAFLUX_TRANSPORTS_KV_PAGER_H
+
+/*
+ * MetaFlux Transport Layer (P2) — Virtual KV Tiered Pager & Sparse Top-K Async
+ * Prefetch Engine (pure C17).
+ *
+ * Design:
+ *   - Hot tier: one contiguous 4 KiB-aligned slab (optionally imported into GPU
+ *     via VK_EXT_external_memory_host / KFD for zero-copy single-DMA NVMe->GPU).
+ *   - Cold tier: fixed-page direct-I/O NVMe backing file via MetaFlux::TransportBlockIo.
+ *   - Auto-configured directly from mf_nvme_optimal_config_v1 (chunk_bytes, read_qd,
+ *     write_qd, hot_pool_bytes, fixed_buffer_budget_bytes, min_sparse_ctx_tokens).
+ *   - Two-stage begin_prefetch / finish_prefetch overlaps layer L+1 Top-K NVMe DMA
+ *     with layer L GPU attention compute.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "metaflux/contracts/kvtier/kvtier.h"
+#include "metaflux/transports/kvstore.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MF_VKV_MAX_PREFETCH_BATCH 64U
+
+typedef struct mf_kv_pager mf_kv_pager_t;
+
+/* Optional GPU registration hook for the hot-pool slab (e.g.
+ * mf_vk_direct_register_host_range / VK_EXT_external_memory_host).
+ * Returns 0 on success with *out_base_gpu_va set. */
+typedef int (*mf_kv_gpu_register_fn)(void* user_ctx, const void* host_ptr,
+                                     size_t bytes, uint64_t* out_base_gpu_va);
+
+typedef struct mf_vkv_page_id_s {
+  uint64_t seq_id;
+  uint32_t layer_id;
+  uint32_t chunk_idx;
+} mf_vkv_page_id_t;
+
+typedef struct mf_vkv_slot_view_s {
+  void* host_ptr;
+  uint64_t gpu_va; /* 0 if no GPU registration hook provided */
+  uint32_t hot_slot_id;
+  uint32_t byte_len;
+  uint8_t was_hot_hit;
+  uint8_t reserved[7];
+} mf_vkv_slot_view_t;
+
+typedef struct mf_kv_pager_opts_s {
+  const char* pager_dir;
+  const char* cache_dir; /* optional; NULL uses default */
+  const mf_nvme_optimal_config_v1* explicit_config; /* NULL => auto resolve */
+  mf_kv_gpu_register_fn gpu_register;
+  void* gpu_register_ctx;
+  uint32_t override_page_bytes;     /* 0 => optimal_config.chunk_bytes */
+  uint64_t override_hot_pool_bytes; /* 0 => optimal_config.hot_pool_bytes */
+  uint64_t override_cold_cap_bytes; /* 0 => derive from disk_quota_bytes */
+  uint32_t max_virtual_pages;       /* 0 => default 65536 */
+  uint8_t quick_calibrate;
+  uint8_t skip_calibration;
+} mf_kv_pager_opts_t;
+
+typedef struct mf_kv_pager_stats_s {
+  uint32_t page_bytes;
+  uint32_t hot_slot_count;
+  uint32_t cold_slot_count;
+  uint32_t resident_pages;
+  uint32_t cold_pages;
+  uint32_t pinned_pages;
+  uint32_t total_virtual_pages;
+  uint32_t min_sparse_ctx_tokens;
+  uint64_t hot_pool_bytes;
+  uint64_t cold_cap_bytes;
+  uint64_t hot_hits;
+  uint64_t cold_faults;
+  uint64_t prefetch_batches;
+  uint64_t prefetch_dma_pages;
+  uint64_t evictions;
+  uint64_t dirty_writebacks;
+  uint64_t clean_evictions_skipped;
+  uint64_t bytes_dma_read;
+  uint64_t bytes_dma_written;
+  uint64_t base_gpu_va;
+  uint8_t gpu_va_registered;
+  uint8_t fixed_buffers_registered;
+  uint8_t using_io_uring;
+  uint8_t using_o_direct;
+} mf_kv_pager_stats_t;
+
+/* Caller-allocated opaque-sized handle for a two-stage overlapped Top-K prefetch wave. */
+typedef struct mf_kv_prefetch_handle_s {
+  uint32_t req_count;
+  uint32_t io_count;
+  uint32_t io_count_indirect;
+  uint32_t active;
+  mf_vkv_page_id_t req_pages[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t req_entry_idx[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t req_slot_id[MF_VKV_MAX_PREFETCH_BATCH];
+  uint8_t req_was_hit[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t io_entry_idx[MF_VKV_MAX_PREFETCH_BATCH];
+  mf_kv_chunk_req_v1 io_reqs[MF_VKV_MAX_PREFETCH_BATCH];
+  mf_kv_status_v1 io_statuses[MF_VKV_MAX_PREFETCH_BATCH];
+  mf_kv_batch_v1 batch;
+} mf_kv_prefetch_handle_t;
+
+void mf_kv_pager_opts_init_default(mf_kv_pager_opts_t* out_opts,
+                                   const char* pager_dir);
+
+int mf_kv_pager_open(const mf_kv_pager_opts_t* opts, mf_kv_pager_t** out_pager);
+void mf_kv_pager_close(mf_kv_pager_t* pager);
+
+/* Allocate/pin a hot slot for writing KV data (marks page dirty; evicts LRU
+ * unpinned victim to NVMe automatically if hot pool is full). Caller MUST
+ * unpin when write completes. */
+int mf_kv_pager_acquire_write(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id,
+                              mf_vkv_slot_view_t* out_slot);
+
+/* Stage 1 (Non-blocking): Submit async NVMe->ImportedHost DMA for all cold
+ * pages in a layer's Top-K sparse attention set; hot pages are pinned immediately. */
+int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
+                               const mf_vkv_page_id_t* pages, uint32_t count,
+                               uint64_t deadline_ns,
+                               mf_kv_prefetch_handle_t* out_handle);
+
+/* Stage 2: Complete all in-flight NVMe DMAs and return pinned slot views
+ * (host_ptr + gpu_va) ready for immediate GPU attention dispatch. */
+int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
+                                mf_kv_prefetch_handle_t* handle,
+                                mf_vkv_slot_view_t* out_slots);
+
+/* Release pins acquired by acquire_write / finish_prefetch so slots become
+ * eligible for LRU eviction to NVMe. */
+int mf_kv_pager_unpin_batch(mf_kv_pager_t* pager,
+                            const mf_vkv_page_id_t* pages, uint32_t count);
+
+/* Explicitly spill an unpinned resident page to NVMe cold tier (skips NVMe
+ * write if clean and already backed on NVMe). */
+int mf_kv_pager_evict_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id);
+
+/* Free all virtual pages (hot + cold) belonging to a finished sequence. */
+uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id);
+
+void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
+                           mf_kv_pager_stats_t* out_stats);
+
+const mf_nvme_optimal_config_v1* mf_kv_pager_get_config(
+    const mf_kv_pager_t* pager);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* METAFLUX_TRANSPORTS_KV_PAGER_H */
