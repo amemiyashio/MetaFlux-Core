@@ -384,26 +384,88 @@ int KvHttpServer::connect_upstream() {
   return fd;
 }
 
-bool KvHttpServer::ensure_restore_symlink(uint64_t slot_id,
-                                          std::string& out_fname) {
-  if (restore_mfd_ < 0 || cfg_.slot_cache_dir.empty()) return false;
-  auto it = restore_symlinks_.find(slot_id);
-  if (it != restore_symlinks_.end()) {
-    out_fname = it->second;
-    return true;
+size_t KvHttpServer::memfd_bucket_index(uint32_t payload_bytes) {
+  if (payload_bytes <= 300U * 1024U * 1024U) return 0U;
+  if (payload_bytes <= 650U * 1024U * 1024U) return 1U;
+  if (payload_bytes <= 1300U * 1024U * 1024U) return 2U;
+  return 3U;
+}
+
+bool KvHttpServer::has_memfd_ipc() const {
+  for (size_t i = 0U; i < kNumMemfdBuckets; ++i) {
+    if (memfd_buckets_[i].fd >= 0) return true;
   }
-  std::string fname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
-  std::string link_path = cfg_.slot_cache_dir + "/" + fname;
-  std::string target = "/proc/" + std::to_string(static_cast<long>(getpid())) +
-                       "/fd/" + std::to_string(restore_mfd_);
-  std::error_code ec;
-  fs::remove(link_path, ec);
-  if (symlink(target.c_str(), link_path.c_str()) != 0) {
+  return false;
+}
+
+bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
+  if (bucket_idx >= kNumMemfdBuckets || cfg_.slot_cache_dir.empty()) {
     return false;
   }
-  restore_symlinks_[slot_id] = fname;
-  out_fname = fname;
+  MemfdBucket& b = memfd_buckets_[bucket_idx];
+  if (b.fd < 0) {
+    std::string mname = "mf_kv_r" + std::to_string(bucket_idx);
+    b.fd = create_ram_memfd(mname.c_str());
+    if (b.fd < 0) return false;
+  }
+  if (b.symlink_fname.empty()) {
+    std::string fname = "mf_slot_rb_" + std::to_string(bucket_idx) + ".bin";
+    std::string link_path = cfg_.slot_cache_dir + "/" + fname;
+    std::string target = "/proc/" +
+                         std::to_string(static_cast<long>(getpid())) +
+                         "/fd/" + std::to_string(b.fd);
+    std::error_code ec;
+    fs::remove(link_path, ec);
+    if (symlink(target.c_str(), link_path.c_str()) != 0) {
+      return false;
+    }
+    b.symlink_fname = std::move(fname);
+  }
   return true;
+}
+
+void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
+  if (payload_bytes == 0U || payload_bytes > 1024U * 1024U * 1024U) return;
+  size_t idx = memfd_bucket_index(payload_bytes);
+  if (!ensure_bucket_ready(idx)) return;
+  MemfdBucket& b = memfd_buckets_[idx];
+  size_t aligned = (static_cast<size_t>(payload_bytes) + 4095U) & ~size_t(4095U);
+  if (b.cap >= aligned && b.map != nullptr) return;
+  if (b.map != nullptr && b.cap > 0U) {
+    munmap(b.map, b.cap);
+    b.map = nullptr;
+    b.cap = 0U;
+  }
+  if (ftruncate(b.fd, static_cast<off_t>(aligned)) != 0) return;
+  void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, b.fd, 0);
+  if (ptr == MAP_FAILED) return;
+  b.map = ptr;
+  b.cap = aligned;
+  /* Touch 1 byte per page so shmem pages are faulted before first request. */
+  volatile uint8_t* bytes = static_cast<volatile uint8_t*>(ptr);
+  for (size_t off = 0U; off < aligned; off += 4096U) {
+    bytes[off] = 0U;
+  }
+}
+
+void KvHttpServer::release_memfd_buckets() {
+  for (size_t i = 0U; i < kNumMemfdBuckets; ++i) {
+    MemfdBucket& b = memfd_buckets_[i];
+    if (!b.symlink_fname.empty() && !cfg_.slot_cache_dir.empty()) {
+      std::error_code ec;
+      fs::remove(cfg_.slot_cache_dir + "/" + b.symlink_fname, ec);
+    }
+    b.symlink_fname.clear();
+    if (b.map != nullptr && b.cap > 0U) {
+      munmap(b.map, b.cap);
+    }
+    b.map = nullptr;
+    b.cap = 0U;
+    if (b.fd >= 0) {
+      close(b.fd);
+      b.fd = -1;
+    }
+  }
 }
 
 bool KvHttpServer::restore_slot_into_upstream(
@@ -414,13 +476,17 @@ bool KvHttpServer::restore_slot_into_upstream(
   if (out_used_memfd != nullptr) *out_used_memfd = false;
 
   auto t0 = std::chrono::steady_clock::now();
+  uint32_t expected_bytes = engine_.prefix_payload_bytes(model, prefix_key);
+  size_t bidx = memfd_bucket_index(expected_bytes);
+  bool use_memfd = ensure_bucket_ready(bidx);
   std::string fname;
-  bool use_memfd = ensure_restore_symlink(slot_id, fname);
   std::string fpath;
   int rc = MF_KV_ERR_IO;
 
   if (use_memfd) {
-    rc = engine_.restore_slot_fd(model, prefix_key, restore_mfd_);
+    MemfdBucket& b = memfd_buckets_[bidx];
+    fname = b.symlink_fname;
+    rc = engine_.restore_slot_mapped_fd(model, prefix_key, b.fd, &b.map, &b.cap);
   } else {
     fname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
     fpath = cfg_.slot_cache_dir.empty() ? fname
@@ -536,7 +602,11 @@ int KvHttpServer::start() {
   if (!cfg_.slot_cache_dir.empty()) {
     std::error_code ec;
     fs::create_directories(cfg_.slot_cache_dir, ec);
-    restore_mfd_ = create_ram_memfd("mf_kv_restore");
+    (void)ensure_bucket_ready(0U);
+    uint32_t max_bytes = engine_.max_entry_bytes();
+    if (max_bytes > 0U) {
+      prewarm_restore_bucket(max_bytes);
+    }
   }
 
   listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
@@ -598,18 +668,8 @@ void KvHttpServer::stop() {
     persist_thread_.join();
   }
   close_upstream_conn();
-  if (!cfg_.slot_cache_dir.empty()) {
-    std::error_code ec;
-    for (const auto& kv : restore_symlinks_) {
-      fs::remove(cfg_.slot_cache_dir + "/" + kv.second, ec);
-    }
-  }
-  restore_symlinks_.clear();
+  release_memfd_buckets();
   slot_resident_keys_.clear();
-  if (restore_mfd_ >= 0) {
-    close(restore_mfd_);
-    restore_mfd_ = -1;
-  }
 }
 
 void KvHttpServer::serve_forever() {
@@ -793,7 +853,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
        << ",\"put_count\":" << st.put_count
        << ",\"read_only_active\":" << static_cast<int>(st.read_only_active)
        << ",\"pending_persist_jobs\":" << pending_persist_jobs()
-       << ",\"ipc_mode\":\"" << ((restore_mfd_ >= 0) ? "memfd" : "file") << "\""
+       << ",\"ipc_mode\":\"" << (has_memfd_ipc() ? "memfd" : "file") << "\""
        << ",\"slot_resident_skips\":" << slot_resident_skips_.load()
        << "}}";
     return os.str();

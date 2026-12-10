@@ -40,3 +40,35 @@ metaflux-kvd: NVMe[WD_BLACK SN7100 1TB | 0000:02:00.0 | HEALTHY | cache-hit]:
 | **v3 (1 MiB × QD=16 parallel `io_uring` + single-copy fd I/O + async background persist)** | **`6,853.3 ms`** | **`9,982.7 ms`** | **`1,666.7 ms`** | **2.0x faster 8K warm restore; zero cold NVMe write blocking; 50% lower peak RAM** |
 
 - Also supports automatic `/v1/chat/completions` system-message prefix hashing (zero client changes for OpenAI SDKs) and transparent `stream: true` SSE pass-through.
+
+## v4 Integrated `metafluxd` + Zero-Disk `memfd` IPC + 16K / 4-Tenant Live E2E (2026-12-10)
+
+All optimizations below run directly inside `services/metafluxd` (`--nvme-auto`, `-O3`) paired with stock `llama-server` loading `libggml-metaflux-vulkan.so` (`METAFLUX_NVME_AUTO=1`, `METAFLUX_NVME_MOE_TIER=1`) and zero-modification OpenAI `/v1/chat/completions` (`stream: true` SSE):
+
+- **Zero-disk `memfd` IPC**: `O_DIRECT io_uring` (`2 MiB × QD=16`) reads/writes directly into/from a 4-bucket persistent-mapped `memfd` pool (`MAP_SHARED`, pre-warmed on daemon restart) exposed to `llama-server` via cached `/proc/<pid>/fd/<mfd>` symlinks inside `--slot-save-path`.
+- **3-way ILP Hardware SSE4.2 CRC32C**: v2 4 KiB-aligned records (`kvstore.c`) verify integrity via runtime-dispatched 3-lane `crc32q` + GF(2) shift-matrix combine (pure C17 Slicing-by-8 fallback on non-SSE4.2 CPUs).
+- **HTTP/1.1 Keep-Alive + `TCP_NODELAY` + Slot Residency Fast Path**: persistent upstream socket reuse and `0 ms` skip when the same `(model, prefix_key)` is already resident in `slot_id`.
+
+### 1. Pure IPC Latency Breakdown (`8,053` tokens = `440.5 MiB` `f16` KV Slot)
+
+| Operation | Disk Bounce + SW CRC32 (v3) | `memfd` Pool + 3-Way HW CRC32C (v4) | Speedup |
+|---|---:|---:|---:|
+| `/v1/kv/restore` NVMe read + CRC (`nvme_read_ms`) | `1,016.4 ms` / `774.3 ms` | **`122.3 ms`** (warm mapped) | **`6.3x – 8.3x`** |
+| `/v1/kv/restore` Total NVMe → GPU (`total_ms`) | `1,071.2 ms` / `859.9 ms` | **`206.9 ms`** (`2.13 GB/s` E2E) | **`4.2x – 5.2x`** |
+| `/v1/kv/save` Upstream export (`upstream_save_ms`) | `1,661.2 ms` | **`173.8 ms`** | **`9.6x`** |
+| `/v1/kv/save` Total (`total_ms`) | `2,201.0 ms` | **`342.8 ms`** (`168.9 ms` NVMe write) | **`6.4x`** |
+
+### 2. 16K + 4-Tenant Multi-Context Switching on 1 GPU Slot (`Qwen2.5-7B-Instruct-Q4_K_M`, `-c 18432`, `-np 1`)
+
+Four isolated tenants (`7,594 + 9,033 + 8,066 + 16,234 = 40,927` tokens = **`2,240.7 MiB` (`2.19 GiB`) live `f16` KV cache on NVMe**) persisted asynchronously in Phase 1, followed by **full `SIGTERM` kill & cold restart of both `metafluxd` and `llama-server`** (`0 B` RAM/GPU KV left), then live SSE `stream: true` cross-tenant switching:
+
+| Step (Stock OpenAI `/v1/chat/completions`, `stream: true`) | Cold GPU Prefill | Warm SSE First-Token Latency (TTFT) | Speedup vs Cold Prefill | Tenant Secret Verified |
+|---|---:|---:|---:|---|
+| `#1` Cold-Restart → `T_16K_D` (`16,234` tok, `~900 MiB`, pre-warmed `memfd`) | `39,337.1 ms` | **`891.5 ms`** | **`44.1x`** | `MF-DELTA-16K-NVME` (PASS) |
+| `#2` Switch `16K → T_8K_A` (`7,594` tok) | `14,051.0 ms` | **`565.5 ms`** | **`24.8x`** | `MF-ALPHA-780M` (PASS) |
+| `#3` Switch `8K_A → T_8K_B` (`9,033` tok) | `17,529.2 ms` | **`553.3 ms`** | **`31.7x`** | `MF-BRAVO-URING` (PASS) |
+| `#4` Switch `8K_B → T_8K_C` (`8,066` tok) | `15,222.8 ms` | **`490.7 ms`** | **`31.0x`** | `MF-CHARLIE-MEMFD` (PASS) |
+| `#5` Switch `8K_C → T_16K_D` (`16,234` tok) | `39,337.1 ms` | **`845.9 ms`** | **`46.5x`** | `MF-DELTA-16K-NVME` (PASS) |
+| `#6` Multi-Turn Resident `T_16K_D` (`0 ms` IPC fast path) | `39,337.1 ms` | **`411.3 ms`** | **`95.6x`** | `MF-DELTA-16K-NVME` (PASS) |
+
+- Live `libggml-metaflux-vulkan.so` telemetry confirmed automatic sparse tier arming at `n_kv=16384 (>= 8192), pager_gpu_va=0xffff800353400000` with `cache-hit` NVMe profile reload.

@@ -104,6 +104,16 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
 int mf_kvstore_get_to_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
                          int dst_fd, uint32_t* out_payload_len);
 
+/* Persistent-mapping variant of mf_kvstore_get_to_fd: reuses a caller-held
+ * MAP_SHARED mapping of dst_fd across restores to eliminate per-request
+ * mmap/munmap TLB tear-downs and cold shmem page faults. */
+int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                                int dst_fd, void** io_map_ptr,
+                                size_t* io_map_cap, uint32_t* out_payload_len);
+
+/* Return largest live entry payload_len (bytes) currently indexed, or 0. */
+uint32_t mf_kvstore_max_entry_bytes(const mf_kvstore_t* store);
+
 int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,
                         uint32_t* out_payload_len);
 

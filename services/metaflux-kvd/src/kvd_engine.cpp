@@ -86,6 +86,21 @@ bool KvDaemonEngine::has_prefix_state(std::string_view model_id,
   return mf_kvstore_contains(store_, &key, nullptr) != 0;
 }
 
+uint32_t KvDaemonEngine::prefix_payload_bytes(std::string_view model_id,
+                                              std::string_view prefix_key,
+                                              uint16_t namespace_id) const {
+  if (store_ == nullptr) return 0U;
+  mf_kv_key_v1 key = build_key(model_id, prefix_key, namespace_id);
+  uint32_t len = 0U;
+  if (mf_kvstore_contains(store_, &key, &len) == 0) return 0U;
+  return len;
+}
+
+uint32_t KvDaemonEngine::max_entry_bytes() const {
+  if (store_ == nullptr) return 0U;
+  return mf_kvstore_max_entry_bytes(store_);
+}
+
 int KvDaemonEngine::save_slot_file(std::string_view model_id,
                                    std::string_view prefix_key,
                                    const std::string& slot_file_path) {
@@ -123,6 +138,17 @@ int KvDaemonEngine::restore_slot_fd(std::string_view model_id,
   if (store_ == nullptr) return MF_KV_ERR_DISABLED;
   mf_kv_key_v1 key = build_key(model_id, prefix_key, MF_KV_NS_KV_PREFIX);
   return mf_kvstore_get_to_fd(store_, &key, dst_fd, out_bytes);
+}
+
+int KvDaemonEngine::restore_slot_mapped_fd(std::string_view model_id,
+                                           std::string_view prefix_key,
+                                           int dst_fd, void** io_map_ptr,
+                                           size_t* io_map_cap,
+                                           uint32_t* out_bytes) {
+  if (store_ == nullptr) return MF_KV_ERR_DISABLED;
+  mf_kv_key_v1 key = build_key(model_id, prefix_key, MF_KV_NS_KV_PREFIX);
+  return mf_kvstore_get_to_mapped_fd(store_, &key, dst_fd, io_map_ptr,
+                                     io_map_cap, out_bytes);
 }
 
 int KvDaemonEngine::flush() {

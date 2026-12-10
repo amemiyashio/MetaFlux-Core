@@ -45,6 +45,12 @@ class KvDaemonEngine {
   bool has_prefix_state(std::string_view model_id, std::string_view prefix_key,
                         uint16_t namespace_id = MF_KV_NS_KV_PREFIX) const;
 
+  uint32_t prefix_payload_bytes(std::string_view model_id,
+                                std::string_view prefix_key,
+                                uint16_t namespace_id = MF_KV_NS_KV_PREFIX) const;
+
+  uint32_t max_entry_bytes() const;
+
   int save_slot_file(std::string_view model_id, std::string_view prefix_key,
                      const std::string& slot_file_path);
 
@@ -56,6 +62,11 @@ class KvDaemonEngine {
 
   int restore_slot_fd(std::string_view model_id, std::string_view prefix_key,
                       int dst_fd, uint32_t* out_bytes = nullptr);
+
+  int restore_slot_mapped_fd(std::string_view model_id,
+                             std::string_view prefix_key, int dst_fd,
+                             void** io_map_ptr, size_t* io_map_cap,
+                             uint32_t* out_bytes = nullptr);
 
   int flush();
 
