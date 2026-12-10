@@ -269,6 +269,29 @@ static inline void mf_q8_0_row128_to_f16(const uint8_t * src_q8, uint16_t * dst_
     }
 }
 
+static inline void mf_q4_0_row128_to_f16(const uint8_t * src_q4, uint16_t * dst_f16,
+                                         const float * f16_lut) {
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        const uint8_t * blk = src_q4 + (size_t)b * 18U;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk, sizeof(d_bits));
+        const float d = f16_lut[d_bits];
+        const uint8_t * qs = blk + 2U;
+        uint16_t * out = dst_f16 + b * 32U;
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t bv = qs[i];
+            out[i]       = mf_f32_to_f16(d * (float)((int)(bv & 0x0FU) - 8));
+            out[16U + i] = mf_f32_to_f16(d * (float)((int)(bv >> 4U) - 8));
+        }
+    }
+}
+
+static inline size_t kvtier_kv_row_bytes(enum ggml_type type) {
+    if (type == GGML_TYPE_Q8_0) return 136U;
+    if (type == GGML_TYPE_Q4_0) return 72U;
+    return 128U * sizeof(uint16_t);
+}
+
 static inline bool mf_f16_is_neg_inf_or_nan(uint16_t h) {
     const uint32_t exp = (uint32_t)(h >> 10) & 0x1FU;
     if (exp != 31U) return false;
@@ -651,6 +674,7 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
     kvtier_ensure_f16_lut();
     const float * lut = g_f16_to_f32_lut;
     const bool is_q8 = (k->type == GGML_TYPE_Q8_0);
+    const bool is_q4 = (k->type == GGML_TYPE_Q4_0);
     for (uint32_t g = 0U; g < heads_used; ++g) {
         float * dst = out_lm + g * slice;
         const uint8_t * head_base = k_bytes + (size_t)g * nb2;
@@ -663,6 +687,20 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
                     uint16_t d_bits;
                     memcpy(&d_bits, blk, sizeof(d_bits));
                     dst[j] += lut[d_bits] * (float)((int8_t)blk[2U + (c & 31U)]);
+                }
+            }
+        } else if (is_q4) {
+            for (uint32_t t = t0; t < t1; ++t) {
+                const uint8_t * row = head_base + (size_t)t * nb1;
+                for (uint32_t j = 0U; j < slice; ++j) {
+                    const uint32_t c = (j * stride < d) ? (j * stride) : (d - 1U);
+                    const uint8_t * blk = row + (size_t)(c >> 5U) * 18U;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk, sizeof(d_bits));
+                    const uint32_t off = c & 31U;
+                    const uint8_t bv = blk[2U + (off & 15U)];
+                    const int qi = (int)((off < 16U) ? (bv & 0x0FU) : (bv >> 4U)) - 8;
+                    dst[j] += lut[d_bits] * (float)qi;
                 }
             }
         } else {
@@ -980,9 +1018,11 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     const uint8_t * v_src = (const uint8_t *)v->data;
     const bool k_q8 = (k->type == GGML_TYPE_Q8_0);
     const bool v_q8 = (v->type == GGML_TYPE_Q8_0);
-    const bool k_contig = (!k_q8 && k->nb[1] == row_bytes);
-    const bool v_contig = (!v_q8 && v->nb[1] == row_bytes);
-    if (k_q8 || v_q8) kvtier_ensure_f16_lut();
+    const bool k_q4 = (k->type == GGML_TYPE_Q4_0);
+    const bool v_q4 = (v->type == GGML_TYPE_Q4_0);
+    const bool k_contig = (!k_q8 && !k_q4 && k->nb[1] == row_bytes);
+    const bool v_contig = (!v_q8 && !v_q4 && v->nb[1] == row_bytes);
+    if (k_q8 || v_q8 || k_q4 || v_q4) kvtier_ensure_f16_lut();
     const float * lut = g_f16_to_f32_lut;
 
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
@@ -993,6 +1033,11 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
         if (k_q8) {
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q8_0_row128_to_f16(ks + (size_t)(t0 + t) * k->nb[1],
+                                      (uint16_t *)(kd + (size_t)t * row_bytes), lut);
+            }
+        } else if (k_q4) {
+            for (uint32_t t = 0U; t < cnt; ++t) {
+                mf_q4_0_row128_to_f16(ks + (size_t)(t0 + t) * k->nb[1],
                                       (uint16_t *)(kd + (size_t)t * row_bytes), lut);
             }
         } else if (k_contig) {
@@ -1006,6 +1051,11 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
         if (v_q8) {
             for (uint32_t t = 0U; t < cnt; ++t) {
                 mf_q8_0_row128_to_f16(vs + (size_t)(t0 + t) * v->nb[1],
+                                      (uint16_t *)(vd + (size_t)t * row_bytes), lut);
+            }
+        } else if (v_q4) {
+            for (uint32_t t = 0U; t < cnt; ++t) {
+                mf_q4_0_row128_to_f16(vs + (size_t)(t0 + t) * v->nb[1],
                                       (uint16_t *)(vd + (size_t)t * row_bytes), lut);
             }
         } else if (v_contig) {
@@ -1076,7 +1126,7 @@ static inline uint64_t kvtier_fast_hash64(const void * data, size_t len) {
 
 static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page_idx) {
     const uint8_t * base = (const uint8_t *)k->data;
-    const size_t row_bytes = (k->type == GGML_TYPE_Q8_0) ? 136U : (128U * sizeof(uint16_t));
+    const size_t row_bytes = kvtier_kv_row_bytes(k->type);
     const size_t st_t = k->nb[1];
     const uint32_t t0 = page_idx * MF_KVTIER_PAGE_TOKENS;
     uint64_t h;
@@ -1212,7 +1262,7 @@ static void kvtier_pack_wave_parallel(const struct ggml_tensor * k,
 
 static uint64_t kvtier_compute_prefix_hash(const struct ggml_tensor * k, uint32_t n_valid) {
     const uint8_t * base = (const uint8_t *)k->data;
-    const size_t row_bytes = (k->type == GGML_TYPE_Q8_0) ? 136U : 256U;
+    const size_t row_bytes = kvtier_kv_row_bytes(k->type);
     const size_t st_t = k->nb[1];
     const uint32_t probes[5] = {0U, 32U, 64U, 128U, 192U};
     uint64_t h = 0x517CC1B727220A95ULL;
@@ -1781,11 +1831,15 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
         q->data == NULL || k->data == NULL || v->data == NULL) {
         return false;
     }
-    const bool kv_f16 = (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-    const bool kv_q8_0 = (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
-                          k->nb[0] == 34U && v->nb[0] == 34U);
+    const bool k_ok = (k->type == GGML_TYPE_F16) ||
+                      (k->type == GGML_TYPE_Q8_0 && k->nb[0] == 34U) ||
+                      (k->type == GGML_TYPE_Q4_0 && k->nb[0] == 18U);
+    const bool v_ok = (v->type == GGML_TYPE_F16) ||
+                      (v->type == GGML_TYPE_Q8_0 && v->nb[0] == 34U) ||
+                      (v->type == GGML_TYPE_Q4_0 && v->nb[0] == 18U);
+    const bool kv_quant = (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16);
     if (q->ne[1] != 1 || q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
-        (!kv_f16 && !kv_q8_0) ||
+        !k_ok || !v_ok ||
         (mask != NULL && mask->type != GGML_TYPE_F16)) {
         return false;
     }
@@ -1803,14 +1857,14 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
     if (paged_on && d == 128U && (n_head / n_head_kv) >= 2U) {
         return kvtier_try_nvme_paged_attention(node, dst_f16_va);
     }
-    /* On Vulkan-Uni, GQA-128 F16 decode runs the 100% GPU-resident 4-stage
+    /* On Vulkan-Uni, GQA-128 F16/Q8_0/Q4_0 decode runs the 100% GPU-resident 4-stage
      * DeepSelect sparse pipeline directly inside direct_dispatch (0 CPU flushes,
      * 0 CPU gather, full UniGraph capture/replay). */
-    if (!kv_q8_0 && d == 128U && (n_head / n_head_kv) >= 2U) {
+    if (d == 128U && (n_head / n_head_kv) >= 2U) {
         return false;
     }
 #endif
-    if (kv_q8_0) {
+    if (kv_quant) {
         return false;
     }
     float op_f1 = 0.0f, op_f2 = 0.0f, scale = 0.0f;

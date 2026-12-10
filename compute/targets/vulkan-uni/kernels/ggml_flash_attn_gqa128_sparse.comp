@@ -40,6 +40,12 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uv
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
   uint16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8In {
+  uint8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In {
+  int8_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -78,6 +84,39 @@ shared uint smemCnt[3u];
 
 const float kLog2E = 1.4426950408889634;
 const float kSkipScaleThreshLog2 = 6.0;
+
+float read_f16_u8(uint64_t addr) {
+  U8In b = U8In(addr);
+  return unpackHalf2x16(uint(b.data[0]) | (uint(b.data[1]) << 8u)).x;
+}
+
+uvec4 load_kv_quant_8(uint64_t row_addr, uint d8, bool is_q4) {
+  const uint blk = d8 >> 2u;
+  const uint sub = (d8 & 3u) * 8u;
+  if (!is_q4) {
+    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
+    const float d = read_f16_u8(b);
+    I8In q = I8In(b + 2ul);
+    return uvec4(
+        packHalf2x16(vec2(d * float(q.data[sub + 0u]), d * float(q.data[sub + 1u]))),
+        packHalf2x16(vec2(d * float(q.data[sub + 2u]), d * float(q.data[sub + 3u]))),
+        packHalf2x16(vec2(d * float(q.data[sub + 4u]), d * float(q.data[sub + 5u]))),
+        packHalf2x16(vec2(d * float(q.data[sub + 6u]), d * float(q.data[sub + 7u]))));
+  } else {
+    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
+    const float d = read_f16_u8(b);
+    U8In q = U8In(b + 2ul);
+    float vals[8];
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint idx = sub + e;
+      const uint bv = uint(q.data[idx & 15u]);
+      const int qi = int((idx < 16u) ? (bv & 15u) : (bv >> 4u)) - 8;
+      vals[e] = d * float(qi);
+    }
+    return uvec4(packHalf2x16(vec2(vals[0], vals[1])), packHalf2x16(vec2(vals[2], vals[3])),
+                 packHalf2x16(vec2(vals[4], vals[5])), packHalf2x16(vec2(vals[6], vals[7])));
+  }
+}
 
 void advance_sparse_tile(uint64_t sel_addr, uint p_end, uint t_end, inout uint p_idx,
                          inout uint sub_tile) {
@@ -195,6 +234,13 @@ void main() {
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool is_paged_slab = (pc.mask_pass & 64u) != 0u;
+  const bool split_kv = !is_paged_slab && ((pc.mask_pass & 512u) != 0u);
+  const bool k_q8 = !is_paged_slab && ((pc.mask_pass & 4u) != 0u);
+  const bool k_q4 = !is_paged_slab && ((pc.mask_pass & 8u) != 0u);
+  const bool v_q8 = !is_paged_slab && (split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8);
+  const bool v_q4 = !is_paged_slab && (split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4);
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
   const uint num_sel_pages = pc.mask_pass >> 16u;
 
   uint eff_n_kv = pc.n_kv;
@@ -205,9 +251,14 @@ void main() {
     eff_mask_st_t = sp.mask_st_t;
   }
 
-  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
-  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * 2ul;
-  const uint64_t kv_row_bytes = uint64_t(pc.kv_st_k) * 2ul;
+  const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
+                                   : (k_quant ? 1ul : 2ul);
+  const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
+                                   : (v_quant ? 1ul : 2ul);
+  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
+  const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
   const uint64_t paged_slot_bytes = uint64_t(pc.n_head_kv) * uint64_t(pc.kv_st_g) * 4ul;
   const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
 
@@ -245,14 +296,20 @@ void main() {
   if (cur_cnt > 0u) {
     if (load_t < cur_cnt) {
       const uint kv = smemKv[load_t];
-      const uint64_t kv_off = is_paged_slab
-                                  ? (uint64_t(kv >> 6u) * paged_slot_bytes +
-                                     uint64_t(kv & 63u) * kv_row_bytes)
-                                  : (uint64_t(kv) * kv_row_bytes);
-      const uint64_t k_row = k_head_addr + kv_off;
-      const uint64_t v_row = v_head_addr + kv_off;
-      const uvec4 k4 = Uvec4In(k_row).data[load_d];
-      const uvec4 v4 = Uvec4In(v_row).data[load_d];
+      const uint64_t k_off = is_paged_slab
+                                 ? (uint64_t(kv >> 6u) * paged_slot_bytes +
+                                    uint64_t(kv & 63u) * k_row_bytes)
+                                 : (uint64_t(kv) * k_row_bytes);
+      const uint64_t v_off = is_paged_slab
+                                 ? (uint64_t(kv >> 6u) * paged_slot_bytes +
+                                    uint64_t(kv & 63u) * v_row_bytes)
+                                 : (uint64_t(kv) * v_row_bytes);
+      const uint64_t k_row = k_head_addr + k_off;
+      const uint64_t v_row = v_head_addr + v_off;
+      const uvec4 k4 = !k_quant ? Uvec4In(k_row).data[load_d]
+                                : load_kv_quant_8(k_row, load_d, k_q4);
+      const uvec4 v4 = !v_quant ? Uvec4In(v_row).data[load_d]
+                                : load_kv_quant_8(v_row, load_d, v_q4);
       smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
       smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
     }
@@ -274,14 +331,18 @@ void main() {
       uvec4 v_pref = uvec4(0u);
       if (load_t < next_cnt) {
         const uint nkv = smemKv[pref_slot * 16u + load_t];
-        const uint64_t kv_off = is_paged_slab
-                                    ? (uint64_t(nkv >> 6u) * paged_slot_bytes +
-                                       uint64_t(nkv & 63u) * kv_row_bytes)
-                                    : (uint64_t(nkv) * kv_row_bytes);
-        const uint64_t k_row = k_head_addr + kv_off;
-        const uint64_t v_row = v_head_addr + kv_off;
-        k_pref = Uvec4In(k_row).data[load_d];
-        v_pref = Uvec4In(v_row).data[load_d];
+        const uint64_t k_off = is_paged_slab
+                                   ? (uint64_t(nkv >> 6u) * paged_slot_bytes +
+                                      uint64_t(nkv & 63u) * k_row_bytes)
+                                   : (uint64_t(nkv) * k_row_bytes);
+        const uint64_t v_off = is_paged_slab
+                                   ? (uint64_t(nkv >> 6u) * paged_slot_bytes +
+                                      uint64_t(nkv & 63u) * v_row_bytes)
+                                   : (uint64_t(nkv) * v_row_bytes);
+        const uint64_t k_row = k_head_addr + k_off;
+        const uint64_t v_row = v_head_addr + v_off;
+        k_pref = !k_quant ? Uvec4In(k_row).data[load_d] : load_kv_quant_8(k_row, load_d, k_q4);
+        v_pref = !v_quant ? Uvec4In(v_row).data[load_d] : load_kv_quant_8(v_row, load_d, v_q4);
       }
 
       if (active_wave) {

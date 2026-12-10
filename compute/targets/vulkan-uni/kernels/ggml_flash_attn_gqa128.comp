@@ -277,11 +277,15 @@ void main() {
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool out_f16 = (pc.mask_pass & 2u) != 0u;
-  const bool kv_q8 = (pc.mask_pass & 4u) != 0u;
-  const bool kv_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool split_kv = (pc.mask_pass & 512u) != 0u;
+  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
+  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
+  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
-  const bool kv_quant = kv_q8 || kv_q4;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
 
   uint eff_n_kv = pc.n_kv;
   uint eff_mask_st_t = pc.mask_st_t;
@@ -295,11 +299,14 @@ void main() {
     eff_n_kv = min(eff_n_kv, base_pos + token + 1u);
   }
 
-  const uint64_t k_head_addr =
-      pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * (kv_quant ? 1ul : 2ul);
-  const uint64_t v_head_addr =
-      pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * (kv_quant ? 1ul : 2ul);
-  const uint64_t kv_row_bytes = uint64_t(pc.kv_st_k) * (kv_quant ? 1ul : 2ul);
+  const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
+                                   : (k_quant ? 1ul : 2ul);
+  const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
+                                   : (v_quant ? 1ul : 2ul);
+  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
+  const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
   const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint t_start = 0u;
@@ -333,10 +340,10 @@ void main() {
     // Load batch 0 K/V into stage 0 while wave 0 collects batch 1 into slot 1.
     if (load_t < cur_cnt) {
       const uint kv = smemKv[load_t];
-      const uint64_t k_row = k_head_addr + uint64_t(kv) * kv_row_bytes;
-      const uint64_t v_row = v_head_addr + uint64_t(kv) * kv_row_bytes;
-      const uvec4 k4 = !kv_quant ? Uvec4In(k_row).data[load_d] : load_kv_quant_8(k_row, load_d, kv_q4);
-      const uvec4 v4 = !kv_quant ? Uvec4In(v_row).data[load_d] : load_kv_quant_8(v_row, load_d, kv_q4);
+      const uint64_t k_row = k_head_addr + uint64_t(kv) * k_row_bytes;
+      const uint64_t v_row = v_head_addr + uint64_t(kv) * v_row_bytes;
+      const uvec4 k4 = !k_quant ? Uvec4In(k_row).data[load_d] : load_kv_quant_8(k_row, load_d, k_q4);
+      const uvec4 v4 = !v_quant ? Uvec4In(v_row).data[load_d] : load_kv_quant_8(v_row, load_d, v_q4);
       smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
       smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
     }
@@ -358,15 +365,10 @@ void main() {
       uvec4 v_pref = uvec4(0u);
       if (load_t < next_cnt) {
         const uint nkv = smemKv[pref_slot * 16u + load_t];
-        const uint64_t k_row = k_head_addr + uint64_t(nkv) * kv_row_bytes;
-        const uint64_t v_row = v_head_addr + uint64_t(nkv) * kv_row_bytes;
-        if (!kv_quant) {
-          k_pref = Uvec4In(k_row).data[load_d];
-          v_pref = Uvec4In(v_row).data[load_d];
-        } else {
-          k_pref = load_kv_quant_8(k_row, load_d, kv_q4);
-          v_pref = load_kv_quant_8(v_row, load_d, kv_q4);
-        }
+        const uint64_t k_row = k_head_addr + uint64_t(nkv) * k_row_bytes;
+        const uint64_t v_row = v_head_addr + uint64_t(nkv) * v_row_bytes;
+        k_pref = !k_quant ? Uvec4In(k_row).data[load_d] : load_kv_quant_8(k_row, load_d, k_q4);
+        v_pref = !v_quant ? Uvec4In(v_row).data[load_d] : load_kv_quant_8(v_row, load_d, v_q4);
       }
 
       if (active_wave) {

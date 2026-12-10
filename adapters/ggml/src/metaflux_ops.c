@@ -269,6 +269,19 @@ bool mf_ops_dispatch_glu_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
 
 /* -------------------------------------------------------------- attention */
 
+static size_t mf_kv_type_row128_bytes(enum ggml_type t) {
+    if (t == GGML_TYPE_Q8_0) return 136U;
+    if (t == GGML_TYPE_Q4_0) return 72U;
+    return 256U;
+}
+
+static bool mf_kv_tensor_valid(const struct ggml_tensor * t) {
+    if (t->type == GGML_TYPE_F16) return (size_t) t->nb[0] == sizeof(uint16_t);
+    if (t->type == GGML_TYPE_Q8_0) return (size_t) t->nb[0] == 34U;
+    if (t->type == GGML_TYPE_Q4_0) return (size_t) t->nb[0] == 18U;
+    return false;
+}
+
 static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_t * n_kv,
                           uint32_t * n_head, uint32_t * n_head_kv, uint32_t * n_q, uint32_t * mask_pass,
                           float * scale) {
@@ -295,30 +308,34 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
         return false;
     }
 #endif
+    const bool kv_same = (k->type == v->type);
     const bool kv_f16 = (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-    const bool kv_q8_0 = (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0);
-    const bool kv_q4_0 = (k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0);
-    const bool kv_quant = kv_q8_0 || kv_q4_0;
-    if (node->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || (!kv_f16 && !kv_quant)) {
+    const bool kv_quant = (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16);
+    if (node->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
+        !mf_kv_tensor_valid(k) || !mf_kv_tensor_valid(v)) {
         return false;
     }
     if ((size_t) q->nb[0] != sizeof(float) || (size_t) node->nb[0] != sizeof(float)) {
         return false;
     }
-    if (kv_f16 && ((size_t) k->nb[0] != sizeof(uint16_t) || (size_t) v->nb[0] != sizeof(uint16_t))) {
-        return false;
-    }
-    if (kv_q8_0 && ((size_t) k->nb[0] != 34U || (size_t) v->nb[0] != 34U ||
-                    k->nb[1] != v->nb[1] || k->nb[2] != v->nb[2])) {
-        return false;
-    }
-    if (kv_q4_0 && ((size_t) k->nb[0] != 18U || (size_t) v->nb[0] != 18U ||
-                    k->nb[1] != v->nb[1] || k->nb[2] != v->nb[2])) {
-        return false;
-    }
     const int64_t dk = q->ne[0];
     if (dk <= 0 || (dk % 8) != 0 || k->ne[0] != dk || v->ne[0] != dk || node->ne[0] != dk) {
         return false;
+    }
+    if (kv_same) {
+        if (kv_quant && (k->nb[1] != v->nb[1] || k->nb[2] != v->nb[2])) {
+            return false;
+        }
+    } else {
+        if (dk != 128) return false;
+        const size_t k_rb = mf_kv_type_row128_bytes(k->type);
+        const size_t v_rb = mf_kv_type_row128_bytes(v->type);
+        if ((k->nb[1] % k_rb) != 0 || (k->nb[2] % k_rb) != 0 ||
+            (v->nb[1] % v_rb) != 0 || (v->nb[2] % v_rb) != 0 ||
+            (k->nb[1] / k_rb) != (v->nb[1] / v_rb) ||
+            (k->nb[2] / k_rb) != (v->nb[2] / v_rb)) {
+            return false;
+        }
     }
     if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || node->ne[3] != 1) {
         return false;
@@ -333,8 +350,9 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
     const bool gqa128_streaming = (dk == 128) && ((q->ne[2] / k->ne[2]) >= 2) &&
         ((q->nb[1] % 16) == 0) && ((q->nb[2] % 16) == 0) &&
         ((node->nb[1] % 16) == 0) && ((node->nb[2] % 16) == 0) &&
-        (kv_quant ? (((k->nb[1] % 2) == 0) && ((k->nb[2] % 2) == 0))
-                  : (((k->nb[1] % 16) == 0) && ((k->nb[2] % 16) == 0)));
+        (kv_f16 ? (((k->nb[1] % 16) == 0) && ((k->nb[2] % 16) == 0))
+                : (((k->nb[1] % 2) == 0) && ((k->nb[2] % 2) == 0) &&
+                   ((v->nb[1] % 2) == 0) && ((v->nb[2] % 2) == 0)));
     if (kv_quant && !gqa128_streaming) {
         return false;
     }
@@ -420,18 +438,28 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     args->n_head_kv = n_head_kv;
     args->n_q = n_q;
     args->scale = scale;
-    const bool kv_q8_0 = (k->type == GGML_TYPE_Q8_0);
-    const bool kv_q4_0 = (k->type == GGML_TYPE_Q4_0);
-    const bool kv_quant = kv_q8_0 || kv_q4_0;
+    const bool k_q8_0 = (k->type == GGML_TYPE_Q8_0);
+    const bool k_q4_0 = (k->type == GGML_TYPE_Q4_0);
+    const bool v_q8_0 = (v->type == GGML_TYPE_Q8_0);
+    const bool v_q4_0 = (v->type == GGML_TYPE_Q4_0);
+    const bool split_kv = (k->type != v->type);
+    const bool kv_quant = k_q8_0 || k_q4_0 || v_q8_0 || v_q4_0;
     args->q_st_t = (uint32_t) (q->nb[1] / sizeof(float));
     args->q_st_h = (uint32_t) (q->nb[2] / sizeof(float));
-    args->kv_st_k = kv_quant ? (uint32_t) k->nb[1] : (uint32_t) (k->nb[1] / sizeof(uint16_t));
-    args->kv_st_g = kv_quant ? (uint32_t) k->nb[2] : (uint32_t) (k->nb[2] / sizeof(uint16_t));
+    if (split_kv) {
+        const size_t k_rb = mf_kv_type_row128_bytes(k->type);
+        args->kv_st_k = (uint32_t) (k->nb[1] / k_rb);
+        args->kv_st_g = (uint32_t) (k->nb[2] / k_rb);
+    } else {
+        args->kv_st_k = kv_quant ? (uint32_t) k->nb[1] : (uint32_t) (k->nb[1] / sizeof(uint16_t));
+        args->kv_st_g = kv_quant ? (uint32_t) k->nb[2] : (uint32_t) (k->nb[2] / sizeof(uint16_t));
+    }
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
-    args->mask_pass = mask_pass | (kv_q8_0 ? 4U : 0U) | (kv_q4_0 ? 8U : 0U) |
-                      (sinks_va != 0ULL ? 32U : 0U);
+    args->mask_pass = mask_pass | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
+                      (sinks_va != 0ULL ? 32U : 0U) |
+                      (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     sargs.sinks = sinks_va;
     /* Diagnostic scans touch the entire strided KV span on the host. Keep them
      * out of normal GPU execution, including after an audit budget is spent. */
@@ -491,18 +519,28 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     args->n_head_kv = n_head_kv;
     args->n_q = n_q;
     args->scale = scale;
-    const bool kv_q8_0 = (k->type == GGML_TYPE_Q8_0);
-    const bool kv_q4_0 = (k->type == GGML_TYPE_Q4_0);
-    const bool kv_quant = kv_q8_0 || kv_q4_0;
+    const bool k_q8_0 = (k->type == GGML_TYPE_Q8_0);
+    const bool k_q4_0 = (k->type == GGML_TYPE_Q4_0);
+    const bool v_q8_0 = (v->type == GGML_TYPE_Q8_0);
+    const bool v_q4_0 = (v->type == GGML_TYPE_Q4_0);
+    const bool split_kv = (k->type != v->type);
+    const bool kv_quant = k_q8_0 || k_q4_0 || v_q8_0 || v_q4_0;
     args->q_st_t = (uint32_t) (q->nb[1] / sizeof(float));
     args->q_st_h = (uint32_t) (q->nb[2] / sizeof(float));
-    args->kv_st_k = kv_quant ? (uint32_t) k->nb[1] : (uint32_t) (k->nb[1] / sizeof(uint16_t));
-    args->kv_st_g = kv_quant ? (uint32_t) k->nb[2] : (uint32_t) (k->nb[2] / sizeof(uint16_t));
+    if (split_kv) {
+        const size_t k_rb = mf_kv_type_row128_bytes(k->type);
+        args->kv_st_k = (uint32_t) (k->nb[1] / k_rb);
+        args->kv_st_g = (uint32_t) (k->nb[2] / k_rb);
+    } else {
+        args->kv_st_k = kv_quant ? (uint32_t) k->nb[1] : (uint32_t) (k->nb[1] / sizeof(uint16_t));
+        args->kv_st_g = kv_quant ? (uint32_t) k->nb[2] : (uint32_t) (k->nb[2] / sizeof(uint16_t));
+    }
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
-    args->mask_pass = mask_pass | 2U | (kv_q8_0 ? 4U : 0U) | (kv_q4_0 ? 8U : 0U) |
-                      (sinks_va != 0ULL ? 32U : 0U);
+    args->mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
+                      (sinks_va != 0ULL ? 32U : 0U) |
+                      (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     sargs.sinks = sinks_va;
     const bool launched = (sinks_va != 0ULL)
         ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)

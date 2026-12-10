@@ -451,26 +451,33 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   float* v_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
   assert(k_ref != NULL && v_ref != NULL);
 
-  for (uint32_t fmt = 0U; fmt < 2U; ++fmt) {
-    const int is_q4 = (fmt == 1U);
-    const size_t blk_bytes = is_q4 ? 18U : 34U;
-    const size_t row_bytes = 4U * blk_bytes; /* D=128 = 4 blocks of 32 */
-    const size_t kv_st_g = row_bytes;
-    const size_t kv_st_k = (size_t)n_head_kv * row_bytes;
-    const size_t kv_bytes = (size_t)n_kv * kv_st_k;
+  for (uint32_t fmt = 0U; fmt < 3U; ++fmt) {
+    const int k_is_q4 = (fmt == 1U);
+    const int v_is_q4 = (fmt == 1U || fmt == 2U);
+    const int split_kv = (fmt == 2U);
+    const size_t k_blk_bytes = k_is_q4 ? 18U : 34U;
+    const size_t v_blk_bytes = v_is_q4 ? 18U : 34U;
+    const size_t k_row_bytes = 4U * k_blk_bytes;
+    const size_t v_row_bytes = 4U * v_blk_bytes;
+    const size_t k_st_g = k_row_bytes;
+    const size_t k_st_k = (size_t)n_head_kv * k_row_bytes;
+    const size_t v_st_g = v_row_bytes;
+    const size_t v_st_k = (size_t)n_head_kv * v_row_bytes;
+    const size_t k_bytes = (size_t)n_kv * k_st_k;
+    const size_t v_bytes = (size_t)n_kv * v_st_k;
 
     void *k_host = NULL, *v_host = NULL;
     uint64_t k_va = 0ULL, v_va = 0ULL;
-    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &k_host, &k_va) == 0);
-    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &v_host, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_host, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_host, &v_va) == 0);
     uint8_t* kb = (uint8_t*)k_host;
     uint8_t* vb = (uint8_t*)v_host;
 
     for (uint32_t t = 0U; t < n_kv; ++t) {
       for (uint32_t g = 0U; g < n_head_kv; ++g) {
         for (uint32_t b = 0U; b < 4U; ++b) {
-          uint8_t* kp = kb + (size_t)t * kv_st_k + (size_t)g * kv_st_g + b * blk_bytes;
-          uint8_t* vp = vb + (size_t)t * kv_st_k + (size_t)g * kv_st_g + b * blk_bytes;
+          uint8_t* kp = kb + (size_t)t * k_st_k + (size_t)g * k_st_g + b * k_blk_bytes;
+          uint8_t* vp = vb + (size_t)t * v_st_k + (size_t)g * v_st_g + b * v_blk_bytes;
           const float kd_raw = 0.012f + 0.004f * (float)((t + g + b) & 7U);
           const float vd_raw = 0.015f + 0.003f * (float)((t * 3U + g + b) & 7U);
           const uint16_t kd_h = test_f32_to_f16(kd_raw);
@@ -481,29 +488,36 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
           memcpy(vp, &vd_h, 2U);
           float* kr = k_ref + ((size_t)t * n_head_kv + g) * dv + b * 32U;
           float* vr = v_ref + ((size_t)t * n_head_kv + g) * dv + b * 32U;
-          if (!is_q4) {
+          if (!k_is_q4) {
             int8_t* kq = (int8_t*)(kp + 2U);
-            int8_t* vq = (int8_t*)(vp + 2U);
             for (uint32_t e = 0U; e < 32U; ++e) {
               const int8_t kv_i = (int8_t)(((int)((t * 17U + g * 31U + b * 13U + e * 7U) % 121U)) - 60);
-              const int8_t vv_i = (int8_t)(((int)((t * 23U + g * 19U + b * 11U + e * 5U) % 121U)) - 60);
               kq[e] = kv_i;
-              vq[e] = vv_i;
               kr[e] = kd * (float)kv_i;
-              vr[e] = vd * (float)vv_i;
             }
           } else {
             uint8_t* kq = kp + 2U;
-            uint8_t* vq = vp + 2U;
             for (uint32_t e = 0U; e < 16U; ++e) {
               const uint8_t klo = (uint8_t)((t * 7U + g * 5U + b * 3U + e) & 15U);
               const uint8_t khi = (uint8_t)((t * 11U + g * 3U + b * 7U + e + 5U) & 15U);
-              const uint8_t vlo = (uint8_t)((t * 13U + g * 9U + b * 5U + e + 2U) & 15U);
-              const uint8_t vhi = (uint8_t)((t * 5U + g * 11U + b * 9U + e + 7U) & 15U);
               kq[e] = (uint8_t)(klo | (khi << 4));
-              vq[e] = (uint8_t)(vlo | (vhi << 4));
               kr[e] = kd * (float)((int)klo - 8);
               kr[16U + e] = kd * (float)((int)khi - 8);
+            }
+          }
+          if (!v_is_q4) {
+            int8_t* vq = (int8_t*)(vp + 2U);
+            for (uint32_t e = 0U; e < 32U; ++e) {
+              const int8_t vv_i = (int8_t)(((int)((t * 23U + g * 19U + b * 11U + e * 5U) % 121U)) - 60);
+              vq[e] = vv_i;
+              vr[e] = vd * (float)vv_i;
+            }
+          } else {
+            uint8_t* vq = vp + 2U;
+            for (uint32_t e = 0U; e < 16U; ++e) {
+              const uint8_t vlo = (uint8_t)((t * 13U + g * 9U + b * 5U + e + 2U) & 15U);
+              const uint8_t vhi = (uint8_t)((t * 5U + g * 11U + b * 9U + e + 7U) & 15U);
+              vq[e] = (uint8_t)(vlo | (vhi << 4));
               vr[e] = vd * (float)((int)vlo - 8);
               vr[16U + e] = vd * (float)((int)vhi - 8);
             }
@@ -528,12 +542,13 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
     areq.scale = scale;
     areq.q_st_t = n_head * dv;
     areq.q_st_h = dv;
-    areq.kv_st_k = (uint32_t)kv_st_k;
-    areq.kv_st_g = (uint32_t)kv_st_g;
+    areq.kv_st_k = split_kv ? n_head_kv : (uint32_t)k_st_k;
+    areq.kv_st_g = split_kv ? 1U : (uint32_t)k_st_g;
     areq.mask_st_t = 0U;
     areq.out_st_h = dv;
     areq.out_st_t = n_head * dv;
-    areq.mask_pass = (is_q4 ? 8U : 4U) | 16U; /* kv_q4_0/kv_q8_0 + causal */
+    areq.mask_pass = (k_is_q4 ? 8U : 4U) | 16U |
+                     (split_kv ? (512U | (v_is_q4 ? 256U : 128U)) : 0U);
 
     mf_compute_context ctx = mf_vk_direct_context();
     assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq),
@@ -574,13 +589,14 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
         }
       }
     }
+    const char* tag = (fmt == 0U) ? "Q8_0" : ((fmt == 1U) ? "Q4_0" : "K=Q8_0/V=Q4_0");
     printf("WMMA CoopMat FlashAttn-2 %s KV Parity (n_q=%u, n_kv=%u, causal): worst_err=%.3e (PASS)\n",
-           is_q4 ? "Q4_0" : "Q8_0", n_q, n_kv, worst);
+           tag, n_q, n_kv, worst);
     fflush(stdout);
     assert(worst < 2.5e-3);
 
-    (void)mf_vk_direct_free(v_host, kv_bytes);
-    (void)mf_vk_direct_free(k_host, kv_bytes);
+    (void)mf_vk_direct_free(v_host, v_bytes);
+    (void)mf_vk_direct_free(k_host, k_bytes);
   }
 
   free(v_ref);

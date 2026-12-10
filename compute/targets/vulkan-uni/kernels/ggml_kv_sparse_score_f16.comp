@@ -59,7 +59,7 @@ layout(push_constant, std430) uniform Push {
   uint max_pages;
   uint sink_pages;
   uint recent_pages;
-  uint flags; // bit0: has_mask
+  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0
 } pc;
 
 shared float s_sg_sums[8];
@@ -104,13 +104,49 @@ void main() {
   float lm_val = 0.0;
   if (cached_fp != expected_fp) {
     if (active_dim) {
-      const uint64_t k_head_base = pc.k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * 2ul;
-      const uint64_t row_bytes = uint64_t(pc.kv_st_k) * 2ul;
+      const bool split_kv = (pc.flags & 512u) != 0u;
+      const bool kv_q8 = (pc.flags & 4u) != 0u;
+      const bool kv_q4 = (pc.flags & 8u) != 0u;
+      const bool kv_quant = kv_q8 || kv_q4;
+      const uint64_t elem_bytes = split_kv ? (kv_q8 ? 136ul : (kv_q4 ? 72ul : 256ul))
+                                           : (kv_quant ? 1ul : 2ul);
+      const uint64_t k_head_base = pc.k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * elem_bytes;
+      const uint64_t row_bytes = uint64_t(pc.kv_st_k) * elem_bytes;
       float acc = 0.0;
       const uint t_base = p * 64u;
-      for (uint t = 0u; t < cur_tok_cnt; ++t) {
-        const uint h16 = uint(U16In(k_head_base + uint64_t(t_base + t) * row_bytes).data[c]);
-        acc += unpackHalf2x16(h16).x;
+      if (kv_q8) {
+        const uint blk = c >> 5u;
+        const uint off = c & 31u;
+        const uint u16_idx = 1u + (off >> 1u);
+        const int bit_off = int((off & 1u) * 8u);
+        for (uint t = 0u; t < cur_tok_cnt; ++t) {
+          const uint64_t b = k_head_base + uint64_t(t_base + t) * row_bytes + uint64_t(blk) * 34ul;
+          U16In B = U16In(b);
+          const float d = unpackHalf2x16(uint(B.data[0])).x;
+          const int w = int(uint(B.data[u16_idx]));
+          acc += d * float(bitfieldExtract(w, bit_off, 8));
+        }
+      } else if (kv_q4) {
+        const uint blk = c >> 5u;
+        const uint off = c & 31u;
+        const uint bi = off & 15u;
+        const uint u16_idx = 1u + (bi >> 1u);
+        const bool hi_byte = (bi & 1u) != 0u;
+        const bool hi_nib = off >= 16u;
+        for (uint t = 0u; t < cur_tok_cnt; ++t) {
+          const uint64_t b = k_head_base + uint64_t(t_base + t) * row_bytes + uint64_t(blk) * 18ul;
+          U16In B = U16In(b);
+          const float d = unpackHalf2x16(uint(B.data[0])).x;
+          const uint w = uint(B.data[u16_idx]);
+          const uint bv = hi_byte ? (w >> 8u) : (w & 255u);
+          const uint nib = hi_nib ? ((bv >> 4u) & 15u) : (bv & 15u);
+          acc += d * float(int(nib) - 8);
+        }
+      } else {
+        for (uint t = 0u; t < cur_tok_cnt; ++t) {
+          const uint h16 = uint(U16In(k_head_base + uint64_t(t_base + t) * row_bytes).data[c]);
+          acc += unpackHalf2x16(h16).x;
+        }
       }
       lm_val = acc / float(cur_tok_cnt);
     }

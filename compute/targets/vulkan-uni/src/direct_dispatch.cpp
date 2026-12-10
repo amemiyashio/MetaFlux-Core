@@ -2033,7 +2033,7 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   sc_pc.max_pages = launch_pages;
   sc_pc.sink_pages = cfg.sink_pages;
   sc_pc.recent_pages = cfg.recent_pages;
-  sc_pc.flags = (eff_mask_pass & 1U);
+  sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U));
   if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U, false,
                      false)) {
     return false;
@@ -2100,10 +2100,15 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     return false;
   }
   const bool out_f16 = (req->mask_pass & 2U) != 0U;
-  const bool kv_q8 = (req->mask_pass & 4U) != 0U;
-  const bool kv_q4 = (req->mask_pass & 8U) != 0U;
-  const bool kv_quant = kv_q8 || kv_q4;
-  if (kv_q8 && kv_q4) return false;
+  const bool split_kv = (req->mask_pass & 512U) != 0U;
+  const bool k_q8 = (req->mask_pass & 4U) != 0U;
+  const bool k_q4 = (req->mask_pass & 8U) != 0U;
+  const bool v_q8 = split_kv ? ((req->mask_pass & 128U) != 0U) : k_q8;
+  const bool v_q4 = split_kv ? ((req->mask_pass & 256U) != 0U) : k_q4;
+  if ((k_q8 && k_q4) || (v_q8 && v_q4)) return false;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
+  const bool kv_quant = k_quant || v_quant;
 
   const std::uint32_t eff_mask_pass =
       (sinks_va != 0U) ? (req->mask_pass | 32U) : (req->mask_pass & ~32U);
@@ -2125,14 +2130,15 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       req->dv == 128U && (req->n_head % req->n_head_kv) == 0U &&
       (req->n_head / req->n_head_kv) >= 2U && (req->q & 15ULL) == 0ULL &&
       ((req->out & (out_f16 ? 7ULL : 15ULL)) == 0ULL) &&
-      (kv_quant ? ((req->k & 1ULL) == 0ULL && (req->v & 1ULL) == 0ULL)
-                : ((req->k & 15ULL) == 0ULL && (req->v & 15ULL) == 0ULL)) &&
+      ((req->k & (k_quant ? 1ULL : 15ULL)) == 0ULL) &&
+      ((req->v & (v_quant ? 1ULL : 15ULL)) == 0ULL) &&
       (req->q_st_t & 3U) == 0U && (req->q_st_h & 3U) == 0U &&
       (req->out_st_t & 3U) == 0U && (req->out_st_h & 3U) == 0U &&
       (!out_f16 || (req->out_st_h == 128U && req->out_st_t == req->n_head * 128U)) &&
-      (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
-                : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U));
-  if ((out_f16 || kv_quant) && !gqa_eligible) return false;
+      (split_kv ? (req->kv_st_k > 0U && req->kv_st_g > 0U)
+                : (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
+                            : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U)));
+  if ((out_f16 || kv_quant || split_kv) && !gqa_eligible) return false;
 
   if (gqa_eligible) {
     std::uint64_t ranges_va = 0U;
@@ -2178,9 +2184,8 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     const std::uint32_t q_chunks = (group + 7U) >> 3U;
 
     // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
-    // 100% UniGraph replayable).
-    if (!kv_quant &&
-        try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
+    // 100% UniGraph replayable) — supports F16, Q8_0, and Q4_0 KV caches.
+    if (try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
                                           pc, q_chunks)) {
       return true;
     }

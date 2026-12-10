@@ -206,9 +206,13 @@ void main() {
   // Reverse-Q causal scheduling: launch longest causal rows first to prevent 12-CU tail stragglers.
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool out_f16 = (pc.mask_pass & 2u) != 0u;
-  const bool kv_q8 = (pc.mask_pass & 4u) != 0u;
-  const bool kv_q4 = (pc.mask_pass & 8u) != 0u;
-  const bool kv_quant = kv_q8 || kv_q4;
+  const bool split_kv = (pc.mask_pass & 512u) != 0u;
+  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
+  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
+  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
@@ -305,10 +309,14 @@ void main() {
     }
   }
 
-  const uint64_t kv_elem_bytes = kv_quant ? 1ul : 2ul;
-  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * kv_elem_bytes;
-  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * kv_elem_bytes;
-  const uint64_t kv_row_bytes = uint64_t(pc.kv_st_k) * kv_elem_bytes;
+  const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
+                                   : (k_quant ? 1ul : 2ul);
+  const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
+                                   : (v_quant ? 1ul : 2ul);
+  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
+  const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
 
   float m_max = -3.402823466e+38;
   float l_sum = 0.0;
@@ -349,36 +357,42 @@ void main() {
         continue;
       }
     }
-    if (!kv_quant) {
+    if (!k_quant) {
       for (uint idx = tid; idx < BC * 16u; idx += 128u) {
         const uint j = idx >> 4u;
         const uint dv = idx & 15u;
-        if (j < tile_len) {
-          const uint64_t off = uint64_t(kv_start + j) * kv_row_bytes;
-          smemKV[j * KV_STRIDE + dv] = Uvec4In(k_head_addr + off).data[dv];
-          smemKV[(32u + j) * KV_STRIDE + dv] = Uvec4In(v_head_addr + off).data[dv];
-        } else {
-          smemKV[j * KV_STRIDE + dv] = uvec4(0u);
-          smemKV[(32u + j) * KV_STRIDE + dv] = uvec4(0u);
-        }
+        smemKV[j * KV_STRIDE + dv] =
+            (j < tile_len) ? Uvec4In(k_head_addr + uint64_t(kv_start + j) * k_row_bytes).data[dv]
+                           : uvec4(0u);
       }
     } else {
-      // Exact 1-to-1 thread-to-block mapping: 128 threads = BC(32) rows x 4 quant blocks(D=128).
       const uint j = tid >> 2u;
       const uint blk = tid & 3u;
       const uint k_row_off = j * KV_STRIDE;
-      const uint v_row_off = (32u + j) * KV_STRIDE;
       if (j < tile_len) {
-        const uint64_t off = uint64_t(kv_start + j) * kv_row_bytes;
-        load_kv_quant_block32(k_head_addr + off, blk, kv_q4, k_row_off);
-        load_kv_quant_block32(v_head_addr + off, blk, kv_q4, v_row_off);
+        load_kv_quant_block32(k_head_addr + uint64_t(kv_start + j) * k_row_bytes, blk, k_q4, k_row_off);
       } else {
         const uint kb = k_row_off + blk * 4u;
+        for (uint g = 0u; g < 4u; ++g) smemKV[kb + g] = uvec4(0u);
+      }
+    }
+    if (!v_quant) {
+      for (uint idx = tid; idx < BC * 16u; idx += 128u) {
+        const uint j = idx >> 4u;
+        const uint dv = idx & 15u;
+        smemKV[(32u + j) * KV_STRIDE + dv] =
+            (j < tile_len) ? Uvec4In(v_head_addr + uint64_t(kv_start + j) * v_row_bytes).data[dv]
+                           : uvec4(0u);
+      }
+    } else {
+      const uint j = tid >> 2u;
+      const uint blk = tid & 3u;
+      const uint v_row_off = (32u + j) * KV_STRIDE;
+      if (j < tile_len) {
+        load_kv_quant_block32(v_head_addr + uint64_t(kv_start + j) * v_row_bytes, blk, v_q4, v_row_off);
+      } else {
         const uint vb = v_row_off + blk * 4u;
-        for (uint g = 0u; g < 4u; ++g) {
-          smemKV[kb + g] = uvec4(0u);
-          smemKV[vb + g] = uvec4(0u);
-        }
+        for (uint g = 0u; g < 4u; ++g) smemKV[vb + g] = uvec4(0u);
       }
     }
     barrier();
