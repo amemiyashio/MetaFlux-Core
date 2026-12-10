@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -16,13 +17,14 @@
 #include "metaflux/transports/blockio.h"
 
 #define MF_KVSTORE_ALIGN 4096U
+#define MF_KVSTORE_HDR_STRIDE 4096U
 #define MF_KVSTORE_REC_MAGIC 0x4D464B56U /* 'MFKV' */
 #define MF_KVSTORE_IDX_MAGIC 0x4D464958U /* 'MFIX' */
 #define MF_KVSTORE_IDX_VERSION 1U
 #define MF_KVSTORE_DEFAULT_MAX_ENTRIES 65536U
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
-#define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
+#define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
 #define MF_KVSTORE_WAVE_MAX_SQES 16U
 
 static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
@@ -202,6 +204,93 @@ static uint32_t crc32_ieee(const void* data, size_t len) {
     crc = (crc >> 8) ^ tbl[0][(crc ^ *p++) & 0xFFU];
   }
   return ~crc;
+}
+
+static uint32_t crc32c_sw(const uint8_t* p, size_t len) {
+  static uint32_t tbl[8][256];
+  static int initialized = 0;
+  if (!initialized) {
+    for (uint32_t i = 0; i < 256U; ++i) {
+      uint32_t c = i;
+      for (int b = 0; b < 8; ++b) {
+        c = (c >> 1) ^ (0x82F63B78U & -(c & 1U));
+      }
+      tbl[0][i] = c;
+    }
+    for (uint32_t t = 1; t < 8U; ++t) {
+      for (uint32_t i = 0; i < 256U; ++i) {
+        uint32_t c = tbl[t - 1U][i];
+        tbl[t][i] = (c >> 8) ^ tbl[0][c & 0xFFU];
+      }
+    }
+    initialized = 1;
+  }
+  uint32_t crc = 0xFFFFFFFFU;
+  while (len >= 8U) {
+    uint32_t lo, hi;
+    memcpy(&lo, p, 4U);
+    memcpy(&hi, p + 4U, 4U);
+    lo ^= crc;
+    crc = tbl[7][lo & 0xFFU] ^ tbl[6][(lo >> 8) & 0xFFU] ^
+          tbl[5][(lo >> 16) & 0xFFU] ^ tbl[4][(lo >> 24) & 0xFFU] ^
+          tbl[3][hi & 0xFFU] ^ tbl[2][(hi >> 8) & 0xFFU] ^
+          tbl[1][(hi >> 16) & 0xFFU] ^ tbl[0][(hi >> 24) & 0xFFU];
+    p += 8U;
+    len -= 8U;
+  }
+  while (len-- > 0U) {
+    crc = (crc >> 8) ^ tbl[0][(crc ^ *p++) & 0xFFU];
+  }
+  return ~crc;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2"))) static uint32_t crc32c_sse42(const uint8_t* p,
+                                                               size_t len) {
+  uint64_t acc = 0xFFFFFFFFULL;
+  while (len >= 32U) {
+    uint64_t v0, v1, v2, v3;
+    memcpy(&v0, p, 8U);
+    memcpy(&v1, p + 8U, 8U);
+    memcpy(&v2, p + 16U, 8U);
+    memcpy(&v3, p + 24U, 8U);
+    __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v0));
+    __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v1));
+    __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v2));
+    __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v3));
+    p += 32U;
+    len -= 32U;
+  }
+  while (len >= 8U) {
+    uint64_t v;
+    memcpy(&v, p, 8U);
+    __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v));
+    p += 8U;
+    len -= 8U;
+  }
+  uint32_t acc32 = (uint32_t)acc;
+  while (len-- > 0U) {
+    uint8_t b = *p++;
+    __asm__("crc32b %1, %0" : "+r"(acc32) : "r"(b));
+  }
+  return ~acc32;
+}
+#endif
+
+static uint32_t crc32c_compute(const void* data, size_t len) {
+  const uint8_t* p = (const uint8_t*)data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static int sse42_checked = 0;
+  static int sse42_avail = 0;
+  if (!sse42_checked) {
+    sse42_avail = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+    sse42_checked = 1;
+  }
+  if (sse42_avail) {
+    return crc32c_sse42(p, len);
+  }
+#endif
+  return crc32c_sw(p, len);
 }
 
 static uint64_t splitmix64(uint64_t x) {
@@ -763,14 +852,23 @@ int mf_kvstore_get(mf_kvstore_t* store, const mf_kv_key_v1* key, void* out_buf,
   mf_kv_record_hdr_t hdr;
   memcpy(&hdr, aligned_buf, sizeof(hdr));
   if (hdr.magic != MF_KVSTORE_REC_MAGIC ||
+      (hdr.version != 1U && hdr.version != 2U) ||
       hdr.payload_len != e->payload_len || !kv_key_equal(&hdr.key, key)) {
     free(aligned_buf);
     pthread_mutex_unlock(&store->mu);
     return MF_KV_ERR_CORRUPT;
   }
   if (hdr.payload_len > 0) {
-    const uint8_t* payload = (const uint8_t*)aligned_buf + sizeof(hdr);
-    uint32_t actual_crc = crc32_ieee(payload, hdr.payload_len);
+    size_t pay_off = (hdr.version == 2U) ? MF_KVSTORE_HDR_STRIDE : sizeof(hdr);
+    if (pay_off + (size_t)hdr.payload_len > (size_t)e->aligned_len) {
+      free(aligned_buf);
+      pthread_mutex_unlock(&store->mu);
+      return MF_KV_ERR_CORRUPT;
+    }
+    const uint8_t* payload = (const uint8_t*)aligned_buf + pay_off;
+    uint32_t actual_crc = (hdr.version == 2U)
+                              ? crc32c_compute(payload, hdr.payload_len)
+                              : crc32_ieee(payload, hdr.payload_len);
     if (actual_crc != hdr.payload_crc32 || actual_crc != e->payload_crc32) {
       free(aligned_buf);
       pthread_mutex_unlock(&store->mu);
@@ -815,48 +913,58 @@ static int write_fd_all(int fd, const uint8_t* src, size_t len) {
   return 0;
 }
 
-int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
-                             const char* src_file_path) {
-  if (store == NULL || key == NULL || src_file_path == NULL) {
+int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           int src_fd) {
+  if (store == NULL || key == NULL || src_fd < 0) {
     return MF_KV_ERR_INVALID_ARG;
   }
-  int fd = open(src_file_path, O_RDONLY);
-  if (fd < 0) return MF_KV_ERR_IO;
   struct stat st;
-  if (fstat(fd, &st) != 0 || st.st_size < 0 ||
-      (uint64_t)st.st_size > (uint64_t)(UINT32_MAX - MF_KVSTORE_ALIGN)) {
-    close(fd);
+  if (fstat(src_fd, &st) != 0 || st.st_size < 0 ||
+      (uint64_t)st.st_size >
+          (uint64_t)(UINT32_MAX - MF_KVSTORE_HDR_STRIDE - MF_KVSTORE_ALIGN)) {
     return MF_KV_ERR_INVALID_ARG;
   }
   uint32_t len = (uint32_t)st.st_size;
-  uint64_t raw_total = (uint64_t)sizeof(mf_kv_record_hdr_t) + (uint64_t)len;
-  uint64_t aligned_len = align_up_u64(raw_total, MF_KVSTORE_ALIGN);
+  uint64_t payload_aligned = align_up_u64((uint64_t)len, MF_KVSTORE_ALIGN);
+  uint64_t aligned_len = (uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned;
+  if (aligned_len > UINT32_MAX) return MF_KV_ERR_INVALID_ARG;
 
-  void* aligned_buf = NULL;
-  if (posix_memalign(&aligned_buf, MF_KVSTORE_ALIGN, (size_t)aligned_len) !=
-          0 ||
-      aligned_buf == NULL) {
-    close(fd);
+  void* map_ptr = NULL;
+  void* fallback_buf = NULL;
+  const uint8_t* src_bytes = NULL;
+  if (len > 0U) {
+    map_ptr = mmap(NULL, (size_t)len, PROT_READ, MAP_SHARED, src_fd, 0);
+    if (map_ptr != MAP_FAILED) {
+      src_bytes = (const uint8_t*)map_ptr;
+    } else {
+      map_ptr = NULL;
+      if (posix_memalign(&fallback_buf, MF_KVSTORE_ALIGN,
+                         (size_t)payload_aligned) != 0 ||
+          fallback_buf == NULL) {
+        return MF_KV_ERR_NOMEM;
+      }
+      if (payload_aligned > len) {
+        memset((uint8_t*)fallback_buf + len, 0, (size_t)(payload_aligned - len));
+      }
+      if (lseek(src_fd, 0, SEEK_SET) < 0 ||
+          read_fd_all(src_fd, (uint8_t*)fallback_buf, len) != 0) {
+        free(fallback_buf);
+        return MF_KV_ERR_IO;
+      }
+      src_bytes = (const uint8_t*)fallback_buf;
+    }
+  }
+
+  uint32_t payload_crc = (len > 0U) ? crc32c_compute(src_bytes, len) : 0U;
+
+  void* hdr_blk = NULL;
+  if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
+      hdr_blk == NULL) {
+    if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+    free(fallback_buf);
     return MF_KV_ERR_NOMEM;
   }
-  if (aligned_len > raw_total) {
-    memset((uint8_t*)aligned_buf + raw_total, 0,
-           (size_t)(aligned_len - raw_total));
-  }
-  if (len > 0U &&
-      read_fd_all(fd, (uint8_t*)aligned_buf + sizeof(mf_kv_record_hdr_t), len) !=
-          0) {
-    free(aligned_buf);
-    close(fd);
-    return MF_KV_ERR_IO;
-  }
-  close(fd);
-
-  uint32_t payload_crc =
-      (len > 0U)
-          ? crc32_ieee((const uint8_t*)aligned_buf + sizeof(mf_kv_record_hdr_t),
-                       len)
-          : 0U;
+  memset(hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
 
   pthread_mutex_lock(&store->mu);
   uint64_t today = current_day_epoch();
@@ -871,14 +979,18 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
   if (store->read_only_active) {
     int rc = store->tbw_budget_tripped ? MF_KV_ERR_QUOTA : MF_KV_ERR_READ_ONLY;
-    free(aligned_buf);
     pthread_mutex_unlock(&store->mu);
+    free(hdr_blk);
+    if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+    free(fallback_buf);
     return rc;
   }
   if (aligned_len > store->segment_cap_bytes ||
       aligned_len > store->disk_quota_bytes) {
-    free(aligned_buf);
     pthread_mutex_unlock(&store->mu);
+    free(hdr_blk);
+    if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+    free(fallback_buf);
     return MF_KV_ERR_QUOTA;
   }
   if (store->daily_write_budget_bytes > 0 &&
@@ -886,8 +998,10 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
           store->daily_write_budget_bytes) {
     store->tbw_budget_tripped = 1;
     store->read_only_active = 1;
-    free(aligned_buf);
     pthread_mutex_unlock(&store->mu);
+    free(hdr_blk);
+    if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+    free(fallback_buf);
     return MF_KV_ERR_QUOTA;
   }
 
@@ -895,12 +1009,12 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   mf_kv_record_hdr_t hdr;
   memset(&hdr, 0, sizeof(hdr));
   hdr.magic = MF_KVSTORE_REC_MAGIC;
-  hdr.version = 1U;
+  hdr.version = 2U;
   hdr.payload_len = len;
   hdr.payload_crc32 = payload_crc;
   hdr.key = *key;
   hdr.created_ns = now_ns;
-  memcpy(aligned_buf, &hdr, sizeof(hdr));
+  memcpy(hdr_blk, &hdr, sizeof(hdr));
 
   if (store->write_head + aligned_len > store->segment_cap_bytes) {
     store->write_head = 0;
@@ -919,17 +1033,46 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (slot < 0) {
     int lru = find_lru_entry_locked(store);
     if (lru < 0) {
-      free(aligned_buf);
       pthread_mutex_unlock(&store->mu);
+      free(hdr_blk);
+      if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+      free(fallback_buf);
       return MF_KV_ERR_NOMEM;
     }
     evict_entry_locked(store, (uint32_t)lru);
     slot = lru;
   }
 
-  int io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE, write_off,
-                                    aligned_buf, (uint32_t)aligned_len);
-  free(aligned_buf);
+  int io_rc = mf_blockio_rw_sync(store->bio, MF_KV_IO_WRITE, write_off, hdr_blk,
+                                 MF_KVSTORE_HDR_STRIDE,
+                                 MF_KVSTORE_IO_TIMEOUT_NS);
+  if (io_rc == 0 && len > 0U) {
+    if (fallback_buf != NULL) {
+      io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
+                                    write_off + MF_KVSTORE_HDR_STRIDE,
+                                    fallback_buf, (uint32_t)payload_aligned);
+    } else {
+      uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
+      uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
+      if (full_blocks > 0U) {
+        io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
+                                      write_off + MF_KVSTORE_HDR_STRIDE,
+                                      map_ptr, (uint32_t)full_blocks);
+      }
+      if (io_rc == 0 && tail_bytes > 0U) {
+        memset(hdr_blk, 0, MF_KVSTORE_ALIGN);
+        memcpy(hdr_blk, (const uint8_t*)map_ptr + full_blocks, tail_bytes);
+        io_rc = mf_blockio_rw_sync(
+            store->bio, MF_KV_IO_WRITE,
+            write_off + MF_KVSTORE_HDR_STRIDE + full_blocks, hdr_blk,
+            MF_KVSTORE_ALIGN, MF_KVSTORE_IO_TIMEOUT_NS);
+      }
+    }
+  }
+  free(hdr_blk);
+  if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
+  free(fallback_buf);
+
   if (io_rc != 0) {
     pthread_mutex_unlock(&store->mu);
     return MF_KV_ERR_IO;
@@ -956,10 +1099,28 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   return MF_KV_OK;
 }
 
-int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
-                           const char* dst_file_path) {
-  if (store == NULL || key == NULL || dst_file_path == NULL) {
+int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                             const char* src_file_path) {
+  if (store == NULL || key == NULL || src_file_path == NULL) {
     return MF_KV_ERR_INVALID_ARG;
+  }
+  int fd = open(src_file_path, O_RDONLY);
+  if (fd < 0) return MF_KV_ERR_IO;
+  int rc = mf_kvstore_put_from_fd(store, key, fd);
+  close(fd);
+  return rc;
+}
+
+int mf_kvstore_get_to_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                         int dst_fd, uint32_t* out_payload_len) {
+  if (store == NULL || key == NULL || dst_fd < 0) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+
+  void* hdr_blk = NULL;
+  if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
+      hdr_blk == NULL) {
+    return MF_KV_ERR_NOMEM;
   }
 
   pthread_mutex_lock(&store->mu);
@@ -967,6 +1128,7 @@ int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (idx < 0) {
     store->miss_count++;
     pthread_mutex_unlock(&store->mu);
+    free(hdr_blk);
     return MF_KV_ERR_NOT_FOUND;
   }
   mf_kv_index_entry_t* e = &store->entries[idx];
@@ -975,13 +1137,88 @@ int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint32_t expected_len = e->payload_len;
   uint32_t expected_crc = e->payload_crc32;
 
+  int hrc = mf_blockio_rw_sync(store->bio, MF_KV_IO_READ, offset, hdr_blk,
+                               MF_KVSTORE_HDR_STRIDE, MF_KVSTORE_IO_TIMEOUT_NS);
+  if (hrc != 0) {
+    pthread_mutex_unlock(&store->mu);
+    free(hdr_blk);
+    return MF_KV_ERR_IO;
+  }
+
+  mf_kv_record_hdr_t hdr;
+  memcpy(&hdr, hdr_blk, sizeof(hdr));
+  free(hdr_blk);
+
+  if (hdr.magic != MF_KVSTORE_REC_MAGIC ||
+      (hdr.version != 1U && hdr.version != 2U) ||
+      hdr.payload_len != expected_len || !kv_key_equal(&hdr.key, key)) {
+    pthread_mutex_unlock(&store->mu);
+    return MF_KV_ERR_CORRUPT;
+  }
+
+  if (hdr.version == 2U) {
+    uint64_t payload_aligned =
+        align_up_u64((uint64_t)hdr.payload_len, MF_KVSTORE_ALIGN);
+    if ((uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned >
+        (uint64_t)aligned_len) {
+      pthread_mutex_unlock(&store->mu);
+      return MF_KV_ERR_CORRUPT;
+    }
+
+    void* map_ptr = NULL;
+    if (payload_aligned > 0U) {
+      if (ftruncate(dst_fd, (off_t)payload_aligned) != 0) {
+        pthread_mutex_unlock(&store->mu);
+        return MF_KV_ERR_IO;
+      }
+      map_ptr = mmap(NULL, (size_t)payload_aligned, PROT_READ | PROT_WRITE,
+                     MAP_SHARED, dst_fd, 0);
+      if (map_ptr != MAP_FAILED) {
+        int io_rc = bio_transfer_parallel(
+            store->bio, MF_KV_IO_READ, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
+            (uint32_t)payload_aligned);
+        if (io_rc != 0) {
+          munmap(map_ptr, (size_t)payload_aligned);
+          pthread_mutex_unlock(&store->mu);
+          return MF_KV_ERR_IO;
+        }
+      } else {
+        map_ptr = NULL;
+      }
+    }
+
+    if (payload_aligned == 0U || map_ptr != NULL) {
+      e->last_access_ns = now_monotonic_ns();
+      store->hit_count++;
+      store->bytes_read_total += aligned_len;
+      pthread_mutex_unlock(&store->mu);
+
+      if (hdr.payload_len > 0U) {
+        uint32_t actual_crc = crc32c_compute(map_ptr, hdr.payload_len);
+        if (actual_crc != hdr.payload_crc32 || actual_crc != expected_crc) {
+          munmap(map_ptr, (size_t)payload_aligned);
+          return MF_KV_ERR_CORRUPT;
+        }
+      }
+      if (map_ptr != NULL) {
+        munmap(map_ptr, (size_t)payload_aligned);
+      }
+      if (ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
+        return MF_KV_ERR_IO;
+      }
+      (void)lseek(dst_fd, 0, SEEK_SET);
+      if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
+      return MF_KV_OK;
+    }
+  }
+
+  /* Fallback path for v1 records or non-mmapable destination fds. */
   void* aligned_buf = NULL;
   if (posix_memalign(&aligned_buf, MF_KVSTORE_ALIGN, aligned_len) != 0 ||
       aligned_buf == NULL) {
     pthread_mutex_unlock(&store->mu);
     return MF_KV_ERR_NOMEM;
   }
-
   int io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_READ, offset,
                                     aligned_buf, aligned_len);
   if (io_rc != 0) {
@@ -989,39 +1226,45 @@ int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
     pthread_mutex_unlock(&store->mu);
     return MF_KV_ERR_IO;
   }
-
   e->last_access_ns = now_monotonic_ns();
   store->hit_count++;
   store->bytes_read_total += aligned_len;
   pthread_mutex_unlock(&store->mu);
 
-  mf_kv_record_hdr_t hdr;
-  memcpy(&hdr, aligned_buf, sizeof(hdr));
-  if (hdr.magic != MF_KVSTORE_REC_MAGIC || hdr.payload_len != expected_len ||
-      !kv_key_equal(&hdr.key, key)) {
-    free(aligned_buf);
-    return MF_KV_ERR_CORRUPT;
-  }
-  const uint8_t* payload =
-      (const uint8_t*)aligned_buf + sizeof(mf_kv_record_hdr_t);
+  size_t pay_off = (hdr.version == 2U) ? MF_KVSTORE_HDR_STRIDE
+                                       : sizeof(mf_kv_record_hdr_t);
+  const uint8_t* payload = (const uint8_t*)aligned_buf + pay_off;
   if (hdr.payload_len > 0U) {
-    uint32_t actual_crc = crc32_ieee(payload, hdr.payload_len);
+    uint32_t actual_crc = (hdr.version == 2U)
+                              ? crc32c_compute(payload, hdr.payload_len)
+                              : crc32_ieee(payload, hdr.payload_len);
     if (actual_crc != hdr.payload_crc32 || actual_crc != expected_crc) {
       free(aligned_buf);
       return MF_KV_ERR_CORRUPT;
     }
   }
-
-  int fd = open(dst_file_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-  if (fd < 0) {
-    free(aligned_buf);
+  (void)lseek(dst_fd, 0, SEEK_SET);
+  int wrc = (hdr.payload_len > 0U) ? write_fd_all(dst_fd, payload, hdr.payload_len)
+                                   : 0;
+  free(aligned_buf);
+  if (wrc != 0 || ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
     return MF_KV_ERR_IO;
   }
-  int wrc = (hdr.payload_len > 0U) ? write_fd_all(fd, payload, hdr.payload_len)
-                                   : 0;
+  (void)lseek(dst_fd, 0, SEEK_SET);
+  if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
+  return MF_KV_OK;
+}
+
+int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           const char* dst_file_path) {
+  if (store == NULL || key == NULL || dst_file_path == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  int fd = open(dst_file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) return MF_KV_ERR_IO;
+  int rc = mf_kvstore_get_to_fd(store, key, fd, NULL);
   close(fd);
-  free(aligned_buf);
-  return (wrc == 0) ? MF_KV_OK : MF_KV_ERR_IO;
+  return rc;
 }
 
 int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,

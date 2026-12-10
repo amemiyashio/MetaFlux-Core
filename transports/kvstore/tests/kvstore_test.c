@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -241,11 +242,68 @@ static void test_auto_selfcheck_open(void) {
   cleanup_dir(dir);
 }
 
+static void test_memfd_zero_copy_roundtrip(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "memfd") != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 8ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 8ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  /* Non-4KiB-multiple payload (513,337 B) exercises full aligned DMA + tail block. */
+  const size_t nbytes = 513337U;
+  uint8_t* src = (uint8_t*)malloc(nbytes);
+  uint8_t* dst = (uint8_t*)calloc(1, nbytes);
+  assert(src != NULL && dst != NULL);
+  for (size_t i = 0; i < nbytes; ++i) {
+    src[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+  }
+
+  int src_mfd = memfd_create("kv_src", 0U);
+  int dst_mfd = memfd_create("kv_dst", 0U);
+  assert(src_mfd >= 0 && dst_mfd >= 0);
+  assert(write(src_mfd, src, nbytes) == (ssize_t)nbytes);
+  assert(lseek(src_mfd, 0, SEEK_SET) == 0);
+
+  mf_kv_key_v1 k =
+      mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xCAFEU, "memfd-v2", 8, 0, 0, 1);
+  assert(mf_kvstore_put_from_fd(store, &k, src_mfd) == MF_KV_OK);
+
+  uint32_t out_len = 0;
+  assert(mf_kvstore_get_to_fd(store, &k, dst_mfd, &out_len) == MF_KV_OK);
+  assert(out_len == nbytes);
+  struct stat st;
+  assert(fstat(dst_mfd, &st) == 0 && (size_t)st.st_size == nbytes);
+  assert(read(dst_mfd, dst, nbytes) == (ssize_t)nbytes);
+  assert(memcmp(src, dst, nbytes) == 0);
+
+  /* Also verify regular mf_kvstore_get reads v2 record with CRC32C bit-exact. */
+  memset(dst, 0, nbytes);
+  uint32_t get_len = 0;
+  assert(mf_kvstore_get(store, &k, dst, (uint32_t)nbytes, &get_len) == MF_KV_OK);
+  assert(get_len == nbytes && memcmp(src, dst, nbytes) == 0);
+
+  close(src_mfd);
+  close(dst_mfd);
+  free(src);
+  free(dst);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
   test_disabled_and_readonly_modes();
   test_auto_selfcheck_open();
+  test_memfd_zero_copy_roundtrip();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

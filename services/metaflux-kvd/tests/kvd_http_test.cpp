@@ -283,6 +283,27 @@ int main() {
     assert(upstream.restore_calls.load() == 2);
     assert(upstream.save_calls.load() == 2); /* no redundant save on hit */
 
+    /* Repeat same prefix -> slot-residency fast path MUST skip NVMe restore! */
+    std::string chat3 = http_request(static_cast<uint16_t>(port), "POST",
+                                     "/v1/chat/completions", chat_body2, st);
+    assert(st == 200 && chat3.find("\"warm\"") != std::string::npos);
+    assert(upstream.restore_calls.load() == 2);
+
+    std::string status2 = http_request(static_cast<uint16_t>(port), "GET",
+                                       "/v1/nvme/status", "", st);
+    assert(st == 200 && status2.find("\"ipc_mode\":\"memfd\"") != std::string::npos);
+    assert(status2.find("\"slot_resident_skips\":1") != std::string::npos);
+
+    /* Explicit invalidate forces fresh memfd NVMe restore on next turn. */
+    std::string inv = http_request(static_cast<uint16_t>(port), "POST",
+                                   "/v1/kv/invalidate", "{}", st);
+    assert(st == 200 && inv.find("true") != std::string::npos);
+    upstream.slot_restored_in_ram.store(false);
+    std::string chat4 = http_request(static_cast<uint16_t>(port), "POST",
+                                     "/v1/chat/completions", chat_body2, st);
+    assert(st == 200 && chat4.find("\"warm\"") != std::string::npos);
+    assert(upstream.restore_calls.load() == 3);
+
     srv.stop();
     srv_th.join();
     engine.shutdown();

@@ -51,6 +51,12 @@ class KvDaemonEngine {
   int restore_slot_file(std::string_view model_id, std::string_view prefix_key,
                         const std::string& slot_file_path);
 
+  int save_slot_fd(std::string_view model_id, std::string_view prefix_key,
+                   int src_fd);
+
+  int restore_slot_fd(std::string_view model_id, std::string_view prefix_key,
+                      int dst_fd, uint32_t* out_bytes = nullptr);
+
   int flush();
 
   mf_kvstore_stats_t stats() const;

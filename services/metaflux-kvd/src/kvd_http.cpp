@@ -2,6 +2,8 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +22,36 @@ namespace metaflux::kvd {
 
 namespace {
 
+static void set_tcp_nodelay(int fd) {
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+static int create_ram_memfd(const char* name) {
+#if defined(__linux__)
+  return memfd_create(name, 0U);
+#else
+  (void)name;
+  return -1;
+#endif
+}
+
+static std::string to_lower_ascii(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+static bool header_has_force_restore(const std::string& head) {
+  std::string low = to_lower_ascii(head);
+  auto pos = low.find("x-metaflux-force-restore:");
+  if (pos == std::string::npos) return false;
+  pos += 25U;
+  while (pos < low.size() && (low[pos] == ' ' || low[pos] == '\t')) pos++;
+  return (pos < low.size() && (low[pos] == '1' || low.compare(pos, 4U, "true") == 0));
+}
+
 static bool send_all(int fd, const char* data, size_t len) {
   size_t off = 0;
   while (off < len) {
@@ -35,10 +67,12 @@ static bool send_all(int fd, const char* data, size_t len) {
 }
 
 static bool read_http_message(int fd, std::string& out_head,
-                              std::string& out_body) {
+                              std::string& out_body,
+                              bool* out_peer_keep_alive = nullptr) {
   out_head.clear();
   out_body.clear();
-  char buf[4096];
+  if (out_peer_keep_alive != nullptr) *out_peer_keep_alive = true;
+  char buf[8192];
   std::string raw;
   size_t header_end = std::string::npos;
 
@@ -61,6 +95,7 @@ static bool read_http_message(int fd, std::string& out_head,
   size_t content_len = 0;
   bool has_content_len = false;
   bool is_chunked = false;
+  bool peer_close = false;
   std::istringstream hs(out_head);
   std::string line;
   std::getline(hs, line);
@@ -68,10 +103,7 @@ static bool read_http_message(int fd, std::string& out_head,
     if (!line.empty() && line.back() == '\r') line.pop_back();
     auto colon = line.find(':');
     if (colon == std::string::npos) continue;
-    std::string key = line.substr(0, colon);
-    for (char& c : key) {
-      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
+    std::string key = to_lower_ascii(line.substr(0, colon));
     std::string val = line.substr(colon + 1U);
     while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
       val.erase(val.begin());
@@ -80,8 +112,11 @@ static bool read_http_message(int fd, std::string& out_head,
       content_len = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
       has_content_len = true;
     } else if (key == "transfer-encoding" &&
-               val.find("chunked") != std::string::npos) {
+               to_lower_ascii(val).find("chunked") != std::string::npos) {
       is_chunked = true;
+    } else if (key == "connection" &&
+               to_lower_ascii(val).find("close") != std::string::npos) {
+      peer_close = true;
     }
   }
 
@@ -90,7 +125,7 @@ static bool read_http_message(int fd, std::string& out_head,
       ssize_t n = recv(fd, buf, sizeof(buf), 0);
       if (n <= 0) {
         if (n < 0 && errno == EINTR) continue;
-        break;
+        return false;
       }
       out_body.append(buf, static_cast<size_t>(n));
     }
@@ -121,7 +156,11 @@ static bool read_http_message(int fd, std::string& out_head,
       pos += sz + 2U;
     }
     out_body.swap(decoded);
+  } else {
+    /* Neither Content-Length nor chunked: read until peer EOF. */
+    peer_close = true;
   }
+  if (out_peer_keep_alive != nullptr) *out_peer_keep_alive = !peer_close;
   return true;
 }
 
@@ -267,9 +306,15 @@ void KvHttpServer::persist_worker_loop() {
       persist_busy_ = true;
     }
 
-    (void)engine_.save_slot_file(job.model, job.prefix_key, job.slot_file_path);
-    std::error_code ec;
-    fs::remove(job.slot_file_path, ec);
+    if (job.memfd >= 0) {
+      (void)engine_.save_slot_fd(job.model, job.prefix_key, job.memfd);
+      close(job.memfd);
+    } else if (!job.slot_file_path.empty()) {
+      (void)engine_.save_slot_file(job.model, job.prefix_key,
+                                   job.slot_file_path);
+      std::error_code ec;
+      fs::remove(job.slot_file_path, ec);
+    }
 
     {
       std::lock_guard<std::mutex> lk(persist_mu_);
@@ -282,18 +327,23 @@ void KvHttpServer::persist_worker_loop() {
 }
 
 void KvHttpServer::enqueue_persist(std::string model, std::string prefix_key,
-                                   std::string slot_file_path) {
+                                   std::string slot_file_path, int memfd) {
   if (!cfg_.async_persist) {
-    (void)engine_.save_slot_file(model, prefix_key, slot_file_path);
-    std::error_code ec;
-    fs::remove(slot_file_path, ec);
+    if (memfd >= 0) {
+      (void)engine_.save_slot_fd(model, prefix_key, memfd);
+      close(memfd);
+    } else if (!slot_file_path.empty()) {
+      (void)engine_.save_slot_file(model, prefix_key, slot_file_path);
+      std::error_code ec;
+      fs::remove(slot_file_path, ec);
+    }
     return;
   }
   {
     std::lock_guard<std::mutex> lk(persist_mu_);
     persist_queue_.push_back(
         PersistJob{std::move(model), std::move(prefix_key),
-                   std::move(slot_file_path)});
+                   std::move(slot_file_path), memfd});
   }
   persist_cv_.notify_one();
 }
@@ -310,11 +360,183 @@ size_t KvHttpServer::pending_persist_jobs() const {
   return persist_queue_.size() + (persist_busy_ ? 1U : 0U);
 }
 
+void KvHttpServer::close_upstream_conn() {
+  if (upstream_fd_ >= 0) {
+    close(upstream_fd_);
+    upstream_fd_ = -1;
+  }
+}
+
+int KvHttpServer::connect_upstream() {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  set_tcp_nodelay(fd);
+
+  sockaddr_in addr;
+  std::memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(cfg_.upstream_port);
+  if (inet_pton(AF_INET, cfg_.upstream_host.c_str(), &addr.sin_addr) != 1 ||
+      connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool KvHttpServer::ensure_restore_symlink(uint64_t slot_id,
+                                          std::string& out_fname) {
+  if (restore_mfd_ < 0 || cfg_.slot_cache_dir.empty()) return false;
+  auto it = restore_symlinks_.find(slot_id);
+  if (it != restore_symlinks_.end()) {
+    out_fname = it->second;
+    return true;
+  }
+  std::string fname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
+  std::string link_path = cfg_.slot_cache_dir + "/" + fname;
+  std::string target = "/proc/" + std::to_string(static_cast<long>(getpid())) +
+                       "/fd/" + std::to_string(restore_mfd_);
+  std::error_code ec;
+  fs::remove(link_path, ec);
+  if (symlink(target.c_str(), link_path.c_str()) != 0) {
+    return false;
+  }
+  restore_symlinks_[slot_id] = fname;
+  out_fname = fname;
+  return true;
+}
+
+bool KvHttpServer::restore_slot_into_upstream(
+    const std::string& model, const std::string& prefix_key, uint64_t slot_id,
+    double* out_nvme_ms, double* out_upstream_ms, bool* out_used_memfd) {
+  if (out_nvme_ms != nullptr) *out_nvme_ms = 0.0;
+  if (out_upstream_ms != nullptr) *out_upstream_ms = 0.0;
+  if (out_used_memfd != nullptr) *out_used_memfd = false;
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::string fname;
+  bool use_memfd = ensure_restore_symlink(slot_id, fname);
+  std::string fpath;
+  int rc = MF_KV_ERR_IO;
+
+  if (use_memfd) {
+    rc = engine_.restore_slot_fd(model, prefix_key, restore_mfd_);
+  } else {
+    fname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
+    fpath = cfg_.slot_cache_dir.empty() ? fname
+                                        : (cfg_.slot_cache_dir + "/" + fname);
+    rc = engine_.restore_slot_file(model, prefix_key, fpath);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  if (out_nvme_ms != nullptr) *out_nvme_ms = elapsed_ms(t0, t1);
+  if (out_used_memfd != nullptr) *out_used_memfd = use_memfd;
+  if (rc != MF_KV_OK) {
+    if (!use_memfd && !fpath.empty()) {
+      std::error_code ec;
+      fs::remove(fpath, ec);
+    }
+    return false;
+  }
+
+  int up_st = 0;
+  std::string up_resp;
+  std::string up_path = "/slots/" + std::to_string(slot_id) + "?action=restore";
+  bool ok = http_post_upstream(up_path, "{\"filename\":\"" + fname + "\"}",
+                               up_st, up_resp) &&
+            up_st == 200;
+  auto t2 = std::chrono::steady_clock::now();
+  if (out_upstream_ms != nullptr) *out_upstream_ms = elapsed_ms(t1, t2);
+  if (!use_memfd && !fpath.empty()) {
+    std::error_code ec;
+    fs::remove(fpath, ec);
+  }
+  return ok;
+}
+
+bool KvHttpServer::save_slot_from_upstream(
+    const std::string& model, const std::string& prefix_key, uint64_t slot_id,
+    bool async_mode, double* out_upstream_ms, double* out_nvme_ms,
+    bool* out_used_memfd) {
+  if (out_upstream_ms != nullptr) *out_upstream_ms = 0.0;
+  if (out_nvme_ms != nullptr) *out_nvme_ms = 0.0;
+  if (out_used_memfd != nullptr) *out_used_memfd = false;
+
+  uint64_t seq = save_seq_.fetch_add(1U) + 1U;
+  std::string sname = "mf_slot_s_" + std::to_string(slot_id) + "_" +
+                      std::to_string(seq) + ".bin";
+  std::string spath = cfg_.slot_cache_dir.empty()
+                          ? sname
+                          : (cfg_.slot_cache_dir + "/" + sname);
+
+  int save_mfd = -1;
+  bool use_memfd = false;
+  if (!cfg_.slot_cache_dir.empty()) {
+    save_mfd = create_ram_memfd("mf_kv_save");
+    if (save_mfd >= 0) {
+      std::string target = "/proc/" +
+                           std::to_string(static_cast<long>(getpid())) +
+                           "/fd/" + std::to_string(save_mfd);
+      std::error_code ec;
+      fs::remove(spath, ec);
+      if (symlink(target.c_str(), spath.c_str()) == 0) {
+        use_memfd = true;
+      } else {
+        close(save_mfd);
+        save_mfd = -1;
+      }
+    }
+  }
+  if (out_used_memfd != nullptr) *out_used_memfd = use_memfd;
+
+  auto t0 = std::chrono::steady_clock::now();
+  int sst = 0;
+  std::string sresp;
+  std::string up_path = "/slots/" + std::to_string(slot_id) + "?action=save";
+  bool ok = http_post_upstream(up_path, "{\"filename\":\"" + sname + "\"}", sst,
+                               sresp) &&
+            sst == 200;
+  auto t1 = std::chrono::steady_clock::now();
+  if (out_upstream_ms != nullptr) *out_upstream_ms = elapsed_ms(t0, t1);
+
+  if (use_memfd) {
+    /* Remove symlink immediately; save_mfd stays alive in RAM. */
+    std::error_code ec;
+    fs::remove(spath, ec);
+  }
+
+  if (!ok) {
+    if (save_mfd >= 0) close(save_mfd);
+    if (!use_memfd) {
+      std::error_code ec;
+      fs::remove(spath, ec);
+    }
+    return false;
+  }
+
+  if (async_mode && cfg_.async_persist) {
+    enqueue_persist(model, prefix_key, use_memfd ? std::string{} : spath,
+                    save_mfd);
+    return true;
+  }
+
+  int rc = use_memfd ? engine_.save_slot_fd(model, prefix_key, save_mfd)
+                     : engine_.save_slot_file(model, prefix_key, spath);
+  auto t2 = std::chrono::steady_clock::now();
+  if (out_nvme_ms != nullptr) *out_nvme_ms = elapsed_ms(t1, t2);
+  if (save_mfd >= 0) close(save_mfd);
+  if (!use_memfd) {
+    std::error_code ec;
+    fs::remove(spath, ec);
+  }
+  return rc == MF_KV_OK;
+}
+
 int KvHttpServer::start() {
   stop();
   if (!cfg_.slot_cache_dir.empty()) {
     std::error_code ec;
     fs::create_directories(cfg_.slot_cache_dir, ec);
+    restore_mfd_ = create_ram_memfd("mf_kv_restore");
   }
 
   listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
@@ -375,6 +597,19 @@ void KvHttpServer::stop() {
     persist_cv_.notify_all();
     persist_thread_.join();
   }
+  close_upstream_conn();
+  if (!cfg_.slot_cache_dir.empty()) {
+    std::error_code ec;
+    for (const auto& kv : restore_symlinks_) {
+      fs::remove(cfg_.slot_cache_dir + "/" + kv.second, ec);
+    }
+  }
+  restore_symlinks_.clear();
+  slot_resident_keys_.clear();
+  if (restore_mfd_ >= 0) {
+    close(restore_mfd_);
+    restore_mfd_ = -1;
+  }
 }
 
 void KvHttpServer::serve_forever() {
@@ -387,6 +622,7 @@ void KvHttpServer::serve_forever() {
       if (errno == EINTR && running_.load()) continue;
       break;
     }
+    set_tcp_nodelay(cfd);
     handle_client(cfd);
     close(cfd);
   }
@@ -397,57 +633,53 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
                                       std::string& out_resp_body) {
   out_status = 502;
   out_resp_body.clear();
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return false;
-
-  sockaddr_in addr;
-  std::memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(cfg_.upstream_port);
-  if (inet_pton(AF_INET, cfg_.upstream_host.c_str(), &addr.sin_addr) != 1 ||
-      connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    close(fd);
-    return false;
-  }
 
   std::ostringstream req;
   req << "POST " << path << " HTTP/1.1\r\n"
       << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Connection: close\r\n\r\n"
+      << "Connection: keep-alive\r\n\r\n"
       << body;
   std::string wire = req.str();
-  if (!send_all(fd, wire.data(), wire.size())) {
-    close(fd);
-    return false;
-  }
 
-  std::string head;
-  bool ok = read_http_message(fd, head, out_resp_body);
-  close(fd);
-  if (!ok) return false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool reused = (upstream_fd_ >= 0);
+    if (!reused) {
+      upstream_fd_ = connect_upstream();
+      if (upstream_fd_ < 0) return false;
+    }
 
-  auto sp1 = head.find(' ');
-  if (sp1 != std::string::npos) {
-    out_status = std::atoi(head.c_str() + sp1 + 1U);
+    if (!send_all(upstream_fd_, wire.data(), wire.size())) {
+      close_upstream_conn();
+      if (reused) continue;
+      return false;
+    }
+
+    std::string head;
+    bool keep_alive = false;
+    if (!read_http_message(upstream_fd_, head, out_resp_body, &keep_alive)) {
+      close_upstream_conn();
+      if (reused) continue;
+      return false;
+    }
+    if (!keep_alive) {
+      close_upstream_conn();
+    }
+
+    auto sp1 = head.find(' ');
+    if (sp1 != std::string::npos) {
+      out_status = std::atoi(head.c_str() + sp1 + 1U);
+    }
+    return true;
   }
-  return true;
+  return false;
 }
 
 bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
                                          const std::string& body) {
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  int fd = connect_upstream();
   if (fd < 0) return false;
-  sockaddr_in addr;
-  std::memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(cfg_.upstream_port);
-  if (inet_pton(AF_INET, cfg_.upstream_host.c_str(), &addr.sin_addr) != 1 ||
-      connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    close(fd);
-    return false;
-  }
   std::ostringstream req;
   req << "POST " << path << " HTTP/1.1\r\n"
       << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
@@ -460,7 +692,7 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
     close(fd);
     return false;
   }
-  char buf[4096];
+  char buf[8192];
   ssize_t n;
   while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
     if (!send_all(client_fd, buf, static_cast<size_t>(n))) break;
@@ -481,7 +713,7 @@ void KvHttpServer::handle_client(int client_fd) {
   std::string method, path;
   rl >> method >> path;
 
-  /* Fast SSE streaming pass-through with transparent NVMe prefix restore. */
+  /* Fast SSE streaming pass-through with zero-disk memfd NVMe prefix restore. */
   if (method == "POST" &&
       (path == "/completion" || path == "/v1/completions" ||
        path == "/v1/chat/completions") &&
@@ -491,21 +723,23 @@ void KvHttpServer::handle_client(int client_fd) {
     uint64_t slot_id = cfg_.default_slot_id;
     (void)extract_json_string_field(body, "model", model);
     (void)extract_json_u64_field(body, "id_slot", slot_id);
-    if (derive_prefix_key(path, body, prefix_key) &&
-        engine_.has_prefix_state(model, prefix_key)) {
-      std::string fname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
-      std::string fpath = cfg_.slot_cache_dir.empty()
-                              ? fname
-                              : (cfg_.slot_cache_dir + "/" + fname);
-      if (engine_.restore_slot_file(model, prefix_key, fpath) == MF_KV_OK) {
-        int rst = 0;
-        std::string rresp;
-        (void)http_post_upstream(
-            "/slots/" + std::to_string(slot_id) + "?action=restore",
-            "{\"filename\":\"" + fname + "\"}", rst, rresp);
-        std::error_code ec;
-        fs::remove(fpath, ec);
+    bool force_restore = header_has_force_restore(head);
+    if (derive_prefix_key(path, body, prefix_key)) {
+      std::string res_key = model + "|" + prefix_key;
+      auto it = slot_resident_keys_.find(slot_id);
+      if (!force_restore && it != slot_resident_keys_.end() &&
+          it->second == res_key) {
+        slot_resident_skips_.fetch_add(1U);
+      } else if (engine_.has_prefix_state(model, prefix_key)) {
+        if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                       nullptr, nullptr)) {
+          slot_resident_keys_[slot_id] = res_key;
+        }
+      } else {
+        slot_resident_keys_.erase(slot_id);
       }
+    } else {
+      slot_resident_keys_.erase(slot_id);
     }
     if (!stream_proxy_upstream(client_fd, path, body)) {
       const char* err =
@@ -518,7 +752,8 @@ void KvHttpServer::handle_client(int client_fd) {
 
   int status = 200;
   std::string ctype = "application/json";
-  std::string resp_body = handle_request(method, path, body, status, ctype);
+  std::string resp_body =
+      handle_request(method, path, head, body, status, ctype);
 
   std::ostringstream resp;
   resp << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
@@ -532,6 +767,7 @@ void KvHttpServer::handle_client(int client_fd) {
 
 std::string KvHttpServer::handle_request(const std::string& method,
                                          const std::string& path,
+                                         const std::string& head,
                                          const std::string& body,
                                          int& out_status,
                                          std::string& out_content_type) {
@@ -557,8 +793,16 @@ std::string KvHttpServer::handle_request(const std::string& method,
        << ",\"put_count\":" << st.put_count
        << ",\"read_only_active\":" << static_cast<int>(st.read_only_active)
        << ",\"pending_persist_jobs\":" << pending_persist_jobs()
+       << ",\"ipc_mode\":\"" << ((restore_mfd_ >= 0) ? "memfd" : "file") << "\""
+       << ",\"slot_resident_skips\":" << slot_resident_skips_.load()
        << "}}";
     return os.str();
+  }
+
+  if (method == "POST" && path == "/v1/kv/invalidate") {
+    slot_resident_keys_.clear();
+    out_status = 200;
+    return "{\"invalidated\":true}";
   }
 
   if (method == "POST" && (path == "/v1/kv/save" || path == "/v1/kv/restore")) {
@@ -573,75 +817,53 @@ std::string KvHttpServer::handle_request(const std::string& method,
     }
     (void)extract_json_u64_field(body, "slot_id", slot_id);
 
-    std::string fname = "mf_slot_" + std::to_string(slot_id) + ".bin";
-    std::string fpath =
-        cfg_.slot_cache_dir.empty() ? fname : (cfg_.slot_cache_dir + "/" + fname);
-    std::string slot_body = "{\"filename\":\"" + fname + "\"}";
-
-    auto t0 = std::chrono::steady_clock::now();
     if (path == "/v1/kv/save") {
-      int up_st = 0;
-      std::string up_resp;
-      std::string up_path = "/slots/" + std::to_string(slot_id) + "?action=save";
-      if (!http_post_upstream(up_path, slot_body, up_st, up_resp) ||
-          up_st != 200) {
+      double up_ms = 0.0;
+      double nvme_ms = 0.0;
+      bool used_memfd = false;
+      if (!save_slot_from_upstream(model, prefix_key, slot_id, false, &up_ms,
+                                   &nvme_ms, &used_memfd)) {
         out_status = 502;
-        return "{\"error\":\"upstream slot save failed\"}";
+        return "{\"error\":\"slot save failed\"}";
       }
-      auto t1 = std::chrono::steady_clock::now();
-      int rc = engine_.save_slot_file(model, prefix_key, fpath);
-      auto t2 = std::chrono::steady_clock::now();
-      std::error_code ec;
-      fs::remove(fpath, ec);
-      if (rc != MF_KV_OK) {
-        out_status = 500;
-        return "{\"error\":\"kvstore save_slot_file failed\",\"rc\":" +
-               std::to_string(rc) + "}";
-      }
+      slot_resident_keys_[slot_id] = model + "|" + prefix_key;
       out_status = 200;
       std::ostringstream os;
       os << "{\"saved\":true,\"model\":\"" << model << "\",\"prefix_key\":\""
-         << prefix_key << "\",\"upstream_save_ms\":" << elapsed_ms(t0, t1)
-         << ",\"nvme_write_ms\":" << elapsed_ms(t1, t2)
-         << ",\"total_ms\":" << elapsed_ms(t0, t2) << "}";
+         << prefix_key << "\",\"ipc_mode\":\""
+         << (used_memfd ? "memfd" : "file")
+         << "\",\"upstream_save_ms\":" << up_ms
+         << ",\"nvme_write_ms\":" << nvme_ms
+         << ",\"total_ms\":" << (up_ms + nvme_ms) << "}";
       return os.str();
     } else {
       if (!engine_.has_prefix_state(model, prefix_key)) {
         out_status = 404;
         return "{\"cache_hit\":false}";
       }
-      int rc = engine_.restore_slot_file(model, prefix_key, fpath);
-      auto t1 = std::chrono::steady_clock::now();
-      if (rc != MF_KV_OK) {
-        out_status = 500;
-        return "{\"error\":\"kvstore restore_slot_file failed\",\"rc\":" +
-               std::to_string(rc) + "}";
-      }
-      int up_st = 0;
-      std::string up_resp;
-      std::string up_path =
-          "/slots/" + std::to_string(slot_id) + "?action=restore";
-      bool ok = http_post_upstream(up_path, slot_body, up_st, up_resp);
-      auto t2 = std::chrono::steady_clock::now();
-      std::error_code ec;
-      fs::remove(fpath, ec);
-      if (!ok || up_st != 200) {
+      double nvme_ms = 0.0;
+      double up_ms = 0.0;
+      bool used_memfd = false;
+      if (!restore_slot_into_upstream(model, prefix_key, slot_id, &nvme_ms,
+                                      &up_ms, &used_memfd)) {
         out_status = 502;
-        return "{\"error\":\"upstream slot restore failed\"}";
+        return "{\"error\":\"slot restore failed\"}";
       }
+      slot_resident_keys_[slot_id] = model + "|" + prefix_key;
       out_status = 200;
       std::ostringstream os;
       os << "{\"cache_hit\":true,\"model\":\"" << model
-         << "\",\"prefix_key\":\"" << prefix_key
-         << "\",\"nvme_read_ms\":" << elapsed_ms(t0, t1)
-         << ",\"upstream_restore_ms\":" << elapsed_ms(t1, t2)
-         << ",\"total_ms\":" << elapsed_ms(t0, t2) << "}";
+         << "\",\"prefix_key\":\"" << prefix_key << "\",\"ipc_mode\":\""
+         << (used_memfd ? "memfd" : "file")
+         << "\",\"nvme_read_ms\":" << nvme_ms
+         << ",\"upstream_restore_ms\":" << up_ms
+         << ",\"total_ms\":" << (nvme_ms + up_ms) << "}";
       return os.str();
     }
   }
 
   /* Transparent prefix-caching proxy for /completion, /v1/completions,
-   * /v1/chat/completions with async non-blocking NVMe persistence on miss. */
+   * /v1/chat/completions with zero-disk memfd IPC and async NVMe persist. */
   if (method == "POST" &&
       (path == "/completion" || path == "/v1/completions" ||
        path == "/v1/chat/completions")) {
@@ -651,25 +873,28 @@ std::string KvHttpServer::handle_request(const std::string& method,
     (void)extract_json_string_field(body, "model", model);
     (void)extract_json_u64_field(body, "id_slot", slot_id);
     bool has_key = derive_prefix_key(path, body, prefix_key);
+    bool force_restore = header_has_force_restore(head);
 
     bool restored_from_nvme = false;
-    if (has_key && engine_.has_prefix_state(model, prefix_key)) {
-      std::string rname = "mf_slot_r_" + std::to_string(slot_id) + ".bin";
-      std::string rpath = cfg_.slot_cache_dir.empty()
-                              ? rname
-                              : (cfg_.slot_cache_dir + "/" + rname);
-      if (engine_.restore_slot_file(model, prefix_key, rpath) == MF_KV_OK) {
-        int rst = 0;
-        std::string rresp;
-        if (http_post_upstream(
-                "/slots/" + std::to_string(slot_id) + "?action=restore",
-                "{\"filename\":\"" + rname + "\"}", rst, rresp) &&
-            rst == 200) {
+    bool resident_hit = false;
+    std::string res_key = has_key ? (model + "|" + prefix_key) : std::string{};
+    if (has_key) {
+      auto it = slot_resident_keys_.find(slot_id);
+      if (!force_restore && it != slot_resident_keys_.end() &&
+          it->second == res_key) {
+        resident_hit = true;
+        slot_resident_skips_.fetch_add(1U);
+      } else if (engine_.has_prefix_state(model, prefix_key)) {
+        if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                       nullptr, nullptr)) {
           restored_from_nvme = true;
+          slot_resident_keys_[slot_id] = res_key;
         }
-        std::error_code ec;
-        fs::remove(rpath, ec);
+      } else {
+        slot_resident_keys_.erase(slot_id);
       }
+    } else {
+      slot_resident_keys_.erase(slot_id);
     }
 
     int up_st = 502;
@@ -680,26 +905,16 @@ std::string KvHttpServer::handle_request(const std::string& method,
     }
 
     /* Persist newly warmed long prefix to NVMe kvstore asynchronously on miss. */
-    if (has_key && !restored_from_nvme && up_st == 200) {
+    if (has_key && !restored_from_nvme && !resident_hit && up_st == 200) {
       uint64_t prompt_n = 0;
       (void)extract_json_u64_field(up_resp, "prompt_n", prompt_n);
       if (prompt_n == 0) {
         (void)extract_json_u64_field(up_resp, "prompt_tokens", prompt_n);
       }
       if (prompt_n >= cfg_.auto_save_min_prompt_tokens) {
-        uint64_t seq = save_seq_.fetch_add(1U) + 1U;
-        std::string sname =
-            "mf_slot_bg_" + std::to_string(slot_id) + "_" + std::to_string(seq) + ".bin";
-        std::string spath = cfg_.slot_cache_dir.empty()
-                                ? sname
-                                : (cfg_.slot_cache_dir + "/" + sname);
-        int sst = 0;
-        std::string sresp;
-        if (http_post_upstream(
-                "/slots/" + std::to_string(slot_id) + "?action=save",
-                "{\"filename\":\"" + sname + "\"}", sst, sresp) &&
-            sst == 200) {
-          enqueue_persist(model, prefix_key, spath);
+        if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                    nullptr, nullptr)) {
+          slot_resident_keys_[slot_id] = res_key;
         }
       }
     }

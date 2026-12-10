@@ -106,6 +106,25 @@ int KvDaemonEngine::restore_slot_file(std::string_view model_id,
   return mf_kvstore_get_to_file(store_, &key, slot_file_path.c_str());
 }
 
+int KvDaemonEngine::save_slot_fd(std::string_view model_id,
+                                 std::string_view prefix_key, int src_fd) {
+  if (store_ == nullptr) return MF_KV_ERR_DISABLED;
+  mf_kv_key_v1 key = build_key(model_id, prefix_key, MF_KV_NS_KV_PREFIX);
+  int rc = mf_kvstore_put_from_fd(store_, &key, src_fd);
+  if (rc == MF_KV_OK) {
+    rc = flush();
+  }
+  return rc;
+}
+
+int KvDaemonEngine::restore_slot_fd(std::string_view model_id,
+                                    std::string_view prefix_key, int dst_fd,
+                                    uint32_t* out_bytes) {
+  if (store_ == nullptr) return MF_KV_ERR_DISABLED;
+  mf_kv_key_v1 key = build_key(model_id, prefix_key, MF_KV_NS_KV_PREFIX);
+  return mf_kvstore_get_to_fd(store_, &key, dst_fd, out_bytes);
+}
+
 int KvDaemonEngine::flush() {
   if (store_ == nullptr) return MF_KV_ERR_DISABLED;
   return mf_kvstore_flush_index(store_);

@@ -95,6 +95,15 @@ int mf_kvstore_put_from_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
 int mf_kvstore_get_to_file(mf_kvstore_t* store, const mf_kv_key_v1* key,
                            const char* dst_file_path);
 
+/* Zero-disk-bounce direct fd/memfd<->NVMe transfers (O_DIRECT io_uring DMA
+ * directly into/from a caller-owned memfd or seekable rw fd with pipelined
+ * hardware CRC32C verification). */
+int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           int src_fd);
+
+int mf_kvstore_get_to_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                         int dst_fd, uint32_t* out_payload_len);
+
 int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,
                         uint32_t* out_payload_len);
 
