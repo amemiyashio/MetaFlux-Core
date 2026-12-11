@@ -1876,6 +1876,7 @@ thread_local std::uint64_t g_tls_cap_sparse_sel = 0U;
 
 struct GpuSparseConfig {
   bool enabled = false;
+  bool paged_suffix_enabled = false;
   bool top_k_explicit = false;
   std::uint32_t top_k_cold = 24U;
   std::uint32_t min_ctx_tokens = 8192U;
@@ -1889,6 +1890,8 @@ const GpuSparseConfig& gpu_sparse_config() noexcept {
   if (!inited) {
     const char* env = std::getenv("METAFLUX_NVME_SPARSE_EXEC");
     cfg.enabled = (env != nullptr && std::strcmp(env, "1") == 0);
+    const char* penv = std::getenv("METAFLUX_NVME_PAGED_EXEC");
+    cfg.paged_suffix_enabled = (penv != nullptr && std::strcmp(penv, "1") == 0);
     const char* tk = std::getenv("METAFLUX_NVME_SPARSE_TOPK");
     if (tk != nullptr && tk[0] != '\0') {
       unsigned long v = std::strtoul(tk, nullptr, 10);
@@ -2011,7 +2014,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                        const PcFlashAttnGqa128& base_pc,
                                        std::uint32_t q_chunks) noexcept {
   const auto& cfg = gpu_sparse_config();
-  if (!cfg.enabled || req->n_q == 0U || req->n_q > 64U || req->n_kv < cfg.min_ctx_tokens) {
+  const bool active_for_nq = cfg.enabled || (cfg.paged_suffix_enabled && req->n_q > 1U);
+  if (!active_for_nq || req->n_q == 0U || req->n_q > 64U || req->n_kv < cfg.min_ctx_tokens) {
     return false;
   }
   if (req->n_q > 1U && req->n_kv < req->n_q * 16U) {

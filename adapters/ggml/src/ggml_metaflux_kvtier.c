@@ -2644,7 +2644,7 @@ void metaflux_ggml_kvtier_sparse_stats(mf_ggml_kvtier_sparse_stats_v1 * out) {
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
     mf_vk_sparse_attn_stats_t vk_st;
     mf_vk_direct_sparse_attn_stats(&vk_st);
-    if (vk_st.dispatches > 0ULL) {
+    if (!metaflux_kvtier_paged_exec_enabled() && vk_st.dispatches > 0ULL) {
         out->sparse_exec_enabled = vk_st.enabled;
         out->top_k_cold = vk_st.top_k_cold;
         out->min_sparse_ctx_tokens = vk_st.min_ctx_tokens;
