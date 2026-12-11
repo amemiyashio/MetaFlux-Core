@@ -68,11 +68,12 @@ static bool send_all(int fd, const char* data, size_t len) {
 
 static bool read_http_message(int fd, std::string& out_head,
                               std::string& out_body,
-                              bool* out_peer_keep_alive = nullptr) {
+                              bool* out_peer_keep_alive = nullptr,
+                              bool send_100_continue = false) {
   out_head.clear();
   out_body.clear();
   if (out_peer_keep_alive != nullptr) *out_peer_keep_alive = true;
-  char buf[8192];
+  char buf[65536];
   std::string raw;
   size_t header_end = std::string::npos;
 
@@ -96,6 +97,7 @@ static bool read_http_message(int fd, std::string& out_head,
   bool has_content_len = false;
   bool is_chunked = false;
   bool peer_close = false;
+  bool expects_continue = false;
   std::istringstream hs(out_head);
   std::string line;
   std::getline(hs, line);
@@ -117,10 +119,22 @@ static bool read_http_message(int fd, std::string& out_head,
     } else if (key == "connection" &&
                to_lower_ascii(val).find("close") != std::string::npos) {
       peer_close = true;
+    } else if (key == "expect" &&
+               to_lower_ascii(val).find("100-continue") != std::string::npos) {
+      expects_continue = true;
     }
   }
 
+  if (send_100_continue && expects_continue &&
+      ((has_content_len && out_body.size() < content_len) || is_chunked)) {
+    static constexpr char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    if (!send_all(fd, kContinue, sizeof(kContinue) - 1U)) return false;
+  }
+
   if (has_content_len) {
+    if (content_len > out_body.capacity()) {
+      out_body.reserve(content_len);
+    }
     while (out_body.size() < content_len) {
       ssize_t n = recv(fd, buf, sizeof(buf), 0);
       if (n <= 0) {
@@ -346,10 +360,53 @@ static bool extract_chat_message_by_role(const std::string& json,
   return false;
 }
 
+/* Extract raw JSON array slice for top-level `"tools":[...]` so agentic tool
+ * schemas participate in prefix cache disambiguation and automatic caching. */
+static bool extract_json_array_raw(const std::string& json,
+                                   const char* field,
+                                   std::string& out_raw) {
+  std::string pat = std::string("\"") + field + "\"";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + pat.size());
+  if (pos == std::string::npos) return false;
+  pos++;
+  while (pos < json.size() &&
+         (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' ||
+          json[pos] == '\r')) {
+    pos++;
+  }
+  if (pos >= json.size() || json[pos] != '[') return false;
+  bool in_str = false;
+  int depth = 0;
+  for (size_t i = pos; i < json.size(); ++i) {
+    char c = json[i];
+    if (in_str) {
+      if (c == '\\' && i + 1U < json.size()) {
+        i++;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+    } else if (c == '[') {
+      depth++;
+    } else if (c == ']') {
+      depth--;
+      if (depth == 0) {
+        out_raw = json.substr(pos, i - pos + 1U);
+        return out_raw.size() > 2U;
+      }
+    }
+  }
+  return false;
+}
+
 /* Extract automatic prefix key from explicit kv_prefix_key, /v1/chat/completions
- * system message (>= 256B), long first user message (>= 2048B, hashing leading
- * 2048B so trailing questions & multi-turn follow-ups hit automatically), or
- * /completion prompt (>= 512B). */
+ * system message + optional tools schema, long first user message (>= 2048B),
+ * or /completion prompt (>= 512B). */
 static bool derive_prefix_key(const std::string& path, const std::string& body,
                               std::string& out_key) {
   if (extract_json_string_field(body, "kv_prefix_key", out_key) &&
@@ -359,9 +416,19 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
   if (path == "/v1/chat/completions") {
     std::string sys_content;
     bool has_sys = extract_chat_message_by_role(body, "system", sys_content);
+    std::string tools_raw;
+    bool has_tools = extract_json_array_raw(body, "tools", tools_raw);
+    auto hash_with_tools = [&](const std::string& core) -> uint64_t {
+      if (!has_tools) return mf_kvstore_hash64(core.data(), core.size());
+      std::string buf;
+      buf.reserve(core.size() + 1U + tools_raw.size());
+      buf.append(core);
+      buf.push_back('\x1e');
+      buf.append(tools_raw);
+      return mf_kvstore_hash64(buf.data(), buf.size());
+    };
     if (has_sys && sys_content.size() >= 2048U) {
-      uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
-      out_key = "chat-sys-" + std::to_string(h);
+      out_key = "chat-sys-" + std::to_string(hash_with_tools(sys_content));
       return true;
     }
     std::string user_content;
@@ -372,13 +439,12 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
       combined.append(sys_content);
       combined.push_back('\x1f');
       combined.append(user_content.data(), 2048U);
-      uint64_t h = mf_kvstore_hash64(combined.data(), combined.size());
-      out_key = "chat-usr-" + std::to_string(h);
+      out_key = "chat-usr-" + std::to_string(hash_with_tools(combined));
       return true;
     }
-    if (has_sys && sys_content.size() >= 256U) {
-      uint64_t h = mf_kvstore_hash64(sys_content.data(), sys_content.size());
-      out_key = "chat-sys-" + std::to_string(h);
+    if ((has_sys && sys_content.size() >= 256U) ||
+        (has_tools && tools_raw.size() >= 2048U)) {
+      out_key = "chat-sys-" + std::to_string(hash_with_tools(sys_content));
       return true;
     }
   }
@@ -923,11 +989,16 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
     close(fd);
     return false;
   }
-  char buf[8192];
-  ssize_t n;
+  char buf[16384];
   bool checked_status = false;
   bool client_ok = true;
-  while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+  for (;;) {
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
     if (!checked_status) {
       checked_status = true;
       std::string first(buf, static_cast<size_t>(n < 32 ? n : 32));
@@ -949,7 +1020,7 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
 void KvHttpServer::handle_client(int client_fd) {
   std::string head;
   std::string body;
-  if (!read_http_message(client_fd, head, body)) return;
+  if (!read_http_message(client_fd, head, body, nullptr, true)) return;
 
   auto line_end = head.find("\r\n");
   std::string req_line =

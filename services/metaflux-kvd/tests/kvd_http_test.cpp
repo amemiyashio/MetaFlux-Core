@@ -398,6 +398,71 @@ int main() {
     assert(st == 200 && chat4.find("\"warm\"") != std::string::npos);
     assert(upstream.restore_calls.load() == 5);
 
+    /* Agentic "tools":[...] schema caching & disambiguation: even with a short
+     * system+user prompt, a >=2048B tools array caches cleanly and a different
+     * tools array does NOT collide! */
+    std::string tools_a = "[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"desc\":\"" +
+                          std::string(2100, 'A') + "\"}}]";
+    std::string tools_b = "[{\"type\":\"function\",\"function\":{\"name\":\"exec\",\"desc\":\"" +
+                          std::string(2100, 'B') + "\"}}]";
+    std::string tool_req_a =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"Helper.\"},"
+        "{\"role\":\"user\",\"content\":\"run\"}],\"tools\":" + tools_a + "}";
+    std::string tool_req_b =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"Helper.\"},"
+        "{\"role\":\"user\",\"content\":\"run\"}],\"tools\":" + tools_b + "}";
+    upstream.slot_restored_in_ram.store(false);
+    std::string tres_a = http_request(static_cast<uint16_t>(port), "POST",
+                                      "/v1/chat/completions", tool_req_a, st);
+    assert(st == 200 && tres_a.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 6);
+    upstream.slot_restored_in_ram.store(false);
+    std::string tres_b = http_request(static_cast<uint16_t>(port), "POST",
+                                      "/v1/chat/completions", tool_req_b, st);
+    assert(st == 200 && tres_b.find("\"cold\"") != std::string::npos);
+    assert(upstream.save_calls.load() == 7);
+    srv.drain_persist_queue();
+
+    /* Expect: 100-continue instant handshake (zero 1-second curl stall!). */
+    upstream.slot_restored_in_ram.store(false);
+    {
+      int cfd = socket(AF_INET, SOCK_STREAM, 0);
+      assert(cfd >= 0);
+      sockaddr_in sa;
+      std::memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(static_cast<uint16_t>(port));
+      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      assert(connect(cfd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+      std::string hdr =
+          "POST /v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1\r\n"
+          "Content-Type: application/json\r\n"
+          "Expect: 100-continue\r\n"
+          "Content-Length: " + std::to_string(tool_req_a.size()) + "\r\n"
+          "Connection: close\r\n\r\n";
+      auto t0 = std::chrono::steady_clock::now();
+      assert(send(cfd, hdr.data(), hdr.size(), 0) == static_cast<ssize_t>(hdr.size()));
+      char cbuf[128];
+      ssize_t cn = recv(cfd, cbuf, sizeof(cbuf) - 1U, 0);
+      auto cont_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+      assert(cn > 0);
+      cbuf[cn] = '\0';
+      assert(std::strstr(cbuf, "100 Continue") != nullptr);
+      assert(cont_ms < 200);
+      assert(send(cfd, tool_req_a.data(), tool_req_a.size(), 0) ==
+             static_cast<ssize_t>(tool_req_a.size()));
+      std::string resp;
+      while ((cn = recv(cfd, cbuf, sizeof(cbuf), 0)) > 0) {
+        resp.append(cbuf, static_cast<size_t>(cn));
+      }
+      close(cfd);
+      assert(resp.find("200 OK") != std::string::npos);
+      assert(resp.find("\"warm\"") != std::string::npos);
+    }
+
     srv.stop();
     srv_th.join();
     engine.shutdown();
