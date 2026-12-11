@@ -2266,8 +2266,19 @@ bool dispatch_attention(const mf_compute_attention_request* req,
      * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32). */
     if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
-      return submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc), div_ceil(req->n_q, 64U),
-                           req->n_head, 1U);
+      const bool ok = submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc),
+                                    div_ceil(req->n_q, 64U), req->n_head, 1U);
+      // Non-blocking async queue submit after heavy prefill attention (n_q >= 256):
+      // prevents 28-layer large-ubatch prefills from coalescing into a single >2.0s
+      // Vulkan command buffer that trips Linux AMDGPU TDR under sustained thermal load,
+      // while letting the GPU begin executing Layer L immediately with zero CPU stall.
+      if (ok && !g_tls_capturing && req->n_q >= 256U) {
+        auto& s = state();
+        if (s.uni_ext != nullptr && s.uni_ext->flush_queue != nullptr) {
+          (void)s.uni_ext->flush_queue(s.instance, s.queue);
+        }
+      }
+      return ok;
     }
 
     // FlashMLA-inspired overhead-aware Split-KV FlashDecoding (< 1 us CPU planner).

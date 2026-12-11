@@ -6,6 +6,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 #define MF_SPARSE_DEFAULT_MAX_PAGES 65536U
 #define MF_SPARSE_FAST_LAYERS 256U
@@ -72,7 +75,7 @@ static uint32_t page_hash(mf_vkv_page_id_t id) {
   return (uint32_t)(h ^ (h >> 27));
 }
 
-static float dot_f32(const float* a, const float* b, uint32_t n) {
+static float dot_f32_scalar(const float* a, const float* b, uint32_t n) {
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   uint32_t i = 0U;
   for (; i + 4U <= n; i += 4U) {
@@ -86,6 +89,88 @@ static float dot_f32(const float* a, const float* b, uint32_t n) {
     sum += a[i] * b[i];
   }
   return sum;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"))) static float dot_f32_avx512(const float* a,
+                                                               const float* b,
+                                                               uint32_t n) {
+  __m512 s0 = _mm512_setzero_ps();
+  __m512 s1 = _mm512_setzero_ps();
+  __m512 s2 = _mm512_setzero_ps();
+  __m512 s3 = _mm512_setzero_ps();
+  uint32_t i = 0U;
+  for (; i + 64U <= n; i += 64U) {
+    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 0U), _mm512_loadu_ps(b + i + 0U), s0);
+    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16U), _mm512_loadu_ps(b + i + 16U), s1);
+    s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 32U), _mm512_loadu_ps(b + i + 32U), s2);
+    s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 48U), _mm512_loadu_ps(b + i + 48U), s3);
+  }
+  __m512 acc = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+  for (; i + 16U <= n; i += 16U) {
+    acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+  }
+  float sum = _mm512_reduce_add_ps(acc);
+  for (; i < n; ++i) {
+    sum += a[i] * b[i];
+  }
+  return sum;
+}
+
+__attribute__((target("avx2,fma"))) static float dot_f32_avx2(const float* a,
+                                                              const float* b,
+                                                              uint32_t n) {
+  __m256 s0 = _mm256_setzero_ps();
+  __m256 s1 = _mm256_setzero_ps();
+  __m256 s2 = _mm256_setzero_ps();
+  __m256 s3 = _mm256_setzero_ps();
+  uint32_t i = 0U;
+  for (; i + 32U <= n; i += 32U) {
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0U), _mm256_loadu_ps(b + i + 0U), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8U), _mm256_loadu_ps(b + i + 8U), s1);
+    s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16U), _mm256_loadu_ps(b + i + 16U), s2);
+    s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24U), _mm256_loadu_ps(b + i + 24U), s3);
+  }
+  __m256 acc = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+  for (; i + 8U <= n; i += 8U) {
+    acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+  }
+  __m128 hi = _mm256_extractf128_ps(acc, 1);
+  __m128 lo = _mm256_castps256_ps128(acc);
+  __m128 v4 = _mm_add_ps(lo, hi);
+  __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+  __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
+  float sum = _mm_cvtss_f32(v1);
+  for (; i < n; ++i) {
+    sum += a[i] * b[i];
+  }
+  return sum;
+}
+#endif
+
+typedef float (*mf_dot_f32_fn)(const float*, const float*, uint32_t);
+
+static mf_dot_f32_fn resolve_dot_f32(void) {
+  static mf_dot_f32_fn fn = NULL;
+  if (fn == NULL) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f")) {
+      fn = dot_f32_avx512;
+    } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+      fn = dot_f32_avx2;
+    } else {
+      fn = dot_f32_scalar;
+    }
+#else
+    fn = dot_f32_scalar;
+#endif
+  }
+  return fn;
+}
+
+static inline float dot_f32(const float* a, const float* b, uint32_t n) {
+  return resolve_dot_f32()(a, b, n);
 }
 
 void mf_kv_sparse_router_opts_init_default(mf_kv_sparse_router_opts_t* out_opts,
@@ -459,10 +544,16 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
     const float* vecs = dl->vecs;
     const uint32_t dim = router->summary_dim;
     mf_cand_t* dst = router->scratch_all;
+    const mf_dot_f32_fn dot_fn = resolve_dot_f32();
     for (uint32_t i = 0U; i < n; ++i) {
       if (ids[i].seq_id != seq_id) continue;
+#if defined(__GNUC__) || defined(__clang__)
+      if (i + 2U < n) {
+        __builtin_prefetch(vecs + (size_t)(i + 2U) * (size_t)dim, 0, 1);
+      }
+#endif
       dst[match_count].id = ids[i];
-      dst[match_count].score = dot_f32(query_vec, vecs + (size_t)i * (size_t)dim, dim);
+      dst[match_count].score = dot_fn(query_vec, vecs + (size_t)i * (size_t)dim, dim);
       match_count++;
       total_tokens += tcs[i];
       if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;

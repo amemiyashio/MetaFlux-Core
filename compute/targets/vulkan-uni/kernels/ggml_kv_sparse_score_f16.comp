@@ -127,24 +127,35 @@ void main() {
     return;
   }
 
-  const uint k0_fp = U32In(pc.k_addr).data[0] ^ U32In(pc.k_addr).data[7];
-  const uint cur_tok_cnt = min(64u, valid_tokens - p * 64u);
-  const uint expected_fp = (k0_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
+  const bool split_kv = (pc.flags & 512u) != 0u;
+  const bool kv_q8 = (pc.flags & 4u) != 0u;
+  const bool kv_q4 = (pc.flags & 8u) != 0u;
+  const bool kv_quant = kv_q8 || kv_q4;
+  const uint64_t elem_bytes = split_kv ? (kv_q8 ? 136ul : (kv_q4 ? 72ul : 256ul))
+                                       : (kv_quant ? 1ul : 2ul);
+  const uint64_t row_bytes = uint64_t(pc.kv_st_k) * elem_bytes;
+  const uint t_base = p * 64u;
+  const uint cur_tok_cnt = min(64u, valid_tokens - t_base);
+
+  // Per-page self-fingerprint (first + middle + last token of THIS page p):
+  // automatically invalidates stale landmarks on multi-tenant slot restores or
+  // mid-context branch edits even when all tenants share an identical system prompt!
+  const uint64_t kp0 = pc.k_addr + uint64_t(t_base) * row_bytes;
+  const uint64_t kpm = pc.k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
+  const uint64_t kp1 = pc.k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
+  const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
+  const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
+  const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
+  const uint page_fp =
+      p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
+  const uint expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
   const uint cached_fp = U32Buf(pc.meta_fp_addr).data[p];
 
   float lm_val = 0.0;
   if (cached_fp != expected_fp) {
     if (active_dim) {
-      const bool split_kv = (pc.flags & 512u) != 0u;
-      const bool kv_q8 = (pc.flags & 4u) != 0u;
-      const bool kv_q4 = (pc.flags & 8u) != 0u;
-      const bool kv_quant = kv_q8 || kv_q4;
-      const uint64_t elem_bytes = split_kv ? (kv_q8 ? 136ul : (kv_q4 ? 72ul : 256ul))
-                                           : (kv_quant ? 1ul : 2ul);
       const uint64_t k_head_base = pc.k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * elem_bytes;
-      const uint64_t row_bytes = uint64_t(pc.kv_st_k) * elem_bytes;
       float acc = 0.0;
-      const uint t_base = p * 64u;
       if (kv_q8) {
         const uint blk = c >> 5u;
         const uint off = c & 31u;

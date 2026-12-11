@@ -278,10 +278,61 @@ static void test_layer_truncate_preserves_recent_and_other_tenants(void) {
   mf_kv_sparse_router_destroy(router);
 }
 
+static void test_simd_dot_128_and_tail_runner_ups(void) {
+  const uint32_t dims[2] = {128U, 77U};
+  for (uint32_t di = 0U; di < 2U; ++di) {
+    const uint32_t dim = dims[di];
+    mf_kv_sparse_router_opts_t ropts;
+    mf_kv_sparse_router_opts_init_default(&ropts, dim, 64U);
+    ropts.sink_pages = 2U;
+    ropts.recent_pages = 6U;
+    ropts.min_sparse_ctx_tokens = 256U;
+    ropts.max_indexed_pages = 2048U;
+
+    mf_kv_sparse_router_t* router = NULL;
+    assert(mf_kv_sparse_router_create(&ropts, NULL, &router) == MF_KV_OK);
+
+    float q[128], v[128];
+    for (uint32_t d = 0U; d < dim; ++d) {
+      q[d] = ((float)((d * 13U + 5U) % 19U) - 9.0f) * 0.1f;
+    }
+    double best_ref = -1e30;
+    const uint32_t needle = 613U;
+    for (uint32_t c = 0U; c < 1024U; ++c) {
+      double ref = 0.0;
+      for (uint32_t d = 0U; d < dim; ++d) {
+        v[d] = (c == needle) ? (q[d] * 3.0f) : (((float)((c * 7U + d * 3U) % 17U) - 8.0f) * 0.03f);
+        ref += (double)q[d] * (double)v[d];
+      }
+      if (c == needle) best_ref = ref;
+      mf_vkv_page_id_t pid = {909ULL, 0U, c};
+      assert(mf_kv_sparse_router_register_page(router, pid, v, 64U) == MF_KV_OK);
+    }
+
+    mf_kv_sparse_selection_t sel;
+    mf_vkv_page_id_t runner_ups[MF_SPARSE_MAX_SELECTED];
+    uint32_t rcnt = 0U;
+    assert(mf_kv_sparse_router_select_ex(router, 909ULL, 0U, q, 24U, 32U, &sel,
+                                         runner_ups, &rcnt) == MF_KV_OK);
+    assert(!sel.dense_bypass && sel.evaluated_pages == 1024U);
+    assert(sel.count == 32U && rcnt == 32U);
+    int found_needle = 0;
+    for (uint32_t i = 0U; i < sel.count; ++i) {
+      if (sel.pages[i].chunk_idx == needle) {
+        found_needle = 1;
+        assert(fabs((double)sel.scores[i] - best_ref) < 1e-4);
+      }
+    }
+    assert(found_needle == 1);
+    mf_kv_sparse_router_destroy(router);
+  }
+}
+
 int main(void) {
   test_64k_sparse_routing_and_pipeline_overlap();
   test_multitenant_eviction_tombstone_no_dup();
   test_layer_truncate_preserves_recent_and_other_tenants();
+  test_simd_dot_128_and_tail_runner_ups();
   printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
   return 0;
 }

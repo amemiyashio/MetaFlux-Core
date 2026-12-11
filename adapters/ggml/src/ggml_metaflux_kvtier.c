@@ -902,7 +902,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     popts.gpu_register = kvtier_gpu_register_host;
     popts.override_page_bytes = page_bytes;
     popts.override_hot_pool_bytes = (uint64_t)hot_slots * (uint64_t)page_bytes;
-    uint64_t cold_cap_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t cold_cap_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
     const char * cap_env = getenv("METAFLUX_NVME_PAGED_COLD_CAP_MIB");
     if (cap_env != NULL && cap_env[0] != '\0') {
         long mib = strtol(cap_env, NULL, 10);
@@ -915,7 +915,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         cold_cap_bytes = cfg->disk_quota_bytes;
     }
     popts.override_cold_cap_bytes = cold_cap_bytes;
-    popts.max_virtual_pages = 65536U;
+    popts.max_virtual_pages = 262144U;
 
     if (mf_kv_pager_open(&popts, &g_kv_pager) != MF_KV_OK || g_kv_pager == NULL) {
         g_kv_pager = NULL;
@@ -935,7 +935,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     ropts.sink_pages = 2U;
     ropts.recent_pages = 6U;
     ropts.min_sparse_ctx_tokens = kvtier_effective_sparse_thresh();
-    ropts.max_indexed_pages = 65536U;
+    ropts.max_indexed_pages = 262144U;
     if (mf_kv_sparse_router_create(&ropts, g_kv_pager, &g_kv_router) != MF_KV_OK || g_kv_router == NULL) {
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
@@ -1232,15 +1232,29 @@ static void kvtier_pack_wave_parallel(const struct ggml_tensor * k,
 }
 
 static uint64_t kvtier_compute_prefix_hash(const struct ggml_tensor * k, uint32_t n_valid) {
-    const uint8_t * base = (const uint8_t *)k->data;
-    const size_t row_bytes = kvtier_kv_row_bytes(k->type);
-    const size_t st_t = k->nb[1];
-    const uint32_t probes[5] = {0U, 32U, 64U, 128U, 192U};
+    /* Hash 9 fixed 64-token pages (dense tokens 0..255 + fixed logarithmic anchors
+     * up to token 8,191). Because Layer-0 K depends only on single-token embeddings,
+     * sparse 5-token probing could collide when distinct tenant headers align to
+     * identical boilerplate positions; full-page hashing over pages {0..3,7,15,31,63,127}
+     * stays 100% invariant to multi-turn appends while preventing prefix collisions. */
+    const uint32_t full_pages = n_valid / MF_KVTIER_PAGE_TOKENS;
+    const uint32_t page_probes[9] = {0U, 1U, 2U, 3U, 7U, 15U, 31U, 63U, 127U};
     uint64_t h = 0x517CC1B727220A95ULL;
-    for (uint32_t i = 0U; i < 5U; ++i) {
-        if (probes[i] >= n_valid) break;
-        const uint64_t s = mf_kvstore_hash64(base + (size_t)probes[i] * st_t, row_bytes);
-        h ^= s + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    uint32_t hashed = 0U;
+    for (uint32_t i = 0U; i < 9U; ++i) {
+        if (page_probes[i] >= full_pages) break;
+        const uint64_t s = (uint64_t)kvtier_page_k_hash32(k, page_probes[i]) * 0x9E3779B97F4A7C15ULL;
+        h ^= s + 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2);
+        hashed++;
+    }
+    if (hashed == 0U && n_valid > 0U) {
+        const uint8_t * base = (const uint8_t *)k->data;
+        const size_t row_bytes = kvtier_kv_row_bytes(k->type);
+        const size_t st_t = k->nb[1];
+        for (uint32_t t = 0U; t < n_valid && t < 64U; ++t) {
+            const uint64_t s = mf_kvstore_hash64(base + (size_t)t * st_t, row_bytes);
+            h ^= s + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        }
     }
     return (h | 1ULL);
 }
@@ -1266,7 +1280,7 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
         }
     }
 
-    /* Evict LRU tenants if table is full or virtual page budget (~56K of 64K) is tight. */
+    /* Evict LRU tenants if table is full or virtual page budget (~224K of 256K) is tight. */
     const uint32_t est_need = est_pages * ((g_num_layers > 0U) ? g_num_layers : 32U);
     for (;;) {
         int free_slot = -1;
@@ -1280,7 +1294,7 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
         mf_kv_pager_get_stats(g_kv_pager, &pst);
         const uint32_t cold_budget =
             (pst.cold_slot_count > 1024U) ? (pst.cold_slot_count - 1024U) : 1024U;
-        const uint32_t virt_budget = (cold_budget < 56000U) ? cold_budget : 56000U;
+        const uint32_t virt_budget = (cold_budget < 224000U) ? cold_budget : 224000U;
         const bool over_budget = (pst.total_virtual_pages + est_need > virt_budget);
         if (free_slot >= 0 && !over_budget) {
             mf_kvtier_tenant_t * t = &g_tenants[free_slot];
@@ -1567,14 +1581,14 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
     mf_kv_sparse_selection_t sel;
     memset(&sel, 0, sizeof(sel));
-    mf_vkv_page_id_t runner_ups[32];
+    mf_vkv_page_id_t runner_ups[MF_SPARSE_MAX_SELECTED];
     uint32_t runner_up_n = 0U;
     mf_kv_pager_stats_t pre_pst;
     mf_kv_pager_get_stats(g_kv_pager, &pre_pst);
     uint32_t want_extra = 0U;
     if (g_paged_spec_prefetch_flag) {
         if (pre_pst.hot_slot_count >= 128U) {
-            want_extra = 24U;
+            want_extra = 16U;
         } else if (pre_pst.hot_slot_count >= 96U) {
             want_extra = 12U;
         }
@@ -1731,7 +1745,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
      * speculation (exclude ephemeral partial tail page which is packed fresh from RAM). */
     uint32_t spec_cap = 0U;
     if (pst.hot_slot_count >= 128U) {
-        spec_cap = 56U;
+        spec_cap = 48U; /* 32 pinned (Layer L) + 48 spec (Layer L+1) = 80 <= 128 (avoids DMA bus saturation) */
     } else if (pst.hot_slot_count >= 96U) {
         spec_cap = 44U;
     } else if (pst.hot_slot_count >= 64U) {
