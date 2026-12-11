@@ -97,7 +97,7 @@ static uint64_t align_up_u64(uint64_t v, uint64_t a) {
 }
 
 static uint64_t align_down_u64(uint64_t v, uint64_t a) {
-  return v & ~(a - 1ULL);
+  return (a > 0ULL) ? ((v / a) * a) : v;
 }
 
 static int ensure_dir_exists(const char* path) {

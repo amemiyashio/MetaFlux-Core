@@ -246,11 +246,11 @@ void main() {
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_paged_slab = (pc.mask_pass & 64u) != 0u;
-  const bool split_kv = !is_paged_slab && ((pc.mask_pass & 512u) != 0u);
-  const bool k_q8 = !is_paged_slab && ((pc.mask_pass & 4u) != 0u);
-  const bool k_q4 = !is_paged_slab && ((pc.mask_pass & 8u) != 0u);
-  const bool v_q8 = !is_paged_slab && (split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8);
-  const bool v_q4 = !is_paged_slab && (split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4);
+  const bool split_kv = (pc.mask_pass & 512u) != 0u;
+  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
+  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
+  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
   const uint num_sel_pages = pc.mask_pass >> 16u;
@@ -275,7 +275,10 @@ void main() {
   const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
   const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
   const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
-  const uint64_t paged_slot_bytes = uint64_t(pc.n_head_kv) * uint64_t(pc.kv_st_g) * 4ul;
+  const uint64_t paged_slot_bytes =
+      (is_paged_slab && split_kv && pc.out_st_t != 0u)
+          ? uint64_t(pc.out_st_t)
+          : (uint64_t(pc.n_head_kv) * uint64_t(pc.kv_st_g) * 4ul);
   const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint t_end = (eff_n_kv + 15u) >> 4u;

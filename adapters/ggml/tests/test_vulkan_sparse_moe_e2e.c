@@ -743,6 +743,185 @@ static void run_gpu_sparse_multiquery_parity_test(void) {
   (void)mf_vk_direct_free(q_host, q_bytes);
 }
 
+static void run_gpu_quant_nvme_paged_slab_parity_test(
+    const mf_nvme_optimal_config_v1* cfg) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "q_slab");
+  assert(dir != NULL);
+
+  /* Native K=Q8_0 (136 B/row) + V=Q4_0 (72 B/row) 52 KiB (53,248 B) NVMe-paged
+   * slab: 64 tok * 4 kv_heads * (136 + 72) = 53,248 B = 13 * 4096 B (2.46x
+   * smaller than 128 KiB F16 pages, zero CPU dequantization!). */
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t group = n_head / n_head_kv;
+  const uint32_t dv = 128U;
+  const uint32_t page_toks = 64U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const uint32_t k_head_b = page_toks * k_rb;
+  const uint32_t v_head_b = page_toks * v_rb;
+  const uint32_t k_page_b = n_head_kv * k_head_b;
+  const uint32_t page_bytes = k_page_b + n_head_kv * v_head_b; /* 53,248 B */
+  assert((page_bytes % 4096U) == 0U && page_bytes == 53248U);
+
+  const uint32_t hot_slots = 16U;
+  const uint32_t total_pages = 32U; /* 2x overcommit -> forces real NVMe writeback & read! */
+  const uint32_t n_sel = 4U;
+  const uint32_t sel_chunks[4] = {0U, 7U, 19U, 31U};
+
+  mf_kv_pager_opts_t popts;
+  mf_kv_pager_opts_init_default(&popts, dir);
+  popts.explicit_config = cfg;
+  popts.gpu_register = vk_gpu_reg;
+  popts.override_page_bytes = page_bytes;
+  popts.override_hot_pool_bytes = (uint64_t)hot_slots * (uint64_t)page_bytes;
+  popts.override_cold_cap_bytes = 8ULL * 1024ULL * 1024ULL;
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&popts, &pager) == MF_KV_OK);
+
+  float* k_ref = (float*)calloc((size_t)n_sel * page_toks * n_head_kv * dv, sizeof(float));
+  float* v_ref = (float*)calloc((size_t)n_sel * page_toks * n_head_kv * dv, sizeof(float));
+  assert(k_ref != NULL && v_ref != NULL);
+
+  for (uint32_t c = 0U; c < total_pages; ++c) {
+    mf_vkv_page_id_t pid = {777ULL, 0U, c};
+    mf_vkv_slot_view_t slot;
+    assert(mf_kv_pager_acquire_write(pager, pid, &slot) == MF_KV_OK);
+    assert(slot.byte_len == page_bytes);
+    uint8_t* dst = (uint8_t*)slot.host_ptr;
+    int sel_idx = -1;
+    for (uint32_t s = 0U; s < n_sel; ++s) {
+      if (sel_chunks[s] == c) sel_idx = (int)s;
+    }
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      uint8_t* kd = dst + (size_t)g * k_head_b;
+      uint8_t* vd = dst + k_page_b + (size_t)g * v_head_b;
+      for (uint32_t t = 0U; t < page_toks; ++t) {
+        const uint32_t gt = c * page_toks + t;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kd + (size_t)t * k_rb + (size_t)b * 34U;
+          uint8_t* vp = vd + (size_t)t * v_rb + (size_t)b * 18U;
+          const uint16_t kd_h = test_f32_to_f16(0.015f + 0.003f * (float)((gt + g + b) & 7U));
+          const uint16_t vd_h = test_f32_to_f16(0.020f + 0.004f * (float)((gt * 3U + g + b) & 7U));
+          const float kd_f = test_f16_to_f32(kd_h);
+          const float vd_f = test_f16_to_f32(vd_h);
+          memcpy(kp, &kd_h, 2U);
+          memcpy(vp, &vd_h, 2U);
+          int8_t* kq = (int8_t*)(kp + 2U);
+          for (uint32_t e = 0U; e < 32U; ++e) {
+            const int8_t qi = (int8_t)(((int)((gt * 13U + g * 29U + b * 7U + e * 5U) % 101U)) - 50);
+            kq[e] = qi;
+            if (sel_idx >= 0) {
+              k_ref[(((size_t)sel_idx * page_toks + t) * n_head_kv + g) * dv + b * 32U + e] =
+                  kd_f * (float)qi;
+            }
+          }
+          uint8_t* vq = vp + 2U;
+          for (uint32_t e = 0U; e < 16U; ++e) {
+            const uint8_t lo = (uint8_t)((gt * 7U + g * 5U + b * 3U + e) & 15U);
+            const uint8_t hi = (uint8_t)((gt * 11U + g * 3U + b * 7U + e + 3U) & 15U);
+            vq[e] = (uint8_t)(lo | (hi << 4));
+            if (sel_idx >= 0) {
+              v_ref[(((size_t)sel_idx * page_toks + t) * n_head_kv + g) * dv + b * 32U + e] =
+                  vd_f * (float)((int)lo - 8);
+              v_ref[(((size_t)sel_idx * page_toks + t) * n_head_kv + g) * dv + b * 32U + 16U + e] =
+                  vd_f * (float)((int)hi - 8);
+            }
+          }
+        }
+      }
+    }
+    assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+  }
+
+  mf_vkv_page_id_t req_pids[4];
+  for (uint32_t s = 0U; s < n_sel; ++s) {
+    req_pids[s] = (mf_vkv_page_id_t){777ULL, 0U, sel_chunks[s]};
+  }
+  mf_kv_prefetch_handle_t ph;
+  mf_vkv_slot_view_t slots[4];
+  assert(mf_kv_pager_begin_prefetch(pager, req_pids, n_sel, 0ULL, &ph) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &ph, slots) == MF_KV_OK);
+
+  mf_kv_pager_stats_t pst;
+  mf_kv_pager_get_stats(pager, &pst);
+  assert(pst.page_bytes == page_bytes && pst.dirty_writebacks >= 16ULL && pst.cold_faults >= 1ULL);
+
+  void *q_host = NULL, *o_host = NULL, *ids_host = NULL;
+  uint64_t q_va = 0ULL, o_va = 0ULL, ids_va = 0ULL;
+  assert(mf_vk_direct_alloc(n_head * dv * sizeof(float), &q_host, &q_va) == 0);
+  assert(mf_vk_direct_alloc(n_head * dv * sizeof(float), &o_host, &o_va) == 0);
+  assert(mf_vk_direct_alloc(4096U, &ids_host, &ids_va) == 0);
+
+  float* q = (float*)q_host;
+  for (uint32_t h = 0U; h < n_head; ++h) {
+    for (uint32_t d = 0U; d < dv; ++d) {
+      q[h * dv + d] = sinf((float)(h * 17U + d + 1U) * 0.13f) * 0.6f;
+    }
+  }
+  int32_t* ids = (int32_t*)ids_host;
+  for (uint32_t s = 0U; s < n_sel; ++s) {
+    ids[s] = (int32_t)slots[s].hot_slot_id;
+  }
+
+  const float scale = 1.0f / sqrtf((float)dv);
+  const uint32_t kv_flags = 512U | 4U | 256U; /* split_kv | K=Q8_0 | V=Q4_0 */
+  assert(mf_vk_direct_nvme_paged_flash_attn_quant(
+      o_va, q_va, pst.base_gpu_va, ids_va, 0ULL, 0ULL, n_sel, pst.hot_slot_count,
+      n_head, n_head_kv, n_head * dv, dv, dv, n_head * dv, 0U, scale, kv_flags, page_bytes));
+  assert(mf_vk_queue_flush());
+
+  const uint32_t total_toks = n_sel * page_toks;
+  const float* out = (const float*)o_host;
+  double worst = 0.0;
+  for (uint32_t h = 0U; h < n_head; ++h) {
+    const uint32_t g = h / group;
+    const float* qr = q + (size_t)h * dv;
+    double scores[256];
+    double smax = -1e30;
+    for (uint32_t t = 0U; t < total_toks; ++t) {
+      const float* kr = k_ref + ((size_t)t * n_head_kv + g) * dv;
+      double dot = 0.0;
+      for (uint32_t d = 0U; d < dv; ++d) dot += (double)qr[d] * (double)kr[d];
+      scores[t] = dot * (double)scale;
+      if (scores[t] > smax) smax = scores[t];
+    }
+    double denom = 0.0;
+    for (uint32_t t = 0U; t < total_toks; ++t) {
+      scores[t] = exp(scores[t] - smax);
+      denom += scores[t];
+    }
+    for (uint32_t d = 0U; d < dv; ++d) {
+      double acc = 0.0;
+      for (uint32_t t = 0U; t < total_toks; ++t) {
+        const float* vr = v_ref + ((size_t)t * n_head_kv + g) * dv;
+        acc += (scores[t] / denom) * (double)vr[d];
+      }
+      const double err = fabs((double)out[h * dv + d] - acc);
+      if (err > worst) worst = err;
+    }
+  }
+  printf("Native Quantized NVMe-Paged Slab K=Q8_0/V=Q4_0 (52 KiB pages, writebacks=%llu, faults=%llu): "
+         "worst_err=%.3e (PASS)\n",
+         (unsigned long long)pst.dirty_writebacks, (unsigned long long)pst.cold_faults, worst);
+  fflush(stdout);
+  assert(worst < 1e-3);
+
+  assert(mf_kv_pager_unpin_batch(pager, req_pids, n_sel) == MF_KV_OK);
+  (void)mf_vk_direct_free(ids_host, 4096U);
+  (void)mf_vk_direct_free(o_host, n_head * dv * sizeof(float));
+  (void)mf_vk_direct_free(q_host, n_head * dv * sizeof(float));
+  free(v_ref);
+  free(k_ref);
+  mf_kv_pager_close(pager);
+  char seg[512];
+  snprintf(seg, sizeof(seg), "%s/vkv_cold.seg", dir);
+  unlink(seg);
+  rmdir(dir);
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -777,6 +956,7 @@ int main(void) {
   run_gpu_yarn_rope_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
+  run_gpu_quant_nvme_paged_slab_parity_test(&cfg);
   run_p3_live_sparse_kv_gpu_test(&cfg);
   run_p4_live_moe_nvme_gemm_test(&cfg);
   printf("metaflux.vulkan-uni.kv-sparse-moe-e2e: ALL PASSED\n");
