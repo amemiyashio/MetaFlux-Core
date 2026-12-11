@@ -218,29 +218,53 @@ void main() {
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
+  const uint pack_heads =
+      ((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u);
+  const uint br_eff = BR / pack_heads;
+  const uint sgs_per_head = 4u / pack_heads;
   const uint num_sel_pages = is_sparse_pages ? (pc.mask_pass >> 16u) : 0u;
   const bool has_sinks = !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
                                                   : gl_WorkGroupID.x;
-  const uint wg_q_base = q_tile_idx * BR;
-  const uint q_row_base = wg_q_base + sg_id * 16u;
-  const uint q_head = gl_WorkGroupID.y;
-  if (q_head >= pc.n_head || wg_q_base >= pc.n_q) {
-    return;
-  }
-
+  const uint wg_q_base = q_tile_idx * br_eff;
   const uint group = pc.n_head / pc.n_head_kv;
-  const uint kv_head = q_head / group;
+  uint kv_head;
+  uint q_head_base;
+  uint q_head_end;
+  if (pack_heads > 1u) {
+    const uint chunks_per_kv = (group + pack_heads - 1u) / pack_heads;
+    kv_head = gl_WorkGroupID.y / chunks_per_kv;
+    if (kv_head >= pc.n_head_kv || wg_q_base >= pc.n_q) {
+      return;
+    }
+    q_head_base = kv_head * group + (gl_WorkGroupID.y % chunks_per_kv) * pack_heads;
+    q_head_end = min((kv_head + 1u) * group, pc.n_head);
+    if (q_head_base >= q_head_end) {
+      return;
+    }
+  } else {
+    q_head_base = gl_WorkGroupID.y;
+    if (q_head_base >= pc.n_head || wg_q_base >= pc.n_q) {
+      return;
+    }
+    kv_head = q_head_base / group;
+    q_head_end = q_head_base + 1u;
+  }
+  const uint q_head = q_head_base + (sg_id / sgs_per_head);
+  const bool head_valid = (q_head < q_head_end);
+  const uint q_row_base = wg_q_base + (sg_id % sgs_per_head) * 16u;
 
   // Prologue: load F32 Q[64, 128] -> FP16 smemKV[64, 16 uvec4]
+  // When pack_heads > 1, packs 2 or 4 GQA query heads sharing kv_head into one WG!
   for (uint idx = tid; idx < BR * 16u; idx += 128u) {
     const uint r = idx >> 4u;
     const uint dv = idx & 15u;
-    const uint gr = wg_q_base + r;
+    const uint r_q_head = q_head_base + (r / br_eff);
+    const uint gr = wg_q_base + (r % br_eff);
     uvec4 qpack = uvec4(0u);
-    if (gr < pc.n_q) {
+    if (r_q_head < q_head_end && gr < pc.n_q) {
       const uint64_t q_row = pc.q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
-                                          uint64_t(q_head) * uint64_t(pc.q_st_h)) * 4ul;
+                                          uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
       const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
       const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
       qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
@@ -291,13 +315,13 @@ void main() {
   uint kv_end = eff_n_kv;
   if (is_causal && !has_mask) {
     const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
-    const uint wg_max_q = min(wg_q_base + (BR - 1u), pc.n_q - 1u);
+    const uint wg_max_q = min(wg_q_base + (br_eff - 1u), pc.n_q - 1u);
     kv_end = min(eff_n_kv, causal_base + wg_max_q + 1u);
   } else if (has_mask && pc.ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
     Uvec2In R = Uvec2In(pc.ranges_addr);
-    const uint q_lim = min(wg_q_base + BR, pc.n_q);
+    const uint q_lim = min(wg_q_base + br_eff, pc.n_q);
     for (uint qr = wg_q_base; qr < q_lim; ++qr) {
       const uvec2 rng = R.data[qr];
       if (rng.y > rng.x) {
@@ -350,9 +374,9 @@ void main() {
     bool my_mask_zero = false;
     if (has_mask) {
       // Fast empty-tile skip for sparse unified-KV masks (2 threads per query row, 16 halfs/thread).
-      // Since (tid >> 1) == sg_id*16 + row_local and (tid & 1)*16 == c_base, caching the 1-bit
-      // my_mask_zero flag eliminates the second mask read on ~99% of causal tiles with 0 extra VGPRs!
-      const uint mr = wg_q_base + (tid >> 1u);
+      // Since ((tid >> 1) % br_eff) maps identically to (sg_id % sgs_per_head)*16 + row_local,
+      // caching the 1-bit my_mask_zero flag works for BOTH pack_heads=1 and GQA-packed 2/4!
+      const uint mr = wg_q_base + ((tid >> 1u) % br_eff);
       const uint mh = (tid & 1u) * 16u;
       bool any_active = false;
       if (mr < pc.n_q) {
@@ -424,7 +448,7 @@ void main() {
     }
     barrier();
 
-    if (q_row_base < pc.n_q) {
+    if (head_valid && q_row_base < pc.n_q) {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
           coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1 =
@@ -613,7 +637,7 @@ void main() {
     barrier();
   }
 
-  if (q_row_base < pc.n_q) {
+  if (head_valid && q_row_base < pc.n_q) {
     if (half_id == 0u) {
       float inv_l = 0.0;
       if (l_sum > 0.0) {

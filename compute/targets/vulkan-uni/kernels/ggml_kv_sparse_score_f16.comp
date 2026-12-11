@@ -161,8 +161,30 @@ void main() {
         const uint off = c & 31u;
         const uint u16_idx = 1u + (off >> 1u);
         const int bit_off = int((off & 1u) * 8u);
-        for (uint t = 0u; t < cur_tok_cnt; ++t) {
-          const uint64_t b = k_head_base + uint64_t(t_base + t) * row_bytes + uint64_t(blk) * 34ul;
+        const uint64_t blk_off = uint64_t(blk) * 34ul;
+        uint t = 0u;
+        for (; t + 3u < cur_tok_cnt; t += 4u) {
+          const uint64_t b0 = k_head_base + uint64_t(t_base + t + 0u) * row_bytes + blk_off;
+          const uint64_t b1 = k_head_base + uint64_t(t_base + t + 1u) * row_bytes + blk_off;
+          const uint64_t b2 = k_head_base + uint64_t(t_base + t + 2u) * row_bytes + blk_off;
+          const uint64_t b3 = k_head_base + uint64_t(t_base + t + 3u) * row_bytes + blk_off;
+          U16In B0 = U16In(b0); U16In B1 = U16In(b1);
+          U16In B2 = U16In(b2); U16In B3 = U16In(b3);
+          const float d0 = unpackHalf2x16(uint(B0.data[0])).x;
+          const float d1 = unpackHalf2x16(uint(B1.data[0])).x;
+          const float d2 = unpackHalf2x16(uint(B2.data[0])).x;
+          const float d3 = unpackHalf2x16(uint(B3.data[0])).x;
+          const int w0 = int(uint(B0.data[u16_idx]));
+          const int w1 = int(uint(B1.data[u16_idx]));
+          const int w2 = int(uint(B2.data[u16_idx]));
+          const int w3 = int(uint(B3.data[u16_idx]));
+          acc += (d0 * float(bitfieldExtract(w0, bit_off, 8)) +
+                  d1 * float(bitfieldExtract(w1, bit_off, 8))) +
+                 (d2 * float(bitfieldExtract(w2, bit_off, 8)) +
+                  d3 * float(bitfieldExtract(w3, bit_off, 8)));
+        }
+        for (; t < cur_tok_cnt; ++t) {
+          const uint64_t b = k_head_base + uint64_t(t_base + t) * row_bytes + blk_off;
           U16In B = U16In(b);
           const float d = unpackHalf2x16(uint(B.data[0])).x;
           const int w = int(uint(B.data[u16_idx]));

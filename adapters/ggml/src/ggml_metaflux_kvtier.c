@@ -117,7 +117,9 @@ static int g_pack_pool_stop = 0;
 static uint64_t g_pack_wave_gen = 0ULL;
 static uint32_t g_pack_workers_done = 0U;
 static mf_pack_wave_job_t g_pack_job;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
 static void kvtier_stop_pack_pool(void);
+#endif
 static uint64_t g_paged_exec_dispatches = 0ULL;
 static uint64_t g_paged_pages_packed = 0ULL;
 static mf_vkv_page_id_t g_paged_last_sel[MF_KVTIER_MAX_LAYERS][MF_SPARSE_MAX_SELECTED];
@@ -882,7 +884,9 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
 
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
     kvtier_stop_pack_pool();
+#endif
     for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
         kvtier_tenant_free_hashes(&g_tenants[ti]);
     }
@@ -2689,7 +2693,9 @@ static void metaflux_kvtier_shutdown(void) {
     g_compact_mask_bytes = 0U;
     kvtier_finish_and_release_spec_prefetch();
     kvtier_stop_spec_worker();
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
     kvtier_stop_pack_pool();
+#endif
     for (uint32_t ti = 0U; ti < MF_KVTIER_MAX_TENANTS; ++ti) {
         kvtier_tenant_free_hashes(&g_tenants[ti]);
     }

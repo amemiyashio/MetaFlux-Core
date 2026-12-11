@@ -427,7 +427,8 @@ static float test_f16_to_f32(uint16_t h) {
 }
 
 static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
-  const uint32_t n_q_cases[2] = {64U, 20U}; /* full BR=64 WG + partial 16..31 follow-up WG */
+  /* Full BR=64 (pack_heads=1), 17..32 (pack_heads=2), and 16 (pack_heads=4) WGs. */
+  const uint32_t n_q_cases[3] = {64U, 20U, 16U};
   const uint32_t n_kv = 192U;
   const uint32_t n_head = 8U;
   const uint32_t n_head_kv = 2U;
@@ -451,10 +452,10 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   float* v_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
   assert(k_ref != NULL && v_ref != NULL);
 
-  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+  for (uint32_t ci = 0U; ci < 3U; ++ci) {
     const uint32_t n_q = n_q_cases[ci];
     for (uint32_t fmt = 0U; fmt < 3U; ++fmt) {
-      if (ci == 1U && fmt != 2U) continue; /* test partial-WG n_q=20 on mixed K=Q8_0/V=Q4_0 */
+      if (ci >= 1U && fmt != 2U) continue; /* test GQA-packed pack_heads=2/4 on mixed K=Q8_0/V=Q4_0 */
     const int k_is_q4 = (fmt == 1U);
     const int v_is_q4 = (fmt == 1U || fmt == 2U);
     const int split_kv = (fmt == 2U);
@@ -609,14 +610,12 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   (void)mf_vk_direct_free(q_host, q_bytes);
 }
 
-static void run_gpu_sparse_multiquery_parity_test(void) {
-  const uint32_t n_q = 28U;
+static void run_gpu_sparse_multiquery_parity_case(uint32_t n_q, uint32_t needle_q) {
   const uint32_t n_kv = 4096U;
   const uint32_t n_head = 28U;
   const uint32_t n_head_kv = 4U;
   const uint32_t dv = 128U;
   const uint32_t needle_page = 27U; /* cold middle page: tokens 1728..1791 */
-  const uint32_t needle_q = 13U;    /* middle query token in 28-token suffix */
   const float scale = 1.0f / sqrtf((float)dv);
 
   const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
@@ -741,6 +740,12 @@ static void run_gpu_sparse_multiquery_parity_test(void) {
   (void)mf_vk_direct_free(k_host, k_bytes);
   (void)mf_vk_direct_free(o_host, o_bytes);
   (void)mf_vk_direct_free(q_host, q_bytes);
+}
+
+static void run_gpu_sparse_multiquery_parity_test(void) {
+  run_gpu_sparse_multiquery_parity_case(28U, 13U); /* pack_heads=2, odd group=7 */
+  run_gpu_sparse_multiquery_parity_case(12U, 5U);  /* pack_heads=4, odd group=7 */
+  run_gpu_sparse_multiquery_parity_case(6U, 2U);   /* pack_heads=4, lowered n_q>=4 threshold */
 }
 
 static void run_gpu_quant_nvme_paged_slab_parity_test(

@@ -2007,6 +2007,16 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va,
   return slot;
 }
 
+inline std::uint32_t select_coopmat_pack_heads(std::uint32_t n_q, std::uint32_t group) noexcept {
+  if (n_q <= 16U && group >= 4U) {
+    return 4U;
+  }
+  if (n_q <= 32U && group >= 2U) {
+    return 2U;
+  }
+  return 1U;
+}
+
 bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                        std::uint64_t sinks_va, std::uint64_t ranges_va,
                                        std::uint64_t step_params_va,
@@ -2034,7 +2044,11 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     return false;
   }
 
-  const bool use_sparse_coopmat = (req->n_q >= 8U) && (sinks_va == 0U) && state().coopmat_fp16 &&
+  const std::uint32_t group = req->n_head / req->n_head_kv;
+  const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
+  const std::uint32_t min_sparse_coopmat_nq = (pack_heads >= 4U) ? 4U : 8U;
+  const bool use_sparse_coopmat = (req->n_q >= min_sparse_coopmat_nq) && (sinks_va == 0U) &&
+                                  state().coopmat_fp16 &&
                                   attn_mask_prefers_prefill_coopmat(req);
 
   std::uint32_t num_splits = 1U;
@@ -2118,13 +2132,19 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   }
 
   if (use_sparse_coopmat) {
-    // Stage 3 (Fast Path, n_q >= 8): Indirect page-table Sparse WMMA CoopMat FlashAttention-2
-    // — all n_q suffix tokens share 1 cooperative K/V load+dequant per tile with zero combine pass!
+    // Stage 3 (Fast Path, n_q >= 4 with GQA-grouped pack_heads=2/4): Indirect page-table Sparse
+    // WMMA CoopMat FlashAttention-2 — packs 2..4 GQA query heads per WG so all subgroups stay
+    // active and share 1 cooperative K/V load+dequant per tile with zero combine pass!
+    const std::uint32_t br_eff = 64U / pack_heads;
+    const std::uint32_t pack_bit =
+        (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
+    const std::uint32_t gy =
+        (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
     PcFlashAttnGqa128 spc = base_pc;
     spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
-    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | (total_k << 16U);
-    if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc), div_ceil(req->n_q, 64U),
-                       req->n_head, 1U, false, true)) {
+    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | pack_bit | (total_k << 16U);
+    if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc), div_ceil(req->n_q, br_eff),
+                       gy, 1U, false, true)) {
       return false;
     }
   } else {
@@ -2266,11 +2286,21 @@ bool dispatch_attention(const mf_compute_attention_request* req,
 
     /* Route dense n_q >= 16 directly to RDNA3 WMMA CoopMat FlashAttention-2 so common
      * 16..31-token multi-turn / RAG follow-up suffixes never fall into the
-     * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32). */
+     * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32).
+     * For n_q <= 32, pack 2..4 GQA query heads sharing kv_head into one WG to cut
+     * K/V loads & Q8_0/Q4_0 dequantizations by 2x-4x! */
     if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
-      const bool ok = submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc),
-                                    div_ceil(req->n_q, 64U), req->n_head, 1U);
+      const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
+      const std::uint32_t br_eff = 64U / pack_heads;
+      const std::uint32_t pack_bit =
+          (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
+      const std::uint32_t gy =
+          (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
+      PcFlashAttnGqa128 dpc = pc;
+      dpc.mask_pass = eff_mask_pass | pack_bit;
+      const bool ok = submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &dpc, sizeof(dpc),
+                                    div_ceil(req->n_q, br_eff), gy, 1U);
       // Non-blocking async queue submit after heavy prefill attention (n_q >= 256):
       // prevents 28-layer large-ubatch prefills from coalescing into a single >2.0s
       // Vulkan command buffer that trips Linux AMDGPU TDR under sustained thermal load,
