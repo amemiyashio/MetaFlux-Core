@@ -85,36 +85,47 @@ shared uint smemCnt[3u];
 const float kLog2E = 1.4426950408889634;
 const float kSkipScaleThreshLog2 = 6.0;
 
-float read_f16_u8(uint64_t addr) {
-  U8In b = U8In(addr);
-  return unpackHalf2x16(uint(b.data[0]) | (uint(b.data[1]) << 8u)).x;
-}
-
 uvec4 load_kv_quant_8(uint64_t row_addr, uint d8, bool is_q4) {
   const uint blk = d8 >> 2u;
   const uint sub = (d8 & 3u) * 8u;
   if (!is_q4) {
     const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    const float d = read_f16_u8(b);
-    I8In q = I8In(b + 2ul);
+    U16In B = U16In(b);
+    const float d = unpackHalf2x16(uint(B.data[0])).x;
+    const uint p = 1u + (sub >> 1u);
+    const int w0 = int(uint(B.data[p + 0u]));
+    const int w1 = int(uint(B.data[p + 1u]));
+    const int w2 = int(uint(B.data[p + 2u]));
+    const int w3 = int(uint(B.data[p + 3u]));
     return uvec4(
-        packHalf2x16(vec2(d * float(q.data[sub + 0u]), d * float(q.data[sub + 1u]))),
-        packHalf2x16(vec2(d * float(q.data[sub + 2u]), d * float(q.data[sub + 3u]))),
-        packHalf2x16(vec2(d * float(q.data[sub + 4u]), d * float(q.data[sub + 5u]))),
-        packHalf2x16(vec2(d * float(q.data[sub + 6u]), d * float(q.data[sub + 7u]))));
+        packHalf2x16(vec2(d * float(bitfieldExtract(w0, 0, 8)),
+                          d * float(bitfieldExtract(w0, 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(w1, 0, 8)),
+                          d * float(bitfieldExtract(w1, 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(w2, 0, 8)),
+                          d * float(bitfieldExtract(w2, 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(w3, 0, 8)),
+                          d * float(bitfieldExtract(w3, 8, 8)))));
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    const float d = read_f16_u8(b);
-    U8In q = U8In(b + 2ul);
-    float vals[8];
-    for (uint e = 0u; e < 8u; ++e) {
-      const uint idx = sub + e;
-      const uint bv = uint(q.data[idx & 15u]);
-      const int qi = int((idx < 16u) ? (bv & 15u) : (bv >> 4u)) - 8;
-      vals[e] = d * float(qi);
-    }
-    return uvec4(packHalf2x16(vec2(vals[0], vals[1])), packHalf2x16(vec2(vals[2], vals[3])),
-                 packHalf2x16(vec2(vals[4], vals[5])), packHalf2x16(vec2(vals[6], vals[7])));
+    U16In B = U16In(b);
+    const float d = unpackHalf2x16(uint(B.data[0])).x;
+    const uint p = 1u + ((sub & 15u) >> 1u);
+    const uint sh0 = (sub >= 16u) ? 4u : 0u;
+    const uint sh1 = sh0 + 8u;
+    const uint w0 = uint(B.data[p + 0u]);
+    const uint w1 = uint(B.data[p + 1u]);
+    const uint w2 = uint(B.data[p + 2u]);
+    const uint w3 = uint(B.data[p + 3u]);
+    return uvec4(
+        packHalf2x16(vec2(d * float(int((w0 >> sh0) & 15u) - 8),
+                          d * float(int((w0 >> sh1) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w1 >> sh0) & 15u) - 8),
+                          d * float(int((w1 >> sh1) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w2 >> sh0) & 15u) - 8),
+                          d * float(int((w2 >> sh1) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w3 >> sh0) & 15u) - 8),
+                          d * float(int((w3 >> sh1) & 15u) - 8))));
   }
 }
 
@@ -233,6 +244,7 @@ void main() {
   }
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_paged_slab = (pc.mask_pass & 64u) != 0u;
   const bool split_kv = !is_paged_slab && ((pc.mask_pass & 512u) != 0u);
   const bool k_q8 = !is_paged_slab && ((pc.mask_pass & 4u) != 0u);
@@ -249,6 +261,10 @@ void main() {
     StepParamsIn sp = StepParamsIn(pc.step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
+  }
+  if (!has_mask && is_causal) {
+    const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+    eff_n_kv = min(eff_n_kv, causal_base + token + 1u);
   }
 
   const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))

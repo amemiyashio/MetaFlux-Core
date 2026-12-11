@@ -609,7 +609,144 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   (void)mf_vk_direct_free(q_host, q_bytes);
 }
 
+static void run_gpu_sparse_multiquery_parity_test(void) {
+  const uint32_t n_q = 28U;
+  const uint32_t n_kv = 4096U;
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t needle_page = 27U; /* cold middle page: tokens 1728..1791 */
+  const uint32_t needle_q = 13U;    /* middle query token in 28-token suffix */
+  const float scale = 1.0f / sqrtf((float)dv);
+
+  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t o_bytes = q_bytes;
+  const size_t k_bytes = (size_t)n_kv * n_head_kv * 136U; /* Q8_0: 4 * 34 B */
+  const size_t v_bytes = (size_t)n_kv * n_head_kv * 72U;  /* Q4_0: 4 * 18 B */
+
+  void* q_host = NULL;
+  void* o_host = NULL;
+  void* k_host = NULL;
+  void* v_host = NULL;
+  uint64_t q_va = 0ULL, o_va = 0ULL, k_va = 0ULL, v_va = 0ULL;
+  assert(mf_vk_direct_alloc(q_bytes, &q_host, &q_va) == 0);
+  assert(mf_vk_direct_alloc(o_bytes, &o_host, &o_va) == 0);
+  assert(mf_vk_direct_alloc(k_bytes, &k_host, &k_va) == 0);
+  assert(mf_vk_direct_alloc(v_bytes, &v_host, &v_va) == 0);
+
+  float* q = (float*)q_host;
+  for (uint32_t t = 0U; t < n_q; ++t) {
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      float* qr = q + ((size_t)t * n_head + h) * dv;
+      for (uint32_t d = 0U; d < dv; ++d) {
+        if (t == needle_q) {
+          qr[d] = 1.0f;
+        } else {
+          /* High-norm alternating filler queries to verify cosine normalization
+           * prevents filler tokens from drowning out needle_q in multi-query max. */
+          qr[d] = ((d & 1U) == 0U) ? 4.0f : -4.0f;
+        }
+      }
+    }
+  }
+
+  memset(k_host, 0, k_bytes);
+  /* Q4_0 zero value = nibble 8 (0x88 packed) with d=0.5 so background V == 0.0. */
+  const uint16_t d_k_needle = test_f32_to_f16(0.25f);
+  const uint16_t d_v_half = test_f32_to_f16(0.5f);
+  for (uint32_t t = 0U; t < n_kv; ++t) {
+    const int is_needle = ((t >> 6U) == needle_page);
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      uint8_t* kp = (uint8_t*)k_host + ((size_t)t * n_head_kv + g) * 136U;
+      uint8_t* vp = (uint8_t*)v_host + ((size_t)t * n_head_kv + g) * 72U;
+      for (uint32_t b = 0U; b < 4U; ++b) {
+        uint8_t* kb = kp + b * 34U;
+        uint8_t* vb = vp + b * 18U;
+        if (is_needle) {
+          memcpy(kb, &d_k_needle, 2U);
+          memset(kb + 2U, 16, 32U); /* K = +4.0 across all dims */
+          memcpy(vb, &d_v_half, 2U);
+          /* low nibble = 15 -> (15-8)*0.5 = +3.5; high nibble = 4 -> (4-8)*0.5 = -2.0 */
+          memset(vb + 2U, 0x4FU, 16U);
+        } else {
+          memcpy(vb, &d_v_half, 2U);
+          memset(vb + 2U, 0x88U, 16U); /* V = 0.0 */
+        }
+      }
+    }
+  }
+
+  mf_vk_sparse_attn_stats_t st_before, st_after;
+  mf_vk_direct_sparse_attn_stats(&st_before);
+
+  memset(o_host, 0, o_bytes);
+  mf_compute_attention_request areq;
+  memset(&areq, 0, sizeof(areq));
+  areq.out = o_va;
+  areq.q = q_va;
+  areq.k = k_va;
+  areq.v = v_va;
+  areq.mask = 0ULL;
+  areq.dv = dv;
+  areq.n_kv = n_kv;
+  areq.n_head = n_head;
+  areq.n_head_kv = n_head_kv;
+  areq.n_q = n_q;
+  areq.scale = scale;
+  areq.q_st_t = n_head * dv;
+  areq.q_st_h = dv;
+  areq.kv_st_k = n_head_kv;
+  areq.kv_st_g = 1U;
+  areq.mask_st_t = 0U;
+  areq.out_st_h = dv;
+  areq.out_st_t = n_head * dv;
+  /* K=Q8_0 (bit2) | causal (bit4) | split_kv (bit9) | V=Q4_0 (bit8) */
+  areq.mask_pass = 4U | 16U | 512U | 256U;
+
+  mf_compute_context ctx = mf_vk_direct_context();
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq),
+                              NULL, 0U) == MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  mf_vk_direct_sparse_attn_stats(&st_after);
+  assert(st_after.enabled == 1U);
+  assert(st_after.dispatches == st_before.dispatches + 1ULL);
+  assert(st_after.tokens_evaluated == st_before.tokens_evaluated + (uint64_t)n_kv);
+  assert(st_after.tokens_selected > st_before.tokens_selected &&
+         (st_after.tokens_selected - st_before.tokens_selected) < (uint64_t)n_kv);
+
+  const float* out = (const float*)o_host;
+  double worst_needle = 0.0;
+  for (uint32_t t = 0U; t < n_q; ++t) {
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      const float* orow = out + ((size_t)t * n_head + h) * dv;
+      for (uint32_t d = 0U; d < dv; ++d) {
+        assert(isfinite(orow[d]));
+        if (t == needle_q) {
+          const double want = ((d & 31U) < 16U) ? 3.5 : -2.0;
+          const double err = fabs((double)orow[d] - want);
+          if (err > worst_needle) worst_needle = err;
+        }
+      }
+    }
+  }
+  printf("GPU-Sparse Multi-Query Suffix K=Q8_0/V=Q4_0 Parity (n_q=%u, n_kv=%u->%llu, needle_p=%u): "
+         "worst_err=%.3e (PASS)\n",
+         n_q, n_kv, (unsigned long long)(st_after.tokens_selected - st_before.tokens_selected),
+         needle_page, worst_needle);
+  fflush(stdout);
+  assert(worst_needle < 5e-3);
+
+  (void)mf_vk_direct_free(v_host, v_bytes);
+  (void)mf_vk_direct_free(k_host, k_bytes);
+  (void)mf_vk_direct_free(o_host, o_bytes);
+  (void)mf_vk_direct_free(q_host, q_bytes);
+}
+
 int main(void) {
+  setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
+  setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
+  setenv("METAFLUX_NVME_SPARSE_TOPK", "8", 0);
   if (mf_vk_direct_init() != 0) {
     fprintf(stderr, "test_vulkan_sparse_moe_e2e: Vulkan-Uni init failed\n");
     return 1;
@@ -639,6 +776,7 @@ int main(void) {
 
   run_gpu_yarn_rope_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
+  run_gpu_sparse_multiquery_parity_test();
   run_p3_live_sparse_kv_gpu_test(&cfg);
   run_p4_live_moe_nvme_gemm_test(&cfg);
   printf("metaflux.vulkan-uni.kv-sparse-moe-e2e: ALL PASSED\n");

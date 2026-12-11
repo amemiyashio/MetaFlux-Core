@@ -43,6 +43,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U1
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -214,7 +217,9 @@ void main() {
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
+  const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
+  const uint num_sel_pages = is_sparse_pages ? (pc.mask_pass >> 16u) : 0u;
+  const bool has_sinks = !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
                                                   : gl_WorkGroupID.x;
   const uint wg_q_base = q_tile_idx * BR;
@@ -323,7 +328,24 @@ void main() {
   const uint sg_s_base = sg_id * 512u;
   const uint sg_p_base = sg_id * 16u * P_STRIDE;
 
-  for (uint kv_start = kv_begin; kv_start < kv_end; kv_start += BC) {
+  const uint total_tiles =
+      is_sparse_pages ? (num_sel_pages * 2u)
+                      : ((kv_end > kv_begin) ? ((kv_end - kv_begin + BC - 1u) / BC) : 0u);
+
+  for (uint tile_iter = 0u; tile_iter < total_tiles; ++tile_iter) {
+    uint kv_start;
+    if (is_sparse_pages) {
+      const int pid = I32In(pc.sinks_addr).data[tile_iter >> 1u];
+      if (pid < 0) {
+        continue;
+      }
+      kv_start = uint(pid) * 64u + ((tile_iter & 1u) * BC);
+      if (kv_start >= kv_end) {
+        continue;
+      }
+    } else {
+      kv_start = kv_begin + tile_iter * BC;
+    }
     const uint tile_len = min(BC, kv_end - kv_start);
     bool my_mask_zero = false;
     if (has_mask) {

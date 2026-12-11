@@ -198,7 +198,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
-    make_shader_spec("ggml_kv_sparse_score_f16", 96U),
+    make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
     make_shader_spec("ggml_flash_attn_gqa128_combine", 48U),
     make_shader_spec("ggml_flash_attn_generic", 112U),
@@ -303,7 +303,7 @@ struct alignas(8) PcKvSparseScoreF16 {
   std::uint64_t q_addr, k_addr, ranges_addr, step_params_addr;
   std::uint64_t landmarks_addr, meta_fp_addr, scores_addr;
   std::uint32_t n_kv, n_head, n_head_kv, q_st_h, kv_st_k, kv_st_g;
-  std::uint32_t max_pages, sink_pages, recent_pages, flags;
+  std::uint32_t max_pages, sink_pages, recent_pages, flags, n_q, q_st_t;
 };
 struct alignas(8) PcDeepSelectTopkF32 {
   std::uint64_t src_addr, dst_idx_addr, dst_vals_addr;
@@ -1854,6 +1854,9 @@ struct GpuSparseState {
   void* sel_cpu = nullptr;
   std::uint64_t sel_va = 0U;
   std::size_t sel_bytes = 0U;
+  void* qproj_cpu = nullptr;
+  std::uint64_t qproj_va = 0U;
+  std::size_t qproj_bytes = 0U;
   std::uint32_t scratch_max_pages = 0U;
 
   std::array<GpuSparseGraphMeta, kMaxGraphs> graphs{};
@@ -1873,6 +1876,7 @@ thread_local std::uint64_t g_tls_cap_sparse_sel = 0U;
 
 struct GpuSparseConfig {
   bool enabled = false;
+  bool top_k_explicit = false;
   std::uint32_t top_k_cold = 24U;
   std::uint32_t min_ctx_tokens = 8192U;
   std::uint32_t sink_pages = 2U;
@@ -1888,7 +1892,10 @@ const GpuSparseConfig& gpu_sparse_config() noexcept {
     const char* tk = std::getenv("METAFLUX_NVME_SPARSE_TOPK");
     if (tk != nullptr && tk[0] != '\0') {
       unsigned long v = std::strtoul(tk, nullptr, 10);
-      if (v >= 4UL && v <= 240UL) cfg.top_k_cold = static_cast<std::uint32_t>(v);
+      if (v >= 4UL && v <= 240UL) {
+        cfg.top_k_cold = static_cast<std::uint32_t>(v);
+        cfg.top_k_explicit = true;
+      }
     }
     const char* mc = std::getenv("METAFLUX_NVME_SPARSE_MIN_CTX");
     if (mc != nullptr && mc[0] != '\0') {
@@ -1914,6 +1921,9 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va,
     sp.sel_cpu = nullptr;
     sp.sel_va = 0U;
     sp.sel_bytes = 0U;
+    sp.qproj_cpu = nullptr;
+    sp.qproj_va = 0U;
+    sp.qproj_bytes = 0U;
     sp.scratch_max_pages = 0U;
     sp.graphs = {};
     sp.pages_allocated.store(0U, std::memory_order_relaxed);
@@ -1939,6 +1949,13 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va,
     if (alloc_internal(sb, false, &sp.scores_cpu, &sp.scores_va) != 0 ||
         alloc_internal(ib, false, &sp.sel_cpu, &sp.sel_va) != 0) {
       return nullptr;
+    }
+    if (sp.qproj_cpu == nullptr) {
+      constexpr std::size_t kQprojBytes = 64U * 128U * sizeof(float);
+      if (alloc_internal(kQprojBytes, false, &sp.qproj_cpu, &sp.qproj_va) != 0) {
+        return nullptr;
+      }
+      sp.qproj_bytes = kQprojBytes;
     }
     sp.scores_bytes = sb;
     sp.sel_bytes = ib;
@@ -1994,11 +2011,17 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                        const PcFlashAttnGqa128& base_pc,
                                        std::uint32_t q_chunks) noexcept {
   const auto& cfg = gpu_sparse_config();
-  if (!cfg.enabled || req->n_q != 1U || req->n_kv < cfg.min_ctx_tokens) {
+  if (!cfg.enabled || req->n_q == 0U || req->n_q > 64U || req->n_kv < cfg.min_ctx_tokens) {
+    return false;
+  }
+  if (req->n_q > 1U && req->n_kv < req->n_q * 16U) {
     return false;
   }
   const std::uint32_t launch_pages = div_ceil(req->n_kv, 64U);
-  const std::uint32_t total_k = cfg.sink_pages + cfg.top_k_cold + cfg.recent_pages;
+  const std::uint32_t eff_top_k_cold =
+      (req->n_q > 1U && !cfg.top_k_explicit) ? std::max<std::uint32_t>(cfg.top_k_cold, 40U)
+                                             : cfg.top_k_cold;
+  const std::uint32_t total_k = cfg.sink_pages + eff_top_k_cold + cfg.recent_pages;
   if (launch_pages <= total_k || total_k == 0U || total_k > 1024U) {
     return false;
   }
@@ -2007,17 +2030,51 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     return false;
   }
 
-  const std::uint32_t num_splits = std::min<std::uint32_t>(8U, total_k);
-  const std::size_t scratch_needed =
-      static_cast<std::size_t>(req->n_head) * static_cast<std::size_t>(num_splits) *
-      132U * sizeof(float);
-  if (!ensure_attn_split_scratch_buf(scratch_needed)) {
-    return false;
+  const bool use_sparse_coopmat = (req->n_q >= 8U) && (sinks_va == 0U) && state().coopmat_fp16 &&
+                                  attn_mask_prefers_prefill_coopmat(req);
+
+  std::uint32_t num_splits = 1U;
+  if (!use_sparse_coopmat) {
+    const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+    const std::uint32_t wanted_splits =
+        (req->n_q == 1U)
+            ? 8U
+            : std::max<std::uint32_t>(
+                  1U, std::min<std::uint32_t>(
+                          8U, div_ceil(48U, std::max<std::uint32_t>(1U, base_wgs))));
+    num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
+    const std::size_t scratch_needed =
+        static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
+        static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+    if (!ensure_attn_split_scratch_buf(scratch_needed)) {
+      return false;
+    }
   }
 
   // Stage 1: GPU-resident landmark cache update + GQA subspace-isolated page scoring.
+  // For multi-query suffixes (n_q > 1), pre-project & L2-normalize all n_q queries ONCE into
+  // L1/L2-hot qproj_va (32 KiB) so all page workgroups do coalesced 4-token-batched dot products.
+  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
+  if (use_qproj) {
+    PcKvSparseScoreF16 qp_pc{};
+    qp_pc.q_addr = req->q;
+    qp_pc.scores_addr = g_gpu_sparse.qproj_va;
+    qp_pc.n_kv = req->n_kv;
+    qp_pc.n_head = req->n_head;
+    qp_pc.n_head_kv = req->n_head_kv;
+    qp_pc.q_st_h = req->q_st_h;
+    qp_pc.max_pages = req->n_q;
+    qp_pc.flags = 2048U;
+    qp_pc.n_q = req->n_q;
+    qp_pc.q_st_t = req->q_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U, false,
+                       false)) {
+      return false;
+    }
+  }
+
   PcKvSparseScoreF16 sc_pc{};
-  sc_pc.q_addr = req->q;
+  sc_pc.q_addr = use_qproj ? g_gpu_sparse.qproj_va : req->q;
   sc_pc.k_addr = req->k;
   sc_pc.ranges_addr = ranges_va;
   sc_pc.step_params_addr = step_params_va;
@@ -2033,7 +2090,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   sc_pc.max_pages = launch_pages;
   sc_pc.sink_pages = cfg.sink_pages;
   sc_pc.recent_pages = cfg.recent_pages;
-  sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U));
+  sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
+  sc_pc.n_q = req->n_q;
+  sc_pc.q_st_t = req->q_st_t;
   if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U, false,
                      false)) {
     return false;
@@ -2054,30 +2113,42 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     return false;
   }
 
-  // Stage 3: Indirect page-table Sparse Split-KV FlashDecoding directly over live K/V/Mask.
-  PcFlashAttnGqa128 spc = base_pc;
-  spc.out_addr = g_attn_split_scratch_tls.va;
-  spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
-  spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (total_k << 16U);
-  if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), req->n_head_kv * q_chunks,
-                     1U, num_splits, false, false)) {
-    return false;
-  }
+  if (use_sparse_coopmat) {
+    // Stage 3 (Fast Path, n_q >= 8): Indirect page-table Sparse WMMA CoopMat FlashAttention-2
+    // — all n_q suffix tokens share 1 cooperative K/V load+dequant per tile with zero combine pass!
+    PcFlashAttnGqa128 spc = base_pc;
+    spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
+    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | (total_k << 16U);
+    if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc), div_ceil(req->n_q, 64U),
+                       req->n_head, 1U, false, true)) {
+      return false;
+    }
+  } else {
+    // Stage 3: Indirect page-table Sparse Split-KV FlashDecoding directly over live K/V/Mask.
+    PcFlashAttnGqa128 spc = base_pc;
+    spc.out_addr = g_attn_split_scratch_tls.va;
+    spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
+    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (total_k << 16U);
+    if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), req->n_head_kv * q_chunks,
+                       req->n_q, num_splits, false, false)) {
+      return false;
+    }
 
-  // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks).
-  PcFlashAttnCombine cpc{};
-  cpc.out_addr = req->out;
-  cpc.scratch_addr = g_attn_split_scratch_tls.va;
-  cpc.sinks_addr = sinks_va;
-  cpc.n_head = req->n_head;
-  cpc.n_q = 1U;
-  cpc.num_splits = num_splits;
-  cpc.out_st_h = req->out_st_h;
-  cpc.out_st_t = req->out_st_t;
-  cpc.flags = eff_mask_pass;
-  if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, 1U, 1U, false,
-                     true)) {
-    return false;
+    // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks).
+    PcFlashAttnCombine cpc{};
+    cpc.out_addr = req->out;
+    cpc.scratch_addr = g_attn_split_scratch_tls.va;
+    cpc.sinks_addr = sinks_va;
+    cpc.n_head = req->n_head;
+    cpc.n_q = req->n_q;
+    cpc.num_splits = num_splits;
+    cpc.out_st_h = req->out_st_h;
+    cpc.out_st_t = req->out_st_t;
+    cpc.flags = eff_mask_pass;
+    if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q, 1U,
+                       false, true)) {
+      return false;
+    }
   }
 
   const std::uint64_t sel_tokens = static_cast<std::uint64_t>(total_k) * 64ULL;
@@ -2175,22 +2246,24 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       const char* senv = std::getenv("MF_METAFLUX_ATTN_SPLIT_KV");
       split_kv_cached = (!senv || std::strcmp(senv, "0") != 0) ? 1 : 0;
     }
-    /* Route n_q >= 16 directly to RDNA3 WMMA CoopMat FlashAttention-2 so common
+    const std::uint32_t group = req->n_head / req->n_head_kv;
+    const std::uint32_t q_chunks = (group + 7U) >> 3U;
+
+    // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
+    // 100% UniGraph replayable for n_q=1, plus multi-query 2..64 token suffix acceleration
+    // over long restored KV contexts) — supports F16, Q8_0, Q4_0, and asymmetric K/V caches.
+    if (try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
+                                          pc, q_chunks)) {
+      return true;
+    }
+
+    /* Route dense n_q >= 16 directly to RDNA3 WMMA CoopMat FlashAttention-2 so common
      * 16..31-token multi-turn / RAG follow-up suffixes never fall into the
      * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32). */
     if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
       return submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc), div_ceil(req->n_q, 64U),
                            req->n_head, 1U);
-    }
-    const std::uint32_t group = req->n_head / req->n_head_kv;
-    const std::uint32_t q_chunks = (group + 7U) >> 3U;
-
-    // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
-    // 100% UniGraph replayable) — supports F16, Q8_0, and Q4_0 KV caches.
-    if (try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
-                                          pc, q_chunks)) {
-      return true;
     }
 
     // FlashMLA-inspired overhead-aware Split-KV FlashDecoding (< 1 us CPU planner).
