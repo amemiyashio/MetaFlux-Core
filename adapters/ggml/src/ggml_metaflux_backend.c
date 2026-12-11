@@ -457,7 +457,8 @@ static bool mf_vk_graph_signature(struct ggml_cgraph * cgraph, int n_nodes, int 
         }
         const bool is_attn = (node->op == GGML_OP_FLASH_ATTN_EXT);
         if (is_attn) {
-            if (n_attn >= MF_VK_GRAPH_MAX_ATTN) {
+            const uint32_t st_cnt = (node->ne[3] > 1) ? (uint32_t) node->ne[3] : 1U;
+            if (n_attn + st_cnt > MF_VK_GRAPH_MAX_ATTN) {
                 return false;
             }
             const struct ggml_tensor * k = node->src[1];
@@ -465,9 +466,11 @@ static bool mf_vk_graph_signature(struct ggml_cgraph * cgraph, int n_nodes, int 
             if (!k || k->ne[1] <= 0 || k->ne[1] > UINT32_MAX) {
                 return false;
             }
-            n_kv_arr[n_attn] = (uint32_t) k->ne[1];
-            mask_st_t_arr[n_attn] = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
-            ++n_attn;
+            for (uint32_t st = 0U; st < st_cnt; ++st) {
+                n_kv_arr[n_attn] = (uint32_t) k->ne[1];
+                mask_st_t_arr[n_attn] = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
+                ++n_attn;
+            }
         }
         for (int s = 0; s < 5; ++s) {
             const struct ggml_tensor * src = node->src[s];

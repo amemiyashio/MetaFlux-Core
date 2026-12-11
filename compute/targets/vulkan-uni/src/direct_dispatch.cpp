@@ -2185,8 +2185,10 @@ bool dispatch_attention(const mf_compute_attention_request* req,
   const bool v_quant = v_q8 || v_q4;
   const bool kv_quant = k_quant || v_quant;
 
+  const bool disjoint_batch = (req->mask_pass & 2048U) != 0U;
+  const std::uint32_t clean_mask_pass = req->mask_pass & ~2048U;
   const std::uint32_t eff_mask_pass =
-      (sinks_va != 0U) ? (req->mask_pass | 32U) : (req->mask_pass & ~32U);
+      (sinks_va != 0U) ? (clean_mask_pass | 32U) : (clean_mask_pass & ~32U);
 
   std::uint64_t step_params_va = 0U;
   if (g_tls_capturing) {
@@ -2256,7 +2258,8 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
     // 100% UniGraph replayable for n_q=1, plus multi-query 2..64 token suffix acceleration
     // over long restored KV contexts) — supports F16, Q8_0, Q4_0, and asymmetric K/V caches.
-    if (try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
+    if (!disjoint_batch &&
+        try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
                                           pc, q_chunks)) {
       return true;
     }

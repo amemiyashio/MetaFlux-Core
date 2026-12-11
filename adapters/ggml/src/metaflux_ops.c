@@ -275,6 +275,23 @@ static size_t mf_kv_type_row128_bytes(enum ggml_type t) {
     return 256U;
 }
 
+static inline bool mf_attn_mask_is_disjoint_batch_at(const struct ggml_tensor * mask,
+                                                     size_t stream_byte_off,
+                                                     uint32_t n_q, uint32_t n_kv) {
+    if (mask == NULL || mask->data == NULL || n_q == 0U || n_q > 64U || n_kv == 0U) {
+        return false;
+    }
+    const uint8_t * base = (const uint8_t *) mask->data + stream_byte_off;
+    const size_t nb1 = mask->nb[1];
+    for (uint32_t r = 0U; r < n_q; ++r) {
+        const uint16_t m0 = ((const uint16_t *) (base + (size_t) r * nb1))[0];
+        if ((m0 & 0x7FFFU) >= 0x7C00U) {
+            return true; /* row r does not attend to token 0 (multi-slot -np >= 2 unified KV) */
+        }
+    }
+    return false;
+}
+
 static bool mf_kv_tensor_valid(const struct ggml_tensor * t) {
     if (t->type == GGML_TYPE_F16) return (size_t) t->nb[0] == sizeof(uint16_t);
     if (t->type == GGML_TYPE_Q8_0) return (size_t) t->nb[0] == 34U;
@@ -337,7 +354,8 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
             return false;
         }
     }
-    if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || node->ne[3] != 1) {
+    const int64_t n_streams = q->ne[3];
+    if (n_streams < 1 || k->ne[3] != n_streams || v->ne[3] != n_streams || node->ne[3] != n_streams) {
         return false;
     }
     if (q->ne[1] != node->ne[2] || q->ne[2] != node->ne[1] || k->ne[1] != v->ne[1] ||
@@ -372,7 +390,8 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
     }
     if (mask != NULL) {
         if (mask->type != GGML_TYPE_F16 || (size_t) mask->nb[0] != sizeof(uint16_t) ||
-            mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1]) {
+            mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] ||
+            mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != n_streams)) {
             return false;
         }
     }
@@ -457,21 +476,38 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
-    args->mask_pass = mask_pass | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
-                      (sinks_va != 0ULL ? 32U : 0U) |
-                      (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
+    const uint32_t base_mask_pass = mask_pass | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
+                                    (sinks_va != 0ULL ? 32U : 0U) |
+                                    (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     sargs.sinks = sinks_va;
+    const int64_t n_streams = q->ne[3];
     /* Diagnostic scans touch the entire strided KV span on the host. Keep them
      * out of normal GPU execution, including after an audit budget is spent. */
-    const bool audit = mf_attn_audit_requested() && !kv_quant && sinks == NULL;
+    const bool audit = (n_streams == 1) && mf_attn_audit_requested() && !kv_quant && sinks == NULL;
     if (audit) {
         g_attn_hash_k_before = mf_hash_bytes(k->data, ggml_nbytes(k));
         g_attn_hash_v_before = mf_hash_bytes(v->data, ggml_nbytes(v));
         g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
     }
-    const bool launched = (sinks_va != 0ULL)
-        ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
-        : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+    bool launched = true;
+    for (int64_t st = 0; st < n_streams; ++st) {
+        const size_t mask_s_off =
+            (mask != NULL && mask->ne[3] == n_streams) ? (size_t) st * mask->nb[3] : 0U;
+        const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv);
+        args->out = out_va + (uint64_t) st * (uint64_t) node->nb[3];
+        args->q = q_va + (uint64_t) st * (uint64_t) q->nb[3];
+        args->k = k_va + (uint64_t) st * (uint64_t) k->nb[3];
+        args->v = v_va + (uint64_t) st * (uint64_t) v->nb[3];
+        args->mask = (mask != NULL) ? (mask_va + (uint64_t) mask_s_off) : 0ULL;
+        args->mask_pass = base_mask_pass | (disjoint_batch ? 2048U : 0U);
+        const bool ok_st = (sinks_va != 0ULL)
+            ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
+            : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+        if (!ok_st) {
+            launched = false;
+            break;
+        }
+    }
     if (launched && audit) {
         mf_attn_audit(node, d, n_kv, n_head, n_head_kv, n_q, scale);
     }
@@ -486,7 +522,7 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     float scale = 0.0f;
     if (!dst_f16_va || mf_attn_audit_requested() ||
         !mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale) ||
-        d != 128U) {
+        d != 128U || node->ne[3] != 1) {
         return false;
     }
     if (node->src[0]->data == NULL || node->src[1]->data == NULL || node->src[2]->data == NULL ||
@@ -538,8 +574,10 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
+    const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, 0U, n_q, n_kv);
     args->mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
                       (sinks_va != 0ULL ? 32U : 0U) |
+                      (disjoint_batch ? 2048U : 0U) |
                       (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     sargs.sinks = sinks_va;
     const bool launched = (sinks_va != 0ULL)

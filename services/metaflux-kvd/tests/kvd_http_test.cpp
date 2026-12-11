@@ -75,13 +75,100 @@ static std::string http_request(uint16_t port, const std::string& method,
 struct MockUpstream {
   std::string slot_dir;
   std::vector<uint8_t> expected_slot;
+  int mock_slots = 1;
   std::atomic<int> save_calls{0};
   std::atomic<int> restore_calls{0};
+  std::atomic<int> inflight_completions{0};
+  std::atomic<int> max_inflight_completions{0};
+  std::atomic<int> seen_slot0{0};
+  std::atomic<int> seen_slot1{0};
   std::atomic<bool> slot_restored_in_ram{false};
   std::atomic<bool> stop{false};
   int lfd = -1;
   uint16_t port = 0;
   std::thread th;
+
+  void handle_conn(int cfd) {
+    char buf[8192];
+    ssize_t n = recv(cfd, buf, sizeof(buf) - 1U, 0);
+    if (n <= 0) {
+      close(cfd);
+      return;
+    }
+    buf[n] = '\0';
+    std::string req(buf, static_cast<size_t>(n));
+    std::string resp_body = "{}";
+    if (req.find("GET /slots ") != std::string::npos) {
+      if (mock_slots >= 2) {
+        resp_body = "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":false}]";
+      } else {
+        resp_body = "[{\"id\":0,\"is_processing\":false}]";
+      }
+    } else if (req.find("POST /slots/") != std::string::npos &&
+               req.find("?action=save") != std::string::npos) {
+      save_calls++;
+      std::string fname = "mf_slot_0.bin";
+      auto fpos = req.find("\"filename\":\"");
+      if (fpos != std::string::npos) {
+        fpos += 12U;
+        auto fend = req.find('"', fpos);
+        if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
+      }
+      std::ofstream out(slot_dir + "/" + fname,
+                        std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(expected_slot.data()),
+                static_cast<std::streamsize>(expected_slot.size()));
+      out.close();
+      resp_body = "{\"id_slot\":0,\"n_saved\":4096}";
+    } else if (req.find("POST /slots/") != std::string::npos &&
+               req.find("?action=restore") != std::string::npos) {
+      restore_calls++;
+      std::string fname = "mf_slot_0.bin";
+      auto fpos = req.find("\"filename\":\"");
+      if (fpos != std::string::npos) {
+        fpos += 12U;
+        auto fend = req.find('"', fpos);
+        if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
+      }
+      std::ifstream in(slot_dir + "/" + fname, std::ios::binary);
+      std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+      assert(got == expected_slot);
+      slot_restored_in_ram.store(true);
+      resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
+    } else if (req.find("GET /v1/models") != std::string::npos) {
+      resp_body = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B\"}]}";
+    } else if (req.find("POST /completion") != std::string::npos ||
+               req.find("POST /v1/chat/completions") != std::string::npos) {
+      int cur = inflight_completions.fetch_add(1) + 1;
+      int prev_max = max_inflight_completions.load();
+      while (cur > prev_max &&
+             !max_inflight_completions.compare_exchange_weak(prev_max, cur)) {}
+      if (req.find("\"id_slot\":0") != std::string::npos) seen_slot0++;
+      if (req.find("\"id_slot\":1") != std::string::npos) seen_slot1++;
+      if (req.find("SLOW_PROBE_250MS") != std::string::npos) {
+        usleep(250000);
+      }
+      if (req.find("\"stream\":true") != std::string::npos) {
+        resp_body = slot_restored_in_ram.load()
+                        ? "data: {\"choices\":[{\"delta\":{\"content\":\"warm-sse\"}}]}\n\ndata: [DONE]\n\n"
+                        : "data: {\"choices\":[{\"delta\":{\"content\":\"cold-sse\"}}]}\n\ndata: [DONE]\n\n";
+      } else if (slot_restored_in_ram.load()) {
+        resp_body = "{\"content\":\"warm\",\"timings\":{\"prompt_n\":1}}";
+      } else {
+        resp_body = "{\"content\":\"cold\",\"timings\":{\"prompt_n\":4096}}";
+      }
+      inflight_completions.fetch_sub(1);
+    }
+    std::ostringstream resp;
+    resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+         << "Content-Length: " << resp_body.size()
+         << "\r\nConnection: close\r\n\r\n"
+         << resp_body;
+    std::string w = resp.str();
+    (void)send(cfd, w.data(), w.size(), 0);
+    close(cfd);
+  }
 
   void start() {
     lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -103,71 +190,11 @@ struct MockUpstream {
       while (!stop.load()) {
         int cfd = accept(lfd, nullptr, nullptr);
         if (cfd < 0) break;
-        char buf[8192];
-        ssize_t n = recv(cfd, buf, sizeof(buf) - 1U, 0);
-        if (n <= 0) {
-          close(cfd);
-          continue;
+        if (mock_slots >= 2) {
+          std::thread([this, cfd]() { handle_conn(cfd); }).detach();
+        } else {
+          handle_conn(cfd);
         }
-        buf[n] = '\0';
-        std::string req(buf, static_cast<size_t>(n));
-        std::string resp_body = "{}";
-        if (req.find("POST /slots/0?action=save") != std::string::npos) {
-          save_calls++;
-          std::string fname = "mf_slot_0.bin";
-          auto fpos = req.find("\"filename\":\"");
-          if (fpos != std::string::npos) {
-            fpos += 12U;
-            auto fend = req.find('"', fpos);
-            if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
-          }
-          std::ofstream out(slot_dir + "/" + fname,
-                            std::ios::binary | std::ios::trunc);
-          out.write(reinterpret_cast<const char*>(expected_slot.data()),
-                    static_cast<std::streamsize>(expected_slot.size()));
-          out.close();
-          resp_body = "{\"id_slot\":0,\"n_saved\":4096}";
-        } else if (req.find("POST /slots/0?action=restore") !=
-                   std::string::npos) {
-          restore_calls++;
-          std::string fname = "mf_slot_0.bin";
-          auto fpos = req.find("\"filename\":\"");
-          if (fpos != std::string::npos) {
-            fpos += 12U;
-            auto fend = req.find('"', fpos);
-            if (fend != std::string::npos) fname = req.substr(fpos, fend - fpos);
-          }
-          std::ifstream in(slot_dir + "/" + fname, std::ios::binary);
-          std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
-          assert(got == expected_slot);
-          slot_restored_in_ram.store(true);
-          resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
-        } else if (req.find("GET /v1/models") != std::string::npos) {
-          resp_body = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B\"}]}";
-        } else if (req.find("POST /completion") != std::string::npos ||
-                   req.find("POST /v1/chat/completions") != std::string::npos) {
-          if (req.find("SLOW_PROBE_250MS") != std::string::npos) {
-            usleep(250000);
-          }
-          if (req.find("\"stream\":true") != std::string::npos) {
-            resp_body = slot_restored_in_ram.load()
-                            ? "data: {\"choices\":[{\"delta\":{\"content\":\"warm-sse\"}}]}\n\ndata: [DONE]\n\n"
-                            : "data: {\"choices\":[{\"delta\":{\"content\":\"cold-sse\"}}]}\n\ndata: [DONE]\n\n";
-          } else if (slot_restored_in_ram.load()) {
-            resp_body = "{\"content\":\"warm\",\"timings\":{\"prompt_n\":1}}";
-          } else {
-            resp_body = "{\"content\":\"cold\",\"timings\":{\"prompt_n\":4096}}";
-          }
-        }
-        std::ostringstream resp;
-        resp << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-             << "Content-Length: " << resp_body.size()
-             << "\r\nConnection: close\r\n\r\n"
-             << resp_body;
-        std::string w = resp.str();
-        (void)send(cfd, w.data(), w.size(), 0);
-        close(cfd);
       }
     });
   }
@@ -466,6 +493,78 @@ int main() {
     srv.stop();
     srv_th.join();
     engine.shutdown();
+  }
+
+  /* Phase 3: Multi-slot (-np 2) true concurrent SSE streaming, automatic
+   * id_slot injection, and resident slot affinity across 2 parallel clients! */
+  {
+    MockUpstream mp_up;
+    mp_up.slot_dir = slot_dir;
+    mp_up.expected_slot = upstream.expected_slot;
+    mp_up.mock_slots = 2;
+    mp_up.start();
+
+    metaflux::kvd::KvDaemonEngine engine;
+    assert(engine.initialize(dopts) == MF_KV_OK);
+
+    metaflux::kvd::KvHttpServerConfig hcfg;
+    hcfg.listen_port = 0;
+    hcfg.upstream_port = mp_up.port;
+    hcfg.slot_cache_dir = slot_dir;
+    hcfg.default_model = "Qwen2.5-7B";
+    metaflux::kvd::KvHttpServer srv(engine, hcfg);
+    int port = srv.start();
+    assert(port > 0);
+    std::thread srv_th([&]() { srv.serve_forever(); });
+
+    std::string req_a =
+        "{\"kv_prefix_key\":\"sys-4k\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}";
+    std::string req_b =
+        "{\"kv_prefix_key\":\"sse-cold-key\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}";
+    int st_a = 0, st_b = 0;
+    std::string resp_a, resp_b;
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread th_a([&]() {
+      resp_a = http_request(static_cast<uint16_t>(port), "POST", "/completion",
+                            req_a, st_a);
+    });
+    std::thread th_b([&]() {
+      resp_b = http_request(static_cast<uint16_t>(port), "POST", "/completion",
+                            req_b, st_b);
+    });
+    th_a.join();
+    th_b.join();
+    auto conc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+    assert(st_a == 200 && resp_a.find("warm-sse") != std::string::npos);
+    assert(st_b == 200 && resp_b.find("warm-sse") != std::string::npos);
+    assert(mp_up.max_inflight_completions.load() == 2);
+    assert(mp_up.seen_slot0.load() >= 1 && mp_up.seen_slot1.load() >= 1);
+    assert(conc_ms < 450); /* two 250ms streams overlapped in parallel! */
+
+    /* Second round: both prefixes are now resident in slot 0 and slot 1 ->
+     * zero additional NVMe restores (slot_resident_skips == 2)! */
+    int rest_before = mp_up.restore_calls.load();
+    std::string r2_a = http_request(static_cast<uint16_t>(port), "POST",
+                                    "/completion", req_a, st_a);
+    std::string r2_b = http_request(static_cast<uint16_t>(port), "POST",
+                                    "/completion", req_b, st_b);
+    assert(st_a == 200 && st_b == 200);
+    assert(mp_up.restore_calls.load() == rest_before);
+
+    int sst = 0;
+    std::string st_json = http_request(static_cast<uint16_t>(port), "GET",
+                                       "/v1/nvme/status", "", sst);
+    assert(sst == 200);
+    assert(st_json.find("\"num_slots\":2") != std::string::npos);
+    assert(st_json.find("\"max_concurrent_slots\":2") != std::string::npos);
+    assert(st_json.find("\"slot_resident_skips\":2") != std::string::npos);
+
+    srv.stop();
+    srv_th.join();
+    engine.shutdown();
+    mp_up.shutdown();
   }
 
   upstream.shutdown();

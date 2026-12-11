@@ -1377,6 +1377,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     g_paged_us_spec_reap += (t2_reap - t1_fl);
 
     const uint32_t thresh = kvtier_effective_sparse_thresh();
+    if (mask != NULL && mask->data != NULL && n_kv > 0U &&
+        mf_f16_is_neg_inf_or_nan(((const uint16_t *)mask->data)[0])) {
+        /* Non-zero-origin unified-KV slot (e.g. slot >= 1 under -np >= 2): bypass cleanly. */
+        g_dense_bypass_dispatches++;
+        return false;
+    }
     const uint32_t n_valid = kvtier_count_valid_tokens(mask, n_kv);
     if (n_valid < thresh) {
         g_dense_bypass_dispatches++;

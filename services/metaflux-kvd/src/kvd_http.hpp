@@ -60,6 +60,13 @@ class KvHttpServer {
     std::string symlink_fname;
   };
   static constexpr size_t kNumMemfdBuckets = 4U;
+  static constexpr size_t kMaxSlots = 16U;
+
+  struct SlotState {
+    bool busy = false;
+    uint64_t last_use = 0;
+    std::string resident_key;
+  };
 
   void persist_worker_loop();
   void enqueue_persist(std::string model, std::string prefix_key,
@@ -70,6 +77,13 @@ class KvHttpServer {
   void prewarm_restore_bucket(uint32_t payload_bytes);
   void release_memfd_buckets();
   bool has_memfd_ipc() const;
+
+  void ensure_slots_detected();
+  uint64_t acquire_slot(bool has_explicit_slot, uint64_t explicit_slot,
+                        const std::string& res_key);
+  void release_slot(uint64_t slot_id);
+  std::string get_slot_resident_key(uint64_t slot_id);
+  void set_slot_resident_key(uint64_t slot_id, const std::string& res_key);
 
   bool restore_slot_into_upstream(const std::string& model,
                                   const std::string& prefix_key,
@@ -90,6 +104,9 @@ class KvHttpServer {
                              int& out_status, std::string& out_content_type);
   bool http_post_upstream(const std::string& path, const std::string& body,
                           int& out_status, std::string& out_resp_body);
+  bool http_post_upstream_isolated(const std::string& path,
+                                   const std::string& body, int& out_status,
+                                   std::string& out_resp_body);
   bool http_get_upstream(const std::string& path, int& out_status,
                          std::string& out_resp_body);
 
@@ -105,9 +122,17 @@ class KvHttpServer {
   std::atomic<uint64_t> slot_resident_skips_{0};
   std::atomic<uint64_t> last_restore_nvme_us_{0};
   std::atomic<uint64_t> last_restore_upstream_us_{0};
+  std::atomic<uint32_t> max_concurrent_slots_{0};
+  std::atomic<uint64_t> concurrent_dispatches_{0};
 
   std::mutex upstream_mu_;
-  std::unordered_map<uint64_t, std::string> slot_resident_keys_;
+  std::mutex slots_mu_;
+  std::condition_variable slots_cv_;
+  SlotState slot_states_[kMaxSlots];
+  uint32_t num_slots_ = 1U;
+  bool slots_detected_ = false;
+  uint64_t slot_clock_ = 0U;
+  uint32_t active_slot_dispatches_ = 0U;
 
   std::mutex clients_mu_;
   std::condition_variable clients_cv_;
