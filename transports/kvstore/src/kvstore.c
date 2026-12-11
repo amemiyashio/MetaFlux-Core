@@ -26,6 +26,9 @@
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
 #define MF_KVSTORE_WAVE_MAX_SQES 32U
+#define MF_KVSTORE_READ_WAVE_SQES 16U /* 32 MiB read wave overlapped with previous wave CRC32C */
+
+static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
 static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
                                  uint64_t file_offset, void* aligned_buf,
@@ -71,6 +74,91 @@ static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
         return -1;
       }
     }
+  }
+  return 0;
+}
+
+/* Pipelined wave io_uring read overlapped with hardware CRC32C on the prior wave:
+ * hides ~55 ms of 1.35 GiB serial post-read CRC32C inside NVMe DMA latency! */
+static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
+                                    void* aligned_buf, uint64_t aligned_len,
+                                    uint32_t payload_len,
+                                    uint32_t* out_crc32c) {
+  if (aligned_len <= MF_KVSTORE_STRIPE_BYTES) {
+    int rc = mf_blockio_rw_sync(bio, MF_KV_IO_READ, file_offset, aligned_buf,
+                                (uint32_t)aligned_len,
+                                MF_KVSTORE_IO_TIMEOUT_NS);
+    if (rc != 0) return -1;
+    if (out_crc32c != NULL) {
+      *out_crc32c =
+          (payload_len > 0U)
+              ? ~crc32c_update(0xFFFFFFFFU, aligned_buf, (size_t)payload_len)
+              : 0U;
+    }
+    return 0;
+  }
+
+  uint8_t* base = (uint8_t*)aligned_buf;
+  uint64_t done = 0ULL;
+  uint32_t crc_acc = 0xFFFFFFFFU;
+  uint64_t prev_off = 0ULL;
+  size_t prev_crc_len = 0U;
+  mf_kv_chunk_req_v1 reqs[MF_KVSTORE_READ_WAVE_SQES];
+  mf_kv_status_v1 statuses[MF_KVSTORE_READ_WAVE_SQES];
+
+  while (done < aligned_len) {
+    uint64_t wave_start = done;
+    uint32_t n = 0U;
+    while (done < aligned_len && n < MF_KVSTORE_READ_WAVE_SQES) {
+      uint64_t rem = aligned_len - done;
+      uint32_t chunk = (rem > MF_KVSTORE_STRIPE_BYTES)
+                           ? MF_KVSTORE_STRIPE_BYTES
+                           : (uint32_t)rem;
+      reqs[n].file_offset = file_offset + done;
+      reqs[n].buffer = base + done;
+      reqs[n].byte_len = chunk;
+      reqs[n].flags = 0U;
+      reqs[n].user_tag = n;
+      done += chunk;
+      n++;
+    }
+    uint64_t wave_bytes = done - wave_start;
+    memset(statuses, 0, (size_t)n * sizeof(statuses[0]));
+    mf_kv_batch_v1 batch;
+    batch.items = reqs;
+    batch.count_ptr = &n;
+    batch.capacity = n;
+    batch.op = (uint32_t)MF_KV_IO_READ;
+    batch.results = statuses;
+    batch.deadline_ns = 0ULL;
+
+    if (mf_blockio_submit(bio, &batch) != 0) return -1;
+    /* Overlap CPU hardware CRC32C of Wave k-1 while NVMe DMA reads Wave k. */
+    if (prev_crc_len > 0U) {
+      crc_acc = crc32c_update(crc_acc, base + prev_off, prev_crc_len);
+      prev_crc_len = 0U;
+    }
+    if (mf_blockio_finish(bio, &batch) != 0) return -1;
+    for (uint32_t i = 0U; i < n; ++i) {
+      if (statuses[i].code != MF_KV_IO_SUCCESS ||
+          statuses[i].bytes_transferred != reqs[i].byte_len) {
+        return -1;
+      }
+    }
+    prev_off = wave_start;
+    if (wave_start < (uint64_t)payload_len) {
+      uint64_t rem_pay = (uint64_t)payload_len - wave_start;
+      prev_crc_len = (size_t)((rem_pay < wave_bytes) ? rem_pay : wave_bytes);
+    } else {
+      prev_crc_len = 0U;
+    }
+  }
+
+  if (prev_crc_len > 0U) {
+    crc_acc = crc32c_update(crc_acc, base + prev_off, prev_crc_len);
+  }
+  if (out_crc32c != NULL) {
+    *out_crc32c = (payload_len > 0U) ? ~crc_acc : 0U;
   }
   return 0;
 }
@@ -208,7 +296,8 @@ static uint32_t crc32_ieee(const void* data, size_t len) {
   return ~crc;
 }
 
-static uint32_t crc32c_sw(const uint8_t* p, size_t len) {
+static uint32_t crc32c_sw_update(uint32_t init_acc, const uint8_t* p,
+                                 size_t len) {
   static uint32_t tbl[8][256];
   static int initialized = 0;
   if (!initialized) {
@@ -227,7 +316,7 @@ static uint32_t crc32c_sw(const uint8_t* p, size_t len) {
     }
     initialized = 1;
   }
-  uint32_t crc = 0xFFFFFFFFU;
+  uint32_t crc = init_acc;
   while (len >= 8U) {
     uint32_t lo, hi;
     memcpy(&lo, p, 4U);
@@ -243,7 +332,7 @@ static uint32_t crc32c_sw(const uint8_t* p, size_t len) {
   while (len-- > 0U) {
     crc = (crc >> 8) ^ tbl[0][(crc ^ *p++) & 0xFFU];
   }
-  return ~crc;
+  return crc;
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -288,9 +377,9 @@ static void crc32c_init_shift_mats(uint32_t mat_4096[32], uint32_t mat_8192[32])
   memcpy(mat_8192, s8192, sizeof(s8192));
 }
 
-__attribute__((target("sse4.2"))) static uint32_t crc32c_sse42(const uint8_t* p,
-                                                               size_t len) {
-  uint64_t acc = 0xFFFFFFFFULL;
+__attribute__((target("sse4.2"))) static uint32_t crc32c_sse42_update(
+    uint32_t init_acc, const uint8_t* p, size_t len) {
+  uint64_t acc = (uint64_t)init_acc;
   if (len >= 12288U) {
     uint32_t mat_4096[32];
     uint32_t mat_8192[32];
@@ -343,11 +432,11 @@ __attribute__((target("sse4.2"))) static uint32_t crc32c_sse42(const uint8_t* p,
     uint8_t b = *p++;
     __asm__("crc32b %1, %0" : "+r"(acc32) : "r"(b));
   }
-  return ~acc32;
+  return acc32;
 }
 #endif
 
-static uint32_t crc32c_compute(const void* data, size_t len) {
+static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len) {
   const uint8_t* p = (const uint8_t*)data;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   static int sse42_checked = 0;
@@ -357,10 +446,14 @@ static uint32_t crc32c_compute(const void* data, size_t len) {
     sse42_checked = 1;
   }
   if (sse42_avail) {
-    return crc32c_sse42(p, len);
+    return crc32c_sse42_update(acc, p, len);
   }
 #endif
-  return crc32c_sw(p, len);
+  return crc32c_sw_update(acc, p, len);
+}
+
+static uint32_t crc32c_compute(const void* data, size_t len) {
+  return ~crc32c_update(0xFFFFFFFFU, data, len);
 }
 
 static uint64_t splitmix64(uint64_t x) {
@@ -1282,39 +1375,50 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
           map_ptr = NULL;
         }
       }
+      uint32_t streamed_crc = 0U;
       if (map_ptr != NULL) {
-        int io_rc = bio_transfer_parallel(
-            store->bio, MF_KV_IO_READ, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
-            payload_aligned);
+        int io_rc = bio_read_parallel_crc32c(
+            store->bio, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
+            payload_aligned, hdr.payload_len, &streamed_crc);
         if (io_rc != 0) {
           if (!persist_map) munmap(map_ptr, map_len);
           pthread_mutex_unlock(&store->mu);
           return MF_KV_ERR_IO;
         }
       }
-    }
+      if (payload_aligned == 0U || map_ptr != NULL) {
+        e->last_access_ns = now_monotonic_ns();
+        store->hit_count++;
+        store->bytes_read_total += aligned_len;
+        pthread_mutex_unlock(&store->mu);
 
-    if (payload_aligned == 0U || map_ptr != NULL) {
+        if (hdr.payload_len > 0U) {
+          if (streamed_crc != hdr.payload_crc32 ||
+              streamed_crc != expected_crc) {
+            if (!persist_map && map_ptr != NULL) munmap(map_ptr, map_len);
+            return MF_KV_ERR_CORRUPT;
+          }
+        }
+        if (!persist_map && map_ptr != NULL) {
+          munmap(map_ptr, map_len);
+        }
+        if (ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
+          return MF_KV_ERR_IO;
+        }
+        (void)lseek(dst_fd, 0, SEEK_SET);
+        if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
+        return MF_KV_OK;
+      }
+    } else {
       e->last_access_ns = now_monotonic_ns();
       store->hit_count++;
       store->bytes_read_total += aligned_len;
       pthread_mutex_unlock(&store->mu);
-
-      if (hdr.payload_len > 0U) {
-        uint32_t actual_crc = crc32c_compute(map_ptr, hdr.payload_len);
-        if (actual_crc != hdr.payload_crc32 || actual_crc != expected_crc) {
-          if (!persist_map && map_ptr != NULL) munmap(map_ptr, map_len);
-          return MF_KV_ERR_CORRUPT;
-        }
-      }
-      if (!persist_map && map_ptr != NULL) {
-        munmap(map_ptr, map_len);
-      }
-      if (ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
+      if (ftruncate(dst_fd, 0) != 0) {
         return MF_KV_ERR_IO;
       }
       (void)lseek(dst_fd, 0, SEEK_SET);
-      if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
+      if (out_payload_len != NULL) *out_payload_len = 0U;
       return MF_KV_OK;
     }
   }

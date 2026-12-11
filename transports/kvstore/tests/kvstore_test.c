@@ -298,12 +298,65 @@ static void test_memfd_zero_copy_roundtrip(void) {
   cleanup_dir(dir);
 }
 
+static void test_multiwave_overlapped_crc32c_roundtrip(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "mw_crc") != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  cfg.daily_write_budget_bytes = 128ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  /* 36 MiB + 137 B crosses the 32 MiB read-wave boundary, verifying
+   * pipelined io_uring + streaming hardware CRC32C bit-exactness. */
+  const size_t nbytes = (36U * 1024U * 1024U) + 137U;
+  int src_mfd = memfd_create("kv_mw_src", 0U);
+  int dst_mfd = memfd_create("kv_mw_dst", 0U);
+  assert(src_mfd >= 0 && dst_mfd >= 0);
+  assert(ftruncate(src_mfd, (off_t)nbytes) == 0);
+  uint8_t* src_map = (uint8_t*)mmap(NULL, nbytes, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, src_mfd, 0);
+  assert(src_map != MAP_FAILED);
+  for (size_t i = 0; i < nbytes; i += 64U) {
+    src_map[i] = (uint8_t)((i * 131U + 29U) & 0xFFU);
+  }
+  src_map[nbytes - 1U] = 0x5AU;
+
+  mf_kv_key_v1 k = mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xBEEFU,
+                                       "multiwave-crc32c", 16, 0, 0, 1);
+  assert(mf_kvstore_put_from_fd(store, &k, src_mfd) == MF_KV_OK);
+
+  void* persist_map = NULL;
+  size_t persist_cap = 0U;
+  uint32_t out_len = 0U;
+  assert(mf_kvstore_get_to_mapped_fd(store, &k, dst_mfd, &persist_map,
+                                     &persist_cap, &out_len) == MF_KV_OK);
+  assert(out_len == nbytes && persist_map != NULL);
+  assert(memcmp(src_map, persist_map, nbytes) == 0);
+
+  munmap(persist_map, persist_cap);
+  munmap(src_map, nbytes);
+  close(src_mfd);
+  close(dst_mfd);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
   test_disabled_and_readonly_modes();
   test_auto_selfcheck_open();
   test_memfd_zero_copy_roundtrip();
+  test_multiwave_overlapped_crc32c_roundtrip();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

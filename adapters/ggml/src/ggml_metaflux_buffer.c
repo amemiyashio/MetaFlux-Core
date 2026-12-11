@@ -39,10 +39,10 @@ static bool metaflux_buft_is_host(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
-/* Persistent 4-thread parallel memcpy for large (>= 2 MiB) KFD<->host transfers.
- * On RDNA3 APU coarse-grained pools, single-thread CPU memcpy tops out at ~5.6 GB/s
- * while 4 threads reach ~18-21 GB/s (cutting 64-way 38.9 MiB logits D2H by ~5 ms/step). */
-enum { MF_COPY_WORKERS = 3 }; /* + calling thread = 4 threads total */
+/* Persistent 8-thread parallel memcpy for large (>= 1 MiB) KFD/Vulkan<->host transfers.
+ * On RDNA3 APU UMA pools, 8 threads with AVX-512/AVX2 non-temporal stores saturate DDR5
+ * bandwidth without RFO cache thrashing (accelerating 1.35 GiB KV slot restores & logits D2H). */
+enum { MF_COPY_WORKERS = 7 }; /* + calling thread = 8 threads total */
 
 typedef struct {
     pthread_mutex_t mu;
@@ -194,7 +194,7 @@ static void metaflux_parallel_memcpy(void * dst, const void * src, size_t size, 
 #endif
         }
     }
-    const int nt_mode = (allow_nt_store && size >= (16U * 1024U * 1024U)) ? nt_cap : 0;
+    const int nt_mode = (allow_nt_store && size >= (4U * 1024U * 1024U)) ? nt_cap : 0;
     if (!enabled || size < (1U * 1024U * 1024U)) {
         mf_copy_chunk((char *) dst, (const char *) src, size, nt_mode);
         return;
@@ -251,7 +251,7 @@ static void metaflux_parallel_memcpy(void * dst, const void * src, size_t size, 
 void metaflux_buffer_copy_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     (void) mf_queue_flush();
     const uint64_t started = mf_repo_measurement_start();
-    metaflux_parallel_memcpy((char *) tensor->data + offset, data, size, false);
+    metaflux_parallel_memcpy((char *) tensor->data + offset, data, size, true);
     mf_repo_measurement_transfer(started);
 }
 
