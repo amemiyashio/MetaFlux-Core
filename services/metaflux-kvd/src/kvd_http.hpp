@@ -103,6 +103,8 @@ class KvHttpServer {
   std::atomic<bool> memfd_ipc_used_{false};
   std::atomic<uint64_t> save_seq_{0};
   std::atomic<uint64_t> slot_resident_skips_{0};
+  std::atomic<uint64_t> last_restore_nvme_us_{0};
+  std::atomic<uint64_t> last_restore_upstream_us_{0};
 
   std::mutex upstream_mu_;
   std::unordered_map<uint64_t, std::string> slot_resident_keys_;

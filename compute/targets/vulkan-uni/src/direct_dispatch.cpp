@@ -2175,7 +2175,10 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       const char* senv = std::getenv("MF_METAFLUX_ATTN_SPLIT_KV");
       split_kv_cached = (!senv || std::strcmp(senv, "0") != 0) ? 1 : 0;
     }
-    if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 32U &&
+    /* Route n_q >= 16 directly to RDNA3 WMMA CoopMat FlashAttention-2 so common
+     * 16..31-token multi-turn / RAG follow-up suffixes never fall into the
+     * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32). */
+    if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
       return submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &pc, sizeof(pc), div_ceil(req->n_q, 64U),
                            req->n_head, 1U);

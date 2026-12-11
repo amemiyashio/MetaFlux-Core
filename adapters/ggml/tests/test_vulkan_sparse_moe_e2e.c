@@ -427,7 +427,7 @@ static float test_f16_to_f32(uint16_t h) {
 }
 
 static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
-  const uint32_t n_q = 64U;
+  const uint32_t n_q_cases[2] = {64U, 20U}; /* full BR=64 WG + partial 16..31 follow-up WG */
   const uint32_t n_kv = 192U;
   const uint32_t n_head = 8U;
   const uint32_t n_head_kv = 2U;
@@ -435,7 +435,7 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   const uint32_t group = n_head / n_head_kv;
   const float scale = 1.0f / sqrtf((float)dv);
 
-  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t q_bytes = (size_t)64U * n_head * dv * sizeof(float);
   const size_t o_bytes = q_bytes;
   void *q_host = NULL, *o_host = NULL;
   uint64_t q_va = 0ULL, o_va = 0ULL;
@@ -443,7 +443,7 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_host, &o_va) == 0);
 
   float* q = (float*)q_host;
-  for (uint32_t i = 0U; i < n_q * n_head * dv; ++i) {
+  for (uint32_t i = 0U; i < 64U * n_head * dv; ++i) {
     q[i] = sinf((float)i * 0.071f) * 0.45f + cosf((float)i * 0.029f) * 0.25f;
   }
 
@@ -451,7 +451,10 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   float* v_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
   assert(k_ref != NULL && v_ref != NULL);
 
-  for (uint32_t fmt = 0U; fmt < 3U; ++fmt) {
+  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+    const uint32_t n_q = n_q_cases[ci];
+    for (uint32_t fmt = 0U; fmt < 3U; ++fmt) {
+      if (ci == 1U && fmt != 2U) continue; /* test partial-WG n_q=20 on mixed K=Q8_0/V=Q4_0 */
     const int k_is_q4 = (fmt == 1U);
     const int v_is_q4 = (fmt == 1U || fmt == 2U);
     const int split_kv = (fmt == 2U);
@@ -597,6 +600,7 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
 
     (void)mf_vk_direct_free(v_host, v_bytes);
     (void)mf_vk_direct_free(k_host, k_bytes);
+    }
   }
 
   free(v_ref);

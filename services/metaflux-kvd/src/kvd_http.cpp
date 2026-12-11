@@ -690,7 +690,8 @@ bool KvHttpServer::restore_slot_into_upstream(
     rc = engine_.restore_slot_file(model, prefix_key, fpath);
   }
   auto t1 = std::chrono::steady_clock::now();
-  if (out_nvme_ms != nullptr) *out_nvme_ms = elapsed_ms(t0, t1);
+  double nvme_ms = elapsed_ms(t0, t1);
+  if (out_nvme_ms != nullptr) *out_nvme_ms = nvme_ms;
   if (out_used_memfd != nullptr) *out_used_memfd = use_memfd;
   if (rc != MF_KV_OK) {
     if (!use_memfd && !fpath.empty()) {
@@ -707,7 +708,14 @@ bool KvHttpServer::restore_slot_into_upstream(
                                up_st, up_resp) &&
             up_st == 200;
   auto t2 = std::chrono::steady_clock::now();
-  if (out_upstream_ms != nullptr) *out_upstream_ms = elapsed_ms(t1, t2);
+  double up_ms = elapsed_ms(t1, t2);
+  if (out_upstream_ms != nullptr) *out_upstream_ms = up_ms;
+  if (ok) {
+    last_restore_nvme_us_.store(static_cast<uint64_t>(nvme_ms * 1000.0),
+                                std::memory_order_relaxed);
+    last_restore_upstream_us_.store(static_cast<uint64_t>(up_ms * 1000.0),
+                                    std::memory_order_relaxed);
+  }
   if (!use_memfd && !fpath.empty()) {
     std::error_code ec;
     fs::remove(fpath, ec);
@@ -1158,6 +1166,10 @@ std::string KvHttpServer::handle_request(const std::string& method,
        << ",\"pending_persist_jobs\":" << pending_persist_jobs()
        << ",\"ipc_mode\":\"" << (has_memfd_ipc() ? "memfd" : "file") << "\""
        << ",\"slot_resident_skips\":" << slot_resident_skips_.load()
+       << ",\"last_restore_nvme_ms\":"
+       << (static_cast<double>(last_restore_nvme_us_.load(std::memory_order_relaxed)) / 1000.0)
+       << ",\"last_restore_upstream_ms\":"
+       << (static_cast<double>(last_restore_upstream_us_.load(std::memory_order_relaxed)) / 1000.0)
        << "}}";
     return os.str();
   }
