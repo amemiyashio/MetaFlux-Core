@@ -980,7 +980,7 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
         req.kv_columns = cols;
         req.kv_dst_rows = (uint32_t)kv_node->ne[1];
         req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
-                    (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U);
+                    (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U;
     } else {
         if (!mm_node->data || !mf_tensor_address(mm_node, &req.dst)) return false;
         req.flags = (no_barrier ? 1U : 0U) | 8U | 32U; /* DENSE_F32 + allow_wmma_f16 for Q->FA */
@@ -1193,7 +1193,7 @@ bool mf_ops_dispatch_small_f32_matmul_kv(struct ggml_tensor * mm_node,
     req.dst_rows = (uint32_t)kv_node->ne[1];
     req.dst_stride = (uint64_t)kv_node->nb[1];
     req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
-                (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U);
+                (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U;
     if (!mf_tensor_address(kv_node, &req.dst_kv) || !mf_tensor_address(a, &req.a) ||
         !mf_tensor_address(b, &req.b) || !mf_tensor_address(kv_node->src[1], &req.indices)) {
         return false;

@@ -107,11 +107,15 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_F32_SMALL_T32,
   SH_GEMM_F16_WMMA_64,
   SH_GEMM_F16_WMMA_128,
+  SH_GEMM_F16_WMMA_KV_64,
+  SH_GEMM_F16_WMMA_KV_128,
   SH_GEMM_F32_SMALL_KV,
   SH_ROPE_GEMM_F32_SMALL_32,
   SH_ROPE_GEMM_F32_SMALL_128,
   SH_ROPE_GEMM_F32_SMALL_128_BM8,
   SH_ROPE_GEMM_F16_WMMA,
+  SH_ROPE_GEMM_F16_WMMA_BM16,
+  SH_ROPE_GEMM_F16_WMMA_KV,
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
@@ -260,10 +264,14 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_pad_f32_2d", 56U),
     make_shader_spec("ggml_gemm_f32_small", 40U),
     make_shader_spec("ggml_gemm_f32_small_t32", 40U),
-    make_spec_shader("ggml_gemm_f16_wmma_64", "ggml_gemm_f16_wmma", 40U, 1U,
-                     {{{0U, 64U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemm_f16_wmma_128", "ggml_gemm_f16_wmma", 40U, 1U,
-                     {{{0U, 128U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemm_f16_wmma_64", "ggml_gemm_f16_wmma", 64U, 2U,
+                     {{{0U, 64U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemm_f16_wmma_128", "ggml_gemm_f16_wmma", 64U, 2U,
+                     {{{0U, 128U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemm_f16_wmma_kv_64", "ggml_gemm_f16_wmma", 64U, 2U,
+                     {{{0U, 64U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemm_f16_wmma_kv_128", "ggml_gemm_f16_wmma", 64U, 2U,
+                     {{{0U, 128U}, {1U, 1U}, {}, {}}}),
     make_shader_spec("ggml_gemm_f32_small_kv", 64U),
     make_spec_shader("ggml_rope_gemm_f32_small_32", "ggml_rope_gemm_f32_small", 80U, 2U,
                      {{{0U, 1U}, {1U, 4U}, {}, {}}}),
@@ -271,7 +279,12 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 4U}, {1U, 4U}, {}, {}}}),
     make_spec_shader("ggml_rope_gemm_f32_small_128_bm8", "ggml_rope_gemm_f32_small", 80U, 2U,
                      {{{0U, 4U}, {1U, 2U}, {}, {}}}),
-    make_shader_spec("ggml_rope_gemm_f16_wmma", 80U),
+    make_spec_shader("ggml_rope_gemm_f16_wmma", "ggml_rope_gemm_f16_wmma", 80U, 2U,
+                     {{{0U, 0U}, {1U, 32U}, {}, {}}}),
+    make_spec_shader("ggml_rope_gemm_f16_wmma_bm16", "ggml_rope_gemm_f16_wmma", 80U, 2U,
+                     {{{0U, 0U}, {1U, 16U}, {}, {}}}),
+    make_spec_shader("ggml_rope_gemm_f16_wmma_kv", "ggml_rope_gemm_f16_wmma", 80U, 2U,
+                     {{{0U, 1U}, {1U, 32U}, {}, {}}}),
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -1773,17 +1786,24 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
   }
   const bool no_barrier = reused && ((req->flags & 1U) != 0U);
   const bool allow_wmma = (req->flags & 32U) != 0U;
-  const bool use_wmma = allow_wmma && dense_f32 && state().coopmat_fp16 &&
-                        req->n == 128U && r->head_dim == 128U && r->rows >= 256U;
+  const bool use_wmma_dense = allow_wmma && dense_f32 && state().coopmat_fp16 &&
+                              req->n == 128U && r->head_dim == 128U && r->rows >= 128U;
+  const bool use_wmma_bm16 = use_wmma_dense && (r->rows <= 512U);
+  const bool use_wmma_kv = allow_wmma && !dense_f32 && state().coopmat_fp16 &&
+                           req->n == 128U && r->head_dim == 128U && r->rows >= 256U;
+  const bool use_wmma = use_wmma_dense || use_wmma_kv;
   const bool use_bn128 = in_place || ((req->n & 127U) == 0U && r->rows >= 384U);
   const bool use_bm8 = use_bn128 && (r->rows <= 256U);
   const ShaderId sh =
-      use_wmma ? SH_ROPE_GEMM_F16_WMMA
-               : (use_bn128
-                      ? (use_bm8 ? SH_ROPE_GEMM_F32_SMALL_128_BM8 : SH_ROPE_GEMM_F32_SMALL_128)
-                      : SH_ROPE_GEMM_F32_SMALL_32);
+      use_wmma_dense
+          ? (use_wmma_bm16 ? SH_ROPE_GEMM_F16_WMMA_BM16 : SH_ROPE_GEMM_F16_WMMA)
+          : (use_wmma_kv
+                 ? SH_ROPE_GEMM_F16_WMMA_KV
+                 : (use_bn128
+                        ? (use_bm8 ? SH_ROPE_GEMM_F32_SMALL_128_BM8 : SH_ROPE_GEMM_F32_SMALL_128)
+                        : SH_ROPE_GEMM_F32_SMALL_32));
   const std::uint32_t gx = use_wmma ? 1U : (use_bn128 ? (req->n >> 7U) : (req->n >> 5U));
-  const std::uint32_t bm = use_wmma ? 32U : (use_bm8 ? 8U : 16U);
+  const std::uint32_t bm = use_wmma ? (use_wmma_bm16 ? 16U : 32U) : (use_bm8 ? 8U : 16U);
   PcRopeGemmF32Small pc{req->dst,        r->src,          req->b,          g_rope_tls.table_va,
                         req->kv_indices, req->kv_dst_stride, r->rows,      req->n,
                         r->head_dim,     r->n_head,       r->n_dims,       req->kv_columns,
@@ -4048,7 +4068,7 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
   const bool c_aligned_tiled = out_f16 ? ((r->c & 7ULL) == 0ULL) : ((r->c & 15ULL) == 0ULL);
   if (out_f16 && allow_wmma && state().coopmat_fp16 && ab_aligned16 && c_aligned_tiled &&
       r->m >= 64U && ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))) {
-    PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, 2U};
+    PcGemmF32SmallKv pc{r->c, r->a, r->b, 0ULL, 0ULL, r->m, r->n, r->k, 0U, 0U, 2U};
     const ShaderId wsh = (r->n == 64U) ? SH_GEMM_F16_WMMA_64 : SH_GEMM_F16_WMMA_128;
     return submit_shader(wsh, &pc, sizeof(pc), 1U, div_ceil(r->m, 32U), 1U, no_barrier, true);
   }
@@ -4084,8 +4104,14 @@ bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* 
   if (dst_q8 && dst_q4) {
     return false;
   }
+  const bool allow_wmma = (r->flags & 32U) != 0U;
   PcGemmF32SmallKv pc{r->dst_kv, r->a, r->b, r->indices, r->dst_stride,
                       r->m, r->n, r->k, r->columns, r->dst_rows, r->flags & ~1U};
+  if (allow_wmma && state().coopmat_fp16 && r->m >= 256U &&
+      ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))) {
+    const ShaderId wsh = (r->n == 64U) ? SH_GEMM_F16_WMMA_KV_64 : SH_GEMM_F16_WMMA_KV_128;
+    return submit_shader(wsh, &pc, sizeof(pc), 1U, div_ceil(r->m, 32U), 1U, no_barrier, true);
+  }
   return submit_shader(SH_GEMM_F32_SMALL_KV, &pc, sizeof(pc), r->n >> 5U, div_ceil(r->m, 16U),
                        1U, no_barrier, true);
 }

@@ -1231,11 +1231,109 @@ static void run_gpu_small_f32_tiled64_parity_test(void) {
   }
 }
 
+static void verify_kv_wmma_buffer(uint32_t fi, const void* ref_host, const void* wmma_host,
+                                  const int64_t* idxs, uint32_t n_toks, uint32_t dst_rows,
+                                  uint64_t row_stride, uint32_t cols, uint8_t sentinel,
+                                  const char* label) {
+  const uint8_t* rb = (const uint8_t*)ref_host;
+  const uint8_t* wb = (const uint8_t*)wmma_host;
+  uint8_t touched[128];
+  assert(dst_rows <= 128U);
+  memset(touched, 0, sizeof(touched));
+  for (uint32_t t = 0U; t < n_toks; ++t) {
+    assert(idxs[t] >= 0 && (uint64_t)idxs[t] < (uint64_t)dst_rows);
+    touched[idxs[t]] = 1U;
+  }
+  double worst = 0.0, max_ref = 0.0, sum_err = 0.0;
+  size_t count = 0U;
+  for (uint32_t row = 0U; row < dst_rows; ++row) {
+    const uint8_t* rr = rb + (size_t)row * (size_t)row_stride;
+    const uint8_t* wr = wb + (size_t)row * (size_t)row_stride;
+    if (!touched[row]) {
+      for (uint64_t b = 0ULL; b < row_stride; ++b) {
+        assert(rr[b] == sentinel && wr[b] == sentinel);
+      }
+      continue;
+    }
+    if (fi == 0U) {
+      const uint16_t* r16 = (const uint16_t*)rr;
+      const uint16_t* w16 = (const uint16_t*)wr;
+      for (uint32_t c = 0U; c < cols; ++c) {
+        const double rv = (double)small_gemm_f16_to_f32(r16[c]);
+        const double wv = (double)small_gemm_f16_to_f32(w16[c]);
+        const double e = fabs(wv - rv);
+        if (fabs(rv) > max_ref) max_ref = fabs(rv);
+        if (e > worst) worst = e;
+        sum_err += e;
+        ++count;
+      }
+    } else if (fi == 1U) {
+      const uint32_t nb = cols / 32U;
+      for (uint32_t bi = 0U; bi < nb; ++bi) {
+        const uint8_t* rblk = rr + (size_t)bi * 34U;
+        const uint8_t* wblk = wr + (size_t)bi * 34U;
+        uint16_t rd_bits = 0U, wd_bits = 0U;
+        memcpy(&rd_bits, rblk, 2U);
+        memcpy(&wd_bits, wblk, 2U);
+        const double rd = (double)small_gemm_f16_to_f32(rd_bits);
+        const double wd = (double)small_gemm_f16_to_f32(wd_bits);
+        for (uint32_t j = 0U; j < 32U; ++j) {
+          const double rv = rd * (double)(int8_t)rblk[2U + j];
+          const double wv = wd * (double)(int8_t)wblk[2U + j];
+          const double e = fabs(wv - rv);
+          if (fabs(rv) > max_ref) max_ref = fabs(rv);
+          if (e > worst) worst = e;
+          sum_err += e;
+          ++count;
+        }
+      }
+    } else {
+      const uint32_t nb = cols / 32U;
+      for (uint32_t bi = 0U; bi < nb; ++bi) {
+        const uint8_t* rblk = rr + (size_t)bi * 18U;
+        const uint8_t* wblk = wr + (size_t)bi * 18U;
+        uint16_t rd_bits = 0U, wd_bits = 0U;
+        memcpy(&rd_bits, rblk, 2U);
+        memcpy(&wd_bits, wblk, 2U);
+        const double rd = (double)small_gemm_f16_to_f32(rd_bits);
+        const double wd = (double)small_gemm_f16_to_f32(wd_bits);
+        for (uint32_t j = 0U; j < 16U; ++j) {
+          const int r0 = (int)(rblk[2U + j] & 0x0FU) - 8;
+          const int r1 = (int)(rblk[2U + j] >> 4U) - 8;
+          const int w0 = (int)(wblk[2U + j] & 0x0FU) - 8;
+          const int w1 = (int)(wblk[2U + j] >> 4U) - 8;
+          const double rv0 = rd * (double)r0, wv0 = wd * (double)w0;
+          const double rv1 = rd * (double)r1, wv1 = wd * (double)w1;
+          const double e0 = fabs(wv0 - rv0), e1 = fabs(wv1 - rv1);
+          if (fabs(rv0) > max_ref) max_ref = fabs(rv0);
+          if (fabs(rv1) > max_ref) max_ref = fabs(rv1);
+          if (e0 > worst) worst = e0;
+          if (e1 > worst) worst = e1;
+          sum_err += e0 + e1;
+          count += 2U;
+        }
+      }
+    }
+  }
+  const double denom = max_ref > 1e-6 ? max_ref : 1.0;
+  const double rel_worst = worst / denom;
+  const double rel_mean = (count > 0U) ? (sum_err / (double)count) / denom : 0.0;
+  printf("%s: worst_rel=%.3e mean_rel=%.3e (PASS)\n", label, rel_worst, rel_mean);
+  fflush(stdout);
+  if (fi == 0U) {
+    assert(rel_worst < 2e-3);
+  } else if (fi == 1U) {
+    assert(rel_worst < 1.5e-2 && rel_mean < 2e-3);
+  } else {
+    assert(rel_worst < 1.6e-1 && rel_mean < 5e-3);
+  }
+}
+
 static void run_gpu_small_f32_matmul_kv_parity_case(uint32_t n_toks, uint32_t n, uint32_t k,
-                                                    uint32_t sub_per_tok) {
+                                                    uint32_t sub_per_tok, bool test_wmma) {
   const uint32_t m = n_toks * sub_per_tok;
   const uint32_t cols = n * sub_per_tok;
-  const uint32_t dst_rows = 40U;
+  const uint32_t dst_rows = (n_toks + 16U < 120U) ? (n_toks + 16U) : 120U;
   const size_t a_bytes = (size_t)m * k * sizeof(float);
   const size_t b_bytes = (size_t)n * k * sizeof(float);
   const size_t c_bytes = (size_t)m * n * sizeof(float);
@@ -1322,6 +1420,18 @@ static void run_gpu_small_f32_matmul_kv_parity_case(uint32_t n_toks, uint32_t n,
            fmt_names[fi], m, n, k, cols, diff_bytes);
     fflush(stdout);
     assert(diff_bytes == 0U);
+    if (test_wmma) {
+      memset(fus_host, 0xA5, kv_bytes);
+      fus_req.flags = fmt_flags[fi] | 32U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &fus_req, sizeof(fus_req), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      char lbl[128];
+      snprintf(lbl, sizeof(lbl), "WMMA Small F16 Matmul + KV Scatter (%s, m=%u n=%u k=%u)",
+               fmt_names[fi], m, n, k);
+      verify_kv_wmma_buffer(fi, ref_host, fus_host, idxs, n_toks, dst_rows, row_strides[fi], cols,
+                            0xA5U, lbl);
+    }
     (void)mf_vk_direct_free(fus_host, kv_bytes);
     (void)mf_vk_direct_free(ref_host, kv_bytes);
   }
@@ -1333,8 +1443,10 @@ static void run_gpu_small_f32_matmul_kv_parity_case(uint32_t n_toks, uint32_t n,
 }
 
 static void run_gpu_small_f32_matmul_kv_parity_test(void) {
-  run_gpu_small_f32_matmul_kv_parity_case(17U, 128U, 128U, 4U); /* K Hadamard (Q8_0/F16) */
-  run_gpu_small_f32_matmul_kv_parity_case(17U, 64U, 64U, 8U);   /* V Hadamard (Q4_0/F16) */
+  run_gpu_small_f32_matmul_kv_parity_case(17U, 128U, 128U, 4U, false); /* K scalar */
+  run_gpu_small_f32_matmul_kv_parity_case(17U, 64U, 64U, 8U, false);   /* V scalar */
+  run_gpu_small_f32_matmul_kv_parity_case(41U, 64U, 64U, 8U, true);    /* V WMMA m=328 */
+  run_gpu_small_f32_matmul_kv_parity_case(65U, 128U, 128U, 4U, true);  /* K WMMA m=260 */
 }
 
 static void run_gpu_rope_small_f32_matmul_parity_test(void) {
@@ -1346,10 +1458,10 @@ static void run_gpu_rope_small_f32_matmul_parity_test(void) {
   mf_compute_context ctx = mf_vk_direct_context();
   const uint32_t d = 128U;
 
-  /* Case 1 & 2: Dense F32 Q path (BN=128 & BN=32+YaRN) */
-  const uint32_t q_toks[2] = {16U, 3U};
-  const float q_ext[2] = {0.0f, 1.0f};
-  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+  /* Case 1, 2 & 3: Dense F32 Q path (BM=32 m=560 edge, BM=16 m=448, BN=32+YaRN m=84) */
+  const uint32_t q_toks[3] = {20U, 16U, 3U};
+  const float q_ext[3] = {0.0f, 0.0f, 1.0f};
+  for (uint32_t ci = 0U; ci < 3U; ++ci) {
     const uint32_t n_toks = q_toks[ci];
     const uint32_t n_head = 28U;
     const uint32_t m = n_toks * n_head;
@@ -1588,6 +1700,116 @@ static void run_gpu_rope_small_f32_matmul_parity_test(void) {
   (void)mf_vk_direct_free(c_host, x_bytes);
   (void)mf_vk_direct_free(r_host, x_bytes);
   (void)mf_vk_direct_free(x_host, x_bytes);
+
+  /* Case 4: WMMA RoPE+Hadamard+KV Scatter K path (n_toks=67 -> M=268 >= 256, non-multiple of 32) */
+  {
+    const uint32_t wn_toks = 67U;
+    const uint32_t wn_head = 4U;
+    const uint32_t wm = wn_toks * wn_head;
+    const uint32_t wcols = wn_head * d;
+    const uint32_t wdst_rows = 80U;
+    const size_t wx_bytes = (size_t)wm * d * sizeof(float);
+    const size_t wb_bytes = (size_t)d * d * sizeof(float);
+    const size_t wp_bytes = (size_t)wn_toks * sizeof(int32_t);
+    const size_t wi_bytes = (size_t)wn_toks * sizeof(int64_t);
+    void *wxh = NULL, *wrh = NULL, *wch = NULL, *wbh = NULL, *wph = NULL, *wih = NULL;
+    uint64_t wxv = 0, wrv = 0, wcv = 0, wbv = 0, wpv = 0, wiv = 0;
+    assert(mf_vk_direct_alloc_host_cached(wx_bytes, &wxh, &wxv) == 0);
+    assert(mf_vk_direct_alloc_host_cached(wx_bytes, &wrh, &wrv) == 0);
+    assert(mf_vk_direct_alloc_host_cached(wx_bytes, &wch, &wcv) == 0);
+    assert(mf_vk_direct_alloc_host_cached(wb_bytes, &wbh, &wbv) == 0);
+    assert(mf_vk_direct_alloc_host_cached(wp_bytes, &wph, &wpv) == 0);
+    assert(mf_vk_direct_alloc_host_cached(wi_bytes, &wih, &wiv) == 0);
+    float* wx = (float*)wxh;
+    float* wb = (float*)wbh;
+    int32_t* wpos = (int32_t*)wph;
+    int64_t* widx = (int64_t*)wih;
+    for (uint32_t i = 0U; i < wm * d; ++i) wx[i] = sinf(0.023f * (float)(i + 5U)) * 0.7f;
+    for (uint32_t i = 0U; i < d * d; ++i) wb[i] = cosf(0.053f * (float)(i + 3U)) * 0.5f;
+    for (uint32_t t = 0U; t < wn_toks; ++t) {
+      wpos[t] = (int32_t)(t * 17U + 9U);
+      widx[t] = (int64_t)((t * 11U + 3U) % wdst_rows);
+    }
+    mf_compute_rope_request wrreq;
+    memset(&wrreq, 0, sizeof(wrreq));
+    wrreq.dst = wrv;
+    wrreq.src = wxv;
+    wrreq.rows = wm;
+    wrreq.n_head = wn_head;
+    wrreq.head_dim = d;
+    wrreq.n_dims = d;
+    wrreq.n_tokens = wn_toks;
+    wrreq.positions = wpos;
+    wrreq.freq_base = 1000000.0f;
+    wrreq.freq_scale = 1.0f;
+    wrreq.attn_factor = 1.0f;
+    wrreq.positions_va = wpv;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &wrreq, sizeof(wrreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_dense_f32_matmul_request wmreq;
+    memset(&wmreq, 0, sizeof(wmreq));
+    wmreq.c = wcv;
+    wmreq.a = wrv;
+    wmreq.b = wbv;
+    wmreq.m = wm;
+    wmreq.n = d;
+    wmreq.k = d;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &wmreq, sizeof(wmreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    for (uint32_t fi = 0U; fi < 3U; ++fi) {
+      const size_t kv_bytes = (size_t)wdst_rows * (size_t)row_strides[fi];
+      void *ref_h = NULL, *fus_h = NULL;
+      uint64_t ref_v = 0, fus_v = 0;
+      assert(mf_vk_direct_alloc_host_cached(kv_bytes, &ref_h, &ref_v) == 0);
+      assert(mf_vk_direct_alloc_host_cached(kv_bytes, &fus_h, &fus_v) == 0);
+      memset(ref_h, 0x5A, kv_bytes);
+      memset(fus_h, 0x5A, kv_bytes);
+      mf_compute_kv_rows_request kreq;
+      memset(&kreq, 0, sizeof(kreq));
+      kreq.dst = ref_v;
+      kreq.src = wcv;
+      kreq.indices = wiv;
+      kreq.dst_stride = row_strides[fi];
+      kreq.src_stride = (uint64_t)wcols * sizeof(float);
+      kreq.columns = wcols;
+      kreq.rows = wn_toks;
+      kreq.dst_rows = wdst_rows;
+      kreq.pad = fmt_flags[fi];
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_DIRECT_KV, &kreq, sizeof(kreq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+
+      mf_compute_rope_gemm_f32_request freq;
+      memset(&freq, 0, sizeof(freq));
+      freq.rope = wrreq;
+      freq.b = wbv;
+      freq.dst = fus_v;
+      freq.kv_indices = wiv;
+      freq.kv_dst_stride = row_strides[fi];
+      freq.n = d;
+      freq.kv_columns = wcols;
+      freq.kv_dst_rows = wdst_rows;
+      freq.flags = fmt_flags[fi] | 32U; /* allow_wmma_f16 */
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &freq, sizeof(freq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+
+      char lbl[128];
+      snprintf(lbl, sizeof(lbl), "WMMA RoPE+Hadamard+KV Scatter K (%s, m=%u cols=%u)",
+               fmt_names[fi], wm, wcols);
+      verify_kv_wmma_buffer(fi, ref_h, fus_h, widx, wn_toks, wdst_rows, row_strides[fi], wcols,
+                            0x5AU, lbl);
+      (void)mf_vk_direct_free(fus_h, kv_bytes);
+      (void)mf_vk_direct_free(ref_h, kv_bytes);
+    }
+    (void)mf_vk_direct_free(wih, wi_bytes);
+    (void)mf_vk_direct_free(wph, wp_bytes);
+    (void)mf_vk_direct_free(wbh, wb_bytes);
+    (void)mf_vk_direct_free(wch, wx_bytes);
+    (void)mf_vk_direct_free(wrh, wx_bytes);
+    (void)mf_vk_direct_free(wxh, wx_bytes);
+  }
 }
 
 int main(void) {

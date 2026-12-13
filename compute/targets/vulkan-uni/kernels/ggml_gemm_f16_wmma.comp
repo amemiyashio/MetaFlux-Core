@@ -2,41 +2,100 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Wave32 FP16->FP16 WMMA Small Dense Hadamard Matmul (O_had -> W_o FP16 activation scratch):
-//   SPEC_DIM == 64:  32x64 single-barrier (12.75 KiB LDS -> 5 WGs/CU, 2 acc/wave, 1 barrier total!)
+// Wave32 FP16->FP16/KV WMMA Small Dense Hadamard Matmul:
+//   SPEC_DIM == 64:  32x64 single-barrier (12.75 KiB LDS -> 5 WGs/CU, 2 acc/wave)
 //   SPEC_DIM == 128: 32x128 8x BK=16 prefetch (13.25 KiB LDS -> 4 WGs/CU, 4 acc/wave)
+//   SPEC_KV  == 0:   Dense F16 out (O_had -> W_o FP16 activation scratch)
+//   SPEC_KV  == 1:   Direct Wave32 KV-scatter quantize (V_had -> V_set_rows Q4_0/Q8_0/F16)
 //   Grid: (1, ceil(M / 32), 1), local_size_x = 128 (4 Wave32s, 2x2 wave grid).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_DIM = 64u; // 64 or 128
+layout(constant_id = 1) const uint SPEC_KV = 0u;   // 0 = dense F16 out, 1 = KV scatter
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
+  int64_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
   float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
+  uint16_t data[];
 };
 
 layout(push_constant, std430) uniform Push {
   uint64_t c_addr;
   uint64_t a_addr;
   uint64_t b_addr;
+  uint64_t indices_addr;
+  uint64_t dst_stride;
   uint M;
   uint N;
   uint K;
-  uint pad;
+  uint columns;
+  uint dst_rows;
+  uint flags;
 } pc;
 
 const uint SA_STRIDE = (SPEC_DIM == 64u) ? 17u : 33u; // 16 or 32 uvec2 + 1 pad
 const uint SB_STRIDE = (SPEC_DIM == 64u) ? 17u : 5u;  // 64: full K=64 (1 barrier); 128: BK=16
 shared uvec2 smemA[32u * SA_STRIDE];
 shared uvec2 smemB[SPEC_DIM * SB_STRIDE];
+
+void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
+                     bool dst_q8, bool dst_q4) {
+  if (dst_q8) {
+    const uint blk = col_global >> 5u;
+    const float d = subgroupMax(abs(v)) / 127.0;
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
+    const uint qb_hi = subgroupShuffleXor(qb, 1u);
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
+    if (lane == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    if ((lane & 1u) == 0u) {
+      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+    }
+  } else if (dst_q4) {
+    const uint blk = col_global >> 5u;
+    const float av = abs(v);
+    const float amax = subgroupMax(av);
+    const uvec4 mask = subgroupBallot(av == amax);
+    const uint w = subgroupBallotFindLSB(mask);
+    const float mv = subgroupShuffle(v, w);
+    const float d = mv * (-0.125);
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const uint xi = uint(clamp(int(v * id + 8.5), 0, 15));
+    const uint hi = subgroupShuffle(xi, lane + 16u);
+    const uint pb = xi | (hi << 4u);
+    const uint pb_hi = subgroupShuffleXor(pb, 1u);
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
+    if (lane == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    if ((lane & 1u) == 0u && lane < 16u) {
+      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
+    }
+  } else {
+    F16Out(drow_addr).data[col_global + lane] = float16_t(v);
+  }
+}
 
 void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o,
                     F16Out C, uint slot, uint lane, uint gr_base, uint gc_base) {
@@ -113,19 +172,56 @@ void main() {
       acc1 = coopMatMulAdd(a0, b1, acc1);
     }
 
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0, o1;
-    for (int i = 0; i < o0.length(); ++i) {
-      o0[i] = float16_t(acc0[i]);
-      o1[i] = float16_t(acc1[i]);
-    }
-    const uint gr = row_base + sg_row;
-    if (row_base + 32u <= pc.M) {
-      coopMatStore(o0, C.data, gr * 64u + sg_col + 0u, 64u, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatStore(o1, C.data, gr * 64u + sg_col + 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    if (SPEC_KV == 0u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0, o1;
+      for (int i = 0; i < o0.length(); ++i) {
+        o0[i] = float16_t(acc0[i]);
+        o1[i] = float16_t(acc1[i]);
+      }
+      const uint gr = row_base + sg_row;
+      if (row_base + 32u <= pc.M) {
+        coopMatStore(o0, C.data, gr * 64u + sg_col + 0u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o1, C.data, gr * 64u + sg_col + 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+      } else {
+        barrier();
+        store_edge_f16(o0, C, sg_id, lane, gr, sg_col + 0u);
+        store_edge_f16(o1, C, sg_id, lane, gr, sg_col + 16u);
+      }
     } else {
+      // Single-pass 32x64 F32 store into dead smemB (32*32 = 1024 uvec2 <= 64*17 = 1088 uvec2)!
       barrier();
-      store_edge_f16(o0, C, sg_id, lane, gr, sg_col + 0u);
-      store_edge_f16(o1, C, sg_id, lane, gr, sg_col + 16u);
+      coopMatStore(acc0, smemB, sg_row * 32u + ((sg_col + 0u) >> 1u), 32u,
+                   gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc1, smemB, sg_row * 32u + ((sg_col + 16u) >> 1u), 32u,
+                   gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      const bool dst_q8 = (pc.flags & 2u) != 0u;
+      const bool dst_q4 = (pc.flags & 4u) != 0u;
+      const bool idx_i32 = (pc.flags & 16u) != 0u;
+      const uint sub_per_tok = pc.columns >> 6u; // pc.N == 64
+      const uint half_lane = lane >> 1u;
+      const bool odd_lane = (lane & 1u) != 0u;
+      for (uint rr = 0u; rr < 8u; ++rr) {
+        const uint r = sg_id * 8u + rr;
+        const uint gr = row_base + r;
+        if (gr < pc.M) {
+          const uint tok = gr / sub_per_tok;
+          const uint sub = gr - tok * sub_per_tok;
+          const int64_t target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
+                                         : I64In(pc.indices_addr).data[tok];
+          if (target >= 0l && uint64_t(target) < uint64_t(pc.dst_rows)) {
+            const uint64_t drow_addr = pc.c_addr + uint64_t(target) * pc.dst_stride;
+            const uint base_off = r * 32u + half_lane;
+            const uint col_sub = sub * 64u;
+            const uvec2 uv0 = smemB[base_off + 0u];
+            const uvec2 uv1 = smemB[base_off + 16u];
+            emit_kv_block32(drow_addr, col_sub + 0u, uintBitsToFloat(odd_lane ? uv0.y : uv0.x),
+                            lane, dst_q8, dst_q4);
+            emit_kv_block32(drow_addr, col_sub + 32u, uintBitsToFloat(odd_lane ? uv1.y : uv1.x),
+                            lane, dst_q8, dst_q4);
+          }
+        }
+      }
     }
   } else {
     // SPEC_DIM == 128: Load A[32, 128] once into smemA, stream B^T[128, 128] in 8x BK=16 tiles.
@@ -192,25 +288,64 @@ void main() {
       }
     }
 
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0, o1, o2, o3;
-    for (int i = 0; i < o0.length(); ++i) {
-      o0[i] = float16_t(acc0[i]);
-      o1[i] = float16_t(acc1[i]);
-      o2[i] = float16_t(acc2[i]);
-      o3[i] = float16_t(acc3[i]);
-    }
-    const uint gr = row_base + sg_row;
-    if (row_base + 32u <= pc.M) {
-      coopMatStore(o0, C.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatStore(o1, C.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatStore(o2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatStore(o3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    if (SPEC_KV == 0u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0, o1, o2, o3;
+      for (int i = 0; i < o0.length(); ++i) {
+        o0[i] = float16_t(acc0[i]);
+        o1[i] = float16_t(acc1[i]);
+        o2[i] = float16_t(acc2[i]);
+        o3[i] = float16_t(acc3[i]);
+      }
+      const uint gr = row_base + sg_row;
+      if (row_base + 32u <= pc.M) {
+        coopMatStore(o0, C.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o1, C.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      } else {
+        barrier();
+        store_edge_f16(o0, C, sg_id, lane, gr, sg_col + 0u);
+        store_edge_f16(o1, C, sg_id, lane, gr, sg_col + 16u);
+        store_edge_f16(o2, C, sg_id, lane, gr, sg_col + 32u);
+        store_edge_f16(o3, C, sg_id, lane, gr, sg_col + 48u);
+      }
     } else {
-      barrier();
-      store_edge_f16(o0, C, sg_id, lane, gr, sg_col + 0u);
-      store_edge_f16(o1, C, sg_id, lane, gr, sg_col + 16u);
-      store_edge_f16(o2, C, sg_id, lane, gr, sg_col + 32u);
-      store_edge_f16(o3, C, sg_id, lane, gr, sg_col + 48u);
+      const bool dst_q8 = (pc.flags & 2u) != 0u;
+      const bool dst_q4 = (pc.flags & 4u) != 0u;
+      const bool idx_i32 = (pc.flags & 16u) != 0u;
+      const uint sub_per_tok = pc.columns >> 7u; // pc.N == 128
+      const uint half_lane = lane >> 1u;
+      const bool odd_lane = (lane & 1u) != 0u;
+      for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+        barrier();
+        if ((sg_id >> 1u) == half_idx) {
+          coopMatStore(acc0, smemA, (sg_col + 0u) >> 1u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(acc1, smemA, (sg_col + 16u) >> 1u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(acc2, smemA, (sg_col + 32u) >> 1u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(acc3, smemA, (sg_col + 48u) >> 1u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for (uint rr = 0u; rr < 4u; ++rr) {
+          const uint r = sg_id * 4u + rr;
+          const uint gr = row_base + half_idx * 16u + r;
+          if (gr < pc.M) {
+            const uint tok = gr / sub_per_tok;
+            const uint sub = gr - tok * sub_per_tok;
+            const int64_t target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
+                                           : I64In(pc.indices_addr).data[tok];
+            if (target >= 0l && uint64_t(target) < uint64_t(pc.dst_rows)) {
+              const uint64_t drow_addr = pc.c_addr + uint64_t(target) * pc.dst_stride;
+              const uint base_off = r * 64u + half_lane;
+              const uint col_sub = sub * 128u;
+              for (uint blk = 0u; blk < 4u; ++blk) {
+                const uvec2 uv = smemA[base_off + blk * 16u];
+                const float v = uintBitsToFloat(odd_lane ? uv.y : uv.x);
+                emit_kv_block32(drow_addr, col_sub + blk * 32u, v, lane, dst_q8, dst_q4);
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
