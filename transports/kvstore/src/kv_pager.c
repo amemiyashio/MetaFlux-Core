@@ -90,6 +90,16 @@ struct mf_kv_pager {
   uint64_t clean_evictions_skipped;
   uint64_t bytes_dma_read;
   uint64_t bytes_dma_written;
+
+  /* Host-DRAM L2 page cache (CLOCK), keyed by cold slot. */
+  uint8_t* l2_base;
+  uint32_t l2_slots;
+  uint32_t l2_hand;
+  uint32_t* l2_of_cold; /* cold_slot -> l2 slot or UINT32_MAX */
+  uint32_t* l2_owner;   /* l2 slot -> cold_slot or UINT32_MAX */
+  uint8_t* l2_ref;
+  uint16_t* l2_pin;     /* in-flight copy-outs (slot must not be recycled) */
+  uint64_t l2_hits;
 };
 
 static uint64_t align_up_u64(uint64_t v, uint64_t a) {
@@ -212,6 +222,47 @@ static void* hot_slot_host_ptr(const mf_kv_pager_t* p, uint32_t slot) {
   return (void*)(p->slab_base + (size_t)slot * (size_t)p->page_bytes);
 }
 
+static void l2_invalidate_locked(mf_kv_pager_t* p, uint32_t cold_slot) {
+  if (p->l2_base == NULL || cold_slot >= p->cold_slot_count) return;
+  const uint32_t s = p->l2_of_cold[cold_slot];
+  if (s == UINT32_MAX) return;
+  p->l2_of_cold[cold_slot] = UINT32_MAX;
+  p->l2_owner[s] = UINT32_MAX;
+  p->l2_ref[s] = 0U;
+}
+
+static void l2_insert_locked(mf_kv_pager_t* p, uint32_t cold_slot, const void* src) {
+  if (p->l2_base == NULL || cold_slot >= p->cold_slot_count) return;
+  if (p->l2_of_cold[cold_slot] != UINT32_MAX) {
+    p->l2_ref[p->l2_of_cold[cold_slot]] = 1U;
+    return; /* identical content already cached (cold copy is immutable until invalidated) */
+  }
+  uint32_t victim = UINT32_MAX;
+  for (uint32_t n = 0U; n < p->l2_slots * 2U; ++n) {
+    const uint32_t s = p->l2_hand;
+    p->l2_hand = (p->l2_hand + 1U) % p->l2_slots;
+    if (p->l2_pin[s] != 0U) continue;
+    if (p->l2_owner[s] == UINT32_MAX) { victim = s; break; }
+    if (p->l2_ref[s]) { p->l2_ref[s] = 0U; continue; }
+    victim = s;
+    break;
+  }
+  if (victim == UINT32_MAX) return;
+  if (p->l2_owner[victim] != UINT32_MAX) {
+    p->l2_of_cold[p->l2_owner[victim]] = UINT32_MAX;
+  }
+  memcpy(p->l2_base + (size_t)victim * (size_t)p->page_bytes, src, p->page_bytes);
+  p->l2_owner[victim] = cold_slot;
+  p->l2_of_cold[cold_slot] = victim;
+  p->l2_ref[victim] = 1U;
+}
+
+static void l2_release_pins_locked(mf_kv_pager_t* p, const uint32_t* l2_slot, uint32_t n) {
+  for (uint32_t i = 0U; i < n; ++i) {
+    if (p->l2_pin[l2_slot[i]] > 0U) p->l2_pin[l2_slot[i]]--;
+  }
+}
+
 static uint64_t hot_slot_gpu_va(const mf_kv_pager_t* p, uint32_t slot) {
   if (!p->gpu_va_registered) return 0ULL;
   return p->base_gpu_va + (uint64_t)slot * (uint64_t)p->page_bytes;
@@ -233,6 +284,7 @@ static int evict_entry_to_cold_locked(mf_kv_pager_t* p, uint32_t entry_idx) {
       int crc = alloc_cold_slot_locked(p, &e->cold_slot);
       if (crc != 0) return crc;
     }
+    l2_invalidate_locked(p, e->cold_slot);
     uint64_t nvme_off = (uint64_t)e->cold_slot * (uint64_t)p->page_bytes;
     void* buf = hot_slot_host_ptr(p, hslot);
     int wrc = mf_blockio_rw_sync(p->cold_io, MF_KV_IO_WRITE, nvme_off, buf,
@@ -399,6 +451,36 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     }
   }
 
+  if (opts->l2_cache_bytes >= (uint64_t)page_bytes * 8ULL) {
+    const uint64_t l2n = opts->l2_cache_bytes / (uint64_t)page_bytes;
+    if (l2n <= (uint64_t)UINT32_MAX / 2ULL) {
+      void* l2 = NULL;
+      if (posix_memalign(&l2, MF_VKV_ALIGN, (size_t)l2n * (size_t)page_bytes) == 0 &&
+          l2 != NULL) {
+        p->l2_of_cold = (uint32_t*)malloc((size_t)p->cold_slot_count * sizeof(uint32_t));
+        p->l2_owner = (uint32_t*)malloc((size_t)l2n * sizeof(uint32_t));
+        p->l2_ref = (uint8_t*)calloc((size_t)l2n, sizeof(uint8_t));
+        p->l2_pin = (uint16_t*)calloc((size_t)l2n, sizeof(uint16_t));
+        if (p->l2_of_cold && p->l2_owner && p->l2_ref && p->l2_pin) {
+          memset(p->l2_of_cold, 0xFF, (size_t)p->cold_slot_count * sizeof(uint32_t));
+          memset(p->l2_owner, 0xFF, (size_t)l2n * sizeof(uint32_t));
+          p->l2_base = (uint8_t*)l2;
+          p->l2_slots = (uint32_t)l2n;
+        } else {
+          free(l2);
+          free(p->l2_of_cold);
+          free(p->l2_owner);
+          free(p->l2_ref);
+          free(p->l2_pin);
+          p->l2_of_cold = NULL;
+          p->l2_owner = NULL;
+          p->l2_ref = NULL;
+          p->l2_pin = NULL;
+        }
+      }
+    }
+  }
+
   p->hot_meta =
       (mf_hot_slot_meta_t*)calloc((size_t)hot_slots, sizeof(mf_hot_slot_meta_t));
   p->cold_slot_used = (uint8_t*)calloc(p->cold_slot_count, sizeof(uint8_t));
@@ -470,6 +552,12 @@ void mf_kv_pager_close(mf_kv_pager_t* pager) {
   free(pager->cold_slot_used);
   free(pager->hot_meta);
   free(pager->slab_base);
+  free(pager->l2_base);
+  free(pager->l2_of_cold);
+  free(pager->l2_owner);
+  free(pager->l2_ref);
+  free(pager->l2_pin);
+  pager->l2_base = NULL;
   pager->pages = NULL;
   pager->cold_slot_used = NULL;
   pager->hot_meta = NULL;
@@ -629,6 +717,7 @@ int mf_kv_pager_begin_store_cold_batch(mf_kv_pager_t* pager,
         return crc;
       }
     }
+    l2_invalidate_locked(pager, e->cold_slot);
     /* Immediately claim slot state so subsequent entries in this batch cannot
      * overwrite this hash slot on linear-probing collision. */
     if (e->state == MF_VKV_COLD && pager->cold_pages > 0U) {
@@ -739,9 +828,15 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   memset(out_handle, 0, sizeof(*out_handle));
   pthread_mutex_lock(&pager->mu);
 
+  uint32_t l2_slot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2_eidx[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2_hslot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2n = 0U;
+
   for (uint32_t i = 0; i < count; ++i) {
     int eidx = find_page_locked(pager, pages[i]);
     if (eidx < 0) {
+      l2_release_pins_locked(pager, l2_slot, l2n);
       /* Roll back pins acquired so far in this batch. */
       for (uint32_t j = 0; j < i; ++j) {
         mf_vkv_page_entry_t* prev = &pager->pages[out_handle->req_entry_idx[j]];
@@ -783,6 +878,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
     uint32_t hslot = UINT32_MAX;
     int arc = acquire_free_hot_slot_locked(pager, &hslot);
     if (arc != MF_KV_OK || e->cold_slot == UINT32_MAX) {
+      l2_release_pins_locked(pager, l2_slot, l2n);
       for (uint32_t j = 0; j < i; ++j) {
         mf_vkv_page_entry_t* prev = &pager->pages[out_handle->req_entry_idx[j]];
         if (prev->pin_count > 0U) {
@@ -816,6 +912,19 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
     out_handle->req_slot_id[i] = hslot;
     out_handle->req_was_hit[i] = 0U;
 
+    if (pager->l2_base != NULL && e->has_cold_copy &&
+        pager->l2_of_cold[e->cold_slot] != UINT32_MAX) {
+      /* Served from the host-DRAM L2 cache: copy happens outside the lock below. */
+      const uint32_t s = pager->l2_of_cold[e->cold_slot];
+      pager->l2_pin[s]++;
+      pager->l2_ref[s] = 1U;
+      l2_slot[l2n] = s;
+      l2_eidx[l2n] = (uint32_t)eidx;
+      l2_hslot[l2n] = hslot;
+      l2n++;
+      continue;
+    }
+
     uint32_t io_i = out_handle->io_count++;
     out_handle->io_entry_idx[io_i] = (uint32_t)eidx;
     out_handle->io_reqs[io_i].file_offset =
@@ -841,6 +950,14 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
 
     int src = mf_blockio_submit(pager->cold_io, &out_handle->batch);
     if (src != 0) {
+      l2_release_pins_locked(pager, l2_slot, l2n);
+      for (uint32_t k = 0; k < l2n; ++k) {
+        mf_vkv_page_entry_t* e = &pager->pages[l2_eidx[k]];
+        hot_slot_clear_locked(pager, e->hot_slot);
+        e->hot_slot = UINT32_MAX;
+        e->state = MF_VKV_COLD;
+        pager->cold_pages++;
+      }
       for (uint32_t k = 0; k < out_handle->io_count; ++k) {
         mf_vkv_page_entry_t* e = &pager->pages[out_handle->io_entry_idx[k]];
         hot_slot_clear_locked(pager, e->hot_slot);
@@ -867,6 +984,24 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   }
 
   pthread_mutex_unlock(&pager->mu);
+  if (l2n > 0U) {
+    for (uint32_t k = 0; k < l2n; ++k) {
+      memcpy(hot_slot_host_ptr(pager, l2_hslot[k]),
+             pager->l2_base + (size_t)l2_slot[k] * (size_t)pager->page_bytes,
+             pager->page_bytes);
+    }
+    pthread_mutex_lock(&pager->mu);
+    for (uint32_t k = 0; k < l2n; ++k) {
+      mf_vkv_page_entry_t* e = &pager->pages[l2_eidx[k]];
+      e->state = MF_VKV_RESIDENT;
+      e->dirty = 0U;
+      hot_slot_sync_locked(pager, e->hot_slot, l2_eidx[k], e);
+      pager->resident_pages++;
+      pager->l2_hits++;
+      if (pager->l2_pin[l2_slot[k]] > 0U) pager->l2_pin[l2_slot[k]]--;
+    }
+    pthread_mutex_unlock(&pager->mu);
+  }
   return MF_KV_OK;
 }
 
@@ -893,6 +1028,7 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
       e->dirty = 0U;
       e->has_cold_copy = 1U;
       hot_slot_sync_locked(pager, e->hot_slot, eidx, e);
+      l2_insert_locked(pager, e->cold_slot, hot_slot_host_ptr(pager, e->hot_slot));
       pager->resident_pages++;
       pager->prefetch_dma_pages++;
       pager->bytes_dma_read += pager->page_bytes;
@@ -982,6 +1118,7 @@ int mf_kv_pager_discard_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
     hot_slot_clear_locked(pager, e->hot_slot);
   }
   if (e->cold_slot != UINT32_MAX && e->cold_slot < pager->cold_slot_count) {
+    l2_invalidate_locked(pager, e->cold_slot);
     pager->cold_slot_used[e->cold_slot] = 0U;
   }
   memset(e, 0, sizeof(*e));
@@ -1011,6 +1148,7 @@ uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id) {
       hot_slot_clear_locked(pager, e->hot_slot);
     }
     if (e->cold_slot != UINT32_MAX && e->cold_slot < pager->cold_slot_count) {
+      l2_invalidate_locked(pager, e->cold_slot);
       pager->cold_slot_used[e->cold_slot] = 0U;
     }
     memset(e, 0, sizeof(*e));
@@ -1051,6 +1189,8 @@ void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
   out_stats->clean_evictions_skipped = mut->clean_evictions_skipped;
   out_stats->bytes_dma_read = mut->bytes_dma_read;
   out_stats->bytes_dma_written = mut->bytes_dma_written;
+  out_stats->l2_hits = mut->l2_hits;
+  out_stats->l2_cache_bytes = (uint64_t)mut->l2_slots * (uint64_t)mut->page_bytes;
   out_stats->base_gpu_va = mut->base_gpu_va;
   out_stats->gpu_va_registered = mut->gpu_va_registered;
   out_stats->fixed_buffers_registered = mut->fixed_buffers_registered;

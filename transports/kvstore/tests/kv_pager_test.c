@@ -304,8 +304,109 @@ static void test_virtual_kv_expansion_and_overlapped_topk_prefetch(void) {
   cleanup_dir(dir);
 }
 
+static void test_dram_l2_cache_hits_and_invalidation(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "l2");
+  assert(dir != NULL);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.dma_mode = MF_NVME_DMA_IMPORTED_HOST;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 32U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+  cfg.min_sparse_ctx_tokens = 8192U;
+  cfg.hot_pool_bytes = 1024ULL * 1024ULL;
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+
+  mf_kv_pager_opts_t opts;
+  mf_kv_pager_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.gpu_register = mock_gpu_register;
+  opts.override_hot_pool_bytes = 8ULL * 65536ULL; /* 8 hot slots */
+  opts.override_cold_cap_bytes = 32ULL * 1024ULL * 1024ULL;
+  opts.l2_cache_bytes = 32ULL * 65536ULL; /* 32-page DRAM L2 */
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&opts, &pager) == MF_KV_OK);
+
+  const uint64_t seq = 4242ULL;
+  for (uint32_t c = 0U; c < 64U; ++c) {
+    mf_vkv_page_id_t pid = {seq, 0U, c};
+    mf_vkv_slot_view_t slot;
+    assert(mf_kv_pager_acquire_write(pager, pid, &slot) == MF_KV_OK);
+    fill_page_pattern(slot.host_ptr, slot.byte_len, 0U, c);
+    assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+  }
+
+  /* Pass 1: pages 0..23, 4 at a time. Hot slab (8 slots) cycles so repeats come back cold. */
+  for (uint32_t pass = 0U; pass < 3U; ++pass) {
+    mf_kv_pager_stats_t before;
+    mf_kv_pager_get_stats(pager, &before);
+    for (uint32_t base = 0U; base < 24U; base += 4U) {
+      mf_vkv_page_id_t ids[4];
+      mf_vkv_slot_view_t slots[4];
+      for (uint32_t i = 0U; i < 4U; ++i) ids[i] = (mf_vkv_page_id_t){seq, 0U, base + i};
+      mf_kv_prefetch_handle_t h;
+      assert(mf_kv_pager_begin_prefetch(pager, ids, 4U, 0ULL, &h) == MF_KV_OK);
+      assert(mf_kv_pager_finish_prefetch(pager, &h, slots) == MF_KV_OK);
+      for (uint32_t i = 0U; i < 4U; ++i) {
+        verify_page_pattern(slots[i].host_ptr, slots[i].byte_len, 0U, base + i);
+      }
+      assert(mf_kv_pager_unpin_batch(pager, ids, 4U) == MF_KV_OK);
+    }
+    mf_kv_pager_stats_t after;
+    mf_kv_pager_get_stats(pager, &after);
+    if (pass == 0U) {
+      assert(after.l2_hits == before.l2_hits);
+      assert(after.bytes_dma_read > before.bytes_dma_read);
+    } else {
+      /* Working set (24 pages) fits the 32-page L2: zero NVMe reads, all L2 hits. */
+      assert(after.bytes_dma_read == before.bytes_dma_read);
+      assert(after.l2_hits >= before.l2_hits + 16ULL);
+    }
+    assert(after.l2_cache_bytes == 32ULL * 65536ULL);
+  }
+
+  /* Invalidation: rewrite page 5 with new content; after eviction writeback the L2 copy
+   * must not serve stale bytes. */
+  {
+    mf_vkv_page_id_t pid = {seq, 0U, 5U};
+    mf_vkv_slot_view_t slot;
+    assert(mf_kv_pager_acquire_write(pager, pid, &slot) == MF_KV_OK);
+    fill_page_pattern(slot.host_ptr, slot.byte_len, 99U, 5U);
+    assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+    for (uint32_t c = 32U; c < 48U; ++c) { /* push page 5 out of the 8-slot slab */
+      mf_vkv_page_id_t o = {seq, 0U, c};
+      mf_vkv_slot_view_t os;
+      mf_kv_prefetch_handle_t h;
+      assert(mf_kv_pager_begin_prefetch(pager, &o, 1U, 0ULL, &h) == MF_KV_OK);
+      assert(mf_kv_pager_finish_prefetch(pager, &h, &os) == MF_KV_OK);
+      assert(mf_kv_pager_unpin_batch(pager, &o, 1U) == MF_KV_OK);
+    }
+    mf_kv_prefetch_handle_t h;
+    mf_vkv_slot_view_t rs;
+    assert(mf_kv_pager_begin_prefetch(pager, &pid, 1U, 0ULL, &h) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &h, &rs) == MF_KV_OK);
+    verify_page_pattern(rs.host_ptr, rs.byte_len, 99U, 5U);
+    assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
+  }
+
+  assert(mf_kv_pager_free_sequence(pager, seq) == 64U);
+  mf_kv_pager_close(pager);
+  cleanup_dir(dir);
+  printf("kv_pager DRAM L2 cache: hits + invalidation PASS\n");
+}
+
 int main(void) {
   test_virtual_kv_expansion_and_overlapped_topk_prefetch();
+  test_dram_l2_cache_hits_and_invalidation();
   printf("metaflux.transport.kv-pager.unit: ALL PASSED\n");
   return 0;
 }

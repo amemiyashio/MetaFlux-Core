@@ -920,6 +920,18 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     }
     popts.override_cold_cap_bytes = cold_cap_bytes;
     popts.max_virtual_pages = 262144U;
+    /* Host-DRAM L2 page cache (default 192 MiB ~ 3,900 x 52 KiB pages > the ~2,200-page
+     * 28-layer decode working set): serves repeat cold pages by memcpy while keeping
+     * the GPU-visible slab tiny. METAFLUX_NVME_L2_MB=0 disables it. */
+    {
+        unsigned long l2_mb = 192UL;
+        const char * l2_env = getenv("METAFLUX_NVME_L2_MB");
+        if (l2_env != NULL && l2_env[0] != '\0') {
+            l2_mb = strtoul(l2_env, NULL, 10);
+            if (l2_mb > 4096UL) l2_mb = 4096UL;
+        }
+        popts.l2_cache_bytes = (uint64_t)l2_mb * 1024ULL * 1024ULL;
+    }
 
     if (mf_kv_pager_open(&popts, &g_kv_pager) != MF_KV_OK || g_kv_pager == NULL) {
         g_kv_pager = NULL;
@@ -2622,7 +2634,8 @@ static void metaflux_kvtier_shutdown(void) {
                 "MetaFlux NVMe Paged KV summary: paged_dispatches=%llu pages_packed=%llu "
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
-                "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu)\n"
+                "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu) "
+                "l2_hits=%llu\n"
                 "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
                 "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
@@ -2640,6 +2653,7 @@ static void metaflux_kvtier_shutdown(void) {
                 active_tenants,
                 (unsigned long long)g_paged_tenant_hits,
                 (unsigned long long)g_paged_tenant_evicts,
+                (unsigned long long)pst.l2_hits,
                 (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_spec_reap / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_pack / (double)g_paged_exec_dispatches,

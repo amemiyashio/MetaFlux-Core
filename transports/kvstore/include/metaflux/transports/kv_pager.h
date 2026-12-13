@@ -60,6 +60,11 @@ typedef struct mf_kv_pager_opts_s {
   uint64_t override_hot_pool_bytes; /* 0 => optimal_config.hot_pool_bytes */
   uint64_t override_cold_cap_bytes; /* 0 => derive from disk_quota_bytes */
   uint32_t max_virtual_pages;       /* 0 => default 65536 */
+  /* Host-DRAM L2 page cache between NVMe and the (GPU-visible) hot slab. Keeps the
+   * GPU-visible range small while serving repeated cold pages by memcpy instead of
+   * NVMe reads. 0 => disabled. Contents are keyed by cold slot and invalidated on
+   * every cold-slot rewrite/free. */
+  uint64_t l2_cache_bytes;
   uint8_t quick_calibrate;
   uint8_t skip_calibration;
 } mf_kv_pager_opts_t;
@@ -84,6 +89,8 @@ typedef struct mf_kv_pager_stats_s {
   uint64_t clean_evictions_skipped;
   uint64_t bytes_dma_read;
   uint64_t bytes_dma_written;
+  uint64_t l2_hits;        /* cold pages served from the DRAM L2 cache */
+  uint64_t l2_cache_bytes; /* configured L2 capacity */
   uint64_t base_gpu_va;
   uint8_t gpu_va_registered;
   uint8_t fixed_buffers_registered;
