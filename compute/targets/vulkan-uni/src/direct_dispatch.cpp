@@ -104,6 +104,10 @@ enum ShaderId : std::uint32_t {
   SH_PAD_F32_2D,
   SH_GEMM_F32_SMALL,
   SH_GEMM_F32_SMALL_T32,
+  SH_GEMM_F32_SMALL_KV,
+  SH_ROPE_GEMM_F32_SMALL_32,
+  SH_ROPE_GEMM_F32_SMALL_128,
+  SH_ROPE_GEMM_F32_SMALL_128_BM8,
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
@@ -251,6 +255,13 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_pad_f32_2d", 56U),
     make_shader_spec("ggml_gemm_f32_small", 40U),
     make_shader_spec("ggml_gemm_f32_small_t32", 40U),
+    make_shader_spec("ggml_gemm_f32_small_kv", 64U),
+    make_spec_shader("ggml_rope_gemm_f32_small_32", "ggml_rope_gemm_f32_small", 80U, 2U,
+                     {{{0U, 1U}, {1U, 4U}, {}, {}}}),
+    make_spec_shader("ggml_rope_gemm_f32_small_128", "ggml_rope_gemm_f32_small", 80U, 2U,
+                     {{{0U, 4U}, {1U, 4U}, {}, {}}}),
+    make_spec_shader("ggml_rope_gemm_f32_small_128_bm8", "ggml_rope_gemm_f32_small", 80U, 2U,
+                     {{{0U, 4U}, {1U, 2U}, {}, {}}}),
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -384,6 +395,10 @@ struct alignas(8) PcGemmF32Small {
   std::uint64_t c_addr, a_addr, b_addr;
   std::uint32_t M, N, K, pad;
 };
+struct alignas(8) PcGemmF32SmallKv {
+  std::uint64_t dst_kv_addr, a_addr, b_addr, indices_addr, dst_stride;
+  std::uint32_t M, N, K, columns, dst_rows, flags;
+};
 struct alignas(8) PcSampleFixedF32 {
   std::uint64_t out_tokens_addr, out_logprobs_addr, probs_addr, seeds_addr, positions_addr,
       probs_stride;
@@ -421,6 +436,7 @@ static_assert(sizeof(PcArgmaxF32) >= 32U);
 static_assert(sizeof(PcFillF32) >= 16U);
 static_assert(sizeof(PcPadF322D) >= 56U);
 static_assert(sizeof(PcGemmF32Small) >= 40U);
+static_assert(sizeof(PcGemmF32SmallKv) >= 64U);
 
 struct AllocRecord {
   std::uintptr_t host_begin = 0U;
@@ -1688,6 +1704,77 @@ bool dispatch_rope_kv(const mf_compute_rope_kv_request* req,
   pc.kv_fmt = kv_q4 ? 2U : (kv_q8 ? 1U : 0U);
   const bool ok = submit_shader(SH_ROPE_NEOX_KV, &pc, sizeof(pc), div_ceil(pairs, 64U),
                                 r->n_head, r->n_tokens, no_barrier, true);
+  if (!ok) {
+    g_rope_tls.saved_version = 0U;
+  }
+  return ok;
+}
+
+struct alignas(8) PcRopeGemmF32Small {
+  std::uint64_t dst_addr;
+  std::uint64_t a_addr;
+  std::uint64_t b_addr;
+  std::uint64_t table_addr;
+  std::uint64_t indices_addr;
+  std::uint64_t dst_stride;
+  std::uint32_t M, N, K, n_head, n_dims, kv_columns, kv_dst_rows, flags;
+};
+static_assert(sizeof(PcRopeGemmF32Small) == 80U, "PcRopeGemmF32Small size mismatch");
+static_assert(sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope_request) &&
+                  sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_versioned_rope) &&
+                  sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope_yarn_request) &&
+                  sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope_kv_request) &&
+                  sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope_kv_yarn_request),
+              "mf_compute_rope_gemm_f32_request size collision on MF_COMPUTE_ROPE");
+
+bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) noexcept {
+  if (!req || !req->dst || !req->b || !req->n || (req->n & 31U) != 0U) return false;
+  const mf_compute_rope_request* r = &req->rope;
+  const bool dense_f32 = (req->flags & 8U) != 0U;
+  const bool dst_q8 = (req->flags & 2U) != 0U;
+  const bool dst_q4 = (req->flags & 4U) != 0U;
+  if (dst_q8 && dst_q4) return false;
+  if (dense_f32 && (dst_q8 || dst_q4)) return false;
+  if (!r->src || !r->positions || !r->rows || !r->n_dims || !r->n_tokens || !r->head_dim ||
+      !r->n_head || r->rows != r->n_tokens * r->n_head || r->n_dims != r->head_dim ||
+      r->head_dim > 128U || (r->head_dim & 15U) != 0U || ((r->src | req->b) & 15ULL) != 0ULL ||
+      !std::isfinite(r->freq_base) || r->freq_base <= 0.0f ||
+      !std::isfinite(r->freq_scale) || !std::isfinite(r->attn_factor) ||
+      !std::isfinite(req->ext_factor) || !std::isfinite(req->corr_low) ||
+      !std::isfinite(req->corr_high)) {
+    return false;
+  }
+  if (!dense_f32) {
+    if (!req->kv_indices || !req->kv_dst_rows || !req->kv_columns ||
+        (req->kv_columns % req->n) != 0U) {
+      return false;
+    }
+    const std::uint32_t sub_per_tok = req->kv_columns / req->n;
+    if (!sub_per_tok || (r->rows % sub_per_tok) != 0U) return false;
+  }
+  bool reused = false;
+  if (!rope_prepare_table(r, req->input_version, req->ext_factor, req->corr_low, req->corr_high,
+                          &reused)) {
+    return false;
+  }
+  const bool in_place = dense_f32 && (req->dst == r->src);
+  if (in_place && (req->n != 128U || r->head_dim != 128U)) {
+    return false;
+  }
+  const bool no_barrier = reused && ((req->flags & 1U) != 0U);
+  const bool use_bn128 = in_place || ((req->n & 127U) == 0U && r->rows >= 384U);
+  const bool use_bm8 = use_bn128 && (r->rows <= 256U);
+  const ShaderId sh = use_bn128
+                          ? (use_bm8 ? SH_ROPE_GEMM_F32_SMALL_128_BM8 : SH_ROPE_GEMM_F32_SMALL_128)
+                          : SH_ROPE_GEMM_F32_SMALL_32;
+  const std::uint32_t gx = use_bn128 ? (req->n >> 7U) : (req->n >> 5U);
+  const std::uint32_t bm = use_bm8 ? 8U : 16U;
+  PcRopeGemmF32Small pc{req->dst,        r->src,          req->b,          g_rope_tls.table_va,
+                        req->kv_indices, req->kv_dst_stride, r->rows,      req->n,
+                        r->head_dim,     r->n_head,       r->n_dims,       req->kv_columns,
+                        req->kv_dst_rows, req->flags & ~1U};
+  const bool ok = submit_shader(sh, &pc, sizeof(pc), gx, div_ceil(r->rows, bm), 1U,
+                                no_barrier, true);
   if (!ok) {
     g_rope_tls.saved_version = 0U;
   }
@@ -3865,6 +3952,25 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
                        1U, no_barrier, true);
 }
 
+bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* r) noexcept {
+  if (!r || !r->dst_kv || !r->a || !r->b || !r->indices || !r->dst_stride || !r->m || !r->n ||
+      !r->k || !r->columns || !r->dst_rows || r->k > 256U || (r->k & 15U) != 0U ||
+      r->n > 256U || (r->n & 31U) != 0U || (r->columns % r->n) != 0U ||
+      ((r->a | r->b) & 15ULL) != 0ULL) {
+    return false;
+  }
+  const bool no_barrier = (r->flags & 1U) != 0U;
+  const bool dst_q8 = (r->flags & 2U) != 0U;
+  const bool dst_q4 = (r->flags & 4U) != 0U;
+  if (dst_q8 && dst_q4) {
+    return false;
+  }
+  PcGemmF32SmallKv pc{r->dst_kv, r->a, r->b, r->indices, r->dst_stride,
+                      r->m, r->n, r->k, r->columns, r->dst_rows, r->flags & ~1U};
+  return submit_shader(SH_GEMM_F32_SMALL_KV, &pc, sizeof(pc), r->n >> 5U, div_ceil(r->m, 16U),
+                       1U, no_barrier, true);
+}
+
 struct alignas(8) PcMulMatIdF16 {
   std::uint64_t dst_addr, as_addr, b_addr, ids_addr;
   std::uint64_t as_nb1, as_nb2, b_nb1, b_nb2, ids_nb1, dst_nb1, dst_nb2;
@@ -5537,6 +5643,12 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
             static_cast<const mf_compute_dense_f32_matmul_request*>(call->arguments));
         break;
       }
+      if (call->argument_size == sizeof(mf_compute_dense_f32_matmul_kv_request) &&
+          call->result_size == 0U) {
+        ok = dispatch_dense_f32_matmul_kv(
+            static_cast<const mf_compute_dense_f32_matmul_kv_request*>(call->arguments));
+        break;
+      }
       if (call->argument_size == sizeof(mf_compute_mul_mat_id_request) &&
           call->result_size == 0U) {
         ok = dispatch_mul_mat_id(
@@ -5614,6 +5726,11 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
     }
 
     case MF_COMPUTE_ROPE:
+      if (call->argument_size == sizeof(mf_compute_rope_gemm_f32_request)) {
+        ok = dispatch_rope_gemm_f32_small(
+            static_cast<const mf_compute_rope_gemm_f32_request*>(call->arguments));
+        break;
+      }
       if (call->argument_size == sizeof(mf_compute_rope_kv_yarn_request)) {
         const auto* y = static_cast<const mf_compute_rope_kv_yarn_request*>(call->arguments);
         ok = dispatch_rope_kv(&y->base, y->ext_factor, y->corr_low, y->corr_high);

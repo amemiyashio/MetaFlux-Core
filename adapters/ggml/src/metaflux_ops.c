@@ -864,6 +864,77 @@ bool mf_ops_dispatch_rope_kv(struct ggml_tensor *rope_node, struct ggml_tensor *
     }
     return mf_adapter_compute(MF_COMPUTE_ROPE, &req, sizeof(req), NULL, 0);
 }
+
+bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
+                                           struct ggml_tensor * mm_node,
+                                           struct ggml_tensor * kv_node,
+                                           uint64_t version, bool no_barrier) {
+    uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
+    float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
+    float ext_factor = 0.0f, corr_low = 0.0f, corr_high = 0.0f;
+    if (!mf_rope_shape(rope_node, &rows, &n_head, &n_dims, &n_tokens, &freq_base, &freq_scale,
+                       &attn_factor, &ext_factor, &corr_low, &corr_high) ||
+        !mf_ops_small_f32_matmul_supported(mm_node)) {
+        return false;
+    }
+    const struct ggml_tensor * x = rope_node->src[0];
+    const struct ggml_tensor * b = mm_node->src[0];
+    if (!x || !x->data || !rope_node->src[1]->data || !b || !b->data) return false;
+    const uint32_t head_dim = (uint32_t)rope_node->ne[0];
+    const uint32_t n = (uint32_t)b->ne[1];
+    const uint32_t k = (uint32_t)b->ne[0];
+    if (n_dims != head_dim || k != head_dim || head_dim > 128U || (head_dim & 15U) != 0U ||
+        (n & 31U) != 0U || (uint32_t)mm_node->src[1]->ne[1] != rows) {
+        return false;
+    }
+    mf_compute_rope_gemm_f32_request req = {0};
+    req.rope.rows = rows;
+    req.rope.n_head = n_head;
+    req.rope.head_dim = head_dim;
+    req.rope.n_dims = n_dims;
+    req.rope.n_tokens = n_tokens;
+    req.rope.positions = (const int32_t *)rope_node->src[1]->data;
+    req.rope.freq_base = freq_base;
+    req.rope.freq_scale = freq_scale;
+    req.rope.attn_factor = attn_factor;
+    req.input_version = version;
+    req.n = n;
+    req.ext_factor = ext_factor;
+    req.corr_low = corr_low;
+    req.corr_high = corr_high;
+    if (mf_gpu_compute_enabled() && !mf_tensor_address(rope_node->src[1], &req.rope.positions_va)) {
+        return false;
+    }
+    if (!mf_tensor_address(x, &req.rope.src) || !mf_tensor_address(b, &req.b)) return false;
+    if (((req.rope.src | req.b) & 15ULL) != 0ULL) return false;
+    if (kv_node != NULL) {
+        if (!mf_kv_rows_supported(kv_node) || !kv_node->data || !kv_node->src[1]->data) {
+            return false;
+        }
+        const bool dst_f16 = (kv_node->type == GGML_TYPE_F16);
+        const bool dst_q8 = (kv_node->type == GGML_TYPE_Q8_0);
+        const bool dst_q4 = (kv_node->type == GGML_TYPE_Q4_0);
+        if (!dst_f16 && !dst_q8 && !dst_q4) return false;
+        const uint32_t cols = (uint32_t)kv_node->ne[0];
+        if ((cols % n) != 0U || (cols / n) == 0U ||
+            (uint64_t)kv_node->src[0]->ne[1] * (uint64_t)(cols / n) != (uint64_t)rows) {
+            return false;
+        }
+        if (!mf_tensor_address(kv_node, &req.dst) ||
+            !mf_tensor_address(kv_node->src[1], &req.kv_indices)) {
+            return false;
+        }
+        req.kv_dst_stride = (uint64_t)kv_node->nb[1];
+        req.kv_columns = cols;
+        req.kv_dst_rows = (uint32_t)kv_node->ne[1];
+        req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
+                    (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U);
+    } else {
+        if (!mm_node->data || !mf_tensor_address(mm_node, &req.dst)) return false;
+        req.flags = (no_barrier ? 1U : 0U) | 8U; /* DENSE_F32 */
+    }
+    return mf_adapter_compute(MF_COMPUTE_ROPE, &req, sizeof(req), NULL, 0);
+}
 bool mf_meta_op(const struct ggml_tensor * node) {
     switch (node->op) {
         case GGML_OP_RESHAPE:
@@ -1033,6 +1104,52 @@ bool mf_ops_small_f32_matmul_supported(const struct ggml_tensor * node) {
 bool mf_ops_dispatch_small_f32_matmul_f16(struct ggml_tensor * node, uint64_t dst_f16_va,
                                           bool no_barrier) {
     return (dst_f16_va != 0ULL) && mf_small_f32_matmul_dispatch_ex(node, dst_f16_va, no_barrier);
+}
+
+bool mf_ops_dispatch_small_f32_matmul_kv(struct ggml_tensor * mm_node,
+                                         struct ggml_tensor * kv_node,
+                                         bool no_barrier) {
+    if (!mf_small_f32_matmul_supported(mm_node) || !mf_kv_rows_supported(kv_node) ||
+        !mm_node->src[0]->data || !mm_node->src[1]->data ||
+        !kv_node->data || !kv_node->src[1]->data) {
+        return false;
+    }
+    const bool dst_f16 = (kv_node->type == GGML_TYPE_F16);
+    const bool dst_q8 = (kv_node->type == GGML_TYPE_Q8_0);
+    const bool dst_q4 = (kv_node->type == GGML_TYPE_Q4_0);
+    if (!dst_f16 && !dst_q8 && !dst_q4) {
+        return false;
+    }
+    const struct ggml_tensor * b = mm_node->src[0];
+    const struct ggml_tensor * a = mm_node->src[1];
+    const uint32_t m = (uint32_t)a->ne[1];
+    const uint32_t n = (uint32_t)b->ne[1];
+    const uint32_t k = (uint32_t)b->ne[0];
+    const uint32_t cols = (uint32_t)kv_node->ne[0];
+    if ((n & 31U) != 0U || (k & 15U) != 0U || (cols % n) != 0U) {
+        return false;
+    }
+    const uint32_t sub_per_tok = cols / n;
+    if (sub_per_tok == 0U || (uint64_t)kv_node->src[0]->ne[1] * (uint64_t)sub_per_tok != (uint64_t)m) {
+        return false;
+    }
+    mf_compute_dense_f32_matmul_kv_request req = {0};
+    req.m = m;
+    req.n = n;
+    req.k = k;
+    req.columns = cols;
+    req.dst_rows = (uint32_t)kv_node->ne[1];
+    req.dst_stride = (uint64_t)kv_node->nb[1];
+    req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
+                (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U);
+    if (!mf_tensor_address(kv_node, &req.dst_kv) || !mf_tensor_address(a, &req.a) ||
+        !mf_tensor_address(b, &req.b) || !mf_tensor_address(kv_node->src[1], &req.indices)) {
+        return false;
+    }
+    if (((req.a | req.b) & 15ULL) != 0ULL) {
+        return false;
+    }
+    return mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
 }
 
 #ifdef METAFLUX_GGML_BACKEND_VULKAN

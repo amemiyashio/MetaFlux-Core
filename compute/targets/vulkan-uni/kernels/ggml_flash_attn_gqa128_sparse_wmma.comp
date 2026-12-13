@@ -87,7 +87,8 @@ shared float smemS[4u * 256u];           // 4,096 B (4 waves x 16x16 F32 scratch
 shared uvec4 smemP[4u * 16u * P_STRIDE]; // 2,048 B (4 waves x 16x16 F16 P)
 shared float smemRowScale[4u * 16u];     // 256 B
 shared vec2 smemML[4u * 16u];            // 512 B (epilogue 4-wave (m, l) combine)
-// Total LDS = 28,672 B (28.0 KiB -> fits 2 WGs/CU on RDNA3 64 KiB LDS)
+shared uint16_t smemMask[64u];           // 128 B (per-page mask shared across all GQA heads)
+// Total LDS = 28,800 B (28.1 KiB -> fits 2 WGs/CU on RDNA3 64 KiB LDS)
 
 const float kLog2E = 1.4426950408889634;
 const float kSkipScaleThreshLog2 = 6.0;
@@ -322,7 +323,10 @@ void main() {
     }
     const uint page_len = min(64u, kv_end - page_kv);
 
-    // Stage 1: Coalesced load of up to 64 tokens of K into smemKV[0..63]
+    // Stage 1: Coalesced load of up to 64 tokens of K into smemKV[0..63] (+ shared page mask once)
+    if (has_mask && tid < 64u) {
+      smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
+    }
     if (!k_quant) {
       for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
         const uint j = idx >> 4u;
@@ -377,6 +381,15 @@ void main() {
     const bool sg_has_toks = (sg_kv_row < page_len);
     bool sg_active = false;
     if (sg_has_toks) {
+      const uint sg_len = min(16u, page_len - sg_kv_row);
+      uint my_mb = 0u;
+      if (has_mask && lane < 16u) {
+        my_mb = (lane < sg_len) ? uint(smemMask[sg_kv_row + lane]) : 0xFC00u;
+      }
+      const bool sg_any_unmasked = !has_mask || subgroupAny(lane < sg_len && my_mb != 0xFC00u);
+      const bool sg_all_zero_mask =
+          !has_mask || (sg_len == 16u && subgroupAll(lane >= 16u || my_mb == 0u));
+      if (sg_any_unmasked) {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
           coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
@@ -391,47 +404,23 @@ void main() {
       coopMatStore(s, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
       subgroupBarrier();
 
-      const uint sg_len = min(16u, page_len - sg_kv_row);
       const uint s_row_off = sg_s_base + row_local * 16u + c_base;
       float vals[8];
       float local_max = -3.402823466e+38;
       if (row_local < group) {
-        if (!has_mask && c_base + 8u <= sg_len) {
+        if (sg_all_zero_mask && c_base + 8u <= sg_len) {
           for (uint c = 0u; c < 8u; ++c) {
             const float v = smemS[s_row_off + c] * pc.scale;
             vals[c] = v;
             local_max = max(local_max, v);
-          }
-        } else if (has_mask && c_base + 8u <= sg_len) {
-          U16Vec4In M4 = U16Vec4In(mask_addr + uint64_t(page_kv + sg_kv_row + c_base) * 2ul);
-          const u16vec4 m0 = M4.data[0];
-          const u16vec4 m1 = M4.data[1];
-          const uint mb[8] = uint[8](uint(m0.x), uint(m0.y), uint(m0.z), uint(m0.w),
-                                     uint(m1.x), uint(m1.y), uint(m1.z), uint(m1.w));
-          if ((mb[0] | mb[1] | mb[2] | mb[3] | mb[4] | mb[5] | mb[6] | mb[7]) == 0u) {
-            for (uint c = 0u; c < 8u; ++c) {
-              const float v = smemS[s_row_off + c] * pc.scale;
-              vals[c] = v;
-              local_max = max(local_max, v);
-            }
-          } else {
-            for (uint c = 0u; c < 8u; ++c) {
-              const uint mbits = mb[c];
-              const float v = (mbits != 0xFC00u)
-                                  ? (smemS[s_row_off + c] * pc.scale + unpackHalf2x16(mbits).x)
-                                  : -3.402823466e+38;
-              vals[c] = v;
-              local_max = max(local_max, v);
-            }
           }
         } else {
           for (uint c = 0u; c < 8u; ++c) {
             const uint col = c_base + c;
             float v = -3.402823466e+38;
             if (col < sg_len) {
-              const uint k_idx = page_kv + sg_kv_row + col;
               if (has_mask) {
-                const uint mbits = uint(U16In(mask_addr).data[k_idx]);
+                const uint mbits = uint(smemMask[sg_kv_row + col]);
                 if (mbits != 0xFC00u) {
                   v = smemS[s_row_off + c] * pc.scale + unpackHalf2x16(mbits).x;
                 }
@@ -500,6 +489,7 @@ void main() {
         m_max = new_max;
         l_sum = fma(l_sum, rescale, tile_sum);
       }
+      }
     }
     barrier();
 
@@ -567,7 +557,9 @@ void main() {
       coopMatLoad(vm, smemKV, vb_row + 14u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       o7 = coopMatMulAdd(pm, vm, o7);
     }
-    barrier();
+    if (p + 1u < my_p_end) {
+      barrier();
+    }
   }
 
   // Epilogue: combine all 4 waves' (m, l, O) in smemML + smemS (8 passes x 16 dims = 128 dims)

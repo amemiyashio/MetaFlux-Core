@@ -95,87 +95,86 @@ shared uint smemTileAny[4u];               //     16 B (fast sparse-tile skip!)
 
 const float kLog2E = 1.4426950408889634;
 
+uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
+  const f16vec2 v = f16vec2(float16_t(bitfieldExtract(int(w), 0, 8)),
+                            float16_t(bitfieldExtract(int(w), 8, 8))) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
+uint unpack_q4_pair_f16(uint p, f16vec2 d2) {
+  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1032.0hf)) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
 void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
   const uint dst_base = smem_row_off + blk * 4u;
   if (!is_q4) {
     const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
     U16Vec4In Q4 = U16Vec4In(b + 2ul);
     for (uint g = 0u; g < 4u; ++g) {
       const u16vec4 qv = Q4.data[g];
-      const int w0 = int(uint(qv.x));
-      const int w1 = int(uint(qv.y));
-      const int w2 = int(uint(qv.z));
-      const int w3 = int(uint(qv.w));
       smemKV[dst_base + g] = uvec4(
-          packHalf2x16(vec2(d * float(bitfieldExtract(w0, 0, 8)),
-                            d * float(bitfieldExtract(w0, 8, 8)))),
-          packHalf2x16(vec2(d * float(bitfieldExtract(w1, 0, 8)),
-                            d * float(bitfieldExtract(w1, 8, 8)))),
-          packHalf2x16(vec2(d * float(bitfieldExtract(w2, 0, 8)),
-                            d * float(bitfieldExtract(w2, 8, 8)))),
-          packHalf2x16(vec2(d * float(bitfieldExtract(w3, 0, 8)),
-                            d * float(bitfieldExtract(w3, 8, 8)))));
+          unpack_q8_pair_f16(uint(qv.x), d2),
+          unpack_q8_pair_f16(uint(qv.y), d2),
+          unpack_q8_pair_f16(uint(qv.z), d2),
+          unpack_q8_pair_f16(uint(qv.w), d2));
     }
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
     U16Vec4In Q4 = U16Vec4In(b + 2ul);
-    for (uint g = 0u; g < 2u; ++g) {
-      const u16vec4 qv = Q4.data[g];
-      const uint w0 = uint(qv.x);
-      const uint w1 = uint(qv.y);
-      const uint w2 = uint(qv.z);
-      const uint w3 = uint(qv.w);
-      smemKV[dst_base + g] = uvec4(
-          packHalf2x16(vec2(d * float(int(w0 & 15u) - 8),
-                            d * float(int((w0 >> 8u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int(w1 & 15u) - 8),
-                            d * float(int((w1 >> 8u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int(w2 & 15u) - 8),
-                            d * float(int((w2 >> 8u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int(w3 & 15u) - 8),
-                            d * float(int((w3 >> 8u) & 15u) - 8))));
-      smemKV[dst_base + 2u + g] = uvec4(
-          packHalf2x16(vec2(d * float(int((w0 >> 4u) & 15u) - 8),
-                            d * float(int((w0 >> 12u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int((w1 >> 4u) & 15u) - 8),
-                            d * float(int((w1 >> 12u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int((w2 >> 4u) & 15u) - 8),
-                            d * float(int((w2 >> 12u) & 15u) - 8))),
-          packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
-                            d * float(int((w3 >> 12u) & 15u) - 8))));
-    }
+    const u16vec4 v0 = Q4.data[0];
+    const u16vec4 v1 = Q4.data[1];
+    const uint w00 = uint(v0.x), w01 = uint(v0.y), w02 = uint(v0.z), w03 = uint(v0.w);
+    const uint w10 = uint(v1.x), w11 = uint(v1.y), w12 = uint(v1.z), w13 = uint(v1.w);
+    smemKV[dst_base + 0u] = uvec4(
+        unpack_q4_pair_f16((w00 & 0x0000000Fu) | ((w00 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w01 & 0x0000000Fu) | ((w01 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w02 & 0x0000000Fu) | ((w02 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w03 & 0x0000000Fu) | ((w03 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+    smemKV[dst_base + 1u] = uvec4(
+        unpack_q4_pair_f16((w10 & 0x0000000Fu) | ((w10 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w11 & 0x0000000Fu) | ((w11 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w12 & 0x0000000Fu) | ((w12 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w13 & 0x0000000Fu) | ((w13 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+    smemKV[dst_base + 2u] = uvec4(
+        unpack_q4_pair_f16(((w00 >> 4u) & 0x0000000Fu) | ((w00 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w01 >> 4u) & 0x0000000Fu) | ((w01 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w02 >> 4u) & 0x0000000Fu) | ((w02 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w03 >> 4u) & 0x0000000Fu) | ((w03 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+    smemKV[dst_base + 3u] = uvec4(
+        unpack_q4_pair_f16(((w10 >> 4u) & 0x0000000Fu) | ((w10 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w11 >> 4u) & 0x0000000Fu) | ((w11 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w12 >> 4u) & 0x0000000Fu) | ((w12 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
   }
 }
 
 void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, uint dst_base) {
-  const float d = unpackHalf2x16(uint(d_bits)).x;
-  const u16vec4 qvs[2] = u16vec4[2](qv0, qv1);
-  for (uint g = 0u; g < 2u; ++g) {
-    const uint w0 = uint(qvs[g].x);
-    const uint w1 = uint(qvs[g].y);
-    const uint w2 = uint(qvs[g].z);
-    const uint w3 = uint(qvs[g].w);
-    smemKV[dst_base + g] = uvec4(
-        packHalf2x16(vec2(d * float(int(w0 & 15u) - 8),
-                          d * float(int((w0 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int(w1 & 15u) - 8),
-                          d * float(int((w1 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int(w2 & 15u) - 8),
-                          d * float(int((w2 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int(w3 & 15u) - 8),
-                          d * float(int((w3 >> 8u) & 15u) - 8))));
-    smemKV[dst_base + 2u + g] = uvec4(
-        packHalf2x16(vec2(d * float(int((w0 >> 4u) & 15u) - 8),
-                          d * float(int((w0 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w1 >> 4u) & 15u) - 8),
-                          d * float(int((w1 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w2 >> 4u) & 15u) - 8),
-                          d * float(int((w2 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
-                          d * float(int((w3 >> 12u) & 15u) - 8))));
-  }
+  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+  const uint w00 = uint(qv0.x), w01 = uint(qv0.y), w02 = uint(qv0.z), w03 = uint(qv0.w);
+  const uint w10 = uint(qv1.x), w11 = uint(qv1.y), w12 = uint(qv1.z), w13 = uint(qv1.w);
+  smemKV[dst_base + 0u] = uvec4(
+      unpack_q4_pair_f16((w00 & 0x0000000Fu) | ((w00 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w01 & 0x0000000Fu) | ((w01 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w02 & 0x0000000Fu) | ((w02 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w03 & 0x0000000Fu) | ((w03 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+  smemKV[dst_base + 1u] = uvec4(
+      unpack_q4_pair_f16((w10 & 0x0000000Fu) | ((w10 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w11 & 0x0000000Fu) | ((w11 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w12 & 0x0000000Fu) | ((w12 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w13 & 0x0000000Fu) | ((w13 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+  smemKV[dst_base + 2u] = uvec4(
+      unpack_q4_pair_f16(((w00 >> 4u) & 0x0000000Fu) | ((w00 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w01 >> 4u) & 0x0000000Fu) | ((w01 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w02 >> 4u) & 0x0000000Fu) | ((w02 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w03 >> 4u) & 0x0000000Fu) | ((w03 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+  smemKV[dst_base + 3u] = uvec4(
+      unpack_q4_pair_f16(((w10 >> 4u) & 0x0000000Fu) | ((w10 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w11 >> 4u) & 0x0000000Fu) | ((w11 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w12 >> 4u) & 0x0000000Fu) | ((w12 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
 }
 
 void rescale_pair(

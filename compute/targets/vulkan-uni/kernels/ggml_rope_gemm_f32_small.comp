@@ -1,0 +1,288 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused NeoX RoPE + Small Dense F32 Hadamard Matmul (+ Optional Direct KV Scatter-Quantize):
+//   1. Loads a 16 x K (K <= 128, K % 16 == 0, n_dims == K) tile of pre-RoPE A[M, K] ONCE into
+//      lds_a[16][132] while applying NeoX RoPE using precomputed (cos, sin) vec2 table[tok, d]
+//      (supporting standard RoPE & YaRN automatically with zero trig in the kernel!).
+//   2. Multiplies rotated A by B^T[N, K] in 16 x (32 * SPEC_CPL) tiles (SPEC_CPL=1 -> 16x32 for
+//      K-branch & small M; SPEC_CPL=4 -> 16x128 for Q-branch M >= 384 reading A & table 1x!).
+//   3. Epilogue:
+//      - flags & 8 (DENSE_F32): coalesced F32 write to dst[M, N] (fuses Q_rope -> Q_had).
+//      - else (KV_SCATTER): in-register Wave32 Q8_0 / Q4_0 / F16 quantization + direct scatter
+//        into dst_kv[indices[tok]] (fuses K_rope -> K_had -> K_set_rows: 6 GGML ops into 1!).
+//   Grid: (N / (32 * SPEC_CPL), ceil(M / 16), 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_CPL = 1u; // 1 (BN=32) or 4 (BN=128)
+layout(constant_id = 1) const uint SPEC_RPW = 4u; // 2 (BM=8 decode) or 4 (BM=16 prefill)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2In {
+  vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
+  int64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
+  uint16_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t a_addr;
+  uint64_t b_addr;
+  uint64_t table_addr;
+  uint64_t indices_addr;
+  uint64_t dst_stride;
+  uint M;
+  uint N;
+  uint K;
+  uint n_head;
+  uint n_dims;
+  uint kv_columns;
+  uint kv_dst_rows;
+  uint flags;
+} pc;
+
+const uint BM = 4u * SPEC_RPW; // 8 or 16
+const uint LDS_A_STRIDE = 132u; // max K=128 + 4 pad
+const uint BN = 32u * SPEC_CPL;
+const uint LDS_B_STRIDE = BN + 4u; // 36 (2,304 B) or 132 (8,448 B)
+shared float lds_a[BM * LDS_A_STRIDE];
+shared float lds_b[16u * LDS_B_STRIDE];
+
+void emit_row_kv(uint gr, float v, uint col_base, uint sub_per_tok, uint lane,
+                 bool idx_i32, bool dst_q8, bool dst_q4) {
+  if (gr >= pc.M) {
+    return;
+  }
+  const uint tok = gr / sub_per_tok;
+  const uint sub = gr - tok * sub_per_tok;
+  const int64_t target =
+      idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok]) : I64In(pc.indices_addr).data[tok];
+  if (target < 0l || uint64_t(target) >= uint64_t(pc.kv_dst_rows)) {
+    return;
+  }
+  const uint64_t drow_addr = pc.dst_addr + uint64_t(target) * pc.dst_stride;
+  const uint col_global = sub * pc.N + col_base;
+  if (dst_q8) {
+    const uint blk = col_global >> 5u;
+    const float d = subgroupMax(abs(v)) / 127.0;
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
+    const uint qb_hi = subgroupShuffleXor(qb, 1u);
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
+    if (lane == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    if ((lane & 1u) == 0u) {
+      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+    }
+  } else if (dst_q4) {
+    const uint blk = col_global >> 5u;
+    const float av = abs(v);
+    const float amax = subgroupMax(av);
+    const uvec4 mask = subgroupBallot(av == amax);
+    const uint w = subgroupBallotFindLSB(mask);
+    const float mv = subgroupShuffle(v, w);
+    const float d = mv * (-0.125);
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const uint xi = uint(clamp(int(v * id + 8.5), 0, 15));
+    const uint hi = subgroupShuffle(xi, lane + 16u);
+    const uint pb = xi | (hi << 4u);
+    const uint pb_hi = subgroupShuffleXor(pb, 1u);
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
+    if (lane == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    if ((lane & 1u) == 0u && lane < 16u) {
+      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
+    }
+  } else {
+    F16Out(drow_addr).data[col_global + lane] = float16_t(v);
+  }
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint wave = gl_SubgroupID;           // 0..3 -> 4 rows per wave
+  const uint lane = gl_SubgroupInvocationID; // 0..31 -> 32 cols per block
+  const uint row_base = gl_WorkGroupID.y * BM;
+  const uint col_base = gl_WorkGroupID.x * BN;
+  if (row_base >= pc.M || col_base >= pc.N) {
+    return;
+  }
+
+  // Phase 1: Load BM x K pre-RoPE A into lds_a ONCE with fused NeoX RoPE (n_dims == K).
+  const uint pairs = pc.K >> 1u;
+  Vec2In Tbl = Vec2In(pc.table_addr);
+  if (pairs == 64u) {
+    const uint d = lid & 63u;
+    const uint r0 = lid >> 6u; // 0 or 1
+    uint cached_tok = 0xFFFFFFFFu;
+    vec2 cs = vec2(1.0, 0.0);
+    for (uint s = 0u; s < (BM >> 1u); ++s) {
+      const uint r = r0 + s * 2u;
+      const uint gr = row_base + r;
+      if (gr < pc.M) {
+        const uint tok = gr / pc.n_head;
+        if (tok != cached_tok) {
+          cs = Tbl.data[tok * 64u + d];
+          cached_tok = tok;
+        }
+        F32In arow = F32In(pc.a_addr + uint64_t(gr) * 512ul);
+        const float x0 = arow.data[d];
+        const float x1 = arow.data[d + 64u];
+        const uint lrow = r * LDS_A_STRIDE;
+        lds_a[lrow + d] = x0 * cs.x - x1 * cs.y;
+        lds_a[lrow + d + 64u] = x0 * cs.y + x1 * cs.x;
+      }
+    }
+  } else {
+    const uint total_pairs = BM * pairs;
+    for (uint p = lid; p < total_pairs; p += 128u) {
+      const uint r = p / pairs;
+      const uint d = p - r * pairs;
+      const uint gr = row_base + r;
+      if (gr < pc.M) {
+        const uint tok = gr / pc.n_head;
+        const vec2 cs = Tbl.data[tok * pairs + d];
+        F32In arow = F32In(pc.a_addr + uint64_t(gr) * uint64_t(pc.K) * 4ul);
+        const float x0 = arow.data[d];
+        const float x1 = arow.data[d + pairs];
+        const uint lrow = r * LDS_A_STRIDE;
+        lds_a[lrow + d] = x0 * cs.x - x1 * cs.y;
+        lds_a[lrow + d + pairs] = x0 * cs.y + x1 * cs.x;
+      }
+    }
+  }
+
+  // Prefetch first BK=16 slab of B while lds_a writes finish before barrier().
+  const uint k4_stride = pc.K >> 2u;
+  const uint b_c = lid >> 2u; // 0..31
+  const uint b_k4 = lid & 3u; // 0..3
+  const uint bk = b_k4 * 4u;
+  Vec4In B4 = Vec4In(pc.b_addr);
+
+  vec4 vb[SPEC_CPL];
+  for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+    const uint col = col_base + ci * 32u + b_c;
+    vb[ci] = (col < pc.N) ? B4.data[col * k4_stride + b_k4] : vec4(0.0);
+  }
+
+  float acc0[SPEC_CPL];
+  float acc1[SPEC_CPL];
+  float acc2[SPEC_CPL];
+  float acc3[SPEC_CPL];
+  for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+    acc0[ci] = 0.0;
+    acc1[ci] = 0.0;
+    acc2[ci] = 0.0;
+    acc3[ci] = 0.0;
+  }
+
+  const uint wr0 = (wave * SPEC_RPW + 0u) * LDS_A_STRIDE;
+  const uint wr1 = (wave * SPEC_RPW + 1u) * LDS_A_STRIDE;
+  const uint wr2 = (wave * SPEC_RPW + 2u) * LDS_A_STRIDE;
+  const uint wr3 = (wave * SPEC_RPW + 3u) * LDS_A_STRIDE;
+
+  // Phase 2: Stream B in BK=16 tiles; A stays 100% resident in lds_a (zero A global loads!).
+  for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+    for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+      const uint bc = ci * 32u + b_c;
+      lds_b[(bk + 0u) * LDS_B_STRIDE + bc] = vb[ci].x;
+      lds_b[(bk + 1u) * LDS_B_STRIDE + bc] = vb[ci].y;
+      lds_b[(bk + 2u) * LDS_B_STRIDE + bc] = vb[ci].z;
+      lds_b[(bk + 3u) * LDS_B_STRIDE + bc] = vb[ci].w;
+    }
+    barrier();
+
+    const uint nk0 = k0 + 16u;
+    if (nk0 < pc.K) {
+      const uint nk4 = nk0 >> 2u;
+      for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+        const uint col = col_base + ci * 32u + b_c;
+        if (col < pc.N) {
+          vb[ci] = B4.data[col * k4_stride + nk4 + b_k4];
+        }
+      }
+    }
+
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      const float a0 = lds_a[wr0 + k0 + kk];
+      const float a1 = lds_a[wr1 + k0 + kk];
+      const float a2 = (SPEC_RPW == 4u) ? lds_a[wr2 + k0 + kk] : 0.0;
+      const float a3 = (SPEC_RPW == 4u) ? lds_a[wr3 + k0 + kk] : 0.0;
+      const uint brow = kk * LDS_B_STRIDE + lane;
+      for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+        const float bv = lds_b[brow + ci * 32u];
+        acc0[ci] = fma(a0, bv, acc0[ci]);
+        acc1[ci] = fma(a1, bv, acc1[ci]);
+        if (SPEC_RPW == 4u) {
+          acc2[ci] = fma(a2, bv, acc2[ci]);
+          acc3[ci] = fma(a3, bv, acc3[ci]);
+        }
+      }
+    }
+    if (nk0 < pc.K) {
+      barrier();
+    }
+  }
+
+  // Phase 3: Epilogue (Dense F32 for Q_rope+Q_had OR direct Wave32 KV scatter for K_rope+K_had+KV).
+  const bool dense_f32 = (pc.flags & 8u) != 0u;
+  const uint gr_base = row_base + wave * SPEC_RPW;
+  if (dense_f32) {
+    const uint64_t row_bytes = uint64_t(pc.N) * 4ul;
+    for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+      const uint col = col_base + ci * 32u + lane;
+      if (col < pc.N) {
+        if (gr_base + 0u < pc.M) F32Out(pc.dst_addr + uint64_t(gr_base + 0u) * row_bytes).data[col] = acc0[ci];
+        if (gr_base + 1u < pc.M) F32Out(pc.dst_addr + uint64_t(gr_base + 1u) * row_bytes).data[col] = acc1[ci];
+        if (SPEC_RPW == 4u) {
+          if (gr_base + 2u < pc.M) F32Out(pc.dst_addr + uint64_t(gr_base + 2u) * row_bytes).data[col] = acc2[ci];
+          if (gr_base + 3u < pc.M) F32Out(pc.dst_addr + uint64_t(gr_base + 3u) * row_bytes).data[col] = acc3[ci];
+        }
+      }
+    }
+  } else {
+    const bool dst_q8 = (pc.flags & 2u) != 0u;
+    const bool dst_q4 = (pc.flags & 4u) != 0u;
+    const bool idx_i32 = (pc.flags & 16u) != 0u;
+    const uint sub_per_tok = pc.kv_columns / pc.N;
+    for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+      const uint cb = col_base + ci * 32u;
+      if (cb < pc.N) {
+        emit_row_kv(gr_base + 0u, acc0[ci], cb, sub_per_tok, lane, idx_i32, dst_q8, dst_q4);
+        emit_row_kv(gr_base + 1u, acc1[ci], cb, sub_per_tok, lane, idx_i32, dst_q8, dst_q4);
+        if (SPEC_RPW == 4u) {
+          emit_row_kv(gr_base + 2u, acc2[ci], cb, sub_per_tok, lane, idx_i32, dst_q8, dst_q4);
+          emit_row_kv(gr_base + 3u, acc3[ci], cb, sub_per_tok, lane, idx_i32, dst_q8, dst_q4);
+        }
+      }
+    }
+  }
+}

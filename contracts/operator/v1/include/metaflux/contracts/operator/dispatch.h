@@ -137,6 +137,24 @@ typedef struct mf_compute_rope_kv_yarn_request {
   float corr_high;
   float pad;
 } mf_compute_rope_kv_yarn_request;
+/* Fused NeoX RoPE + small dense F32 Hadamard matmul (+ optional direct KV scatter-quantize).
+ * flags: bit0=NO_BARRIER, bit1=Q8_0, bit2=Q4_0, bit3=DENSE_F32, bit4=I32_INDICES. */
+typedef struct mf_compute_rope_gemm_f32_request {
+  mf_compute_rope_request rope;
+  uint64_t input_version;
+  uint64_t b;
+  uint64_t dst;
+  uint64_t kv_indices;
+  uint64_t kv_dst_stride;
+  uint32_t n;
+  uint32_t kv_columns;
+  uint32_t kv_dst_rows;
+  uint32_t flags;
+  float ext_factor;
+  float corr_low;
+  float corr_high;
+  uint32_t pad;
+} mf_compute_rope_gemm_f32_request;
 typedef struct mf_compute_attention_request {
   uint64_t out, q, k, v, mask;
   uint32_t dv, n_kv, n_head, n_head_kv, n_q;
@@ -182,6 +200,12 @@ typedef struct mf_compute_dense_f32_matmul_request {
   uint64_t c, a, b;
   uint32_t m, n, k, pad;
 } mf_compute_dense_f32_matmul_request;
+/* Fused small dense F32 matmul (e.g. KV Hadamard) + direct KV scatter-quantize (F16/Q8_0/Q4_0).
+ * flags: bit0=NO_BARRIER, bit1=Q8_0, bit2=Q4_0, bit4=I32_INDICES (else I64). */
+typedef struct mf_compute_dense_f32_matmul_kv_request {
+  uint64_t dst_kv, a, b, indices, dst_stride;
+  uint32_t m, n, k, columns, dst_rows, flags, pad;
+} mf_compute_dense_f32_matmul_kv_request;
 /* Row-wise F32 argmax: dst[row] = argmax_{0<=c<cols} src[row, c] (I32 output). */
 typedef struct mf_compute_argmax_request {
   uint64_t dst, src;

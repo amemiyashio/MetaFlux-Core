@@ -806,3 +806,203 @@ bool metaflux_can_fuse_small_f32_matmul_f16(const struct ggml_cgraph * cgraph, i
     }
     return false;
 }
+
+bool metaflux_can_fuse_small_f32_matmul_kv(const struct ggml_cgraph * cgraph, int index,
+                                           int n_nodes, int last_exec, const mf_use_table_t * uses,
+                                           struct ggml_tensor ** out_kv, int * out_kv_idx,
+                                           bool * out_immediate) {
+    if (!uses || !uses->valid || index + 1 >= n_nodes) return false;
+    struct ggml_tensor * mm = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    if (!mm || ggml_is_empty(mm) || !mf_ops_small_f32_matmul_supported(mm) ||
+        !mm->data || !mm->src[0]->data || !mm->src[1]->data) {
+        return false;
+    }
+    const int64_t n = mm->src[0]->ne[1];
+    const int64_t k = mm->src[0]->ne[0];
+    const int64_t m = mm->src[1]->ne[1];
+    if ((n & 31) != 0 || (k & 15) != 0) {
+        return false;
+    }
+    if ((((uintptr_t)mm->src[0]->data | (uintptr_t)mm->src[1]->data) & 15U) != 0U) {
+        return false;
+    }
+    const size_t mm_bytes = ggml_nbytes(mm);
+    struct ggml_tensor * chain[4];
+    int chain_len = 1;
+    chain[0] = mm;
+    bool all_meta_between = true;
+    struct ggml_tensor * kv = NULL;
+    int kv_idx = -1;
+
+    /* Scan forward up to 24 nodes: K_had -> reshape -> view -> SET_ROWS is immediate (+3),
+     * while V_had -> reshape -> (K_proj, K_bias, K_rope, K_had, K_set_rows) -> view -> SET_ROWS
+     * is ~12 nodes ahead with completely disjoint K-branch ops in between. */
+    const int max_scan = (index + 24 < n_nodes) ? (index + 24) : n_nodes;
+    for (int scan_idx = index + 1; scan_idx < max_scan; ++scan_idx) {
+        struct ggml_tensor * nxt = ggml_graph_node((struct ggml_cgraph *) cgraph, scan_idx);
+        if (!nxt || ggml_is_empty(nxt)) continue;
+        struct ggml_tensor * cur = chain[chain_len - 1];
+        if (nxt->op == GGML_OP_SET_ROWS && nxt->src[0] == cur) {
+            kv = nxt;
+            kv_idx = scan_idx;
+            break;
+        }
+        if ((nxt->op == GGML_OP_RESHAPE || nxt->op == GGML_OP_VIEW) && nxt->src[0] == cur) {
+            if (chain_len >= 4 || nxt->data != cur->data || nxt->type != GGML_TYPE_F32 ||
+                ggml_nbytes(nxt) != mm_bytes ||
+                (size_t)nxt->nb[0] != sizeof(float) ||
+                (size_t)nxt->nb[1] != (size_t)nxt->ne[0] * sizeof(float) ||
+                (nxt->ne[2] > 1 && (size_t)nxt->nb[2] != (size_t)nxt->ne[1] * (size_t)nxt->nb[1]) ||
+                (nxt->ne[3] > 1 && (size_t)nxt->nb[3] != (size_t)nxt->ne[2] * (size_t)nxt->nb[2])) {
+                return false;
+            }
+            chain[chain_len++] = nxt;
+            continue;
+        }
+        if (!mf_meta_op(nxt)) {
+            all_meta_between = false;
+        }
+    }
+    if (!kv || kv_idx < 0) return false;
+    if (!all_meta_between && kv_idx >= last_exec) return false;
+    if (kv->type != GGML_TYPE_F16 && kv->type != GGML_TYPE_Q8_0 && kv->type != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    if (!kv->data || !kv->src[1] || !kv->src[1]->data) return false;
+    const int64_t cols = kv->ne[0];
+    if (cols <= 0 || (cols % n) != 0 || kv->src[0]->ne[0] != cols) return false;
+    const int64_t sub_per_tok = cols / n;
+    if (kv->src[0]->ne[1] * sub_per_tok != m) return false;
+
+    /* Verify that EVERY tensor in chain[0..chain_len-1] is referenced ONLY by later members
+     * of chain[] and kv (accounts for ggml_view_2d pointing view_src at root mm!). */
+    for (int r = 0; r < chain_len; ++r) {
+        uint32_t expected = metaflux_expected_ref_uses(kv, chain[r]);
+        for (int q = r + 1; q < chain_len; ++q) {
+            expected += metaflux_expected_ref_uses(chain[q], chain[r]);
+        }
+        if (mf_use_table_count(uses, chain[r]) != expected) {
+            return false;
+        }
+    }
+
+    const size_t kv_bytes = ggml_nbytes(kv);
+    const size_t idx_bytes = ggml_nbytes(kv->src[1]);
+    if (!metaflux_ranges_disjoint(kv->data, kv_bytes, mm->src[0]->data, ggml_nbytes(mm->src[0])) ||
+        !metaflux_ranges_disjoint(kv->data, kv_bytes, mm->src[1]->data, ggml_nbytes(mm->src[1]))) {
+        return false;
+    }
+
+    /* If non-meta ops sit between mm and kv (e.g. K branch between V_had and V_set_rows),
+     * verify kv->src[1] (indices) is already ready and no intervening op reads/writes kv->data
+     * or writes kv->src[1]->data. */
+    if (!all_meta_between) {
+        if (kv->src[1]->op != GGML_OP_NONE) return false;
+        for (int j = index + 1; j < kv_idx; ++j) {
+            struct ggml_tensor * mid = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
+            if (!mid || ggml_is_empty(mid) || mf_meta_op(mid)) continue;
+            if (mid->data != NULL) {
+                const size_t mb = ggml_nbytes(mid);
+                if (!metaflux_ranges_disjoint(mid->data, mb, kv->data, kv_bytes) ||
+                    !metaflux_ranges_disjoint(mid->data, mb, kv->src[1]->data, idx_bytes)) {
+                    return false;
+                }
+            }
+            for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                if (mid->src[si] != NULL && mid->src[si]->data != NULL) {
+                    if (!metaflux_ranges_disjoint(mid->src[si]->data, ggml_nbytes(mid->src[si]),
+                                                  kv->data, kv_bytes)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    *out_kv = kv;
+    *out_kv_idx = kv_idx;
+    *out_immediate = all_meta_between;
+    return true;
+}
+
+bool metaflux_can_fuse_rope_small_f32_matmul(const struct ggml_cgraph * cgraph, int index,
+                                             int n_nodes, int last_exec,
+                                             const mf_use_table_t * uses,
+                                             struct ggml_tensor ** out_mm,
+                                             struct ggml_tensor ** out_kv,
+                                             int * out_end_idx) {
+    if (!uses || !uses->valid || index + 2 >= n_nodes) return false;
+    struct ggml_tensor * rope = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    struct ggml_tensor * reshape = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 1);
+    struct ggml_tensor * mm = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 2);
+    if (!rope || !reshape || !mm || ggml_is_empty(rope) || ggml_is_empty(reshape) ||
+        ggml_is_empty(mm)) {
+        return false;
+    }
+    if (rope->op != GGML_OP_ROPE ||
+        (reshape->op != GGML_OP_RESHAPE && reshape->op != GGML_OP_VIEW) ||
+        mm->op != GGML_OP_MUL_MAT || !mf_ops_small_f32_matmul_supported(mm)) {
+        return false;
+    }
+    if (!rope->src[0] || !rope->src[0]->data || !rope->src[1] || !rope->src[1]->data ||
+        !rope->data || reshape->src[0] != rope || reshape->data != rope->data ||
+        reshape->type != GGML_TYPE_F32 || mm->src[1] != reshape || !mm->src[0]->data) {
+        return false;
+    }
+    const int64_t head_dim = rope->ne[0];
+    const int64_t n_head = rope->ne[1];
+    const int64_t n_tokens = rope->ne[2];
+    const int64_t rows = n_head * n_tokens;
+    const int64_t n = mm->src[0]->ne[1];
+    const int64_t k = mm->src[0]->ne[0];
+    if (rope->ne[3] != 1 || head_dim <= 0 || head_dim > 128 || (head_dim & 15) != 0 ||
+        k != head_dim || (n & 31) != 0 || reshape->ne[0] != head_dim || reshape->ne[1] != rows ||
+        reshape->ne[2] != 1 || reshape->ne[3] != 1 ||
+        (size_t)reshape->nb[0] != sizeof(float) ||
+        (size_t)reshape->nb[1] != (size_t)head_dim * sizeof(float)) {
+        return false;
+    }
+    if ((((uintptr_t)rope->src[0]->data | (uintptr_t)mm->src[0]->data) & 15U) != 0U) {
+        return false;
+    }
+    const uint32_t exp_rope =
+        metaflux_expected_ref_uses(reshape, rope) + metaflux_expected_ref_uses(mm, rope);
+    const uint32_t exp_reshape = metaflux_expected_ref_uses(mm, reshape);
+    if (mf_use_table_count(uses, rope) != exp_rope ||
+        mf_use_table_count(uses, reshape) != exp_reshape) {
+        return false;
+    }
+
+    /* Check if mm immediately feeds SET_ROWS (K_rope -> K_had -> K_set_rows: 6 ops into 1!). */
+    struct ggml_tensor * kv = NULL;
+    int kv_idx = -1;
+    bool kv_imm = false;
+    if (metaflux_can_fuse_small_f32_matmul_kv(cgraph, index + 2, n_nodes, last_exec, uses,
+                                              &kv, &kv_idx, &kv_imm) &&
+        kv_imm) {
+        const size_t kv_bytes = ggml_nbytes(kv);
+        if (metaflux_ranges_disjoint(kv->data, kv_bytes, rope->src[0]->data, ggml_nbytes(rope->src[0])) &&
+            metaflux_ranges_disjoint(kv->data, kv_bytes, mm->src[0]->data, ggml_nbytes(mm->src[0]))) {
+            *out_mm = mm;
+            *out_kv = kv;
+            *out_end_idx = kv_idx;
+            return true;
+        }
+    }
+
+    /* Otherwise fuse Q_rope -> Q_had into dense F32 output (3 ops into 1!).
+     * Exact in-place (mm->data == rope->src[0]->data) is 100% race-free when N == K == 128
+     * because SPEC_CPL=4 (BN=128, grid.x=1) loads all 16x128 inputs into LDS before barrier(). */
+    if (!mm->data) return false;
+    const size_t mm_bytes = ggml_nbytes(mm);
+    const bool exact_inplace_ok = (mm->data == rope->src[0]->data && n == 128 && k == 128);
+    if ((!exact_inplace_ok &&
+         !metaflux_ranges_disjoint(mm->data, mm_bytes, rope->src[0]->data, ggml_nbytes(rope->src[0]))) ||
+        !metaflux_ranges_disjoint(mm->data, mm_bytes, mm->src[0]->data, ggml_nbytes(mm->src[0]))) {
+        return false;
+    }
+    *out_mm = mm;
+    *out_kv = NULL;
+    *out_end_idx = index + 2;
+    return true;
+}

@@ -190,5 +190,15 @@ bool metaflux_can_fuse_small_f32_matmul_f16(const struct ggml_cgraph * cgraph, i
                                             int n_nodes, int last_exec,
                                             const mf_use_table_t * uses, bool allow_m1,
                                             struct ggml_tensor ** out_view, int * out_end_idx);
+bool metaflux_can_fuse_small_f32_matmul_kv(const struct ggml_cgraph * cgraph, int index,
+                                           int n_nodes, int last_exec, const mf_use_table_t * uses,
+                                           struct ggml_tensor ** out_kv, int * out_kv_idx,
+                                           bool * out_immediate);
+bool metaflux_can_fuse_rope_small_f32_matmul(const struct ggml_cgraph * cgraph, int index,
+                                             int n_nodes, int last_exec,
+                                             const mf_use_table_t * uses,
+                                             struct ggml_tensor ** out_mm,
+                                             struct ggml_tensor ** out_kv,
+                                             int * out_end_idx);
 
 #endif

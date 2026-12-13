@@ -766,6 +766,7 @@ vk_dispatch_retry:
     size_t prev_set_rows_dst_bytes = 0;
     const void * prev_set_rows_src = NULL;
     size_t prev_set_rows_src_bytes = 0;
+    const struct ggml_tensor * deferred_kv_skip = NULL;
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (ggml_is_empty(node)) continue;
@@ -1053,6 +1054,29 @@ vk_dispatch_retry:
                 break;
             }
             case GGML_OP_ROPE: {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                struct ggml_tensor * rg_mm = NULL;
+                struct ggml_tensor * rg_kv = NULL;
+                int rg_end_idx = -1;
+                if (metaflux_can_fuse_rope_small_f32_matmul(cgraph, i, n_nodes, last_exec, &uses,
+                                                            &rg_mm, &rg_kv, &rg_end_idx)) {
+                    if (rg_end_idx == last_exec) mf_queue_set_graph_final(true);
+                    const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
+                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, rv, false)) {
+                        prev_rope_dst = NULL;
+                        prev_rope_bytes = 0;
+                        struct ggml_tensor * written = rg_kv ? rg_kv : rg_mm;
+                        if (positions.tensor || activation.tensor) {
+                            const size_t wb = ggml_nbytes(written);
+                            retire_written_input(&positions, (uintptr_t)written->data, wb);
+                            retire_written_input(&activation, (uintptr_t)written->data, wb);
+                        }
+                        last_gpu_node = written;
+                        i = rg_end_idx;
+                        continue;
+                    }
+                }
+#endif
                 struct ggml_tensor * rope_view = NULL;
                 struct ggml_tensor * rope_kv = NULL;
                 int rope_kv_idx = -1;
@@ -1201,6 +1225,31 @@ vk_dispatch_retry:
                     dispatched = mf_mul_mat_dispatch_versioned(node, cast_version);
                 } else {
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
+                    struct ggml_tensor * small_kv = NULL;
+                    int small_kv_idx = -1;
+                    bool small_kv_immediate = false;
+                    if (metaflux_can_fuse_small_f32_matmul_kv(cgraph, i, n_nodes, last_exec, &uses,
+                                                              &small_kv, &small_kv_idx,
+                                                              &small_kv_immediate) &&
+                        (small_kv_immediate || deferred_kv_skip == NULL)) {
+                        if (small_kv_immediate && small_kv_idx == last_exec) {
+                            mf_queue_set_graph_final(true);
+                        }
+                        if (mf_ops_dispatch_small_f32_matmul_kv(node, small_kv, false)) {
+                            if (positions.tensor || activation.tensor) {
+                                const size_t kv_bytes = ggml_nbytes(small_kv);
+                                retire_written_input(&positions, (uintptr_t)small_kv->data, kv_bytes);
+                                retire_written_input(&activation, (uintptr_t)small_kv->data, kv_bytes);
+                            }
+                            last_gpu_node = small_kv;
+                            if (small_kv_immediate) {
+                                i = small_kv_idx;
+                            } else {
+                                deferred_kv_skip = small_kv;
+                            }
+                            continue;
+                        }
+                    }
                     struct ggml_tensor * small_view = NULL;
                     int small_end_idx = -1;
                     if (f16_cast_enabled &&
@@ -1228,6 +1277,11 @@ vk_dispatch_retry:
                 break;
             }
             case GGML_OP_SET_ROWS: {
+                if (deferred_kv_skip != NULL && node == deferred_kv_skip) {
+                    deferred_kv_skip = NULL;
+                    dispatched = true;
+                    break;
+                }
                 const bool sr_nb = prev_set_rows_dst != NULL && i < last_exec &&
                     node->data != NULL && node->src[0] != NULL && node->src[0]->data != NULL &&
                     metaflux_ranges_disjoint(node->data, ggml_nbytes(node),

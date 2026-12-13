@@ -1160,6 +1160,340 @@ static void run_gpu_small_f32_tiled64_parity_test(void) {
   }
 }
 
+static void run_gpu_small_f32_matmul_kv_parity_case(uint32_t n_toks, uint32_t n, uint32_t k,
+                                                    uint32_t sub_per_tok) {
+  const uint32_t m = n_toks * sub_per_tok;
+  const uint32_t cols = n * sub_per_tok;
+  const uint32_t dst_rows = 40U;
+  const size_t a_bytes = (size_t)m * k * sizeof(float);
+  const size_t b_bytes = (size_t)n * k * sizeof(float);
+  const size_t c_bytes = (size_t)m * n * sizeof(float);
+  const size_t idx_bytes = (size_t)n_toks * sizeof(int64_t);
+
+  void *a_host = NULL, *b_host = NULL, *c_host = NULL, *idx_host = NULL;
+  uint64_t a_va = 0, b_va = 0, c_va = 0, idx_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(a_bytes, &a_host, &a_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(b_bytes, &b_host, &b_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(c_bytes, &c_host, &c_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(idx_bytes, &idx_host, &idx_va) == 0);
+  float* a = (float*)a_host;
+  float* b = (float*)b_host;
+  int64_t* idxs = (int64_t*)idx_host;
+  for (uint32_t i = 0U; i < m * k; ++i) a[i] = sinf(0.041f * (float)(i + 1U)) * 0.7f;
+  for (uint32_t i = 0U; i < n * k; ++i) b[i] = cosf(0.059f * (float)(i + 5U)) * 0.5f;
+  for (uint32_t t = 0U; t < n_toks; ++t) idxs[t] = (int64_t)((t * 7U + 3U) % dst_rows);
+
+  mf_compute_context ctx = mf_vk_direct_context();
+  mf_compute_dense_f32_matmul_request mm_req;
+  memset(&mm_req, 0, sizeof(mm_req));
+  mm_req.c = c_va;
+  mm_req.a = a_va;
+  mm_req.b = b_va;
+  mm_req.m = m;
+  mm_req.n = n;
+  mm_req.k = k;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mm_req, sizeof(mm_req), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  const uint32_t fmt_flags[3] = {0U, 2U, 4U}; /* F16, Q8_0, Q4_0 */
+  const uint64_t row_strides[3] = {(uint64_t)cols * 2ULL, (uint64_t)(cols / 32U) * 34ULL,
+                                   (uint64_t)(cols / 32U) * 18ULL};
+  const char* fmt_names[3] = {"F16", "Q8_0", "Q4_0"};
+
+  for (uint32_t fi = 0U; fi < 3U; ++fi) {
+    const size_t kv_bytes = (size_t)dst_rows * (size_t)row_strides[fi];
+    void *ref_host = NULL, *fus_host = NULL;
+    uint64_t ref_va = 0, fus_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &ref_host, &ref_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &fus_host, &fus_va) == 0);
+    memset(ref_host, 0xA5, kv_bytes);
+    memset(fus_host, 0xA5, kv_bytes);
+
+    mf_compute_kv_rows_request ref_req;
+    memset(&ref_req, 0, sizeof(ref_req));
+    ref_req.dst = ref_va;
+    ref_req.src = c_va;
+    ref_req.indices = idx_va;
+    ref_req.dst_stride = row_strides[fi];
+    ref_req.src_stride = (uint64_t)cols * sizeof(float);
+    ref_req.columns = cols;
+    ref_req.rows = n_toks;
+    ref_req.dst_rows = dst_rows;
+    ref_req.pad = fmt_flags[fi];
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_DIRECT_KV, &ref_req, sizeof(ref_req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+
+    mf_compute_dense_f32_matmul_kv_request fus_req;
+    memset(&fus_req, 0, sizeof(fus_req));
+    fus_req.dst_kv = fus_va;
+    fus_req.a = a_va;
+    fus_req.b = b_va;
+    fus_req.indices = idx_va;
+    fus_req.dst_stride = row_strides[fi];
+    fus_req.m = m;
+    fus_req.n = n;
+    fus_req.k = k;
+    fus_req.columns = cols;
+    fus_req.dst_rows = dst_rows;
+    fus_req.flags = fmt_flags[fi];
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &fus_req, sizeof(fus_req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    size_t diff_bytes = 0U;
+    const uint8_t* rb = (const uint8_t*)ref_host;
+    const uint8_t* fb = (const uint8_t*)fus_host;
+    for (size_t bi = 0U; bi < kv_bytes; ++bi) {
+      if (rb[bi] != fb[bi]) ++diff_bytes;
+    }
+    printf("Fused Small F32 Matmul + KV Scatter (%s, m=%u n=%u k=%u cols=%u): diff_bytes=%zu (PASS)\n",
+           fmt_names[fi], m, n, k, cols, diff_bytes);
+    fflush(stdout);
+    assert(diff_bytes == 0U);
+    (void)mf_vk_direct_free(fus_host, kv_bytes);
+    (void)mf_vk_direct_free(ref_host, kv_bytes);
+  }
+
+  (void)mf_vk_direct_free(idx_host, idx_bytes);
+  (void)mf_vk_direct_free(c_host, c_bytes);
+  (void)mf_vk_direct_free(b_host, b_bytes);
+  (void)mf_vk_direct_free(a_host, a_bytes);
+}
+
+static void run_gpu_small_f32_matmul_kv_parity_test(void) {
+  run_gpu_small_f32_matmul_kv_parity_case(17U, 128U, 128U, 4U); /* K Hadamard (Q8_0/F16) */
+  run_gpu_small_f32_matmul_kv_parity_case(17U, 64U, 64U, 8U);   /* V Hadamard (Q4_0/F16) */
+}
+
+static void run_gpu_rope_small_f32_matmul_parity_test(void) {
+  /* Verify fused NeoX RoPE + Small F32 Hadamard Matmul (+ Optional Direct KV Scatter)
+   * matches unfused RoPE + Small F32 Matmul (+ ggml_kv_set_rows) bit-for-bit across:
+   *  - Dense F32 Q path (n_head=28, n_toks=16 -> M=448 -> SPEC_CPL=4 BN=128)
+   *  - Dense F32 Q small path (n_head=28, n_toks=3 -> M=84 -> SPEC_CPL=1 BN=32, YaRN)
+   *  - KV Scatter K path (n_head=4, n_toks=17 -> M=68 -> F16, Q8_0, Q4_0). */
+  mf_compute_context ctx = mf_vk_direct_context();
+  const uint32_t d = 128U;
+
+  /* Case 1 & 2: Dense F32 Q path (BN=128 & BN=32+YaRN) */
+  const uint32_t q_toks[2] = {16U, 3U};
+  const float q_ext[2] = {0.0f, 1.0f};
+  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+    const uint32_t n_toks = q_toks[ci];
+    const uint32_t n_head = 28U;
+    const uint32_t m = n_toks * n_head;
+    const size_t x_bytes = (size_t)m * d * sizeof(float);
+    const size_t b_bytes = (size_t)d * d * sizeof(float);
+    const size_t p_bytes = (size_t)n_toks * sizeof(int32_t);
+    void *x_host = NULL, *r_host = NULL, *b_host = NULL, *ref_host = NULL, *fus_host = NULL, *p_host = NULL;
+    uint64_t x_va = 0, r_va = 0, b_va = 0, ref_va = 0, fus_va = 0, p_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(x_bytes, &x_host, &x_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(x_bytes, &r_host, &r_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(b_bytes, &b_host, &b_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(x_bytes, &ref_host, &ref_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(x_bytes, &fus_host, &fus_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(p_bytes, &p_host, &p_va) == 0);
+    float* x = (float*)x_host;
+    float* b = (float*)b_host;
+    int32_t* pos = (int32_t*)p_host;
+    for (uint32_t i = 0U; i < m * d; ++i) x[i] = sinf(0.031f * (float)(i + 1U)) * 0.6f;
+    for (uint32_t i = 0U; i < d * d; ++i) b[i] = cosf(0.047f * (float)(i + 7U)) * 0.4f;
+    for (uint32_t t = 0U; t < n_toks; ++t) pos[t] = (int32_t)(t * 37U + 5U);
+
+    mf_compute_rope_yarn_request rreq;
+    memset(&rreq, 0, sizeof(rreq));
+    rreq.base.dst = r_va;
+    rreq.base.src = x_va;
+    rreq.base.rows = m;
+    rreq.base.n_head = n_head;
+    rreq.base.head_dim = d;
+    rreq.base.n_dims = d;
+    rreq.base.n_tokens = n_toks;
+    rreq.base.positions = pos;
+    rreq.base.freq_base = 1000000.0f;
+    rreq.base.freq_scale = (q_ext[ci] != 0.0f) ? 0.25f : 1.0f;
+    rreq.base.attn_factor = (q_ext[ci] != 0.0f) ? 1.1386f : 1.0f;
+    rreq.base.positions_va = p_va;
+    rreq.ext_factor = q_ext[ci];
+    rreq.corr_low = 2.5f;
+    rreq.corr_high = 24.0f;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &rreq, sizeof(rreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_dense_f32_matmul_request mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.c = ref_va;
+    mreq.a = r_va;
+    mreq.b = b_va;
+    mreq.m = m;
+    mreq.n = d;
+    mreq.k = d;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+
+    mf_compute_rope_gemm_f32_request freq;
+    memset(&freq, 0, sizeof(freq));
+    freq.rope = rreq.base;
+    freq.b = b_va;
+    freq.dst = fus_va;
+    freq.n = d;
+    freq.flags = 8U; /* DENSE_F32 */
+    freq.ext_factor = rreq.ext_factor;
+    freq.corr_low = rreq.corr_low;
+    freq.corr_high = rreq.corr_high;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &freq, sizeof(freq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    /* Also verify exact in-place execution (dst == src, grid.x == 1 BN=128) for Q_rope+Q_had. */
+    void* inp_host = NULL;
+    uint64_t inp_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(x_bytes, &inp_host, &inp_va) == 0);
+    memcpy(inp_host, x_host, x_bytes);
+    mf_compute_rope_gemm_f32_request ireq = freq;
+    ireq.rope.src = inp_va;
+    ireq.dst = inp_va;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &ireq, sizeof(ireq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    const float* rf = (const float*)ref_host;
+    const float* ff = (const float*)fus_host;
+    const float* ip = (const float*)inp_host;
+    double worst = 0.0, worst_ip = 0.0;
+    for (uint32_t i = 0U; i < m * d; ++i) {
+      const double err = fabs((double)rf[i] - (double)ff[i]);
+      const double eip = fabs((double)rf[i] - (double)ip[i]);
+      if (err > worst) worst = err;
+      if (eip > worst_ip) worst_ip = eip;
+    }
+    printf("Fused RoPE+Hadamard Q Dense F32 (m=%u bn=%u yarn=%.0f): worst_err=%.3e inplace_err=%.3e (PASS)\n",
+           m, (m >= 384U) ? 128U : 32U, q_ext[ci], worst, worst_ip);
+    fflush(stdout);
+    assert(worst < 1e-5);
+    assert(worst_ip < 1e-5);
+    (void)mf_vk_direct_free(inp_host, x_bytes);
+    (void)mf_vk_direct_free(p_host, p_bytes);
+    (void)mf_vk_direct_free(fus_host, x_bytes);
+    (void)mf_vk_direct_free(ref_host, x_bytes);
+    (void)mf_vk_direct_free(b_host, b_bytes);
+    (void)mf_vk_direct_free(r_host, x_bytes);
+    (void)mf_vk_direct_free(x_host, x_bytes);
+  }
+
+  /* Case 3: K_rope + K_had + K_set_rows (F16, Q8_0, Q4_0) */
+  const uint32_t n_toks = 17U, n_head = 4U, m = n_toks * n_head, cols = n_head * d, dst_rows = 40U;
+  const size_t x_bytes = (size_t)m * d * sizeof(float);
+  const size_t b_bytes = (size_t)d * d * sizeof(float);
+  const size_t p_bytes = (size_t)n_toks * sizeof(int32_t);
+  const size_t idx_bytes = (size_t)n_toks * sizeof(int64_t);
+  void *x_host = NULL, *r_host = NULL, *c_host = NULL, *b_host = NULL, *p_host = NULL, *idx_host = NULL;
+  uint64_t x_va = 0, r_va = 0, c_va = 0, b_va = 0, p_va = 0, idx_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(x_bytes, &x_host, &x_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(x_bytes, &r_host, &r_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(x_bytes, &c_host, &c_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(b_bytes, &b_host, &b_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(p_bytes, &p_host, &p_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(idx_bytes, &idx_host, &idx_va) == 0);
+  float* x = (float*)x_host;
+  float* b = (float*)b_host;
+  int32_t* pos = (int32_t*)p_host;
+  int64_t* idxs = (int64_t*)idx_host;
+  for (uint32_t i = 0U; i < m * d; ++i) x[i] = sinf(0.029f * (float)(i + 3U)) * 0.7f;
+  for (uint32_t i = 0U; i < d * d; ++i) b[i] = cosf(0.061f * (float)(i + 2U)) * 0.5f;
+  for (uint32_t t = 0U; t < n_toks; ++t) {
+    pos[t] = (int32_t)(t * 19U + 11U);
+    idxs[t] = (int64_t)((t * 7U + 5U) % dst_rows);
+  }
+  mf_compute_rope_request rreq;
+  memset(&rreq, 0, sizeof(rreq));
+  rreq.dst = r_va;
+  rreq.src = x_va;
+  rreq.rows = m;
+  rreq.n_head = n_head;
+  rreq.head_dim = d;
+  rreq.n_dims = d;
+  rreq.n_tokens = n_toks;
+  rreq.positions = pos;
+  rreq.freq_base = 1000000.0f;
+  rreq.freq_scale = 1.0f;
+  rreq.attn_factor = 1.0f;
+  rreq.positions_va = p_va;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &rreq, sizeof(rreq), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  mf_compute_dense_f32_matmul_request mreq;
+  memset(&mreq, 0, sizeof(mreq));
+  mreq.c = c_va;
+  mreq.a = r_va;
+  mreq.b = b_va;
+  mreq.m = m;
+  mreq.n = d;
+  mreq.k = d;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  const uint32_t fmt_flags[3] = {0U, 2U, 4U};
+  const uint64_t row_strides[3] = {(uint64_t)cols * 2ULL, (uint64_t)(cols / 32U) * 34ULL,
+                                   (uint64_t)(cols / 32U) * 18ULL};
+  const char* fmt_names[3] = {"F16", "Q8_0", "Q4_0"};
+  for (uint32_t fi = 0U; fi < 3U; ++fi) {
+    const size_t kv_bytes = (size_t)dst_rows * (size_t)row_strides[fi];
+    void *ref_host = NULL, *fus_host = NULL;
+    uint64_t ref_va = 0, fus_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &ref_host, &ref_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(kv_bytes, &fus_host, &fus_va) == 0);
+    memset(ref_host, 0x5A, kv_bytes);
+    memset(fus_host, 0x5A, kv_bytes);
+    mf_compute_kv_rows_request kreq;
+    memset(&kreq, 0, sizeof(kreq));
+    kreq.dst = ref_va;
+    kreq.src = c_va;
+    kreq.indices = idx_va;
+    kreq.dst_stride = row_strides[fi];
+    kreq.src_stride = (uint64_t)cols * sizeof(float);
+    kreq.columns = cols;
+    kreq.rows = n_toks;
+    kreq.dst_rows = dst_rows;
+    kreq.pad = fmt_flags[fi];
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_DIRECT_KV, &kreq, sizeof(kreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+
+    mf_compute_rope_gemm_f32_request freq;
+    memset(&freq, 0, sizeof(freq));
+    freq.rope = rreq;
+    freq.b = b_va;
+    freq.dst = fus_va;
+    freq.kv_indices = idx_va;
+    freq.kv_dst_stride = row_strides[fi];
+    freq.n = d;
+    freq.kv_columns = cols;
+    freq.kv_dst_rows = dst_rows;
+    freq.flags = fmt_flags[fi];
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &freq, sizeof(freq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    size_t diff_bytes = 0U;
+    const uint8_t* rb = (const uint8_t*)ref_host;
+    const uint8_t* fb = (const uint8_t*)fus_host;
+    for (size_t bi = 0U; bi < kv_bytes; ++bi) {
+      if (rb[bi] != fb[bi]) ++diff_bytes;
+    }
+    printf("Fused RoPE+Hadamard+KV Scatter K (%s, m=%u cols=%u): diff_bytes=%zu (PASS)\n",
+           fmt_names[fi], m, cols, diff_bytes);
+    fflush(stdout);
+    assert(diff_bytes == 0U);
+    (void)mf_vk_direct_free(fus_host, kv_bytes);
+    (void)mf_vk_direct_free(ref_host, kv_bytes);
+  }
+  (void)mf_vk_direct_free(idx_host, idx_bytes);
+  (void)mf_vk_direct_free(p_host, p_bytes);
+  (void)mf_vk_direct_free(b_host, b_bytes);
+  (void)mf_vk_direct_free(c_host, x_bytes);
+  (void)mf_vk_direct_free(r_host, x_bytes);
+  (void)mf_vk_direct_free(x_host, x_bytes);
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -1193,6 +1527,8 @@ int main(void) {
 
   run_gpu_yarn_rope_parity_test();
   run_gpu_small_f32_tiled64_parity_test();
+  run_gpu_small_f32_matmul_kv_parity_test();
+  run_gpu_rope_small_f32_matmul_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
   run_gpu_multistream_sparse_batch_parity_test();
