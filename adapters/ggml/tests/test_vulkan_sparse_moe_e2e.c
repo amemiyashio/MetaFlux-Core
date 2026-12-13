@@ -1424,6 +1424,31 @@ static void run_gpu_rope_small_f32_matmul_parity_test(void) {
     fflush(stdout);
     assert(worst < 1e-5);
     assert(worst_ip < 1e-5);
+    if (m >= 256U) {
+      /* Verify Wave32 FP16->FP32 WMMA in-place path (flags = 8U | 32U) for Q_rope+Q_had. */
+      memcpy(inp_host, x_host, x_bytes);
+      mf_compute_rope_gemm_f32_request wreq = freq;
+      wreq.rope.src = inp_va;
+      wreq.dst = inp_va;
+      wreq.flags = 8U | 32U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &wreq, sizeof(wreq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      double worst_w = 0.0, max_ref = 0.0;
+      for (uint32_t i = 0U; i < m * d; ++i) {
+        const double av = fabs((double)rf[i]);
+        const double ew = fabs(av - fabs((double)ip[i]));
+        const double ed = fabs((double)rf[i] - (double)ip[i]);
+        (void)ew;
+        if (av > max_ref) max_ref = av;
+        if (ed > worst_w) worst_w = ed;
+      }
+      const double rel_w = worst_w / (max_ref > 1e-6 ? max_ref : 1.0);
+      printf("Fused RoPE+Hadamard Q WMMA FP16->FP32 (m=%u in-place): worst_err=%.3e rel=%.3e (PASS)\n",
+             m, worst_w, rel_w);
+      fflush(stdout);
+      assert(rel_w < 2e-3);
+    }
     (void)mf_vk_direct_free(inp_host, x_bytes);
     (void)mf_vk_direct_free(p_host, p_bytes);
     (void)mf_vk_direct_free(fus_host, x_bytes);

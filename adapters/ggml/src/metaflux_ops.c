@@ -983,7 +983,7 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
                     (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U);
     } else {
         if (!mm_node->data || !mf_tensor_address(mm_node, &req.dst)) return false;
-        req.flags = (no_barrier ? 1U : 0U) | 8U; /* DENSE_F32 */
+        req.flags = (no_barrier ? 1U : 0U) | 8U | 32U; /* DENSE_F32 + allow_wmma_f16 for Q->FA */
     }
     return mf_adapter_compute(MF_COMPUTE_ROPE, &req, sizeof(req), NULL, 0);
 }

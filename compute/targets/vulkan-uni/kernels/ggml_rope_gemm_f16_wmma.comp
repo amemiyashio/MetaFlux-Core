@@ -1,0 +1,196 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Wave32 FP16->FP32 WMMA Fused NeoX RoPE + 128x128 Hadamard Rotation (Q_rope -> Q_had):
+//   - Grid: (1, ceil(M / 32), 1), local_size_x = 128 (4 Wave32s, 2x2 wave grid = 16x64/wave)
+//   - 15.25 KiB LDS -> 4 WGs/CU (16 waves/CU) on RDNA3
+//   - Coalesced vec4 Phase-1 RoPE loads (4x fewer loads) -> FP16 smemA[32x128]
+//   - 16x16x16 WMMA over 8x BK=16 tiles of B^T[128,128] with 100% race-free in-place dst==src!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t a_addr;
+  uint64_t b_addr;
+  uint64_t table_addr;
+  uint64_t indices_addr;
+  uint64_t dst_stride;
+  uint M;
+  uint N;
+  uint K;
+  uint n_head;
+  uint n_dims;
+  uint kv_columns;
+  uint kv_dst_rows;
+  uint flags;
+} pc;
+
+const uint SA_STRIDE = 33u; // 32 uvec2 (128 FP16) + 1 uvec2 pad
+const uint SB_STRIDE = 5u;  // 4 uvec2 (16 FP16) + 1 uvec2 pad
+shared uvec2 smemA[32u * SA_STRIDE]; // 8,448 B
+shared uvec2 smemB[128u * SB_STRIDE]; // 5,120 B
+shared float smemOut[2u * 256u];      // 2,048 B (total 15,616 B <= 16 KiB -> 4 WGs/CU!)
+
+void store_edge(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
+                F32Out C, uint slot, uint lane, uint gr_base, uint gc_base) {
+  const uint base = slot * 256u;
+  coopMatStore(mat, smemOut, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint idx = lane; idx < 256u; idx += 32u) {
+    const uint r = idx >> 4u;
+    const uint c = idx & 15u;
+    const uint gr = gr_base + r;
+    const uint gc = gc_base + c;
+    if (gr < pc.M && gc < 128u) {
+      C.data[gr * 128u + gc] = smemOut[base + idx];
+    }
+  }
+  subgroupBarrier();
+}
+
+void main() {
+  const uint row_base = gl_WorkGroupID.y * 32u;
+  if (row_base >= pc.M) {
+    return;
+  }
+
+  const uint lid = gl_LocalInvocationID.x;
+  const uint sg_id = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+
+  // Phase 1: Coalesced vec4 NeoX RoPE in FP32 -> pack FP16 into smemA[32][128].
+  const uint d_vec = lid & 15u; // 0..15 -> 16 vec4 = 64 pairs
+  const uint r0 = lid >> 4u;    // 0..7
+  Vec4In Tbl4 = Vec4In(pc.table_addr);
+  uint cached_tok = 0xFFFFFFFFu;
+  vec4 c_vec = vec4(1.0);
+  vec4 s_vec = vec4(0.0);
+
+  for (uint s = 0u; s < 4u; ++s) {
+    const uint r = r0 + s * 8u;
+    const uint gr = row_base + r;
+    if (gr < pc.M) {
+      const uint tok = gr / pc.n_head;
+      if (tok != cached_tok) {
+        const vec4 cs01 = Tbl4.data[tok * 32u + d_vec * 2u + 0u];
+        const vec4 cs23 = Tbl4.data[tok * 32u + d_vec * 2u + 1u];
+        c_vec = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
+        s_vec = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
+        cached_tok = tok;
+      }
+      Vec4In arow = Vec4In(pc.a_addr + uint64_t(gr) * 512ul);
+      const vec4 x0 = arow.data[d_vec];
+      const vec4 x1 = arow.data[d_vec + 16u];
+      const vec4 r_lo = x0 * c_vec - x1 * s_vec;
+      const vec4 r_hi = x0 * s_vec + x1 * c_vec;
+      smemA[r * SA_STRIDE + d_vec] = uvec2(packHalf2x16(r_lo.xy), packHalf2x16(r_lo.zw));
+      smemA[r * SA_STRIDE + d_vec + 16u] = uvec2(packHalf2x16(r_hi.xy), packHalf2x16(r_hi.zw));
+    } else {
+      smemA[r * SA_STRIDE + d_vec] = uvec2(0u);
+      smemA[r * SA_STRIDE + d_vec + 16u] = uvec2(0u);
+    }
+  }
+
+  // Prefetch first BK=16 tile of B^T[128, 128] before barrier().
+  Vec4In B4 = Vec4In(pc.b_addr);
+  const uint b_c = lid >> 2u; // 0..31
+  const uint b_k4 = lid & 3u; // 0..3
+  vec4 vb0 = B4.data[(0u * 32u + b_c) * 32u + b_k4];
+  vec4 vb1 = B4.data[(1u * 32u + b_c) * 32u + b_k4];
+  vec4 vb2 = B4.data[(2u * 32u + b_c) * 32u + b_k4];
+  vec4 vb3 = B4.data[(3u * 32u + b_c) * 32u + b_k4];
+
+  const uint sg_row = (sg_id >> 1u) * 16u;
+  const uint sg_col = (sg_id & 1u) * 64u;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc2 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc3 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  // Phase 2: 8x BK=16 tiles of WMMA (16x16x16 FP16 -> FP32).
+  for (uint k0 = 0u; k0 < 128u; k0 += 16u) {
+    smemB[(0u * 32u + b_c) * SB_STRIDE + b_k4] = uvec2(packHalf2x16(vb0.xy), packHalf2x16(vb0.zw));
+    smemB[(1u * 32u + b_c) * SB_STRIDE + b_k4] = uvec2(packHalf2x16(vb1.xy), packHalf2x16(vb1.zw));
+    smemB[(2u * 32u + b_c) * SB_STRIDE + b_k4] = uvec2(packHalf2x16(vb2.xy), packHalf2x16(vb2.zw));
+    smemB[(3u * 32u + b_c) * SB_STRIDE + b_k4] = uvec2(packHalf2x16(vb3.xy), packHalf2x16(vb3.zw));
+    barrier();
+
+    const uint nk0 = k0 + 16u;
+    if (nk0 < 128u) {
+      const uint nk4 = nk0 >> 2u;
+      vb0 = B4.data[(0u * 32u + b_c) * 32u + nk4 + b_k4];
+      vb1 = B4.data[(1u * 32u + b_c) * 32u + nk4 + b_k4];
+      vb2 = B4.data[(2u * 32u + b_c) * 32u + nk4 + b_k4];
+      vb3 = B4.data[(3u * 32u + b_c) * 32u + nk4 + b_k4];
+    }
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf;
+    coopMatLoad(a0, smemA, sg_row * SA_STRIDE + (k0 >> 2u), SA_STRIDE,
+                gl_CooperativeMatrixLayoutRowMajor);
+
+    coopMatLoad(bf, smemB, (sg_col + 0u) * SB_STRIDE, SB_STRIDE,
+                gl_CooperativeMatrixLayoutColumnMajor);
+    acc0 = coopMatMulAdd(a0, bf, acc0);
+
+    coopMatLoad(bf, smemB, (sg_col + 16u) * SB_STRIDE, SB_STRIDE,
+                gl_CooperativeMatrixLayoutColumnMajor);
+    acc1 = coopMatMulAdd(a0, bf, acc1);
+
+    coopMatLoad(bf, smemB, (sg_col + 32u) * SB_STRIDE, SB_STRIDE,
+                gl_CooperativeMatrixLayoutColumnMajor);
+    acc2 = coopMatMulAdd(a0, bf, acc2);
+
+    coopMatLoad(bf, smemB, (sg_col + 48u) * SB_STRIDE, SB_STRIDE,
+                gl_CooperativeMatrixLayoutColumnMajor);
+    acc3 = coopMatMulAdd(a0, bf, acc3);
+
+    if (nk0 < 128u) {
+      barrier();
+    }
+  }
+
+  // Phase 3: Direct coalesced F32 store (100% in-place race-free because grid.x == 1).
+  F32Out C = F32Out(pc.dst_addr);
+  const uint gr = row_base + sg_row;
+  if (row_base + 32u <= pc.M) {
+    coopMatStore(acc0, C.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc1, C.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+  } else {
+    if (sg_id < 2u) {
+      store_edge(acc0, C, sg_id, lane, gr, sg_col + 0u);
+      store_edge(acc1, C, sg_id, lane, gr, sg_col + 16u);
+      store_edge(acc2, C, sg_id, lane, gr, sg_col + 32u);
+      store_edge(acc3, C, sg_id, lane, gr, sg_col + 48u);
+    }
+    barrier();
+    if (sg_id >= 2u) {
+      const uint slot = sg_id - 2u;
+      store_edge(acc0, C, slot, lane, gr, sg_col + 0u);
+      store_edge(acc1, C, slot, lane, gr, sg_col + 16u);
+      store_edge(acc2, C, slot, lane, gr, sg_col + 32u);
+      store_edge(acc3, C, slot, lane, gr, sg_col + 48u);
+    }
+  }
+}

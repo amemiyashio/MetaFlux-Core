@@ -109,6 +109,7 @@ enum ShaderId : std::uint32_t {
   SH_ROPE_GEMM_F32_SMALL_32,
   SH_ROPE_GEMM_F32_SMALL_128,
   SH_ROPE_GEMM_F32_SMALL_128_BM8,
+  SH_ROPE_GEMM_F16_WMMA,
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
@@ -264,6 +265,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 4U}, {1U, 4U}, {}, {}}}),
     make_spec_shader("ggml_rope_gemm_f32_small_128_bm8", "ggml_rope_gemm_f32_small", 80U, 2U,
                      {{{0U, 4U}, {1U, 2U}, {}, {}}}),
+    make_shader_spec("ggml_rope_gemm_f16_wmma", 80U),
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -972,12 +974,12 @@ SelectedCoopPlan select_w4_coopmat_plan(std::uint32_t m, std::uint32_t n, std::u
     return SelectedCoopPlan{SH_GEMM_W4A16_COOPMAT16_N128, 16U, 128U, 1U};
   }
   static constexpr mf_gemm_tile_candidate_t kCands[6] = {
-      {64U, 128U, 32U, 1U, 4U, 128U, 15872U, 8U, SH_GEMM_W4A16_COOPMAT64_N128},
-      {64U, 64U, 32U, 1U, 0U, 128U, 11264U, 8U, SH_GEMM_W4A16_COOPMAT64_N64},
-      {32U, 128U, 32U, 1U, 4U, 128U, 13568U, 8U, SH_GEMM_W4A16_COOPMAT32_N128},
-      {32U, 64U, 32U, 1U, 0U, 128U, 8960U, 8U, SH_GEMM_W4A16_COOPMAT32_N64},
-      {16U, 128U, 32U, 1U, 0U, 128U, 12416U, 8U, SH_GEMM_W4A16_COOPMAT16_N128},
-      {16U, 64U, 32U, 2U, 0U, 128U, 13568U, 8U, SH_GEMM_W4A16_COOPMAT16_N64},
+      {64U, 128U, 32U, 1U, 4U, 128U, 13824U, 8U, SH_GEMM_W4A16_COOPMAT64_N128},
+      {64U, 64U, 32U, 1U, 0U, 128U, 9216U, 8U, SH_GEMM_W4A16_COOPMAT64_N64},
+      {32U, 128U, 32U, 1U, 4U, 128U, 11520U, 8U, SH_GEMM_W4A16_COOPMAT32_N128},
+      {32U, 64U, 32U, 1U, 0U, 128U, 6912U, 8U, SH_GEMM_W4A16_COOPMAT32_N64},
+      {16U, 128U, 32U, 1U, 0U, 128U, 10368U, 8U, SH_GEMM_W4A16_COOPMAT16_N128},
+      {16U, 64U, 32U, 2U, 0U, 128U, 11520U, 8U, SH_GEMM_W4A16_COOPMAT16_N64},
   };
   mf_gemm_cost_plan_t plan{};
   if (mf_select_gemm_plan_cached(&s.hw_desc, MF_GEMM_KIND_W4A16, m, n, k, 32U, kCands, 6U,
@@ -999,9 +1001,9 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
     return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_SWIGLU, 16U, 128U, 1U};
   }
   static constexpr mf_gemm_tile_candidate_t kCands[3] = {
-      {64U, 128U, 32U, 1U, 4U, 256U, 25088U, 1U, SH_FFN_W4A16_COOPMAT64_SWIGLU},
-      {32U, 128U, 32U, 1U, 4U, 256U, 22784U, 1U, SH_FFN_W4A16_COOPMAT32_SWIGLU},
-      {16U, 128U, 32U, 1U, 0U, 256U, 21632U, 1U, SH_FFN_W4A16_COOPMAT16_SWIGLU},
+      {64U, 128U, 32U, 1U, 4U, 256U, 23040U, 1U, SH_FFN_W4A16_COOPMAT64_SWIGLU},
+      {32U, 128U, 32U, 1U, 4U, 256U, 20736U, 1U, SH_FFN_W4A16_COOPMAT32_SWIGLU},
+      {16U, 128U, 32U, 1U, 0U, 256U, 19584U, 1U, SH_FFN_W4A16_COOPMAT16_SWIGLU},
   };
   mf_gemm_cost_plan_t plan{};
   if (mf_select_gemm_plan_cached(&s.hw_desc, MF_GEMM_KIND_FFN_SWIGLU_W4, m, n, k, 32U, kCands, 3U,
@@ -1025,13 +1027,13 @@ SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, std::uint32_t m, std::ui
                             16U, 128U, 1U};
   }
   const mf_gemm_tile_candidate_t cands[3] = {
-      {64U, 128U, 32U, 1U, 4U, 256U, 24320U, 8U,
+      {64U, 128U, 32U, 1U, 4U, 256U, 20224U, 8U,
        is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT64)
              : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT64)},
-      {32U, 128U, 32U, 1U, 4U, 256U, 19584U, 8U,
+      {32U, 128U, 32U, 1U, 4U, 256U, 15488U, 8U,
        is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT32)
              : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT32)},
-      {16U, 128U, 32U, 1U, 0U, 256U, 17216U, 8U,
+      {16U, 128U, 32U, 1U, 0U, 256U, 13120U, 8U,
        is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT16)
              : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT16)},
   };
@@ -1764,13 +1766,18 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
     return false;
   }
   const bool no_barrier = reused && ((req->flags & 1U) != 0U);
+  const bool allow_wmma = (req->flags & 32U) != 0U;
+  const bool use_wmma = allow_wmma && dense_f32 && state().coopmat_fp16 &&
+                        req->n == 128U && r->head_dim == 128U && r->rows >= 256U;
   const bool use_bn128 = in_place || ((req->n & 127U) == 0U && r->rows >= 384U);
   const bool use_bm8 = use_bn128 && (r->rows <= 256U);
-  const ShaderId sh = use_bn128
-                          ? (use_bm8 ? SH_ROPE_GEMM_F32_SMALL_128_BM8 : SH_ROPE_GEMM_F32_SMALL_128)
-                          : SH_ROPE_GEMM_F32_SMALL_32;
-  const std::uint32_t gx = use_bn128 ? (req->n >> 7U) : (req->n >> 5U);
-  const std::uint32_t bm = use_bm8 ? 8U : 16U;
+  const ShaderId sh =
+      use_wmma ? SH_ROPE_GEMM_F16_WMMA
+               : (use_bn128
+                      ? (use_bm8 ? SH_ROPE_GEMM_F32_SMALL_128_BM8 : SH_ROPE_GEMM_F32_SMALL_128)
+                      : SH_ROPE_GEMM_F32_SMALL_32);
+  const std::uint32_t gx = use_wmma ? 1U : (use_bn128 ? (req->n >> 7U) : (req->n >> 5U));
+  const std::uint32_t bm = use_wmma ? 32U : (use_bm8 ? 8U : 16U);
   PcRopeGemmF32Small pc{req->dst,        r->src,          req->b,          g_rope_tls.table_va,
                         req->kv_indices, req->kv_dst_stride, r->rows,      req->n,
                         r->head_dim,     r->n_head,       r->n_dims,       req->kv_columns,
@@ -3714,8 +3721,8 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
     fpc.M = m;
     fpc.N = n;
     fpc.K = k;
-    if (!submit_shader(ffn_plan.shader, &fpc, sizeof(fpc), n / 128U, div_ceil(m, ffn_plan.tile_m),
-                       1U, false, true)) {
+    if (!submit_shader(ffn_plan.shader, &fpc, sizeof(fpc), n / ffn_plan.tile_n,
+                       div_ceil(m, ffn_plan.tile_m), 1U, false, true)) {
       return false;
     }
     std::swap(tls.a_cpu, tls.a_alt_cpu);

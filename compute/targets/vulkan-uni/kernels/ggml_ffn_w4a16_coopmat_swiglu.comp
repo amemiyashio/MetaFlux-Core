@@ -46,7 +46,6 @@ const uint SB_STRIDE = 9u;
 shared uvec2 smemA[SPEC_TILE_M * SA_STRIDE];
 shared uvec2 smemBG[128u * SB_STRIDE];
 shared uvec2 smemBU[128u * SB_STRIDE];
-shared float16_t smemEdge[4u * 256u];
 
 const float kNegLog2E = -1.4426950408889634;
 
@@ -66,16 +65,22 @@ void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
 
 void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o,
                     F16WriteBuf C1, uint slot, uint lane, uint gr_base, uint gc_base) {
-  const uint base = slot * 256u;
-  coopMatStore(o, smemEdge, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  const uint base = slot * 64u;
+  coopMatStore(o, smemBG, base, 4u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 256u; idx += 32u) {
-    const uint r = idx >> 4u;
-    const uint c = idx & 15u;
+  for (uint idx = lane; idx < 64u; idx += 32u) {
+    const uint r = idx >> 2u;
+    const uint c4 = (idx & 3u) << 2u;
     const uint gr = gr_base + r;
-    const uint gc = gc_base + c;
-    if (gr < pc.M && gc < pc.N) {
-      C1.data[gr * pc.N + gc] = smemEdge[base + idx];
+    if (gr < pc.M) {
+      const uvec2 v = smemBG[base + idx];
+      const vec2 p0 = unpackHalf2x16(v.x);
+      const vec2 p1 = unpackHalf2x16(v.y);
+      const uint gc = gc_base + c4;
+      if (gc + 0u < pc.N) C1.data[gr * pc.N + gc + 0u] = float16_t(p0.x);
+      if (gc + 1u < pc.N) C1.data[gr * pc.N + gc + 1u] = float16_t(p0.y);
+      if (gc + 2u < pc.N) C1.data[gr * pc.N + gc + 2u] = float16_t(p1.x);
+      if (gc + 3u < pc.N) C1.data[gr * pc.N + gc + 3u] = float16_t(p1.y);
     }
   }
   subgroupBarrier();
@@ -279,6 +284,7 @@ void main() {
       }
     }
   } else {
+    barrier();
     if (sg_id < 4u) {
       store_edge_f16(o00, C1, sg_id, lane, gr0, gc0);
       if (sg_cols16 == 2u) store_edge_f16(o01, C1, sg_id, lane, gr0, gc1);

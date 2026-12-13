@@ -64,7 +64,6 @@ shared uvec2 smemB[128u * SB_STRIDE];
 shared float smemSc[256u];
 shared float smemOff[128u];
 shared float smemASum[SPEC_TILE_M];
-shared float smemOut[4u * 256u];
 
 void unpack_u4_exact_u2(uint w, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1024.0hf);
@@ -118,17 +117,19 @@ void load_a8_split_u2(Vec4Buf A4, uint row, uint k4_idx, uint k_v4,
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                 F32WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base,
                 uint split_k, uint part) {
-  const uint base = slot * 256u;
-  coopMatStore(mat, smemOut, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  const uint base = slot * 128u;
+  coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 256u; idx += 32u) {
-    const uint r = idx >> 4u;
-    const uint c = idx & 15u;
+  for (uint idx = lane; idx < 128u; idx += 32u) {
+    const uint r = idx >> 3u;
+    const uint c2 = (idx & 7u) << 1u;
     const uint gr = gr_base + r;
-    const uint gc = gc_base + c;
-    if (gr < pc.M && gc < pc.N) {
-      const uint out_idx = (split_k > 1u) ? ((gr * split_k + part) * pc.N + gc) : (gr * pc.N + gc);
-      C.data[out_idx] = smemOut[base + idx];
+    if (gr < pc.M) {
+      const uvec2 v = smemB[base + idx];
+      const uint gc = gc_base + c2;
+      const uint row_off = (split_k > 1u) ? ((gr * split_k + part) * pc.N) : (gr * pc.N);
+      if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
+      if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
     }
   }
   subgroupBarrier();
@@ -512,6 +513,7 @@ void main() {
       }
     }
   } else {
+    barrier();
     if (sg_id < 4u && gr0 < pc.M) {
       store_tile(acc00, C, sg_id, lane, gr0, gc0, pc.split_k, part);
       if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc1, pc.split_k, part);
