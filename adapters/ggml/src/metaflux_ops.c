@@ -540,12 +540,16 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     return launched;
 }
 
-bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
+static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_f16_va,
+                                        uint64_t had_va, uint32_t had_dim) {
     uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
     float scale = 0.0f;
     if (!dst_f16_va || mf_attn_audit_requested() ||
         !mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale) ||
         d != 128U || node->ne[3] < 1 || node->ne[3] > 32) {
+        return false;
+    }
+    if (had_va != 0ULL && (n_q != 1U || (had_dim != 64U && had_dim != 128U) || (had_va & 15ULL) != 0ULL)) {
         return false;
     }
     const int64_t n_streams = node->ne[3];
@@ -605,7 +609,34 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
                                     (sinks_va != 0ULL ? 32U : 0U) |
                                     (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     bool launched = false;
-    if (n_streams > 1) {
+    if (had_va != 0ULL) {
+        mf_compute_attention_hadamard_request hreq;
+        memset(&hreq, 0, sizeof(hreq));
+        hreq.batch.base = *args;
+        hreq.batch.base.mask_pass = base_mask_pass;
+        hreq.batch.sinks = sinks_va;
+        hreq.batch.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * sizeof(uint16_t);
+        hreq.batch.q_stride_s = (uint64_t) q->nb[3];
+        hreq.batch.k_stride_s = (uint64_t) k->nb[3];
+        hreq.batch.v_stride_s = (uint64_t) v->nb[3];
+        hreq.batch.mask_stride_s = (mask != NULL && mask->ne[3] == n_streams) ? (uint64_t) mask->nb[3] : 0ULL;
+        hreq.batch.n_streams = (uint32_t) n_streams;
+        if (n_streams > 1) {
+            uint32_t disj_bits = 0U;
+            for (int64_t st = 0; st < n_streams; ++st) {
+                const size_t mask_s_off = (size_t) st * (size_t) hreq.batch.mask_stride_s;
+                if (mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv)) {
+                    disj_bits |= (1U << (uint32_t) st);
+                }
+            }
+            hreq.batch.disjoint_mask_bits = disj_bits;
+        } else if (mf_attn_mask_is_disjoint_batch_at(mask, 0U, n_q, n_kv)) {
+            hreq.batch.base.mask_pass |= 2048U;
+        }
+        hreq.had_addr = had_va;
+        hreq.had_dim = had_dim;
+        launched = mf_adapter_compute(MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0);
+    } else if (n_streams > 1) {
         mf_compute_attention_batch_request breq;
         memset(&breq, 0, sizeof(breq));
         breq.base = *args;
@@ -638,6 +669,27 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
         mf_maybe_flush_heavy_quant_prefill(n_q, n_kv, kv_quant);
     }
     return launched;
+}
+
+bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
+    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, 0ULL, 0U);
+}
+
+bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
+                                  uint64_t dst_f16_va) {
+    if (!had_mat || !had_mat->data || had_mat->type != GGML_TYPE_F32 ||
+        had_mat->ne[2] != 1 || had_mat->ne[3] != 1 ||
+        had_mat->ne[0] != had_mat->ne[1] ||
+        (had_mat->ne[0] != 64 && had_mat->ne[0] != 128) ||
+        (size_t)had_mat->nb[0] != sizeof(float) ||
+        (size_t)had_mat->nb[1] != (size_t)had_mat->ne[0] * sizeof(float)) {
+        return false;
+    }
+    uint64_t had_va = 0ULL;
+    if (!mf_tensor_address(had_mat, &had_va) || (had_va & 15ULL) != 0ULL) {
+        return false;
+    }
+    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, had_va, (uint32_t)had_mat->ne[0]);
 }
 
 /* ----------------------------------------------------------- metadata ops */

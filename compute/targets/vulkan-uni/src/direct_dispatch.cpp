@@ -248,7 +248,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("ggml_kv_sparse_score_topk", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
-    make_shader_spec("ggml_flash_attn_gqa128_combine", 48U),
+    make_shader_spec("ggml_flash_attn_gqa128_combine", 56U),
     make_shader_spec("ggml_flash_attn_generic", 112U),
     make_shader_spec("ggml_top_k_f32", 88U),
     make_shader_spec("ggml_argsort_f32", 48U),
@@ -352,7 +352,7 @@ struct alignas(8) PcFlashAttnGqa128 {
   std::uint32_t q_st_t, q_st_h, kv_st_k, kv_st_g, mask_st_t, out_st_h, out_st_t, mask_pass;
 };
 struct alignas(8) PcFlashAttnCombine {
-  std::uint64_t out_addr, scratch_addr, sinks_addr;
+  std::uint64_t out_addr, scratch_addr, sinks_addr, had_addr;
   std::uint32_t n_head, n_q, num_splits, out_st_h, out_st_t, flags;
 };
 struct alignas(8) PcKvSparseScoreF16 {
@@ -430,7 +430,7 @@ static_assert(sizeof(PcGemmAffineCoopMat) >= 56U);
 static_assert(sizeof(PcGemvAffine) >= 60U);
 static_assert(sizeof(PcAttnMaskRanges) >= 40U);
 static_assert(sizeof(PcFlashAttnGqa128) >= 116U);
-static_assert(sizeof(PcFlashAttnCombine) >= 48U);
+static_assert(sizeof(PcFlashAttnCombine) >= 56U);
 static_assert(sizeof(PcFlashAttnGeneric) >= 112U);
 static_assert(sizeof(PcTopKF32) >= 88U);
 static_assert(sizeof(PcArgsortF32) >= 48U);
@@ -2284,7 +2284,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                        std::uint64_t step_params_va,
                                        std::uint32_t eff_mask_pass,
                                        const PcFlashAttnGqa128& base_pc,
-                                       std::uint32_t q_chunks) noexcept {
+                                       std::uint32_t q_chunks,
+                                       std::uint64_t had_addr = 0U,
+                                       std::uint32_t had_flags = 0U) noexcept {
   const auto& cfg = gpu_sparse_config();
   const bool active_for_nq = cfg.enabled || (cfg.paged_suffix_enabled && req->n_q > 1U);
   if (!active_for_nq || req->n_q == 0U || req->n_q > 64U || req->n_kv < cfg.min_ctx_tokens) {
@@ -2309,8 +2311,11 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   const std::uint32_t group = req->n_head / req->n_head_kv;
   const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
   const std::uint32_t min_sparse_coopmat_nq = (pack_heads >= 4U) ? 4U : 8U;
-  const bool use_sparse_coopmat = (req->n_q >= min_sparse_coopmat_nq) && (sinks_va == 0U) &&
-                                  state().coopmat_fp16 &&
+  if (had_addr != 0U && req->n_q != 1U) {
+    return false;
+  }
+  const bool use_sparse_coopmat = (had_addr == 0U) && (req->n_q >= min_sparse_coopmat_nq) &&
+                                  (sinks_va == 0U) && state().coopmat_fp16 &&
                                   attn_mask_prefers_prefill_coopmat(req);
 
   std::uint32_t num_splits = 1U;
@@ -2455,17 +2460,18 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
       return false;
     }
 
-    // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks).
+    // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks + optional fused O_had).
     PcFlashAttnCombine cpc{};
     cpc.out_addr = req->out;
     cpc.scratch_addr = g_attn_split_scratch_tls.va;
     cpc.sinks_addr = sinks_va;
+    cpc.had_addr = had_addr;
     cpc.n_head = req->n_head;
     cpc.n_q = req->n_q;
     cpc.num_splits = num_splits;
     cpc.out_st_h = req->out_st_h;
     cpc.out_st_t = req->out_st_t;
-    cpc.flags = eff_mask_pass;
+    cpc.flags = eff_mask_pass | had_flags;
     if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q, 1U,
                        false, true)) {
       return false;
@@ -2486,7 +2492,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
 }
 
 bool dispatch_attention(const mf_compute_attention_request* req,
-                        std::uint64_t sinks_va = 0U) noexcept {
+                        std::uint64_t sinks_va = 0U, std::uint64_t had_addr = 0U,
+                        std::uint32_t had_flags = 0U) noexcept {
   if (!req || !req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
       !req->n_head_kv || !req->n_q || !req->n_kv || !std::isfinite(req->scale)) {
     return false;
@@ -2577,7 +2584,7 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     // over long restored KV contexts) — supports F16, Q8_0, Q4_0, and asymmetric K/V caches.
     if (!disjoint_batch &&
         try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
-                                          pc, q_chunks)) {
+                                          pc, q_chunks, had_addr, had_flags)) {
       return true;
     }
 
@@ -2586,7 +2593,7 @@ bool dispatch_attention(const mf_compute_attention_request* req,
      * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32).
      * For n_q <= 32, pack 2..4 GQA query heads sharing kv_head into one WG to cut
      * K/V loads & Q8_0/Q4_0 dequantizations by 2x-4x! */
-    if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
+    if (had_addr == 0U && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
       const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
       const std::uint32_t br_eff = 64U / pack_heads;
@@ -2632,23 +2639,27 @@ bool dispatch_attention(const mf_compute_attention_request* req,
           cpc.out_addr = req->out;
           cpc.scratch_addr = g_attn_split_scratch_tls.va;
           cpc.sinks_addr = sinks_va;
+          cpc.had_addr = had_addr;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = split_plan.num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass;
+          cpc.flags = eff_mask_pass | had_flags;
           return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
                                req->n_q, 1U, false, true);
         }
       }
     }
 
+    if (had_addr != 0U) {
+      return false;
+    }
     return submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
                          1U);
   }
 
-  if (req->dv > 256U) return false;
+  if (had_addr != 0U || req->dv > 256U) return false;
   PcFlashAttnGeneric pc{};
   pc.out_addr = req->out;
   pc.q_addr = req->q;
@@ -2677,9 +2688,10 @@ bool dispatch_attention(const mf_compute_attention_request* req,
 bool try_dispatch_gpu_sparse_attention_batch(
     const mf_compute_attention_batch_request* breq, std::uint32_t n_streams,
     const std::uint64_t* ranges_va, const std::uint64_t* step_params_va,
-    std::uint32_t eff_mask_pass, std::uint32_t q_chunks) noexcept {
+    std::uint32_t eff_mask_pass, std::uint32_t q_chunks,
+    std::uint64_t had_addr = 0U, std::uint32_t had_flags = 0U) noexcept {
   if (n_streams == 0U || n_streams > GpuSparseState::kMaxBatchStreams ||
-      breq->disjoint_mask_bits != 0U) {
+      breq->disjoint_mask_bits != 0U || (had_addr != 0U && breq->base.n_q != 1U)) {
     return false;
   }
   const mf_compute_attention_request* req = &breq->base;
@@ -3120,12 +3132,13 @@ bool try_dispatch_gpu_sparse_attention_batch(
         cpc.out_addr = c_va;
         cpc.scratch_addr = 0U;
         cpc.sinks_addr = breq->sinks;
+        cpc.had_addr = had_addr;
         cpc.n_head = req->n_head;
         cpc.n_q = req->n_q;
         cpc.num_splits = num_splits;
         cpc.out_st_h = req->out_st_h;
         cpc.out_st_t = req->out_st_t;
-        cpc.flags = eff_mask_pass | 2048U;
+        cpc.flags = eff_mask_pass | 2048U | had_flags;
         if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
                            n_streams, false, true)) {
           return false;
@@ -3137,12 +3150,13 @@ bool try_dispatch_gpu_sparse_attention_batch(
           cpc.scratch_addr =
               g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
           cpc.sinks_addr = breq->sinks;
+          cpc.had_addr = had_addr;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass;
+          cpc.flags = eff_mask_pass | had_flags;
           if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
                              1U, st > 0U, st + 1U == n_streams)) {
             return false;
@@ -3166,7 +3180,9 @@ bool try_dispatch_gpu_sparse_attention_batch(
   return true;
 }
 
-bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq) noexcept {
+bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
+                              std::uint64_t had_addr = 0U,
+                              std::uint32_t had_flags = 0U) noexcept {
   if (!breq || breq->n_streams == 0U || breq->n_streams > 32U) return false;
   const std::uint32_t n_streams = breq->n_streams;
   if (n_streams == 1U) {
@@ -3268,12 +3284,13 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq) no
 
   // Fast Path A: Multi-stream parallel 4-stage GPU-Sparse DeepSelect attention.
   if (try_dispatch_gpu_sparse_attention_batch(breq, n_streams, ranges_va.data(),
-                                              step_params_va.data(), eff_mask_pass, q_chunks)) {
+                                              step_params_va.data(), eff_mask_pass, q_chunks,
+                                              had_addr, had_flags)) {
     return true;
   }
 
   // Fast Path B: Multi-stream parallel Dense CoopMat (n_q >= 16).
-  if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
+  if (had_addr == 0U && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
     bool all_pref = true;
     for (std::uint32_t st = 0U; st < n_streams; ++st) {
       mf_compute_attention_request st_req = *req;
@@ -3416,12 +3433,13 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq) no
           cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
           cpc.scratch_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
           cpc.sinks_addr = breq->sinks;
+          cpc.had_addr = had_addr;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = split_plan.num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass;
+          cpc.flags = eff_mask_pass | had_flags;
           if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
                              req->n_q, 1U, st > 0U, st + 1U == n_streams)) {
             return false;
@@ -3430,6 +3448,10 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq) no
         return true;
       }
     }
+  }
+
+  if (had_addr != 0U) {
+    return false;
   }
 
   // Fast Path D: Multi-stream parallel single-pass GQA128.
@@ -5834,6 +5856,24 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
       break;
 
     case MF_COMPUTE_ATTENTION:
+      if (call->argument_size == sizeof(mf_compute_attention_hadamard_request)) {
+        const auto* hreq =
+            static_cast<const mf_compute_attention_hadamard_request*>(call->arguments);
+        if (!hreq || !hreq->had_addr || (hreq->had_addr & 15ULL) != 0ULL ||
+            (hreq->had_dim != 64U && hreq->had_dim != 128U) ||
+            hreq->batch.base.dv != 128U || hreq->batch.base.n_q != 1U ||
+            hreq->batch.n_streams == 0U) {
+          ok = false;
+          break;
+        }
+        const std::uint32_t had_flags = (hreq->had_dim == 64U) ? 4096U : 8192U;
+        if (hreq->batch.n_streams > 1U) {
+          ok = dispatch_attention_batch(&hreq->batch, hreq->had_addr, had_flags);
+        } else {
+          ok = dispatch_attention(&hreq->batch.base, hreq->batch.sinks, hreq->had_addr, had_flags);
+        }
+        break;
+      }
       if (call->argument_size == sizeof(mf_compute_attention_batch_request)) {
         ok = dispatch_attention_batch(
             static_cast<const mf_compute_attention_batch_request*>(call->arguments));

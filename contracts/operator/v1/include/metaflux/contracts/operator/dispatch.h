@@ -181,6 +181,14 @@ typedef struct mf_compute_attention_batch_request {
   uint32_t n_streams;
   uint32_t disjoint_mask_bits;
 } mf_compute_attention_batch_request;
+/* Additive attention + fused output Hadamard rotation (64x64 or 128x128) request:
+ * executes Hadamard directly in FlashDecoding Combine before writing F16/F32 output. */
+typedef struct mf_compute_attention_hadamard_request {
+  mf_compute_attention_batch_request batch;
+  uint64_t had_addr;
+  uint32_t had_dim;
+  uint32_t pad;
+} mf_compute_attention_hadamard_request;
 /* Copy compact F32 rows into an F16 KV arena at I64 row indices. Strides are
  * bytes; the caller validates indices as part of input scheduling. */
 typedef struct mf_compute_kv_rows_request {

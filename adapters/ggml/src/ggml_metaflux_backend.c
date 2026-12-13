@@ -1030,6 +1030,32 @@ vk_dispatch_retry:
             }
             case GGML_OP_FLASH_ATTN_EXT: {
                 metaflux_kvtier_observe_attention(node);
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&
+                    !metaflux_kvtier_paged_exec_enabled()) {
+                    const struct ggml_tensor * attn_had = NULL;
+                    struct ggml_tensor * had_view = NULL;
+                    int had_end_idx = -1;
+                    if (metaflux_can_fuse_attn_had_f16(cgraph, i, n_nodes, last_exec, &uses,
+                                                       f16_cast_allow_m1, &attn_had, &had_view,
+                                                       &had_end_idx)) {
+                        uint64_t f16_va = 0, src_va = 0;
+                        const uint32_t m_rows = (uint32_t)had_view->ne[1];
+                        const uint32_t k_cols = (uint32_t)had_view->ne[0];
+                        if (mf_tensor_address(had_view, &src_va) &&
+                            mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
+                            mf_ops_dispatch_attn_had_f16(node, attn_had, f16_va)) {
+                            retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
+                            activation.tensor = NULL;
+                            const uint64_t v = input_version(&activation, had_view);
+                            mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
+                            last_gpu_node = had_view;
+                            i = had_end_idx;
+                            continue;
+                        }
+                    }
+                }
+#endif
                 struct ggml_tensor * attn_view = NULL;
                 if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&
                     metaflux_can_fuse_attn_f16(cgraph, i, n_nodes, last_exec, &uses, f16_cast_allow_m1, &attn_view)) {

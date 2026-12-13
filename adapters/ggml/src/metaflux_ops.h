@@ -19,6 +19,8 @@ bool mf_ops_dispatch(struct ggml_tensor * node);
 bool mf_ops_dispatch_versioned(struct ggml_tensor * node, uint64_t version);
 bool mf_ops_dispatch_glu_f16(struct ggml_tensor * node, uint64_t dst_f16_va);
 bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va);
+bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
+                                  uint64_t dst_f16_va);
 bool mf_ops_small_f32_matmul_supported(const struct ggml_tensor * node);
 bool mf_ops_dispatch_small_f32_matmul_f16(struct ggml_tensor * node, uint64_t dst_f16_va,
                                           bool no_barrier);

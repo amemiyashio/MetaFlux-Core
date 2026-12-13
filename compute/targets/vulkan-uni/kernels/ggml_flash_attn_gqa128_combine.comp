@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -31,12 +32,13 @@ layout(push_constant, std430) uniform Push {
   uint64_t out_addr;
   uint64_t scratch_addr;
   uint64_t sinks_addr;
+  uint64_t had_addr; // optional row-major F32 Hadamard matrix (64x64 if bit12, 128x128 if bit13)
   uint n_head;
   uint n_q;
   uint num_splits;
   uint out_st_h;
   uint out_st_t;
-  uint flags; // bit1: out_f16, bit5: has_sinks, bit11: batched_streams (out_addr = desc[gl_WorkGroupID.z])
+  uint flags; // bit1: out_f16, bit5: has_sinks, bit11: batched_streams, bit12: had_64, bit13: had_128
 } pc;
 
 const float kLog2E = 1.4426950408889634;
@@ -99,7 +101,42 @@ void main() {
     inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
   }
 
-  const vec4 out_v = o_final * inv_l;
+  vec4 out_v = o_final * inv_l;
+  if ((pc.flags & 4096u) != 0u && pc.had_addr != 0ul) {
+    // Fused 64x64 Walsh-Hadamard output rotation in-register via Wave32 subgroupShuffle (0 LDS, 0 barriers):
+    // lanes 0..15 rotate out[0..63], lanes 16..31 rotate out[64..127] simultaneously.
+    const uint half_lane = lane & 16u;
+    const uint c4 = (lane & 15u) << 2u;
+    Vec4In B0 = Vec4In(pc.had_addr + uint64_t(c4 + 0u) * 256ul);
+    Vec4In B1 = Vec4In(pc.had_addr + uint64_t(c4 + 1u) * 256ul);
+    Vec4In B2 = Vec4In(pc.had_addr + uint64_t(c4 + 2u) * 256ul);
+    Vec4In B3 = Vec4In(pc.had_addr + uint64_t(c4 + 3u) * 256ul);
+    vec4 rot_v = vec4(0.0);
+    for (uint s = 0u; s < 16u; ++s) {
+      const vec4 xv = subgroupShuffle(out_v, half_lane + s);
+      rot_v.x += dot(xv, B0.data[s]);
+      rot_v.y += dot(xv, B1.data[s]);
+      rot_v.z += dot(xv, B2.data[s]);
+      rot_v.w += dot(xv, B3.data[s]);
+    }
+    out_v = rot_v;
+  } else if ((pc.flags & 8192u) != 0u && pc.had_addr != 0ul) {
+    // Fused 128x128 Walsh-Hadamard output rotation in-register via Wave32 subgroupShuffle.
+    const uint c4 = lane << 2u;
+    Vec4In B0 = Vec4In(pc.had_addr + uint64_t(c4 + 0u) * 512ul);
+    Vec4In B1 = Vec4In(pc.had_addr + uint64_t(c4 + 1u) * 512ul);
+    Vec4In B2 = Vec4In(pc.had_addr + uint64_t(c4 + 2u) * 512ul);
+    Vec4In B3 = Vec4In(pc.had_addr + uint64_t(c4 + 3u) * 512ul);
+    vec4 rot_v = vec4(0.0);
+    for (uint s = 0u; s < 32u; ++s) {
+      const vec4 xv = subgroupShuffle(out_v, s);
+      rot_v.x += dot(xv, B0.data[s]);
+      rot_v.y += dot(xv, B1.data[s]);
+      rot_v.z += dot(xv, B2.data[s]);
+      rot_v.w += dot(xv, B3.data[s]);
+    }
+    out_v = rot_v;
+  }
   if ((pc.flags & 2u) != 0u) {
     const uint64_t o_row =
         out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;

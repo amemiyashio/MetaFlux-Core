@@ -186,6 +186,10 @@ bool metaflux_can_fuse_rope_kv(const struct ggml_cgraph * cgraph, int index, int
 bool metaflux_can_fuse_attn_f16(const struct ggml_cgraph * cgraph, int index, int n_nodes,
                                 int last_exec, const mf_use_table_t * uses, bool allow_m1,
                                 struct ggml_tensor ** out_view);
+bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                    int last_exec, const mf_use_table_t * uses, bool allow_m1,
+                                    const struct ggml_tensor ** out_had_mat,
+                                    struct ggml_tensor ** out_view, int * out_end_idx);
 bool metaflux_can_fuse_small_f32_matmul_f16(const struct ggml_cgraph * cgraph, int index,
                                             int n_nodes, int last_exec,
                                             const mf_use_table_t * uses, bool allow_m1,

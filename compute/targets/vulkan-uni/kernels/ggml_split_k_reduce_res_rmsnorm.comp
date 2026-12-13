@@ -72,16 +72,11 @@ void main() {
   }
   barrier();
 
-  if (tid == 0u) {
-    float total = 0.0;
-    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
-      total += s_wave[w];
-    }
-    s_wave[0] = inversesqrt(total / float(pc.N) + pc.eps);
+  float total = 0.0;
+  for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+    total += s_wave[w];
   }
-  barrier();
-
-  const float scale = s_wave[0];
+  const float scale = inversesqrt(total / float(pc.N) + pc.eps);
   Vec4In G = Vec4In(pc.gamma_addr);
   for (uint k = 0u; k < 4u; ++k) {
     const uint c4 = tid + k * 256u;
