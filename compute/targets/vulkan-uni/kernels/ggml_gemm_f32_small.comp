@@ -71,15 +71,15 @@ void main() {
     vec4 c2 = vec4(0.0);
     vec4 c3 = vec4(0.0);
 
+    vec4 va = (row_base + load_r < pc.M)
+                  ? A4.data[(row_base + load_r) * k4_stride + load_k4]
+                  : vec4(0.0);
+    vec4 vb = (col_base + load_r < pc.N)
+                  ? B4.data[(col_base + load_r) * k4_stride + load_k4]
+                  : vec4(0.0);
+    const uint lk = load_k4 * 4u;
+
     for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-      const uint k4_off = (k0 >> 2u) + load_k4;
-      const vec4 va = (row_base + load_r < pc.M)
-                          ? A4.data[(row_base + load_r) * k4_stride + k4_off]
-                          : vec4(0.0);
-      const vec4 vb = (col_base + load_r < pc.N)
-                          ? B4.data[(col_base + load_r) * k4_stride + k4_off]
-                          : vec4(0.0);
-      const uint lk = load_k4 * 4u;
       lds_a[(lk + 0u) * LDS_STRIDE + load_r] = va.x;
       lds_a[(lk + 1u) * LDS_STRIDE + load_r] = va.y;
       lds_a[(lk + 2u) * LDS_STRIDE + load_r] = va.z;
@@ -90,6 +90,17 @@ void main() {
       lds_b[(lk + 3u) * LDS_STRIDE + load_r] = vb.w;
       barrier();
 
+      const uint nk0 = k0 + 16u;
+      if (nk0 < pc.K) {
+        const uint nk4_off = (nk0 >> 2u) + load_k4;
+        va = (row_base + load_r < pc.M)
+                 ? A4.data[(row_base + load_r) * k4_stride + nk4_off]
+                 : vec4(0.0);
+        vb = (col_base + load_r < pc.N)
+                 ? B4.data[(col_base + load_r) * k4_stride + nk4_off]
+                 : vec4(0.0);
+      }
+
       for (uint kk = 0u; kk < 16u; ++kk) {
         const uint base_k = kk * LDS_STRIDE;
         const vec4 bv = vec4(lds_b[base_k + bc + 0u], lds_b[base_k + bc + 1u],
@@ -99,7 +110,9 @@ void main() {
         c2 = fma(vec4(lds_a[base_k + ar + 2u]), bv, c2);
         c3 = fma(vec4(lds_a[base_k + ar + 3u]), bv, c3);
       }
-      barrier();
+      if (nk0 < pc.K) {
+        barrier();
+      }
     }
 
     const uint gc = col_base + bc;

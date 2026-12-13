@@ -5,6 +5,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -27,6 +28,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uve
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
   uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4In {
+  u16vec4 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
   float data[];
@@ -95,14 +99,14 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
   const uint dst_base = smem_row_off + blk * 4u;
   if (!is_q4) {
     const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    U16In B = U16In(b);
-    const float d = unpackHalf2x16(uint(B.data[0])).x;
+    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    U16Vec4In Q4 = U16Vec4In(b + 2ul);
     for (uint g = 0u; g < 4u; ++g) {
-      const uint p = 1u + g * 4u;
-      const int w0 = int(uint(B.data[p + 0u]));
-      const int w1 = int(uint(B.data[p + 1u]));
-      const int w2 = int(uint(B.data[p + 2u]));
-      const int w3 = int(uint(B.data[p + 3u]));
+      const u16vec4 qv = Q4.data[g];
+      const int w0 = int(uint(qv.x));
+      const int w1 = int(uint(qv.y));
+      const int w2 = int(uint(qv.z));
+      const int w3 = int(uint(qv.w));
       smemKV[dst_base + g] = uvec4(
           packHalf2x16(vec2(d * float(bitfieldExtract(w0, 0, 8)),
                             d * float(bitfieldExtract(w0, 8, 8)))),
@@ -115,14 +119,14 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
     }
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    U16In B = U16In(b);
-    const float d = unpackHalf2x16(uint(B.data[0])).x;
+    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    U16Vec4In Q4 = U16Vec4In(b + 2ul);
     for (uint g = 0u; g < 2u; ++g) {
-      const uint p = 1u + g * 4u;
-      const uint w0 = uint(B.data[p + 0u]);
-      const uint w1 = uint(B.data[p + 1u]);
-      const uint w2 = uint(B.data[p + 2u]);
-      const uint w3 = uint(B.data[p + 3u]);
+      const u16vec4 qv = Q4.data[g];
+      const uint w0 = uint(qv.x);
+      const uint w1 = uint(qv.y);
+      const uint w2 = uint(qv.z);
+      const uint w3 = uint(qv.w);
       smemKV[dst_base + g] = uvec4(
           packHalf2x16(vec2(d * float(int(w0 & 15u) - 8),
                             d * float(int((w0 >> 8u) & 15u) - 8))),
@@ -142,6 +146,35 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
           packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
                             d * float(int((w3 >> 12u) & 15u) - 8))));
     }
+  }
+}
+
+void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, uint dst_base) {
+  const float d = unpackHalf2x16(uint(d_bits)).x;
+  const u16vec4 qvs[2] = u16vec4[2](qv0, qv1);
+  for (uint g = 0u; g < 2u; ++g) {
+    const uint w0 = uint(qvs[g].x);
+    const uint w1 = uint(qvs[g].y);
+    const uint w2 = uint(qvs[g].z);
+    const uint w3 = uint(qvs[g].w);
+    smemKV[dst_base + g] = uvec4(
+        packHalf2x16(vec2(d * float(int(w0 & 15u) - 8),
+                          d * float(int((w0 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int(w1 & 15u) - 8),
+                          d * float(int((w1 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int(w2 & 15u) - 8),
+                          d * float(int((w2 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int(w3 & 15u) - 8),
+                          d * float(int((w3 >> 8u) & 15u) - 8))));
+    smemKV[dst_base + 2u + g] = uvec4(
+        packHalf2x16(vec2(d * float(int((w0 >> 4u) & 15u) - 8),
+                          d * float(int((w0 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w1 >> 4u) & 15u) - 8),
+                          d * float(int((w1 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w2 >> 4u) & 15u) - 8),
+                          d * float(int((w2 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
+                          d * float(int((w3 >> 12u) & 15u) - 8))));
   }
 }
 
@@ -452,6 +485,11 @@ void main() {
         for (uint g = 0u; g < 4u; ++g) smemKV[kb + g] = uvec4(0u);
       }
     }
+    // Overlap Q4_0 V global loads in registers across Q*K WMMA + online softmax!
+    const bool overlap_v_q4 = v_q4;
+    uint16_t vq4_d = uint16_t(0u);
+    u16vec4 vq4_0 = u16vec4(0u);
+    u16vec4 vq4_1 = u16vec4(0u);
     if (!v_quant) {
       for (uint idx = tid; idx < BC * 16u; idx += 128u) {
         const uint j = idx >> 4u;
@@ -460,7 +498,7 @@ void main() {
             (j < tile_len) ? Uvec4In(v_head_addr + uint64_t(kv_start + j) * v_row_bytes).data[dv]
                            : uvec4(0u);
       }
-    } else {
+    } else if (!overlap_v_q4) {
       const uint j = tid >> 2u;
       const uint blk = tid & 3u;
       const uint v_row_off = (32u + j) * KV_STRIDE;
@@ -472,6 +510,18 @@ void main() {
       }
     }
     barrier();
+
+    if (overlap_v_q4) {
+      const uint j = tid >> 2u;
+      const uint blk = tid & 3u;
+      if (j < tile_len) {
+        const uint64_t vb_addr = v_head_addr + uint64_t(kv_start + j) * v_row_bytes + uint64_t(blk) * 18ul;
+        vq4_d = U16In(vb_addr).data[0];
+        U16Vec4In VQ4 = U16Vec4In(vb_addr + 2ul);
+        vq4_0 = VQ4.data[0];
+        vq4_1 = VQ4.data[1];
+      }
+    }
 
     if (head_valid && q_row_base < pc.n_q) {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
@@ -593,8 +643,9 @@ void main() {
 
       float local_sum = 0.0;
       float p_f[16];
+      const float neg_max_l2e = -new_max * kLog2E;
       for (uint c = 0u; c < 16u; ++c) {
-        const float pv = (vals[c] > -1.0e+30) ? exp2((vals[c] - new_max) * kLog2E) : 0.0;
+        const float pv = (vals[c] > -1.0e+30) ? exp2(fma(vals[c], kLog2E, neg_max_l2e)) : 0.0;
         p_f[c] = pv;
         local_sum += pv;
       }
@@ -621,7 +672,21 @@ void main() {
 
       m_max = new_max;
       l_sum = fma(l_sum, rescale, tile_sum);
+    }
 
+    if (overlap_v_q4) {
+      const uint j = tid >> 2u;
+      const uint blk = tid & 3u;
+      const uint dst_base = (32u + j) * KV_STRIDE + blk * 4u;
+      if (j < tile_len) {
+        store_kv_quant_q4_regs(vq4_d, vq4_0, vq4_1, dst_base);
+      } else {
+        for (uint g = 0u; g < 4u; ++g) smemKV[dst_base + g] = uvec4(0u);
+      }
+      barrier();
+    }
+
+    if (head_valid && q_row_base < pc.n_q) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p0, p1;
       coopMatLoad(p0, smemP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       coopMatLoad(p1, smemP, sg_p_base + 2u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
