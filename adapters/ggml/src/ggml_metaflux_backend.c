@@ -773,6 +773,11 @@ vk_dispatch_retry:
     uint32_t deferred_qkv_count = 0U;
     const struct ggml_tensor * deferred_qkv_redirect_rope = NULL;
     uint64_t deferred_qkv_redirect_va = 0ULL;
+    const void * conc_dst[2] = {NULL, NULL};
+    size_t conc_dst_bytes[2] = {0, 0};
+    const void * conc_src[2] = {NULL, NULL};
+    size_t conc_src_bytes[2] = {0, 0};
+    uint32_t conc_count = 0U;
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (ggml_is_empty(node)) continue;
@@ -785,6 +790,9 @@ vk_dispatch_retry:
             mf_queue_set_graph_final(true);
         }
 
+        if (op != GGML_OP_ROPE && op != GGML_OP_MUL_MAT && op != GGML_OP_SET_ROWS) {
+            conc_count = 0U;
+        }
         if (op != GGML_OP_ROPE) {
             prev_rope_dst = NULL;
             prev_rope_bytes = 0;
@@ -1096,14 +1104,34 @@ vk_dispatch_retry:
                     const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
                     const uint64_t src_ov =
                         (deferred_qkv_redirect_rope == node) ? deferred_qkv_redirect_va : 0ULL;
-                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, src_ov, rv, false)) {
+                    struct ggml_tensor * rg_written = rg_kv ? rg_kv : rg_mm;
+                    const void * rg_src_ptr = (src_ov != 0ULL) ? NULL : node->src[0]->data;
+                    const size_t rg_src_bytes = (src_ov != 0ULL) ? 0 : ggml_nbytes(node->src[0]);
+                    const size_t rg_dst_bytes = ggml_nbytes(rg_written);
+                    bool rg_nb = (conc_count > 0U && rg_end_idx < last_exec && rg_written->data != NULL);
+                    for (uint32_t ci = 0U; ci < conc_count && rg_nb; ++ci) {
+                        if (!metaflux_ranges_disjoint(rg_written->data, rg_dst_bytes, conc_dst[ci], conc_dst_bytes[ci]) ||
+                            (conc_src[ci] && !metaflux_ranges_disjoint(rg_written->data, rg_dst_bytes, conc_src[ci], conc_src_bytes[ci])) ||
+                            (rg_src_ptr && !metaflux_ranges_disjoint(rg_src_ptr, rg_src_bytes, conc_dst[ci], conc_dst_bytes[ci]))) {
+                            rg_nb = false;
+                        }
+                    }
+                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, src_ov, rv, rg_nb)) {
                         if (deferred_qkv_redirect_rope == node) {
                             deferred_qkv_redirect_rope = NULL;
                             deferred_qkv_redirect_va = 0ULL;
                         }
+                        if (!rg_nb) conc_count = 0U;
+                        if (conc_count < 2U && rg_written->data != NULL) {
+                            conc_dst[conc_count] = rg_written->data;
+                            conc_dst_bytes[conc_count] = rg_dst_bytes;
+                            conc_src[conc_count] = rg_src_ptr;
+                            conc_src_bytes[conc_count] = rg_src_bytes;
+                            ++conc_count;
+                        }
                         prev_rope_dst = NULL;
                         prev_rope_bytes = 0;
-                        struct ggml_tensor * written = rg_kv ? rg_kv : rg_mm;
+                        struct ggml_tensor * written = rg_written;
                         if (positions.tensor || activation.tensor) {
                             const size_t wb = ggml_nbytes(written);
                             retire_written_input(&positions, (uintptr_t)written->data, wb);
@@ -1129,6 +1157,7 @@ vk_dispatch_retry:
                         metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
                                                  rope_kv->data, ggml_nbytes(rope_kv));
                     if (mf_ops_dispatch_rope_kv(node, rope_kv, rv, rope_kv_nb)) {
+                        conc_count = 0U;
                         prev_rope_dst = NULL;
                         prev_rope_bytes = 0;
                         if (positions.tensor || activation.tensor) {
@@ -1166,6 +1195,7 @@ vk_dispatch_retry:
                     }
                 }
                 const uint64_t rope_version = rope_enabled ? input_version(&positions, node->src[1]) : 0;
+                conc_count = 0U;
                 dispatched = mf_ops_dispatch_versioned(node, rope_version);
                 if (dispatched && node->data != NULL) {
                     prev_rope_dst = node->data;
@@ -1199,6 +1229,9 @@ vk_dispatch_retry:
                     if (skipped) continue;
                 }
 #endif
+                if (mf_mul_mat_supported(node)) {
+                    conc_count = 0U;
+                }
                 struct ggml_tensor * mrn_residual = NULL;
                 struct ggml_tensor * mrn_gamma = NULL;
                 if (fuse_mm_res_norm_cached != 0 && fuse_res_norm_cached != 0 &&
@@ -1362,7 +1395,27 @@ vk_dispatch_retry:
                         if (small_kv_immediate && small_kv_idx == last_exec) {
                             mf_queue_set_graph_final(true);
                         }
-                        if (mf_ops_dispatch_small_f32_matmul_kv(node, small_kv, false)) {
+                        const size_t sk_dst_bytes = ggml_nbytes(small_kv);
+                        const void * sk_src_ptr = node->src[1] ? node->src[1]->data : NULL;
+                        const size_t sk_src_bytes = sk_src_ptr ? ggml_nbytes(node->src[1]) : 0;
+                        bool sk_nb = (conc_count > 0U && small_kv->data != NULL &&
+                                      (!small_kv_immediate || small_kv_idx < last_exec));
+                        for (uint32_t ci = 0U; ci < conc_count && sk_nb; ++ci) {
+                            if (!metaflux_ranges_disjoint(small_kv->data, sk_dst_bytes, conc_dst[ci], conc_dst_bytes[ci]) ||
+                                (conc_src[ci] && !metaflux_ranges_disjoint(small_kv->data, sk_dst_bytes, conc_src[ci], conc_src_bytes[ci])) ||
+                                (sk_src_ptr && !metaflux_ranges_disjoint(sk_src_ptr, sk_src_bytes, conc_dst[ci], conc_dst_bytes[ci]))) {
+                                sk_nb = false;
+                            }
+                        }
+                        if (mf_ops_dispatch_small_f32_matmul_kv(node, small_kv, sk_nb)) {
+                            if (!sk_nb) conc_count = 0U;
+                            if (conc_count < 2U && small_kv->data != NULL) {
+                                conc_dst[conc_count] = small_kv->data;
+                                conc_dst_bytes[conc_count] = sk_dst_bytes;
+                                conc_src[conc_count] = sk_src_ptr;
+                                conc_src_bytes[conc_count] = sk_src_bytes;
+                                ++conc_count;
+                            }
                             if (positions.tensor || activation.tensor) {
                                 const size_t kv_bytes = ggml_nbytes(small_kv);
                                 retire_written_input(&positions, (uintptr_t)small_kv->data, kv_bytes);
@@ -1383,6 +1436,7 @@ vk_dispatch_retry:
                         metaflux_can_fuse_small_f32_matmul_f16(cgraph, i, n_nodes, last_exec, &uses,
                                                                f16_cast_allow_m1, &small_view,
                                                                &small_end_idx)) {
+                        conc_count = 0U;
                         uint64_t f16_va = 0, src_va = 0;
                         const uint32_t m_rows = (uint32_t)small_view->ne[1];
                         const uint32_t k_cols = (uint32_t)small_view->ne[0];
@@ -1399,6 +1453,7 @@ vk_dispatch_retry:
                         }
                     }
 #endif
+                    conc_count = 0U;
                     dispatched = mf_ops_dispatch_versioned(node, 0);
                 }
                 break;
@@ -1409,6 +1464,7 @@ vk_dispatch_retry:
                     dispatched = true;
                     break;
                 }
+                conc_count = 0U;
                 const bool sr_nb = prev_set_rows_dst != NULL && i < last_exec &&
                     node->data != NULL && node->src[0] != NULL && node->src[0]->data != NULL &&
                     metaflux_ranges_disjoint(node->data, ggml_nbytes(node),

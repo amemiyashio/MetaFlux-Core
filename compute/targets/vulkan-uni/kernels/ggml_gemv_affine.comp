@@ -17,8 +17,8 @@
 //   mode == 2: I6_AFFINE_GROUP16
 //   mode == 3: I6_BLOCK256_GROUP16
 //   SPEC_ROWS_CAP in {2, 4, 8, 16}: unified Wave32 subgroupBroadcast + subgroupAdd path (0 LDS, 0 barriers).
-// Grid: (ceil((N/4)/256), ceil(M/SPEC_ROWS_CAP), split_k).
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// Grid: (ceil((N/4)/64), ceil(M/SPEC_ROWS_CAP), split_k).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_MODE = 255u;
 layout(constant_id = 1) const uint SPEC_HAS_OFF = 2u;
@@ -100,7 +100,7 @@ void main() {
   const bool eff_has_off =
       (SPEC_HAS_OFF == 2u) ? (pc.offsets_addr != 0ul) : (SPEC_HAS_OFF != 0u);
 
-  const uint sg_base_col4 = (gl_WorkGroupID.x * 256u) + (gl_SubgroupID * 32u);
+  const uint sg_base_col4 = (gl_WorkGroupID.x * 64u) + (gl_SubgroupID * 32u);
   if (sg_base_col4 >= n4) {
     return;
   }
@@ -229,14 +229,28 @@ void main() {
           if (SPEC_ROWS_CAP >= 8u) {
             for (uint l = 0u; l < 8u; ++l) {
               const vec4 q = unpack4_i6_f32(w0, w2, l << 2u, l << 1u) * sc;
-              for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
-                acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], hb + l)), q, acc[r]);
+              for (uint r = 0u; r < SPEC_ROWS_CAP; r += 4u) {
+                const float a0 = subgroupBroadcast(a_lane[r + 0u], hb + l);
+                const float a1 = subgroupBroadcast(a_lane[r + 1u], hb + l);
+                const float a2 = subgroupBroadcast(a_lane[r + 2u], hb + l);
+                const float a3 = subgroupBroadcast(a_lane[r + 3u], hb + l);
+                acc[r + 0u] = fma(vec4(a0), q, acc[r + 0u]);
+                acc[r + 1u] = fma(vec4(a1), q, acc[r + 1u]);
+                acc[r + 2u] = fma(vec4(a2), q, acc[r + 2u]);
+                acc[r + 3u] = fma(vec4(a3), q, acc[r + 3u]);
               }
             }
             for (uint l = 0u; l < 8u; ++l) {
               const vec4 q = unpack4_i6_f32(w1, w2, l << 2u, (8u + l) << 1u) * sc;
-              for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
-                acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], hb + 8u + l)), q, acc[r]);
+              for (uint r = 0u; r < SPEC_ROWS_CAP; r += 4u) {
+                const float a0 = subgroupBroadcast(a_lane[r + 0u], hb + 8u + l);
+                const float a1 = subgroupBroadcast(a_lane[r + 1u], hb + 8u + l);
+                const float a2 = subgroupBroadcast(a_lane[r + 2u], hb + 8u + l);
+                const float a3 = subgroupBroadcast(a_lane[r + 3u], hb + 8u + l);
+                acc[r + 0u] = fma(vec4(a0), q, acc[r + 0u]);
+                acc[r + 1u] = fma(vec4(a1), q, acc[r + 1u]);
+                acc[r + 2u] = fma(vec4(a2), q, acc[r + 2u]);
+                acc[r + 3u] = fma(vec4(a3), q, acc[r + 3u]);
               }
             }
           } else {

@@ -149,6 +149,28 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint dst_row
   }
 }
 
+// Unpacks preloaded Q8_0 block registers (d, v0..v3) into 8 uvec2s in smemKV.
+void store_kv_quant_q8_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, u16vec4 v2, u16vec4 v3,
+                            uint dst_base) {
+  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+  smemKV[dst_base + 0u] =
+      uvec2(unpack_q8_pair_f16(uint(v0.x), d2), unpack_q8_pair_f16(uint(v0.y), d2));
+  smemKV[dst_base + 1u] =
+      uvec2(unpack_q8_pair_f16(uint(v0.z), d2), unpack_q8_pair_f16(uint(v0.w), d2));
+  smemKV[dst_base + 2u] =
+      uvec2(unpack_q8_pair_f16(uint(v1.x), d2), unpack_q8_pair_f16(uint(v1.y), d2));
+  smemKV[dst_base + 3u] =
+      uvec2(unpack_q8_pair_f16(uint(v1.z), d2), unpack_q8_pair_f16(uint(v1.w), d2));
+  smemKV[dst_base + 4u] =
+      uvec2(unpack_q8_pair_f16(uint(v2.x), d2), unpack_q8_pair_f16(uint(v2.y), d2));
+  smemKV[dst_base + 5u] =
+      uvec2(unpack_q8_pair_f16(uint(v2.z), d2), unpack_q8_pair_f16(uint(v2.w), d2));
+  smemKV[dst_base + 6u] =
+      uvec2(unpack_q8_pair_f16(uint(v3.x), d2), unpack_q8_pair_f16(uint(v3.y), d2));
+  smemKV[dst_base + 7u] =
+      uvec2(unpack_q8_pair_f16(uint(v3.z), d2), unpack_q8_pair_f16(uint(v3.w), d2));
+}
+
 // Unpacks preloaded Q4_0 block registers (d, v0, v1) into 8 uvec2s in smemKV.
 void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, uint dst_base) {
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
@@ -351,6 +373,44 @@ void main() {
         smemKV[j * KV_STRIDE + dv * 2u + 0u] = v.xy;
         smemKV[j * KV_STRIDE + dv * 2u + 1u] = v.zw;
       }
+    } else if (k_q8) {
+      // Batch-issue both load_j0 and load_j1 Q8_0 global loads in parallel before unpacking so
+      // DDR5 DRAM latencies overlap instead of serializing load_j0 -> unpack -> load_j1.
+      uint16_t kq0_d = uint16_t(0u), kq1_d = uint16_t(0u);
+      u16vec4 kq0_0 = u16vec4(0u), kq0_1 = u16vec4(0u), kq0_2 = u16vec4(0u), kq0_3 = u16vec4(0u);
+      u16vec4 kq1_0 = u16vec4(0u), kq1_1 = u16vec4(0u), kq1_2 = u16vec4(0u), kq1_3 = u16vec4(0u);
+      if (load_j0 < page_len) {
+        const uint64_t kb0 =
+            k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes + uint64_t(load_blk) * 34ul;
+        kq0_d = U16In(kb0).data[0];
+        U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
+        kq0_0 = KQ0.data[0];
+        kq0_1 = KQ0.data[1];
+        kq0_2 = KQ0.data[2];
+        kq0_3 = KQ0.data[3];
+      }
+      if (load_j1 < page_len) {
+        const uint64_t kb1 =
+            k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes + uint64_t(load_blk) * 34ul;
+        kq1_d = U16In(kb1).data[0];
+        U16Vec4In KQ1 = U16Vec4In(kb1 + 2ul);
+        kq1_0 = KQ1.data[0];
+        kq1_1 = KQ1.data[1];
+        kq1_2 = KQ1.data[2];
+        kq1_3 = KQ1.data[3];
+      }
+      const uint kb0_off = load_j0 * KV_STRIDE + load_blk * 8u;
+      if (load_j0 < page_len) {
+        store_kv_quant_q8_regs(kq0_d, kq0_0, kq0_1, kq0_2, kq0_3, kb0_off);
+      } else {
+        for (uint g = 0u; g < 8u; ++g) smemKV[kb0_off + g] = uvec2(0u);
+      }
+      const uint kb1_off = load_j1 * KV_STRIDE + load_blk * 8u;
+      if (load_j1 < page_len) {
+        store_kv_quant_q8_regs(kq1_d, kq1_0, kq1_1, kq1_2, kq1_3, kb1_off);
+      } else {
+        for (uint g = 0u; g < 8u; ++g) smemKV[kb1_off + g] = uvec2(0u);
+      }
     } else {
       if (load_j0 < page_len) {
         load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes,
@@ -485,11 +545,10 @@ void main() {
           }
 
           float local_sum = 0.0;
-          float p_f[8];
           const float neg_max_l2e = -new_max * kLog2E;
           for (uint c = 0u; c < 8u; ++c) {
             const float pv = (vals[c] > -1.0e+30) ? exp2(fma(vals[c], kLog2E, neg_max_l2e)) : 0.0;
-            p_f[c] = pv;
+            vals[c] = pv;
             local_sum += pv;
           }
           const float peer_sum = subgroupShuffleXor(local_sum, 1u);
@@ -514,8 +573,8 @@ void main() {
 
           // Write FP16 P[16, 16] directly into smemS (reusing smemS after S/rescale finish).
           smemS[sg_s_base + row_local * 2u + half_id] =
-              uvec4(packHalf2x16(vec2(p_f[0], p_f[1])), packHalf2x16(vec2(p_f[2], p_f[3])),
-                    packHalf2x16(vec2(p_f[4], p_f[5])), packHalf2x16(vec2(p_f[6], p_f[7])));
+              uvec4(packHalf2x16(vec2(vals[0], vals[1])), packHalf2x16(vec2(vals[2], vals[3])),
+                    packHalf2x16(vec2(vals[4], vals[5])), packHalf2x16(vec2(vals[6], vals[7])));
           m_max = new_max;
           l_sum = fma(l_sum, rescale, tile_sum);
         }
@@ -594,63 +653,115 @@ void main() {
     }
   }
 
-  // Epilogue: combine all 4 waves' (m, l, O) reusing dead smemKV (for ML) + smemS (for O)
-  // and write [n_head, num_splits, 132] f32 split_scratch records for ggml_flash_attn_gqa128_combine.
+  // Epilogue: 2-pass 4-barrier combine reusing dead smemS (for ML) + smemKV (for 4 tiles/wave =
+  // 16,384 B <= 16,896 B) so 16 threads/head (112 active on Qwen2.5-7B) write all 128 floats in
+  // 2 coalesced passes instead of 8 serial single-tile passes (cuts 17 barriers -> 4 barriers!).
   barrier();
   if (half_id == 0u) {
-    smemKV[sg_id * 16u + row_local] = uvec2(floatBitsToUint(m_max), floatBitsToUint(l_sum));
+    smemS[sg_id * 16u + row_local] = uvec4(floatBitsToUint(m_max), floatBitsToUint(l_sum), 0u, 0u);
   }
+  const uint sg_kv_ep = sg_id * 512u;
+  coopMatStore(o0, smemKV, sg_kv_ep + 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o1, smemKV, sg_kv_ep + 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o2, smemKV, sg_kv_ep + 256u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o3, smemKV, sg_kv_ep + 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
 
-  const uint eh = tid >> 2u;    // 0..31 (heads 0..group-1 use tid < group*4)
-  const uint ec4 = tid & 3u;    // 0..3 -> 4 vec4s = 16 floats per pass
-  float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
-  uint64_t rec_addr = 0ul;
-  if (eh < group) {
-    const vec2 ml0 = uintBitsToFloat(smemKV[0u * 16u + eh]);
-    const vec2 ml1 = uintBitsToFloat(smemKV[1u * 16u + eh]);
-    const vec2 ml2 = uintBitsToFloat(smemKV[2u * 16u + eh]);
-    const vec2 ml3 = uintBitsToFloat(smemKV[3u * 16u + eh]);
+  const uint eh0 = tid >> 4u;        // 0..7 (16 threads per head -> 4 tiles x 4 vec4s)
+  const uint ep_tile = (tid >> 2u) & 3u;
+  const uint ep_c4 = tid & 3u;
+  vec4 w_h0 = vec4(0.0);
+  uint64_t rec0 = 0ul;
+  if (eh0 < group) {
+    const vec2 ml0 = uintBitsToFloat(smemS[0u * 16u + eh0].xy);
+    const vec2 ml1 = uintBitsToFloat(smemS[1u * 16u + eh0].xy);
+    const vec2 ml2 = uintBitsToFloat(smemS[2u * 16u + eh0].xy);
+    const vec2 ml3 = uintBitsToFloat(smemS[3u * 16u + eh0].xy);
     float mc = -3.402823466e+38;
     if (ml0.y > 0.0) mc = max(mc, ml0.x);
     if (ml1.y > 0.0) mc = max(mc, ml1.x);
     if (ml2.y > 0.0) mc = max(mc, ml2.x);
     if (ml3.y > 0.0) mc = max(mc, ml3.x);
     if (mc > -1.0e+30) {
-      w0 = (ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0;
-      w1 = (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0;
-      w2 = (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0;
-      w3 = (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0;
+      w_h0 = vec4((ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0,
+                  (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0,
+                  (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0,
+                  (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0);
     }
-    const float lc = ml0.y * w0 + ml1.y * w1 + ml2.y * w2 + ml3.y * w3;
-    const uint64_t rec_idx = uint64_t(head_base + eh) * uint64_t(num_splits) + uint64_t(split_id);
-    rec_addr = out_addr + rec_idx * (132ul * 4ul);
-    if (ec4 == 0u) {
-      FloatOut(rec_addr).data[128u] = mc;
-      FloatOut(rec_addr).data[129u] = lc;
+    const float lc = ml0.y * w_h0.x + ml1.y * w_h0.y + ml2.y * w_h0.z + ml3.y * w_h0.w;
+    const uint64_t rec_idx = uint64_t(head_base + eh0) * uint64_t(num_splits) + uint64_t(split_id);
+    rec0 = out_addr + rec_idx * (132ul * 4ul);
+    if (ep_tile == 0u && ep_c4 == 0u) {
+      FloatOut(rec0).data[128u] = mc;
+      FloatOut(rec0).data[129u] = lc;
     }
+    const uint base_ro = ep_tile * 128u + eh0 * 8u + ep_c4 * 2u;
+    const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
+    const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
+    const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
+    const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
+    Vec4Out(rec0).data[ep_tile * 4u + ep_c4] =
+        fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
   }
 
-  for (uint d = 0u; d < 8u; ++d) {
-    if (d == 0u) coopMatStore(o0, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 1u) coopMatStore(o1, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 2u) coopMatStore(o2, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 3u) coopMatStore(o3, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 4u) coopMatStore(o4, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 5u) coopMatStore(o5, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else if (d == 6u) coopMatStore(o6, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    else coopMatStore(o7, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    barrier();
-    if (eh < group) {
-      const uint ro = eh * 4u + ec4;
-      const vec4 v0 = uintBitsToFloat(smemS[0u * 64u + ro]);
-      const vec4 v1 = uintBitsToFloat(smemS[1u * 64u + ro]);
-      const vec4 v2 = uintBitsToFloat(smemS[2u * 64u + ro]);
-      const vec4 v3 = uintBitsToFloat(smemS[3u * 64u + ro]);
-      Vec4Out(rec_addr).data[d * 4u + ec4] = fma(vec4(w0), v0, fma(vec4(w1), v1, fma(vec4(w2), v2, vec4(w3) * v3)));
+  const uint eh1 = eh0 + 8u;
+  vec4 w_h1 = vec4(0.0);
+  uint64_t rec1 = 0ul;
+  if (eh1 < group) {
+    const vec2 ml0 = uintBitsToFloat(smemS[0u * 16u + eh1].xy);
+    const vec2 ml1 = uintBitsToFloat(smemS[1u * 16u + eh1].xy);
+    const vec2 ml2 = uintBitsToFloat(smemS[2u * 16u + eh1].xy);
+    const vec2 ml3 = uintBitsToFloat(smemS[3u * 16u + eh1].xy);
+    float mc = -3.402823466e+38;
+    if (ml0.y > 0.0) mc = max(mc, ml0.x);
+    if (ml1.y > 0.0) mc = max(mc, ml1.x);
+    if (ml2.y > 0.0) mc = max(mc, ml2.x);
+    if (ml3.y > 0.0) mc = max(mc, ml3.x);
+    if (mc > -1.0e+30) {
+      w_h1 = vec4((ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0,
+                  (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0,
+                  (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0,
+                  (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0);
     }
-    if (d < 7u) {
-      barrier();
+    const float lc = ml0.y * w_h1.x + ml1.y * w_h1.y + ml2.y * w_h1.z + ml3.y * w_h1.w;
+    const uint64_t rec_idx = uint64_t(head_base + eh1) * uint64_t(num_splits) + uint64_t(split_id);
+    rec1 = out_addr + rec_idx * (132ul * 4ul);
+    if (ep_tile == 0u && ep_c4 == 0u) {
+      FloatOut(rec1).data[128u] = mc;
+      FloatOut(rec1).data[129u] = lc;
     }
+    const uint base_ro = ep_tile * 128u + eh1 * 8u + ep_c4 * 2u;
+    const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
+    const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
+    const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
+    const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
+    Vec4Out(rec1).data[ep_tile * 4u + ep_c4] =
+        fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
+  }
+
+  barrier();
+  coopMatStore(o4, smemKV, sg_kv_ep + 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o5, smemKV, sg_kv_ep + 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o6, smemKV, sg_kv_ep + 256u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(o7, smemKV, sg_kv_ep + 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  if (eh0 < group) {
+    const uint base_ro = ep_tile * 128u + eh0 * 8u + ep_c4 * 2u;
+    const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
+    const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
+    const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
+    const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
+    Vec4Out(rec0).data[16u + ep_tile * 4u + ep_c4] =
+        fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
+  }
+  if (eh1 < group) {
+    const uint base_ro = ep_tile * 128u + eh1 * 8u + ep_c4 * 2u;
+    const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
+    const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
+    const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
+    const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
+    Vec4Out(rec1).data[16u + ep_tile * 4u + ep_c4] =
+        fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
   }
 }

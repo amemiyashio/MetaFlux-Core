@@ -4100,18 +4100,20 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
   const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
-  // I6B (Q6_K, 6.56 bpw) remains bandwidth-bound up to M=16 so Zero-LDS Wave32 ROWS16 beats
-  // HI/LO split-WMMA; U4 (Q4_K, 4.5 bpw) crosses into compute-bound by M=16 so CoopMat16 wins.
+  // I6B (Q6_K, 6.56 bpw): CoopMat16 is ~20% slower than Zero-LDS Wave32 ROWS16 at M=16
+  // (empirical A/B: 753 ms vs 627 ms on lm_head); keep CoopMat at M>=17 for I6B.
   const std::uint32_t coop_min_m = is_i6b ? 17U : 9U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
 
   const SelectedCoopPlan aff_plan =
       use_coop ? select_affine_coopmat_plan(is_u4, m, n, k) : SelectedCoopPlan{};
-  const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, 256U);
+  const std::uint32_t gemv_wg = (m == 1U) ? 256U : 64U;
+  const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, gemv_wg);
   const std::uint32_t row_groups = use_coop ? div_ceil(m, aff_plan.tile_m) : div_ceil(m, 8U);
   const std::uint32_t split =
-      use_coop ? aff_plan.split_k : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, 1024U);
+      use_coop ? aff_plan.split_k
+               : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, gemv_wg * 4U);
 
   const std::size_t partials_bytes =
       ((static_cast<std::size_t>(m) * split * n * sizeof(float)) + 255ULL) & ~255ULL;
