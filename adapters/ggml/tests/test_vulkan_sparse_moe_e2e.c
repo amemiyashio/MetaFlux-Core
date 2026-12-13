@@ -1097,10 +1097,10 @@ static float small_gemm_f16_to_f32(uint16_t h) {
 }
 
 static void run_gpu_small_f32_tiled64_parity_test(void) {
-  const uint32_t shapes[4][3] = {
-      {130U, 128U, 128U}, {70U, 64U, 64U}, {32U, 128U, 128U}, {12U, 64U, 64U}};
+  const uint32_t shapes[5][3] = {
+      {520U, 128U, 128U}, {130U, 128U, 128U}, {70U, 64U, 64U}, {32U, 128U, 128U}, {12U, 64U, 64U}};
   mf_compute_context ctx = mf_vk_direct_context();
-  for (uint32_t s = 0U; s < 4U; ++s) {
+  for (uint32_t s = 0U; s < 5U; ++s) {
     const uint32_t m = shapes[s][0], n = shapes[s][1], k = shapes[s][2];
     const size_t a_bytes = (size_t)m * k * sizeof(float);
     const size_t b_bytes = (size_t)n * k * sizeof(float);

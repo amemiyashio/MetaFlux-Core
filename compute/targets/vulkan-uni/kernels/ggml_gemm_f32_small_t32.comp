@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Medium-M dense F32 x F32 matmul C[M, N] = A[M, K] * B^T[N, K] (32 <= M < 512, K%16==0, N%4==0):
+//   32x32 BK=16 vec4 LDS-tiled GEMM (64 threads = 2 Wave32s, 8x8 threads x 4x4 micro-tile,
+//   LDS_STRIDE=36 16B-aligned bank-conflict-free LDS = 4.6 KiB total, A/B register prefetch).
+//   Eliminates 12-CU tail stalls on M=64 (8 WGs vs 2), M=224 (28 vs 8), M=448 (56 vs 14).
+//   pad bit 1 (2): out_f16 (writes exact IEEE-754 RNE f16vec4 directly to c_addr).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t c_addr;
+  uint64_t a_addr;
+  uint64_t b_addr;
+  uint M;
+  uint N;
+  uint K;
+  uint pad; // bit 1: out_f16
+} pc;
+
+const uint LDS_STRIDE = 36u;
+shared float lds_a[16u * LDS_STRIDE]; // 2,304 B (16B aligned + 4-bank pad)
+shared float lds_b[16u * LDS_STRIDE]; // 2,304 B
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint row_base = gl_WorkGroupID.y * 32u;
+  const uint col_base = gl_WorkGroupID.x * 32u;
+  if (row_base >= pc.M || col_base >= pc.N) {
+    return;
+  }
+  const bool out_f16 = (pc.pad & 2u) != 0u;
+  const uint load_r = lid >> 1u;         // 0..31
+  const uint load_k4 = (lid & 1u) << 1u; // 0 or 2 -> loads 2 vec4s (8 floats) per thread
+  const uint k4_stride = pc.K >> 2u;
+  const uint ty = lid >> 3u;             // 0..7 -> 4 rows
+  const uint tx = lid & 7u;              // 0..7 -> 4 cols
+  const uint ar = ty * 4u;
+  const uint bc = tx * 4u;
+  Vec4In A4 = Vec4In(pc.a_addr);
+  Vec4In B4 = Vec4In(pc.b_addr);
+
+  vec4 c0 = vec4(0.0);
+  vec4 c1 = vec4(0.0);
+  vec4 c2 = vec4(0.0);
+  vec4 c3 = vec4(0.0);
+
+  const bool a_in = (row_base + load_r < pc.M);
+  const bool b_in = (col_base + load_r < pc.N);
+  const uint a_row_k4 = (row_base + load_r) * k4_stride;
+  const uint b_row_k4 = (col_base + load_r) * k4_stride;
+  vec4 va0 = a_in ? A4.data[a_row_k4 + load_k4 + 0u] : vec4(0.0);
+  vec4 va1 = a_in ? A4.data[a_row_k4 + load_k4 + 1u] : vec4(0.0);
+  vec4 vb0 = b_in ? B4.data[b_row_k4 + load_k4 + 0u] : vec4(0.0);
+  vec4 vb1 = b_in ? B4.data[b_row_k4 + load_k4 + 1u] : vec4(0.0);
+  const uint lk = load_k4 * 4u;
+
+  for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+    lds_a[(lk + 0u) * LDS_STRIDE + load_r] = va0.x;
+    lds_a[(lk + 1u) * LDS_STRIDE + load_r] = va0.y;
+    lds_a[(lk + 2u) * LDS_STRIDE + load_r] = va0.z;
+    lds_a[(lk + 3u) * LDS_STRIDE + load_r] = va0.w;
+    lds_a[(lk + 4u) * LDS_STRIDE + load_r] = va1.x;
+    lds_a[(lk + 5u) * LDS_STRIDE + load_r] = va1.y;
+    lds_a[(lk + 6u) * LDS_STRIDE + load_r] = va1.z;
+    lds_a[(lk + 7u) * LDS_STRIDE + load_r] = va1.w;
+    lds_b[(lk + 0u) * LDS_STRIDE + load_r] = vb0.x;
+    lds_b[(lk + 1u) * LDS_STRIDE + load_r] = vb0.y;
+    lds_b[(lk + 2u) * LDS_STRIDE + load_r] = vb0.z;
+    lds_b[(lk + 3u) * LDS_STRIDE + load_r] = vb0.w;
+    lds_b[(lk + 4u) * LDS_STRIDE + load_r] = vb1.x;
+    lds_b[(lk + 5u) * LDS_STRIDE + load_r] = vb1.y;
+    lds_b[(lk + 6u) * LDS_STRIDE + load_r] = vb1.z;
+    lds_b[(lk + 7u) * LDS_STRIDE + load_r] = vb1.w;
+    barrier();
+
+    const uint nk0 = k0 + 16u;
+    if (nk0 < pc.K) {
+      const uint nk4_off = (nk0 >> 2u) + load_k4;
+      va0 = a_in ? A4.data[a_row_k4 + nk4_off + 0u] : vec4(0.0);
+      va1 = a_in ? A4.data[a_row_k4 + nk4_off + 1u] : vec4(0.0);
+      vb0 = b_in ? B4.data[b_row_k4 + nk4_off + 0u] : vec4(0.0);
+      vb1 = b_in ? B4.data[b_row_k4 + nk4_off + 1u] : vec4(0.0);
+    }
+
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      const uint base_k = kk * LDS_STRIDE;
+      const vec4 bv = vec4(lds_b[base_k + bc + 0u], lds_b[base_k + bc + 1u],
+                           lds_b[base_k + bc + 2u], lds_b[base_k + bc + 3u]);
+      c0 = fma(vec4(lds_a[base_k + ar + 0u]), bv, c0);
+      c1 = fma(vec4(lds_a[base_k + ar + 1u]), bv, c1);
+      c2 = fma(vec4(lds_a[base_k + ar + 2u]), bv, c2);
+      c3 = fma(vec4(lds_a[base_k + ar + 3u]), bv, c3);
+    }
+    if (nk0 < pc.K) {
+      barrier();
+    }
+  }
+
+  const uint gc = col_base + bc;
+  if (gc < pc.N) {
+    const uint n4_stride = pc.N >> 2u;
+    const uint gc4 = gc >> 2u;
+    if (out_f16) {
+      F16Vec4Out C16 = F16Vec4Out(pc.c_addr);
+      if (row_base + ar + 0u < pc.M) C16.data[(row_base + ar + 0u) * n4_stride + gc4] = f16vec4(c0);
+      if (row_base + ar + 1u < pc.M) C16.data[(row_base + ar + 1u) * n4_stride + gc4] = f16vec4(c1);
+      if (row_base + ar + 2u < pc.M) C16.data[(row_base + ar + 2u) * n4_stride + gc4] = f16vec4(c2);
+      if (row_base + ar + 3u < pc.M) C16.data[(row_base + ar + 3u) * n4_stride + gc4] = f16vec4(c3);
+    } else {
+      Vec4Out C4 = Vec4Out(pc.c_addr);
+      if (row_base + ar + 0u < pc.M) C4.data[(row_base + ar + 0u) * n4_stride + gc4] = c0;
+      if (row_base + ar + 1u < pc.M) C4.data[(row_base + ar + 1u) * n4_stride + gc4] = c1;
+      if (row_base + ar + 2u < pc.M) C4.data[(row_base + ar + 2u) * n4_stride + gc4] = c2;
+      if (row_base + ar + 3u < pc.M) C4.data[(row_base + ar + 3u) * n4_stride + gc4] = c3;
+    }
+  }
+}

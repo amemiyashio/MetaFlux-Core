@@ -342,7 +342,7 @@ void main() {
   if (active_wave) {
     const uint64_t q_row = q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
                                      uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
-    qv = Vec4In(q_row).data[lane];
+    qv = Vec4In(q_row).data[lane] * pc.scale;
   }
 
   uint eff_n_kv = pc.n_kv;
@@ -502,8 +502,8 @@ void main() {
             const uvec2 p1 = smemK[sbase + (j + 1u) * 32u];
             const vec4 k0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
             const vec4 k1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
-            const float s0 = subgroupAdd(dot(qv, k0)) * pc.scale + subgroupBroadcast(cur_mv, j + 0u);
-            const float s1 = subgroupAdd(dot(qv, k1)) * pc.scale + subgroupBroadcast(cur_mv, j + 1u);
+            const float s0 = subgroupAdd(dot(qv, k0)) + subgroupBroadcast(cur_mv, j + 0u);
+            const float s1 = subgroupAdd(dot(qv, k1)) + subgroupBroadcast(cur_mv, j + 1u);
             if (lane == j + 0u) my_score = s0;
             if (lane == j + 1u) my_score = s1;
           }
@@ -511,7 +511,7 @@ void main() {
           for (uint j = 0u; j < cur_cnt; ++j) {
             const uvec2 pair = smemK[sbase + j * 32u];
             const vec4 k4 = vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
-            const float s = subgroupAdd(dot(qv, k4)) * pc.scale + subgroupShuffle(cur_mv, j);
+            const float s = subgroupAdd(dot(qv, k4)) + subgroupShuffle(cur_mv, j);
             if (lane == j) my_score = s;
           }
         }
@@ -521,16 +521,19 @@ void main() {
           float my_p = 0.0;
           if (l_val == 0.0) {
             m_val = tile_max;
-            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            const float m_log2 = m_val * kLog2E;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2(fma(my_score, kLog2E, -m_log2)) : 0.0;
             l_val = subgroupAdd(my_p);
           } else if (((tile_max - m_val) * kLog2E) > kSkipScaleThreshLog2) {
             const float alpha = exp2((m_val - tile_max) * kLog2E);
             acc *= alpha;
             m_val = tile_max;
-            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            const float m_log2 = m_val * kLog2E;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2(fma(my_score, kLog2E, -m_log2)) : 0.0;
             l_val = fma(l_val, alpha, subgroupAdd(my_p));
           } else {
-            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2((my_score - m_val) * kLog2E) : 0.0;
+            const float m_log2 = m_val * kLog2E;
+            my_p = (lane < cur_cnt && my_score > -1.0e+30) ? exp2(fma(my_score, kLog2E, -m_log2)) : 0.0;
             l_val += subgroupAdd(my_p);
           }
           if (cur_cnt == 16u) {

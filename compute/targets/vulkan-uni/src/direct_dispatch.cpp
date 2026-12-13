@@ -84,6 +84,9 @@ enum ShaderId : std::uint32_t {
   SH_GEMV_AFFINE_ROWS_U4_NOOFF,
   SH_GEMV_AFFINE_ROWS_I6,
   SH_GEMV_AFFINE_ROWS_I6B,
+  SH_GEMV_AFFINE_ROWS16_U4_OFF,
+  SH_GEMV_AFFINE_ROWS16_U4_NOOFF,
+  SH_GEMV_AFFINE_ROWS16_I6B,
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
@@ -99,6 +102,7 @@ enum ShaderId : std::uint32_t {
   SH_FILL_F32,
   SH_PAD_F32_2D,
   SH_GEMM_F32_SMALL,
+  SH_GEMM_F32_SMALL_T32,
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
@@ -223,6 +227,12 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {1U, 0U}, {2U, 8U}, {}}}),
     make_spec_shader("ggml_gemv_affine_rows_i6b", "ggml_gemv_affine", 60U, 3U,
                      {{{0U, 3U}, {1U, 0U}, {2U, 8U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows16_u4_off", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 1U}, {2U, 16U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows16_u4_nooff", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 0U}, {2U, 16U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows16_i6b", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 3U}, {1U, 0U}, {2U, 16U}, {}}}),
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
     make_shader_spec("ggml_flash_attn_gqa128", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
@@ -238,6 +248,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_fill_f32", 16U),
     make_shader_spec("ggml_pad_f32_2d", 56U),
     make_shader_spec("ggml_gemm_f32_small", 40U),
+    make_shader_spec("ggml_gemm_f32_small_t32", 40U),
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -1069,6 +1080,13 @@ ShaderId select_affine_gemv_shader(std::uint32_t m, std::uint32_t mode, bool has
       return has_off ? SH_GEMV_AFFINE_ROWS4_U4_OFF : SH_GEMV_AFFINE_ROWS4_U4_NOOFF;
     }
     return SH_GEMV_AFFINE_ROWS4_I6B;
+  }
+  if (m > 8U && (mode == 1U || mode == 3U)) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 16U;
+    if (mode == 1U) {
+      return has_off ? SH_GEMV_AFFINE_ROWS16_U4_OFF : SH_GEMV_AFFINE_ROWS16_U4_NOOFF;
+    }
+    return SH_GEMV_AFFINE_ROWS16_I6B;
   }
   if (out_rows_cap != nullptr) *out_rows_cap = 8U;
   switch (mode) {
@@ -2589,12 +2607,12 @@ bool try_dispatch_gpu_sparse_attention_batch(
   if (!use_sparse_coopmat) {
     const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
     const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
-    // Keep num_splits >= 4 on n_q==1 decode so 12-CU tail waves scan 512 tokens instead of 2048
-    // and saturate DDR5 memory-level parallelism; use single-pass direct F32/F16 output whenever
-    // num_splits == 1 (e.g. multi-query suffixes with >= 48 WGs or single-page selections).
+    // Keep num_splits >= 3 on n_q==1 decode so 12-CU grids land on exact modulo-12 multiples
+    // (96 WGs at -np 8, 192 WGs at -np 16, zero tail waves) while cutting combine/scratch 25%;
+    // use single-pass direct F32/F16 output whenever num_splits == 1.
     const std::uint32_t wanted_splits =
         (req->n_q == 1U)
-            ? std::max<std::uint32_t>(4U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
+            ? std::max<std::uint32_t>(3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
             : std::max<std::uint32_t>(
                   1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
     num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
@@ -3728,8 +3746,11 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
   const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
+  // I6B (Q6_K, 6.56 bpw) remains bandwidth-bound up to M=16 so Zero-LDS Wave32 ROWS16 beats
+  // HI/LO split-WMMA; U4 (Q4_K, 4.5 bpw) crosses into compute-bound by M=16 so CoopMat16 wins.
+  const std::uint32_t coop_min_m = is_i6b ? 17U : 9U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
-                        (m >= 9U || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
+                        (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
 
   const SelectedCoopPlan aff_plan =
       use_coop ? select_affine_coopmat_plan(is_u4, m, n, k) : SelectedCoopPlan{};
@@ -3811,15 +3832,20 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
   const bool out_f16 = (r->pad & 2U) != 0U;
   const bool ab_aligned16 = (((r->a | r->b) & 15ULL) == 0ULL);
   const bool c_aligned_tiled = out_f16 ? ((r->c & 7ULL) == 0ULL) : ((r->c & 15ULL) == 0ULL);
-  const bool use_tiled64 = (r->m >= 64U) && ((r->k & 15U) == 0U) && ((r->n & 3U) == 0U) &&
-                           ab_aligned16 && c_aligned_tiled;
-  const bool vec4_small_m = !use_tiled64 && ab_aligned16 && ((r->k & 3U) == 0U);
+  const bool can_tile = ((r->k & 15U) == 0U) && ((r->n & 3U) == 0U) && ab_aligned16 && c_aligned_tiled;
+  const bool use_tiled64 = (r->m >= 512U) && can_tile;
+  const bool use_tiled32 = !use_tiled64 && (r->m >= 32U) && can_tile;
+  const bool vec4_small_m = !use_tiled64 && !use_tiled32 && ab_aligned16 && ((r->k & 3U) == 0U);
   const std::uint32_t shader_flags =
       (use_tiled64 ? 1U : 0U) | (out_f16 ? 2U : 0U) | (vec4_small_m ? 4U : 0U);
   PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, shader_flags};
   if (use_tiled64) {
     return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 64U),
                          div_ceil(r->m, 64U), 1U, no_barrier, true);
+  }
+  if (use_tiled32) {
+    return submit_shader(SH_GEMM_F32_SMALL_T32, &pc, sizeof(pc), div_ceil(r->n, 32U),
+                         div_ceil(r->m, 32U), 1U, no_barrier, true);
   }
   return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 32U), div_ceil(r->m, 4U),
                        1U, no_barrier, true);
