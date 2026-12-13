@@ -53,6 +53,10 @@ enum ShaderId : std::uint32_t {
   SH_GEMV_W4A16_M1_W4_F32,
   SH_GEMV_W4A16_M1_W8_F16,
   SH_GEMV_W4A16_M1_W8_F32,
+  SH_GEMV_W4A16_ROWS2_W4_F16,
+  SH_GEMV_W4A16_ROWS2_W4_F32,
+  SH_GEMV_W4A16_ROWS4_W4_F16,
+  SH_GEMV_W4A16_ROWS4_W4_F32,
   SH_GEMV_W4A16_ROWS_W4,
   SH_GEMV_W4A16_ROWS_W8,
   SH_SPLIT_K_REDUCE_F4,
@@ -69,6 +73,12 @@ enum ShaderId : std::uint32_t {
   SH_GEMV_AFFINE_M1_U4_NOOFF,
   SH_GEMV_AFFINE_M1_I6,
   SH_GEMV_AFFINE_M1_I6B,
+  SH_GEMV_AFFINE_ROWS2_U4_OFF,
+  SH_GEMV_AFFINE_ROWS2_U4_NOOFF,
+  SH_GEMV_AFFINE_ROWS2_I6B,
+  SH_GEMV_AFFINE_ROWS4_U4_OFF,
+  SH_GEMV_AFFINE_ROWS4_U4_NOOFF,
+  SH_GEMV_AFFINE_ROWS4_I6B,
   SH_GEMV_AFFINE_ROWS_I8,
   SH_GEMV_AFFINE_ROWS_U4_OFF,
   SH_GEMV_AFFINE_ROWS_U4_NOOFF,
@@ -152,10 +162,18 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_gemv_w4a16_m1_w8_f32", "ggml_gemv_w4a16_m1", 60U, 1U,
                      {{{0U, 2U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemv_w4a16_rows_w4", "ggml_gemv_w4a16_rows", 60U, 1U,
-                     {{{0U, 1U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemv_w4a16_rows_w8", "ggml_gemv_w4a16_rows", 60U, 1U,
-                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows2_w4_f16", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 1U}, {1U, 2U}, {2U, 0U}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows2_w4_f32", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 1U}, {1U, 2U}, {2U, 1U}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows4_w4_f16", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 1U}, {1U, 4U}, {2U, 0U}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows4_w4_f32", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 1U}, {1U, 4U}, {2U, 1U}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows_w4", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 1U}, {1U, 8U}, {2U, 0U}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_rows_w8", "ggml_gemv_w4a16_rows", 60U, 3U,
+                     {{{0U, 0U}, {1U, 8U}, {2U, 0U}, {}}}),
     make_shader_spec("ggml_split_k_reduce_f4", 40U),
     make_shader_spec("ggml_split_k_reduce_swiglu", 40U),
     make_shader_spec("ggml_split_k_reduce_res_rmsnorm", 60U),
@@ -183,16 +201,28 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {1U, 0U}, {}, {}}}),
     make_spec_shader("ggml_gemv_affine_m1_i6b", "ggml_gemv_affine_m1", 60U, 2U,
                      {{{0U, 3U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_gemv_affine_rows_i8", "ggml_gemv_affine", 60U, 2U,
-                     {{{0U, 0U}, {1U, 2U}, {}, {}}}),
-    make_spec_shader("ggml_gemv_affine_rows_u4_off", "ggml_gemv_affine", 60U, 2U,
-                     {{{0U, 1U}, {1U, 1U}, {}, {}}}),
-    make_spec_shader("ggml_gemv_affine_rows_u4_nooff", "ggml_gemv_affine", 60U, 2U,
-                     {{{0U, 1U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_gemv_affine_rows_i6", "ggml_gemv_affine", 60U, 2U,
-                     {{{0U, 2U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_gemv_affine_rows_i6b", "ggml_gemv_affine", 60U, 2U,
-                     {{{0U, 3U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows2_u4_off", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 1U}, {2U, 2U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows2_u4_nooff", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 0U}, {2U, 2U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows2_i6b", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 3U}, {1U, 0U}, {2U, 2U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows4_u4_off", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 1U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows4_u4_nooff", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 0U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows4_i6b", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 3U}, {1U, 0U}, {2U, 4U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i8", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 0U}, {1U, 2U}, {2U, 8U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_u4_off", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 1U}, {2U, 8U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_u4_nooff", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 1U}, {1U, 0U}, {2U, 8U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i6", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 2U}, {1U, 0U}, {2U, 8U}, {}}}),
+    make_spec_shader("ggml_gemv_affine_rows_i6b", "ggml_gemv_affine", 60U, 3U,
+                     {{{0U, 3U}, {1U, 0U}, {2U, 8U}, {}}}),
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
     make_shader_spec("ggml_flash_attn_gqa128", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
@@ -983,18 +1013,31 @@ SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, std::uint32_t m, std::ui
       use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
 }
 
-ShaderId select_w4_gemv_shader(std::uint32_t m, bool is_w4, bool fused_cast) noexcept {
+ShaderId select_w4_gemv_shader(std::uint32_t m, bool is_w4, bool fused_cast,
+                               std::uint32_t* out_rows_cap = nullptr) noexcept {
   if (m == 1U) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 1U;
     if (is_w4) {
       return fused_cast ? SH_GEMV_W4A16_M1_W4_F32 : SH_GEMV_W4A16_M1_W4_F16;
     }
     return fused_cast ? SH_GEMV_W4A16_M1_W8_F32 : SH_GEMV_W4A16_M1_W8_F16;
   }
+  if (is_w4 && m == 2U) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 2U;
+    return fused_cast ? SH_GEMV_W4A16_ROWS2_W4_F32 : SH_GEMV_W4A16_ROWS2_W4_F16;
+  }
+  if (is_w4 && m <= 4U) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 4U;
+    return fused_cast ? SH_GEMV_W4A16_ROWS4_W4_F32 : SH_GEMV_W4A16_ROWS4_W4_F16;
+  }
+  if (out_rows_cap != nullptr) *out_rows_cap = 8U;
   return is_w4 ? SH_GEMV_W4A16_ROWS_W4 : SH_GEMV_W4A16_ROWS_W8;
 }
 
-ShaderId select_affine_gemv_shader(std::uint32_t m, std::uint32_t mode, bool has_off) noexcept {
+ShaderId select_affine_gemv_shader(std::uint32_t m, std::uint32_t mode, bool has_off,
+                                   std::uint32_t* out_rows_cap = nullptr) noexcept {
   if (m == 1U) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 1U;
     switch (mode) {
       case 0U:
         return SH_GEMV_AFFINE_M1_I8;
@@ -1006,6 +1049,21 @@ ShaderId select_affine_gemv_shader(std::uint32_t m, std::uint32_t mode, bool has
         return SH_GEMV_AFFINE_M1_I6B;
     }
   }
+  if (m == 2U && (mode == 1U || mode == 3U)) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 2U;
+    if (mode == 1U) {
+      return has_off ? SH_GEMV_AFFINE_ROWS2_U4_OFF : SH_GEMV_AFFINE_ROWS2_U4_NOOFF;
+    }
+    return SH_GEMV_AFFINE_ROWS2_I6B;
+  }
+  if (m <= 4U && (mode == 1U || mode == 3U)) {
+    if (out_rows_cap != nullptr) *out_rows_cap = 4U;
+    if (mode == 1U) {
+      return has_off ? SH_GEMV_AFFINE_ROWS4_U4_OFF : SH_GEMV_AFFINE_ROWS4_U4_NOOFF;
+    }
+    return SH_GEMV_AFFINE_ROWS4_I6B;
+  }
+  if (out_rows_cap != nullptr) *out_rows_cap = 8U;
   switch (mode) {
     case 0U:
       return SH_GEMV_AFFINE_ROWS_I8;
@@ -2423,7 +2481,7 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
   const std::uint32_t tile_m = coop_plan.tile_m;
   const std::uint32_t tile_n = coop_plan.tile_n;
   const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
-  const bool fused_cast = (!use_coop && m == 1U && !reuse);
+  const bool fused_cast = (!use_coop && !reuse && (m == 1U || (w->w4 && m <= 4U)));
 
   const std::size_t out_bytes = static_cast<std::size_t>(m) * n * sizeof(float);
   const std::size_t partials_bytes =
@@ -2500,9 +2558,10 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
     pc.K = k;
     pc.split_k = split_k;
     pc.is_w4 = (w->w4 ? 1U : 0U) | (fused_cast ? 2U : 0U);
-    const ShaderId gemv_sh = select_w4_gemv_shader(m, w->w4, fused_cast);
+    std::uint32_t rows_cap = 8U;
+    const ShaderId gemv_sh = select_w4_gemv_shader(m, w->w4, fused_cast, &rows_cap);
     if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
-                       (m == 1U) ? 1U : div_ceil(m, 8U), sibling_disjoint, is_tail)) {
+                       div_ceil(m, rows_cap), sibling_disjoint, is_tail)) {
       return false;
     }
   }
@@ -2621,7 +2680,7 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
     return false;
   }
   const std::uint32_t split_k = choose_split_k_gemv(n, k);
-  const bool fused_cast = (!reuse && m == 1U);
+  const bool fused_cast = (!reuse && m <= 4U);
   const std::size_t partials_bytes =
       ((static_cast<std::size_t>(split_k) * m * n * sizeof(float)) + 255ULL) & ~255ULL;
   if ((!reuse && !fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
@@ -2644,8 +2703,9 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
   PcGemvW4Rows gpc{p_gate, act_va, wg->packed_va, wg->scales_va, 0U, m, n, k, split_k, gemv_flags};
   PcGemvW4Rows upc{p_up, act_va, wu->packed_va, wu->scales_va, 0U, m, n, k, split_k, gemv_flags};
   const std::uint32_t gx = div_ceil(n >> 2U, 256U);
-  const std::uint32_t gz = (m == 1U) ? 1U : div_ceil(m, 8U);
-  const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast);
+  std::uint32_t rows_cap = 8U;
+  const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast, &rows_cap);
+  const std::uint32_t gz = div_ceil(m, rows_cap);
   if (!submit_shader(gemv_sh, &gpc, sizeof(gpc), gx, split_k, gz, false, false) ||
       !submit_shader(gemv_sh, &upc, sizeof(upc), gx, split_k, gz, true, false)) {
     return false;
@@ -2718,7 +2778,7 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
                           gen == tls.saved_gen && req->request.activation_va == tls.saved_source &&
                           m == tls.saved_m && k == tls.saved_k;
   const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
-  const bool fused_cast = (!use_coop && m == 1U && !reuse);
+  const bool fused_cast = (!use_coop && m <= 4U && !reuse);
   if ((!reuse && !fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
       !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_bytes) ||
       (out_f16 && !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes))) {
@@ -2750,9 +2810,10 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
                     k,
                     split_k,
                     1U | (fused_cast ? 2U : 0U)};
-    const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast);
+    std::uint32_t rows_cap = 8U;
+    const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast, &rows_cap);
     if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
-                       (m == 1U) ? 1U : div_ceil(m, 8U), false, false)) {
+                       div_ceil(m, rows_cap), false, false)) {
       return false;
     }
   }
@@ -2876,8 +2937,10 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     pc.K = k;
     pc.split_k = split;
     pc.mode = is_i8 ? 0U : (is_u4 ? 1U : (is_i6 ? 2U : 3U));
-    const ShaderId aff_sh = select_affine_gemv_shader(m, pc.mode, d->quant_zero_address != 0U);
-    if (!submit_shader(aff_sh, &pc, sizeof(pc), col_groups, (m == 1U) ? 1U : row_groups, split,
+    std::uint32_t rows_cap = 8U;
+    const ShaderId aff_sh =
+        select_affine_gemv_shader(m, pc.mode, d->quant_zero_address != 0U, &rows_cap);
+    if (!submit_shader(aff_sh, &pc, sizeof(pc), col_groups, div_ceil(m, rows_cap), split,
                        false, is_tail)) {
       return MF_BACKEND_INTERNAL_ERROR;
     }

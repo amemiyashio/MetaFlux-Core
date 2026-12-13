@@ -1785,10 +1785,15 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
             g_paged_last_sel[layer->layer_id][spec_save_n++] = sel_pids[i];
         }
     }
-    for (uint32_t i = 0U; i < runner_up_n && spec_save_n < spec_cap &&
+    mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
+    const uint32_t cold_runner_n =
+        (runner_up_n > 0U)
+            ? mf_kv_pager_filter_l2_misses(g_kv_pager, runner_ups, runner_up_n, cold_runners)
+            : 0U;
+    for (uint32_t i = 0U; i < cold_runner_n && spec_save_n < spec_cap &&
                           spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
-        if (runner_ups[i].chunk_idx < full_pages) {
-            g_paged_last_sel[layer->layer_id][spec_save_n++] = runner_ups[i];
+        if (cold_runners[i].chunk_idx < full_pages) {
+            g_paged_last_sel[layer->layer_id][spec_save_n++] = cold_runners[i];
         }
     }
     g_paged_last_sel_n[layer->layer_id] = spec_save_n;

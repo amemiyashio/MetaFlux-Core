@@ -1163,6 +1163,38 @@ uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id) {
   return freed;
 }
 
+uint32_t mf_kv_pager_filter_l2_misses(const mf_kv_pager_t* pager,
+                                      const mf_vkv_page_id_t* in_pages,
+                                      uint32_t count,
+                                      mf_vkv_page_id_t* out_pages) {
+  if (pager == NULL || in_pages == NULL || out_pages == NULL || count == 0U) {
+    return 0U;
+  }
+  mf_kv_pager_t* mut = (mf_kv_pager_t*)pager;
+  pthread_mutex_lock(&mut->mu);
+  if (mut->l2_base == NULL) {
+    memcpy(out_pages, in_pages, (size_t)count * sizeof(mf_vkv_page_id_t));
+    pthread_mutex_unlock(&mut->mu);
+    return count;
+  }
+  uint32_t out_n = 0U;
+  for (uint32_t i = 0U; i < count; ++i) {
+    int eidx = find_page_locked(mut, in_pages[i]);
+    if (eidx < 0) continue;
+    const mf_vkv_page_entry_t* e = &mut->pages[eidx];
+    if (e->state == MF_VKV_RESIDENT || e->state == MF_VKV_PREFETCHING) {
+      continue;
+    }
+    if (e->has_cold_copy && e->cold_slot < mut->cold_slot_count &&
+        mut->l2_of_cold[e->cold_slot] != UINT32_MAX) {
+      continue; /* already warm in host-DRAM L2; avoid speculative DDR5 copy */
+    }
+    out_pages[out_n++] = in_pages[i];
+  }
+  pthread_mutex_unlock(&mut->mu);
+  return out_n;
+}
+
 void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
                            mf_kv_pager_stats_t* out_stats) {
   if (pager == NULL || out_stats == NULL) return;

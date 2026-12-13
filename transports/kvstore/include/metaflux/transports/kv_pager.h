@@ -174,6 +174,14 @@ int mf_kv_pager_discard_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id);
 /* Free all virtual pages (hot + cold) belonging to a finished sequence. */
 uint32_t mf_kv_pager_free_sequence(mf_kv_pager_t* pager, uint64_t seq_id);
 
+/* Filter speculative candidate pages: copies pages that are NOT already cached
+ * in the host-DRAM L2 tier (i.e., pages that still require NVMe DMA) into
+ * out_pages and returns the filtered count. When L2 is disabled, copies all. */
+uint32_t mf_kv_pager_filter_l2_misses(const mf_kv_pager_t* pager,
+                                      const mf_vkv_page_id_t* in_pages,
+                                      uint32_t count,
+                                      mf_vkv_page_id_t* out_pages);
+
 void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
                            mf_kv_pager_stats_t* out_stats);
 

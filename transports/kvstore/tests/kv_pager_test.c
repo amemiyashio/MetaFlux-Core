@@ -374,6 +374,19 @@ static void test_dram_l2_cache_hits_and_invalidation(void) {
     assert(after.l2_cache_bytes == 32ULL * 65536ULL);
   }
 
+  /* L2 miss filter: cached pages (0..3) are skipped, uncached cold pages (50..53) kept. */
+  {
+    mf_vkv_page_id_t cands[8];
+    mf_vkv_page_id_t misses[8];
+    for (uint32_t i = 0U; i < 4U; ++i) cands[i] = (mf_vkv_page_id_t){seq, 0U, i};
+    for (uint32_t i = 0U; i < 4U; ++i) cands[4U + i] = (mf_vkv_page_id_t){seq, 0U, 50U + i};
+    const uint32_t mn = mf_kv_pager_filter_l2_misses(pager, cands, 8U, misses);
+    assert(mn == 4U);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(misses[i].chunk_idx == 50U + i);
+    }
+  }
+
   /* Invalidation: rewrite page 5 with new content; after eviction writeback the L2 copy
    * must not serve stale bytes. */
   {
