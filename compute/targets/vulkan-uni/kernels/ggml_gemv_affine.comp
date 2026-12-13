@@ -57,21 +57,23 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 vec4 unpack4_u4_f32(uvec4 w, uint sh) {
-  const u16vec4 u = u16vec4(
-      uint16_t(((w.x >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.y >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.z >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.w >> sh) & 15u) | 0x6400u));
-  return vec4(uint16BitsToFloat16(u) + f16vec4(-1024.0hf));
+  const uint b0 = ((w.x >> sh) & 15u) | 0x6400u;
+  const uint b1 = ((w.y >> sh) & 15u) | 0x6400u;
+  const uint b2 = ((w.z >> sh) & 15u) | 0x6400u;
+  const uint b3 = ((w.w >> sh) & 15u) | 0x6400u;
+  const f16vec2 p01 = f16vec2(unpackHalf2x16(b0 | (b1 << 16u))) + f16vec2(-1024.0hf);
+  const f16vec2 p23 = f16vec2(unpackHalf2x16(b2 | (b3 << 16u))) + f16vec2(-1024.0hf);
+  return vec4(vec2(p01), vec2(p23));
 }
 
 vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint sh4, uint sh2) {
-  const u16vec4 u = u16vec4(
-      uint16_t((((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.z >> sh4) & 15u) | (((w2.z >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.w >> sh4) & 15u) | (((w2.w >> sh2) & 3u) << 4u)) | 0x6400u));
-  return vec4(uint16BitsToFloat16(u) + f16vec4(-1056.0hf));
+  const uint b0 = (((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u;
+  const uint b1 = (((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u;
+  const uint b2 = (((wl.z >> sh4) & 15u) | (((w2.z >> sh2) & 3u) << 4u)) | 0x6400u;
+  const uint b3 = (((wl.w >> sh4) & 15u) | (((w2.w >> sh2) & 3u) << 4u)) | 0x6400u;
+  const f16vec2 p01 = f16vec2(unpackHalf2x16(b0 | (b1 << 16u))) + f16vec2(-1056.0hf);
+  const f16vec2 p23 = f16vec2(unpackHalf2x16(b2 | (b3 << 16u))) + f16vec2(-1056.0hf);
+  return vec4(vec2(p01), vec2(p23));
 }
 
 void main() {
@@ -200,23 +202,25 @@ void main() {
       I8Vec4Buf SubS4 = I8Vec4Buf(pc.scales_addr);
       Uvec2Buf SupD4 = Uvec2Buf(pc.offsets_addr);
       Vec4ReadBuf F32Sc = Vec4ReadBuf(pc.scales_addr);
+      uint cached_sg = 0xFFFFFFFFu;
+      vec4 sup = vec4(0.0);
       for (uint t = t_begin; t < t_end; ++t) {
         float a_lane[SPEC_ROWS_CAP];
         for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
           a_lane[r] = (r < rows) ? A.data[(row_base + r) * pc.K + t * 32u + lane] : 0.0;
         }
+        if (eff_mode == 3u) {
+          const uint sg = t >> 3u;
+          if (sg != cached_sg) {
+            const uvec2 dp = SupD4.data[sg * n4 + c4];
+            sup = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
+            cached_sg = sg;
+          }
+        }
         for (uint h = 0u; h < 2u; ++h) {
           const uint g16 = t * 2u + h;
-          vec4 sc;
-          if (eff_mode == 3u) {
-            const uint sg = g16 >> 4u;
-            const vec4 sub = vec4(SubS4.data[g16 * n4 + c4]);
-            const uvec2 dp = SupD4.data[sg * n4 + c4];
-            const vec4 sup = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
-            sc = sub * sup;
-          } else {
-            sc = F32Sc.data[g16 * n4 + c4];
-          }
+          const vec4 sc = (eff_mode == 3u) ? (vec4(SubS4.data[g16 * n4 + c4]) * sup)
+                                           : F32Sc.data[g16 * n4 + c4];
           const uint qb = (g16 * 3u) * n4 + c4;
           const uvec4 w0 = Q4.data[qb + 0u * n4];
           const uvec4 w1 = Q4.data[qb + 1u * n4];

@@ -94,6 +94,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
   SH_KV_SPARSE_SCORE_F16,
+  SH_KV_SPARSE_SCORE_TOPK,
   SH_DEEP_SELECT_TOPK_F32,
   SH_FLASH_ATTN_GQA128_COMBINE,
   SH_FLASH_ATTN_GENERIC,
@@ -245,6 +246,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse_wmma", 116U),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
+    make_shader_spec("ggml_kv_sparse_score_topk", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
     make_shader_spec("ggml_flash_attn_gqa128_combine", 48U),
     make_shader_spec("ggml_flash_attn_generic", 112U),
@@ -2329,66 +2331,94 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     }
   }
 
-  // Stage 1: GPU-resident landmark cache update + GQA subspace-isolated page scoring.
-  // For multi-query suffixes (n_q > 1), pre-project & L2-normalize all n_q queries ONCE into
-  // L1/L2-hot qproj_va (32 KiB) so all page workgroups do coalesced 4-token-batched dot products.
-  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
-  if (use_qproj) {
-    PcKvSparseScoreF16 qp_pc{};
-    qp_pc.q_addr = req->q;
-    qp_pc.scores_addr = g_gpu_sparse.qproj_va;
-    qp_pc.n_kv = req->n_kv;
-    qp_pc.n_head = req->n_head;
-    qp_pc.n_head_kv = req->n_head_kv;
-    qp_pc.q_st_h = req->q_st_h;
-    qp_pc.max_pages = req->n_q;
-    qp_pc.flags = 2048U;
-    qp_pc.n_q = req->n_q;
-    qp_pc.q_st_t = req->q_st_t;
-    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U, false,
+  // Stage 1+2: Fused single-pass Stream-Per-WG landmark scorer + in-LDS radix Top-K for n_q == 1
+  // (up to 65,536 tokens / 1024 pages): reads Q 1x, eliminates deep_select_topk_f32 + barrier!
+  if (req->n_q == 1U && launch_pages <= 1024U) {
+    PcKvSparseScoreF16 fpc{};
+    fpc.q_addr = req->q;
+    fpc.k_addr = req->k;
+    fpc.ranges_addr = ranges_va;
+    fpc.step_params_addr = step_params_va;
+    fpc.landmarks_addr = layer->lm_va;
+    fpc.meta_fp_addr = layer->fp_va;
+    fpc.scores_addr = g_gpu_sparse.sel_va;
+    fpc.n_kv = req->n_kv;
+    fpc.n_head = req->n_head;
+    fpc.n_head_kv = req->n_head_kv;
+    fpc.q_st_h = req->q_st_h;
+    fpc.kv_st_k = req->kv_st_k;
+    fpc.kv_st_g = req->kv_st_g;
+    fpc.max_pages = launch_pages;
+    fpc.sink_pages = cfg.sink_pages;
+    fpc.recent_pages = cfg.recent_pages;
+    fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U));
+    fpc.n_q = total_k;
+    fpc.q_st_t = req->q_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), 1U, 1U, 1U, false, false)) {
+      return false;
+    }
+  } else {
+    // Stage 1: GPU-resident landmark cache update + GQA subspace-isolated page scoring.
+    // For multi-query suffixes (n_q > 1), pre-project & L2-normalize all n_q queries ONCE into
+    // L1/L2-hot qproj_va (32 KiB) so all page workgroups do coalesced 4-token-batched dot products.
+    const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
+    if (use_qproj) {
+      PcKvSparseScoreF16 qp_pc{};
+      qp_pc.q_addr = req->q;
+      qp_pc.scores_addr = g_gpu_sparse.qproj_va;
+      qp_pc.n_kv = req->n_kv;
+      qp_pc.n_head = req->n_head;
+      qp_pc.n_head_kv = req->n_head_kv;
+      qp_pc.q_st_h = req->q_st_h;
+      qp_pc.max_pages = req->n_q;
+      qp_pc.flags = 2048U;
+      qp_pc.n_q = req->n_q;
+      qp_pc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U, false,
+                         false)) {
+        return false;
+      }
+    }
+
+    PcKvSparseScoreF16 sc_pc{};
+    sc_pc.q_addr = use_qproj ? g_gpu_sparse.qproj_va : req->q;
+    sc_pc.k_addr = req->k;
+    sc_pc.ranges_addr = ranges_va;
+    sc_pc.step_params_addr = step_params_va;
+    sc_pc.landmarks_addr = layer->lm_va;
+    sc_pc.meta_fp_addr = layer->fp_va;
+    sc_pc.scores_addr = g_gpu_sparse.scores_va;
+    sc_pc.n_kv = req->n_kv;
+    sc_pc.n_head = req->n_head;
+    sc_pc.n_head_kv = req->n_head_kv;
+    sc_pc.q_st_h = req->q_st_h;
+    sc_pc.kv_st_k = req->kv_st_k;
+    sc_pc.kv_st_g = req->kv_st_g;
+    sc_pc.max_pages = launch_pages;
+    sc_pc.sink_pages = cfg.sink_pages;
+    sc_pc.recent_pages = cfg.recent_pages;
+    sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
+    sc_pc.n_q = req->n_q;
+    sc_pc.q_st_t = req->q_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U, false,
                        false)) {
       return false;
     }
-  }
 
-  PcKvSparseScoreF16 sc_pc{};
-  sc_pc.q_addr = use_qproj ? g_gpu_sparse.qproj_va : req->q;
-  sc_pc.k_addr = req->k;
-  sc_pc.ranges_addr = ranges_va;
-  sc_pc.step_params_addr = step_params_va;
-  sc_pc.landmarks_addr = layer->lm_va;
-  sc_pc.meta_fp_addr = layer->fp_va;
-  sc_pc.scores_addr = g_gpu_sparse.scores_va;
-  sc_pc.n_kv = req->n_kv;
-  sc_pc.n_head = req->n_head;
-  sc_pc.n_head_kv = req->n_head_kv;
-  sc_pc.q_st_h = req->q_st_h;
-  sc_pc.kv_st_k = req->kv_st_k;
-  sc_pc.kv_st_g = req->kv_st_g;
-  sc_pc.max_pages = launch_pages;
-  sc_pc.sink_pages = cfg.sink_pages;
-  sc_pc.recent_pages = cfg.recent_pages;
-  sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
-  sc_pc.n_q = req->n_q;
-  sc_pc.q_st_t = req->q_st_t;
-  if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U, false,
-                     false)) {
-    return false;
-  }
-
-  // Stage 2: Exact single-pass DeepSelect radix Top-K emitting ascending page IDs.
-  PcDeepSelectTopkF32 tk_pc{};
-  tk_pc.src_addr = g_gpu_sparse.scores_va;
-  tk_pc.dst_idx_addr = g_gpu_sparse.sel_va;
-  tk_pc.dst_vals_addr = 0U;
-  tk_pc.rows = 1U;
-  tk_pc.cols = launch_pages;
-  tk_pc.k = total_k;
-  tk_pc.src_stride_elems = launch_pages;
-  tk_pc.dst_stride_elems = total_k;
-  tk_pc.flags = 1U;
-  if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U, false, false)) {
-    return false;
+    // Stage 2: Exact single-pass DeepSelect radix Top-K emitting ascending page IDs.
+    PcDeepSelectTopkF32 tk_pc{};
+    tk_pc.src_addr = g_gpu_sparse.scores_va;
+    tk_pc.dst_idx_addr = g_gpu_sparse.sel_va;
+    tk_pc.dst_vals_addr = 0U;
+    tk_pc.rows = 1U;
+    tk_pc.cols = launch_pages;
+    tk_pc.k = total_k;
+    tk_pc.src_stride_elems = launch_pages;
+    tk_pc.dst_stride_elems = total_k;
+    tk_pc.flags = 1U;
+    if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U, false, false)) {
+      return false;
+    }
   }
 
   if (use_sparse_coopmat) {
@@ -2780,8 +2810,49 @@ bool try_dispatch_gpu_sparse_attention_batch(
     }
   }
 
+  // Stage 1+2 Fast Path (n_q == 1, launch_pages <= 1024): single-dispatch fused Stream-Per-WG
+  // landmark scorer + exact in-LDS radix Top-K across all streams (1 WG/stream, 0 scores[] DRAM,
+  // 0 deep_select_topk_f32 dispatches, 144x fewer Q reads!).
+  bool fused_score_topk_done = false;
+  if (req->n_q == 1U && launch_pages <= 1024U && use_batched_desc) {
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    if (alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        e[1] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        e[2] = ranges_va[st];
+        e[3] = step_params_va[st];
+        e[4] = layers[st]->lm_va;
+        e[5] = layers[st]->fp_va;
+        e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+        e[7] = 0U;
+      }
+      PcKvSparseScoreF16 fpc{};
+      fpc.q_addr = d_va;
+      fpc.n_kv = req->n_kv;
+      fpc.n_head = req->n_head;
+      fpc.n_head_kv = req->n_head_kv;
+      fpc.q_st_h = req->q_st_h;
+      fpc.kv_st_k = req->kv_st_k;
+      fpc.kv_st_g = req->kv_st_g;
+      fpc.max_pages = launch_pages;
+      fpc.sink_pages = cfg.sink_pages;
+      fpc.recent_pages = cfg.recent_pages;
+      fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U;
+      fpc.n_q = total_k;
+      fpc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
+                         false)) {
+        return false;
+      }
+      fused_score_topk_done = true;
+    }
+  }
+
   // Stage 1b: single-dispatch multi-stream landmark update + page scoring (1 dispatch for all streams!).
-  {
+  if (!fused_score_topk_done) {
     std::uint64_t* d_cpu = nullptr;
     std::uint64_t d_va = 0U;
     if (use_batched_desc && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
@@ -2853,7 +2924,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
   }
 
   // Stage 2: Single-dispatch multi-row DeepSelect radix Top-K across all streams (rows = n_streams).
-  {
+  if (!fused_score_topk_done) {
     PcDeepSelectTopkF32 tk_pc{};
     tk_pc.src_addr = g_gpu_sparse.scores_va;
     tk_pc.dst_idx_addr = g_gpu_sparse.sel_va;
@@ -3440,7 +3511,13 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
       use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
   const std::uint32_t tile_m = coop_plan.tile_m;
   const std::uint32_t tile_n = coop_plan.tile_n;
-  const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  // On standalone W4 CoopMat where output tiles already fill >= 2x 12 CUs (e.g. Q_proj N=3584,
+  // 28 WGs at BN=128) and K <= 4096, split-K > 1 adds a full SH_SPLIT_K_REDUCE_F4 barrier (~39 us)
+  // and blocks bias fusion for zero speedup. Keep split-K on small-N K/V_proj (8 WGs) & res_rmsnorm.
+  if (use_coop && split_k > 1U && k <= 4096U && m <= 32U && (n / tile_n) >= 24U) {
+    split_k = 1U;
+  }
   const bool fused_cast = (!use_coop && !reuse && (m == 1U || (w->w4 && m <= 4U)));
 
   const std::size_t out_bytes = static_cast<std::size_t>(m) * n * sizeof(float);

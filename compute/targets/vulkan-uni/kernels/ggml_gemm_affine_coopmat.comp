@@ -227,6 +227,8 @@ void main() {
   float ps8 = 0.0;
   uvec2 pw = uvec2(0u), pwhi = uvec2(0u);
   vec2 psc = vec2(0.0), poff = vec2(0.0);
+  uint cached_sg = 0xFFFFFFFFu;
+  vec2 cached_sup = vec2(0.0);
 
   if (a_valid) {
     load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
@@ -246,7 +248,9 @@ void main() {
       const uint g16 = t_begin * 2u + g_half;
       if (is_hi == 0u) {
         const uint sg = g16 >> 4u;
-        psc = vec2(SubS2.data[g16 * n2 + b_col2]) * vec2(SupD2.data[sg * n2 + b_col2]);
+        cached_sup = vec2(SupD2.data[sg * n2 + b_col2]);
+        cached_sg = sg;
+        psc = vec2(SubS2.data[g16 * n2 + b_col2]) * cached_sup;
       }
       pw = Q2.data[(g16 * 3u + is_hi) * n2 + b_col2];
       pwhi = Q2.data[(g16 * 3u + 2u) * n2 + b_col2];
@@ -316,7 +320,11 @@ void main() {
           const uint ng16 = nt * 2u + g_half;
           if (is_hi == 0u) {
             const uint nsg = ng16 >> 4u;
-            psc = vec2(SubS2.data[ng16 * n2 + b_col2]) * vec2(SupD2.data[nsg * n2 + b_col2]);
+            if (nsg != cached_sg) {
+              cached_sup = vec2(SupD2.data[nsg * n2 + b_col2]);
+              cached_sg = nsg;
+            }
+            psc = vec2(SubS2.data[ng16 * n2 + b_col2]) * cached_sup;
           }
           pw = Q2.data[(ng16 * 3u + is_hi) * n2 + b_col2];
           pwhi = Q2.data[(ng16 * 3u + 2u) * n2 + b_col2];
