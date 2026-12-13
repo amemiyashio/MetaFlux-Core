@@ -920,6 +920,7 @@ bool mf_ops_dispatch_rope_kv(struct ggml_tensor *rope_node, struct ggml_tensor *
 bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
                                            struct ggml_tensor * mm_node,
                                            struct ggml_tensor * kv_node,
+                                           uint64_t src_override_va,
                                            uint64_t version, bool no_barrier) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
@@ -957,7 +958,12 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
     if (mf_gpu_compute_enabled() && !mf_tensor_address(rope_node->src[1], &req.rope.positions_va)) {
         return false;
     }
-    if (!mf_tensor_address(x, &req.rope.src) || !mf_tensor_address(b, &req.b)) return false;
+    if (src_override_va != 0ULL) {
+        req.rope.src = src_override_va;
+    } else if (!mf_tensor_address(x, &req.rope.src)) {
+        return false;
+    }
+    if (!mf_tensor_address(b, &req.b)) return false;
     if (((req.rope.src | req.b) & 15ULL) != 0ULL) return false;
     if (kv_node != NULL) {
         if (!mf_kv_rows_supported(kv_node) || !kv_node->data || !kv_node->src[1]->data) {

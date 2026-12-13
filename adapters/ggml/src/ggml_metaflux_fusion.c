@@ -640,6 +640,242 @@ bool metaflux_can_fuse_gate_up_swiglu(const struct ggml_cgraph * cgraph, int ind
     return true;
 }
 
+static bool metaflux_qkv_proj_valid(struct ggml_tensor * mm, struct ggml_tensor * dst,
+                                    const struct ggml_tensor * cur) {
+    if (!mm || !dst || ggml_is_empty(mm) || ggml_is_empty(dst) || mm->op != GGML_OP_MUL_MAT ||
+        mm->src[1] != cur || !mm->src[0] || !dst->data ||
+        !mf_mul_mat_supported(mm) || mf_affine_weight_selected(mm->src[0])) {
+        return false;
+    }
+    const int64_t n = mm->src[0]->ne[1];
+    const int64_t k = mm->src[0]->ne[0];
+    if (n <= 0 || (n % 128) != 0 || k <= 0 || (k % 256) != 0 ||
+        dst->type != GGML_TYPE_F32 || dst->ne[0] != n || dst->ne[1] != cur->ne[1] ||
+        dst->ne[2] != 1 || dst->ne[3] != 1 || (size_t)dst->nb[0] != sizeof(float) ||
+        (size_t)dst->nb[1] != (size_t)n * sizeof(float) ||
+        (((uintptr_t)dst->data) & 15U) != 0U) {
+        return false;
+    }
+    return metaflux_ranges_disjoint(dst->data, ggml_nbytes(dst), cur->data, ggml_nbytes(cur));
+}
+
+bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                           int last_exec, const mf_use_table_t * uses, bool allow_bias,
+                           mf_qkv_fusion_t * out) {
+    if (!uses || !uses->valid || !out || index >= last_exec) return false;
+    struct ggml_tensor * mm0 = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    if (!mm0 || ggml_is_empty(mm0) || mm0->op != GGML_OP_MUL_MAT || !mm0->src[1] || !mm0->src[1]->data) {
+        return false;
+    }
+    struct ggml_tensor * cur = mm0->src[1];
+    const int64_t m = cur->ne[1];
+    if (m < 5 || m > 2048 || cur->ne[2] != 1 || cur->ne[3] != 1) return false;
+    if (mf_use_table_count(uses, cur) < 2U) return false;
+
+    struct ggml_tensor * bias0 = NULL;
+    struct ggml_tensor * dst0 = mm0;
+    int end0 = index;
+    if (allow_bias && metaflux_can_fuse_matmul_bias(cgraph, index, n_nodes, uses, &bias0)) {
+        dst0 = ggml_graph_node((struct ggml_cgraph *) cgraph, index + 1);
+        end0 = index + 1;
+    }
+    if (end0 >= last_exec || !metaflux_qkv_proj_valid(mm0, dst0, cur)) return false;
+
+    memset(out, 0, sizeof(*out));
+    out->count = 1U;
+    out->mm[0] = mm0;
+    out->bias[0] = bias0;
+    out->dst[0] = dst0;
+    out->mm_idx[0] = index;
+    out->end_idx[0] = end0;
+    out->redirect_proj = -1;
+    out->redirect_rope = NULL;
+
+    const size_t cur_bytes = ggml_nbytes(cur);
+    const int max_scan = (index + 40 < last_exec) ? (index + 40) : last_exec;
+    for (int j = end0 + 1; j < max_scan && out->count < 3U; ++j) {
+        struct ggml_tensor * cand = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
+        if (!cand || ggml_is_empty(cand)) continue;
+        if (cand->op == GGML_OP_FLASH_ATTN_EXT || cand->op == GGML_OP_RMS_NORM ||
+            cand->op == GGML_OP_GLU) {
+            break;
+        }
+        if (cand->op == GGML_OP_MUL_MAT && cand->src[1] == cur) {
+            struct ggml_tensor * bias_p = NULL;
+            struct ggml_tensor * dst_p = cand;
+            int end_p = j;
+            if (allow_bias && metaflux_can_fuse_matmul_bias(cgraph, j, n_nodes, uses, &bias_p)) {
+                dst_p = ggml_graph_node((struct ggml_cgraph *) cgraph, j + 1);
+                end_p = j + 1;
+            }
+            if (end_p < last_exec && metaflux_qkv_proj_valid(cand, dst_p, cur) &&
+                cand->src[0]->ne[0] == mm0->src[0]->ne[0]) {
+                const size_t dst_p_bytes = ggml_nbytes(dst_p);
+                bool ok = true;
+                for (uint32_t q = 0U; q < out->count && ok; ++q) {
+                    if ((int)q != out->redirect_proj &&
+                        !metaflux_ranges_disjoint(dst_p->data, dst_p_bytes,
+                                                  out->dst[q]->data, ggml_nbytes(out->dst[q]))) {
+                        ok = false;
+                    }
+                    if (out->bias[q] && !metaflux_ranges_disjoint(dst_p->data, dst_p_bytes,
+                                                                  out->bias[q]->data, ggml_nbytes(out->bias[q]))) {
+                        ok = false;
+                    }
+                    if (bias_p && (int)q != out->redirect_proj &&
+                        !metaflux_ranges_disjoint(out->dst[q]->data, ggml_nbytes(out->dst[q]),
+                                                  bias_p->data, ggml_nbytes(bias_p))) {
+                        ok = false;
+                    }
+                }
+                /* Verify no intervening non-meta op in (end0, j) reads or overwrites dst_p.
+                 * Account for fused ROPE+Hadamard (in-place on src[0], never writes rope->data)
+                 * and fused V_had+SET_ROWS (writes KV cache directly, never writes mm->data). */
+                for (int k = end0 + 1; k < j && ok; ++k) {
+                    const struct ggml_tensor * inter = ggml_graph_node((struct ggml_cgraph *) cgraph, k);
+                    if (!inter || ggml_is_empty(inter) ||
+                        inter->op == GGML_OP_RESHAPE || inter->op == GGML_OP_VIEW ||
+                        inter->op == GGML_OP_PERMUTE || inter->op == GGML_OP_TRANSPOSE) {
+                        continue;
+                    }
+                    bool is_claimed = false;
+                    for (uint32_t q = 1U; q < out->count; ++q) {
+                        if (k == out->mm_idx[q] || k == out->end_idx[q]) {
+                            is_claimed = true;
+                            break;
+                        }
+                    }
+                    if (is_claimed) continue;
+                    struct ggml_tensor * rg_mm = NULL;
+                    struct ggml_tensor * rg_kv = NULL;
+                    int rg_end = -1;
+                    if (inter->op == GGML_OP_ROPE &&
+                        metaflux_can_fuse_rope_small_f32_matmul(cgraph, k, n_nodes, last_exec, uses,
+                                                                &rg_mm, &rg_kv, &rg_end) &&
+                        rg_end < j) {
+                        const struct ggml_tensor * wr = rg_kv ? rg_kv : rg_mm;
+                        if ((wr->data && !metaflux_ranges_disjoint(wr->data, ggml_nbytes(wr), dst_p->data, dst_p_bytes)) ||
+                            (inter->src[0] && inter->src[0]->data &&
+                             !metaflux_ranges_disjoint(inter->src[0]->data, ggml_nbytes(inter->src[0]), dst_p->data, dst_p_bytes))) {
+                            ok = false;
+                            break;
+                        }
+                        k = rg_end;
+                        continue;
+                    }
+                    struct ggml_tensor * skv = NULL;
+                    int skv_idx = -1;
+                    bool skv_imm = false;
+                    if (inter->op == GGML_OP_MUL_MAT &&
+                        metaflux_can_fuse_small_f32_matmul_kv(cgraph, k, n_nodes, last_exec, uses,
+                                                              &skv, &skv_idx, &skv_imm)) {
+                        if ((skv->data && !metaflux_ranges_disjoint(skv->data, ggml_nbytes(skv), dst_p->data, dst_p_bytes)) ||
+                            (inter->src[1] && inter->src[1]->data &&
+                             !metaflux_ranges_disjoint(inter->src[1]->data, ggml_nbytes(inter->src[1]), dst_p->data, dst_p_bytes))) {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (inter->data &&
+                        !metaflux_ranges_disjoint(inter->data, ggml_nbytes(inter), dst_p->data, dst_p_bytes)) {
+                        ok = false;
+                        break;
+                    }
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (inter->src[s] && inter->src[s]->data &&
+                            !metaflux_ranges_disjoint(inter->src[s]->data, ggml_nbytes(inter->src[s]),
+                                                      dst_p->data, dst_p_bytes)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                /* If dst_p aliased an earlier projection's scratch (e.g. K_proj reusing V_proj's
+                 * GGML slot), redirect dst_p into an isolated GPU scratch buffer whenever its sole
+                 * consumer is a fused ROPE+Hadamard(+KV) op immediately after end_p. */
+                struct ggml_tensor * redir_rope = NULL;
+                if (!ok && out->redirect_proj < 0 && end_p + 2 < last_exec) {
+                    struct ggml_tensor * r_node = ggml_graph_node((struct ggml_cgraph *) cgraph, end_p + 1);
+                    struct ggml_tensor * rope_node = ggml_graph_node((struct ggml_cgraph *) cgraph, end_p + 2);
+                    struct ggml_tensor * tmp_mm = NULL;
+                    struct ggml_tensor * tmp_kv = NULL;
+                    int tmp_end = -1;
+                    if (r_node && rope_node && !ggml_is_empty(r_node) && !ggml_is_empty(rope_node) &&
+                        (r_node->op == GGML_OP_RESHAPE || r_node->op == GGML_OP_VIEW) &&
+                        r_node->src[0] == dst_p && r_node->data == dst_p->data &&
+                        ggml_nbytes(r_node) == dst_p_bytes &&
+                        rope_node->op == GGML_OP_ROPE && rope_node->src[0] == r_node &&
+                        mf_use_table_count(uses, dst_p) == metaflux_expected_ref_uses(r_node, dst_p) &&
+                        mf_use_table_count(uses, r_node) == metaflux_expected_ref_uses(rope_node, r_node) &&
+                        metaflux_can_fuse_rope_small_f32_matmul(cgraph, end_p + 2, n_nodes, last_exec,
+                                                                uses, &tmp_mm, &tmp_kv, &tmp_end)) {
+                        /* Verify bias_p does not overlap any existing non-redirected output. */
+                        bool bias_ok = true;
+                        if (bias_p) {
+                            for (uint32_t q = 0U; q < out->count; ++q) {
+                                if (!metaflux_ranges_disjoint(out->dst[q]->data, ggml_nbytes(out->dst[q]),
+                                                              bias_p->data, ggml_nbytes(bias_p))) {
+                                    bias_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (bias_ok) {
+                            ok = true;
+                            redir_rope = rope_node;
+                        }
+                    }
+                }
+                if (ok) {
+                    const uint32_t idx = out->count++;
+                    out->mm[idx] = cand;
+                    out->bias[idx] = bias_p;
+                    out->dst[idx] = dst_p;
+                    out->mm_idx[idx] = j;
+                    out->end_idx[idx] = end_p;
+                    if (redir_rope != NULL) {
+                        out->redirect_proj = (int)idx;
+                        out->redirect_rope = redir_rope;
+                    }
+                    j = end_p;
+                    continue;
+                }
+            }
+        }
+        /* Stop if any non-meta op mutates the shared input activation cur (skipping dead
+         * fused ROPE intermediate outputs). */
+        if (cand->op == GGML_OP_ROPE) {
+            struct ggml_tensor * rg_mm = NULL;
+            struct ggml_tensor * rg_kv = NULL;
+            int rg_end = -1;
+            if (metaflux_can_fuse_rope_small_f32_matmul(cgraph, j, n_nodes, last_exec, uses,
+                                                        &rg_mm, &rg_kv, &rg_end)) {
+                const struct ggml_tensor * wr = rg_kv ? rg_kv : rg_mm;
+                if (wr->data && !metaflux_ranges_disjoint(wr->data, ggml_nbytes(wr), cur->data, cur_bytes)) {
+                    break;
+                }
+                j = rg_end;
+                continue;
+            }
+        }
+        if (cand->op != GGML_OP_RESHAPE && cand->op != GGML_OP_VIEW &&
+            cand->op != GGML_OP_PERMUTE && cand->op != GGML_OP_TRANSPOSE &&
+            cand->data != NULL &&
+            !metaflux_ranges_disjoint(cand->data, ggml_nbytes(cand), cur->data, cur_bytes)) {
+            break;
+        }
+    }
+
+    if (out->count < 2U) return false;
+    uint32_t total_tiles = 0U;
+    for (uint32_t p = 0U; p < out->count; ++p) {
+        total_tiles += (uint32_t)(out->mm[p]->src[0]->ne[1] >> 7);
+    }
+    /* Ensure fused split_k=1 grid saturates CUs (e.g. Q+K+V = 36 tiles, Q+K = 32 tiles). */
+    return (total_tiles >= 20U) || (m > 32);
+}
+
 bool metaflux_can_fuse_matmul_add_norm_mul(const struct ggml_cgraph * cgraph, int index, int n_nodes,
                                            const mf_use_table_t * uses,
                                            struct ggml_tensor ** out_residual,

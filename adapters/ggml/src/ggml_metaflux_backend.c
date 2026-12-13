@@ -767,6 +767,12 @@ vk_dispatch_retry:
     const void * prev_set_rows_src = NULL;
     size_t prev_set_rows_src_bytes = 0;
     const struct ggml_tensor * deferred_kv_skip = NULL;
+    int deferred_qkv_mm[2] = {-1, -1};
+    int deferred_qkv_end[2] = {-1, -1};
+    struct ggml_tensor * deferred_qkv_dst[2] = {NULL, NULL};
+    uint32_t deferred_qkv_count = 0U;
+    const struct ggml_tensor * deferred_qkv_redirect_rope = NULL;
+    uint64_t deferred_qkv_redirect_va = 0ULL;
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (ggml_is_empty(node)) continue;
@@ -1088,7 +1094,13 @@ vk_dispatch_retry:
                                                             &rg_mm, &rg_kv, &rg_end_idx)) {
                     if (rg_end_idx == last_exec) mf_queue_set_graph_final(true);
                     const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
-                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, rv, false)) {
+                    const uint64_t src_ov =
+                        (deferred_qkv_redirect_rope == node) ? deferred_qkv_redirect_va : 0ULL;
+                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, src_ov, rv, false)) {
+                        if (deferred_qkv_redirect_rope == node) {
+                            deferred_qkv_redirect_rope = NULL;
+                            deferred_qkv_redirect_va = 0ULL;
+                        }
                         prev_rope_dst = NULL;
                         prev_rope_bytes = 0;
                         struct ggml_tensor * written = rg_kv ? rg_kv : rg_mm;
@@ -1165,6 +1177,28 @@ vk_dispatch_retry:
                 break;
             }
             case GGML_OP_MUL_MAT: {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                if (deferred_qkv_count > 0U) {
+                    bool skipped = false;
+                    for (uint32_t dq = 0U; dq < deferred_qkv_count; ++dq) {
+                        if (i == deferred_qkv_mm[dq]) {
+                            struct ggml_tensor * qkv_dst = deferred_qkv_dst[dq];
+                            const int qkv_end = deferred_qkv_end[dq];
+                            --deferred_qkv_count;
+                            if (dq < deferred_qkv_count) {
+                                deferred_qkv_mm[dq] = deferred_qkv_mm[deferred_qkv_count];
+                                deferred_qkv_end[dq] = deferred_qkv_end[deferred_qkv_count];
+                                deferred_qkv_dst[dq] = deferred_qkv_dst[deferred_qkv_count];
+                            }
+                            last_gpu_node = qkv_dst;
+                            i = qkv_end;
+                            skipped = true;
+                            break;
+                        }
+                    }
+                    if (skipped) continue;
+                }
+#endif
                 struct ggml_tensor * mrn_residual = NULL;
                 struct ggml_tensor * mrn_gamma = NULL;
                 if (fuse_mm_res_norm_cached != 0 && fuse_res_norm_cached != 0 &&
@@ -1229,6 +1263,73 @@ vk_dispatch_retry:
                         continue;
                     }
                 }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                if (weights_w4 && deferred_qkv_count == 0U && deferred_qkv_redirect_rope == NULL) {
+                    mf_qkv_fusion_t qkv;
+                    if (metaflux_can_fuse_qkv(cgraph, i, n_nodes, last_exec, &uses,
+                                              fuse_mm_bias_cached != 0, &qkv)) {
+                        uint64_t dst_ov[3] = {0ULL, 0ULL, 0ULL};
+                        bool scratch_ok = true;
+                        if (qkv.redirect_proj >= 0 && qkv.redirect_proj < 3) {
+                            static void * g_qkv_s_host = NULL;
+                            static uint64_t g_qkv_s_va = 0ULL;
+                            static size_t g_qkv_s_cap = 0U;
+                            static uint64_t g_qkv_s_gen = 0ULL;
+                            const uint64_t cur_gen = mf_kfd_bridge_generation();
+                            const size_t need = ggml_nbytes(qkv.dst[qkv.redirect_proj]);
+                            const size_t want = need > (4ULL << 20) ? need : (4ULL << 20);
+                            if (g_qkv_s_gen != cur_gen) {
+                                g_qkv_s_host = NULL;
+                                g_qkv_s_va = 0ULL;
+                                g_qkv_s_cap = 0U;
+                                g_qkv_s_gen = cur_gen;
+                            }
+                            if (g_qkv_s_cap < need) {
+                                if (g_qkv_s_host != NULL) {
+                                    (void)mf_vk_direct_free(g_qkv_s_host, g_qkv_s_cap);
+                                    g_qkv_s_host = NULL;
+                                    g_qkv_s_va = 0ULL;
+                                    g_qkv_s_cap = 0U;
+                                }
+                                if (mf_vk_direct_alloc_host_cached(want, &g_qkv_s_host, &g_qkv_s_va) == 0 &&
+                                    (g_qkv_s_va & 15ULL) == 0ULL) {
+                                    g_qkv_s_cap = want;
+                                } else {
+                                    scratch_ok = false;
+                                }
+                            }
+                            if (scratch_ok) {
+                                dst_ov[qkv.redirect_proj] = g_qkv_s_va;
+                            }
+                        }
+                        const uint64_t cv = cast_enabled ? input_version(&activation, node->src[1]) : 0;
+                        if (scratch_ok &&
+                            mf_mul_mat_dispatch_qkv(qkv.mm, qkv.bias, qkv.dst, dst_ov, qkv.count, cv)) {
+                            if (positions.tensor || activation.tensor) {
+                                for (uint32_t p = 0U; p < qkv.count; ++p) {
+                                    if ((int)p == qkv.redirect_proj) continue;
+                                    const size_t pb = ggml_nbytes(qkv.dst[p]);
+                                    retire_written_input(&positions, (uintptr_t)qkv.dst[p]->data, pb);
+                                    retire_written_input(&activation, (uintptr_t)qkv.dst[p]->data, pb);
+                                }
+                            }
+                            for (uint32_t p = 1U; p < qkv.count; ++p) {
+                                deferred_qkv_mm[p - 1U] = qkv.mm_idx[p];
+                                deferred_qkv_end[p - 1U] = qkv.end_idx[p];
+                                deferred_qkv_dst[p - 1U] = qkv.dst[p];
+                            }
+                            deferred_qkv_count = qkv.count - 1U;
+                            if (qkv.redirect_proj >= 0) {
+                                deferred_qkv_redirect_rope = qkv.redirect_rope;
+                                deferred_qkv_redirect_va = dst_ov[qkv.redirect_proj];
+                            }
+                            last_gpu_node = qkv.dst[0];
+                            i = qkv.end_idx[0];
+                            continue;
+                        }
+                    }
+                }
+#endif
                 struct ggml_tensor * fused_bias = NULL;
                 if (fuse_mm_bias_cached != 0 &&
                     metaflux_can_fuse_matmul_bias(cgraph, i, n_nodes, &uses, &fused_bias)) {

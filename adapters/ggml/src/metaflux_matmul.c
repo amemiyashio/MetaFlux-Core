@@ -542,6 +542,43 @@ bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor *gate_node, struct ggml_t
     return true;
 }
 
+bool mf_mul_mat_dispatch_qkv(struct ggml_tensor * const mm_nodes[3],
+                             struct ggml_tensor * const bias_nodes[3],
+                             struct ggml_tensor * const dst_nodes[3],
+                             const uint64_t dst_override_va[3],
+                             uint32_t proj_count, uint64_t in_version) {
+    if ((proj_count != 2U && proj_count != 3U) || !mm_nodes[0] || !dst_nodes[0]) return false;
+    mf_compute_matmul_qkv_request req = {0};
+    req.m = (uint32_t)mm_nodes[0]->src[1]->ne[1];
+    req.proj_count = proj_count;
+    req.input_version = in_version;
+    if (!mf_tensor_address(mm_nodes[0]->src[1], &req.activation_va)) return false;
+    for (uint32_t p = 0U; p < proj_count; ++p) {
+        if (!mm_nodes[p] || !dst_nodes[p] || !mf_mul_mat_supported(mm_nodes[p]) ||
+            mf_affine_weight_selected(mm_nodes[p]->src[0])) {
+            return false;
+        }
+        mf_weight_t * w = mf_weight_get(mm_nodes[p]->src[0]);
+        if (!w || !w->math.w4) return false;
+        req.weights[p] = &w->math;
+        if (dst_override_va != NULL && dst_override_va[p] != 0ULL) {
+            req.output_va[p] = dst_override_va[p];
+        } else if (!mf_tensor_address(dst_nodes[p], &req.output_va[p])) {
+            return false;
+        }
+        if (bias_nodes[p] != NULL && !mf_tensor_address(bias_nodes[p], &req.bias_va[p])) {
+            return false;
+        }
+    }
+    mf_compute_matmul_result result;
+    if (!mf_adapter_compute(MF_COMPUTE_FFN, &req, sizeof(req), &result, sizeof(result))) {
+        return false;
+    }
+    if (result.batched) g_prefill_dispatches += proj_count; else g_decode_dispatches += proj_count;
+    g_gpu_seconds += result.gpu_seconds;
+    return true;
+}
+
 bool mf_mul_mat_dispatch_residual_norm(struct ggml_tensor *mm_node, struct ggml_tensor *add_node,
                                        struct ggml_tensor *norm_node, struct ggml_tensor *mul_node,
                                        struct ggml_tensor *residual_in, struct ggml_tensor *gamma,

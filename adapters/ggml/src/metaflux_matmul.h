@@ -27,6 +27,11 @@ bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor * node, uint64_t version,
 bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor * gate_node, struct ggml_tensor * up_node,
                                     struct ggml_tensor * glu_node, uint64_t in_version,
                                     uint64_t out_version, bool output_f16);
+bool mf_mul_mat_dispatch_qkv(struct ggml_tensor * const mm_nodes[3],
+                             struct ggml_tensor * const bias_nodes[3],
+                             struct ggml_tensor * const dst_nodes[3],
+                             const uint64_t dst_override_va[3],
+                             uint32_t proj_count, uint64_t in_version);
 bool mf_mul_mat_dispatch_residual_norm(struct ggml_tensor * mm_node, struct ggml_tensor * add_node,
                                        struct ggml_tensor * norm_node, struct ggml_tensor * mul_node,
                                        struct ggml_tensor * residual_in, struct ggml_tensor * gamma,

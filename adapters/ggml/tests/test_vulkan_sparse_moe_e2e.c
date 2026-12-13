@@ -1812,6 +1812,122 @@ static void run_gpu_rope_small_f32_matmul_parity_test(void) {
   }
 }
 
+static void run_gpu_w4_qkv_parity_test(void) {
+  mf_compute_context ctx = mf_vk_direct_context();
+  const uint64_t gen = mf_vk_direct_generation();
+  const uint32_t k = 256U;
+  const uint32_t ns[3] = {384U, 256U, 128U};
+  const uint32_t ms[3] = {16U, 20U, 70U};
+  void *b_host[3] = {NULL, NULL, NULL}, *s_host[3] = {NULL, NULL, NULL}, *bi_host[3] = {NULL, NULL, NULL};
+  uint64_t b_va[3] = {0, 0, 0}, s_va[3] = {0, 0, 0}, bi_va[3] = {0, 0, 0};
+  mf_compute_weight w[3];
+  memset(w, 0, sizeof(w));
+  for (uint32_t p = 0U; p < 3U; ++p) {
+    const size_t pb = (size_t)(k / 8U) * ns[p] * sizeof(uint32_t);
+    const size_t sb = (size_t)(k / 32U) * ns[p] * sizeof(uint16_t);
+    const size_t bib = (size_t)ns[p] * sizeof(float);
+    assert(mf_vk_direct_alloc_host_cached(pb, &b_host[p], &b_va[p]) == 0);
+    assert(mf_vk_direct_alloc_host_cached(sb, &s_host[p], &s_va[p]) == 0);
+    assert(mf_vk_direct_alloc_host_cached(bib, &bi_host[p], &bi_va[p]) == 0);
+    uint32_t* pw = (uint32_t*)b_host[p];
+    uint16_t* ps = (uint16_t*)s_host[p];
+    float* pbi = (float*)bi_host[p];
+    for (size_t i = 0U; i < pb / sizeof(uint32_t); ++i) {
+      pw[i] = (uint32_t)((i * 2654435761U + p * 97U) ^ 0x5A3C96A5U);
+    }
+    for (size_t i = 0U; i < sb / sizeof(uint16_t); ++i) {
+      /* Valid small FP16 scales ~0.05..0.15 */
+      const float sv = 0.05f + 0.01f * (float)((i + p * 3U) % 9U);
+      const _Float16 hv = (_Float16)sv;
+      memcpy(&ps[i], &hv, sizeof(uint16_t));
+    }
+    for (uint32_t i = 0U; i < ns[p]; ++i) {
+      pbi[i] = sinf(0.07f * (float)(i + p * 13U)) * 0.25f;
+    }
+    w[p].packed_va = b_va[p];
+    w[p].scales_va = s_va[p];
+    w[p].k = k;
+    w[p].n = ns[p];
+    w[p].w4 = true;
+    w[p].generation = gen;
+  }
+
+  for (uint32_t mi = 0U; mi < 3U; ++mi) {
+    const uint32_t m = ms[mi];
+    const size_t a_bytes = (size_t)m * k * sizeof(float);
+    void* a_host = NULL;
+    uint64_t a_va = 0ULL;
+    assert(mf_vk_direct_alloc_host_cached(a_bytes, &a_host, &a_va) == 0);
+    float* af = (float*)a_host;
+    for (uint32_t i = 0U; i < m * k; ++i) af[i] = sinf(0.037f * (float)(i + 1U)) * 0.6f;
+
+    void *ref_h[3] = {NULL, NULL, NULL}, *qkv_h[3] = {NULL, NULL, NULL};
+    uint64_t ref_v[3] = {0, 0, 0}, qkv_v[3] = {0, 0, 0};
+    for (uint32_t p = 0U; p < 3U; ++p) {
+      const size_t cb = (size_t)m * ns[p] * sizeof(float);
+      assert(mf_vk_direct_alloc_host_cached(cb, &ref_h[p], &ref_v[p]) == 0);
+      assert(mf_vk_direct_alloc_host_cached(cb, &qkv_h[p], &qkv_v[p]) == 0);
+      mf_compute_fused_matmul freq;
+      memset(&freq, 0, sizeof(freq));
+      freq.request.weight = &w[p];
+      freq.request.m = m;
+      freq.request.activation_va = a_va;
+      freq.request.output_va = ref_v[p];
+      freq.request.output_cpu = ref_h[p];
+      freq.request.output_row_stride = (size_t)ns[p] * sizeof(float);
+      freq.input_version = (uint64_t)(mi + 1U) * 100ULL + 1ULL;
+      freq.bias_va = (p == 2U && mi == 0U) ? 0ULL : bi_va[p];
+      mf_compute_matmul_result res;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &freq, sizeof(freq), &res, sizeof(res)) ==
+             MF_BACKEND_SUCCESS);
+    }
+
+    const uint32_t pc_cnt = (mi == 0U) ? 2U : 3U;
+    mf_compute_matmul_qkv_request qreq;
+    memset(&qreq, 0, sizeof(qreq));
+    qreq.activation_va = a_va;
+    qreq.input_version = (uint64_t)(mi + 1U) * 100ULL + 2ULL;
+    qreq.m = m;
+    qreq.proj_count = pc_cnt;
+    for (uint32_t p = 0U; p < pc_cnt; ++p) {
+      qreq.weights[p] = &w[p];
+      qreq.output_va[p] = qkv_v[p];
+      qreq.bias_va[p] = bi_va[p];
+    }
+    mf_compute_matmul_result qres;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_FFN, &qreq, sizeof(qreq), &qres, sizeof(qres)) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    double worst = 0.0;
+    for (uint32_t p = 0U; p < pc_cnt; ++p) {
+      const float* rf = (const float*)ref_h[p];
+      const float* qf = (const float*)qkv_h[p];
+      for (uint32_t i = 0U; i < m * ns[p]; ++i) {
+        const double e = fabs((double)rf[i] - (double)qf[i]);
+        if (e > worst) worst = e;
+      }
+    }
+    printf("Fused W4A16 QKV CoopMat Parity (m=%u projs=%u): worst_err=%.3e (PASS)\n",
+           m, pc_cnt, worst);
+    fflush(stdout);
+    assert(worst < 1e-4);
+
+    for (uint32_t p = 0U; p < 3U; ++p) {
+      const size_t cb = (size_t)m * ns[p] * sizeof(float);
+      (void)mf_vk_direct_free(qkv_h[p], cb);
+      (void)mf_vk_direct_free(ref_h[p], cb);
+    }
+    (void)mf_vk_direct_free(a_host, a_bytes);
+  }
+
+  for (uint32_t p = 0U; p < 3U; ++p) {
+    (void)mf_vk_direct_free(bi_host[p], (size_t)ns[p] * sizeof(float));
+    (void)mf_vk_direct_free(s_host[p], (size_t)(k / 32U) * ns[p] * sizeof(uint16_t));
+    (void)mf_vk_direct_free(b_host[p], (size_t)(k / 8U) * ns[p] * sizeof(uint32_t));
+  }
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -1844,6 +1960,7 @@ int main(void) {
   rmdir(dir);
 
   run_gpu_yarn_rope_parity_test();
+  run_gpu_w4_qkv_parity_test();
   run_gpu_small_f32_tiled64_parity_test();
   run_gpu_small_f32_matmul_kv_parity_test();
   run_gpu_rope_small_f32_matmul_parity_test();

@@ -174,6 +174,19 @@ bool metaflux_can_fuse_gate_up_swiglu(const struct ggml_cgraph * cgraph, int ind
                                       struct ggml_tensor ** out_gate,
                                       struct ggml_tensor ** out_up,
                                       struct ggml_tensor ** out_glu);
+typedef struct {
+    uint32_t count;
+    struct ggml_tensor * mm[3];
+    struct ggml_tensor * bias[3];
+    struct ggml_tensor * dst[3];
+    int mm_idx[3];
+    int end_idx[3];
+    int redirect_proj;
+    struct ggml_tensor * redirect_rope;
+} mf_qkv_fusion_t;
+bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                           int last_exec, const mf_use_table_t * uses, bool allow_bias,
+                           mf_qkv_fusion_t * out);
 bool metaflux_can_fuse_matmul_add_norm_mul(const struct ggml_cgraph * cgraph, int index, int n_nodes,
                                            const mf_use_table_t * uses,
                                            struct ggml_tensor ** out_residual,
