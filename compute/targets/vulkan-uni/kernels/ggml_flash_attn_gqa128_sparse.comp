@@ -139,58 +139,53 @@ uvec4 load_kv_quant_8(uint64_t row_addr, uint d8, bool is_q4) {
   }
 }
 
+uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
+  const f16vec2 v = f16vec2(float16_t(bitfieldExtract(int(w), 0, 8)),
+                            float16_t(bitfieldExtract(int(w), 8, 8))) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
+uint unpack_q4_pair_f16(uint p, f16vec2 d2) {
+  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1032.0hf)) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
 void load_kv_quant_16(uint64_t row_addr, uint blk, uint half_idx, bool is_q4, out uvec4 out_lo,
                       out uvec4 out_hi) {
   if (!is_q4) {
     const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
     U16Vec4In Q = U16Vec4In(b + 2ul + uint64_t(half_idx) * 16ul);
     const u16vec4 v0 = Q.data[0];
     const u16vec4 v1 = Q.data[1];
     out_lo = uvec4(
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.x)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v0.x)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.y)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v0.y)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.z)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v0.z)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.w)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v0.w)), 8, 8)))));
+        unpack_q8_pair_f16(uint(v0.x), d2),
+        unpack_q8_pair_f16(uint(v0.y), d2),
+        unpack_q8_pair_f16(uint(v0.z), d2),
+        unpack_q8_pair_f16(uint(v0.w), d2));
     out_hi = uvec4(
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.x)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v1.x)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.y)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v1.y)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.z)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v1.z)), 8, 8)))),
-        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.w)), 0, 8)),
-                          d * float(bitfieldExtract(int(uint(v1.w)), 8, 8)))));
+        unpack_q8_pair_f16(uint(v1.x), d2),
+        unpack_q8_pair_f16(uint(v1.y), d2),
+        unpack_q8_pair_f16(uint(v1.z), d2),
+        unpack_q8_pair_f16(uint(v1.w), d2));
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
     const u16vec4 v0 = U16Vec4In(b + 2ul + uint64_t(half_idx) * 8ul).data[0];
     const uint w0 = uint(v0.x);
     const uint w1 = uint(v0.y);
     const uint w2 = uint(v0.z);
     const uint w3 = uint(v0.w);
     out_lo = uvec4(
-        packHalf2x16(vec2(d * float(int((w0 >> 0u) & 15u) - 8),
-                          d * float(int((w0 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w1 >> 0u) & 15u) - 8),
-                          d * float(int((w1 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w2 >> 0u) & 15u) - 8),
-                          d * float(int((w2 >> 8u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w3 >> 0u) & 15u) - 8),
-                          d * float(int((w3 >> 8u) & 15u) - 8))));
+        unpack_q4_pair_f16((w0 & 0x0000000Fu) | ((w0 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w1 & 0x0000000Fu) | ((w1 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w2 & 0x0000000Fu) | ((w2 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w3 & 0x0000000Fu) | ((w3 & 0x00000F00u) << 8u) | 0x64006400u, d2));
     out_hi = uvec4(
-        packHalf2x16(vec2(d * float(int((w0 >> 4u) & 15u) - 8),
-                          d * float(int((w0 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w1 >> 4u) & 15u) - 8),
-                          d * float(int((w1 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w2 >> 4u) & 15u) - 8),
-                          d * float(int((w2 >> 12u) & 15u) - 8))),
-        packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
-                          d * float(int((w3 >> 12u) & 15u) - 8))));
+        unpack_q4_pair_f16(((w0 >> 4u) & 0x0000000Fu) | ((w0 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w1 >> 4u) & 0x0000000Fu) | ((w1 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w2 >> 4u) & 0x0000000Fu) | ((w2 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w3 >> 4u) & 0x0000000Fu) | ((w3 & 0x0000F000u) << 4u) | 0x64006400u, d2));
   }
 }
 
@@ -497,15 +492,23 @@ void main() {
         const uint sbase = kv_stage * KV_STAGE + lane;
         float my_score = -3.402823466e+38;
         if (cur_cnt == 16u) {
-          for (uint j = 0u; j < 16u; j += 2u) {
+          for (uint j = 0u; j < 16u; j += 4u) {
             const uvec2 p0 = smemK[sbase + (j + 0u) * 32u];
             const uvec2 p1 = smemK[sbase + (j + 1u) * 32u];
-            const vec4 k0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
-            const vec4 k1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
-            const float s0 = subgroupAdd(dot(qv, k0)) + subgroupBroadcast(cur_mv, j + 0u);
-            const float s1 = subgroupAdd(dot(qv, k1)) + subgroupBroadcast(cur_mv, j + 1u);
+            const uvec2 p2 = smemK[sbase + (j + 2u) * 32u];
+            const uvec2 p3 = smemK[sbase + (j + 3u) * 32u];
+            const float d0 = dot(qv, vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)));
+            const float d1 = dot(qv, vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)));
+            const float d2 = dot(qv, vec4(unpackHalf2x16(p2.x), unpackHalf2x16(p2.y)));
+            const float d3 = dot(qv, vec4(unpackHalf2x16(p3.x), unpackHalf2x16(p3.y)));
+            const float s0 = subgroupAdd(d0) + subgroupBroadcast(cur_mv, j + 0u);
+            const float s1 = subgroupAdd(d1) + subgroupBroadcast(cur_mv, j + 1u);
+            const float s2 = subgroupAdd(d2) + subgroupBroadcast(cur_mv, j + 2u);
+            const float s3 = subgroupAdd(d3) + subgroupBroadcast(cur_mv, j + 3u);
             if (lane == j + 0u) my_score = s0;
             if (lane == j + 1u) my_score = s1;
+            if (lane == j + 2u) my_score = s2;
+            if (lane == j + 3u) my_score = s3;
           }
         } else {
           for (uint j = 0u; j < cur_cnt; ++j) {
@@ -537,15 +540,19 @@ void main() {
             l_val += subgroupAdd(my_p);
           }
           if (cur_cnt == 16u) {
-            for (uint j = 0u; j < 16u; j += 2u) {
+            for (uint j = 0u; j < 16u; j += 4u) {
               const float w0 = subgroupBroadcast(my_p, j + 0u);
               const float w1 = subgroupBroadcast(my_p, j + 1u);
+              const float w2 = subgroupBroadcast(my_p, j + 2u);
+              const float w3 = subgroupBroadcast(my_p, j + 3u);
               const uvec2 p0 = smemV[sbase + (j + 0u) * 32u];
               const uvec2 p1 = smemV[sbase + (j + 1u) * 32u];
-              const vec4 v0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
-              const vec4 v1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
-              acc = fma(vec4(w0), v0, acc);
-              acc = fma(vec4(w1), v1, acc);
+              const uvec2 p2 = smemV[sbase + (j + 2u) * 32u];
+              const uvec2 p3 = smemV[sbase + (j + 3u) * 32u];
+              acc = fma(vec4(w0), vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)), acc);
+              acc = fma(vec4(w1), vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)), acc);
+              acc = fma(vec4(w2), vec4(unpackHalf2x16(p2.x), unpackHalf2x16(p2.y)), acc);
+              acc = fma(vec4(w3), vec4(unpackHalf2x16(p3.x), unpackHalf2x16(p3.y)), acc);
             }
           } else {
             for (uint j = 0u; j < cur_cnt; ++j) {

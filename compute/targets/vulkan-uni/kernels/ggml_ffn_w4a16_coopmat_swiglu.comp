@@ -51,22 +51,17 @@ shared float16_t smemEdge[4u * 256u];
 const float kNegLog2E = -1.4426950408889634;
 
 void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
-  const f16vec4 bias = f16vec4(-1032.0hf);
-  const f16vec4 sc4 = f16vec4(sc);
-  const f16vec4 f0 = (uint16BitsToFloat16(u16vec4(
-      uint16_t((w & 15u) | 0x6400u),
-      uint16_t(((w >> 4u) & 15u) | 0x6400u),
-      uint16_t(((w >> 8u) & 15u) | 0x6400u),
-      uint16_t(((w >> 12u) & 15u) | 0x6400u))) + bias) * sc4;
-  const f16vec4 f1 = (uint16BitsToFloat16(u16vec4(
-      uint16_t(((w >> 16u) & 15u) | 0x6400u),
-      uint16_t(((w >> 20u) & 15u) | 0x6400u),
-      uint16_t(((w >> 24u) & 15u) | 0x6400u),
-      uint16_t(((w >> 28u) & 15u) | 0x6400u))) + bias) * sc4;
-  const u16vec4 b0 = float16BitsToUint16(f0);
-  const u16vec4 b1 = float16BitsToUint16(f1);
-  lo2 = uvec2(pack32(b0.xy), pack32(b0.zw));
-  hi2 = uvec2(pack32(b1.xy), pack32(b1.zw));
+  const f16vec2 bias2 = f16vec2(-1032.0hf);
+  const f16vec2 sc2 = f16vec2(sc);
+  const uint w_hi = w >> 16u;
+  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
+  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
+  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
+  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
+  lo2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p0)) + bias2) * sc2));
+  lo2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p1)) + bias2) * sc2));
+  hi2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p2)) + bias2) * sc2));
+  hi2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p3)) + bias2) * sc2));
 }
 
 void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o,

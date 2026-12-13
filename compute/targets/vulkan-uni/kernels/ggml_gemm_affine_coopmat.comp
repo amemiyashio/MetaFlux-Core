@@ -67,39 +67,34 @@ shared float smemASum[SPEC_TILE_M];
 shared float smemOut[4u * 256u];
 
 void unpack_u4_exact_u2(uint w, out uvec2 lo2, out uvec2 hi2) {
-  const f16vec4 bias = f16vec4(-1024.0hf);
-  const f16vec4 f0 = uint16BitsToFloat16(u16vec4(
-      uint16_t((w & 15u) | 0x6400u),
-      uint16_t(((w >> 4u) & 15u) | 0x6400u),
-      uint16_t(((w >> 8u) & 15u) | 0x6400u),
-      uint16_t(((w >> 12u) & 15u) | 0x6400u))) + bias;
-  const f16vec4 f1 = uint16BitsToFloat16(u16vec4(
-      uint16_t(((w >> 16u) & 15u) | 0x6400u),
-      uint16_t(((w >> 20u) & 15u) | 0x6400u),
-      uint16_t(((w >> 24u) & 15u) | 0x6400u),
-      uint16_t(((w >> 28u) & 15u) | 0x6400u))) + bias;
-  const u16vec4 b0 = float16BitsToUint16(f0);
-  const u16vec4 b1 = float16BitsToUint16(f1);
-  lo2 = uvec2(pack32(b0.xy), pack32(b0.zw));
-  hi2 = uvec2(pack32(b1.xy), pack32(b1.zw));
+  const f16vec2 bias2 = f16vec2(-1024.0hf);
+  const uint w_hi = w >> 16u;
+  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
+  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
+  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
+  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
+  lo2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p0)) + bias2));
+  lo2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p1)) + bias2));
+  hi2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p2)) + bias2));
+  hi2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p3)) + bias2));
 }
 
 void unpack_i6_8_exact_u2(uint wlo, uint w2_half, out uvec2 lo2, out uvec2 hi2) {
-  const f16vec4 bias = f16vec4(-1056.0hf);
-  const f16vec4 f0 = uint16BitsToFloat16(u16vec4(
-      uint16_t(((wlo & 15u) | ((w2_half & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 4u) & 15u) | (((w2_half >> 2u) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 8u) & 15u) | (((w2_half >> 4u) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 12u) & 15u) | (((w2_half >> 6u) & 3u) << 4u)) | 0x6400u))) + bias;
-  const f16vec4 f1 = uint16BitsToFloat16(u16vec4(
-      uint16_t((((wlo >> 16u) & 15u) | (((w2_half >> 8u) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 20u) & 15u) | (((w2_half >> 10u) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 24u) & 15u) | (((w2_half >> 12u) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wlo >> 28u) & 15u) | (((w2_half >> 14u) & 3u) << 4u)) | 0x6400u))) + bias;
-  const u16vec4 b0 = float16BitsToUint16(f0);
-  const u16vec4 b1 = float16BitsToUint16(f1);
-  lo2 = uvec2(pack32(b0.xy), pack32(b0.zw));
-  hi2 = uvec2(pack32(b1.xy), pack32(b1.zw));
+  const f16vec2 bias2 = f16vec2(-1056.0hf);
+  const uint wlo_hi = wlo >> 16u;
+  const uint w2_hi = w2_half >> 8u;
+  const uint p0 = (wlo & 0x0000000Fu) | ((w2_half & 0x0003u) << 4u) |
+                  ((wlo & 0x000000F0u) << 12u) | ((w2_half & 0x000Cu) << 18u) | 0x64006400u;
+  const uint p1 = ((wlo >> 8u) & 0x0000000Fu) | (w2_half & 0x0030u) |
+                  ((wlo & 0x0000F000u) << 4u) | ((w2_half & 0x00C0u) << 14u) | 0x64006400u;
+  const uint p2 = (wlo_hi & 0x0000000Fu) | ((w2_hi & 0x0003u) << 4u) |
+                  ((wlo_hi & 0x000000F0u) << 12u) | ((w2_hi & 0x000Cu) << 18u) | 0x64006400u;
+  const uint p3 = ((wlo_hi >> 8u) & 0x0000000Fu) | (w2_hi & 0x0030u) |
+                  ((wlo_hi & 0x0000F000u) << 4u) | ((w2_hi & 0x00C0u) << 14u) | 0x64006400u;
+  lo2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p0)) + bias2));
+  lo2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p1)) + bias2));
+  hi2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p2)) + bias2));
+  hi2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p3)) + bias2));
 }
 
 void load_a8_split_u2(Vec4Buf A4, uint row, uint k4_idx, uint k_v4,

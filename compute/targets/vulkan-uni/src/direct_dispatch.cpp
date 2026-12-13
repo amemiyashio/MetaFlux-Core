@@ -92,6 +92,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_COOPMAT,
   SH_FLASH_ATTN_GQA128_SPLIT,
   SH_FLASH_ATTN_GQA128_SPARSE,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
   SH_KV_SPARSE_SCORE_F16,
   SH_DEEP_SELECT_TOPK_F32,
   SH_FLASH_ATTN_GQA128_COMBINE,
@@ -238,6 +239,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
+    make_shader_spec("ggml_flash_attn_gqa128_sparse_wmma", 116U),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
     make_shader_spec("ggml_flash_attn_gqa128_combine", 48U),
@@ -2320,12 +2322,19 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     }
   } else {
     // Stage 3: Indirect page-table Sparse Split-KV FlashDecoding directly over live K/V/Mask.
+    const bool use_sparse_wmma_decode =
+        state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
+        (eff_mask_pass & 64U) == 0U;
+    const ShaderId sparse_sh =
+        use_sparse_wmma_decode ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+    const std::uint32_t sparse_gx =
+        use_sparse_wmma_decode ? req->n_head_kv : (req->n_head_kv * q_chunks);
     PcFlashAttnGqa128 spc = base_pc;
     spc.out_addr = g_attn_split_scratch_tls.va;
     spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
     spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (total_k << 16U);
-    if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), req->n_head_kv * q_chunks,
-                       req->n_q, num_splits, false, false)) {
+    if (!submit_shader(sparse_sh, &spc, sizeof(spc), sparse_gx, req->n_q, num_splits, false,
+                       false)) {
       return false;
     }
 
@@ -2850,9 +2859,16 @@ bool try_dispatch_gpu_sparse_attention_batch(
       }
     }
   } else {
-    // Stage 3: Single-dispatch multi-stream Sparse FlashDecoding across ALL streams simultaneously
-    // (direct F32/F16 output when multi-stream WGs saturate all CUs, eliminating Split-KV scratch,
-    // Stage-4 combine, AND 15x per-stream ACE dispatch overhead!).
+    // Stage 3: Single-dispatch multi-stream Sparse FlashDecoding across ALL streams simultaneously.
+    // On n_q==1 decode with GQA group in [2..16], pack all GQA query heads into 16x16x16 WMMA rows
+    // (1 full 64-token sparse page per iteration, 4 waves x 16 tokens, 0 compaction, 4x fewer barriers).
+    const bool use_sparse_wmma_decode =
+        state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
+        !direct_sparse_out && (eff_mask_pass & 64U) == 0U;
+    const ShaderId sparse_sh =
+        use_sparse_wmma_decode ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+    const std::uint32_t sparse_gx =
+        use_sparse_wmma_decode ? req->n_head_kv : (req->n_head_kv * q_chunks);
     std::uint64_t* d_cpu = nullptr;
     std::uint64_t d_va = 0U;
     if (use_batched_desc && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
@@ -2888,9 +2904,8 @@ bool try_dispatch_gpu_sparse_attention_batch(
       spc.out_st_t = req->out_st_t;
       spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (direct_sparse_out ? 1024U : 0U) | 2048U |
                       (total_k << 16U);
-      if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc),
-                         req->n_head_kv * q_chunks, req->n_q, n_streams * num_splits, false,
-                         direct_sparse_out)) {
+      if (!submit_shader(sparse_sh, &spc, sizeof(spc), sparse_gx, req->n_q,
+                         n_streams * num_splits, false, direct_sparse_out)) {
         return false;
       }
     } else {
@@ -2925,9 +2940,8 @@ bool try_dispatch_gpu_sparse_attention_batch(
         spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (direct_sparse_out ? 1024U : 0U) |
                         (total_k << 16U);
         const bool is_last_stage = direct_sparse_out && (st + 1U == n_streams);
-        if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc),
-                           req->n_head_kv * q_chunks, req->n_q, num_splits, st > 0U,
-                           is_last_stage)) {
+        if (!submit_shader(sparse_sh, &spc, sizeof(spc), sparse_gx, req->n_q, num_splits,
+                           st > 0U, is_last_stage)) {
           return false;
         }
       }

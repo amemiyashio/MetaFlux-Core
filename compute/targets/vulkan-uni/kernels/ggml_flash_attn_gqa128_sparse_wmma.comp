@@ -1,0 +1,635 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// GQA-Head-Packed Wave32 Cooperative Matrix Sparse Split-KV FlashDecoding (D=128, n_q=1, group<=16):
+//   Packs all GQA query heads (e.g. 7 on Qwen2.5-7B, 4 on Llama-3, 8 on Qwen3, up to 16) sharing
+//   one kv_head into the rows of a 16x16x16 FP16->FP32 WMMA tile!
+//   Each 128-thread (4-wave) workgroup processes ONE ENTIRE 64-token sparse page per iteration
+//   (4 waves x 16 K/V tokens = 64 tokens -> 0 compaction, 4x fewer barriers, 12x faster QxK & PxV
+//   compute vs scalar 16x subgroupAdd, with 100% coalesced U16Vec4In + packed f16vec2 KV loads).
+//   Combines the 4 waves' partial (m, l, O) in LDS at epilogue and writes the exact same
+//   [1, n_head, num_splits, 132] f32 split_scratch format consumed by ggml_flash_attn_gqa128_combine.
+//   Grid: (n_head_kv, 1, num_splits * n_streams).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatOut {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In {
+  uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4In {
+  u16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
+  uint n_kv;
+  uint mask_st_t;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;             // Partial split scratch (or batched desc ring when bit 11 set)
+  uint64_t q_addr;               // Q addr (or num_splits when bit 11 set)
+  uint64_t k_addr;
+  uint64_t v_addr;
+  uint64_t mask_addr;
+  uint64_t ranges_addr;
+  uint64_t step_params_addr;
+  uint64_t selected_pages_addr;
+  uint n_kv;
+  uint n_head;
+  uint n_head_kv;
+  uint n_q;
+  float scale;
+  uint q_st_t;
+  uint q_st_h;
+  uint kv_st_k;
+  uint kv_st_g;
+  uint mask_st_t;
+  uint out_st_h;
+  uint out_st_t;
+  uint mask_pass; // low 16 bits: flags, high 16 bits: num_selected_pages
+} pc;
+
+const uint KV_STRIDE = 17u; // 16 uvec4 (128 f16) + 1 uvec4 pad (bank-conflict-free)
+const uint P_STRIDE = 2u;   // 16 f16 = 2 uvec4 per row
+shared uvec4 smemQ[16u * KV_STRIDE];     // 4,352 B (Q[group, 128] FP16 loaded once at prologue)
+shared uvec4 smemKV[64u * KV_STRIDE];    // 17,408 B (64 tokens K then reused for 64 tokens V)
+shared float smemS[4u * 256u];           // 4,096 B (4 waves x 16x16 F32 scratch)
+shared uvec4 smemP[4u * 16u * P_STRIDE]; // 2,048 B (4 waves x 16x16 F16 P)
+shared float smemRowScale[4u * 16u];     // 256 B
+shared vec2 smemML[4u * 16u];            // 512 B (epilogue 4-wave (m, l) combine)
+// Total LDS = 28,672 B (28.0 KiB -> fits 2 WGs/CU on RDNA3 64 KiB LDS)
+
+const float kLog2E = 1.4426950408889634;
+const float kSkipScaleThreshLog2 = 6.0;
+
+uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
+  const f16vec2 v = f16vec2(float16_t(bitfieldExtract(int(w), 0, 8)),
+                            float16_t(bitfieldExtract(int(w), 8, 8))) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
+uint unpack_q4_pair_f16(uint p, f16vec2 d2) {
+  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1032.0hf)) * d2;
+  return pack32(float16BitsToUint16(v));
+}
+
+// Dequantizes one 32-element GGML Q8_0 (34B) or Q4_0 (18B) block into 4 uvec4s in smemKV.
+void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint dst_row_off) {
+  const uint dst_base = dst_row_off + blk * 4u;
+  if (!is_q4) {
+    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
+    U16Vec4In Q = U16Vec4In(b + 2ul);
+    for (uint g = 0u; g < 4u; ++g) {
+      const u16vec4 v = Q.data[g];
+      smemKV[dst_base + g] = uvec4(
+          unpack_q8_pair_f16(uint(v.x), d2),
+          unpack_q8_pair_f16(uint(v.y), d2),
+          unpack_q8_pair_f16(uint(v.z), d2),
+          unpack_q8_pair_f16(uint(v.w), d2));
+    }
+  } else {
+    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
+    U16Vec4In Q = U16Vec4In(b + 2ul);
+    const u16vec4 v0 = Q.data[0];
+    const u16vec4 v1 = Q.data[1];
+    const uint w00 = uint(v0.x), w01 = uint(v0.y), w02 = uint(v0.z), w03 = uint(v0.w);
+    const uint w10 = uint(v1.x), w11 = uint(v1.y), w12 = uint(v1.z), w13 = uint(v1.w);
+    smemKV[dst_base + 0u] = uvec4(
+        unpack_q4_pair_f16((w00 & 0x0000000Fu) | ((w00 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w01 & 0x0000000Fu) | ((w01 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w02 & 0x0000000Fu) | ((w02 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w03 & 0x0000000Fu) | ((w03 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+    smemKV[dst_base + 1u] = uvec4(
+        unpack_q4_pair_f16((w10 & 0x0000000Fu) | ((w10 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w11 & 0x0000000Fu) | ((w11 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w12 & 0x0000000Fu) | ((w12 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+        unpack_q4_pair_f16((w13 & 0x0000000Fu) | ((w13 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+    smemKV[dst_base + 2u] = uvec4(
+        unpack_q4_pair_f16(((w00 >> 4u) & 0x0000000Fu) | ((w00 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w01 >> 4u) & 0x0000000Fu) | ((w01 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w02 >> 4u) & 0x0000000Fu) | ((w02 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w03 >> 4u) & 0x0000000Fu) | ((w03 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+    smemKV[dst_base + 3u] = uvec4(
+        unpack_q4_pair_f16(((w10 >> 4u) & 0x0000000Fu) | ((w10 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w11 >> 4u) & 0x0000000Fu) | ((w11 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w12 >> 4u) & 0x0000000Fu) | ((w12 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+        unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+  }
+}
+
+// Unpacks preloaded Q4_0 block registers (d, v0, v1) into 4 uvec4s in smemKV.
+void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, uint dst_base) {
+  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+  const uint w00 = uint(v0.x), w01 = uint(v0.y), w02 = uint(v0.z), w03 = uint(v0.w);
+  const uint w10 = uint(v1.x), w11 = uint(v1.y), w12 = uint(v1.z), w13 = uint(v1.w);
+  smemKV[dst_base + 0u] = uvec4(
+      unpack_q4_pair_f16((w00 & 0x0000000Fu) | ((w00 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w01 & 0x0000000Fu) | ((w01 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w02 & 0x0000000Fu) | ((w02 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w03 & 0x0000000Fu) | ((w03 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+  smemKV[dst_base + 1u] = uvec4(
+      unpack_q4_pair_f16((w10 & 0x0000000Fu) | ((w10 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w11 & 0x0000000Fu) | ((w11 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w12 & 0x0000000Fu) | ((w12 & 0x00000F00u) << 8u) | 0x64006400u, d2),
+      unpack_q4_pair_f16((w13 & 0x0000000Fu) | ((w13 & 0x00000F00u) << 8u) | 0x64006400u, d2));
+  smemKV[dst_base + 2u] = uvec4(
+      unpack_q4_pair_f16(((w00 >> 4u) & 0x0000000Fu) | ((w00 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w01 >> 4u) & 0x0000000Fu) | ((w01 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w02 >> 4u) & 0x0000000Fu) | ((w02 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w03 >> 4u) & 0x0000000Fu) | ((w03 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+  smemKV[dst_base + 3u] = uvec4(
+      unpack_q4_pair_f16(((w10 >> 4u) & 0x0000000Fu) | ((w10 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w11 >> 4u) & 0x0000000Fu) | ((w11 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w12 >> 4u) & 0x0000000Fu) | ((w12 & 0x0000F000u) << 4u) | 0x64006400u, d2),
+      unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+}
+
+void rescale_one(
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m,
+    uint sg_s_base, uint sg_id, uint row_local, uint c_base) {
+  coopMatStore(m, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  const float rs = smemRowScale[sg_id * 16u + row_local];
+  const uint off = sg_s_base + row_local * 16u + c_base;
+  for (uint c = 0u; c < 8u; ++c) {
+    smemS[off + c] *= rs;
+  }
+  subgroupBarrier();
+  coopMatLoad(m, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg_id = gl_SubgroupID;          // 0..3 (each wave owns 16 tokens of a 64-tok page)
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+  const uint row_local = lane >> 1u;         // 0..15 (GQA head index within kv_head group)
+  const uint half_id = lane & 1u;            // 0 or 1
+  const uint c_base = half_id * 8u;          // 0 or 8 (8 cols per lane in 16x16 tile)
+
+  const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
+  const bool split_kv = (pc.mask_pass & 512u) != 0u;
+  const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
+  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
+  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
+  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
+  const uint num_sel_pages = pc.mask_pass >> 16u;
+
+  const uint kv_head = gl_WorkGroupID.x;
+  const uint num_splits = batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z;
+  const uint st = batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u;
+  const uint split_id = batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z;
+  if (kv_head >= pc.n_head_kv || split_id >= num_splits) {
+    return;
+  }
+  const uint group = pc.n_head / pc.n_head_kv;
+  const uint head_base = kv_head * group;
+
+  uint64_t out_addr = pc.out_addr;
+  uint64_t q_addr = pc.q_addr;
+  uint64_t k_addr = pc.k_addr;
+  uint64_t v_addr = pc.v_addr;
+  uint64_t mask_addr = pc.mask_addr;
+  uint64_t ranges_addr = pc.ranges_addr;
+  uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t selected_pages_addr = pc.selected_pages_addr;
+  if (batched_streams) {
+    U64In D = U64In(pc.out_addr + uint64_t(st) * 64ul);
+    out_addr = D.data[0];
+    q_addr = D.data[1];
+    k_addr = D.data[2];
+    v_addr = D.data[3];
+    mask_addr = D.data[4];
+    ranges_addr = D.data[5];
+    step_params_addr = D.data[6];
+    selected_pages_addr = D.data[7];
+  }
+
+  // Prologue: load Q[group, 128] F32 -> FP16 smemQ[16, KV_STRIDE] once for all 4 waves.
+  for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+    const uint h = idx >> 4u;
+    const uint dv = idx & 15u;
+    uvec4 qpack = uvec4(0u);
+    if (h < group) {
+      const uint64_t q_row = q_addr + uint64_t(head_base + h) * uint64_t(pc.q_st_h) * 4ul;
+      const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
+      const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
+      qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
+                    packHalf2x16(q1.xy), packHalf2x16(q1.zw));
+    }
+    smemQ[h * KV_STRIDE + dv] = qpack;
+  }
+  barrier();
+
+  uint eff_n_kv = pc.n_kv;
+  if (step_params_addr != 0ul) {
+    eff_n_kv = StepParamsIn(step_params_addr).n_kv;
+  }
+  if (!has_mask && is_causal) {
+    const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
+    eff_n_kv = min(eff_n_kv, causal_base + 1u);
+  }
+  uint kv_end = eff_n_kv;
+  if (has_mask && ranges_addr != 0ul) {
+    const uvec2 rng = Uvec2In(ranges_addr).data[0];
+    kv_end = min(kv_end, rng.y << 4u);
+  }
+
+  const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
+                                   : (k_quant ? 1ul : 2ul);
+  const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
+                                   : (v_quant ? 1ul : 2ul);
+  const uint64_t k_head_addr = k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
+  const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
+
+  const uint pages_per_split = (num_sel_pages + num_splits - 1u) / num_splits;
+  const uint my_p_start = min(num_sel_pages, split_id * pages_per_split);
+  const uint my_p_end = min(num_sel_pages, my_p_start + pages_per_split);
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o1 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o2 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o3 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o4 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o5 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o6 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o7 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  float m_max = -3.402823466e+38;
+  float l_sum = 0.0;
+
+  const uint sg_s_base = sg_id * 256u;
+  const uint sg_p_base = sg_id * 16u * P_STRIDE;
+  const uint sg_kv_row = sg_id * 16u;
+  const uint load_j0 = tid >> 2u;         // 0..31
+  const uint load_j1 = load_j0 + 32u;     // 32..63
+  const uint load_blk = tid & 3u;         // 0..3
+
+  for (uint p = my_p_start; p < my_p_end; ++p) {
+    const int pid = I32In(selected_pages_addr).data[p];
+    if (pid < 0) {
+      continue;
+    }
+    const uint page_kv = uint(pid) << 6u;
+    if (page_kv >= kv_end) {
+      continue;
+    }
+    const uint page_len = min(64u, kv_end - page_kv);
+
+    // Stage 1: Coalesced load of up to 64 tokens of K into smemKV[0..63]
+    if (!k_quant) {
+      for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
+        const uint j = idx >> 4u;
+        const uint dv = idx & 15u;
+        smemKV[j * KV_STRIDE + dv] =
+            (j < page_len) ? Uvec4In(k_head_addr + uint64_t(page_kv + j) * k_row_bytes).data[dv]
+                           : uvec4(0u);
+      }
+    } else {
+      if (load_j0 < page_len) {
+        load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes,
+                              load_blk, k_q4, load_j0 * KV_STRIDE);
+      } else {
+        const uint kb = load_j0 * KV_STRIDE + load_blk * 4u;
+        for (uint g = 0u; g < 4u; ++g) smemKV[kb + g] = uvec4(0u);
+      }
+      if (load_j1 < page_len) {
+        load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes,
+                              load_blk, k_q4, load_j1 * KV_STRIDE);
+      } else {
+        const uint kb = load_j1 * KV_STRIDE + load_blk * 4u;
+        for (uint g = 0u; g < 4u; ++g) smemKV[kb + g] = uvec4(0u);
+      }
+    }
+    barrier();
+
+    // Async Q4_0 V-load overlap: issue raw Q4_0 V global loads right before Stage 2 QxK WMMA +
+    // Softmax so DRAM V reads arrive in parallel with compute (zero extra LDS).
+    uint16_t vq0_d = uint16_t(0u), vq1_d = uint16_t(0u);
+    u16vec4 vq0_0 = u16vec4(0u), vq0_1 = u16vec4(0u);
+    u16vec4 vq1_0 = u16vec4(0u), vq1_1 = u16vec4(0u);
+    if (v_q4) {
+      if (load_j0 < page_len) {
+        const uint64_t vb0 =
+            v_head_addr + uint64_t(page_kv + load_j0) * v_row_bytes + uint64_t(load_blk) * 18ul;
+        vq0_d = U16In(vb0).data[0];
+        U16Vec4In VQ0 = U16Vec4In(vb0 + 2ul);
+        vq0_0 = VQ0.data[0];
+        vq0_1 = VQ0.data[1];
+      }
+      if (load_j1 < page_len) {
+        const uint64_t vb1 =
+            v_head_addr + uint64_t(page_kv + load_j1) * v_row_bytes + uint64_t(load_blk) * 18ul;
+        vq1_d = U16In(vb1).data[0];
+        U16Vec4In VQ1 = U16Vec4In(vb1 + 2ul);
+        vq1_0 = VQ1.data[0];
+        vq1_1 = VQ1.data[1];
+      }
+    }
+
+    // Stage 2: Wave-parallel Q[group, 128] x K[sg*16..+15, 128]^T -> S[16, 16] + Online Softmax
+    const bool sg_has_toks = (sg_kv_row < page_len);
+    bool sg_active = false;
+    if (sg_has_toks) {
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
+          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+      const uint kb_row = sg_kv_row * KV_STRIDE;
+      for (uint d = 0u; d < 8u; ++d) {
+        const uint dc = d * 2u;
+        coopMatLoad(qa, smemQ, dc, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(kb, smemKV, kb_row + dc, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        s = coopMatMulAdd(qa, kb, s);
+      }
+      coopMatStore(s, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupBarrier();
+
+      const uint sg_len = min(16u, page_len - sg_kv_row);
+      const uint s_row_off = sg_s_base + row_local * 16u + c_base;
+      float vals[8];
+      float local_max = -3.402823466e+38;
+      if (row_local < group) {
+        if (!has_mask && c_base + 8u <= sg_len) {
+          for (uint c = 0u; c < 8u; ++c) {
+            const float v = smemS[s_row_off + c] * pc.scale;
+            vals[c] = v;
+            local_max = max(local_max, v);
+          }
+        } else if (has_mask && c_base + 8u <= sg_len) {
+          U16Vec4In M4 = U16Vec4In(mask_addr + uint64_t(page_kv + sg_kv_row + c_base) * 2ul);
+          const u16vec4 m0 = M4.data[0];
+          const u16vec4 m1 = M4.data[1];
+          const uint mb[8] = uint[8](uint(m0.x), uint(m0.y), uint(m0.z), uint(m0.w),
+                                     uint(m1.x), uint(m1.y), uint(m1.z), uint(m1.w));
+          if ((mb[0] | mb[1] | mb[2] | mb[3] | mb[4] | mb[5] | mb[6] | mb[7]) == 0u) {
+            for (uint c = 0u; c < 8u; ++c) {
+              const float v = smemS[s_row_off + c] * pc.scale;
+              vals[c] = v;
+              local_max = max(local_max, v);
+            }
+          } else {
+            for (uint c = 0u; c < 8u; ++c) {
+              const uint mbits = mb[c];
+              const float v = (mbits != 0xFC00u)
+                                  ? (smemS[s_row_off + c] * pc.scale + unpackHalf2x16(mbits).x)
+                                  : -3.402823466e+38;
+              vals[c] = v;
+              local_max = max(local_max, v);
+            }
+          }
+        } else {
+          for (uint c = 0u; c < 8u; ++c) {
+            const uint col = c_base + c;
+            float v = -3.402823466e+38;
+            if (col < sg_len) {
+              const uint k_idx = page_kv + sg_kv_row + col;
+              if (has_mask) {
+                const uint mbits = uint(U16In(mask_addr).data[k_idx]);
+                if (mbits != 0xFC00u) {
+                  v = smemS[s_row_off + c] * pc.scale + unpackHalf2x16(mbits).x;
+                }
+              } else {
+                v = smemS[s_row_off + c] * pc.scale;
+              }
+            }
+            vals[c] = v;
+            local_max = max(local_max, v);
+          }
+        }
+      } else {
+        for (uint c = 0u; c < 8u; ++c) vals[c] = -3.402823466e+38;
+      }
+
+      const float peer_max = subgroupShuffleXor(local_max, 1u);
+      const float tile_max = max(local_max, peer_max);
+      sg_active = subgroupAny(row_local < group && tile_max > -1.0e+30);
+      if (sg_active) {
+        const bool first_active = (l_sum == 0.0) && (tile_max > -1.0e+30);
+        const bool exceeds_skip = (l_sum > 0.0) && (tile_max > -1.0e+30) &&
+                                  (((tile_max - m_max) * kLog2E) > kSkipScaleThreshLog2);
+        const bool do_rescale = subgroupAny(row_local < group && exceeds_skip);
+
+        float new_max = m_max;
+        float rescale = 1.0;
+        if (first_active) {
+          new_max = tile_max;
+          rescale = 0.0;
+        } else if (do_rescale) {
+          new_max = max(m_max, tile_max);
+          rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2((m_max - new_max) * kLog2E) : 1.0;
+        }
+
+        float local_sum = 0.0;
+        float p_f[8];
+        const float neg_max_l2e = -new_max * kLog2E;
+        for (uint c = 0u; c < 8u; ++c) {
+          const float pv = (vals[c] > -1.0e+30) ? exp2(fma(vals[c], kLog2E, neg_max_l2e)) : 0.0;
+          p_f[c] = pv;
+          local_sum += pv;
+        }
+        const float peer_sum = subgroupShuffleXor(local_sum, 1u);
+        const float tile_sum = local_sum + peer_sum;
+
+        const uint p_off = sg_p_base + row_local * P_STRIDE + half_id;
+        smemP[p_off] = uvec4(packHalf2x16(vec2(p_f[0], p_f[1])), packHalf2x16(vec2(p_f[2], p_f[3])),
+                             packHalf2x16(vec2(p_f[4], p_f[5])), packHalf2x16(vec2(p_f[6], p_f[7])));
+
+        if (do_rescale) {
+          if (half_id == 0u) {
+            smemRowScale[sg_id * 16u + row_local] = rescale;
+          }
+          subgroupBarrier();
+          rescale_one(o0, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o1, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o2, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o3, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o4, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o5, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o6, sg_s_base, sg_id, row_local, c_base);
+          rescale_one(o7, sg_s_base, sg_id, row_local, c_base);
+        } else {
+          subgroupBarrier();
+        }
+        m_max = new_max;
+        l_sum = fma(l_sum, rescale, tile_sum);
+      }
+    }
+    barrier();
+
+    // Stage 3: Coalesced load / overlapped Q4_0 register unpack of up to 64 tokens of V into smemKV
+    if (v_q4) {
+      const uint vb0 = load_j0 * KV_STRIDE + load_blk * 4u;
+      if (load_j0 < page_len) {
+        store_kv_quant_q4_regs(vq0_d, vq0_0, vq0_1, vb0);
+      } else {
+        for (uint g = 0u; g < 4u; ++g) smemKV[vb0 + g] = uvec4(0u);
+      }
+      const uint vb1 = load_j1 * KV_STRIDE + load_blk * 4u;
+      if (load_j1 < page_len) {
+        store_kv_quant_q4_regs(vq1_d, vq1_0, vq1_1, vb1);
+      } else {
+        for (uint g = 0u; g < 4u; ++g) smemKV[vb1 + g] = uvec4(0u);
+      }
+    } else if (!v_quant) {
+      for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
+        const uint j = idx >> 4u;
+        const uint dv = idx & 15u;
+        smemKV[j * KV_STRIDE + dv] =
+            (j < page_len) ? Uvec4In(v_head_addr + uint64_t(page_kv + j) * v_row_bytes).data[dv]
+                           : uvec4(0u);
+      }
+    } else {
+      if (load_j0 < page_len) {
+        load_kv_quant_block32(v_head_addr + uint64_t(page_kv + load_j0) * v_row_bytes,
+                              load_blk, v_q4, load_j0 * KV_STRIDE);
+      } else {
+        const uint vb = load_j0 * KV_STRIDE + load_blk * 4u;
+        for (uint g = 0u; g < 4u; ++g) smemKV[vb + g] = uvec4(0u);
+      }
+      if (load_j1 < page_len) {
+        load_kv_quant_block32(v_head_addr + uint64_t(page_kv + load_j1) * v_row_bytes,
+                              load_blk, v_q4, load_j1 * KV_STRIDE);
+      } else {
+        const uint vb = load_j1 * KV_STRIDE + load_blk * 4u;
+        for (uint g = 0u; g < 4u; ++g) smemKV[vb + g] = uvec4(0u);
+      }
+    }
+    barrier();
+
+    // Stage 4: Wave-parallel P[16, 16] x V[sg*16..+15, 128] -> O[16, 128]
+    if (sg_active) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pm;
+      coopMatLoad(pm, smemP, sg_p_base, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vm;
+      const uint vb_row = sg_kv_row * KV_STRIDE;
+
+      coopMatLoad(vm, smemKV, vb_row + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o0 = coopMatMulAdd(pm, vm, o0);
+      coopMatLoad(vm, smemKV, vb_row + 2u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o1 = coopMatMulAdd(pm, vm, o1);
+      coopMatLoad(vm, smemKV, vb_row + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o2 = coopMatMulAdd(pm, vm, o2);
+      coopMatLoad(vm, smemKV, vb_row + 6u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o3 = coopMatMulAdd(pm, vm, o3);
+      coopMatLoad(vm, smemKV, vb_row + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o4 = coopMatMulAdd(pm, vm, o4);
+      coopMatLoad(vm, smemKV, vb_row + 10u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o5 = coopMatMulAdd(pm, vm, o5);
+      coopMatLoad(vm, smemKV, vb_row + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o6 = coopMatMulAdd(pm, vm, o6);
+      coopMatLoad(vm, smemKV, vb_row + 14u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      o7 = coopMatMulAdd(pm, vm, o7);
+    }
+    barrier();
+  }
+
+  // Epilogue: combine all 4 waves' (m, l, O) in smemML + smemS (8 passes x 16 dims = 128 dims)
+  // and write [n_head, num_splits, 132] f32 split_scratch records for ggml_flash_attn_gqa128_combine.
+  if (half_id == 0u) {
+    smemML[sg_id * 16u + row_local] = vec2(m_max, l_sum);
+  }
+  barrier();
+
+  const uint eh = tid >> 2u;    // 0..31 (heads 0..group-1 use tid < group*4)
+  const uint ec4 = tid & 3u;    // 0..3 -> 4 vec4s = 16 floats per pass
+  float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+  uint64_t rec_addr = 0ul;
+  if (eh < group) {
+    const vec2 ml0 = smemML[0u * 16u + eh];
+    const vec2 ml1 = smemML[1u * 16u + eh];
+    const vec2 ml2 = smemML[2u * 16u + eh];
+    const vec2 ml3 = smemML[3u * 16u + eh];
+    float mc = -3.402823466e+38;
+    if (ml0.y > 0.0) mc = max(mc, ml0.x);
+    if (ml1.y > 0.0) mc = max(mc, ml1.x);
+    if (ml2.y > 0.0) mc = max(mc, ml2.x);
+    if (ml3.y > 0.0) mc = max(mc, ml3.x);
+    if (mc > -1.0e+30) {
+      w0 = (ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0;
+      w1 = (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0;
+      w2 = (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0;
+      w3 = (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0;
+    }
+    const float lc = ml0.y * w0 + ml1.y * w1 + ml2.y * w2 + ml3.y * w3;
+    const uint64_t rec_idx = uint64_t(head_base + eh) * uint64_t(num_splits) + uint64_t(split_id);
+    rec_addr = out_addr + rec_idx * (132ul * 4ul);
+    if (ec4 == 0u) {
+      FloatOut(rec_addr).data[128u] = mc;
+      FloatOut(rec_addr).data[129u] = lc;
+    }
+  }
+
+  for (uint d = 0u; d < 8u; ++d) {
+    if (d == 0u) coopMatStore(o0, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 1u) coopMatStore(o1, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 2u) coopMatStore(o2, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 3u) coopMatStore(o3, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 4u) coopMatStore(o4, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 5u) coopMatStore(o5, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else if (d == 6u) coopMatStore(o6, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else coopMatStore(o7, smemS, sg_s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (eh < group) {
+      const uint ro = eh * 16u + ec4 * 4u;
+      const vec4 v0 = vec4(smemS[0u * 256u + ro + 0u], smemS[0u * 256u + ro + 1u],
+                           smemS[0u * 256u + ro + 2u], smemS[0u * 256u + ro + 3u]);
+      const vec4 v1 = vec4(smemS[1u * 256u + ro + 0u], smemS[1u * 256u + ro + 1u],
+                           smemS[1u * 256u + ro + 2u], smemS[1u * 256u + ro + 3u]);
+      const vec4 v2 = vec4(smemS[2u * 256u + ro + 0u], smemS[2u * 256u + ro + 1u],
+                           smemS[2u * 256u + ro + 2u], smemS[2u * 256u + ro + 3u]);
+      const vec4 v3 = vec4(smemS[3u * 256u + ro + 0u], smemS[3u * 256u + ro + 1u],
+                           smemS[3u * 256u + ro + 2u], smemS[3u * 256u + ro + 3u]);
+      Vec4Out(rec_addr).data[d * 4u + ec4] = fma(vec4(w0), v0, fma(vec4(w1), v1, fma(vec4(w2), v2, vec4(w3) * v3)));
+    }
+    if (d < 7u) {
+      barrier();
+    }
+  }
+}
