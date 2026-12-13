@@ -46,6 +46,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Flo
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
   int data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -163,8 +166,8 @@ void rescale_pair(
 void store_output_pair(
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
-    uint q_head, uint q_row_base, uint sg_s_base, uint sg_id, uint row_local, uint c_base,
-    uint d_col_off, bool out_f16) {
+    uint64_t out_addr, uint q_head, uint q_row_base, uint sg_s_base, uint sg_id, uint row_local,
+    uint c_base, uint d_col_off, bool out_f16) {
   coopMatStore(m0, smemS, sg_s_base + 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
   coopMatStore(m1, smemS, sg_s_base + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
@@ -174,7 +177,7 @@ void store_output_pair(
     const uint s_off = sg_s_base + row_local * 32u + c_base;
     if (out_f16) {
       const uint64_t o_row =
-          pc.out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) + uint64_t(q_head) * uint64_t(pc.out_st_h)) * 2ul;
+          out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) + uint64_t(q_head) * uint64_t(pc.out_st_h)) * 2ul;
       Uvec2Out Oh4 = Uvec2Out(o_row);
       const uint base4 = (d_col_off + c_base) >> 2u;
       for (uint c4 = 0u; c4 < 4u; ++c4) {
@@ -185,7 +188,7 @@ void store_output_pair(
       }
     } else {
       const uint64_t o_row =
-          pc.out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) + uint64_t(q_head) * uint64_t(pc.out_st_h)) * 4ul;
+          out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) + uint64_t(q_head) * uint64_t(pc.out_st_h)) * 4ul;
       Vec4Out Of4 = Vec4Out(o_row);
       const uint base4 = (d_col_off + c_base) >> 2u;
       for (uint c4 = 0u; c4 < 4u; ++c4) {
@@ -218,12 +221,34 @@ void main() {
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
+  const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
   const uint pack_heads =
       ((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u);
   const uint br_eff = BR / pack_heads;
   const uint sgs_per_head = 4u / pack_heads;
   const uint num_sel_pages = is_sparse_pages ? (pc.mask_pass >> 16u) : 0u;
-  const bool has_sinks = !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
+
+  uint64_t out_addr = pc.out_addr;
+  uint64_t q_addr = pc.q_addr;
+  uint64_t k_addr = pc.k_addr;
+  uint64_t v_addr = pc.v_addr;
+  uint64_t mask_addr = pc.mask_addr;
+  uint64_t ranges_addr = pc.ranges_addr;
+  uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t sinks_addr = pc.sinks_addr;
+  if (batched_streams) {
+    U64In D = U64In(pc.out_addr + uint64_t(gl_WorkGroupID.z) * 64ul);
+    out_addr = D.data[0];
+    q_addr = D.data[1];
+    k_addr = D.data[2];
+    v_addr = D.data[3];
+    mask_addr = D.data[4];
+    ranges_addr = D.data[5];
+    step_params_addr = D.data[6];
+    sinks_addr = D.data[7];
+  }
+
+  const bool has_sinks = !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (sinks_addr != 0ul);
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
                                                   : gl_WorkGroupID.x;
   const uint wg_q_base = q_tile_idx * br_eff;
@@ -263,8 +288,8 @@ void main() {
     const uint gr = wg_q_base + (r % br_eff);
     uvec4 qpack = uvec4(0u);
     if (r_q_head < q_head_end && gr < pc.n_q) {
-      const uint64_t q_row = pc.q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
-                                          uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
+      const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
+                                       uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
       const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
       const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
       qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
@@ -305,8 +330,8 @@ void main() {
 
   uint eff_n_kv = pc.n_kv;
   uint eff_mask_st_t = pc.mask_st_t;
-  if (pc.step_params_addr != 0ul) {
-    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+  if (step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
   }
@@ -317,10 +342,10 @@ void main() {
     const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
     const uint wg_max_q = min(wg_q_base + (br_eff - 1u), pc.n_q - 1u);
     kv_end = min(eff_n_kv, causal_base + wg_max_q + 1u);
-  } else if (has_mask && pc.ranges_addr != 0ul) {
+  } else if (has_mask && ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
-    Uvec2In R = Uvec2In(pc.ranges_addr);
+    Uvec2In R = Uvec2In(ranges_addr);
     const uint q_lim = min(wg_q_base + br_eff, pc.n_q);
     for (uint qr = wg_q_base; qr < q_lim; ++qr) {
       const uvec2 rng = R.data[qr];
@@ -342,8 +367,8 @@ void main() {
                                    : (k_quant ? 1ul : 2ul);
   const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
                                    : (v_quant ? 1ul : 2ul);
-  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
-  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_head_addr = k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
   const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
   const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
 
@@ -359,7 +384,7 @@ void main() {
   for (uint tile_iter = 0u; tile_iter < total_tiles; ++tile_iter) {
     uint kv_start;
     if (is_sparse_pages) {
-      const int pid = I32In(pc.sinks_addr).data[tile_iter >> 1u];
+      const int pid = I32In(sinks_addr).data[tile_iter >> 1u];
       if (pid < 0) {
         continue;
       }
@@ -380,7 +405,7 @@ void main() {
       const uint mh = (tid & 1u) * 16u;
       bool any_active = false;
       if (mr < pc.n_q) {
-        const uint64_t mrow = pc.mask_addr + uint64_t(mr) * uint64_t(eff_mask_st_t) * 2ul;
+        const uint64_t mrow = mask_addr + uint64_t(mr) * uint64_t(eff_mask_st_t) * 2ul;
         if (((mrow + uint64_t(kv_start + mh) * 2ul) & 15ul) == 0ul && mh + 16u <= tile_len) {
           Uvec4In M4 = Uvec4In(mrow + uint64_t(kv_start + mh) * 2ul);
           const uvec4 v0 = M4.data[0];
@@ -493,7 +518,7 @@ void main() {
 
       const uint my_q = q_row_base + row_local;
       const uint s_row_off = sg_s_base + row_local * 32u + c_base;
-      const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
+      const uint64_t mask_row_addr = mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
       const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
       const uint causal_lim = causal_base + my_q + 1u;
 
@@ -643,7 +668,7 @@ void main() {
       if (l_sum > 0.0) {
         float denom = l_sum;
         if (has_sinks) {
-          const float sink_v = FloatIn(pc.sinks_addr).data[q_head];
+          const float sink_v = FloatIn(sinks_addr).data[q_head];
           const float diff = (sink_v - m_max) * kLog2E;
           if (diff > 120.0) {
             denom = 1.0 / 0.0;
@@ -656,9 +681,9 @@ void main() {
       smemRowScale[sg_id * 16u + row_local] = inv_l;
     }
     subgroupBarrier();
-    store_output_pair(o0, o1, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 0u, out_f16);
-    store_output_pair(o2, o3, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 32u, out_f16);
-    store_output_pair(o4, o5, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 64u, out_f16);
-    store_output_pair(o6, o7, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 96u, out_f16);
+    store_output_pair(o0, o1, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 0u, out_f16);
+    store_output_pair(o2, o3, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 32u, out_f16);
+    store_output_pair(o4, o5, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 64u, out_f16);
+    store_output_pair(o6, o7, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 96u, out_f16);
   }
 }
