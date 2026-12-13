@@ -588,18 +588,21 @@ bool KvHttpServer::has_memfd_ipc() const {
   return memfd_ipc_used_.load(std::memory_order_acquire);
 }
 
-bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
-  if (bucket_idx >= kNumMemfdBuckets || cfg_.slot_cache_dir.empty()) {
+bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx, size_t bank) {
+  if (bucket_idx >= kNumMemfdBuckets || bank >= kRestoreBanks ||
+      cfg_.slot_cache_dir.empty()) {
     return false;
   }
-  MemfdBucket& b = memfd_buckets_[bucket_idx];
+  MemfdBucket& b = memfd_buckets_[bucket_idx][bank];
   if (b.fd < 0) {
-    std::string mname = "mf_kv_r" + std::to_string(bucket_idx);
+    std::string mname = "mf_kv_r" + std::to_string(bucket_idx) + "_" + std::to_string(bank);
     b.fd = create_ram_memfd(mname.c_str());
     if (b.fd < 0) return false;
   }
   if (b.symlink_fname.empty()) {
-    std::string fname = "mf_slot_rb_" + std::to_string(bucket_idx) + ".bin";
+    std::string fname = (bank == 0U)
+                            ? ("mf_slot_rb_" + std::to_string(bucket_idx) + ".bin")
+                            : ("mf_slot_rb_" + std::to_string(bucket_idx) + "_" + std::to_string(bank) + ".bin");
     std::string link_path = cfg_.slot_cache_dir + "/" + fname;
     std::string target = "/proc/" +
                          std::to_string(static_cast<long>(getpid())) +
@@ -615,12 +618,11 @@ bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx) {
   return true;
 }
 
-void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
-  constexpr uint64_t kMaxPrewarmBytes = 3584ULL * 1024ULL * 1024ULL; /* 3.5 GiB */
-  if (payload_bytes == 0U || static_cast<uint64_t>(payload_bytes) > kMaxPrewarmBytes) return;
-  size_t idx = memfd_bucket_index(payload_bytes);
-  if (!ensure_bucket_ready(idx)) return;
-  MemfdBucket& b = memfd_buckets_[idx];
+void KvHttpServer::prewarm_restore_bucket_bank(size_t idx, size_t bank,
+                                               uint32_t payload_bytes) {
+  std::lock_guard<std::mutex> blk(memfd_buckets_[idx][bank].mu);
+  if (!ensure_bucket_ready(idx, bank)) return;
+  MemfdBucket& b = memfd_buckets_[idx][bank];
   size_t aligned = (static_cast<size_t>(payload_bytes) + 4095U) & ~size_t(4095U);
   if (b.cap >= aligned && b.map != nullptr) return;
   if (b.map != nullptr && b.cap > 0U) {
@@ -643,22 +645,36 @@ void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
   }
 }
 
+void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
+  constexpr uint64_t kMaxPrewarmBytes = 3584ULL * 1024ULL * 1024ULL; /* 3.5 GiB */
+  constexpr uint32_t kMaxDualBankPrewarmBytes = 512U * 1024U * 1024U; /* 512 MiB */
+  if (payload_bytes == 0U || static_cast<uint64_t>(payload_bytes) > kMaxPrewarmBytes) return;
+  size_t idx = memfd_bucket_index(payload_bytes);
+  prewarm_restore_bucket_bank(idx, 0U, payload_bytes);
+  if (payload_bytes <= kMaxDualBankPrewarmBytes) {
+    prewarm_restore_bucket_bank(idx, 1U, payload_bytes);
+  }
+}
+
 void KvHttpServer::release_memfd_buckets() {
   for (size_t i = 0U; i < kNumMemfdBuckets; ++i) {
-    MemfdBucket& b = memfd_buckets_[i];
-    if (!b.symlink_fname.empty() && !cfg_.slot_cache_dir.empty()) {
-      std::error_code ec;
-      fs::remove(cfg_.slot_cache_dir + "/" + b.symlink_fname, ec);
-    }
-    b.symlink_fname.clear();
-    if (b.map != nullptr && b.cap > 0U) {
-      munmap(b.map, b.cap);
-    }
-    b.map = nullptr;
-    b.cap = 0U;
-    if (b.fd >= 0) {
-      close(b.fd);
-      b.fd = -1;
+    for (size_t bank = 0U; bank < kRestoreBanks; ++bank) {
+      MemfdBucket& b = memfd_buckets_[i][bank];
+      std::lock_guard<std::mutex> blk(b.mu);
+      if (!b.symlink_fname.empty() && !cfg_.slot_cache_dir.empty()) {
+        std::error_code ec;
+        fs::remove(cfg_.slot_cache_dir + "/" + b.symlink_fname, ec);
+      }
+      b.symlink_fname.clear();
+      if (b.map != nullptr && b.cap > 0U) {
+        munmap(b.map, b.cap);
+      }
+      b.map = nullptr;
+      b.cap = 0U;
+      if (b.fd >= 0) {
+        close(b.fd);
+        b.fd = -1;
+      }
     }
   }
   memfd_ipc_used_.store(false, std::memory_order_release);
@@ -666,21 +682,47 @@ void KvHttpServer::release_memfd_buckets() {
 
 bool KvHttpServer::restore_slot_into_upstream(
     const std::string& model, const std::string& prefix_key, uint64_t slot_id,
-    double* out_nvme_ms, double* out_upstream_ms, bool* out_used_memfd) {
+    double* out_nvme_ms, double* out_upstream_ms, bool* out_used_memfd,
+    bool parallel_mode) {
   if (out_nvme_ms != nullptr) *out_nvme_ms = 0.0;
   if (out_upstream_ms != nullptr) *out_upstream_ms = 0.0;
   if (out_used_memfd != nullptr) *out_used_memfd = false;
 
-  auto t0 = std::chrono::steady_clock::now();
   uint32_t expected_bytes = engine_.prefix_payload_bytes(model, prefix_key);
   size_t bidx = memfd_bucket_index(expected_bytes);
-  bool use_memfd = ensure_bucket_ready(bidx);
+
+  /* Acquire a pre-warmed ping-pong restore bank: single-slot uses bank 0 only;
+   * multi-slot acquires whichever bank is free via try_lock so NVMe reads
+   * overlap with upstream llama-server slot restores with zero cold page faults. */
+  size_t bank = 0U;
+  std::unique_lock<std::mutex> bank_lk;
+  if (parallel_mode && kRestoreBanks > 1U) {
+    bool locked = false;
+    for (size_t b = 0U; b < kRestoreBanks; ++b) {
+      std::unique_lock<std::mutex> try_lk(memfd_buckets_[bidx][b].mu, std::try_to_lock);
+      if (try_lk.owns_lock()) {
+        bank = b;
+        bank_lk = std::move(try_lk);
+        locked = true;
+        break;
+      }
+    }
+    if (!locked) {
+      bank = restore_bank_rr_.fetch_add(1U, std::memory_order_relaxed) % kRestoreBanks;
+      bank_lk = std::unique_lock<std::mutex>(memfd_buckets_[bidx][bank].mu);
+    }
+  } else {
+    bank_lk = std::unique_lock<std::mutex>(memfd_buckets_[bidx][0].mu);
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  bool use_memfd = ensure_bucket_ready(bidx, bank);
   std::string fname;
   std::string fpath;
   int rc = MF_KV_ERR_IO;
 
   if (use_memfd) {
-    MemfdBucket& b = memfd_buckets_[bidx];
+    MemfdBucket& b = memfd_buckets_[bidx][bank];
     fname = b.symlink_fname;
     rc = engine_.restore_slot_mapped_fd(model, prefix_key, b.fd, &b.map, &b.cap);
   } else {
@@ -704,8 +746,10 @@ bool KvHttpServer::restore_slot_into_upstream(
   int up_st = 0;
   std::string up_resp;
   std::string up_path = "/slots/" + std::to_string(slot_id) + "?action=restore";
-  bool ok = http_post_upstream(up_path, "{\"filename\":\"" + fname + "\"}",
-                               up_st, up_resp) &&
+  std::string up_body = "{\"filename\":\"" + fname + "\"}";
+  bool ok = (parallel_mode
+                 ? http_post_upstream_isolated(up_path, up_body, up_st, up_resp)
+                 : http_post_upstream(up_path, up_body, up_st, up_resp)) &&
             up_st == 200;
   auto t2 = std::chrono::steady_clock::now();
   double up_ms = elapsed_ms(t1, t2);
@@ -726,7 +770,7 @@ bool KvHttpServer::restore_slot_into_upstream(
 bool KvHttpServer::save_slot_from_upstream(
     const std::string& model, const std::string& prefix_key, uint64_t slot_id,
     bool async_mode, double* out_upstream_ms, double* out_nvme_ms,
-    bool* out_used_memfd) {
+    bool* out_used_memfd, bool parallel_mode) {
   if (out_upstream_ms != nullptr) *out_upstream_ms = 0.0;
   if (out_nvme_ms != nullptr) *out_nvme_ms = 0.0;
   if (out_used_memfd != nullptr) *out_used_memfd = false;
@@ -762,8 +806,10 @@ bool KvHttpServer::save_slot_from_upstream(
   int sst = 0;
   std::string sresp;
   std::string up_path = "/slots/" + std::to_string(slot_id) + "?action=save";
-  bool ok = http_post_upstream(up_path, "{\"filename\":\"" + sname + "\"}", sst,
-                               sresp) &&
+  std::string up_body = "{\"filename\":\"" + sname + "\"}";
+  bool ok = (parallel_mode
+                 ? http_post_upstream_isolated(up_path, up_body, sst, sresp)
+                 : http_post_upstream(up_path, up_body, sst, sresp)) &&
             sst == 200;
   auto t1 = std::chrono::steady_clock::now();
   if (out_upstream_ms != nullptr) *out_upstream_ms = elapsed_ms(t0, t1);
@@ -1287,6 +1333,13 @@ void KvHttpServer::handle_client(int client_fd) {
       ~SlotReleaseGuard() { srv->release_slot(sid); }
     } slot_guard{this, slot_id};
 
+    uint32_t cur_slots = 1U;
+    {
+      std::lock_guard<std::mutex> lk(slots_mu_);
+      cur_slots = num_slots_;
+    }
+    const bool par_slots = (cur_slots > 1U);
+
     bool restored_from_nvme = false;
     bool resident_hit = false;
     if (has_key) {
@@ -1295,11 +1348,19 @@ void KvHttpServer::handle_client(int client_fd) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        std::lock_guard<std::mutex> up_lk(upstream_mu_);
-        if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
-                                       nullptr, nullptr)) {
-          restored_from_nvme = true;
-          set_slot_resident_key(slot_id, res_key);
+        if (par_slots) {
+          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                         nullptr, nullptr, true)) {
+            restored_from_nvme = true;
+            set_slot_resident_key(slot_id, res_key);
+          }
+        } else {
+          std::lock_guard<std::mutex> up_lk(upstream_mu_);
+          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                         nullptr, nullptr, false)) {
+            restored_from_nvme = true;
+            set_slot_resident_key(slot_id, res_key);
+          }
         }
       } else {
         set_slot_resident_key(slot_id, std::string{});
@@ -1308,11 +1369,6 @@ void KvHttpServer::handle_client(int client_fd) {
       set_slot_resident_key(slot_id, std::string{});
     }
 
-    uint32_t cur_slots = 1U;
-    {
-      std::lock_guard<std::mutex> lk(slots_mu_);
-      cur_slots = num_slots_;
-    }
     std::string fwd_body =
         (cur_slots > 1U && !has_explicit_slot) ? inject_json_id_slot(body, slot_id) : body;
 
@@ -1330,10 +1386,17 @@ void KvHttpServer::handle_client(int client_fd) {
     shutdown(client_fd, SHUT_WR);
     if (streamed_ok && http_ok && has_key && !restored_from_nvme &&
         !resident_hit) {
-      std::lock_guard<std::mutex> up_lk(upstream_mu_);
-      if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
-                                  nullptr, nullptr)) {
-        set_slot_resident_key(slot_id, res_key);
+      if (par_slots) {
+        if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                    nullptr, nullptr, true)) {
+          set_slot_resident_key(slot_id, res_key);
+        }
+      } else {
+        std::lock_guard<std::mutex> up_lk(upstream_mu_);
+        if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                    nullptr, nullptr, false)) {
+          set_slot_resident_key(slot_id, res_key);
+        }
       }
     }
     return;
@@ -1506,6 +1569,13 @@ std::string KvHttpServer::handle_request(const std::string& method,
       ~SlotReleaseGuard() { srv->release_slot(sid); }
     } slot_guard{this, slot_id};
 
+    uint32_t cur_slots = 1U;
+    {
+      std::lock_guard<std::mutex> lk(slots_mu_);
+      cur_slots = num_slots_;
+    }
+    const bool par_slots = (cur_slots > 1U);
+
     bool restored_from_nvme = false;
     bool resident_hit = false;
     if (has_key) {
@@ -1514,11 +1584,19 @@ std::string KvHttpServer::handle_request(const std::string& method,
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        std::lock_guard<std::mutex> up_lk(upstream_mu_);
-        if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
-                                       nullptr, nullptr)) {
-          restored_from_nvme = true;
-          set_slot_resident_key(slot_id, res_key);
+        if (par_slots) {
+          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                         nullptr, nullptr, true)) {
+            restored_from_nvme = true;
+            set_slot_resident_key(slot_id, res_key);
+          }
+        } else {
+          std::lock_guard<std::mutex> up_lk(upstream_mu_);
+          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                         nullptr, nullptr, false)) {
+            restored_from_nvme = true;
+            set_slot_resident_key(slot_id, res_key);
+          }
         }
       } else {
         set_slot_resident_key(slot_id, std::string{});
@@ -1527,11 +1605,6 @@ std::string KvHttpServer::handle_request(const std::string& method,
       set_slot_resident_key(slot_id, std::string{});
     }
 
-    uint32_t cur_slots = 1U;
-    {
-      std::lock_guard<std::mutex> lk(slots_mu_);
-      cur_slots = num_slots_;
-    }
     std::string fwd_body =
         (cur_slots > 1U && !has_explicit_slot) ? inject_json_id_slot(body, slot_id) : body;
 
@@ -1557,10 +1630,17 @@ std::string KvHttpServer::handle_request(const std::string& method,
         (void)extract_json_u64_field(up_resp, "prompt_tokens", prompt_n);
       }
       if (prompt_n >= cfg_.auto_save_min_prompt_tokens) {
-        std::lock_guard<std::mutex> up_lk(upstream_mu_);
-        if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
-                                    nullptr, nullptr)) {
-          set_slot_resident_key(slot_id, res_key);
+        if (par_slots) {
+          if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                      nullptr, nullptr, true)) {
+            set_slot_resident_key(slot_id, res_key);
+          }
+        } else {
+          std::lock_guard<std::mutex> up_lk(upstream_mu_);
+          if (save_slot_from_upstream(model, prefix_key, slot_id, true, nullptr,
+                                      nullptr, nullptr, false)) {
+            set_slot_resident_key(slot_id, res_key);
+          }
         }
       }
     }

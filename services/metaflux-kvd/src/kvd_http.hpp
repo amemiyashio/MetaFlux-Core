@@ -58,8 +58,10 @@ class KvHttpServer {
     void* map = nullptr;
     size_t cap = 0;
     std::string symlink_fname;
+    std::mutex mu;
   };
   static constexpr size_t kNumMemfdBuckets = 4U;
+  static constexpr size_t kRestoreBanks = 2U;
   static constexpr size_t kMaxSlots = 16U;
 
   struct SlotState {
@@ -73,7 +75,8 @@ class KvHttpServer {
                        std::string slot_file_path, int memfd = -1);
 
   static size_t memfd_bucket_index(uint32_t payload_bytes);
-  bool ensure_bucket_ready(size_t bucket_idx);
+  bool ensure_bucket_ready(size_t bucket_idx, size_t bank = 0U);
+  void prewarm_restore_bucket_bank(size_t bucket_idx, size_t bank, uint32_t payload_bytes);
   void prewarm_restore_bucket(uint32_t payload_bytes);
   void release_memfd_buckets();
   bool has_memfd_ipc() const;
@@ -88,11 +91,13 @@ class KvHttpServer {
   bool restore_slot_into_upstream(const std::string& model,
                                   const std::string& prefix_key,
                                   uint64_t slot_id, double* out_nvme_ms,
-                                  double* out_upstream_ms, bool* out_used_memfd);
+                                  double* out_upstream_ms, bool* out_used_memfd,
+                                  bool parallel_mode = false);
   bool save_slot_from_upstream(const std::string& model,
                                const std::string& prefix_key, uint64_t slot_id,
                                bool async_mode, double* out_upstream_ms,
-                               double* out_nvme_ms, bool* out_used_memfd);
+                               double* out_nvme_ms, bool* out_used_memfd,
+                               bool parallel_mode = false);
   void close_upstream_conn();
   int connect_upstream();
 
@@ -114,7 +119,8 @@ class KvHttpServer {
   KvHttpServerConfig cfg_;
   int listen_fd_ = -1;
   int upstream_fd_ = -1;
-  MemfdBucket memfd_buckets_[kNumMemfdBuckets];
+  MemfdBucket memfd_buckets_[kNumMemfdBuckets][kRestoreBanks];
+  std::atomic<uint32_t> restore_bank_rr_{0};
   uint16_t bound_port_ = 0;
   std::atomic<bool> running_{false};
   std::atomic<bool> memfd_ipc_used_{false};
