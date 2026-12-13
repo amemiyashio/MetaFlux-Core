@@ -2557,12 +2557,12 @@ bool try_dispatch_gpu_sparse_attention_batch(
   std::size_t split_stride = 0U;
   if (!use_sparse_coopmat) {
     const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+    const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
     const std::uint32_t wanted_splits =
         (req->n_q == 1U)
-            ? 8U
+            ? std::max<std::uint32_t>(4U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
             : std::max<std::uint32_t>(
-                  1U, std::min<std::uint32_t>(
-                          8U, div_ceil(48U, std::max<std::uint32_t>(1U, base_wgs))));
+                  1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
     num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
     const std::size_t one_scratch =
         static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
@@ -2625,20 +2625,21 @@ bool try_dispatch_gpu_sparse_attention_batch(
     }
   }
 
-  // Stage 2: parallel DeepSelect radix Top-K across all streams (all streams occupy distinct CUs).
-  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+  // Stage 2: Single-dispatch multi-row DeepSelect radix Top-K across all streams (rows = n_streams).
+  {
     PcDeepSelectTopkF32 tk_pc{};
-    tk_pc.src_addr = g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
-    tk_pc.dst_idx_addr = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+    tk_pc.src_addr = g_gpu_sparse.scores_va;
+    tk_pc.dst_idx_addr = g_gpu_sparse.sel_va;
     tk_pc.dst_vals_addr = 0U;
-    tk_pc.rows = 1U;
+    tk_pc.rows = n_streams;
     tk_pc.cols = launch_pages;
     tk_pc.k = total_k;
-    tk_pc.src_stride_elems = launch_pages;
-    tk_pc.dst_stride_elems = total_k;
+    tk_pc.src_stride_elems = static_cast<std::uint32_t>(g_gpu_sparse.scores_stride / sizeof(float));
+    tk_pc.dst_stride_elems =
+        static_cast<std::uint32_t>(g_gpu_sparse.sel_stride / sizeof(std::int32_t));
     tk_pc.flags = 1U;
-    if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U,
-                       st > 0U, false)) {
+    if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), n_streams, 1U, 1U,
+                       false, false)) {
       return false;
     }
   }
@@ -3046,7 +3047,7 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
     wmma16_env_cached = !w16 ? 2 : (std::strcmp(w16, "0") == 0 ? 0 : (std::strcmp(w16, "m9") == 0 ? 1 : 2));
   }
   const bool allow_small_coop =
-      (wmma16_env_cached == 2 && m >= 8U) || (wmma16_env_cached == 1 && m >= 9U) || m >= 32U;
+      (wmma16_env_cached == 2 && m >= 5U) || (wmma16_env_cached == 1 && m >= 9U) || m >= 32U;
   const bool bi_coop = (state().hw_desc.batch_invariant != 0U) && (wmma16_env_cached != 0);
   const bool use_coop = w->w4 && state().coopmat_fp16 && (allow_small_coop || bi_coop);
   const SelectedCoopPlan coop_plan =
@@ -3204,7 +3205,7 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
   const double started = now_seconds();
 
   const bool bi_ffn = (state().hw_desc.batch_invariant != 0U) && out_f16 && state().coopmat_fp16 && m <= 512U;
-  const bool use_ffn_coop = (out_f16 && state().coopmat_fp16 && m >= 8U && m <= 512U) || bi_ffn;
+  const bool use_ffn_coop = (out_f16 && state().coopmat_fp16 && m >= 5U && m <= 512U) || bi_ffn;
   if (use_ffn_coop) {
     const SelectedCoopPlan ffn_plan = select_ffn_swiglu_plan(m, n, k);
     if ((!reuse && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
@@ -3336,7 +3337,7 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   auto& tls = g_mm_tls;
 
   const bool use_coop =
-      state().coopmat_fp16 && (m >= 8U || state().hw_desc.batch_invariant != 0U);
+      state().coopmat_fp16 && (m >= 5U || state().hw_desc.batch_invariant != 0U);
   const SelectedCoopPlan coop_plan =
       use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
   const std::uint32_t tile_m = coop_plan.tile_m;

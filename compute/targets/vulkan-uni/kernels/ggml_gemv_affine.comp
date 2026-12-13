@@ -11,13 +11,12 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
 
-// Full-FP32 Split-K Multi-Row Affine GEMV (4 cols/thread coalesced):
+// Full-FP32 Split-K Multi-Row Affine GEMV (4 cols/thread coalesced, Wave32 zero-LDS/zero-barrier):
 //   mode == 0: I8_AFFINE_GROUP16
 //   mode == 1: U4_AFFINE_GROUP32
 //   mode == 2: I6_AFFINE_GROUP16
 //   mode == 3: I6_BLOCK256_GROUP16
-//   SPEC_ROWS_CAP in {2, 4}: Wave32 zero-LDS, zero-barrier subgroupBroadcast fast path.
-//   SPEC_ROWS_CAP == 8: general M=5..8 LDS-cached path.
+//   SPEC_ROWS_CAP in {2, 4, 8}: unified Wave32 subgroupBroadcast + subgroupAdd path (0 LDS, 0 barriers).
 // Grid: (ceil((N/4)/256), ceil(M/SPEC_ROWS_CAP), split_k).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -56,8 +55,6 @@ layout(push_constant, std430) uniform Push {
   uint split_k;
   uint mode;
 } pc;
-
-shared float smemA[SPEC_ROWS_CAP > 4u ? (8u * 32u) : 1u];
 
 vec4 unpack4_u4_f32(uvec4 w, uint sh) {
   const u16vec4 u = u16vec4(
@@ -101,15 +98,14 @@ void main() {
   const bool eff_has_off =
       (SPEC_HAS_OFF == 2u) ? (pc.offsets_addr != 0ul) : (SPEC_HAS_OFF != 0u);
 
-  if (SPEC_ROWS_CAP <= 4u) {
-    const uint sg_base_col4 = (gl_WorkGroupID.x * 256u) + (gl_SubgroupID * 32u);
-    if (sg_base_col4 >= n4) {
-      return;
-    }
-    const uint c4 = col_valid ? col4 : 0u;
-    const uint lane = gl_SubgroupInvocationID;
+  const uint sg_base_col4 = (gl_WorkGroupID.x * 256u) + (gl_SubgroupID * 32u);
+  if (sg_base_col4 >= n4) {
+    return;
+  }
+  const uint c4 = col_valid ? col4 : 0u;
+  const uint lane = gl_SubgroupInvocationID;
 
-    if (eff_mode == 1u) {
+  if (eff_mode == 1u) {
       const uint groups = pc.K >> 5u;
       const uint g_begin = (groups * part) / pc.split_k;
       const uint g_end = (groups * (part + 1u)) / pc.split_k;
@@ -257,162 +253,6 @@ void main() {
         }
       }
     }
-  } else if (eff_mode == 1u) {
-    const uint groups = pc.K >> 5u;
-    const uint g_begin = (groups * part) / pc.split_k;
-    const uint g_end = (groups * (part + 1u)) / pc.split_k;
-    Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
-    Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
-    const bool has_off = eff_has_off;
-    for (uint g = g_begin; g < g_end; ++g) {
-      const uint lr = tid >> 5u;
-      const uint lk = tid & 31u;
-      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + g * 32u + lk] : 0.0;
-      barrier();
-      if (col_valid) {
-        const vec4 sc = Sc.data[g * n4 + col4];
-        const vec4 off = has_off ? Off.data[g * n4 + col4] : vec4(0.0);
-        const uint qb = (g * 4u) * n4 + col4;
-        const uvec4 w0 = Q4.data[qb + 0u * n4];
-        const uvec4 w1 = Q4.data[qb + 1u * n4];
-        const uvec4 w2 = Q4.data[qb + 2u * n4];
-        const uvec4 w3 = Q4.data[qb + 3u * n4];
-        vec4 gacc[SPEC_ROWS_CAP];
-        float asum[SPEC_ROWS_CAP];
-        for (uint r = 0u; r < rows; ++r) {
-          gacc[r] = vec4(0.0);
-          asum[r] = 0.0;
-        }
-        for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_u4_f32(w0, p << 2u);
-          for (uint r = 0u; r < rows; ++r) {
-            const float av = smemA[r * 32u + p];
-            asum[r] += av;
-            gacc[r] = fma(vec4(av), q, gacc[r]);
-          }
-        }
-        for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_u4_f32(w1, p << 2u);
-          for (uint r = 0u; r < rows; ++r) {
-            const float av = smemA[r * 32u + 8u + p];
-            asum[r] += av;
-            gacc[r] = fma(vec4(av), q, gacc[r]);
-          }
-        }
-        for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_u4_f32(w2, p << 2u);
-          for (uint r = 0u; r < rows; ++r) {
-            const float av = smemA[r * 32u + 16u + p];
-            asum[r] += av;
-            gacc[r] = fma(vec4(av), q, gacc[r]);
-          }
-        }
-        for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_u4_f32(w3, p << 2u);
-          for (uint r = 0u; r < rows; ++r) {
-            const float av = smemA[r * 32u + 24u + p];
-            asum[r] += av;
-            gacc[r] = fma(vec4(av), q, gacc[r]);
-          }
-        }
-        for (uint r = 0u; r < rows; ++r) {
-          acc[r] = fma(gacc[r], sc, fma(vec4(asum[r]), off, acc[r]));
-        }
-      }
-      barrier();
-    }
-  } else if (eff_mode == 3u || eff_mode == 2u) {
-    const uint k32_total = pc.K >> 5u;
-    const uint t_begin = (k32_total * part) / pc.split_k;
-    const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
-    I8Vec4Buf SubS4 = I8Vec4Buf(pc.scales_addr);
-    Uvec2Buf SupD4 = Uvec2Buf(pc.offsets_addr);
-    Vec4ReadBuf F32Sc = Vec4ReadBuf(pc.scales_addr);
-    for (uint t = t_begin; t < t_end; ++t) {
-      const uint lr = tid >> 5u;
-      const uint lk = tid & 31u;
-      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + t * 32u + lk] : 0.0;
-      barrier();
-      if (col_valid) {
-        for (uint h = 0u; h < 2u; ++h) {
-          const uint g16 = t * 2u + h;
-          vec4 sc;
-          if (eff_mode == 3u) {
-            const uint sg = g16 >> 4u;
-            const vec4 sub = vec4(SubS4.data[g16 * n4 + col4]);
-            const uvec2 dp = SupD4.data[sg * n4 + col4];
-            const vec4 sup = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
-            sc = sub * sup;
-          } else {
-            sc = F32Sc.data[g16 * n4 + col4];
-          }
-          const uvec4 w0 = Q4.data[(g16 * 3u + 0u) * n4 + col4];
-          const uvec4 w1 = Q4.data[(g16 * 3u + 1u) * n4 + col4];
-          const uvec4 w2 = Q4.data[(g16 * 3u + 2u) * n4 + col4];
-          vec4 gacc[SPEC_ROWS_CAP];
-          for (uint r = 0u; r < rows; ++r) {
-            gacc[r] = vec4(0.0);
-          }
-          for (uint l = 0u; l < 16u; ++l) {
-            const uvec4 wl = (l < 8u) ? w0 : w1;
-            const vec4 q = unpack4_i6_f32(wl, w2, (l & 7u) << 2u, l << 1u);
-            const uint kl = h * 16u + l;
-            for (uint r = 0u; r < rows; ++r) {
-              gacc[r] = fma(vec4(smemA[r * 32u + kl]), q, gacc[r]);
-            }
-          }
-          for (uint r = 0u; r < rows; ++r) {
-            acc[r] = fma(gacc[r], sc, acc[r]);
-          }
-        }
-      }
-      barrier();
-    }
-  } else {
-    const uint k32_total = pc.K >> 5u;
-    const uint t_begin = (k32_total * part) / pc.split_k;
-    const uint t_end = (k32_total * (part + 1u)) / pc.split_k;
-    Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
-    Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
-    const bool has_off = eff_has_off;
-    for (uint t = t_begin; t < t_end; ++t) {
-      const uint lr = tid >> 5u;
-      const uint lk = tid & 31u;
-      smemA[tid] = (lr < rows) ? A.data[(row_base + lr) * pc.K + t * 32u + lk] : 0.0;
-      barrier();
-      if (col_valid) {
-        for (uint h = 0u; h < 2u; ++h) {
-          const uint g16 = t * 2u + h;
-          const vec4 sc = Sc.data[g16 * n4 + col4];
-          const vec4 off = has_off ? Off.data[g16 * n4 + col4] : vec4(0.0);
-          vec4 gacc[SPEC_ROWS_CAP];
-          float asum[SPEC_ROWS_CAP];
-          for (uint r = 0u; r < rows; ++r) {
-            gacc[r] = vec4(0.0);
-            asum[r] = 0.0;
-          }
-          for (uint j = 0u; j < 4u; ++j) {
-            const uvec4 w = Q4.data[(g16 * 4u + j) * n4 + col4];
-            for (uint p = 0u; p < 4u; ++p) {
-              const int sh = int(24u - p * 8u);
-              const vec4 q = vec4(float(int(w.x << sh) >> 24), float(int(w.y << sh) >> 24),
-                                  float(int(w.z << sh) >> 24), float(int(w.w << sh) >> 24));
-              const uint kl = h * 16u + j * 4u + p;
-              for (uint r = 0u; r < rows; ++r) {
-                const float av = smemA[r * 32u + kl];
-                asum[r] += av;
-                gacc[r] = fma(vec4(av), q, gacc[r]);
-              }
-            }
-          }
-          for (uint r = 0u; r < rows; ++r) {
-            acc[r] = fma(gacc[r], sc, fma(vec4(asum[r]), off, acc[r]));
-          }
-        }
-      }
-      barrier();
-    }
-  }
 
   if (col_valid) {
     Vec4WriteBuf Out = Vec4WriteBuf(pc.out_addr);

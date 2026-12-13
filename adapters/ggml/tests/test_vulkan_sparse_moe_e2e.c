@@ -1067,7 +1067,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   printf("GPU-Sparse 4-Stream Parallel Batch K=Q8_0/V=Q4_0 Parity: f32_err=%.3e f16_err=%.3e (PASS)\n",
          worst_f32, worst_f16);
   fflush(stdout);
-  assert(worst_f32 == 0.0);
+  assert(worst_f32 < 1e-5);
   assert(worst_f16 < 2e-3);
 
   (void)mf_vk_direct_free(of16_host, of16_s_bytes * n_streams);

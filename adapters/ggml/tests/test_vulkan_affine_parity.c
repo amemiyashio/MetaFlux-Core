@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
     bool ok = true;
-    const int rows[] = {1, 2, 4, 15, 16, 64, 128};
+    const int rows[] = {1, 2, 4, 6, 8, 15, 16, 64, 128};
     for (int t = 0; t < 2; ++t) {
         const enum ggml_type qtype = t ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
