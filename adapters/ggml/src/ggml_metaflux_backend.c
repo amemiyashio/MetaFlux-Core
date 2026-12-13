@@ -762,6 +762,10 @@ vk_dispatch_retry:
     bool prev_was_topk = false;
     const void * prev_rope_dst = NULL;
     size_t prev_rope_bytes = 0;
+    const void * prev_set_rows_dst = NULL;
+    size_t prev_set_rows_dst_bytes = 0;
+    const void * prev_set_rows_src = NULL;
+    size_t prev_set_rows_src_bytes = 0;
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if (ggml_is_empty(node)) continue;
@@ -777,6 +781,12 @@ vk_dispatch_retry:
         if (op != GGML_OP_ROPE) {
             prev_rope_dst = NULL;
             prev_rope_bytes = 0;
+        }
+        if (op != GGML_OP_SET_ROWS) {
+            prev_set_rows_dst = NULL;
+            prev_set_rows_dst_bytes = 0;
+            prev_set_rows_src = NULL;
+            prev_set_rows_src_bytes = 0;
         }
 
         if (op == GGML_OP_FILL || op == GGML_OP_TOP_K) {
@@ -1190,7 +1200,53 @@ vk_dispatch_retry:
                     const uint64_t cast_version = cast_enabled ? input_version(&activation, node->src[1]) : 0;
                     dispatched = mf_mul_mat_dispatch_versioned(node, cast_version);
                 } else {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                    struct ggml_tensor * small_view = NULL;
+                    int small_end_idx = -1;
+                    if (f16_cast_enabled &&
+                        metaflux_can_fuse_small_f32_matmul_f16(cgraph, i, n_nodes, last_exec, &uses,
+                                                               f16_cast_allow_m1, &small_view,
+                                                               &small_end_idx)) {
+                        uint64_t f16_va = 0, src_va = 0;
+                        const uint32_t m_rows = (uint32_t)small_view->ne[1];
+                        const uint32_t k_cols = (uint32_t)small_view->ne[0];
+                        if (mf_tensor_address(small_view, &src_va) &&
+                            mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
+                            mf_ops_dispatch_small_f32_matmul_f16(node, f16_va, false)) {
+                            retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
+                            activation.tensor = NULL;
+                            const uint64_t v = input_version(&activation, small_view);
+                            mf_compute_commit_activation_f16(src_va, v, m_rows, k_cols);
+                            last_gpu_node = small_view;
+                            i = small_end_idx;
+                            continue;
+                        }
+                    }
+#endif
                     dispatched = mf_ops_dispatch_versioned(node, 0);
+                }
+                break;
+            }
+            case GGML_OP_SET_ROWS: {
+                const bool sr_nb = prev_set_rows_dst != NULL && i < last_exec &&
+                    node->data != NULL && node->src[0] != NULL && node->src[0]->data != NULL &&
+                    metaflux_ranges_disjoint(node->data, ggml_nbytes(node),
+                                             prev_set_rows_dst, prev_set_rows_dst_bytes) &&
+                    metaflux_ranges_disjoint(node->data, ggml_nbytes(node),
+                                             prev_set_rows_src, prev_set_rows_src_bytes) &&
+                    metaflux_ranges_disjoint(node->src[0]->data, ggml_nbytes(node->src[0]),
+                                             prev_set_rows_dst, prev_set_rows_dst_bytes);
+                dispatched = mf_ops_dispatch_kv_rows_flags(node, sr_nb);
+                if (dispatched && node->data != NULL && node->src[0] != NULL && node->src[0]->data != NULL) {
+                    prev_set_rows_dst = node->data;
+                    prev_set_rows_dst_bytes = ggml_nbytes(node);
+                    prev_set_rows_src = node->src[0]->data;
+                    prev_set_rows_src_bytes = ggml_nbytes(node->src[0]);
+                } else {
+                    prev_set_rows_dst = NULL;
+                    prev_set_rows_dst_bytes = 0;
+                    prev_set_rows_src = NULL;
+                    prev_set_rows_src_bytes = 0;
                 }
                 break;
             }

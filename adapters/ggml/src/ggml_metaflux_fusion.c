@@ -764,3 +764,45 @@ bool metaflux_can_fuse_attn_f16(const struct ggml_cgraph * cgraph, int index, in
     *out_view = view;
     return true;
 }
+
+bool metaflux_can_fuse_small_f32_matmul_f16(const struct ggml_cgraph * cgraph, int index,
+                                            int n_nodes, int last_exec,
+                                            const mf_use_table_t * uses, bool allow_m1,
+                                            struct ggml_tensor ** out_view, int * out_end_idx) {
+    if (!uses || !uses->valid || index >= last_exec) return false;
+    struct ggml_tensor * mm = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
+    if (!mm || ggml_is_empty(mm) || !mf_ops_small_f32_matmul_supported(mm) ||
+        mm->data == NULL) {
+        return false;
+    }
+    const size_t mm_bytes = ggml_nbytes(mm);
+    struct ggml_tensor * cur = mm;
+    int cur_idx = index;
+    for (int step = 0; step <= 3; ++step) {
+        if (cur_idx < last_exec &&
+            metaflux_sole_w4_matmul_consumers(cgraph, cur_idx + 1, n_nodes, last_exec, cur, uses,
+                                              allow_m1)) {
+            *out_view = cur;
+            *out_end_idx = cur_idx;
+            return true;
+        }
+        if (cur_idx + 1 >= last_exec) break;
+        struct ggml_tensor * nxt = ggml_graph_node((struct ggml_cgraph *) cgraph, cur_idx + 1);
+        if (!nxt || ggml_is_empty(nxt) ||
+            (nxt->op != GGML_OP_RESHAPE && nxt->op != GGML_OP_VIEW) ||
+            nxt->src[0] != cur || nxt->data != cur->data || nxt->type != GGML_TYPE_F32 ||
+            ggml_nbytes(nxt) != mm_bytes ||
+            (size_t)nxt->nb[0] != sizeof(float) ||
+            (size_t)nxt->nb[1] != (size_t)nxt->ne[0] * sizeof(float) ||
+            (nxt->ne[2] > 1 && (size_t)nxt->nb[2] != (size_t)nxt->ne[1] * (size_t)nxt->nb[1]) ||
+            (nxt->ne[3] > 1 && (size_t)nxt->nb[3] != (size_t)nxt->ne[2] * (size_t)nxt->nb[2])) {
+            break;
+        }
+        if (mf_use_table_count(uses, cur) != metaflux_expected_ref_uses(nxt, cur)) {
+            break;
+        }
+        cur = nxt;
+        ++cur_idx;
+    }
+    return false;
+}

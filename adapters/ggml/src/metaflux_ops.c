@@ -990,28 +990,49 @@ static bool mf_small_f32_matmul_supported(const struct ggml_tensor * node) {
            (size_t)node->nb[0] == sizeof(float) && (size_t)node->nb[1] == (size_t)n * sizeof(float);
 }
 
-static bool mf_small_f32_matmul_dispatch(struct ggml_tensor * node) {
+static bool mf_small_f32_matmul_dispatch_ex(struct ggml_tensor * node, uint64_t dst_f16_va,
+                                            bool no_barrier) {
     if (!mf_small_f32_matmul_supported(node) ||
         !node->data || !node->src[0]->data || !node->src[1]->data) {
         return false;
     }
     const struct ggml_tensor * b = node->src[0];
     const struct ggml_tensor * a = node->src[1];
-    const size_t c_bytes = ggml_nbytes(node), a_bytes = ggml_nbytes(a), b_bytes = ggml_nbytes(b);
-    const uintptr_t pc = (uintptr_t)node->data, pa = (uintptr_t)a->data, pb = (uintptr_t)b->data;
-    if (!((pc + c_bytes <= pa || pa + a_bytes <= pc) &&
-          (pc + c_bytes <= pb || pb + b_bytes <= pc))) {
-        return false;
+    if (dst_f16_va == 0ULL) {
+        const size_t c_bytes = ggml_nbytes(node), a_bytes = ggml_nbytes(a), b_bytes = ggml_nbytes(b);
+        const uintptr_t pc = (uintptr_t)node->data, pa = (uintptr_t)a->data, pb = (uintptr_t)b->data;
+        if (!((pc + c_bytes <= pa || pa + a_bytes <= pc) &&
+              (pc + c_bytes <= pb || pb + b_bytes <= pc))) {
+            return false;
+        }
     }
     mf_compute_dense_f32_matmul_request req = {0};
     req.m = (uint32_t)a->ne[1];
     req.n = (uint32_t)b->ne[1];
     req.k = (uint32_t)b->ne[0];
-    if (!mf_tensor_address(node, &req.c) || !mf_tensor_address(a, &req.a) ||
-        !mf_tensor_address(b, &req.b)) {
+    req.pad = (no_barrier ? 1U : 0U) | (dst_f16_va != 0ULL ? 2U : 0U);
+    if (!mf_tensor_address(a, &req.a) || !mf_tensor_address(b, &req.b)) {
+        return false;
+    }
+    if (dst_f16_va != 0ULL) {
+        req.c = dst_f16_va;
+    } else if (!mf_tensor_address(node, &req.c)) {
         return false;
     }
     return mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
+}
+
+static bool mf_small_f32_matmul_dispatch(struct ggml_tensor * node) {
+    return mf_small_f32_matmul_dispatch_ex(node, 0ULL, false);
+}
+
+bool mf_ops_small_f32_matmul_supported(const struct ggml_tensor * node) {
+    return mf_small_f32_matmul_supported(node);
+}
+
+bool mf_ops_dispatch_small_f32_matmul_f16(struct ggml_tensor * node, uint64_t dst_f16_va,
+                                          bool no_barrier) {
+    return (dst_f16_va != 0ULL) && mf_small_f32_matmul_dispatch_ex(node, dst_f16_va, no_barrier);
 }
 
 #ifdef METAFLUX_GGML_BACKEND_VULKAN

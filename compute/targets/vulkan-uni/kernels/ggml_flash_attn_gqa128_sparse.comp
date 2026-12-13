@@ -5,6 +5,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -42,6 +43,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uv
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
   uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4In {
+  u16vec4 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8In {
   uint8_t data[];
@@ -132,6 +136,61 @@ uvec4 load_kv_quant_8(uint64_t row_addr, uint d8, bool is_q4) {
                           d * float(int((w2 >> sh1) & 15u) - 8))),
         packHalf2x16(vec2(d * float(int((w3 >> sh0) & 15u) - 8),
                           d * float(int((w3 >> sh1) & 15u) - 8))));
+  }
+}
+
+void load_kv_quant_16(uint64_t row_addr, uint blk, uint half_idx, bool is_q4, out uvec4 out_lo,
+                      out uvec4 out_hi) {
+  if (!is_q4) {
+    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
+    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    U16Vec4In Q = U16Vec4In(b + 2ul + uint64_t(half_idx) * 16ul);
+    const u16vec4 v0 = Q.data[0];
+    const u16vec4 v1 = Q.data[1];
+    out_lo = uvec4(
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.x)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v0.x)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.y)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v0.y)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.z)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v0.z)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v0.w)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v0.w)), 8, 8)))));
+    out_hi = uvec4(
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.x)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v1.x)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.y)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v1.y)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.z)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v1.z)), 8, 8)))),
+        packHalf2x16(vec2(d * float(bitfieldExtract(int(uint(v1.w)), 0, 8)),
+                          d * float(bitfieldExtract(int(uint(v1.w)), 8, 8)))));
+  } else {
+    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
+    const float d = unpackHalf2x16(uint(U16In(b).data[0])).x;
+    const u16vec4 v0 = U16Vec4In(b + 2ul + uint64_t(half_idx) * 8ul).data[0];
+    const uint w0 = uint(v0.x);
+    const uint w1 = uint(v0.y);
+    const uint w2 = uint(v0.z);
+    const uint w3 = uint(v0.w);
+    out_lo = uvec4(
+        packHalf2x16(vec2(d * float(int((w0 >> 0u) & 15u) - 8),
+                          d * float(int((w0 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w1 >> 0u) & 15u) - 8),
+                          d * float(int((w1 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w2 >> 0u) & 15u) - 8),
+                          d * float(int((w2 >> 8u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w3 >> 0u) & 15u) - 8),
+                          d * float(int((w3 >> 8u) & 15u) - 8))));
+    out_hi = uvec4(
+        packHalf2x16(vec2(d * float(int((w0 >> 4u) & 15u) - 8),
+                          d * float(int((w0 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w1 >> 4u) & 15u) - 8),
+                          d * float(int((w1 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w2 >> 4u) & 15u) - 8),
+                          d * float(int((w2 >> 12u) & 15u) - 8))),
+        packHalf2x16(vec2(d * float(int((w3 >> 4u) & 15u) - 8),
+                          d * float(int((w3 >> 12u) & 15u) - 8))));
   }
 }
 
@@ -329,6 +388,15 @@ void main() {
   const uint load_t = lid >> 4u;
   const uint load_d = lid & 15u;
   const uint load_u2 = load_t * 32u + (load_d << 1u);
+  const bool both_quant = k_quant && v_quant;
+  const bool is_v_ldr = (lid >= 128u);
+  const uint qlid = lid & 127u;
+  const uint q_t = qlid >> 3u;
+  const uint q_blk = (qlid >> 1u) & 3u;
+  const uint q_half = qlid & 1u;
+  const bool my_q4 = is_v_ldr ? v_q4 : k_q4;
+  const uint q_smem_lo = q_t * 32u + q_blk * 8u + (my_q4 ? (q_half * 2u) : (q_half * 4u));
+  const uint q_smem_hi = q_smem_lo + (my_q4 ? 4u : 2u);
 
   uint p_idx = my_p_start;
   uint sub_tile = 0u;
@@ -336,7 +404,7 @@ void main() {
   uint rem_bits = 0u;
   float rem_mv = -3.402823466e+38;
 
-  if (wave == 0u) {
+  if (wave == 7u) {
     collect_batch16_sparse(0u, selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
                            has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
   }
@@ -344,7 +412,26 @@ void main() {
 
   uint cur_cnt = smemCnt[0u];
   if (cur_cnt > 0u) {
-    if (load_t < cur_cnt) {
+    if (both_quant) {
+      if (q_t < cur_cnt) {
+        const uint kv = smemKv[q_t];
+        const uint64_t row_bytes = is_v_ldr ? v_row_bytes : k_row_bytes;
+        const uint64_t head_addr = is_v_ldr ? v_head_addr : k_head_addr;
+        const uint64_t off = is_paged_slab
+                                 ? (uint64_t(kv >> 6u) * paged_slot_bytes +
+                                    uint64_t(kv & 63u) * row_bytes)
+                                 : (uint64_t(kv) * row_bytes);
+        uvec4 lo, hi;
+        load_kv_quant_16(head_addr + off, q_blk, q_half, my_q4, lo, hi);
+        if (!is_v_ldr) {
+          smemK[q_smem_lo + 0u] = lo.xy; smemK[q_smem_lo + 1u] = lo.zw;
+          smemK[q_smem_hi + 0u] = hi.xy; smemK[q_smem_hi + 1u] = hi.zw;
+        } else {
+          smemV[q_smem_lo + 0u] = lo.xy; smemV[q_smem_lo + 1u] = lo.zw;
+          smemV[q_smem_hi + 0u] = hi.xy; smemV[q_smem_hi + 1u] = hi.zw;
+        }
+      }
+    } else if (load_t < cur_cnt) {
       const uint kv = smemKv[load_t];
       const uint64_t k_off = is_paged_slab
                                  ? (uint64_t(kv >> 6u) * paged_slot_bytes +
@@ -363,7 +450,7 @@ void main() {
       smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
       smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
     }
-    if (wave == 0u) {
+    if (wave == 7u) {
       collect_batch16_sparse(1u, selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
                              has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
     }
@@ -379,7 +466,18 @@ void main() {
 
       uvec4 k_pref = uvec4(0u);
       uvec4 v_pref = uvec4(0u);
-      if (load_t < next_cnt) {
+      if (both_quant) {
+        if (q_t < next_cnt) {
+          const uint nkv = smemKv[pref_slot * 16u + q_t];
+          const uint64_t row_bytes = is_v_ldr ? v_row_bytes : k_row_bytes;
+          const uint64_t head_addr = is_v_ldr ? v_head_addr : k_head_addr;
+          const uint64_t off = is_paged_slab
+                                   ? (uint64_t(nkv >> 6u) * paged_slot_bytes +
+                                      uint64_t(nkv & 63u) * row_bytes)
+                                   : (uint64_t(nkv) * row_bytes);
+          load_kv_quant_16(head_addr + off, q_blk, q_half, my_q4, k_pref, v_pref);
+        }
+      } else if (load_t < next_cnt) {
         const uint nkv = smemKv[pref_slot * 16u + load_t];
         const uint64_t k_off = is_paged_slab
                                    ? (uint64_t(nkv >> 6u) * paged_slot_bytes +
@@ -457,19 +555,31 @@ void main() {
         }
       }
 
+      if (wave == 7u && next_cnt > 0u) {
+        collect_batch16_sparse(write_slot, selected_pages_addr, my_p_end, mask_row_addr, t_end,
+                               eff_n_kv, has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits,
+                               rem_mv);
+      }
+
       if (next_cnt == 0u) {
         break;
       }
       const uint next_kv_stage = kv_stage ^ 1u;
-      if (load_t < next_cnt) {
+      if (both_quant) {
+        if (q_t < next_cnt) {
+          const uint nbase = next_kv_stage * KV_STAGE;
+          if (!is_v_ldr) {
+            smemK[nbase + q_smem_lo + 0u] = k_pref.xy; smemK[nbase + q_smem_lo + 1u] = k_pref.zw;
+            smemK[nbase + q_smem_hi + 0u] = v_pref.xy; smemK[nbase + q_smem_hi + 1u] = v_pref.zw;
+          } else {
+            smemV[nbase + q_smem_lo + 0u] = k_pref.xy; smemV[nbase + q_smem_lo + 1u] = k_pref.zw;
+            smemV[nbase + q_smem_hi + 0u] = v_pref.xy; smemV[nbase + q_smem_hi + 1u] = v_pref.zw;
+          }
+        }
+      } else if (load_t < next_cnt) {
         const uint nb = next_kv_stage * KV_STAGE + load_u2;
         smemK[nb + 0u] = k_pref.xy; smemK[nb + 1u] = k_pref.zw;
         smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
-      }
-      if (wave == 0u) {
-        collect_batch16_sparse(write_slot, selected_pages_addr, my_p_end, mask_row_addr, t_end,
-                               eff_n_kv, has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits,
-                               rem_mv);
       }
       barrier();
       kv_stage = next_kv_stage;

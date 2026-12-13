@@ -3807,15 +3807,22 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
       (r->k & 3U) != 0U || r->n > 256U) {
     return false;
   }
+  const bool no_barrier = (r->pad & 1U) != 0U;
+  const bool out_f16 = (r->pad & 2U) != 0U;
+  const bool ab_aligned16 = (((r->a | r->b) & 15ULL) == 0ULL);
+  const bool c_aligned_tiled = out_f16 ? ((r->c & 7ULL) == 0ULL) : ((r->c & 15ULL) == 0ULL);
   const bool use_tiled64 = (r->m >= 64U) && ((r->k & 15U) == 0U) && ((r->n & 3U) == 0U) &&
-                           (((r->a | r->b | r->c) & 15ULL) == 0ULL);
-  PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, use_tiled64 ? 1U : 0U};
+                           ab_aligned16 && c_aligned_tiled;
+  const bool vec4_small_m = !use_tiled64 && ab_aligned16 && ((r->k & 3U) == 0U);
+  const std::uint32_t shader_flags =
+      (use_tiled64 ? 1U : 0U) | (out_f16 ? 2U : 0U) | (vec4_small_m ? 4U : 0U);
+  PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, shader_flags};
   if (use_tiled64) {
     return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 64U),
-                         div_ceil(r->m, 64U), 1U);
+                         div_ceil(r->m, 64U), 1U, no_barrier, true);
   }
   return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 32U), div_ceil(r->m, 4U),
-                       1U);
+                       1U, no_barrier, true);
 }
 
 struct alignas(8) PcMulMatIdF16 {

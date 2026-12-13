@@ -37,6 +37,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F1
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
   f16vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
+  uint16_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8Out {
   uint8_t data[];
 };
@@ -95,12 +98,15 @@ void main() {
     if (dst_q8) {
       const float d = subgroupMax(abs(v)) / 127.0;
       const float id = (d != 0.0) ? (1.0 / d) : 0.0;
-      const int q = clamp(int(roundEven(v * id)), -127, 127);
+      const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
+      const uint qb_hi = subgroupShuffleXor(qb, 1u);
       const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
       if (lane == 0u) {
         F16Out(b_addr).data[0] = float16_t(d);
       }
-      I8Out(b_addr + 2ul).data[lane] = int8_t(q);
+      if ((lane & 1u) == 0u) {
+        U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+      }
     } else {
       const float av = abs(v);
       const float amax = subgroupMax(av);
@@ -111,12 +117,14 @@ void main() {
       const float id = (d != 0.0) ? (1.0 / d) : 0.0;
       const uint xi = uint(clamp(int(v * id + 8.5), 0, 15));
       const uint hi = subgroupShuffle(xi, lane + 16u);
+      const uint pb = xi | (hi << 4u);
+      const uint pb_hi = subgroupShuffleXor(pb, 1u);
       const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
       if (lane == 0u) {
         F16Out(b_addr).data[0] = float16_t(d);
       }
-      if (lane < 16u) {
-        U8Out(b_addr + 2ul).data[lane] = uint8_t(xi | (hi << 4u));
+      if ((lane & 1u) == 0u && lane < 16u) {
+        U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
       }
     }
     return;

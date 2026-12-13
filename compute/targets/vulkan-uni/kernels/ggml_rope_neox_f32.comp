@@ -4,10 +4,14 @@
 #extension GL_EXT_buffer_reference2 : require
 
 // 3D NeoX RoPE rotation: grid (ceil(pairs/64), n_head, n_tokens), safe in-place.
+// Loads (cos, sin) as a single 64-bit vec2 while preserving full CU occupancy for small n_head.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
   float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2In {
+  vec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -28,15 +32,12 @@ void main() {
   if (j >= pairs || head >= pc.n_head || token >= pc.n_tokens) {
     return;
   }
+  const vec2 cs = Vec2In(pc.table_addr).data[token * pairs + j];
   const uint64_t row_off = (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) * uint64_t(pc.head_dim) * 4ul;
   F32Buf rin = F32Buf(pc.src_addr + row_off);
   F32Buf rout = F32Buf(pc.dst_addr + row_off);
-  F32Buf tbl = F32Buf(pc.table_addr);
-  const uint t_off = token * pc.n_dims + (j << 1u);
-  const float c = tbl.data[t_off + 0u];
-  const float s = tbl.data[t_off + 1u];
   const float x0 = rin.data[j];
   const float x1 = rin.data[j + pairs];
-  rout.data[j] = x0 * c - x1 * s;
-  rout.data[j + pairs] = x0 * s + x1 * c;
+  rout.data[j] = x0 * cs.x - x1 * cs.y;
+  rout.data[j + pairs] = x0 * cs.y + x1 * cs.x;
 }

@@ -1,14 +1,17 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
 
 // Small dense F32 x F32 matmul C[M, N] = A[M, K] * B^T[N, K] (K <= 256, K % 4 == 0, N <= 256).
-//   pad == 1 (M >= 64, K % 16 == 0, N % 4 == 0, 16B-aligned): 64x64 BK=16 vec4 LDS-tiled GEMM
-//            (256 threads = 16x16 x 4x4 micro-tile, 8.3 KiB bank-conflict-free LDS, vec4 stores).
-//   pad == 0 (small M < 64 or unaligned): 4x32 subgroup-shuffle GEMV/GEMM.
+//   pad bit 0 (1): 64x64 BK=16 vec4 LDS-tiled GEMM (256 threads = 16x16 x 4x4 micro-tile,
+//                  LDS_STRIDE=68 16B-aligned bank-conflict-free LDS, vec4/uvec2 stores).
+//   pad bit 1 (2): out_f16 (writes packed IEEE FP16 directly to c_addr, skipping F32 store).
+//   pad bit 2 (4): small-M vec4 A/B load path (when bit 0 == 0 and K%4==0, 16B-aligned).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
@@ -23,6 +26,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F3
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4Out {
+  f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t c_addr;
@@ -31,16 +40,17 @@ layout(push_constant, std430) uniform Push {
   uint M;
   uint N;
   uint K;
-  uint pad; // 1 = 64x64 BK=16 vec4 tiled mode
+  uint pad; // bit 0: tiled64, bit 1: out_f16, bit 2: vec4_small_m
 } pc;
 
-const uint LDS_STRIDE = 65u;
-shared float lds_a[16u * LDS_STRIDE]; // 4,160 B (also backs 4x256 small-M buffer)
-shared float lds_b[16u * LDS_STRIDE]; // 4,160 B
+const uint LDS_STRIDE = 68u;
+shared float lds_a[16u * LDS_STRIDE]; // 4,352 B (16B aligned + 4-bank pad; also backs 4x256 small-M)
+shared float lds_b[16u * LDS_STRIDE]; // 4,352 B
 
 void main() {
   const uint lid = gl_LocalInvocationID.x;
-  if (pc.pad != 0u) {
+  const bool out_f16 = (pc.pad & 2u) != 0u;
+  if ((pc.pad & 1u) != 0u) {
     const uint row_base = gl_WorkGroupID.y * 64u;
     const uint col_base = gl_WorkGroupID.x * 64u;
     if (row_base >= pc.M || col_base >= pc.N) {
@@ -96,11 +106,19 @@ void main() {
     if (gc < pc.N) {
       const uint n4_stride = pc.N >> 2u;
       const uint gc4 = gc >> 2u;
-      Vec4Out C4 = Vec4Out(pc.c_addr);
-      if (row_base + ar + 0u < pc.M) C4.data[(row_base + ar + 0u) * n4_stride + gc4] = c0;
-      if (row_base + ar + 1u < pc.M) C4.data[(row_base + ar + 1u) * n4_stride + gc4] = c1;
-      if (row_base + ar + 2u < pc.M) C4.data[(row_base + ar + 2u) * n4_stride + gc4] = c2;
-      if (row_base + ar + 3u < pc.M) C4.data[(row_base + ar + 3u) * n4_stride + gc4] = c3;
+      if (out_f16) {
+        F16Vec4Out C16 = F16Vec4Out(pc.c_addr);
+        if (row_base + ar + 0u < pc.M) C16.data[(row_base + ar + 0u) * n4_stride + gc4] = f16vec4(c0);
+        if (row_base + ar + 1u < pc.M) C16.data[(row_base + ar + 1u) * n4_stride + gc4] = f16vec4(c1);
+        if (row_base + ar + 2u < pc.M) C16.data[(row_base + ar + 2u) * n4_stride + gc4] = f16vec4(c2);
+        if (row_base + ar + 3u < pc.M) C16.data[(row_base + ar + 3u) * n4_stride + gc4] = f16vec4(c3);
+      } else {
+        Vec4Out C4 = Vec4Out(pc.c_addr);
+        if (row_base + ar + 0u < pc.M) C4.data[(row_base + ar + 0u) * n4_stride + gc4] = c0;
+        if (row_base + ar + 1u < pc.M) C4.data[(row_base + ar + 1u) * n4_stride + gc4] = c1;
+        if (row_base + ar + 2u < pc.M) C4.data[(row_base + ar + 2u) * n4_stride + gc4] = c2;
+        if (row_base + ar + 3u < pc.M) C4.data[(row_base + ar + 3u) * n4_stride + gc4] = c3;
+      }
     }
     return;
   }
@@ -110,10 +128,26 @@ void main() {
   if (row0 >= pc.M || col_base >= pc.N) {
     return;
   }
-  F32In A = F32In(pc.a_addr);
-  if (lid < pc.K) {
-    for (uint r = 0u; r < 4u; ++r) {
-      lds_a[r * 256u + lid] = (row0 + r < pc.M) ? A.data[(row0 + r) * pc.K + lid] : 0.0;
+  const bool use_v4 = (pc.pad & 4u) != 0u;
+  if (use_v4) {
+    const uint k4_stride = pc.K >> 2u;
+    if (lid < k4_stride) {
+      Vec4In A4 = Vec4In(pc.a_addr);
+      const uint kk = lid * 4u;
+      for (uint r = 0u; r < 4u; ++r) {
+        const vec4 va = (row0 + r < pc.M) ? A4.data[(row0 + r) * k4_stride + lid] : vec4(0.0);
+        lds_a[r * 256u + kk + 0u] = va.x;
+        lds_a[r * 256u + kk + 1u] = va.y;
+        lds_a[r * 256u + kk + 2u] = va.z;
+        lds_a[r * 256u + kk + 3u] = va.w;
+      }
+    }
+  } else {
+    F32In A = F32In(pc.a_addr);
+    if (lid < pc.K) {
+      for (uint r = 0u; r < 4u; ++r) {
+        lds_a[r * 256u + lid] = (row0 + r < pc.M) ? A.data[(row0 + r) * pc.K + lid] : 0.0;
+      }
     }
   }
   barrier();
@@ -122,14 +156,27 @@ void main() {
   const uint kl = lid & 7u;
   float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
   if (col < pc.N) {
-    F32In B = F32In(pc.b_addr + uint64_t(col) * uint64_t(pc.K) * 4ul);
-    for (uint kk = kl * 4u; kk < pc.K; kk += 32u) {
-      for (uint e = 0u; e < 4u; ++e) {
-        const float bv = B.data[kk + e];
-        acc0 = fma(lds_a[0u * 256u + kk + e], bv, acc0);
-        acc1 = fma(lds_a[1u * 256u + kk + e], bv, acc1);
-        acc2 = fma(lds_a[2u * 256u + kk + e], bv, acc2);
-        acc3 = fma(lds_a[3u * 256u + kk + e], bv, acc3);
+    if (use_v4) {
+      const uint k4_stride = pc.K >> 2u;
+      Vec4In B4 = Vec4In(pc.b_addr + uint64_t(col) * uint64_t(pc.K) * 4ul);
+      for (uint k4 = kl; k4 < k4_stride; k4 += 8u) {
+        const vec4 bv = B4.data[k4];
+        const uint kk = k4 * 4u;
+        acc0 = fma(lds_a[0u * 256u + kk + 0u], bv.x, fma(lds_a[0u * 256u + kk + 1u], bv.y, fma(lds_a[0u * 256u + kk + 2u], bv.z, fma(lds_a[0u * 256u + kk + 3u], bv.w, acc0))));
+        acc1 = fma(lds_a[1u * 256u + kk + 0u], bv.x, fma(lds_a[1u * 256u + kk + 1u], bv.y, fma(lds_a[1u * 256u + kk + 2u], bv.z, fma(lds_a[1u * 256u + kk + 3u], bv.w, acc1))));
+        acc2 = fma(lds_a[2u * 256u + kk + 0u], bv.x, fma(lds_a[2u * 256u + kk + 1u], bv.y, fma(lds_a[2u * 256u + kk + 2u], bv.z, fma(lds_a[2u * 256u + kk + 3u], bv.w, acc2))));
+        acc3 = fma(lds_a[3u * 256u + kk + 0u], bv.x, fma(lds_a[3u * 256u + kk + 1u], bv.y, fma(lds_a[3u * 256u + kk + 2u], bv.z, fma(lds_a[3u * 256u + kk + 3u], bv.w, acc3))));
+      }
+    } else {
+      F32In B = F32In(pc.b_addr + uint64_t(col) * uint64_t(pc.K) * 4ul);
+      for (uint kk = kl * 4u; kk < pc.K; kk += 32u) {
+        for (uint e = 0u; e < 4u; ++e) {
+          const float bv = B.data[kk + e];
+          acc0 = fma(lds_a[0u * 256u + kk + e], bv, acc0);
+          acc1 = fma(lds_a[1u * 256u + kk + e], bv, acc1);
+          acc2 = fma(lds_a[2u * 256u + kk + e], bv, acc2);
+          acc3 = fma(lds_a[3u * 256u + kk + e], bv, acc3);
+        }
       }
     }
   }
@@ -143,10 +190,18 @@ void main() {
   acc2 += subgroupShuffleXor(acc2, 4u); acc3 += subgroupShuffleXor(acc3, 4u);
 
   if (kl == 0u && col < pc.N) {
-    F32Out C = F32Out(pc.c_addr);
-    if (row0 + 0u < pc.M) C.data[(row0 + 0u) * pc.N + col] = acc0;
-    if (row0 + 1u < pc.M) C.data[(row0 + 1u) * pc.N + col] = acc1;
-    if (row0 + 2u < pc.M) C.data[(row0 + 2u) * pc.N + col] = acc2;
-    if (row0 + 3u < pc.M) C.data[(row0 + 3u) * pc.N + col] = acc3;
+    if (out_f16) {
+      F16Out C16 = F16Out(pc.c_addr);
+      if (row0 + 0u < pc.M) C16.data[(row0 + 0u) * pc.N + col] = float16_t(acc0);
+      if (row0 + 1u < pc.M) C16.data[(row0 + 1u) * pc.N + col] = float16_t(acc1);
+      if (row0 + 2u < pc.M) C16.data[(row0 + 2u) * pc.N + col] = float16_t(acc2);
+      if (row0 + 3u < pc.M) C16.data[(row0 + 3u) * pc.N + col] = float16_t(acc3);
+    } else {
+      F32Out C = F32Out(pc.c_addr);
+      if (row0 + 0u < pc.M) C.data[(row0 + 0u) * pc.N + col] = acc0;
+      if (row0 + 1u < pc.M) C.data[(row0 + 1u) * pc.N + col] = acc1;
+      if (row0 + 2u < pc.M) C.data[(row0 + 2u) * pc.N + col] = acc2;
+      if (row0 + 3u < pc.M) C.data[(row0 + 3u) * pc.N + col] = acc3;
+    }
   }
 }
