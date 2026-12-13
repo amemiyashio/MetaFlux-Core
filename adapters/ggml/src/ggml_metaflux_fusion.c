@@ -737,15 +737,16 @@ bool metaflux_can_fuse_attn_f16(const struct ggml_cgraph * cgraph, int index, in
         (view->op != GGML_OP_RESHAPE && view->op != GGML_OP_VIEW)) {
         return false;
     }
-    if (attn->ne[0] != 128 || attn->ne[3] != 1 ||
+    if (attn->ne[0] != 128 || attn->ne[3] < 1 || attn->ne[3] > 32 ||
         (size_t)attn->nb[0] != sizeof(float) ||
         (size_t)attn->nb[1] != 128U * sizeof(float) ||
-        (size_t)attn->nb[2] != (size_t)attn->ne[1] * 128U * sizeof(float)) {
+        (size_t)attn->nb[2] != (size_t)attn->ne[1] * 128U * sizeof(float) ||
+        (attn->ne[3] > 1 && (size_t)attn->nb[3] != (size_t)attn->ne[2] * (size_t)attn->nb[2])) {
         return false;
     }
     if (view->src[0] != attn || !attn->data || view->data != attn->data ||
         view->type != GGML_TYPE_F32 ||
-        view->ne[0] != attn->ne[0] * attn->ne[1] || view->ne[1] != attn->ne[2] ||
+        view->ne[0] != attn->ne[0] * attn->ne[1] || view->ne[1] != attn->ne[2] * attn->ne[3] ||
         view->ne[2] != 1 || view->ne[3] != 1 ||
         (size_t)view->nb[0] != sizeof(float) ||
         (size_t)view->nb[1] != (size_t)view->ne[0] * sizeof(float)) {

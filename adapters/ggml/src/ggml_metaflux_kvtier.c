@@ -1856,7 +1856,7 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
                       (v->type == GGML_TYPE_Q8_0 && v->nb[0] == 34U) ||
                       (v->type == GGML_TYPE_Q4_0 && v->nb[0] == 18U);
     const bool kv_quant = (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16);
-    if (q->ne[1] != 1 || q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+    if (q->ne[1] != 1 || q->ne[3] != 1 || q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
         !k_ok || !v_ok ||
         (mask != NULL && mask->type != GGML_TYPE_F16)) {
         return false;

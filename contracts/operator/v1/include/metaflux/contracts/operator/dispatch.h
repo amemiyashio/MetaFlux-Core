@@ -149,6 +149,20 @@ typedef struct mf_compute_attention_sinks_request {
   mf_compute_attention_request base;
   uint64_t sinks;
 } mf_compute_attention_sinks_request;
+/* Additive multi-stream batched attention request (ne[3] > 1) enabling
+ * cross-stream parallel stage dispatch (score/topk/attn/combine) with 4x-16x
+ * fewer barriers and full CU occupancy across all concurrent slots. */
+typedef struct mf_compute_attention_batch_request {
+  mf_compute_attention_request base;
+  uint64_t sinks;
+  uint64_t out_stride_s;
+  uint64_t q_stride_s;
+  uint64_t k_stride_s;
+  uint64_t v_stride_s;
+  uint64_t mask_stride_s;
+  uint32_t n_streams;
+  uint32_t disjoint_mask_bits;
+} mf_compute_attention_batch_request;
 /* Copy compact F32 rows into an F16 KV arena at I64 row indices. Strides are
  * bytes; the caller validates indices as part of input scheduling. */
 typedef struct mf_compute_kv_rows_request {

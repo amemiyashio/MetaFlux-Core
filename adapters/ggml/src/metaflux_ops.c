@@ -490,22 +490,45 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
         g_attn_hash_q_before = mf_hash_bytes(q->data, ggml_nbytes(q));
     }
     bool launched = true;
-    for (int64_t st = 0; st < n_streams; ++st) {
-        const size_t mask_s_off =
-            (mask != NULL && mask->ne[3] == n_streams) ? (size_t) st * mask->nb[3] : 0U;
-        const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv);
-        args->out = out_va + (uint64_t) st * (uint64_t) node->nb[3];
-        args->q = q_va + (uint64_t) st * (uint64_t) q->nb[3];
-        args->k = k_va + (uint64_t) st * (uint64_t) k->nb[3];
-        args->v = v_va + (uint64_t) st * (uint64_t) v->nb[3];
-        args->mask = (mask != NULL) ? (mask_va + (uint64_t) mask_s_off) : 0ULL;
-        args->mask_pass = base_mask_pass | (disjoint_batch ? 2048U : 0U);
-        const bool ok_st = (sinks_va != 0ULL)
-            ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
-            : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
-        if (!ok_st) {
-            launched = false;
-            break;
+    if (n_streams > 1 && n_streams <= 32) {
+        mf_compute_attention_batch_request breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.base = *args;
+        breq.base.mask_pass = base_mask_pass;
+        breq.sinks = sinks_va;
+        breq.out_stride_s = (uint64_t) node->nb[3];
+        breq.q_stride_s = (uint64_t) q->nb[3];
+        breq.k_stride_s = (uint64_t) k->nb[3];
+        breq.v_stride_s = (uint64_t) v->nb[3];
+        breq.mask_stride_s = (mask != NULL && mask->ne[3] == n_streams) ? (uint64_t) mask->nb[3] : 0ULL;
+        breq.n_streams = (uint32_t) n_streams;
+        uint32_t disj_bits = 0U;
+        for (int64_t st = 0; st < n_streams; ++st) {
+            const size_t mask_s_off = (size_t) st * (size_t) breq.mask_stride_s;
+            if (mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv)) {
+                disj_bits |= (1U << (uint32_t) st);
+            }
+        }
+        breq.disjoint_mask_bits = disj_bits;
+        launched = mf_adapter_compute(MF_COMPUTE_ATTENTION, &breq, sizeof(breq), NULL, 0);
+    } else {
+        for (int64_t st = 0; st < n_streams; ++st) {
+            const size_t mask_s_off =
+                (mask != NULL && mask->ne[3] == n_streams) ? (size_t) st * mask->nb[3] : 0U;
+            const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv);
+            args->out = out_va + (uint64_t) st * (uint64_t) node->nb[3];
+            args->q = q_va + (uint64_t) st * (uint64_t) q->nb[3];
+            args->k = k_va + (uint64_t) st * (uint64_t) k->nb[3];
+            args->v = v_va + (uint64_t) st * (uint64_t) v->nb[3];
+            args->mask = (mask != NULL) ? (mask_va + (uint64_t) mask_s_off) : 0ULL;
+            args->mask_pass = base_mask_pass | (disjoint_batch ? 2048U : 0U);
+            const bool ok_st = (sinks_va != 0ULL)
+                ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
+                : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+            if (!ok_st) {
+                launched = false;
+                break;
+            }
         }
     }
     if (launched && audit) {
@@ -522,7 +545,11 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     float scale = 0.0f;
     if (!dst_f16_va || mf_attn_audit_requested() ||
         !mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale) ||
-        d != 128U || node->ne[3] != 1) {
+        d != 128U || node->ne[3] < 1 || node->ne[3] > 32) {
+        return false;
+    }
+    const int64_t n_streams = node->ne[3];
+    if (n_streams > 1 && (size_t) node->nb[3] != (size_t) node->ne[2] * (size_t) node->nb[2]) {
         return false;
     }
     if (node->src[0]->data == NULL || node->src[1]->data == NULL || node->src[2]->data == NULL ||
@@ -574,15 +601,39 @@ bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
-    const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, 0U, n_q, n_kv);
-    args->mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
-                      (sinks_va != 0ULL ? 32U : 0U) |
-                      (disjoint_batch ? 2048U : 0U) |
-                      (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
-    sargs.sinks = sinks_va;
-    const bool launched = (sinks_va != 0ULL)
-        ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
-        : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+    const uint32_t base_mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
+                                    (sinks_va != 0ULL ? 32U : 0U) |
+                                    (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
+    bool launched = false;
+    if (n_streams > 1) {
+        mf_compute_attention_batch_request breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.base = *args;
+        breq.base.mask_pass = base_mask_pass;
+        breq.sinks = sinks_va;
+        breq.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * sizeof(uint16_t);
+        breq.q_stride_s = (uint64_t) q->nb[3];
+        breq.k_stride_s = (uint64_t) k->nb[3];
+        breq.v_stride_s = (uint64_t) v->nb[3];
+        breq.mask_stride_s = (mask != NULL && mask->ne[3] == n_streams) ? (uint64_t) mask->nb[3] : 0ULL;
+        breq.n_streams = (uint32_t) n_streams;
+        uint32_t disj_bits = 0U;
+        for (int64_t st = 0; st < n_streams; ++st) {
+            const size_t mask_s_off = (size_t) st * (size_t) breq.mask_stride_s;
+            if (mf_attn_mask_is_disjoint_batch_at(mask, mask_s_off, n_q, n_kv)) {
+                disj_bits |= (1U << (uint32_t) st);
+            }
+        }
+        breq.disjoint_mask_bits = disj_bits;
+        launched = mf_adapter_compute(MF_COMPUTE_ATTENTION, &breq, sizeof(breq), NULL, 0);
+    } else {
+        const bool disjoint_batch = mf_attn_mask_is_disjoint_batch_at(mask, 0U, n_q, n_kv);
+        args->mask_pass = base_mask_pass | (disjoint_batch ? 2048U : 0U);
+        sargs.sinks = sinks_va;
+        launched = (sinks_va != 0ULL)
+            ? mf_adapter_compute(MF_COMPUTE_ATTENTION, &sargs, sizeof(sargs), NULL, 0)
+            : mf_adapter_compute(MF_COMPUTE_ATTENTION, args, sizeof(*args), NULL, 0);
+    }
     if (launched) {
         mf_maybe_flush_heavy_quant_prefill(n_q, n_kv, kv_quant);
     }

@@ -607,17 +607,24 @@ thread_local bool g_tls_forbid_sync = false;
 thread_local std::array<MruEntry, 4> g_tls_mru{};
 thread_local std::uint32_t g_tls_mru_cursor = 0U;
 
-struct AttnRangesTlsState {
-  void* cpu = nullptr;
-  std::uint64_t va = 0U;
-  std::size_t cap = 0U;
-  std::uint64_t gen = 0U;
+struct AttnRangesSlot {
   std::uint64_t epoch = 0U;
   std::uint64_t mask = 0U;
   std::uint32_t nq = 0U;
   std::uint32_t nkv = 0U;
   std::uint32_t st = 0U;
   bool valid = false;
+};
+
+struct AttnRangesTlsState {
+  static constexpr std::uint32_t kMaxSlots = 16U;
+  void* cpu = nullptr;
+  std::uint64_t va = 0U;
+  std::size_t slot_stride = 0U;
+  std::size_t cap = 0U;
+  std::uint64_t gen = 0U;
+  std::uint32_t next_slot = 0U;
+  std::array<AttnRangesSlot, kMaxSlots> slots{};
 };
 
 thread_local AttnRangesTlsState g_attn_ranges_tls{};
@@ -1788,7 +1795,7 @@ bool attn_mask_prefers_prefill_coopmat(const mf_compute_attention_request* req) 
   return pref;
 }
 
-bool ensure_attn_mask_ranges_buf(std::size_t needed) noexcept {
+bool ensure_attn_mask_ranges_buf(std::size_t needed_per_slot) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen) return false;
   auto& mr = g_attn_ranges_tls;
@@ -1796,30 +1803,37 @@ bool ensure_attn_mask_ranges_buf(std::size_t needed) noexcept {
     mr = AttnRangesTlsState{};
     mr.gen = gen;
   }
-  if (mr.cpu != nullptr && mr.cap >= needed) {
+  const std::size_t stride = std::max<std::size_t>((needed_per_slot + 255ULL) & ~255ULL, 256ULL);
+  const std::size_t total = std::max<std::size_t>(stride * AttnRangesTlsState::kMaxSlots, 4096ULL);
+  if (mr.cpu != nullptr && mr.slot_stride >= needed_per_slot &&
+      mr.cap >= mr.slot_stride * AttnRangesTlsState::kMaxSlots) {
     return true;
   }
   if (g_tls_capturing) {
     g_tls_capture_aborted = true;
     return false;
   }
-  mr.valid = false;
+  for (auto& sl : mr.slots) sl.valid = false;
+  mr.next_slot = 0U;
   if (mr.cpu != nullptr) {
     if (!mf_vk_queue_flush()) return false;
     (void)mf_vk_direct_free(mr.cpu, mr.cap);
     mr.cpu = nullptr;
     mr.va = 0U;
+    mr.slot_stride = 0U;
     mr.cap = 0U;
   }
-  const std::size_t bytes = std::max(needed, static_cast<std::size_t>(4096U));
-  if (mf_vk_direct_alloc_host_cached(bytes, &mr.cpu, &mr.va) != 0) return false;
-  mr.cap = bytes;
+  if (mf_vk_direct_alloc_host_cached(total, &mr.cpu, &mr.va) != 0) return false;
+  mr.slot_stride = stride;
+  mr.cap = total;
   return true;
 }
 
 bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t step_params_va,
-                          std::uint64_t* out_va) noexcept {
+                          std::uint64_t* out_va, bool no_barrier = false,
+                          bool* out_launched = nullptr) noexcept {
   *out_va = 0U;
+  if (out_launched) *out_launched = false;
   if ((req->mask_pass & 1U) == 0U || req->mask == 0U || (!g_tls_capturing && req->n_kv < 128U)) {
     return true;
   }
@@ -1830,27 +1844,39 @@ bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t
   auto& mr = g_attn_ranges_tls;
   const std::uint64_t epoch =
       mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
-  const bool hit = g_tls_graph_async && mr.valid && mr.epoch == epoch && mr.mask == req->mask &&
-                   mr.nq == req->n_q && mr.nkv == req->n_kv && mr.st == req->mask_st_t;
-  if (!hit) {
-    PcAttnMaskRanges pc{};
-    pc.out_ranges_addr = mr.va;
-    pc.mask_addr = req->mask;
-    pc.step_params_addr = step_params_va;
-    pc.n_q = req->n_q;
-    pc.n_kv = req->n_kv;
-    pc.mask_st_t = req->mask_st_t;
-    if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, 1U, false, false)) {
-      return false;
+  if (g_tls_graph_async) {
+    for (std::uint32_t i = 0U; i < AttnRangesTlsState::kMaxSlots; ++i) {
+      const auto& sl = mr.slots[i];
+      if (sl.valid && sl.epoch == epoch && sl.mask == req->mask && sl.nq == req->n_q &&
+          sl.nkv == req->n_kv && sl.st == req->mask_st_t) {
+        *out_va = mr.va + static_cast<std::uint64_t>(i) * mr.slot_stride;
+        return true;
+      }
     }
-    mr.epoch = epoch;
-    mr.mask = req->mask;
-    mr.nq = req->n_q;
-    mr.nkv = req->n_kv;
-    mr.st = req->mask_st_t;
-    mr.valid = g_tls_graph_async;
   }
-  *out_va = mr.va;
+  const std::uint32_t slot_idx = mr.next_slot % AttnRangesTlsState::kMaxSlots;
+  mr.next_slot = (slot_idx + 1U) % AttnRangesTlsState::kMaxSlots;
+  const std::uint64_t slot_va = mr.va + static_cast<std::uint64_t>(slot_idx) * mr.slot_stride;
+  PcAttnMaskRanges pc{};
+  pc.out_ranges_addr = slot_va;
+  pc.mask_addr = req->mask;
+  pc.step_params_addr = step_params_va;
+  pc.n_q = req->n_q;
+  pc.n_kv = req->n_kv;
+  pc.mask_st_t = req->mask_st_t;
+  if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, 1U, no_barrier,
+                     false)) {
+    return false;
+  }
+  auto& sl = mr.slots[slot_idx];
+  sl.epoch = epoch;
+  sl.mask = req->mask;
+  sl.nq = req->n_q;
+  sl.nkv = req->n_kv;
+  sl.st = req->mask_st_t;
+  sl.valid = g_tls_graph_async;
+  if (out_launched) *out_launched = true;
+  *out_va = slot_va;
   return true;
 }
 
@@ -1901,21 +1927,26 @@ struct GpuSparseGraphMeta {
 };
 
 struct GpuSparseState {
-  static constexpr std::size_t kMaxLayers = 128U;
+  static constexpr std::size_t kMaxLayers = 512U;
   static constexpr std::size_t kMaxGraphs = 32U;
+  static constexpr std::uint32_t kMaxBatchStreams = 16U;
   std::uint64_t gen = 0U;
   std::array<GpuSparseLayerEntry, kMaxLayers> layers{};
   std::uint32_t num_layers = 0U;
   void* scores_cpu = nullptr;
   std::uint64_t scores_va = 0U;
   std::size_t scores_bytes = 0U;
+  std::size_t scores_stride = 0U;
   void* sel_cpu = nullptr;
   std::uint64_t sel_va = 0U;
   std::size_t sel_bytes = 0U;
+  std::size_t sel_stride = 0U;
   void* qproj_cpu = nullptr;
   std::uint64_t qproj_va = 0U;
   std::size_t qproj_bytes = 0U;
+  std::size_t qproj_stride = 0U;
   std::uint32_t scratch_max_pages = 0U;
+  std::uint32_t scratch_max_streams = 0U;
 
   std::array<GpuSparseGraphMeta, kMaxGraphs> graphs{};
   std::uint32_t next_graph_slot = 0U;
@@ -1968,10 +1999,12 @@ const GpuSparseConfig& gpu_sparse_config() noexcept {
   return cfg;
 }
 
-GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va,
-                                             std::uint32_t need_pages) noexcept {
+bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_streams) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
-  if (!gen || need_pages == 0U || need_pages > 4096U) return nullptr;
+  if (!gen || need_pages == 0U || need_pages > 4096U || need_streams == 0U ||
+      need_streams > GpuSparseState::kMaxBatchStreams) {
+    return false;
+  }
   auto& sp = g_gpu_sparse;
   if (sp.gen != gen) {
     sp.layers = {};
@@ -1979,49 +2012,81 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va,
     sp.scores_cpu = nullptr;
     sp.scores_va = 0U;
     sp.scores_bytes = 0U;
+    sp.scores_stride = 0U;
     sp.sel_cpu = nullptr;
     sp.sel_va = 0U;
     sp.sel_bytes = 0U;
+    sp.sel_stride = 0U;
     sp.qproj_cpu = nullptr;
     sp.qproj_va = 0U;
     sp.qproj_bytes = 0U;
+    sp.qproj_stride = 0U;
     sp.scratch_max_pages = 0U;
+    sp.scratch_max_streams = 0U;
     sp.graphs = {};
     sp.pages_allocated.store(0U, std::memory_order_relaxed);
     sp.first_lm_va.store(0U, std::memory_order_relaxed);
     sp.gen = gen;
   }
 
-  std::uint32_t alloc_pages = 256U;
+  std::uint32_t alloc_pages = std::max<std::uint32_t>(256U, sp.scratch_max_pages);
   while (alloc_pages < need_pages && alloc_pages < 4096U) alloc_pages <<= 1U;
   if (alloc_pages < need_pages) alloc_pages = need_pages;
+  const std::uint32_t alloc_streams = std::max(need_streams, sp.scratch_max_streams);
 
-  if (sp.scores_cpu == nullptr || sp.scratch_max_pages < need_pages) {
-    if (g_tls_capturing) return nullptr;
+  if (sp.scores_cpu == nullptr || sp.scratch_max_pages < need_pages ||
+      sp.scratch_max_streams < need_streams) {
+    if (g_tls_capturing) return false;
     if (sp.scores_cpu != nullptr) {
-      if (!mf_vk_queue_flush()) return nullptr;
+      if (!mf_vk_queue_flush()) return false;
       (void)mf_vk_direct_free(sp.scores_cpu, sp.scores_bytes);
       (void)mf_vk_direct_free(sp.sel_cpu, sp.sel_bytes);
       sp.scores_cpu = nullptr;
       sp.sel_cpu = nullptr;
     }
-    const std::size_t sb = std::max<std::size_t>(alloc_pages * sizeof(float), 4096U);
-    const std::size_t ib = std::max<std::size_t>(alloc_pages * sizeof(std::int32_t), 4096U);
+    if (sp.qproj_cpu != nullptr && sp.scratch_max_streams < alloc_streams) {
+      if (!mf_vk_queue_flush()) return false;
+      (void)mf_vk_direct_free(sp.qproj_cpu, sp.qproj_bytes);
+      sp.qproj_cpu = nullptr;
+      sp.qproj_va = 0U;
+      sp.qproj_bytes = 0U;
+    }
+    const std::size_t s_stride =
+        std::max<std::size_t>(((static_cast<std::size_t>(alloc_pages) * sizeof(float)) + 255ULL) & ~255ULL, 256ULL);
+    const std::size_t i_stride =
+        std::max<std::size_t>(((static_cast<std::size_t>(alloc_pages) * sizeof(std::int32_t)) + 255ULL) & ~255ULL, 256ULL);
+    const std::size_t sb = std::max<std::size_t>(s_stride * alloc_streams, 4096ULL);
+    const std::size_t ib = std::max<std::size_t>(i_stride * alloc_streams, 4096ULL);
     if (alloc_internal(sb, false, &sp.scores_cpu, &sp.scores_va) != 0 ||
         alloc_internal(ib, false, &sp.sel_cpu, &sp.sel_va) != 0) {
-      return nullptr;
+      return false;
     }
     if (sp.qproj_cpu == nullptr) {
-      constexpr std::size_t kQprojBytes = 64U * 128U * sizeof(float);
-      if (alloc_internal(kQprojBytes, false, &sp.qproj_cpu, &sp.qproj_va) != 0) {
-        return nullptr;
+      constexpr std::size_t kQprojStride = 64U * 128U * sizeof(float);
+      const std::size_t qb = kQprojStride * alloc_streams;
+      if (alloc_internal(qb, false, &sp.qproj_cpu, &sp.qproj_va) != 0) {
+        return false;
       }
-      sp.qproj_bytes = kQprojBytes;
+      sp.qproj_bytes = qb;
+      sp.qproj_stride = kQprojStride;
     }
     sp.scores_bytes = sb;
+    sp.scores_stride = s_stride;
     sp.sel_bytes = ib;
+    sp.sel_stride = i_stride;
     sp.scratch_max_pages = alloc_pages;
+    sp.scratch_max_streams = alloc_streams;
   }
+  return true;
+}
+
+GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va, std::uint32_t need_pages,
+                                             std::uint32_t need_streams = 1U) noexcept {
+  if (!ensure_gpu_sparse_scratch(need_pages, need_streams)) return nullptr;
+  auto& sp = g_gpu_sparse;
+  std::uint32_t alloc_pages = 256U;
+  while (alloc_pages < need_pages && alloc_pages < 4096U) alloc_pages <<= 1U;
+  if (alloc_pages < need_pages) alloc_pages = need_pages;
 
   GpuSparseLayerEntry* slot = nullptr;
   for (std::uint32_t i = 0U; i < sp.num_layers; ++i) {
@@ -2433,6 +2498,514 @@ bool dispatch_attention(const mf_compute_attention_request* req,
   pc.out_st_t = req->out_st_t;
   pc.mask_pass = eff_mask_pass;
   return submit_shader(SH_FLASH_ATTN_GENERIC, &pc, sizeof(pc), req->n_head, req->n_q, 1U);
+}
+
+bool try_dispatch_gpu_sparse_attention_batch(
+    const mf_compute_attention_batch_request* breq, std::uint32_t n_streams,
+    const std::uint64_t* ranges_va, const std::uint64_t* step_params_va,
+    std::uint32_t eff_mask_pass, std::uint32_t q_chunks) noexcept {
+  if (n_streams == 0U || n_streams > GpuSparseState::kMaxBatchStreams ||
+      breq->disjoint_mask_bits != 0U) {
+    return false;
+  }
+  const mf_compute_attention_request* req = &breq->base;
+  const auto& cfg = gpu_sparse_config();
+  const bool active_for_nq = cfg.enabled || (cfg.paged_suffix_enabled && req->n_q > 1U);
+  if (!active_for_nq || req->n_q == 0U || req->n_q > 64U || req->n_kv < cfg.min_ctx_tokens) {
+    return false;
+  }
+  if (req->n_q > 1U && req->n_kv < req->n_q * 16U) {
+    return false;
+  }
+  const std::uint32_t launch_pages = div_ceil(req->n_kv, 64U);
+  const std::uint32_t eff_top_k_cold =
+      (req->n_q > 1U && !cfg.top_k_explicit) ? std::max<std::uint32_t>(cfg.top_k_cold, 40U)
+                                             : cfg.top_k_cold;
+  const std::uint32_t total_k = cfg.sink_pages + eff_top_k_cold + cfg.recent_pages;
+  if (launch_pages <= total_k || total_k == 0U || total_k > 1024U) {
+    return false;
+  }
+  if (!ensure_gpu_sparse_scratch(launch_pages, n_streams)) {
+    return false;
+  }
+  std::array<GpuSparseLayerEntry*, GpuSparseState::kMaxBatchStreams> layers{};
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    const std::uint64_t k_va_st = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+    layers[st] = ensure_gpu_sparse_layer(k_va_st, launch_pages, n_streams);
+    if (layers[st] == nullptr) {
+      return false;
+    }
+  }
+
+  const std::uint32_t group = req->n_head / req->n_head_kv;
+  const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
+  const std::uint32_t min_sparse_coopmat_nq = (pack_heads >= 4U) ? 4U : 8U;
+  bool use_sparse_coopmat = (req->n_q >= min_sparse_coopmat_nq) && (breq->sinks == 0U) &&
+                            state().coopmat_fp16;
+  if (use_sparse_coopmat) {
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      mf_compute_attention_request st_req = *req;
+      st_req.mask = (req->mask != 0U) ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s) : 0U;
+      if (!attn_mask_prefers_prefill_coopmat(&st_req)) {
+        use_sparse_coopmat = false;
+        break;
+      }
+    }
+  }
+
+  std::uint32_t num_splits = 1U;
+  std::size_t split_stride = 0U;
+  if (!use_sparse_coopmat) {
+    const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+    const std::uint32_t wanted_splits =
+        (req->n_q == 1U)
+            ? 8U
+            : std::max<std::uint32_t>(
+                  1U, std::min<std::uint32_t>(
+                          8U, div_ceil(48U, std::max<std::uint32_t>(1U, base_wgs))));
+    num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
+    const std::size_t one_scratch =
+        static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
+        static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+    split_stride = (one_scratch + 255ULL) & ~255ULL;
+    if (!ensure_attn_split_scratch_buf(split_stride * n_streams)) {
+      return false;
+    }
+  }
+
+  // Stage 1a (multi-query suffix n_q > 1): parallel qproj across all streams.
+  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
+  if (use_qproj) {
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      PcKvSparseScoreF16 qp_pc{};
+      qp_pc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+      qp_pc.scores_addr = g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride;
+      qp_pc.n_kv = req->n_kv;
+      qp_pc.n_head = req->n_head;
+      qp_pc.n_head_kv = req->n_head_kv;
+      qp_pc.q_st_h = req->q_st_h;
+      qp_pc.max_pages = req->n_q;
+      qp_pc.flags = 2048U;
+      qp_pc.n_q = req->n_q;
+      qp_pc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U,
+                         st > 0U, false)) {
+        return false;
+      }
+    }
+  }
+
+  // Stage 1b: parallel landmark update + page scoring across all streams (1 barrier total).
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    PcKvSparseScoreF16 sc_pc{};
+    sc_pc.q_addr = use_qproj
+                       ? (g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride)
+                       : (req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s);
+    sc_pc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+    sc_pc.ranges_addr = ranges_va[st];
+    sc_pc.step_params_addr = step_params_va[st];
+    sc_pc.landmarks_addr = layers[st]->lm_va;
+    sc_pc.meta_fp_addr = layers[st]->fp_va;
+    sc_pc.scores_addr = g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
+    sc_pc.n_kv = req->n_kv;
+    sc_pc.n_head = req->n_head;
+    sc_pc.n_head_kv = req->n_head_kv;
+    sc_pc.q_st_h = req->q_st_h;
+    sc_pc.kv_st_k = req->kv_st_k;
+    sc_pc.kv_st_g = req->kv_st_g;
+    sc_pc.max_pages = launch_pages;
+    sc_pc.sink_pages = cfg.sink_pages;
+    sc_pc.recent_pages = cfg.recent_pages;
+    sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
+    sc_pc.n_q = req->n_q;
+    sc_pc.q_st_t = req->q_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U,
+                       st > 0U, false)) {
+      return false;
+    }
+  }
+
+  // Stage 2: parallel DeepSelect radix Top-K across all streams (all streams occupy distinct CUs).
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    PcDeepSelectTopkF32 tk_pc{};
+    tk_pc.src_addr = g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
+    tk_pc.dst_idx_addr = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+    tk_pc.dst_vals_addr = 0U;
+    tk_pc.rows = 1U;
+    tk_pc.cols = launch_pages;
+    tk_pc.k = total_k;
+    tk_pc.src_stride_elems = launch_pages;
+    tk_pc.dst_stride_elems = total_k;
+    tk_pc.flags = 1U;
+    if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U,
+                       st > 0U, false)) {
+      return false;
+    }
+  }
+
+  if (use_sparse_coopmat) {
+    const std::uint32_t br_eff = 64U / pack_heads;
+    const std::uint32_t pack_bit =
+        (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
+    const std::uint32_t gy =
+        (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      PcFlashAttnGqa128 spc{};
+      spc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+      spc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+      spc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+      spc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+      spc.mask_addr = (req->mask != 0U)
+                          ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                          : 0U;
+      spc.ranges_addr = ranges_va[st];
+      spc.step_params_addr = step_params_va[st];
+      spc.sinks_addr = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+      spc.n_kv = req->n_kv;
+      spc.n_head = req->n_head;
+      spc.n_head_kv = req->n_head_kv;
+      spc.n_q = req->n_q;
+      spc.scale = req->scale;
+      spc.q_st_t = req->q_st_t;
+      spc.q_st_h = req->q_st_h;
+      spc.kv_st_k = req->kv_st_k;
+      spc.kv_st_g = req->kv_st_g;
+      spc.mask_st_t = req->mask_st_t;
+      spc.out_st_h = req->out_st_h;
+      spc.out_st_t = req->out_st_t;
+      spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | pack_bit | (total_k << 16U);
+      if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc),
+                         div_ceil(req->n_q, br_eff), gy, 1U, st > 0U, st + 1U == n_streams)) {
+        return false;
+      }
+    }
+  } else {
+    // Stage 3: parallel Sparse Split-KV FlashDecoding across all streams.
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      PcFlashAttnGqa128 spc{};
+      spc.out_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+      spc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+      spc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+      spc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+      spc.mask_addr = (req->mask != 0U)
+                          ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                          : 0U;
+      spc.ranges_addr = ranges_va[st];
+      spc.step_params_addr = step_params_va[st];
+      spc.sinks_addr = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+      spc.n_kv = req->n_kv;
+      spc.n_head = req->n_head;
+      spc.n_head_kv = req->n_head_kv;
+      spc.n_q = req->n_q;
+      spc.scale = req->scale;
+      spc.q_st_t = req->q_st_t;
+      spc.q_st_h = req->q_st_h;
+      spc.kv_st_k = req->kv_st_k;
+      spc.kv_st_g = req->kv_st_g;
+      spc.mask_st_t = req->mask_st_t;
+      spc.out_st_h = req->out_st_h;
+      spc.out_st_t = req->out_st_t;
+      spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (total_k << 16U);
+      if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc),
+                         req->n_head_kv * q_chunks, req->n_q, num_splits, st > 0U, false)) {
+        return false;
+      }
+    }
+
+    // Stage 4: parallel Split-KV combine across all streams (saturates all CUs).
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      PcFlashAttnCombine cpc{};
+      cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+      cpc.scratch_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+      cpc.sinks_addr = breq->sinks;
+      cpc.n_head = req->n_head;
+      cpc.n_q = req->n_q;
+      cpc.num_splits = num_splits;
+      cpc.out_st_h = req->out_st_h;
+      cpc.out_st_t = req->out_st_t;
+      cpc.flags = eff_mask_pass;
+      if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
+                         1U, st > 0U, st + 1U == n_streams)) {
+        return false;
+      }
+    }
+  }
+
+  const std::uint64_t sel_tokens = static_cast<std::uint64_t>(total_k) * 64ULL;
+  if (g_tls_capturing) {
+    g_tls_cap_sparse_dispatches += n_streams;
+    g_tls_cap_sparse_eval += static_cast<std::uint64_t>(req->n_kv) * n_streams;
+    g_tls_cap_sparse_sel += sel_tokens * n_streams;
+  } else {
+    g_gpu_sparse.dispatches.fetch_add(n_streams, std::memory_order_relaxed);
+    g_gpu_sparse.tokens_eval.fetch_add(static_cast<std::uint64_t>(req->n_kv) * n_streams,
+                                       std::memory_order_relaxed);
+    g_gpu_sparse.tokens_sel.fetch_add(sel_tokens * n_streams, std::memory_order_relaxed);
+  }
+  return true;
+}
+
+bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq) noexcept {
+  if (!breq || breq->n_streams == 0U || breq->n_streams > 32U) return false;
+  const std::uint32_t n_streams = breq->n_streams;
+  if (n_streams == 1U) {
+    mf_compute_attention_request r = breq->base;
+    if ((breq->disjoint_mask_bits & 1U) != 0U) r.mask_pass |= 2048U;
+    return dispatch_attention(&r, breq->sinks);
+  }
+  const mf_compute_attention_request* req = &breq->base;
+  if (!req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
+      !req->n_head_kv || !req->n_q || !req->n_kv || !std::isfinite(req->scale)) {
+    return false;
+  }
+  const bool out_f16 = (req->mask_pass & 2U) != 0U;
+  const bool split_kv = (req->mask_pass & 512U) != 0U;
+  const bool k_q8 = (req->mask_pass & 4U) != 0U;
+  const bool k_q4 = (req->mask_pass & 8U) != 0U;
+  const bool v_q8 = split_kv ? ((req->mask_pass & 128U) != 0U) : k_q8;
+  const bool v_q4 = split_kv ? ((req->mask_pass & 256U) != 0U) : k_q4;
+  if ((k_q8 && k_q4) || (v_q8 && v_q4)) return false;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
+  const bool kv_quant = k_quant || v_quant;
+  const std::uint32_t clean_mask_pass = req->mask_pass & ~2048U;
+  const std::uint32_t eff_mask_pass =
+      (breq->sinks != 0U) ? (clean_mask_pass | 32U) : (clean_mask_pass & ~32U);
+
+  const std::uint64_t out_align = out_f16 ? 7ULL : 15ULL;
+  const std::uint64_t k_align = k_quant ? 1ULL : 15ULL;
+  const std::uint64_t v_align = v_quant ? 1ULL : 15ULL;
+  bool gqa_eligible =
+      req->dv == 128U && (req->n_head % req->n_head_kv) == 0U &&
+      (req->n_head / req->n_head_kv) >= 2U && (req->q & 15ULL) == 0ULL &&
+      (breq->q_stride_s & 15ULL) == 0ULL &&
+      ((req->out & out_align) == 0ULL) && ((breq->out_stride_s & out_align) == 0ULL) &&
+      ((req->k & k_align) == 0ULL) && ((breq->k_stride_s & k_align) == 0ULL) &&
+      ((req->v & v_align) == 0ULL) && ((breq->v_stride_s & v_align) == 0ULL) &&
+      (req->q_st_t & 3U) == 0U && (req->q_st_h & 3U) == 0U &&
+      (req->out_st_t & 3U) == 0U && (req->out_st_h & 3U) == 0U &&
+      (!out_f16 || (req->out_st_h == 128U && req->out_st_t == req->n_head * 128U)) &&
+      (split_kv ? (req->kv_st_k > 0U && req->kv_st_g > 0U)
+                : (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
+                            : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U)));
+  if (!gqa_eligible || n_streams > GpuSparseState::kMaxBatchStreams) {
+    // Fallback to per-stream dispatch for generic dv != 128 or >16 streams.
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      mf_compute_attention_request r = *req;
+      r.out = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+      r.q = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+      r.k = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+      r.v = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+      r.mask = (req->mask != 0U) ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s) : 0U;
+      r.mask_pass = clean_mask_pass | (((breq->disjoint_mask_bits >> st) & 1U) ? 2048U : 0U);
+      if (!dispatch_attention(&r, breq->sinks)) return false;
+    }
+    return true;
+  }
+
+  std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> step_params_va{};
+  if (g_tls_capturing) {
+    auto& s = state();
+    if (s.step_params_va == 0U ||
+        g_tls_capture_attn_idx + n_streams > VkDirectState::kMaxStepParamSlots) {
+      g_tls_capture_aborted = true;
+      return false;
+    }
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      step_params_va[st] = s.step_params_va +
+                           static_cast<std::uint64_t>(g_tls_capture_attn_idx++) *
+                               sizeof(VkDirectState::StepParamEntry);
+    }
+  }
+
+  // Pass 0: Multi-stream cached mask ranges (16-slot cache -> Layer 0 only, parallel across streams!).
+  std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> ranges_va{};
+  std::uint32_t launched_ranges = 0U;
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    mf_compute_attention_request st_req = *req;
+    st_req.mask = (req->mask != 0U)
+                      ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                      : 0U;
+    bool launched = false;
+    if (!attn_get_mask_ranges(&st_req, step_params_va[st], &ranges_va[st], launched_ranges > 0U,
+                              &launched)) {
+      return false;
+    }
+    if (launched) ++launched_ranges;
+  }
+
+  static int coop_attn_cached = -1;
+  static int split_kv_cached = -1;
+  if (coop_attn_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_ATTN_WMMA");
+    coop_attn_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+    const char* senv = std::getenv("MF_METAFLUX_ATTN_SPLIT_KV");
+    split_kv_cached = (!senv || std::strcmp(senv, "0") != 0) ? 1 : 0;
+  }
+  const std::uint32_t group = req->n_head / req->n_head_kv;
+  const std::uint32_t q_chunks = (group + 7U) >> 3U;
+
+  // Fast Path A: Multi-stream parallel 4-stage GPU-Sparse DeepSelect attention.
+  if (try_dispatch_gpu_sparse_attention_batch(breq, n_streams, ranges_va.data(),
+                                              step_params_va.data(), eff_mask_pass, q_chunks)) {
+    return true;
+  }
+
+  // Fast Path B: Multi-stream parallel Dense CoopMat (n_q >= 16).
+  if (coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
+    bool all_pref = true;
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      mf_compute_attention_request st_req = *req;
+      st_req.mask = (req->mask != 0U)
+                        ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                        : 0U;
+      if (!attn_mask_prefers_prefill_coopmat(&st_req)) {
+        all_pref = false;
+        break;
+      }
+    }
+    if (all_pref) {
+      const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
+      const std::uint32_t br_eff = 64U / pack_heads;
+      const std::uint32_t pack_bit =
+          (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
+      const std::uint32_t gy =
+          (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        PcFlashAttnGqa128 dpc{};
+        dpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+        dpc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        dpc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        dpc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+        dpc.mask_addr = (req->mask != 0U)
+                            ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                            : 0U;
+        dpc.ranges_addr = ranges_va[st];
+        dpc.step_params_addr = step_params_va[st];
+        dpc.sinks_addr = breq->sinks;
+        dpc.n_kv = req->n_kv;
+        dpc.n_head = req->n_head;
+        dpc.n_head_kv = req->n_head_kv;
+        dpc.n_q = req->n_q;
+        dpc.scale = req->scale;
+        dpc.q_st_t = req->q_st_t;
+        dpc.q_st_h = req->q_st_h;
+        dpc.kv_st_k = req->kv_st_k;
+        dpc.kv_st_g = req->kv_st_g;
+        dpc.mask_st_t = req->mask_st_t;
+        dpc.out_st_h = req->out_st_h;
+        dpc.out_st_t = req->out_st_t;
+        dpc.mask_pass = eff_mask_pass | pack_bit;
+        if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &dpc, sizeof(dpc),
+                           div_ceil(req->n_q, br_eff), gy, 1U, st > 0U, st + 1U == n_streams)) {
+          return false;
+        }
+      }
+      if (!g_tls_capturing && req->n_q >= 256U) {
+        auto& s = state();
+        if (s.uni_ext != nullptr && s.uni_ext->flush_queue != nullptr) {
+          (void)s.uni_ext->flush_queue(s.instance, s.queue);
+        }
+      }
+      return true;
+    }
+  }
+
+  // Fast Path C: Multi-stream parallel Dense Split-KV FlashDecoding (n_q <= 16).
+  if (split_kv_cached != 0 && req->n_q <= 16U) {
+    const mf_attn_split_kv_plan_t split_plan = mf_select_attn_split_kv(
+        &state().hw_desc, req->n_q, req->n_head_kv, group, req->n_kv, 64U, 16U);
+    if (split_plan.num_splits > 1U) {
+      const std::size_t one_scratch = static_cast<std::size_t>(req->n_q) *
+                                      static_cast<std::size_t>(req->n_head) *
+                                      static_cast<std::size_t>(split_plan.num_splits) *
+                                      132U * sizeof(float);
+      const std::size_t split_stride = (one_scratch + 255ULL) & ~255ULL;
+      if (ensure_attn_split_scratch_buf(split_stride * n_streams)) {
+        for (std::uint32_t st = 0U; st < n_streams; ++st) {
+          PcFlashAttnGqa128 spc{};
+          spc.out_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+          spc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+          spc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+          spc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+          spc.mask_addr = (req->mask != 0U)
+                              ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                              : 0U;
+          spc.ranges_addr = ranges_va[st];
+          spc.step_params_addr = step_params_va[st];
+          spc.sinks_addr = breq->sinks;
+          spc.n_kv = req->n_kv;
+          spc.n_head = req->n_head;
+          spc.n_head_kv = req->n_head_kv;
+          spc.n_q = req->n_q;
+          spc.scale = req->scale;
+          spc.q_st_t = req->q_st_t;
+          spc.q_st_h = req->q_st_h;
+          spc.kv_st_k = req->kv_st_k;
+          spc.kv_st_g = req->kv_st_g;
+          spc.mask_st_t = req->mask_st_t;
+          spc.out_st_h = req->out_st_h;
+          spc.out_st_t = req->out_st_t;
+          spc.mask_pass = eff_mask_pass;
+          if (!submit_shader(SH_FLASH_ATTN_GQA128_SPLIT, &spc, sizeof(spc),
+                             req->n_head_kv * q_chunks, req->n_q, split_plan.num_splits,
+                             st > 0U, false)) {
+            return false;
+          }
+        }
+        for (std::uint32_t st = 0U; st < n_streams; ++st) {
+          PcFlashAttnCombine cpc{};
+          cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+          cpc.scratch_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+          cpc.sinks_addr = breq->sinks;
+          cpc.n_head = req->n_head;
+          cpc.n_q = req->n_q;
+          cpc.num_splits = split_plan.num_splits;
+          cpc.out_st_h = req->out_st_h;
+          cpc.out_st_t = req->out_st_t;
+          cpc.flags = eff_mask_pass;
+          if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
+                             req->n_q, 1U, st > 0U, st + 1U == n_streams)) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+  }
+
+  // Fast Path D: Multi-stream parallel single-pass GQA128.
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    PcFlashAttnGqa128 pc{};
+    pc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+    pc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+    pc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+    pc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+    pc.mask_addr = (req->mask != 0U)
+                       ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                       : 0U;
+    pc.ranges_addr = ranges_va[st];
+    pc.step_params_addr = step_params_va[st];
+    pc.sinks_addr = breq->sinks;
+    pc.n_kv = req->n_kv;
+    pc.n_head = req->n_head;
+    pc.n_head_kv = req->n_head_kv;
+    pc.n_q = req->n_q;
+    pc.scale = req->scale;
+    pc.q_st_t = req->q_st_t;
+    pc.q_st_h = req->q_st_h;
+    pc.kv_st_k = req->kv_st_k;
+    pc.kv_st_g = req->kv_st_g;
+    pc.mask_st_t = req->mask_st_t;
+    pc.out_st_h = req->out_st_h;
+    pc.out_st_t = req->out_st_t;
+    pc.mask_pass = eff_mask_pass;
+    if (!submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks,
+                       req->n_q, 1U, st > 0U, st + 1U == n_streams)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matmul_result* res,
@@ -3918,7 +4491,8 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   g_mm_tls.saved_out_count = 0U;
   g_mm_tls.partials_slot = 0U;
   g_mm_tls.partials_slot_stride = 0U;
-  g_attn_ranges_tls.valid = false;
+  for (auto& sl : g_attn_ranges_tls.slots) sl.valid = false;
+  g_attn_ranges_tls.next_slot = 0U;
 
   if (s.uni_ext->begin_capture(s.instance, s.queue) != MF_BACKEND_SUCCESS) {
     return false;
@@ -4745,6 +5319,11 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
       break;
 
     case MF_COMPUTE_ATTENTION:
+      if (call->argument_size == sizeof(mf_compute_attention_batch_request)) {
+        ok = dispatch_attention_batch(
+            static_cast<const mf_compute_attention_batch_request*>(call->arguments));
+        break;
+      }
       if (call->argument_size == sizeof(mf_compute_attention_sinks_request)) {
         const auto* sreq = static_cast<const mf_compute_attention_sinks_request*>(call->arguments);
         ok = dispatch_attention(&sreq->base, sreq->sinks);

@@ -927,6 +927,157 @@ static void run_gpu_quant_nvme_paged_slab_parity_test(
   rmdir(dir);
 }
 
+static void run_gpu_multistream_sparse_batch_parity_test(void) {
+  /* Verify mf_compute_attention_batch_request (n_streams=4, K=Q8_0/V=Q4_0, n_kv=2048):
+   * 1. Batched 4-stream GPU-Sparse F32 output matches 4 serial single-stream calls bit-for-bit.
+   * 2. Batched 4-stream GPU-Sparse fused F16 output matches F32 reference within FP16 tolerance. */
+  const uint32_t n_streams = 4U;
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t n_kv = 2048U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const float scale = 1.0f / sqrtf((float)dv);
+
+  const size_t q_s_bytes = (size_t)n_head * dv * sizeof(float);
+  const size_t o_s_bytes = (size_t)n_head * dv * sizeof(float);
+  const size_t of16_s_bytes = (size_t)n_head * dv * sizeof(uint16_t);
+  const size_t k_s_bytes = (size_t)n_head_kv * n_kv * k_rb;
+  const size_t v_s_bytes = (size_t)n_head_kv * n_kv * v_rb;
+
+  void *q_host = NULL, *k_host = NULL, *v_host = NULL;
+  void *ob_host = NULL, *os_host = NULL, *of16_host = NULL;
+  uint64_t q_va = 0, k_va = 0, v_va = 0, ob_va = 0, os_va = 0, of16_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(q_s_bytes * n_streams, &q_host, &q_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_s_bytes * n_streams, &k_host, &k_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_s_bytes * n_streams, &v_host, &v_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_s_bytes * n_streams, &ob_host, &ob_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_s_bytes * n_streams, &os_host, &os_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(of16_s_bytes * n_streams, &of16_host, &of16_va) == 0);
+
+  for (uint32_t st = 0U; st < n_streams; ++st) {
+    float* qs = (float*)((uint8_t*)q_host + (size_t)st * q_s_bytes);
+    uint8_t* ks = (uint8_t*)k_host + (size_t)st * k_s_bytes;
+    uint8_t* vs = (uint8_t*)v_host + (size_t)st * v_s_bytes;
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      for (uint32_t d = 0U; d < dv; ++d) {
+        qs[h * dv + d] = sinf(0.13f * (float)(st * 31U + h * 7U + d + 1U)) * 0.4f;
+      }
+    }
+    const uint32_t needle_tok = (5U + st * 4U) * 64U + 17U;
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = ks + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vs + ((size_t)g * n_kv + t) * v_rb;
+        const bool is_needle = (t == needle_tok);
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kr + b * 34U;
+          uint8_t* vp = vr + b * 18U;
+          const uint16_t ds_k = test_f32_to_f16(is_needle ? 0.08f : 0.01f);
+          const uint16_t ds_v = test_f32_to_f16(is_needle ? 0.25f : 0.03f);
+          memcpy(kp, &ds_k, 2U);
+          memcpy(vp, &ds_v, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const uint32_t dim = b * 32U + i;
+            const int8_t qv = is_needle
+                                  ? (int8_t)((qs[(g * 7U) * dv + dim] >= 0.0f) ? 64 : -64)
+                                  : (int8_t)(((int)((st + g + t + dim) * 17U) % 15) - 7);
+            kp[2U + i] = (uint8_t)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t lo = (uint8_t)(is_needle ? ((st + i) & 15U) : 8U);
+            const uint8_t hi = (uint8_t)(is_needle ? ((st + i + 3U) & 15U) : 8U);
+            vp[2U + i] = (uint8_t)(lo | (hi << 4U));
+          }
+        }
+      }
+    }
+  }
+
+  const uint32_t mask_pass_f32 = 4U | 512U | 256U; /* K=Q8_0, split_kv, V=Q4_0 */
+  mf_compute_attention_batch_request breq;
+  memset(&breq, 0, sizeof(breq));
+  breq.base.out = ob_va;
+  breq.base.q = q_va;
+  breq.base.k = k_va;
+  breq.base.v = v_va;
+  breq.base.dv = dv;
+  breq.base.n_kv = n_kv;
+  breq.base.n_head = n_head;
+  breq.base.n_head_kv = n_head_kv;
+  breq.base.n_q = 1U;
+  breq.base.scale = scale;
+  breq.base.q_st_t = n_head * dv;
+  breq.base.q_st_h = dv;
+  breq.base.kv_st_k = 1U;
+  breq.base.kv_st_g = n_kv;
+  breq.base.out_st_h = dv;
+  breq.base.out_st_t = n_head * dv;
+  breq.base.mask_pass = mask_pass_f32;
+  breq.out_stride_s = o_s_bytes;
+  breq.q_stride_s = q_s_bytes;
+  breq.k_stride_s = k_s_bytes;
+  breq.v_stride_s = v_s_bytes;
+  breq.n_streams = n_streams;
+
+  mf_vk_sparse_attn_stats_t st0, st1;
+  mf_vk_direct_sparse_attn_stats(&st0);
+  mf_compute_context ctx = mf_vk_direct_context();
+  mf_vk_queue_set_graph_async(true);
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &breq, sizeof(breq), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+  mf_vk_direct_sparse_attn_stats(&st1);
+  assert(st1.dispatches - st0.dispatches == n_streams);
+
+  /* Batched fused F16 output mode (mask_pass bit 1). */
+  mf_compute_attention_batch_request breq_f16 = breq;
+  breq_f16.base.out = of16_va;
+  breq_f16.base.mask_pass = mask_pass_f32 | 2U;
+  breq_f16.out_stride_s = of16_s_bytes;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &breq_f16, sizeof(breq_f16), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  /* Serial single-stream reference calls. */
+  for (uint32_t st = 0U; st < n_streams; ++st) {
+    mf_compute_attention_request sreq = breq.base;
+    sreq.out = os_va + (uint64_t)st * o_s_bytes;
+    sreq.q = q_va + (uint64_t)st * q_s_bytes;
+    sreq.k = k_va + (uint64_t)st * k_s_bytes;
+    sreq.v = v_va + (uint64_t)st * v_s_bytes;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &sreq, sizeof(sreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+  }
+  assert(mf_vk_queue_flush());
+  mf_vk_queue_set_graph_async(false);
+
+  const float* ob = (const float*)ob_host;
+  const float* os = (const float*)os_host;
+  const uint16_t* of16 = (const uint16_t*)of16_host;
+  const size_t total_elems = (size_t)n_streams * n_head * dv;
+  double worst_f32 = 0.0, worst_f16 = 0.0;
+  for (size_t i = 0; i < total_elems; ++i) {
+    const double e32 = fabs((double)ob[i] - (double)os[i]);
+    if (e32 > worst_f32) worst_f32 = e32;
+    const double e16 = fabs((double)test_f16_to_f32(of16[i]) - (double)os[i]);
+    if (e16 > worst_f16) worst_f16 = e16;
+  }
+  printf("GPU-Sparse 4-Stream Parallel Batch K=Q8_0/V=Q4_0 Parity: f32_err=%.3e f16_err=%.3e (PASS)\n",
+         worst_f32, worst_f16);
+  fflush(stdout);
+  assert(worst_f32 == 0.0);
+  assert(worst_f16 < 2e-3);
+
+  (void)mf_vk_direct_free(of16_host, of16_s_bytes * n_streams);
+  (void)mf_vk_direct_free(os_host, o_s_bytes * n_streams);
+  (void)mf_vk_direct_free(ob_host, o_s_bytes * n_streams);
+  (void)mf_vk_direct_free(v_host, v_s_bytes * n_streams);
+  (void)mf_vk_direct_free(k_host, k_s_bytes * n_streams);
+  (void)mf_vk_direct_free(q_host, q_s_bytes * n_streams);
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -961,6 +1112,7 @@ int main(void) {
   run_gpu_yarn_rope_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
+  run_gpu_multistream_sparse_batch_parity_test();
   run_gpu_quant_nvme_paged_slab_parity_test(&cfg);
   run_p3_live_sparse_kv_gpu_test(&cfg);
   run_p4_live_moe_nvme_gemm_test(&cfg);
