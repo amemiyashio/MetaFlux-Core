@@ -77,6 +77,7 @@ KERNEL_SPECS = [
     ("ggml_pad_f32_2d", "ggml_pad_f32_2d.comp", "main", MODE_BDA_PUSH_CONST, 0, 56, 0),
     ("ggml_gemm_f32_small", "ggml_gemm_f32_small.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("ggml_gemm_f32_small_t32", "ggml_gemm_f32_small_t32.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
+    ("ggml_gemm_f16_wmma", "ggml_gemm_f16_wmma.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("ggml_gemm_f32_small_kv", "ggml_gemm_f32_small_kv.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
     ("ggml_rope_gemm_f32_small", "ggml_rope_gemm_f32_small.comp", "main", MODE_BDA_PUSH_CONST, 32, 80, 0),
     ("ggml_rope_gemm_f16_wmma", "ggml_rope_gemm_f16_wmma.comp", "main", MODE_BDA_PUSH_CONST, 32, 80, 0),

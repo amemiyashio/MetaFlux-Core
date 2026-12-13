@@ -41,22 +41,23 @@ layout(push_constant, std430) uniform Push {
 
 const uint SA_STRIDE = 33u; // 32 uvec2 (128 FP16) + 1 uvec2 pad
 const uint SB_STRIDE = 5u;  // 4 uvec2 (16 FP16) + 1 uvec2 pad
-shared uvec2 smemA[32u * SA_STRIDE]; // 8,448 B
-shared uvec2 smemB[128u * SB_STRIDE]; // 5,120 B
-shared float smemOut[2u * 256u];      // 2,048 B (total 15,616 B <= 16 KiB -> 4 WGs/CU!)
+shared uvec2 smemA[32u * SA_STRIDE]; // 8,448 B (also backs edge store!)
+shared uvec2 smemB[128u * SB_STRIDE]; // 5,120 B (total 13,568 B = 13.25 KiB -> 4-5 WGs/CU!)
 
 void store_edge(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                 F32Out C, uint slot, uint lane, uint gr_base, uint gc_base) {
-  const uint base = slot * 256u;
-  coopMatStore(mat, smemOut, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  const uint base = slot * 128u;
+  coopMatStore(mat, smemA, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 256u; idx += 32u) {
-    const uint r = idx >> 4u;
-    const uint c = idx & 15u;
+  for (uint idx = lane; idx < 128u; idx += 32u) {
+    const uint r = idx >> 3u;
+    const uint c2 = (idx & 7u) << 1u;
     const uint gr = gr_base + r;
-    const uint gc = gc_base + c;
-    if (gr < pc.M && gc < 128u) {
-      C.data[gr * 128u + gc] = smemOut[base + idx];
+    if (gr < pc.M) {
+      const uvec2 v = smemA[base + idx];
+      const uint gc = gc_base + c2;
+      if (gc + 0u < 128u) C.data[gr * 128u + gc + 0u] = uintBitsToFloat(v.x);
+      if (gc + 1u < 128u) C.data[gr * 128u + gc + 1u] = uintBitsToFloat(v.y);
     }
   }
   subgroupBarrier();
@@ -178,6 +179,7 @@ void main() {
     coopMatStore(acc2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(acc3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
   } else {
+    barrier();
     if (sg_id < 2u) {
       store_edge(acc0, C, sg_id, lane, gr, sg_col + 0u);
       store_edge(acc1, C, sg_id, lane, gr, sg_col + 16u);

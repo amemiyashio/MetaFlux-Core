@@ -1206,6 +1206,24 @@ static void run_gpu_small_f32_tiled64_parity_test(void) {
            m, n, k, worst, worst16);
     assert(worst < 1e-5);
     assert(worst16 == 0.0);
+    if (m >= 64U && ((n == 64U && k == 64U) || (n == 128U && k == 128U))) {
+      req.c = c16_va;
+      req.pad = 2U | 8U; /* out_f16 + allow_wmma_f16 */
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      double worst_w = 0.0, max_ref = 0.0;
+      for (uint32_t i = 0U; i < m * n; ++i) {
+        const double rv = fabs((double)c[i]);
+        const double ew = fabs((double)small_gemm_f16_to_f32(c16[i]) - (double)c[i]);
+        if (rv > max_ref) max_ref = rv;
+        if (ew > worst_w) worst_w = ew;
+      }
+      const double rel_w = worst_w / (max_ref > 1e-6 ? max_ref : 1.0);
+      printf("Small F16 WMMA Parity (m=%u n=%u k=%u): worst_err=%.3e rel=%.3e (PASS)\n",
+             m, n, k, worst_w, rel_w);
+      assert(rel_w < 2e-3);
+    }
     (void)mf_vk_direct_free(c16_host, c16_bytes);
     (void)mf_vk_direct_free(c_host, c_bytes);
     (void)mf_vk_direct_free(b_host, b_bytes);

@@ -1133,7 +1133,7 @@ static bool mf_small_f32_matmul_dispatch_ex(struct ggml_tensor * node, uint64_t 
     req.m = (uint32_t)a->ne[1];
     req.n = (uint32_t)b->ne[1];
     req.k = (uint32_t)b->ne[0];
-    req.pad = (no_barrier ? 1U : 0U) | (dst_f16_va != 0ULL ? 2U : 0U);
+    req.pad = (no_barrier ? 1U : 0U) | (dst_f16_va != 0ULL ? (2U | 8U) : 0U);
     if (!mf_tensor_address(a, &req.a) || !mf_tensor_address(b, &req.b)) {
         return false;
     }

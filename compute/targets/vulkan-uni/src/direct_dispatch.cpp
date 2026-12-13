@@ -105,6 +105,8 @@ enum ShaderId : std::uint32_t {
   SH_PAD_F32_2D,
   SH_GEMM_F32_SMALL,
   SH_GEMM_F32_SMALL_T32,
+  SH_GEMM_F16_WMMA_64,
+  SH_GEMM_F16_WMMA_128,
   SH_GEMM_F32_SMALL_KV,
   SH_ROPE_GEMM_F32_SMALL_32,
   SH_ROPE_GEMM_F32_SMALL_128,
@@ -258,6 +260,10 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_pad_f32_2d", 56U),
     make_shader_spec("ggml_gemm_f32_small", 40U),
     make_shader_spec("ggml_gemm_f32_small_t32", 40U),
+    make_spec_shader("ggml_gemm_f16_wmma_64", "ggml_gemm_f16_wmma", 40U, 1U,
+                     {{{0U, 64U}, {}, {}, {}}}),
+    make_spec_shader("ggml_gemm_f16_wmma_128", "ggml_gemm_f16_wmma", 40U, 1U,
+                     {{{0U, 128U}, {}, {}, {}}}),
     make_shader_spec("ggml_gemm_f32_small_kv", 64U),
     make_spec_shader("ggml_rope_gemm_f32_small_32", "ggml_rope_gemm_f32_small", 80U, 2U,
                      {{{0U, 1U}, {1U, 4U}, {}, {}}}),
@@ -4037,8 +4043,15 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
   }
   const bool no_barrier = (r->pad & 1U) != 0U;
   const bool out_f16 = (r->pad & 2U) != 0U;
+  const bool allow_wmma = (r->pad & 8U) != 0U;
   const bool ab_aligned16 = (((r->a | r->b) & 15ULL) == 0ULL);
   const bool c_aligned_tiled = out_f16 ? ((r->c & 7ULL) == 0ULL) : ((r->c & 15ULL) == 0ULL);
+  if (out_f16 && allow_wmma && state().coopmat_fp16 && ab_aligned16 && c_aligned_tiled &&
+      r->m >= 64U && ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))) {
+    PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, 2U};
+    const ShaderId wsh = (r->n == 64U) ? SH_GEMM_F16_WMMA_64 : SH_GEMM_F16_WMMA_128;
+    return submit_shader(wsh, &pc, sizeof(pc), 1U, div_ceil(r->m, 32U), 1U, no_barrier, true);
+  }
   const bool can_tile = ((r->k & 15U) == 0U) && ((r->n & 3U) == 0U) && ab_aligned16 && c_aligned_tiled;
   const bool use_tiled64 = (r->m >= 512U) && can_tile;
   const bool use_tiled32 = !use_tiled64 && (r->m >= 32U) && can_tile;
