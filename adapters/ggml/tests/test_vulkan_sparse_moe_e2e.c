@@ -1090,6 +1090,57 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */
 }
 
+static void run_gpu_small_f32_tiled64_parity_test(void) {
+  const uint32_t shapes[2][3] = {{130U, 128U, 128U}, {70U, 64U, 64U}};
+  mf_compute_context ctx = mf_vk_direct_context();
+  for (uint32_t s = 0U; s < 2U; ++s) {
+    const uint32_t m = shapes[s][0], n = shapes[s][1], k = shapes[s][2];
+    const size_t a_bytes = (size_t)m * k * sizeof(float);
+    const size_t b_bytes = (size_t)n * k * sizeof(float);
+    const size_t c_bytes = (size_t)m * n * sizeof(float);
+    void *a_host = NULL, *b_host = NULL, *c_host = NULL;
+    uint64_t a_va = 0, b_va = 0, c_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(a_bytes, &a_host, &a_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(b_bytes, &b_host, &b_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(c_bytes, &c_host, &c_va) == 0);
+    float* a = (float*)a_host;
+    float* b = (float*)b_host;
+    for (uint32_t i = 0U; i < m * k; ++i) a[i] = sinf(0.037f * (float)(i + 1U)) * 0.5f;
+    for (uint32_t i = 0U; i < n * k; ++i) b[i] = cosf(0.053f * (float)(i + 3U)) * 0.5f;
+
+    mf_compute_dense_f32_matmul_request req;
+    memset(&req, 0, sizeof(req));
+    req.c = c_va;
+    req.a = a_va;
+    req.b = b_va;
+    req.m = m;
+    req.n = n;
+    req.k = k;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    const float* c = (const float*)c_host;
+    double worst = 0.0;
+    for (uint32_t r = 0U; r < m; ++r) {
+      for (uint32_t col = 0U; col < n; ++col) {
+        double acc = 0.0;
+        for (uint32_t kk = 0U; kk < k; ++kk) {
+          acc += (double)a[(size_t)r * k + kk] * (double)b[(size_t)col * k + kk];
+        }
+        const double err = fabs((double)c[(size_t)r * n + col] - acc);
+        if (err > worst) worst = err;
+      }
+    }
+    printf("Small F32 64x64 Tiled GEMM Parity (m=%u n=%u k=%u): worst_err=%.3e (PASS)\n",
+           m, n, k, worst);
+    assert(worst < 1e-5);
+    (void)mf_vk_direct_free(c_host, c_bytes);
+    (void)mf_vk_direct_free(b_host, b_bytes);
+    (void)mf_vk_direct_free(a_host, a_bytes);
+  }
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -1122,6 +1173,7 @@ int main(void) {
   rmdir(dir);
 
   run_gpu_yarn_rope_parity_test();
+  run_gpu_small_f32_tiled64_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
   run_gpu_multistream_sparse_batch_parity_test();

@@ -3807,7 +3807,13 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
       (r->k & 3U) != 0U || r->n > 256U) {
     return false;
   }
-  PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, 0U};
+  const bool use_tiled64 = (r->m >= 64U) && ((r->k & 15U) == 0U) && ((r->n & 3U) == 0U) &&
+                           (((r->a | r->b | r->c) & 15ULL) == 0ULL);
+  PcGemmF32Small pc{r->c, r->a, r->b, r->m, r->n, r->k, use_tiled64 ? 1U : 0U};
+  if (use_tiled64) {
+    return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 64U),
+                         div_ceil(r->m, 64U), 1U);
+  }
   return submit_shader(SH_GEMM_F32_SMALL, &pc, sizeof(pc), div_ceil(r->n, 32U), div_ceil(r->m, 4U),
                        1U);
 }

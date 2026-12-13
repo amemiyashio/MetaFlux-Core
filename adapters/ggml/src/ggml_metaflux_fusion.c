@@ -380,7 +380,7 @@ bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int ne
     const uint32_t total = mf_use_table_count(uses, out_tensor);
     if (total < 1U || total > 4U) return false;
     uint32_t matched = 0U;
-    const int scan_end = (next_index + 12 < n_nodes) ? (next_index + 12) : n_nodes;
+    const int scan_end = (next_index + 24 < n_nodes) ? (next_index + 24) : n_nodes;
     for (int j = next_index; j < scan_end; ++j) {
         const struct ggml_tensor * later = ggml_graph_node((struct ggml_cgraph *) cgraph, j);
         if (later == NULL || ggml_is_empty(later)) continue;
@@ -394,7 +394,11 @@ bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int ne
                 }
                 ++matched;
                 if (matched == total) return true;
-            } else {
+            } else if (later->src[0] == out_tensor ||
+                       (mf_mul_mat_supported(later) && !mf_affine_weight_selected(later->src[0]))) {
+                /* Another W4 matmul would overwrite the shared F16 activation scratch before
+                 * all consumers of out_tensor finish; unrelated dense F32 matmuls (e.g. KV
+                 * Hadamard rotations between Q/K/V) do not touch the W4 F16 scratch. */
                 return false;
             }
         } else {

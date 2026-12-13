@@ -6,14 +6,22 @@
 #extension GL_EXT_buffer_reference2 : require
 
 // Small dense F32 x F32 matmul C[M, N] = A[M, K] * B^T[N, K] (K <= 256, K % 4 == 0, N <= 256).
-// 1 WG (256 threads) = up to 4 output rows x 32 output cols (8 K-lanes/col, subgroup shuffle reduce).
+//   pad == 1 (M >= 64, K % 16 == 0, N % 4 == 0, 16B-aligned): 64x64 BK=16 vec4 LDS-tiled GEMM
+//            (256 threads = 16x16 x 4x4 micro-tile, 8.3 KiB bank-conflict-free LDS, vec4 stores).
+//   pad == 0 (small M < 64 or unaligned): 4x32 subgroup-shuffle GEMV/GEMM.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
   float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -23,13 +31,80 @@ layout(push_constant, std430) uniform Push {
   uint M;
   uint N;
   uint K;
-  uint pad;
+  uint pad; // 1 = 64x64 BK=16 vec4 tiled mode
 } pc;
 
-shared float lds_a[4][256];
+const uint LDS_STRIDE = 65u;
+shared float lds_a[16u * LDS_STRIDE]; // 4,160 B (also backs 4x256 small-M buffer)
+shared float lds_b[16u * LDS_STRIDE]; // 4,160 B
 
 void main() {
   const uint lid = gl_LocalInvocationID.x;
+  if (pc.pad != 0u) {
+    const uint row_base = gl_WorkGroupID.y * 64u;
+    const uint col_base = gl_WorkGroupID.x * 64u;
+    if (row_base >= pc.M || col_base >= pc.N) {
+      return;
+    }
+    const uint load_r = lid >> 2u;   // 0..63
+    const uint load_k4 = lid & 3u;   // 0..3 -> 4 floats
+    const uint k4_stride = pc.K >> 2u;
+    const uint ty = lid >> 4u;       // 0..15 -> 4 rows
+    const uint tx = lid & 15u;       // 0..15 -> 4 cols
+    const uint ar = ty * 4u;
+    const uint bc = tx * 4u;
+    Vec4In A4 = Vec4In(pc.a_addr);
+    Vec4In B4 = Vec4In(pc.b_addr);
+
+    vec4 c0 = vec4(0.0);
+    vec4 c1 = vec4(0.0);
+    vec4 c2 = vec4(0.0);
+    vec4 c3 = vec4(0.0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+      const uint k4_off = (k0 >> 2u) + load_k4;
+      const vec4 va = (row_base + load_r < pc.M)
+                          ? A4.data[(row_base + load_r) * k4_stride + k4_off]
+                          : vec4(0.0);
+      const vec4 vb = (col_base + load_r < pc.N)
+                          ? B4.data[(col_base + load_r) * k4_stride + k4_off]
+                          : vec4(0.0);
+      const uint lk = load_k4 * 4u;
+      lds_a[(lk + 0u) * LDS_STRIDE + load_r] = va.x;
+      lds_a[(lk + 1u) * LDS_STRIDE + load_r] = va.y;
+      lds_a[(lk + 2u) * LDS_STRIDE + load_r] = va.z;
+      lds_a[(lk + 3u) * LDS_STRIDE + load_r] = va.w;
+      lds_b[(lk + 0u) * LDS_STRIDE + load_r] = vb.x;
+      lds_b[(lk + 1u) * LDS_STRIDE + load_r] = vb.y;
+      lds_b[(lk + 2u) * LDS_STRIDE + load_r] = vb.z;
+      lds_b[(lk + 3u) * LDS_STRIDE + load_r] = vb.w;
+      barrier();
+
+      for (uint kk = 0u; kk < 16u; ++kk) {
+        const uint base_k = kk * LDS_STRIDE;
+        const vec4 bv = vec4(lds_b[base_k + bc + 0u], lds_b[base_k + bc + 1u],
+                             lds_b[base_k + bc + 2u], lds_b[base_k + bc + 3u]);
+        c0 = fma(vec4(lds_a[base_k + ar + 0u]), bv, c0);
+        c1 = fma(vec4(lds_a[base_k + ar + 1u]), bv, c1);
+        c2 = fma(vec4(lds_a[base_k + ar + 2u]), bv, c2);
+        c3 = fma(vec4(lds_a[base_k + ar + 3u]), bv, c3);
+      }
+      barrier();
+    }
+
+    const uint gc = col_base + bc;
+    if (gc < pc.N) {
+      const uint n4_stride = pc.N >> 2u;
+      const uint gc4 = gc >> 2u;
+      Vec4Out C4 = Vec4Out(pc.c_addr);
+      if (row_base + ar + 0u < pc.M) C4.data[(row_base + ar + 0u) * n4_stride + gc4] = c0;
+      if (row_base + ar + 1u < pc.M) C4.data[(row_base + ar + 1u) * n4_stride + gc4] = c1;
+      if (row_base + ar + 2u < pc.M) C4.data[(row_base + ar + 2u) * n4_stride + gc4] = c2;
+      if (row_base + ar + 3u < pc.M) C4.data[(row_base + ar + 3u) * n4_stride + gc4] = c3;
+    }
+    return;
+  }
+
   const uint row0 = gl_WorkGroupID.y * 4u;
   const uint col_base = gl_WorkGroupID.x * 32u;
   if (row0 >= pc.M || col_base >= pc.N) {
@@ -38,7 +113,7 @@ void main() {
   F32In A = F32In(pc.a_addr);
   if (lid < pc.K) {
     for (uint r = 0u; r < 4u; ++r) {
-      lds_a[r][lid] = (row0 + r < pc.M) ? A.data[(row0 + r) * pc.K + lid] : 0.0;
+      lds_a[r * 256u + lid] = (row0 + r < pc.M) ? A.data[(row0 + r) * pc.K + lid] : 0.0;
     }
   }
   barrier();
@@ -51,10 +126,10 @@ void main() {
     for (uint kk = kl * 4u; kk < pc.K; kk += 32u) {
       for (uint e = 0u; e < 4u; ++e) {
         const float bv = B.data[kk + e];
-        acc0 = fma(lds_a[0][kk + e], bv, acc0);
-        acc1 = fma(lds_a[1][kk + e], bv, acc1);
-        acc2 = fma(lds_a[2][kk + e], bv, acc2);
-        acc3 = fma(lds_a[3][kk + e], bv, acc3);
+        acc0 = fma(lds_a[0u * 256u + kk + e], bv, acc0);
+        acc1 = fma(lds_a[1u * 256u + kk + e], bv, acc1);
+        acc2 = fma(lds_a[2u * 256u + kk + e], bv, acc2);
+        acc3 = fma(lds_a[3u * 256u + kk + e], bv, acc3);
       }
     }
   }

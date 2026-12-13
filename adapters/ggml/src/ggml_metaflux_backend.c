@@ -1186,9 +1186,12 @@ vk_dispatch_retry:
                         continue;
                     }
                 }
-                const uint64_t cast_version = cast_enabled ? input_version(&activation, node->src[1]) : 0;
-                dispatched = mf_mul_mat_dispatch_versioned(node, cast_version) ||
-                             mf_ops_dispatch_versioned(node, 0);
+                if (mf_mul_mat_supported(node)) {
+                    const uint64_t cast_version = cast_enabled ? input_version(&activation, node->src[1]) : 0;
+                    dispatched = mf_mul_mat_dispatch_versioned(node, cast_version);
+                } else {
+                    dispatched = mf_ops_dispatch_versioned(node, 0);
+                }
                 break;
             }
             case GGML_OP_MUL_MAT_ID:
