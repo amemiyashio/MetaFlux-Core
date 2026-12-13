@@ -23,6 +23,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uv
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t out_addr;
@@ -33,7 +36,7 @@ layout(push_constant, std430) uniform Push {
   uint num_splits;
   uint out_st_h;
   uint out_st_t;
-  uint flags; // bit1: out_f16, bit5: has_sinks
+  uint flags; // bit1: out_f16, bit5: has_sinks, bit11: batched_streams (out_addr = desc[gl_WorkGroupID.z])
 } pc;
 
 const float kLog2E = 1.4426950408889634;
@@ -46,12 +49,20 @@ void main() {
     return;
   }
 
+  uint64_t out_addr = pc.out_addr;
+  uint64_t scratch_addr = pc.scratch_addr;
+  if ((pc.flags & 2048u) != 0u) {
+    U64In D = U64In(pc.out_addr + uint64_t(gl_WorkGroupID.z) * 16ul);
+    out_addr = D.data[0];
+    scratch_addr = D.data[1];
+  }
+
   const uint64_t base_rec =
       (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) * uint64_t(pc.num_splits);
 
   float m_glob = -3.402823466e+38;
   for (uint s = 0u; s < pc.num_splits; ++s) {
-    const uint64_t rec_addr = pc.scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
+    const uint64_t rec_addr = scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
     const float ls = FloatIn(rec_addr).data[129u];
     if (ls > 0.0) {
       m_glob = max(m_glob, FloatIn(rec_addr).data[128u]);
@@ -62,7 +73,7 @@ void main() {
   float l_final = 0.0;
   if (m_glob > -1.0e+30) {
     for (uint s = 0u; s < pc.num_splits; ++s) {
-      const uint64_t rec_addr = pc.scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
+      const uint64_t rec_addr = scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
       const float ls = FloatIn(rec_addr).data[129u];
       if (ls > 0.0) {
         const float ms = FloatIn(rec_addr).data[128u];
@@ -91,11 +102,11 @@ void main() {
   const vec4 out_v = o_final * inv_l;
   if ((pc.flags & 2u) != 0u) {
     const uint64_t o_row =
-        pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;
+        out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;
     Uvec2Out(o_row).data[lane] = uvec2(packHalf2x16(out_v.xy), packHalf2x16(out_v.zw));
   } else {
     const uint64_t o_row =
-        pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
+        out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
     Vec4Out(o_row).data[lane] = out_v;
   }
 }

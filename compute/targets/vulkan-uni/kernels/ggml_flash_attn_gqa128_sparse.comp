@@ -25,6 +25,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ve
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
+  uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatOut {
   float data[];
 };
@@ -45,6 +48,9 @@ layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8I
 };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8In {
   int8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
@@ -219,9 +225,26 @@ void main() {
   const uint wave = gl_SubgroupID;          // 0..7
   const uint lane = gl_SubgroupInvocationID; // 0..31
 
+  const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool out_f16 = (pc.mask_pass & 2u) != 0u;
+  const bool is_causal = (pc.mask_pass & 16u) != 0u;
+  const bool is_paged_slab = (pc.mask_pass & 64u) != 0u;
+  const bool split_kv = (pc.mask_pass & 512u) != 0u;
+  const bool direct_out = (pc.mask_pass & 1024u) != 0u;
+  const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
+  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
+  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
+  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
+  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
+  const bool k_quant = k_q8 || k_q4;
+  const bool v_quant = v_q8 || v_q4;
+  const uint num_sel_pages = pc.mask_pass >> 16u;
+
   const uint token = gl_WorkGroupID.y;
-  const uint split_id = gl_WorkGroupID.z;
-  const uint num_splits = gl_NumWorkGroups.z;
+  const uint num_splits = batched_streams ? (direct_out ? 1u : max(1u, uint(pc.q_addr)))
+                                          : gl_NumWorkGroups.z;
+  const uint st = batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u;
+  const uint split_id = batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z;
   if (token >= pc.n_q || split_id >= num_splits) {
     return;
   }
@@ -236,29 +259,37 @@ void main() {
   const bool active_wave = (head_in_group < group);
   const uint head = kv_head * group + head_in_group;
 
+  uint64_t out_addr = pc.out_addr;
+  uint64_t q_addr = pc.q_addr;
+  uint64_t k_addr = pc.k_addr;
+  uint64_t v_addr = pc.v_addr;
+  uint64_t mask_addr = pc.mask_addr;
+  uint64_t ranges_addr = pc.ranges_addr;
+  uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t selected_pages_addr = pc.selected_pages_addr;
+  if (batched_streams) {
+    U64In D = U64In(pc.out_addr + uint64_t(st) * 64ul);
+    out_addr = D.data[0];
+    q_addr = D.data[1];
+    k_addr = D.data[2];
+    v_addr = D.data[3];
+    mask_addr = D.data[4];
+    ranges_addr = D.data[5];
+    step_params_addr = D.data[6];
+    selected_pages_addr = D.data[7];
+  }
+
   vec4 qv = vec4(0.0);
   if (active_wave) {
-    const uint64_t q_row = pc.q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
-                                        uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
+    const uint64_t q_row = q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
+                                     uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
     qv = Vec4In(q_row).data[lane];
   }
 
-  const bool has_mask = (pc.mask_pass & 1u) != 0u;
-  const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool is_paged_slab = (pc.mask_pass & 64u) != 0u;
-  const bool split_kv = (pc.mask_pass & 512u) != 0u;
-  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
-  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
-  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
-  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
-  const bool k_quant = k_q8 || k_q4;
-  const bool v_quant = v_q8 || v_q4;
-  const uint num_sel_pages = pc.mask_pass >> 16u;
-
   uint eff_n_kv = pc.n_kv;
   uint eff_mask_st_t = pc.mask_st_t;
-  if (pc.step_params_addr != 0ul) {
-    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+  if (step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
   }
@@ -271,19 +302,19 @@ void main() {
                                    : (k_quant ? 1ul : 2ul);
   const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
                                    : (v_quant ? 1ul : 2ul);
-  const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
-  const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_head_addr = k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_addr = v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
   const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
   const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
   const uint64_t paged_slot_bytes =
       (is_paged_slab && split_kv && pc.out_st_t != 0u)
           ? uint64_t(pc.out_st_t)
           : (uint64_t(pc.n_head_kv) * uint64_t(pc.kv_st_g) * 4ul);
-  const uint64_t mask_row_addr = pc.mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
+  const uint64_t mask_row_addr = mask_addr + uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint t_end = (eff_n_kv + 15u) >> 4u;
-  if (has_mask && pc.ranges_addr != 0ul) {
-    const uvec2 rng = Uvec2In(pc.ranges_addr).data[token];
+  if (has_mask && ranges_addr != 0ul) {
+    const uvec2 rng = Uvec2In(ranges_addr).data[token];
     t_end = min(t_end, rng.y);
   }
 
@@ -306,7 +337,7 @@ void main() {
   float rem_mv = -3.402823466e+38;
 
   if (wave == 0u) {
-    collect_batch16_sparse(0u, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
+    collect_batch16_sparse(0u, selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
                            has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
   }
   barrier();
@@ -333,7 +364,7 @@ void main() {
       smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
     }
     if (wave == 0u) {
-      collect_batch16_sparse(1u, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
+      collect_batch16_sparse(1u, selected_pages_addr, my_p_end, mask_row_addr, t_end, eff_n_kv,
                              has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits, rem_mv);
     }
     barrier();
@@ -436,7 +467,7 @@ void main() {
         smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
       }
       if (wave == 0u) {
-        collect_batch16_sparse(write_slot, pc.selected_pages_addr, my_p_end, mask_row_addr, t_end,
+        collect_batch16_sparse(write_slot, selected_pages_addr, my_p_end, mask_row_addr, t_end,
                                eff_n_kv, has_mask, lane, p_idx, sub_tile, cur_tile_id, rem_bits,
                                rem_mv);
       }
@@ -448,13 +479,27 @@ void main() {
   }
 
   if (active_wave) {
-    const uint64_t rec_idx = (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) *
-                                 uint64_t(num_splits) + uint64_t(split_id);
-    const uint64_t rec_addr = pc.out_addr + rec_idx * (132ul * 4ul);
-    Vec4Out(rec_addr).data[lane] = acc;
-    if (lane == 0u) {
-      FloatOut(rec_addr).data[128u] = m_val;
-      FloatOut(rec_addr).data[129u] = l_val;
+    if (direct_out) {
+      const float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+      const vec4 out_v = acc * inv_l;
+      if (out_f16) {
+        const uint64_t dst_row = out_addr +
+            (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;
+        Uvec2Out(dst_row).data[lane] = uvec2(packHalf2x16(out_v.xy), packHalf2x16(out_v.zw));
+      } else {
+        const uint64_t dst_row = out_addr +
+            (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
+        Vec4Out(dst_row).data[lane] = out_v;
+      }
+    } else {
+      const uint64_t rec_idx = (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head)) *
+                                   uint64_t(num_splits) + uint64_t(split_id);
+      const uint64_t rec_addr = out_addr + rec_idx * (132ul * 4ul);
+      Vec4Out(rec_addr).data[lane] = acc;
+      if (lane == 0u) {
+        FloatOut(rec_addr).data[128u] = m_val;
+        FloatOut(rec_addr).data[129u] = l_val;
+      }
     }
   }
 }

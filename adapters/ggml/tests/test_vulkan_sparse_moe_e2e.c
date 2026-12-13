@@ -927,11 +927,9 @@ static void run_gpu_quant_nvme_paged_slab_parity_test(
   rmdir(dir);
 }
 
-static void run_gpu_multistream_sparse_batch_parity_test(void) {
-  /* Verify mf_compute_attention_batch_request (n_streams=4, K=Q8_0/V=Q4_0, n_kv=2048):
-   * 1. Batched 4-stream GPU-Sparse F32 output matches 4 serial single-stream calls bit-for-bit.
-   * 2. Batched 4-stream GPU-Sparse fused F16 output matches F32 reference within FP16 tolerance. */
-  const uint32_t n_streams = 4U;
+static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uint32_t n_q) {
+  /* Verify single-dispatch multi-stream GPU-Sparse batching (Split-KV + Combine on n_q=1,
+   * Direct-Out F32/F16 when total_base_wgs >= 48 on n_q > 1, K=Q8_0/V=Q4_0, n_kv=2048). */
   const uint32_t n_head = 28U;
   const uint32_t n_head_kv = 4U;
   const uint32_t dv = 128U;
@@ -940,9 +938,9 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   const uint32_t v_rb = 72U;
   const float scale = 1.0f / sqrtf((float)dv);
 
-  const size_t q_s_bytes = (size_t)n_head * dv * sizeof(float);
-  const size_t o_s_bytes = (size_t)n_head * dv * sizeof(float);
-  const size_t of16_s_bytes = (size_t)n_head * dv * sizeof(uint16_t);
+  const size_t q_s_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t o_s_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t of16_s_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
   const size_t k_s_bytes = (size_t)n_head_kv * n_kv * k_rb;
   const size_t v_s_bytes = (size_t)n_head_kv * n_kv * v_rb;
 
@@ -960,9 +958,12 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
     float* qs = (float*)((uint8_t*)q_host + (size_t)st * q_s_bytes);
     uint8_t* ks = (uint8_t*)k_host + (size_t)st * k_s_bytes;
     uint8_t* vs = (uint8_t*)v_host + (size_t)st * v_s_bytes;
-    for (uint32_t h = 0U; h < n_head; ++h) {
-      for (uint32_t d = 0U; d < dv; ++d) {
-        qs[h * dv + d] = sinf(0.13f * (float)(st * 31U + h * 7U + d + 1U)) * 0.4f;
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          qs[(tq * n_head + h) * dv + d] =
+              sinf(0.13f * (float)(st * 31U + tq * 11U + h * 7U + d + 1U)) * 0.4f;
+        }
       }
     }
     const uint32_t needle_tok = (5U + st * 4U) * 64U + 17U;
@@ -1006,7 +1007,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   breq.base.n_kv = n_kv;
   breq.base.n_head = n_head;
   breq.base.n_head_kv = n_head_kv;
-  breq.base.n_q = 1U;
+  breq.base.n_q = n_q;
   breq.base.scale = scale;
   breq.base.q_st_t = n_head * dv;
   breq.base.q_st_h = dv;
@@ -1056,7 +1057,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   const float* ob = (const float*)ob_host;
   const float* os = (const float*)os_host;
   const uint16_t* of16 = (const uint16_t*)of16_host;
-  const size_t total_elems = (size_t)n_streams * n_head * dv;
+  const size_t total_elems = (size_t)n_streams * n_q * n_head * dv;
   double worst_f32 = 0.0, worst_f16 = 0.0;
   for (size_t i = 0; i < total_elems; ++i) {
     const double e32 = fabs((double)ob[i] - (double)os[i]);
@@ -1064,8 +1065,9 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
     const double e16 = fabs((double)test_f16_to_f32(of16[i]) - (double)os[i]);
     if (e16 > worst_f16) worst_f16 = e16;
   }
-  printf("GPU-Sparse 4-Stream Parallel Batch K=Q8_0/V=Q4_0 Parity: f32_err=%.3e f16_err=%.3e (PASS)\n",
-         worst_f32, worst_f16);
+  const bool is_direct = (n_q > 1U && n_streams * n_head_kv * n_q >= 48U);
+  printf("GPU-Sparse %u-Stream n_q=%u Parallel Batch K=Q8_0/V=Q4_0 Parity (%s): f32_err=%.3e f16_err=%.3e (PASS)\n",
+         n_streams, n_q, is_direct ? "direct-out" : "split-kv", worst_f32, worst_f16);
   fflush(stdout);
   assert(worst_f32 < 1e-5);
   assert(worst_f16 < 2e-3);
@@ -1076,6 +1078,12 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   (void)mf_vk_direct_free(v_host, v_s_bytes * n_streams);
   (void)mf_vk_direct_free(k_host, k_s_bytes * n_streams);
   (void)mf_vk_direct_free(q_host, q_s_bytes * n_streams);
+}
+
+static void run_gpu_multistream_sparse_batch_parity_test(void) {
+  run_gpu_multistream_sparse_batch_parity_case(4U, 1U); /* Single-dispatch 4-stream Split-KV + Combine */
+  run_gpu_multistream_sparse_batch_parity_case(8U, 1U); /* Single-dispatch 8-stream Split-KV + Combine */
+  run_gpu_multistream_sparse_batch_parity_case(8U, 2U); /* Single-dispatch 8-stream Direct-Out F32/F16 */
 }
 
 int main(void) {

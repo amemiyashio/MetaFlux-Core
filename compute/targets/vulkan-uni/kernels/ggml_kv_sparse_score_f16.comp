@@ -37,6 +37,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
   uvec2 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -59,7 +62,7 @@ layout(push_constant, std430) uniform Push {
   uint max_pages;
   uint sink_pages;
   uint recent_pages;
-  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit11: qproj_only, bit12: q_is_preproj
+  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit11: qproj_only, bit12: q_is_preproj, bit13: batched_streams
   uint n_q;
   uint q_st_t;
 } pc;
@@ -72,6 +75,25 @@ void main() {
   const uint tid = gl_LocalInvocationID.x;
   if (p >= pc.max_pages) {
     return;
+  }
+
+  const bool batched_streams = (pc.flags & 8192u) != 0u;
+  uint64_t q_addr = pc.q_addr;
+  uint64_t k_addr = pc.k_addr;
+  uint64_t ranges_addr = pc.ranges_addr;
+  uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t landmarks_addr = pc.landmarks_addr;
+  uint64_t meta_fp_addr = pc.meta_fp_addr;
+  uint64_t scores_addr = pc.scores_addr;
+  if (batched_streams) {
+    U64In D = U64In(pc.q_addr + uint64_t(gl_WorkGroupID.y) * 64ul);
+    q_addr = D.data[0];
+    k_addr = D.data[1];
+    ranges_addr = D.data[2];
+    step_params_addr = D.data[3];
+    landmarks_addr = D.data[4];
+    meta_fp_addr = D.data[5];
+    scores_addr = D.data[6];
   }
 
   const uint heads_used = min(pc.n_head_kv, 128u);
@@ -87,7 +109,7 @@ void main() {
     float q_avg = 0.0;
     if (active_dim) {
       const uint group = pc.n_head / pc.n_head_kv;
-      const uint64_t q_tok_base = pc.q_addr + uint64_t(p) * uint64_t(pc.q_st_t) * 4ul;
+      const uint64_t q_tok_base = q_addr + uint64_t(p) * uint64_t(pc.q_st_t) * 4ul;
       float q_sum = 0.0;
       for (uint r = 0u; r < group; ++r) {
         const uint h = g * group + r;
@@ -105,24 +127,24 @@ void main() {
       q2_tot += s_sg_sums[sg];
     }
     const float inv_norm = inversesqrt(max(q2_tot, 1.0e-12));
-    F32Out(pc.scores_addr).data[p * 128u + tid] = q_avg * inv_norm;
+    F32Out(scores_addr).data[p * 128u + tid] = q_avg * inv_norm;
     return;
   }
 
   const uint n_q = max(1u, pc.n_q);
   uint eff_n_kv = pc.n_kv;
-  if (pc.step_params_addr != 0ul) {
-    eff_n_kv = StepParamsIn(pc.step_params_addr).n_kv;
+  if (step_params_addr != 0ul) {
+    eff_n_kv = StepParamsIn(step_params_addr).n_kv;
   }
   uint valid_tokens = eff_n_kv;
-  if ((pc.flags & 1u) != 0u && pc.ranges_addr != 0ul) {
-    const uvec2 rng = Uvec2In(pc.ranges_addr).data[n_q - 1u];
+  if ((pc.flags & 1u) != 0u && ranges_addr != 0ul) {
+    const uvec2 rng = Uvec2In(ranges_addr).data[n_q - 1u];
     valid_tokens = min(eff_n_kv, rng.y * 16u);
   }
   const uint valid_pages = (valid_tokens + 63u) >> 6u;
   if (p >= valid_pages) {
     if (tid == 0u) {
-      F32Out(pc.scores_addr).data[p] = -3.402823466e+38;
+      F32Out(scores_addr).data[p] = -3.402823466e+38;
     }
     return;
   }
@@ -140,21 +162,21 @@ void main() {
   // Per-page self-fingerprint (first + middle + last token of THIS page p):
   // automatically invalidates stale landmarks on multi-tenant slot restores or
   // mid-context branch edits even when all tenants share an identical system prompt!
-  const uint64_t kp0 = pc.k_addr + uint64_t(t_base) * row_bytes;
-  const uint64_t kpm = pc.k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
-  const uint64_t kp1 = pc.k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
+  const uint64_t kp0 = k_addr + uint64_t(t_base) * row_bytes;
+  const uint64_t kpm = k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
+  const uint64_t kp1 = k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
   const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
   const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
   const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
   const uint page_fp =
       p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
   const uint expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
-  const uint cached_fp = U32Buf(pc.meta_fp_addr).data[p];
+  const uint cached_fp = U32Buf(meta_fp_addr).data[p];
 
   float lm_val = 0.0;
   if (cached_fp != expected_fp) {
     if (active_dim) {
-      const uint64_t k_head_base = pc.k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * elem_bytes;
+      const uint64_t k_head_base = k_addr + uint64_t(g) * uint64_t(pc.kv_st_g) * elem_bytes;
       float acc = 0.0;
       if (kv_q8) {
         const uint blk = c >> 5u;
@@ -214,22 +236,22 @@ void main() {
       }
       lm_val = acc / float(cur_tok_cnt);
     }
-    U16Buf(pc.landmarks_addr).data[p * 128u + tid] =
+    U16Buf(landmarks_addr).data[p * 128u + tid] =
         uint16_t(packHalf2x16(vec2(lm_val, 0.0)) & 0xFFFFu);
     barrier();
     if (tid == 0u) {
-      U32Buf(pc.meta_fp_addr).data[p] = expected_fp;
+      U32Buf(meta_fp_addr).data[p] = expected_fp;
     }
   } else {
     if (active_dim) {
-      lm_val = unpackHalf2x16(uint(U16Buf(pc.landmarks_addr).data[p * 128u + tid])).x;
+      lm_val = unpackHalf2x16(uint(U16Buf(landmarks_addr).data[p * 128u + tid])).x;
     }
   }
 
   // Always retain attention sinks and recent sliding window.
   if (p < pc.sink_pages || (p + pc.recent_pages) >= valid_pages) {
     if (tid == 0u) {
-      F32Out(pc.scores_addr).data[p] = 3.402823e+30;
+      F32Out(scores_addr).data[p] = 3.402823e+30;
     }
     return;
   }
@@ -241,7 +263,7 @@ void main() {
       float q_sum = 0.0;
       for (uint r = 0u; r < group; ++r) {
         const uint h = g * group + r;
-        q_sum += F32In(pc.q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[c];
+        q_sum += F32In(q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[c];
       }
       prod = (q_sum / float(group)) * lm_val;
     }
@@ -257,11 +279,11 @@ void main() {
       for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
         total += s_sg_sums[sg];
       }
-      F32Out(pc.scores_addr).data[p] = total;
+      F32Out(scores_addr).data[p] = total;
     }
   } else if ((pc.flags & 4096u) != 0u) {
     // Fast Pass 1b: 100% coalesced 4-token-batched dot product against L1/L2-hot unit Q_proj[n_q, 128].
-    F32In Qp = F32In(pc.q_addr);
+    F32In Qp = F32In(q_addr);
     float best_score = -3.402823466e+38;
     for (uint t0 = 0u; t0 < n_q; t0 += 4u) {
       const float d0 = (t0 + 0u < n_q) ? (Qp.data[(t0 + 0u) * 128u + tid] * lm_val) : 0.0;
@@ -286,7 +308,7 @@ void main() {
       barrier();
     }
     if (tid == 0u) {
-      F32Out(pc.scores_addr).data[p] = best_score;
+      F32Out(scores_addr).data[p] = best_score;
     }
   } else {
     const uint group = pc.n_head / pc.n_head_kv;
@@ -296,7 +318,7 @@ void main() {
       float prod = 0.0;
       float q2 = 0.0;
       if (active_dim) {
-        const uint64_t q_tok_base = pc.q_addr + uint64_t(t) * uint64_t(pc.q_st_t) * 4ul;
+        const uint64_t q_tok_base = q_addr + uint64_t(t) * uint64_t(pc.q_st_t) * 4ul;
         float q_sum = 0.0;
         for (uint r = 0u; r < group; ++r) {
           const uint h = g * group + r;
@@ -325,7 +347,7 @@ void main() {
       barrier();
     }
     if (tid == 0u) {
-      F32Out(pc.scores_addr).data[p] = best_score;
+      F32Out(scores_addr).data[p] = best_score;
     }
   }
 }

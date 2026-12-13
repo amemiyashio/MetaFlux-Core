@@ -1930,6 +1930,8 @@ struct GpuSparseState {
   static constexpr std::size_t kMaxLayers = 512U;
   static constexpr std::size_t kMaxGraphs = 32U;
   static constexpr std::uint32_t kMaxBatchStreams = 16U;
+  static constexpr std::uint32_t kDescRingSlots = 2048U;
+  static constexpr std::size_t kDescSlotBytes = kMaxBatchStreams * 8U * sizeof(std::uint64_t);
   std::uint64_t gen = 0U;
   std::array<GpuSparseLayerEntry, kMaxLayers> layers{};
   std::uint32_t num_layers = 0U;
@@ -1945,6 +1947,10 @@ struct GpuSparseState {
   std::uint64_t qproj_va = 0U;
   std::size_t qproj_bytes = 0U;
   std::size_t qproj_stride = 0U;
+  void* desc_cpu = nullptr;
+  std::uint64_t desc_va = 0U;
+  std::size_t desc_bytes = 0U;
+  std::uint32_t desc_cursor = 0U;
   std::uint32_t scratch_max_pages = 0U;
   std::uint32_t scratch_max_streams = 0U;
 
@@ -2021,6 +2027,10 @@ bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_stre
     sp.qproj_va = 0U;
     sp.qproj_bytes = 0U;
     sp.qproj_stride = 0U;
+    sp.desc_cpu = nullptr;
+    sp.desc_va = 0U;
+    sp.desc_bytes = 0U;
+    sp.desc_cursor = 0U;
     sp.scratch_max_pages = 0U;
     sp.scratch_max_streams = 0U;
     sp.graphs = {};
@@ -2077,6 +2087,26 @@ bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_stre
     sp.scratch_max_pages = alloc_pages;
     sp.scratch_max_streams = alloc_streams;
   }
+  return true;
+}
+
+bool alloc_gpu_sparse_desc_slot(std::uint64_t** out_cpu, std::uint64_t* out_va) noexcept {
+  auto& sp = g_gpu_sparse;
+  if (sp.desc_cpu == nullptr || sp.desc_va == 0U) {
+    if (g_tls_capturing) return false;
+    const std::size_t total_bytes =
+        static_cast<std::size_t>(GpuSparseState::kDescRingSlots) * GpuSparseState::kDescSlotBytes;
+    if (alloc_internal(total_bytes, true, &sp.desc_cpu, &sp.desc_va) != 0) {
+      return false;
+    }
+    sp.desc_bytes = total_bytes;
+    sp.desc_cursor = 0U;
+  }
+  const std::uint32_t slot = sp.desc_cursor;
+  sp.desc_cursor = (slot + 1U) % GpuSparseState::kDescRingSlots;
+  const std::size_t byte_off = static_cast<std::size_t>(slot) * GpuSparseState::kDescSlotBytes;
+  *out_cpu = reinterpret_cast<std::uint64_t*>(static_cast<std::uint8_t*>(sp.desc_cpu) + byte_off);
+  *out_va = sp.desc_va + byte_off;
   return true;
 }
 
@@ -2555,73 +2585,156 @@ bool try_dispatch_gpu_sparse_attention_batch(
 
   std::uint32_t num_splits = 1U;
   std::size_t split_stride = 0U;
+  bool direct_sparse_out = false;
   if (!use_sparse_coopmat) {
     const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
     const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
+    // Keep num_splits >= 4 on n_q==1 decode so 12-CU tail waves scan 512 tokens instead of 2048
+    // and saturate DDR5 memory-level parallelism; use single-pass direct F32/F16 output whenever
+    // num_splits == 1 (e.g. multi-query suffixes with >= 48 WGs or single-page selections).
     const std::uint32_t wanted_splits =
         (req->n_q == 1U)
             ? std::max<std::uint32_t>(4U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
             : std::max<std::uint32_t>(
                   1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
     num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
-    const std::size_t one_scratch =
-        static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
-        static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
-    split_stride = (one_scratch + 255ULL) & ~255ULL;
-    if (!ensure_attn_split_scratch_buf(split_stride * n_streams)) {
-      return false;
-    }
-  }
-
-  // Stage 1a (multi-query suffix n_q > 1): parallel qproj across all streams.
-  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
-  if (use_qproj) {
-    for (std::uint32_t st = 0U; st < n_streams; ++st) {
-      PcKvSparseScoreF16 qp_pc{};
-      qp_pc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
-      qp_pc.scores_addr = g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride;
-      qp_pc.n_kv = req->n_kv;
-      qp_pc.n_head = req->n_head;
-      qp_pc.n_head_kv = req->n_head_kv;
-      qp_pc.q_st_h = req->q_st_h;
-      qp_pc.max_pages = req->n_q;
-      qp_pc.flags = 2048U;
-      qp_pc.n_q = req->n_q;
-      qp_pc.q_st_t = req->q_st_t;
-      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U,
-                         st > 0U, false)) {
+    if (breq->sinks == 0U && num_splits == 1U) {
+      direct_sparse_out = true;
+    } else {
+      const std::size_t one_scratch =
+          static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
+          static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+      split_stride = (one_scratch + 255ULL) & ~255ULL;
+      if (!ensure_attn_split_scratch_buf(split_stride * n_streams)) {
         return false;
       }
     }
   }
 
-  // Stage 1b: parallel landmark update + page scoring across all streams (1 barrier total).
-  for (std::uint32_t st = 0U; st < n_streams; ++st) {
-    PcKvSparseScoreF16 sc_pc{};
-    sc_pc.q_addr = use_qproj
-                       ? (g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride)
-                       : (req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s);
-    sc_pc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
-    sc_pc.ranges_addr = ranges_va[st];
-    sc_pc.step_params_addr = step_params_va[st];
-    sc_pc.landmarks_addr = layers[st]->lm_va;
-    sc_pc.meta_fp_addr = layers[st]->fp_va;
-    sc_pc.scores_addr = g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
-    sc_pc.n_kv = req->n_kv;
-    sc_pc.n_head = req->n_head;
-    sc_pc.n_head_kv = req->n_head_kv;
-    sc_pc.q_st_h = req->q_st_h;
-    sc_pc.kv_st_k = req->kv_st_k;
-    sc_pc.kv_st_g = req->kv_st_g;
-    sc_pc.max_pages = launch_pages;
-    sc_pc.sink_pages = cfg.sink_pages;
-    sc_pc.recent_pages = cfg.recent_pages;
-    sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
-    sc_pc.n_q = req->n_q;
-    sc_pc.q_st_t = req->q_st_t;
-    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U,
-                       st > 0U, false)) {
-      return false;
+  const bool use_batched_desc = (!g_tls_capturing && n_streams > 1U);
+
+  // Stage 1a (multi-query suffix n_q > 1): single-dispatch multi-stream qproj when outside capture.
+  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
+  if (use_qproj) {
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    if (use_batched_desc && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        e[1] = 0U;
+        e[2] = 0U;
+        e[3] = 0U;
+        e[4] = 0U;
+        e[5] = 0U;
+        e[6] = g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride;
+        e[7] = 0U;
+      }
+      PcKvSparseScoreF16 qp_pc{};
+      qp_pc.q_addr = d_va;
+      qp_pc.n_kv = req->n_kv;
+      qp_pc.n_head = req->n_head;
+      qp_pc.n_head_kv = req->n_head_kv;
+      qp_pc.q_st_h = req->q_st_h;
+      qp_pc.max_pages = req->n_q;
+      qp_pc.flags = 2048U | 8192U;
+      qp_pc.n_q = req->n_q;
+      qp_pc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, n_streams, 1U,
+                         false, false)) {
+        return false;
+      }
+    } else {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        PcKvSparseScoreF16 qp_pc{};
+        qp_pc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        qp_pc.scores_addr =
+            g_gpu_sparse.qproj_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride;
+        qp_pc.n_kv = req->n_kv;
+        qp_pc.n_head = req->n_head;
+        qp_pc.n_head_kv = req->n_head_kv;
+        qp_pc.q_st_h = req->q_st_h;
+        qp_pc.max_pages = req->n_q;
+        qp_pc.flags = 2048U;
+        qp_pc.n_q = req->n_q;
+        qp_pc.q_st_t = req->q_st_t;
+        if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), req->n_q, 1U, 1U,
+                           st > 0U, false)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Stage 1b: single-dispatch multi-stream landmark update + page scoring (1 dispatch for all streams!).
+  {
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    if (use_batched_desc && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = use_qproj
+                   ? (g_gpu_sparse.qproj_va +
+                      static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride)
+                   : (req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s);
+        e[1] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        e[2] = ranges_va[st];
+        e[3] = step_params_va[st];
+        e[4] = layers[st]->lm_va;
+        e[5] = layers[st]->fp_va;
+        e[6] = g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
+        e[7] = 0U;
+      }
+      PcKvSparseScoreF16 sc_pc{};
+      sc_pc.q_addr = d_va;
+      sc_pc.n_kv = req->n_kv;
+      sc_pc.n_head = req->n_head;
+      sc_pc.n_head_kv = req->n_head_kv;
+      sc_pc.q_st_h = req->q_st_h;
+      sc_pc.kv_st_k = req->kv_st_k;
+      sc_pc.kv_st_g = req->kv_st_g;
+      sc_pc.max_pages = launch_pages;
+      sc_pc.sink_pages = cfg.sink_pages;
+      sc_pc.recent_pages = cfg.recent_pages;
+      sc_pc.flags =
+          (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U) | 8192U;
+      sc_pc.n_q = req->n_q;
+      sc_pc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, n_streams, 1U,
+                         false, false)) {
+        return false;
+      }
+    } else {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        PcKvSparseScoreF16 sc_pc{};
+        sc_pc.q_addr = use_qproj
+                           ? (g_gpu_sparse.qproj_va +
+                              static_cast<std::uint64_t>(st) * g_gpu_sparse.qproj_stride)
+                           : (req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s);
+        sc_pc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        sc_pc.ranges_addr = ranges_va[st];
+        sc_pc.step_params_addr = step_params_va[st];
+        sc_pc.landmarks_addr = layers[st]->lm_va;
+        sc_pc.meta_fp_addr = layers[st]->fp_va;
+        sc_pc.scores_addr =
+            g_gpu_sparse.scores_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.scores_stride;
+        sc_pc.n_kv = req->n_kv;
+        sc_pc.n_head = req->n_head;
+        sc_pc.n_head_kv = req->n_head_kv;
+        sc_pc.q_st_h = req->q_st_h;
+        sc_pc.kv_st_k = req->kv_st_k;
+        sc_pc.kv_st_g = req->kv_st_g;
+        sc_pc.max_pages = launch_pages;
+        sc_pc.sink_pages = cfg.sink_pages;
+        sc_pc.recent_pages = cfg.recent_pages;
+        sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
+        sc_pc.n_q = req->n_q;
+        sc_pc.q_st_t = req->q_st_t;
+        if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U,
+                           st > 0U, false)) {
+          return false;
+        }
+      }
     }
   }
 
@@ -2681,19 +2794,30 @@ bool try_dispatch_gpu_sparse_attention_batch(
       }
     }
   } else {
-    // Stage 3: parallel Sparse Split-KV FlashDecoding across all streams.
-    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    // Stage 3: Single-dispatch multi-stream Sparse FlashDecoding across ALL streams simultaneously
+    // (direct F32/F16 output when multi-stream WGs saturate all CUs, eliminating Split-KV scratch,
+    // Stage-4 combine, AND 15x per-stream ACE dispatch overhead!).
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    if (use_batched_desc && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = direct_sparse_out
+                   ? (req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s)
+                   : (g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride);
+        e[1] = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        e[2] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        e[3] = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+        e[4] = (req->mask != 0U)
+                   ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                   : 0U;
+        e[5] = ranges_va[st];
+        e[6] = step_params_va[st];
+        e[7] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+      }
       PcFlashAttnGqa128 spc{};
-      spc.out_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
-      spc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
-      spc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
-      spc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
-      spc.mask_addr = (req->mask != 0U)
-                          ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
-                          : 0U;
-      spc.ranges_addr = ranges_va[st];
-      spc.step_params_addr = step_params_va[st];
-      spc.sinks_addr = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+      spc.out_addr = d_va;
+      spc.q_addr = static_cast<std::uint64_t>(num_splits);
       spc.n_kv = req->n_kv;
       spc.n_head = req->n_head;
       spc.n_head_kv = req->n_head_kv;
@@ -2706,28 +2830,96 @@ bool try_dispatch_gpu_sparse_attention_batch(
       spc.mask_st_t = req->mask_st_t;
       spc.out_st_h = req->out_st_h;
       spc.out_st_t = req->out_st_t;
-      spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (total_k << 16U);
+      spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (direct_sparse_out ? 1024U : 0U) | 2048U |
+                      (total_k << 16U);
       if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc),
-                         req->n_head_kv * q_chunks, req->n_q, num_splits, st > 0U, false)) {
+                         req->n_head_kv * q_chunks, req->n_q, n_streams * num_splits, false,
+                         direct_sparse_out)) {
         return false;
+      }
+    } else {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        PcFlashAttnGqa128 spc{};
+        spc.out_addr =
+            direct_sparse_out
+                ? (req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s)
+                : (g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride);
+        spc.q_addr = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        spc.k_addr = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        spc.v_addr = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
+        spc.mask_addr = (req->mask != 0U)
+                            ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
+                            : 0U;
+        spc.ranges_addr = ranges_va[st];
+        spc.step_params_addr = step_params_va[st];
+        spc.sinks_addr =
+            g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+        spc.n_kv = req->n_kv;
+        spc.n_head = req->n_head;
+        spc.n_head_kv = req->n_head_kv;
+        spc.n_q = req->n_q;
+        spc.scale = req->scale;
+        spc.q_st_t = req->q_st_t;
+        spc.q_st_h = req->q_st_h;
+        spc.kv_st_k = req->kv_st_k;
+        spc.kv_st_g = req->kv_st_g;
+        spc.mask_st_t = req->mask_st_t;
+        spc.out_st_h = req->out_st_h;
+        spc.out_st_t = req->out_st_t;
+        spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (direct_sparse_out ? 1024U : 0U) |
+                        (total_k << 16U);
+        const bool is_last_stage = direct_sparse_out && (st + 1U == n_streams);
+        if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc),
+                           req->n_head_kv * q_chunks, req->n_q, num_splits, st > 0U,
+                           is_last_stage)) {
+          return false;
+        }
       }
     }
 
-    // Stage 4: parallel Split-KV combine across all streams (saturates all CUs).
-    for (std::uint32_t st = 0U; st < n_streams; ++st) {
-      PcFlashAttnCombine cpc{};
-      cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
-      cpc.scratch_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
-      cpc.sinks_addr = breq->sinks;
-      cpc.n_head = req->n_head;
-      cpc.n_q = req->n_q;
-      cpc.num_splits = num_splits;
-      cpc.out_st_h = req->out_st_h;
-      cpc.out_st_t = req->out_st_t;
-      cpc.flags = eff_mask_pass;
-      if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
-                         1U, st > 0U, st + 1U == n_streams)) {
-        return false;
+    // Stage 4: single-dispatch multi-stream Split-KV combine (skipped when direct_sparse_out is active!).
+    if (!direct_sparse_out) {
+      std::uint64_t* c_cpu = nullptr;
+      std::uint64_t c_va = 0U;
+      if (use_batched_desc && alloc_gpu_sparse_desc_slot(&c_cpu, &c_va)) {
+        for (std::uint32_t st = 0U; st < n_streams; ++st) {
+          c_cpu[static_cast<std::size_t>(st) * 2U + 0U] =
+              req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+          c_cpu[static_cast<std::size_t>(st) * 2U + 1U] =
+              g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+        }
+        PcFlashAttnCombine cpc{};
+        cpc.out_addr = c_va;
+        cpc.scratch_addr = 0U;
+        cpc.sinks_addr = breq->sinks;
+        cpc.n_head = req->n_head;
+        cpc.n_q = req->n_q;
+        cpc.num_splits = num_splits;
+        cpc.out_st_h = req->out_st_h;
+        cpc.out_st_t = req->out_st_t;
+        cpc.flags = eff_mask_pass | 2048U;
+        if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
+                           n_streams, false, true)) {
+          return false;
+        }
+      } else {
+        for (std::uint32_t st = 0U; st < n_streams; ++st) {
+          PcFlashAttnCombine cpc{};
+          cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
+          cpc.scratch_addr =
+              g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
+          cpc.sinks_addr = breq->sinks;
+          cpc.n_head = req->n_head;
+          cpc.n_q = req->n_q;
+          cpc.num_splits = num_splits;
+          cpc.out_st_h = req->out_st_h;
+          cpc.out_st_t = req->out_st_t;
+          cpc.flags = eff_mask_pass;
+          if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
+                             1U, st > 0U, st + 1U == n_streams)) {
+            return false;
+          }
+        }
       }
     }
   }
